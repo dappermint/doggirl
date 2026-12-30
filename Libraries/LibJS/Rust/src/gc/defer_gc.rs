@@ -25,9 +25,15 @@ impl<'heap> DeferGc<'heap> {
     }
 
     #[inline]
-    pub(crate) fn of_heap(heap: &'heap Heap) -> Self {
+    pub(super) fn of_heap(heap: &'heap Heap) -> Self {
         heap.defer_gc();
         Self(heap)
+    }
+
+    /// Ends the deferral without collecting garbage now. A collection that came due runs with the next allocation.
+    pub(crate) fn end_without_collecting(self) {
+        self.0.undefer_gc_without_collecting();
+        core::mem::forget(self);
     }
 
     /// Ties `value`, whose cells only this deferral keeps alive, to the deferral.

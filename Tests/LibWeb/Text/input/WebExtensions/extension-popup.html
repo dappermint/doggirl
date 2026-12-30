@@ -54,6 +54,8 @@
 
         send({ type: "report" });
         const report = await nextMessage("report");
+        println(`Current tab of the popup: ${report.currentTab}`);
+        println(`Current tab in the callback: ${report.callbackTab}`);
         println(`In the process of the extension's other pages: ${report.processId === relay.processId}`);
         println(`Not in this page's process: ${report.processId !== internals.webContentProcessId()}`);
         println(`The background page answered the popup: ${report.ping}`);
@@ -78,6 +80,29 @@
         // A popup that went to another page, and so has more than one entry in its session history, still closes.
         send({ type: "navigate" });
         println(`Entries in the session history of the popup: ${(await nextMessage("navigated")).historyLength}`);
+        send({ type: "close" });
+        println(`Closed by its script: ${JSON.stringify(await popupState(state => state === null))}`);
+
+        for (const [label, args] of [
+            ["unknown window option", [{ windowID: 1 }]],
+            ["tab ID", [{ tabId: 1 }]],
+            ["extra options", [{}, {}]],
+            ["Date", [new Date()]],
+        ]) {
+            send({ type: "open popup", args });
+            println(`Rejected ${label}: ${(await nextMessage("open popup result")).result !== "opened"}`);
+        }
+        println(`Popup after invalid calls: ${internals.extensionPopupState() === "null" ? "closed" : "open"}`);
+
+        // A page of the extension opens the popup with browserAction.openPopup(), and a popup that is open stays.
+        send({ type: "open popup" });
+        println(`browserAction.openPopup(): ${(await nextMessage("open popup result")).result}`);
+        const reopened = await popupState(state => state !== null && state.isShown && new URL(state.url).hash !== "");
+        println(`Shows: ${new URL(reopened.url).pathname}`);
+        send({ type: "open popup", args: [{ windowId: null }] });
+        println(`browserAction.openPopup() again: ${(await nextMessage("open popup result")).result}`);
+        println(`Still the same popup: ${JSON.parse(internals.extensionPopupState()).url === reopened.url}`);
+        token = new URL(reopened.url).hash.substring(1);
         send({ type: "close" });
         println(`Closed by its script: ${JSON.stringify(await popupState(state => state === null))}`);
     });

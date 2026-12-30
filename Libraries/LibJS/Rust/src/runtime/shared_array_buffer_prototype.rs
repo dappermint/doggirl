@@ -4,127 +4,87 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::{HandledByHost, Vm};
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{construct, species_constructor};
+use crate::runtime::abstract_operations::{clamp_relative_index, construct, species_constructor};
 use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::native_function::{RawNativeFunctionPointer, raw_native};
+use crate::runtime::object::define_prototype;
 use crate::runtime::prototype_object::typed_this_value;
 use crate::runtime::realm::Realm;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct SharedArrayBufferPrototype {
-    base: Object,
+/// The native getter of SharedArrayBuffer.prototype.byteLength, which JIT code calls through a runtime helper.
+pub(crate) static BYTE_LENGTH_GETTER: RawNativeFunctionPointer =
+    raw_native!(SharedArrayBufferPrototype::byte_length_getter);
+
+/// Steps 4 and 5 of get SharedArrayBuffer.prototype.byteLength, for the SharedArrayBuffer O, which JIT code also takes.
+pub(crate) fn shared_array_buffer_byte_length_value(array_buffer_object: &ArrayBuffer) -> Value {
+    // 4. Let length be O.[[ArrayBufferByteLength]].
+    // 5. Return 𝔽(length).
+    Value::from_f64(array_buffer_object.byte_length() as f64)
 }
 
-define_object_class!(SharedArrayBufferPrototype, extends: [Object], methods: {
-    initialize: SharedArrayBufferPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(SharedArrayBufferPrototype);
 
 fn this_array_buffer(vm: &Vm) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
     typed_this_value::<ArrayBuffer>(vm, "SharedArrayBuffer")
 }
 
-impl SharedArrayBufferPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SharedArrayBufferPrototype> {
-        realm.create_prototype_object(vm, |_| SharedArrayBufferPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
+fn this_shared_array_buffer(vm: &Vm) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
+    let array_buffer_object = this_array_buffer(vm)?;
+    if !array_buffer_object.is_shared_array_buffer() {
+        return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotASharedArrayBuffer, &[]);
     }
+    Ok(array_buffer_object)
+}
 
+impl SharedArrayBufferPrototype {
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
-        object.define_native_accessor(
+        let names = &NAMES;
+        object.define_native_getters(vm, realm, &[(&names.byteLength, BYTE_LENGTH_GETTER)]);
+        object.define_native_functions(
             vm,
             realm,
-            &names.byteLength,
-            raw_native!(SharedArrayBufferPrototype::byte_length_getter),
-            None,
-            configurable,
+            &[(&names.grow, raw_native!(SharedArrayBufferPrototype::grow), 1)],
         );
-        object.define_native_function(
+        object.define_native_getters(
             vm,
             realm,
-            &names.grow,
-            raw_native!(SharedArrayBufferPrototype::grow),
-            1,
-            attr,
-            None,
+            &[
+                (
+                    &names.growable,
+                    raw_native!(SharedArrayBufferPrototype::growable_getter),
+                ),
+                (
+                    &names.maxByteLength,
+                    raw_native!(SharedArrayBufferPrototype::max_byte_length),
+                ),
+            ],
         );
-        object.define_native_accessor(
+        object.define_native_functions(
             vm,
             realm,
-            &names.growable,
-            raw_native!(SharedArrayBufferPrototype::growable_getter),
-            None,
-            configurable,
-        );
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.maxByteLength,
-            raw_native!(SharedArrayBufferPrototype::max_byte_length),
-            None,
-            configurable,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.slice,
-            raw_native!(SharedArrayBufferPrototype::slice),
-            2,
-            attr,
-            None,
+            &[(&names.slice, raw_native!(SharedArrayBufferPrototype::slice), 2)],
         );
 
         // 25.2.5.7 SharedArrayBuffer.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-sharedarraybuffer.prototype.toString
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                names.SharedArrayBuffer.as_string(),
-            )),
-            configurable,
-        );
+        object.define_to_string_tag(vm, "SharedArrayBuffer");
     }
 
     // 25.2.5.1 get SharedArrayBuffer.prototype.byteLength, https://tc39.es/ecma262/#sec-get-sharedarraybuffer.prototype.bytelength
     fn byte_length_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        let array_buffer_object = this_array_buffer(vm)?;
-
         // 3. If IsSharedArrayBuffer(O) is false, throw a TypeError exception.
-        if !array_buffer_object.is_shared_array_buffer() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotASharedArrayBuffer, &[]);
-        }
+        let array_buffer_object = this_shared_array_buffer(vm)?;
 
-        // 4. Let length be O.[[ArrayBufferByteLength]].
-        // 5. Return 𝔽(length).
-        Ok(Value::from_f64(array_buffer_object.byte_length() as f64))
+        Ok(shared_array_buffer_byte_length_value(&array_buffer_object))
     }
 
     // 25.2.5.3 SharedArrayBuffer.prototype.grow ( newLength ), https://tc39.es/ecma262/#sec-sharedarraybuffer.prototype.grow
@@ -211,12 +171,8 @@ impl SharedArrayBufferPrototype {
     fn growable_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        let array_buffer_object = this_array_buffer(vm)?;
-
         // 3. If IsSharedArrayBuffer(O) is false, throw a TypeError exception.
-        if !array_buffer_object.is_shared_array_buffer() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotASharedArrayBuffer, &[]);
-        }
+        let array_buffer_object = this_shared_array_buffer(vm)?;
 
         // 4. If IsFixedLengthArrayBuffer(O) is false, return true; otherwise return false.
         Ok(Value::from_bool(!array_buffer_object.is_fixed_length()))
@@ -226,12 +182,8 @@ impl SharedArrayBufferPrototype {
     fn max_byte_length(vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        let array_buffer_object = this_array_buffer(vm)?;
-
         // 3. If IsSharedArrayBuffer(O) is false, throw a TypeError exception.
-        if !array_buffer_object.is_shared_array_buffer() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotASharedArrayBuffer, &[]);
-        }
+        let array_buffer_object = this_shared_array_buffer(vm)?;
 
         // 4. If IsFixedLengthArrayBuffer(O) is true, then
         //        a. Let length be O.[[ArrayBufferByteLength]].
@@ -256,12 +208,8 @@ impl SharedArrayBufferPrototype {
 
         // 1. Let O be the this value.
         // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
-        let array_buffer_object = this_array_buffer(vm)?;
-
         // 3. If IsSharedArrayBuffer(O) is false, throw a TypeError exception.
-        if !array_buffer_object.is_shared_array_buffer() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotASharedArrayBuffer, &[]);
-        }
+        let array_buffer_object = this_shared_array_buffer(vm)?;
 
         // 4. Let len be O.[[ArrayBufferByteLength]].
         let length = array_buffer_object.byte_length() as f64;
@@ -270,17 +218,9 @@ impl SharedArrayBufferPrototype {
         let relative_start = start.to_integer_or_infinity(vm)?;
 
         // 6. If relativeStart is -∞, let first be 0.
-        let first = if relative_start == f64::NEG_INFINITY {
-            0.0
-        }
         // 7. Else if relativeStart < 0, let first be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            (length + relative_start).max(0.0)
-        }
         // 8. Else, let first be min(relativeStart, len).
-        else {
-            relative_start.min(length)
-        };
+        let first = clamp_relative_index(relative_start, length);
 
         // 9. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
         let relative_end = if end.is_undefined() {
@@ -290,17 +230,9 @@ impl SharedArrayBufferPrototype {
         };
 
         // 10. If relativeEnd is -∞, let final be 0.
-        let final_ = if relative_end == f64::NEG_INFINITY {
-            0.0
-        }
         // 11. Else if relativeEnd < 0, let final be max(len + relativeEnd, 0).
-        else if relative_end < 0.0 {
-            (length + relative_end).max(0.0)
-        }
         // 12. Else, let final be min(relativeEnd, len).
-        else {
-            relative_end.min(length)
-        };
+        let final_ = clamp_relative_index(relative_end, length);
 
         // 13. Let newLen be max(final - first, 0).
         let new_length = (final_ - first).max(0.0);

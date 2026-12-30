@@ -38,9 +38,6 @@ public:
     GC::Ptr<LocalNavigable> provisional_navigable() const { return m_provisional_navigable; }
     void set_provisional_navigable(GC::Ptr<LocalNavigable> navigable) { m_provisional_navigable = navigable; }
 
-    virtual bool has_been_destroyed() const override { return m_has_been_destroyed; }
-    virtual void set_has_been_destroyed() override;
-
     Optional<Web::CompositorContextId> compositor_context_id() const { return m_replicated_state.compositor_context_id; }
 
     // The WindowProxy standing for the navigable, which the page keeps across changes of the hosting process.
@@ -65,20 +62,19 @@ public:
 
     virtual Optional<URL::URL> active_document_url() const override { return m_replicated_state.active_document_url; }
     virtual Optional<URL::Origin> active_document_origin() const override { return m_replicated_state.active_document_origin; }
-    virtual SandboxingFlagSet active_document_sandboxing_flag_set() const override { return m_replicated_state.active_document_sandboxing_flag_set; }
-    virtual bool active_document_is_fully_active() const override { return m_replicated_state.active_document_is_fully_active; }
+    SandboxingFlagSet active_document_sandboxing_flag_set() const { return m_replicated_state.active_document_sandboxing_flag_set; }
+    bool active_document_is_fully_active() const { return m_replicated_state.active_document_is_fully_active; }
     virtual bool active_window_has_sticky_activation() const override { return m_replicated_state.active_window_has_sticky_activation; }
     virtual bool active_document_is_completely_loaded() const override { return m_replicated_state.active_document_is_completely_loaded; }
     virtual bool active_document_is(DOM::Document const&) const override { return false; }
-    virtual Vector<GC::Root<Navigable>> active_document_inclusive_descendant_navigables() override;
     virtual Optional<URL::URL> active_document_top_level_creation_url() const override { return m_replicated_state.top_level_creation_url; }
     virtual Optional<URL::Origin> active_document_top_level_origin() const override { return m_replicated_state.top_level_origin; }
-    virtual bool active_document_has_cross_site_ancestor() const override { return m_replicated_state.has_cross_site_ancestor; }
+    bool active_document_has_cross_site_ancestor() const { return m_replicated_state.has_cross_site_ancestor; }
     virtual OpenerPolicy const& active_document_opener_policy() const override { return m_replicated_state.opener_policy; }
     virtual bool active_browsing_context_is_auxiliary() const override { return m_replicated_state.active_browsing_context_is_auxiliary; }
     GC::Ptr<WindowProxy> active_browsing_context_opener_window_proxy() const;
-    virtual GC::Ptr<Navigable> active_browsing_context_opener_navigable() const override;
-    virtual GC::Ptr<Navigable> active_browsing_context_one_permitted_sandboxed_navigator() const override;
+    GC::Ptr<Navigable> active_browsing_context_opener_navigable() const;
+    GC::Ptr<Navigable> active_browsing_context_one_permitted_sandboxed_navigator() const;
     virtual ReplicatedContainerState container_state() const override;
 
     virtual bool delays_the_load_event_of_its_container() const override;
@@ -90,7 +86,7 @@ private:
 
     virtual void visit_edges(Cell::Visitor&) override;
 
-    virtual WebIDL::ExceptionOr<void> continue_navigation_in_active_document_agent(PreparedNavigation) override;
+    virtual void continue_navigation_in_active_document_agent(PreparedNavigation) override;
 
     ReplicatedNavigableState m_replicated_state;
 
@@ -104,8 +100,6 @@ private:
 
     // Set by window.close() here, before the process hosting the navigable replicates its own.
     bool m_closing { false };
-
-    bool m_has_been_destroyed { false };
 };
 
 WEB_API GC::WeakHashSet<RemoteNavigable>& all_remote_navigables();

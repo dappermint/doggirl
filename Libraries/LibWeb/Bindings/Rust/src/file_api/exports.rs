@@ -16,14 +16,14 @@ use libjs_rust::api::Vm;
 use super::blob::{AnyBlob, Blob, BlobPropertyBag, EndingType, ForeignBytesAbi};
 use super::file::{File, FilePropertyBag};
 use super::file_list::FileList;
-use crate::bindings::interface::{Inherits, InterfaceCell, allocate, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, allocate, cell_into_abi};
 
 /// The Blob or File whose cell C++ lends, as a Blob.
 fn blob_from_abi(cell: &InterfaceCell) -> &Blob {
     if let Some(blob) = cell.implementation_if::<Blob>() {
         return blob;
     }
-    cell.implementation::<File>().parent()
+    cell.implementation::<File>()
 }
 
 /// The Blob or File whose cell C++ lends.
@@ -103,12 +103,6 @@ pub extern "C" fn web_blob_slice(
         content_type.as_ref(),
     );
     cell_into_abi(allocate(vm, |_| sliced_blob))
-}
-
-/// Whether the cell of a Blob or a File is that of a File.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_blob_is_file(cell: &InterfaceCell) -> bool {
-    cell.object_if::<File>().is_some()
 }
 
 /// A new File, as the File constructor creates it given one part of the bytes, the file name and the options with the

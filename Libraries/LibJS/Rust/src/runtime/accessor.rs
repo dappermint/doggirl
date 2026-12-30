@@ -28,14 +28,8 @@ use libjs_abi::direct_getter::DirectGetter;
 
 define_cell!(Accessor, Accessor);
 
-// SAFETY: Visits the getter, the setter and the key of the cached value, which are all the cells an accessor holds.
-unsafe impl Trace for Accessor {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.getter.trace(visitor);
-        self.setter.trace(visitor);
-        self.cached_value_key.trace(visitor);
-    }
-}
+// SAFETY: The flags are no cells.
+libgc_api::trace_fields!(unsafe Accessor { getter, setter, cached_value_key; untraced: header, flags });
 
 impl Accessor {
     pub fn create(
@@ -55,6 +49,7 @@ impl Accessor {
     }
 
     /// The getter, which a NativeAccessor makes now if it was not made yet.
+    #[inline]
     pub fn getter(&self, vm: &Vm) -> Option<Gc<FunctionObject>> {
         if self.flags.get() & accessor_flag::LAZY_GETTER != 0 {
             self.make_lazy_part(vm, AccessorPart::Getter);
@@ -69,6 +64,7 @@ impl Accessor {
     }
 
     /// The setter, which a NativeAccessor makes now if it was not made yet.
+    #[inline]
     pub fn setter(&self, vm: &Vm) -> Option<Gc<FunctionObject>> {
         if self.flags.get() & accessor_flag::LAZY_SETTER != 0 {
             self.make_lazy_part(vm, AccessorPart::Setter);
@@ -97,6 +93,12 @@ impl Accessor {
     /// accessor has no functions, and Object::own_accessor() replaces it in a property before anything makes them.
     pub fn is_shared(&self) -> bool {
         self.flags.get() & accessor_flag::SHARED != 0
+    }
+
+    /// Whether the accessor is a shared one or one of whose functions was not made yet, so that reading its functions
+    /// for a descriptor makes something.
+    pub fn has_unmade_functions(&self) -> bool {
+        self.flags.get() & (accessor_flag::SHARED | accessor_flag::LAZY_GETTER | accessor_flag::LAZY_SETTER) != 0
     }
 
     /// Whether the accessor stands in a property for a native method that no lookup has made yet.
@@ -200,13 +202,8 @@ const _: () = assert!(size_of::<NativeAccessor>() == 32);
 
 define_cell!(NativeAccessor, Accessor, extends: [Accessor]);
 
-// SAFETY: Visits the cells of the Accessor and the realm, which are all the cells a native accessor holds.
-unsafe impl Trace for NativeAccessor {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.realm.trace(visitor);
-    }
-}
+// SAFETY: The record is a number.
+libgc_api::trace_fields!(unsafe NativeAccessor { base, realm; untraced: record });
 
 impl NativeAccessor {
     fn new(vm: &Vm, realm: Option<Gc<Realm>>, record: u32, flags: u8) -> Gc<NativeAccessor> {

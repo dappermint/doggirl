@@ -10,35 +10,15 @@
 use libgc_api::capi;
 
 use crate::interpreter::vm::Vm;
-use crate::layout::cell::{CellHeader, CellState, Gc};
+use crate::layout::cell::Gc;
 use crate::layout::value::Value;
 use crate::runtime::finalization_registry::FinalizationRegistry;
-
-const GC_BLOCK_SIZE: usize = 16 * 1024;
-const GC_CELL_BITMAP_WORDS: usize = 11;
-
-#[repr(C)]
-struct BlockDescriptorMirror {
-    _prefix: [u8; 20],
-    cell_index_magic: u32,
-    _middle: [u8; 16],
-    marked: [u64; GC_CELL_BITMAP_WORDS],
-    _suffix: [u8; 128],
-}
-
-const _: () = {
-    assert!(size_of::<BlockDescriptorMirror>() == 256);
-    assert!(core::mem::offset_of!(BlockDescriptorMirror, cell_index_magic) == 20);
-    assert!(core::mem::offset_of!(BlockDescriptorMirror, marked) == 40);
-};
 
 /// What code can do while the sweep callback of a collection runs: tell which cells died, which only means anything
 /// then, and hand finalization registries over for cleanup. It gives no VM, as nothing may allocate meanwhile.
 pub struct Sweep<'vm> {
     vm: &'vm Vm,
     moves_cells: bool,
-    heap_region_base: usize,
-    block_descriptors: *const BlockDescriptorMirror,
 }
 
 impl<'vm> Sweep<'vm> {
@@ -51,38 +31,19 @@ impl<'vm> Sweep<'vm> {
         let moves_cells = vm
             .heap_if_held()
             .is_some_and(|heap| capi::gc_heap_is_moving_cells(heap.handle()));
-        Self {
-            vm,
-            moves_cells,
-            heap_region_base: crate::layout_forward::heap_region_base(),
-            block_descriptors: capi::gc_block_descriptors().cast::<BlockDescriptorMirror>(),
-        }
+        Self { vm, moves_cells }
     }
 
     /// Whether `cell`, which something held without keeping it alive, did not survive the collection.
-    #[inline(always)]
     pub fn is_dead<T>(&self, cell: Gc<T>) -> bool {
-        let addr = cell.as_ptr() as usize;
-        // SAFETY: `cell` lies in the heap region whose descriptor table `block_descriptors` covers.
-        // Outside of marking, nothing writes mark bits, so a plain load is sound.
-        let descriptor = unsafe {
-            &*self
-                .block_descriptors
-                .add((addr - self.heap_region_base) / GC_BLOCK_SIZE)
-        };
-        let index = (((addr & (GC_BLOCK_SIZE - 1)) as u64 * u64::from(descriptor.cell_index_magic)) >> 32) as usize;
-        if (descriptor.marked[index / 64] & (1u64 << (index % 64))) == 0 {
-            return true;
-        }
-        // SAFETY: Every cell starts with its header, and a cell that died is intact until the sweep that follows.
-        let header = unsafe { &*cell.as_ptr().cast::<CellHeader>() };
-        header.state.get() != CellState::Live
+        // SAFETY: The marks are final and no cell has been swept yet. Even a cell that died still has a live
+        //         header until the allocator frees it, so only its mark bit tells us whether it survived.
+        !unsafe { capi::gc_cell_is_marked(cell.as_ptr().cast()) }
     }
 
     /// Whether `cell`, which a cache held without keeping it alive, did not survive the collection, or moves in it. A
     /// cache that keeps the address of a cell without visiting it forgets the cell either way, while what holds cells
     /// weakly by identity pins them as it is traced (see Visitor::pin()).
-    #[inline(always)]
     pub fn is_dead_or_moving<T>(&self, cell: Gc<T>) -> bool {
         // SAFETY: The cell is a cell, intact until the sweep that follows.
         self.is_dead(cell) || (self.moves_cells && unsafe { capi::gc_cell_will_move(cell.as_ptr().cast()) })
@@ -90,15 +51,8 @@ impl<'vm> Sweep<'vm> {
 
     /// Whether the collection may move cells, which is when what holds cells without visiting their slots hands over
     /// the slots of those that survived (see record_slot()).
-    #[inline(always)]
     pub fn moves_cells(&self) -> bool {
         self.moves_cells
-    }
-
-    /// Hands `finalization_registry` to HostEnqueueFinalizationRegistryCleanupJob once the collection is over.
-    pub fn enqueue_finalization_registry_cleanup_job(&self, finalization_registry: Gc<FinalizationRegistry>) {
-        self.vm
-            .enqueue_finalization_registry_cleanup_job_after_collection(self, finalization_registry);
     }
 
     /// Has the collection rewrite `slot`, which holds a cell that survived it, if the cell moves, as it rewrites the slots
@@ -146,5 +100,11 @@ impl<'vm> Sweep<'vm> {
             //         the memory.
             unsafe { self.record_slot(&*slot.as_ptr().cast::<Gc<T>>()) };
         }
+    }
+
+    /// Hands `finalization_registry` to HostEnqueueFinalizationRegistryCleanupJob once the collection is over.
+    pub fn enqueue_finalization_registry_cleanup_job(&self, finalization_registry: Gc<FinalizationRegistry>) {
+        self.vm
+            .enqueue_finalization_registry_cleanup_job_after_collection(self, finalization_registry);
     }
 }

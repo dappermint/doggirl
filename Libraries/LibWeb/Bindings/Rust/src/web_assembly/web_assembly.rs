@@ -11,6 +11,7 @@
 
 use core::cell::RefCell;
 use libjs_rust::api::ref_cell_for_trace;
+use libwebcommon_rust::fetch::mime::extract_mime_type;
 use std::sync::Arc;
 
 use libjs_rust::api::{
@@ -123,7 +124,7 @@ fn asynchronously_compile_a_webassembly_module(
         |vm, (promise, job, task_source)| {
             // 1. Compile the WebAssembly module bytes and store the result as module.
             let realm = vm.current_realm().expect("the steps run in the realm of the promise");
-            let result = compile_a_webassembly_module(vm, realm, &job.bytes.borrow())
+            let result = compile_a_webassembly_module(vm, realm, job.bytes.take())
                 .map_err(|throw| StoredValue::from(throw.value()));
             *job.result.borrow_mut() = Some(result);
 
@@ -168,10 +169,8 @@ fn asynchronously_compile_a_webassembly_module(
                     else {
                         // 1. Construct a WebAssembly module object from module, bytes, builtinSetNames, importedStringModule, and
                         //    let moduleObject be the result.
-                        let bytes = job.bytes.take();
-                        let module_object = allocate(vm, |_| {
-                            Module::new(module, bytes, builtin_set_names, imported_string_module)
-                        });
+                        let module_object =
+                            allocate(vm, |_| Module::new(module, builtin_set_names, imported_string_module));
 
                         // 2. Resolve promise with moduleObject.
                         promise.resolve(vm, module_object);
@@ -326,7 +325,7 @@ fn consume_webassembly_response(
 ) -> ThrowCompletionOr<StoredPromise> {
     // 1. Let response be unwrappedSource’s response.
     let response_object = to_interface::<Response>(vm, unwrapped_source)?;
-    let response = response_object.response();
+    let response = response_object.record();
 
     // 2. Let mimeType be the result of getting `Content-Type` from response’s header list.
     // 3. If mimeType is null, reject returnValue with a TypeError and abort these substeps.
@@ -335,7 +334,7 @@ fn consume_webassembly_response(
     //    and abort these substeps.
     // Note: extra parameters are not allowed, including the empty `application/wasm;`.
     // FIXME: Validate these extra constraints that are not checked by extract_mime_type()
-    let is_wasm = response.extract_mime_type().is_some_and(|mime_type| {
+    let is_wasm = extract_mime_type(&*response.header_list.borrow()).is_some_and(|mime_type| {
         let essence = mime_type.essence();
         essence.type_ == "application" && essence.subtype == "wasm"
     });
@@ -349,7 +348,7 @@ fn consume_webassembly_response(
     }
 
     // 7. If response’s status is not an ok status, reject returnValue with a TypeError and abort these substeps.
-    if !is_ok_status(response.status()) {
+    if !is_ok_status(response.status) {
         return type_error(vm, "Response does not represent an ok status");
     }
 
@@ -499,7 +498,7 @@ impl WebAssembly {
         let stable_bytes = stable_bytes_of(bytes);
 
         // 2. Compile stableBytes as a WebAssembly module and store the results as module.
-        let module = libwasm_engine::compile(&stable_bytes);
+        let module = libwasm_engine::compile_owned(stable_bytes.into_boxed_slice());
 
         // 3. If module is error, return false.
         let Ok(module) = module else {

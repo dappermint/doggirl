@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/WeakInlines.h>
-#include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
 
 namespace Web::Bindings {
@@ -15,21 +14,6 @@ Wrappable::Wrappable() = default;
 Wrappable::Wrappable(EmbedderTypeIdIsWritten tag)
     : GC::Cell(tag)
 {
-}
-
-Optional<URL::Origin> Wrappable::extract_an_origin() const
-{
-    return {};
-}
-
-Vector<Utf16FlyString> Wrappable::supported_property_names() const
-{
-    return {};
-}
-
-bool Wrappable::is_supported_property_name(Utf16FlyString const& name) const
-{
-    return supported_property_names().contains_slow(name);
 }
 
 void Wrappable::visit_edges(GC::Cell::Visitor& visitor)

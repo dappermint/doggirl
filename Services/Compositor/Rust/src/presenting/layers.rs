@@ -48,9 +48,9 @@ use libcompositing_rust::display_list::placement::{
 };
 use libcompositing_rust::display_list::reach::Reach;
 use libcompositing_rust::display_list::replay::{
-    CompositeClipsOfRaster, CompositedInto, CompositingInsideEffects, EffectGeometrySharedAmongReplays, ReplaySelection,
+    CompositeClipsOfRaster, CompositedInto, CompositingInsideEffects, GeometrySharedAmongReplays, ReplaySelection,
 };
-use libcompositing_rust::display_list::storage::ListSpan;
+use libcompositing_rust::display_list::storage::{DisplayListStorage, ListSpan};
 use libcompositing_rust::display_list::tile_keys::{
     ContentHash, FrameStateReadByReplay, KeyedTile, LayerRasterSettings, LayerTileKeys, LiveContentVersions,
     SurfaceOfMedia, TileCoverage, TileKeyingOfList, TileKeyingOfRasterSpace,
@@ -69,8 +69,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::rc::{Rc, Weak};
-use std::sync::{Arc, Weak as ArcWeak};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 fn verify_tile_keys_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -112,9 +112,10 @@ struct LiveContentVersionsOfFrame<'a> {
 impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
     fn canvas_content_generation(&self, canvas: CanvasId) -> u64 {
         self.live_content
-            .canvases
+            .canvas_generations
             .get(&canvas.0)
-            .map_or(0, |canvas| canvas.content_generation)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn video_frame_id(&self, video_sink: VideoSinkHandle) -> Option<u64> {
@@ -331,7 +332,7 @@ struct StackOfFrames {
     /// The stack of the plan, or of one layer, at the raster scale of the frames.
     stack: Arc<LayerStack>,
     // Keeps the address of the list the frames draw from being taken by another list.
-    display_list: Weak<DisplayList>,
+    display_list: Weak<DisplayListStorage>,
     raster_spaces: Option<RasterSpaces>,
     geometry_by_space: Vec<Option<CachedRasterSpaceGeometry>>,
     /// With the copy of the tree without the samples of the compositor's animations it was worked out of, as it reads
@@ -347,12 +348,16 @@ struct StackOfFrames {
 }
 
 impl StackOfFrames {
+    fn draws_from(&self, display_list: &DisplayList) -> bool {
+        std::ptr::eq(self.display_list.as_ptr(), Arc::as_ptr(display_list.storage()))
+    }
+
     /// Keeps the geometries of the spaces of the stack the latest frame drew with where the spaces are at the same
     /// anchors, as the geometry of a space does not depend on the viewport. Every layer starts with no tile keys.
     fn new(
         layer_plan: Option<LayerPlan>,
         stack: Arc<LayerStack>,
-        display_list: &Rc<DisplayList>,
+        display_list: &DisplayList,
         latest: Option<&StackOfFrames>,
     ) -> Self {
         let geometry_by_space = match latest {
@@ -374,7 +379,7 @@ impl StackOfFrames {
             layer_plan,
             tile_keys: (0..layer_count).map(|_| None).collect(),
             stack,
-            display_list: Rc::downgrade(display_list),
+            display_list: Arc::downgrade(display_list.storage()),
             raster_spaces: None,
             geometry_by_space,
             what_every_space_of_tree_shares: None,
@@ -475,11 +480,9 @@ impl StackOfFrames {
     }
 }
 
-/// What of a list and a tree keeps the tiles of a stack of one layer from replaying only the records that reach them,
-/// worked out once for both.
-struct LayeringObstaclesOfListAndTree {
-    // Keeps the address of the list from being taken by another list.
-    display_list: Weak<DisplayList>,
+/// What of a tree keeps the tiles of a stack of one layer from replaying only the records that reach them, worked out
+/// once for the tree.
+struct LayeringObstaclesOfTree {
     tree_copy_number: u64,
     obstacles: LayeringObstacles,
 }
@@ -529,13 +532,13 @@ pub struct ContextLayers {
     live_stack: Option<StackOfFrames>,
     /// The next stack, held while its first frame waits for the tile keying job.
     pending_stack: Option<StackOfFrames>,
-    layering_obstacles_of_one_layer_frames: Option<LayeringObstaclesOfListAndTree>,
+    layering_obstacles_of_one_layer_frames: Option<LayeringObstaclesOfTree>,
     pub(super) tiles: LayerTiles,
     pub(super) surfaces_of_precomposited_effects: SurfacesOfPrecompositedEffects,
     pub(super) window_server: WindowServerLayers,
     /// The plan whose frames at a raster scale show more tiles than a frame may, which frames at that scale draw as one
     /// layer until another plan comes. The address of its stack is kept from being taken by the stack of another plan.
-    plan_showing_too_many_tiles: Option<(ArcWeak<LayerStack>, i32)>,
+    plan_showing_too_many_tiles: Option<(Weak<LayerStack>, i32)>,
 }
 
 impl ContextLayers {
@@ -557,9 +560,7 @@ impl ContextLayers {
         raster_scale: i32,
     ) -> Result<Option<LayerPlan>, &'static str> {
         let live_stack = self.live_stack.as_ref().ok_or("stack")?;
-        if !Arc::ptr_eq(&live_stack.stack, &painted.layers.stack)
-            || !std::ptr::eq(live_stack.display_list.as_ptr(), Rc::as_ptr(&painted.display_list))
-        {
+        if !Arc::ptr_eq(&live_stack.stack, &painted.layers.stack) || !live_stack.draws_from(&painted.display_list) {
             return Err("stack");
         }
         if live_stack.stack.raster_scale != raster_scale {
@@ -595,25 +596,19 @@ impl ContextLayers {
     }
 
     /// The stack of one layer that replays the whole list within the viewport of a plan that shows more tiles than a
-    /// frame may, with what of the list and the tree keeps its tiles from replaying only the records that reach them,
+    /// frame may, with what of the tree keeps its tiles from replaying only the records that reach them,
     /// as a plan of one layer has.
     fn one_layer_stack_of_frame(
         &mut self,
-        display_list: &Rc<DisplayList>,
+        display_list: &DisplayList,
         tree: &VisualContextTree,
         viewport_rect: IntRect,
     ) -> LayerStack {
         let obstacles = match &self.layering_obstacles_of_one_layer_frames {
-            Some(of_list_and_tree)
-                if of_list_and_tree.tree_copy_number == tree.copy.number()
-                    && std::ptr::eq(of_list_and_tree.display_list.as_ptr(), Rc::as_ptr(display_list)) =>
-            {
-                of_list_and_tree.obstacles
-            }
+            Some(of_tree) if of_tree.tree_copy_number == tree.copy.number() => of_tree.obstacles,
             _ => {
                 let obstacles = LayeringObstacles::of(tree);
-                self.layering_obstacles_of_one_layer_frames = Some(LayeringObstaclesOfListAndTree {
-                    display_list: Rc::downgrade(display_list),
+                self.layering_obstacles_of_one_layer_frames = Some(LayeringObstaclesOfTree {
                     tree_copy_number: tree.copy.number(),
                     obstacles,
                 });
@@ -634,7 +629,7 @@ impl ContextLayers {
     fn take_stack_of_frame(
         &mut self,
         layer_plan: Option<&LayerPlan>,
-        display_list: &Rc<DisplayList>,
+        display_list: &DisplayList,
         one_layer: impl FnOnce(&mut Self) -> LayerStack,
         raster_scale: i32,
         displaced_live_stack: Option<&mut Option<StackOfFrames>>,
@@ -656,9 +651,7 @@ impl ContextLayers {
             None => {
                 let one_layer = one_layer(self);
                 let latest_drew_same_one_layer = self.live_stack.as_ref().is_some_and(|latest| {
-                    latest.layer_plan.is_none()
-                        && std::ptr::eq(latest.display_list.as_ptr(), Rc::as_ptr(display_list))
-                        && *latest.stack == one_layer
+                    latest.layer_plan.is_none() && latest.draws_from(display_list) && *latest.stack == one_layer
                 });
                 if latest_drew_same_one_layer {
                     return false;
@@ -1464,7 +1457,7 @@ impl ContextPresenting {
         }
         let headroom_of_display_for_gain_maps = env
             .window_server_may_show_high_dynamic_range
-            .then(|| self.quantized_high_dynamic_range_headroom())
+            .then_some(env.high_dynamic_range_headroom_of_display)
             .flatten();
         let live_stack = self.layers.live_stack.as_mut().unwrap();
         let tile_keys_by_layer = &mut live_stack.tile_keys;
@@ -2059,7 +2052,7 @@ impl ContextPresenting {
         let rect_of_raster_shown = frame
             .rect_of_raster_shown_in(viewport_rect)
             .intersected(extent_of_viewport_space);
-        let effect_geometry_by_raster_space: Vec<EffectGeometrySharedAmongReplays> =
+        let shared_replay_geometry_by_raster_space: Vec<GeometrySharedAmongReplays> =
             stack.spaces.iter().map(|_| Default::default()).collect();
         let mut rects_painted_straight = Vec::new();
         for compositing in &layer_update.layers.compositing_of_layers {
@@ -2097,7 +2090,7 @@ impl ContextPresenting {
                     gain_map_headroom,
                     raster_root: stack.spaces[raster_space_index.0].raster_root(),
                     records_are_of_one_plane: stack.spaces[raster_space_index.0].is_of_a_plane(),
-                    effect_geometry_shared_among_replays: Some(&effect_geometry_by_raster_space[raster_space_index.0]),
+                    geometry_shared_among_replays: Some(&shared_replay_geometry_by_raster_space[raster_space_index.0]),
                     scrollbar_part,
                     ..ReplaySelection::default()
                 };
@@ -2420,15 +2413,7 @@ impl ContextPresenting {
                 let layer = compositing.layer_in(stack);
                 let space = &stack.spaces[layer.placement.raster_space_index.0];
                 let reach_in_plane = match (space.raster_root(), compositing.space_to_frame) {
-                    (Some(raster_root), _) => {
-                        let reach = layer.reach.to_float();
-                        FloatRect::new(
-                            reach.x / raster_root.raster_scale,
-                            reach.y / raster_root.raster_scale,
-                            reach.width / raster_root.raster_scale,
-                            reach.height / raster_root.raster_scale,
-                        )
-                    }
+                    (Some(raster_root), _) => raster_root.raster_to_space().map_rect(layer.reach.to_float()),
                     (None, SpaceToFrame::Offset(offset)) => compositing_session
                         .bounds_in_node_of_rect_of_raster_pixels(
                             space.anchor,
@@ -2586,30 +2571,20 @@ mod tests {
     use libcompositing_rust::display_list::commands::{
         ContextRef, EffectNodeIndex, FillRect, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
     };
-    use libcompositing_rust::display_list::storage::DisplayListStorage;
     use libcompositing_rust::display_list::tiles::TileCoord;
-    use libcompositing_rust::visual_context::{SpatialData, TransformData, TransformDataRole};
-    use libgfx_rust::{AffineTransform, CompositingAndBlendingOperator, FloatRect};
+    use libcompositing_rust::visual_context::{SpatialData, TransformData};
+    use libgfx_rust::{AffineTransform, CompositingAndBlendingOperator};
     use std::sync::Arc;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
 
     fn tree_of_viewport() -> Arc<VisualContextTree> {
-        Arc::new(VisualContextTree::create(TransformData {
-            matrix: FloatMatrix4x4::identity(),
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        }))
+        Arc::new(VisualContextTree::create_identity())
     }
 
     fn display_list_recorded_by(builder: DisplayListBuilder, tree: &Arc<VisualContextTree>) -> Rc<DisplayList> {
         Rc::new(DisplayList::new(
-            DisplayListStorage::recorded(&builder.finish(), tree.clone()),
+            DisplayListStorage::recorded(&builder.finish()),
             1,
             tree.structural_epoch,
             None,
@@ -2730,13 +2705,10 @@ mod tests {
             tree.append_spatial(
                 SpatialData::Transform(TransformData {
                     matrix,
-                    origin: FloatPoint::default(),
                     sorting_context_root_index: sorting_context_root,
-                    flattens_inherited_transform: false,
-                    role: TransformDataRole::CssTransform,
-                    synthetic_plane: false,
                     establishes_sorting_context: sorting_context_root.is_none(),
                     bounds: VIEWPORT.to_float(),
+                    ..Default::default()
                 }),
                 parent,
             )
@@ -2771,25 +2743,25 @@ mod tests {
     }
 
     #[test]
-    fn frames_of_one_layer_look_at_a_list_and_a_tree_once_for_what_keeps_tiles_from_replaying_part_of_it() {
+    fn frames_of_one_layer_look_at_a_tree_once_for_what_keeps_tiles_from_replaying_part_of_a_list() {
         let (tree, display_list) = planes_sorted_by_depth();
         let mut layers = ContextLayers::default();
         let stack = layers.one_layer_stack_of_frame(&display_list, &tree, VIEWPORT);
         assert!(stack.one_layer_list_cannot_tell_which_records_show_in_tile());
 
-        // The list and the tree are looked at once for the frames that draw them.
-        let obstacles_of_list_and_tree = stack.layering_obstacles;
+        // The tree is looked at once for the frames that draw with it.
+        let obstacles_of_tree = stack.layering_obstacles;
         layers
             .layering_obstacles_of_one_layer_frames
             .as_mut()
-            .expect("the obstacles of the list and the tree are kept")
+            .expect("the obstacles of the tree are kept")
             .obstacles
             .sorts_planes_by_depth = false;
         let stack_of_next_frame = layers.one_layer_stack_of_frame(&display_list, &tree, VIEWPORT);
         assert!(!stack_of_next_frame.layering_obstacles.sorts_planes_by_depth);
         let another_tree = Arc::new((*tree).clone());
         let stack_of_another_tree = layers.one_layer_stack_of_frame(&display_list, &another_tree, VIEWPORT);
-        assert_eq!(stack_of_another_tree.layering_obstacles, obstacles_of_list_and_tree);
+        assert_eq!(stack_of_another_tree.layering_obstacles, obstacles_of_tree);
     }
 
     // A frame of a pinch that zooms twice as far in as the raster, and pans by 100 by 50 device pixels of the frame.

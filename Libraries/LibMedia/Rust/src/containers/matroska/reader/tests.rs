@@ -18,6 +18,7 @@ use crate::incrementally_populated_stream::IncrementallyPopulatedStream;
 use crate::limits::{MAX_CODEC_CONFIGURATION_SIZE, MAX_METADATA_STRING_SIZE};
 use crate::media_stream::{ByteRange, MediaStream};
 use crate::readonly_bytes_cursor::ReadonlyBytesCursor;
+use crate::seek_mode::SeekMode;
 use crate::test_support::read_test_file;
 use crate::test_support::streams::wait_for_buffered_ranges;
 use crate::track_type::TrackType as MediaTrackType;
@@ -530,6 +531,7 @@ fn reader_reads_segment_with_no_declared_size_and_no_cues() {
 
     let reader = reader_from_stream(&stream).unwrap();
     assert_eq!(reader.track_count().unwrap(), 1);
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
     assert!(reader.cue_points_for_track(1).is_none());
 }
 
@@ -542,6 +544,7 @@ fn reader_reads_cluster_with_no_declared_size() {
 
     let reader = reader_from_stream(&stream).unwrap();
     assert_eq!(reader.track_count().unwrap(), 1);
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
     assert!(reader.cue_points_for_track(1).is_none());
 }
 
@@ -554,6 +557,7 @@ fn reader_reads_segment_that_ends_before_its_declared_size() {
 
     let reader = reader_from_stream(&stream).unwrap();
     assert_eq!(reader.track_count().unwrap(), 1);
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
     assert!(reader.cue_points_for_track(1).is_none());
 }
 
@@ -566,6 +570,7 @@ fn reader_follows_linked_seek_heads() {
     stream.close();
 
     let reader = reader_from_stream(&stream).unwrap();
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
     let cue_points = reader.cue_points_for_track(1);
     assert!(cue_points.is_some());
     let cue_points = cue_points.unwrap();
@@ -579,9 +584,93 @@ fn reader_limits_linked_seek_head_traversal() {
     let stream = IncrementallyPopulatedStream::create_from_data(&file.data);
 
     let reader = reader_from_stream(&stream).unwrap();
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
     let cue_points = reader.cue_points_for_track(1);
     assert!(cue_points.is_some());
     assert_eq!(cue_points.unwrap().len(), 1);
+}
+
+#[test]
+fn seek_head_skips_unknown_children() {
+    let mut data = Vec::new();
+    let seek_head = begin_ebml_master(&mut data, SEEK_HEAD_ELEMENT_ID);
+    append_ebml_binary(&mut data, 0x4321, &[0x00, 0x00]);
+    let seek = begin_ebml_master(&mut data, SEEK_ELEMENT_ID);
+    append_ebml_uint(&mut data, SEEK_ID_ELEMENT_ID, u64::from(CUES_ID), 4);
+    append_ebml_uint(&mut data, SEEK_POSITION_ELEMENT_ID, 1234, 0);
+    finish_ebml_master(&mut data, seek);
+    finish_ebml_master(&mut data, seek_head);
+
+    let mut reader = Reader::new();
+    let result = with_streamer_from_bytes(&data, |streamer| {
+        assert_eq!(streamer.read_element_id().unwrap(), SEEK_HEAD_ELEMENT_ID);
+        reader.parse_seek_head(streamer, &mut HashSet::new())
+    });
+    assert!(result.is_ok());
+    assert_eq!(reader.seek_entries.get(&CUES_ID), Some(&1234));
+}
+
+#[test]
+fn seek_entry_positions_past_the_representable_size_are_corrupted() {
+    let mut data = Vec::new();
+    let seek_head = begin_ebml_master(&mut data, SEEK_HEAD_ELEMENT_ID);
+    let seek = begin_ebml_master(&mut data, SEEK_ELEMENT_ID);
+    append_ebml_uint(&mut data, SEEK_ID_ELEMENT_ID, u64::from(CUES_ID), 4);
+    append_ebml_uint(&mut data, SEEK_POSITION_ELEMENT_ID, u64::MAX, 8);
+    finish_ebml_master(&mut data, seek);
+    finish_ebml_master(&mut data, seek_head);
+
+    let mut reader = Reader::new();
+    reader.segment_contents_position = 16;
+    let result = with_streamer_from_bytes(&data, |streamer| {
+        assert_eq!(streamer.read_element_id().unwrap(), SEEK_HEAD_ELEMENT_ID);
+        reader.parse_seek_head(streamer, &mut HashSet::new())
+    });
+    assert_eq!(
+        result.err().map(|error| error.category()),
+        Some(DecoderErrorCategory::Corrupted)
+    );
+    assert!(reader.seek_entries.is_empty());
+}
+
+fn cue_point_with_cluster_position(cluster_position: usize) -> TrackCuePoint {
+    let mut position = document::CueTrackPosition::default();
+    position.set_track_number(1);
+    position.set_cluster_position(cluster_position);
+    TrackCuePoint {
+        timestamp: Duration::zero(),
+        position,
+    }
+}
+
+#[test]
+fn cue_cluster_positions_past_the_representable_size_are_corrupted() {
+    let mut reader = Reader::new();
+    reader.segment_contents_position = 16;
+    let cues = Cues::from([(1, vec![cue_point_with_cluster_position(usize::MAX)])]);
+    assert!(reader.cues.set(cues).is_ok());
+    let result = reader.create_sample_iterator_at_byte_position(100, Some(1));
+    assert_eq!(
+        result.err().map(|error| error.category()),
+        Some(DecoderErrorCategory::Corrupted)
+    );
+
+    // A cluster at the position that the sum would wrap around to.
+    let mut data = vec![0; 15];
+    let cluster = begin_ebml_master(&mut data, CLUSTER_ELEMENT_ID);
+    append_ebml_uint(&mut data, TIMESTAMP_ID, 0, 0);
+    finish_ebml_master(&mut data, cluster);
+    let mut cursor = ReadonlyBytesCursor::new(&data);
+    let mut iterator = SampleIterator::new(Some(1), TrackBlockContexts::new(), 1_000_000, 16, 0);
+    let result = iterator.seek_to_cue_point(
+        &mut cursor,
+        &cue_point_with_cluster_position(usize::MAX),
+        CuePointTarget::Cluster,
+    );
+    assert_eq!(
+        result.err().map(|error| error.category()),
+        Some(DecoderErrorCategory::Corrupted)
+    );
 }
 
 #[test]
@@ -593,11 +682,28 @@ fn reader_ignores_cue_positions_for_undeclared_tracks() {
     ]));
 
     let reader = reader_from_stream(&stream).unwrap();
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
     let cue_points = reader.cue_points_for_track(1);
     assert!(cue_points.is_some());
     assert_eq!(cue_points.unwrap().len(), 2);
     assert!(reader.cue_points_for_track(2).is_none());
     assert!(reader.cue_points_for_track(3).is_none());
+}
+
+#[test]
+fn doc_type_versions_wider_than_32_bits_are_not_truncated_to_zero() {
+    let header_with_doc_type_version = |doc_type_version: u64| {
+        let mut data = Vec::new();
+        let ebml_header = begin_ebml_master(&mut data, EBML_MASTER_ELEMENT_ID);
+        append_ebml_string(&mut data, DOCTYPE_ELEMENT_ID, "webm");
+        append_ebml_uint(&mut data, DOCTYPE_VERSION_ELEMENT_ID, doc_type_version, 0);
+        finish_ebml_master(&mut data, ebml_header);
+        data
+    };
+    let is_matroska_or_webm = |data: &[u8]| Reader::is_matroska_or_webm(&mut ReadonlyBytesCursor::new(data));
+
+    assert!(!is_matroska_or_webm(&header_with_doc_type_version(0)));
+    assert!(is_matroska_or_webm(&header_with_doc_type_version(1u64 << 32)));
 }
 
 #[test]
@@ -1000,6 +1106,54 @@ fn ebml_lacing() {
     assert_eq!(frame_sizes(&frames7), [10, 1, 8]);
 }
 
+fn read_frames_of_laced_block(lacing: Lacing, block_data: &[u8]) -> DecoderErrorOr<Vec<Box<[u8]>>> {
+    // The block is followed by the bytes of whatever element comes next.
+    let mut stream_data = block_data.to_vec();
+    stream_data.extend_from_slice(&[0x02; 64]);
+    let mut cursor = ReadonlyBytesCursor::new(&stream_data);
+    let mut block = Block::default();
+    block.set_lacing(lacing);
+    block.set_data(0, block_data.len());
+    let mut iterator = SampleIterator::new(Some(1), TrackBlockContexts::new(), 1_000_000, 0, 0);
+    iterator.get_frames(&mut cursor, block)
+}
+
+#[test]
+fn laced_frame_sizes_reaching_outside_the_block_are_corrupted() {
+    let assert_corrupted = |lacing: Lacing, block_data: &[u8]| {
+        let result = read_frames_of_laced_block(lacing, block_data);
+        assert_eq!(
+            result.err().map(|error| error.category()),
+            Some(DecoderErrorCategory::Corrupted)
+        );
+    };
+
+    // Three frames, the first one byte long and the second two bytes shorter than that.
+    assert_corrupted(Lacing::EBML, &[0x02, 0x81, 0xbd, 0x00]);
+    // Two frames, the first eight bytes long in a block of four.
+    assert_corrupted(Lacing::EBML, &[0x01, 0x88, 0x00, 0x00]);
+    // No room in the block for the frame count.
+    assert_corrupted(Lacing::FixedSize, &[]);
+    // Two frames, the first ten bytes long in a block of four.
+    assert_corrupted(Lacing::XIPH, &[0x01, 0x0a, 0x00, 0x00]);
+    // Three frames, whose second size lies past the end of the block.
+    assert_corrupted(Lacing::XIPH, &[0x02, 0x01]);
+}
+
+#[test]
+fn xiph_laced_frame_size_is_not_truncated_to_32_bits() {
+    // Two frames, the first 2^32 bytes long in a block of about 16 MiB.
+    let mut block_data = vec![0x01];
+    block_data.resize(block_data.len() + (u32::MAX / 255) as usize, 0xff);
+    block_data.push(0x01);
+    block_data.extend_from_slice(&[0x00; 4]);
+    let result = read_frames_of_laced_block(Lacing::XIPH, &block_data);
+    assert_eq!(
+        result.err().map(|error| error.category()),
+        Some(DecoderErrorCategory::Corrupted)
+    );
+}
+
 #[test]
 fn seeking() {
     let test_files = [
@@ -1123,6 +1277,61 @@ fn create_incremental_demuxer(
     stream.add_chunk_at(0, &file_data[..initial_end]);
     stream.add_chunk_at(CUES_START as u64, &file_data[CUES_START..]);
     create_demuxer(stream).unwrap()
+}
+
+#[test]
+fn playback_from_the_start_does_not_wait_for_the_cues() {
+    let file_data = read_test_file("./vp9_in_webm.webm");
+    let stream = IncrementallyPopulatedStream::create_empty();
+    stream.set_expected_size(file_data.len() as u64);
+    stream.add_chunk_at(0, &file_data[..CUES_START]);
+    // Reading anything else fails rather than waiting for it.
+    stream.make_missing_data_permanently_unavailable();
+
+    let demuxer = create_demuxer(&stream).unwrap();
+    let track = demuxer
+        .get_preferred_track_for_type(MediaTrackType::Video)
+        .unwrap()
+        .unwrap();
+    let mut context = demuxer.create_context_for_track(&track).unwrap();
+    let start = Duration::zero();
+    let first_timestamp = context.get_next_sample_for_track().unwrap().presentation_timestamp();
+    context
+        .seek_to_most_recent_keyframe(start, DemuxerSeekOptions::Force)
+        .unwrap();
+    assert_eq!(
+        context.get_next_sample_for_track().unwrap().presentation_timestamp(),
+        first_timestamp
+    );
+
+    // A fast seek makes do without the cues, and any other seek fails until they can be read.
+    let target = Duration::from_milliseconds(500);
+    assert_eq!(
+        demuxer.select_fast_seek_target_for_track(&track, target, SeekMode::FastBefore),
+        target
+    );
+    let result = context.seek_to_most_recent_keyframe(target, DemuxerSeekOptions::None);
+    assert!(matches!(result, Err(error) if error.category() == DecoderErrorCategory::PermanentlyUnavailable));
+
+    stream.add_chunk_at(CUES_START as u64, &file_data[CUES_START..]);
+    context
+        .seek_to_most_recent_keyframe(target, DemuxerSeekOptions::None)
+        .unwrap();
+    assert!(demuxer.select_fast_seek_target_for_track(&track, target, SeekMode::FastBefore) < target);
+}
+
+#[test]
+fn damaged_cues_are_not_used() {
+    let mut data = make_matroska_with_cue_points_for_tracks(&[vec![1], vec![1]]);
+    let cues_position = data
+        .windows(4)
+        .position(|bytes| bytes == CUES_ID.to_be_bytes())
+        .unwrap();
+    data[cues_position + 4..].fill(0);
+    let stream = IncrementallyPopulatedStream::create_from_data(&data);
+    let reader = reader_from_stream(&stream).unwrap();
+    reader.load_cues(&mut *stream.create_cursor()).unwrap();
+    assert!(reader.cue_points_for_track(1).is_none());
 }
 
 #[test]
@@ -1260,6 +1469,50 @@ fn buffered_time_ranges_gap_then_fill() {
     assert_eq!(ranges_filled[0].start, Duration::zero());
     assert_eq!(ranges_filled[0].end, Duration::from_nanoseconds(4999666666));
     assert!(demuxer.scan_state().reached_end_of_stream);
+}
+
+#[test]
+fn buffered_time_ranges_after_a_gap_appear_once_the_cues_arrive() {
+    // Clusters 0 to 3, and a part of the file from cluster 7 on that grows until it has the cues.
+    const FIRST_CHUNK_END: usize = 31913;
+    const SECOND_CHUNK_START: usize = 71977;
+    const SECOND_CHUNK_MIDDLE: usize = 100000;
+
+    let file_data = read_test_file("./big_buck_bunny_5s.webm");
+    let stream = IncrementallyPopulatedStream::create_empty();
+    stream.set_expected_size(file_data.len() as u64);
+    stream.add_chunk_at(0, &file_data[..FIRST_CHUNK_END]);
+    stream.add_chunk_at(
+        SECOND_CHUNK_START as u64,
+        &file_data[SECOND_CHUNK_START..SECOND_CHUNK_MIDDLE],
+    );
+    let mut reader = reader_from_stream(&stream).unwrap();
+    let mut scan_cursor = stream.create_cursor();
+    scan_cursor.set_is_blocking(false);
+
+    let mut scan = |second_chunk_end: usize| {
+        let byte_ranges = [
+            ByteRange {
+                start: 0,
+                end: FIRST_CHUNK_END,
+            },
+            ByteRange {
+                start: SECOND_CHUNK_START,
+                end: second_chunk_end,
+            },
+        ];
+        let scans = reader.buffered_time_ranges_by_track(&mut *scan_cursor, &byte_ranges);
+        DemuxerScanState::create_from_track_scans(scans, reader.duration().unwrap_or(Duration::zero()), false)
+            .buffered_ranges()
+    };
+
+    // Without the cues, there is no telling where the first cluster after the gap starts.
+    assert_eq!(scan(SECOND_CHUNK_MIDDLE).size(), 1);
+
+    stream.add_chunk_at(SECOND_CHUNK_MIDDLE as u64, &file_data[SECOND_CHUNK_MIDDLE..]);
+    let ranges = scan(file_data.len());
+    assert_eq!(ranges.size(), 2);
+    assert_eq!(ranges[1].start, Duration::from_milliseconds(3500));
 }
 
 #[test]
@@ -1675,6 +1928,24 @@ fn block_additional_overrunning_its_parents_is_skipped_without_reading_into_the_
 }
 
 #[test]
+fn block_group_without_a_block_is_corrupted() {
+    let mut data = Vec::new();
+    let block_group = begin_ebml_master(&mut data, BLOCK_GROUP_ID);
+    append_ebml_uint(&mut data, BLOCK_DURATION_ID, 33, 0);
+    finish_ebml_master(&mut data, block_group);
+
+    let mut contexts = TrackBlockContexts::new();
+    let result = with_streamer_from_bytes(&data, |streamer| {
+        assert_eq!(streamer.read_element_id().unwrap(), BLOCK_GROUP_ID);
+        Reader::parse_block_group(streamer, Duration::zero(), 1_000_000, &mut contexts)
+    });
+    assert_eq!(
+        result.err().map(|error| error.category()),
+        Some(DecoderErrorCategory::Corrupted)
+    );
+}
+
+#[test]
 fn simple_block_extending_past_the_representable_size_is_corrupted() {
     // A SimpleBlock placed as high as a cursor can be seeked, whose declared size reaches past that.
     let stream = IncrementallyPopulatedStream::create_empty();
@@ -1767,6 +2038,40 @@ fn block_timestamps_saturate_when_the_timestamp_scale_overflows_them() {
 }
 
 #[test]
+fn cluster_timestamps_saturate_when_the_timestamp_scale_overflows_them() {
+    let mut data = Vec::new();
+    let cluster = begin_ebml_master(&mut data, CLUSTER_ELEMENT_ID);
+    append_ebml_uint(&mut data, TIMESTAMP_ID, 4, 0);
+    finish_ebml_master(&mut data, cluster);
+
+    let cluster = with_streamer_from_bytes(&data, |streamer| {
+        assert_eq!(streamer.read_element_id().unwrap(), CLUSTER_ELEMENT_ID);
+        Reader::parse_cluster_element(streamer, 1u64 << 62)
+    })
+    .unwrap();
+    assert_eq!(cluster.timestamp(), Duration::from_nanoseconds(i64::MAX));
+}
+
+#[test]
+fn cue_point_timestamps_saturate_when_the_timestamp_scale_overflows_them() {
+    let mut data = Vec::new();
+    let cue_point = begin_ebml_master(&mut data, CUE_POINT_ID);
+    append_ebml_uint(&mut data, CUE_TIME_ID, 4, 0);
+    let cue_track_positions = begin_ebml_master(&mut data, CUE_TRACK_POSITIONS_ID);
+    append_ebml_uint(&mut data, CUE_TRACK_ID, 1, 0);
+    append_ebml_uint(&mut data, CUE_CLUSTER_POSITION_ID, 0, 0);
+    finish_ebml_master(&mut data, cue_track_positions);
+    finish_ebml_master(&mut data, cue_point);
+
+    let cue_point = with_streamer_from_bytes(&data, |streamer| {
+        assert_eq!(streamer.read_element_id().unwrap(), CUE_POINT_ID);
+        parse_cue_point(streamer, 1u64 << 62, &InsertionOrderedMap::default())
+    })
+    .unwrap();
+    assert_eq!(cue_point.timestamp(), Duration::from_nanoseconds(i64::MAX));
+}
+
+#[test]
 fn segment_duration_is_truncated_to_nanoseconds_and_ignored_when_nan() {
     let parse_duration = |duration: f64| {
         let data = make_matroska_with_av1_track(WithColorElement::No, None, 1_000_000, Some(duration));
@@ -1780,4 +2085,191 @@ fn segment_duration_is_truncated_to_nanoseconds_and_ignored_when_nan() {
     assert_eq!(parse_duration(1e300), Some(Duration::from_nanoseconds(i64::MAX)));
     assert_eq!(parse_duration(-1e300), Some(Duration::from_nanoseconds(i64::MIN)));
     assert!(parse_duration(f64::NAN).is_none());
+}
+
+struct TestTrack {
+    number: u64,
+    track_type: u64,
+    codec_id: &'static str,
+    default_duration: Option<u64>,
+}
+
+// A 20ms Opus packet: a CELT fullband 20ms frame configuration with one frame.
+const OPUS_PACKET_OF_20_MILLISECONDS: [u8; 3] = [0xf8, 0xff, 0xfe];
+
+fn make_matroska_with_tracks(tracks: &[TestTrack], append_cluster_contents: ClusterContentsAppender<'_>) -> Vec<u8> {
+    let mut data = Vec::new();
+    let ebml_header = begin_ebml_master(&mut data, EBML_MASTER_ELEMENT_ID);
+    append_ebml_string(&mut data, DOCTYPE_ELEMENT_ID, "webm");
+    append_ebml_uint(&mut data, DOCTYPE_VERSION_ELEMENT_ID, 4, 0);
+    finish_ebml_master(&mut data, ebml_header);
+
+    let segment = begin_ebml_master(&mut data, SEGMENT_ELEMENT_ID);
+    let info = begin_ebml_master(&mut data, SEGMENT_INFORMATION_ELEMENT_ID);
+    append_ebml_uint(&mut data, TIMESTAMP_SCALE_ID, 1000000, 0);
+    finish_ebml_master(&mut data, info);
+
+    let tracks_element = begin_ebml_master(&mut data, TRACK_ELEMENT_ID);
+    for track in tracks {
+        let track_entry = begin_ebml_master(&mut data, TRACK_ENTRY_ID);
+        append_ebml_uint(&mut data, TRACK_NUMBER_ID, track.number, 0);
+        append_ebml_uint(&mut data, TRACK_UID_ID, track.number, 0);
+        append_ebml_uint(&mut data, TRACK_TYPE_ID, track.track_type, 0);
+        append_ebml_string(&mut data, TRACK_CODEC_ID, track.codec_id);
+        if let Some(default_duration) = track.default_duration {
+            append_ebml_uint(&mut data, TRACK_DEFAULT_DURATION_ID, default_duration, 0);
+        }
+        if track.track_type == 1 {
+            let video = begin_ebml_master(&mut data, TRACK_VIDEO_ID);
+            append_ebml_uint(&mut data, PIXEL_WIDTH_ID, 16, 0);
+            append_ebml_uint(&mut data, PIXEL_HEIGHT_ID, 16, 0);
+            finish_ebml_master(&mut data, video);
+        }
+        finish_ebml_master(&mut data, track_entry);
+    }
+    finish_ebml_master(&mut data, tracks_element);
+
+    let cluster = begin_ebml_master(&mut data, CLUSTER_ELEMENT_ID);
+    append_ebml_uint(&mut data, TIMESTAMP_ID, 0, 0);
+    append_cluster_contents(&mut data);
+    finish_ebml_master(&mut data, cluster);
+    finish_ebml_master(&mut data, segment);
+    data
+}
+
+fn append_simple_block_of_track(data: &mut Vec<u8>, track_number: u8, timestamp: i16, frame: &[u8]) {
+    let mut block = vec![
+        0x80 | track_number,
+        (timestamp >> 8) as u8,
+        (timestamp & 0xff) as u8,
+        0x80,
+    ];
+    block.extend_from_slice(frame);
+    append_ebml_binary(data, SIMPLE_BLOCK_ID, &block);
+}
+
+fn next_block_timestamp_and_duration(
+    iterator: &mut SampleIterator,
+    cursor: &mut dyn MediaStreamCursor,
+) -> (Duration, Option<Duration>) {
+    let block = iterator.next_block(cursor).unwrap();
+    (block.timestamp().unwrap(), block.duration())
+}
+
+#[test]
+fn a_duration_parsed_from_the_packet_takes_precedence_over_the_default_duration() {
+    let append_cluster_contents = |data: &mut Vec<u8>| {
+        append_simple_block_of_track(data, 1, 0, &OPUS_PACKET_OF_20_MILLISECONDS);
+    };
+    let opus_track_with_default_duration = TestTrack {
+        number: 1,
+        track_type: 2,
+        codec_id: "A_OPUS",
+        default_duration: Some(10_000_000),
+    };
+    let data = make_matroska_with_tracks(&[opus_track_with_default_duration], &append_cluster_contents);
+    let stream = IncrementallyPopulatedStream::create_from_data(&data);
+    let reader = reader_from_stream(&stream).unwrap();
+    let mut cursor = stream.create_cursor();
+    let mut iterator = reader.create_sample_iterator(Some(1)).unwrap();
+
+    assert_eq!(
+        next_block_timestamp_and_duration(&mut iterator, &mut *cursor),
+        (Duration::zero(), Some(Duration::from_milliseconds(20)))
+    );
+}
+
+// The parameter sets of an AVCDecoderConfigurationRecord, with the size of the lengths before NAL units.
+fn parameter_sets_and_length_size_of_avc_configuration_record(record: &[u8]) -> (Vec<&[u8]>, usize) {
+    let length_size = usize::from(record[4] & 0b11) + 1;
+    let mut parameter_sets = Vec::new();
+    let mut position = 5;
+    for count_mask in [0b1_1111u8, 0xff] {
+        let count = record[position] & count_mask;
+        position += 1;
+        for _ in 0..count {
+            let size = usize::from(u16::from_be_bytes([record[position], record[position + 1]]));
+            parameter_sets.push(&record[position + 2..position + 2 + size]);
+            position += 2 + size;
+        }
+    }
+    (parameter_sets, length_size)
+}
+
+fn annex_b_frame_from_length_prefixed(parameter_sets: &[&[u8]], frame: &[u8], length_size: usize) -> Vec<u8> {
+    let mut annex_b_frame = Vec::new();
+    for parameter_set in parameter_sets {
+        annex_b_frame.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b_frame.extend_from_slice(parameter_set);
+    }
+    let mut position = 0;
+    while position < frame.len() {
+        let size = frame[position..position + length_size]
+            .iter()
+            .fold(0usize, |size, &byte| (size << 8) | usize::from(byte));
+        annex_b_frame.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b_frame.extend_from_slice(&frame[position + length_size..position + length_size + size]);
+        position += length_size + size;
+    }
+    annex_b_frame
+}
+
+#[test]
+fn avc_frames_in_the_format_of_annex_b_without_a_configuration_record_are_handed_out_unchanged() {
+    let original_data = read_test_file("./avc_in_matroska.mkv");
+    let original_stream = IncrementallyPopulatedStream::create_from_data(&original_data);
+    let original_reader = reader_from_stream(&original_stream).unwrap();
+    let configuration_record = original_reader
+        .track_for_track_number(1)
+        .unwrap()
+        .codec_private_data()
+        .to_vec();
+    let (parameter_sets, length_size) =
+        parameter_sets_and_length_size_of_avc_configuration_record(&configuration_record);
+
+    let mut original_cursor = original_stream.create_cursor();
+    let mut iterator = original_reader.create_sample_iterator(Some(1)).unwrap();
+    let mut annex_b_frames = Vec::new();
+    for _ in 0..2 {
+        let block = iterator.next_block(&mut *original_cursor).unwrap();
+        let is_keyframe = block.only_keyframes();
+        let mut frames = iterator.get_frames(&mut *original_cursor, block).unwrap();
+        let in_band_parameter_sets = if is_keyframe { parameter_sets.as_slice() } else { &[] };
+        let annex_b_frame = annex_b_frame_from_length_prefixed(in_band_parameter_sets, &frames.remove(0), length_size);
+        annex_b_frames.push((is_keyframe, annex_b_frame));
+    }
+    assert!(annex_b_frames[0].0);
+    assert!(!annex_b_frames[1].0);
+
+    let append_cluster_contents = |data: &mut Vec<u8>| {
+        for (index, (is_keyframe, frame)) in annex_b_frames.iter().enumerate() {
+            let mut block = vec![0x81, 0, (index * 40) as u8, if *is_keyframe { 0x80 } else { 0x00 }];
+            block.extend_from_slice(frame);
+            append_ebml_id(data, SIMPLE_BLOCK_ID);
+            append_ebml_size(data, block.len() as u64, 4);
+            data.extend_from_slice(&block);
+        }
+    };
+    let avc_track_without_a_configuration_record = TestTrack {
+        number: 1,
+        track_type: 1,
+        codec_id: "V_MPEG4/ISO/AVC",
+        default_duration: Some(40_000_000),
+    };
+    let data = make_matroska_with_tracks(&[avc_track_without_a_configuration_record], &append_cluster_contents);
+    let stream = IncrementallyPopulatedStream::create_from_data(&data);
+    let demuxer = create_demuxer(&stream).unwrap();
+    let track = demuxer
+        .get_preferred_track_for_type(MediaTrackType::Video)
+        .unwrap()
+        .unwrap();
+    let mut context = demuxer.create_context_for_track(&track).unwrap();
+
+    let keyframe = context.get_next_sample_for_track().unwrap();
+    assert_eq!(*keyframe.data(), *annex_b_frames[0].1);
+    assert_eq!(keyframe.new_codec_configuration(), Some(&[][..]));
+
+    let inter_frame = context.get_next_sample_for_track().unwrap();
+    assert_eq!(*inter_frame.data(), *annex_b_frames[1].1);
+    assert!(inter_frame.new_codec_configuration().is_none());
 }

@@ -90,6 +90,12 @@
 
             show("cookies API", page.hasCookies);
             show("request without a click", await call({ call: "request", permissions: wanted }));
+            show("unknown permission key", await call({ call: "contains", permissions: { permission: ["cookies"] } }));
+            show("extra getAll argument", await call({ call: "getAll", permissions: {} }));
+            show(
+                "unknown request key",
+                await click({ call: "request", permissions: { permissions: ["storage"], origin: [] } })
+            );
             show(
                 "request of what is not optional",
                 await click({ call: "request", permissions: { permissions: ["history"] } })
@@ -112,6 +118,7 @@
             show("onAdded", (await nextMessage(message => message.event === "onAdded" && message.from === page.from)).permissions);
             show("contains", await call({ call: "contains", permissions: wanted }));
             show("getAll", await call({ call: "getAll" }));
+            show("getSelf", await call({ call: "self" }));
             await access();
             show("cookies API of a new page", (await openPage()).hasCookies);
             // NB: What the extension has is granted again without asking.
@@ -200,14 +207,33 @@
             show("onAdded", (await nextMessage(message => message.event === "onAdded" && message.from === page.from)).permissions);
             show("onAdded in a frozen page", (await nextMessage(message => message.event === "onAdded" && message.from === frozen.from)).permissions);
             show("hide", await call({ call: "hide" }));
+            show("hide active tab", await call({ call: "hideCurrent" }));
+            show("hide arguments", await call({ call: "hideArguments" }));
+            show("hide invalid tab", await call({ call: "hideMissing" }));
+            show("show invalid tab", await call({ call: "showMissing" }));
             show("hide in a frozen page", await callOn(frozen, { call: "hide" }));
+            show("unknown removal key", await call({ call: "remove", permissions: { ...hiding, other: true } }));
+            show("extra removal argument", await call({ call: "remove", permissions: hiding, extra: [{}] }));
+            show("boxed permission", await call({ call: "remove", permissions: { permissions: [new String("tabHide")] } }));
+            show("still granted", await call({ call: "contains", permissions: hiding }));
             show("remove hiding", await call({ call: "remove", permissions: hiding }));
             show("onRemoved", (await nextMessage(message => message.event === "onRemoved" && message.from === page.from)).permissions);
             show("hide after remove", await call({ call: "hide" }));
 
+            const notifications = { permissions: ["notifications"] };
+            await internals.answerNextExtensionPermissionPrompt(id, "allow");
+            show("grant notifications", await click({ call: "request", permissions: notifications }));
+            await nextMessage(message => message.event === "onAdded" && message.from === page.from);
+            show("notification level", await call({ call: "notificationLevel" }));
+            show("notification level by callback", await call({ call: "chromeNotificationLevel" }));
+            show("revoke notifications", await call({ call: "remove", permissions: notifications }));
+            await nextMessage(message => message.event === "onRemoved" && message.from === page.from);
+            show("notification level after revoke", await call({ call: "notificationLevel" }));
+
             show("remove", await call({ call: "remove", permissions: wanted }));
             show("onRemoved", (await nextMessage(message => message.event === "onRemoved" && message.from === page.from)).permissions);
             show("cookies API after remove", await call({ call: "cookies" }));
+            show("getSelf", await call({ call: "self" }));
             show("contains", await call({ call: "contains", permissions: wanted }));
             await access();
             show("injected", await injectedInFrame());

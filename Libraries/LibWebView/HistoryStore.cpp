@@ -5,6 +5,7 @@
  */
 
 #include <AK/AllOf.h>
+#include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/Atomic.h>
 #include <AK/Debug.h>
@@ -26,6 +27,7 @@ namespace WebView {
 
 static constexpr auto DEFAULT_AUTOCOMPLETE_SUGGESTION_LIMIT = 8uz;
 static constexpr size_t MINIMUM_TITLE_AUTOCOMPLETE_QUERY_LENGTH = 3;
+static constexpr size_t MAXIMUM_URL_QUERY_FORMS = 3;
 static constexpr i32 HISTORY_DATABASE_BUSY_TIMEOUT_MS = 250;
 
 static constexpr u32 HISTORY_SCHEMA_BASELINE_VERSION = 1u;
@@ -34,18 +36,9 @@ static constexpr u32 HISTORY_SCHEMA_OMNIBOX_ENGAGEMENTS_VERSION = 3u;
 static constexpr u32 HISTORY_SCHEMA_FAVICON_STORE_VERSION = 4u;
 static constexpr u32 HISTORY_SCHEMA_ROOT_FAVICON_VERSION = 5u;
 
-static Optional<StringView> url_without_scheme(StringView url)
-{
-    auto scheme_separator = url.find("://"sv);
-    if (!scheme_separator.has_value())
-        return {};
-
-    return url.substring_view(*scheme_separator + 3);
-}
-
 static StringView autocomplete_searchable_url(StringView url)
 {
-    auto stripped_url = url_without_scheme(url).value_or(url);
+    auto stripped_url = address_text_without_scheme(url);
     if (stripped_url.starts_with("www."sv, CaseSensitivity::CaseInsensitive))
         stripped_url = stripped_url.substring_view(4);
 
@@ -54,7 +47,7 @@ static StringView autocomplete_searchable_url(StringView url)
 
 static StringView autocomplete_url_query(StringView query)
 {
-    auto stripped_query = url_without_scheme(query).value_or(query);
+    auto stripped_query = address_text_without_scheme(query);
     if (stripped_query.starts_with("www."sv, CaseSensitivity::CaseInsensitive))
         stripped_query = stripped_query.substring_view(4);
 
@@ -79,14 +72,12 @@ static StringView autocomplete_url_contains_query(StringView query)
     return query;
 }
 
-static bool matches_query(HistoryEntry const& entry, StringView title_query, StringView url_query)
+static bool matches_query(HistoryEntry const& entry, StringView title_query, ReadonlySpan<String> url_prefix_queries, ReadonlySpan<String> url_contains_queries)
 {
     auto searchable_url = autocomplete_searchable_url(entry.url.bytes_as_string_view());
-    if (!url_query.is_empty() && searchable_url.starts_with(url_query, CaseSensitivity::CaseInsensitive))
+    if (any_of(url_prefix_queries, [&](auto const& query) { return searchable_url.starts_with(query, CaseSensitivity::CaseInsensitive); }))
         return true;
-
-    auto url_contains_query = autocomplete_url_contains_query(url_query);
-    if (!url_contains_query.is_empty() && searchable_url.contains(url_contains_query, CaseSensitivity::CaseInsensitive))
+    if (any_of(url_contains_queries, [&](auto const& query) { return searchable_url.contains(query, CaseSensitivity::CaseInsensitive); }))
         return true;
 
     return !title_query.is_empty()
@@ -94,28 +85,36 @@ static bool matches_query(HistoryEntry const& entry, StringView title_query, Str
         && entry.title->contains(title_query, CaseSensitivity::CaseInsensitive);
 }
 
-static u8 match_rank(HistoryEntry const& entry, StringView title_query, StringView url_query)
+static u8 match_rank(HistoryEntry const& entry, StringView title_query, ReadonlySpan<String> url_prefix_queries)
 {
     auto searchable_url = autocomplete_searchable_url(entry.url.bytes_as_string_view());
 
-    if (!url_query.is_empty()) {
-        if (searchable_url.equals_ignoring_ascii_case(url_query))
-            return 0;
-        if (searchable_url.starts_with(url_query, CaseSensitivity::CaseInsensitive))
-            return 1;
+    Optional<u8> url_rank;
+    for (auto const& url_query : url_prefix_queries) {
+        if (!searchable_url.starts_with(url_query, CaseSensitivity::CaseInsensitive))
+            continue;
+        auto suffix = searchable_url.substring_view(url_query.bytes_as_string_view().length());
+        u8 rank = 2;
+        if (suffix.is_empty() || suffix == "/"sv)
+            rank = 0;
+        else if (suffix.starts_with('/') || suffix.starts_with(':'))
+            rank = 1;
+        url_rank = min(url_rank.value_or(rank), rank);
     }
+    if (url_rank.has_value())
+        return *url_rank;
 
     if (!title_query.is_empty() && entry.title.has_value() && entry.title->starts_with_bytes(title_query, CaseSensitivity::CaseInsensitive))
-        return 2;
+        return 3;
 
-    return 3;
+    return 4;
 }
 
-static void sort_matching_entries(Vector<HistoryEntry const*>& matches, StringView title_query, StringView url_query)
+static void sort_matching_entries(Vector<HistoryEntry const*>& matches, StringView title_query, ReadonlySpan<String> url_prefix_queries)
 {
     quick_sort(matches, [&](auto const* left, auto const* right) {
-        auto left_rank = match_rank(*left, title_query, url_query);
-        auto right_rank = match_rank(*right, title_query, url_query);
+        auto left_rank = match_rank(*left, title_query, url_prefix_queries);
+        auto right_rank = match_rank(*right, title_query, url_prefix_queries);
         if (left_rank != right_rank)
             return left_rank < right_rank;
 
@@ -262,8 +261,9 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
     )#"sv));
     statements.update_title = TRY(database.prepare_statement(R"#(
         UPDATE History
-        SET title = ?
-        WHERE url = ?;
+        SET title = ?1
+        WHERE url = ?2 AND title IS NOT ?1
+        RETURNING 1;
     )#"sv));
     statements.update_favicon = TRY(database.prepare_statement(R"#(
         UPDATE History
@@ -284,8 +284,8 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
             h.score_updated_at,
             COALESCE(h.favicon_root_site, '')
         FROM History AS h
-        LEFT JOIN Favicons AS f ON f.hash = h.favicon_hash
-        WHERE h.url = ?;
+        LEFT JOIN Favicons AS f ON ?2 AND f.hash = h.favicon_hash
+        WHERE h.url = ?1;
     )#"sv));
     statements.get_root_favicon = TRY(database.prepare_statement(R"#(
         SELECT f.png_data
@@ -332,10 +332,20 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                 decayed_direct_score,
                 score_updated_at,
                 CASE
-                    WHEN ?1 != '' AND LOWER(searchable_url) = LOWER(?1) THEN 0
-                    WHEN ?1 != '' AND LOWER(searchable_url) LIKE LOWER(?1) || '%' THEN 1
-                    WHEN ?3 != '' AND LOWER(title) LIKE LOWER(?3) || '%' THEN 2
-                    ELSE 3
+                    WHEN (?1 != '' AND LOWER(searchable_url) IN (LOWER(?1), LOWER(?1) || '/'))
+                        OR (?5 != '' AND LOWER(searchable_url) IN (LOWER(?5), LOWER(?5) || '/'))
+                        OR (?6 != '' AND LOWER(searchable_url) IN (LOWER(?6), LOWER(?6) || '/')) THEN 0
+                    WHEN (?1 != '' AND (INSTR(LOWER(searchable_url), LOWER(?1) || '/') = 1
+                            OR INSTR(LOWER(searchable_url), LOWER(?1) || ':') = 1))
+                        OR (?5 != '' AND (INSTR(LOWER(searchable_url), LOWER(?5) || '/') = 1
+                            OR INSTR(LOWER(searchable_url), LOWER(?5) || ':') = 1))
+                        OR (?6 != '' AND (INSTR(LOWER(searchable_url), LOWER(?6) || '/') = 1
+                            OR INSTR(LOWER(searchable_url), LOWER(?6) || ':') = 1)) THEN 1
+                    WHEN (?1 != '' AND SUBSTR(LOWER(searchable_url), 1, LENGTH(?1)) = LOWER(?1))
+                        OR (?5 != '' AND SUBSTR(LOWER(searchable_url), 1, LENGTH(?5)) = LOWER(?5))
+                        OR (?6 != '' AND SUBSTR(LOWER(searchable_url), 1, LENGTH(?6)) = LOWER(?6)) THEN 2
+                    WHEN ?3 != '' AND LOWER(title) LIKE LOWER(?3) || '%' THEN 3
+                    ELSE 4
                 END AS match_rank
             FROM (
                 SELECT
@@ -368,8 +378,12 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                 FROM History
                 WHERE url LIKE 'http://%' OR url LIKE 'https://%' OR url LIKE 'file:%'
             )
-            WHERE ((?1 != '' AND LOWER(searchable_url) LIKE LOWER(?1) || '%')
+            WHERE ((?1 != '' AND SUBSTR(LOWER(searchable_url), 1, LENGTH(?1)) = LOWER(?1))
+                OR (?5 != '' AND SUBSTR(LOWER(searchable_url), 1, LENGTH(?5)) = LOWER(?5))
+                OR (?6 != '' AND SUBSTR(LOWER(searchable_url), 1, LENGTH(?6)) = LOWER(?6))
                 OR (?2 != '' AND INSTR(LOWER(searchable_url), LOWER(?2)) > 0)
+                OR (?7 != '' AND INSTR(LOWER(searchable_url), LOWER(?7)) > 0)
+                OR (?8 != '' AND INSTR(LOWER(searchable_url), LOWER(?8)) > 0)
                 OR (?3 != '' AND INSTR(LOWER(title), LOWER(?3)) > 0))
             ORDER BY
                 match_rank,
@@ -463,12 +477,19 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
         LEFT JOIN Favicons AS f ON ?7 AND f.hash = h.favicon_hash
         ORDER BY h.last_visited_time DESC, h.url ASC;
     )#"sv));
+    constexpr auto most_visited_pages = R"#(
+        SELECT url FROM History
+        WHERE visit_count > 0 AND direct_visit_count >= 0 AND (url LIKE 'http://%' OR url LIKE 'https://%')
+        ORDER BY visit_count DESC, last_visited_time DESC, url ASC
+    )#"sv;
+    statements.most_visited_candidates = TRY(database.prepare_statement(TRY(String::formatted("{} LIMIT ?;", most_visited_pages))));
+    statements.most_visited_pages = TRY(database.prepare_statement(most_visited_pages));
     statements.referenced_favicon_hashes = TRY(database.prepare_statement(R"#(
         SELECT DISTINCT favicon_hash
         FROM History
         WHERE favicon_hash IS NOT NULL;
     )#"sv));
-    statements.delete_entry = TRY(database.prepare_statement("DELETE FROM History WHERE url = ?;"sv));
+    statements.delete_entry = TRY(database.prepare_statement("DELETE FROM History WHERE url = ? RETURNING 1;"sv));
     statements.delete_entries_accessed_since = TRY(database.prepare_statement("DELETE FROM History WHERE last_visited_time >= ?;"sv));
     statements.all_urls = TRY(database.prepare_statement("SELECT url FROM History;"sv));
     statements.upsert_omnibox_engagement = TRY(database.prepare_statement(R"#(
@@ -564,7 +585,7 @@ static double score_after_event(double score, UnixDateTime score_updated_at, Uni
     return score + AK::pow(0.5, event_age);
 }
 
-static HistoryEntry entry_after_visit(Optional<HistoryEntry> existing_entry, String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
+static HistoryStore::RecordedVisit entry_after_visit(Optional<HistoryEntry> existing_entry, String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
 {
     auto entry = existing_entry.value_or(HistoryEntry {
         .url = url,
@@ -576,8 +597,11 @@ static HistoryEntry entry_after_visit(Optional<HistoryEntry> existing_entry, Str
         .score_updated_at = {},
     });
 
-    if (title.has_value() && !title->is_empty())
+    bool title_changed = false;
+    if (title.has_value() && !title->is_empty()) {
+        title_changed = existing_entry.has_value() && entry.title != title;
         entry.title = title;
+    }
     VERIFY(entry.visit_count != NumericLimits<i64>::max());
     ++entry.visit_count;
     entry.last_visited_time = max(entry.last_visited_time, visited_at);
@@ -596,17 +620,17 @@ static HistoryEntry entry_after_visit(Optional<HistoryEntry> existing_entry, Str
         entry.score_updated_at = max(entry.score_updated_at, visited_at);
     }
 
-    return entry;
+    return { move(entry), title_changed };
 }
 
-void HistoryStore::record_visit(URL::URL const& url, Optional<String> title, UnixDateTime visited_at, HistoryVisitTransition transition)
+HistoryStore::RecordedVisit HistoryStore::record_visit(URL::URL const& url, Optional<String> title, UnixDateTime visited_at, HistoryVisitTransition transition)
 {
     if (m_is_disabled)
-        return;
+        return {};
 
     auto normalized_url = normalize_url_for_history(url);
     if (!normalized_url.has_value())
-        return;
+        return {};
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Recording visit in {} store: url='{}' title='{}' visited_at={}",
         m_storage->name(),
@@ -614,29 +638,31 @@ void HistoryStore::record_visit(URL::URL const& url, Optional<String> title, Uni
         title.has_value() ? title->bytes_as_string_view() : "<none>"sv,
         visited_at.seconds_since_epoch());
 
-    m_storage->record_visit(*normalized_url, title, visited_at, transition);
+    return m_storage->record_visit(*normalized_url, title, visited_at, transition);
 }
 
-void HistoryStore::update_title(URL::URL const& url, String const& title)
+Optional<String> HistoryStore::update_title(URL::URL const& url, String const& title)
 {
     if (m_is_disabled)
-        return;
+        return {};
 
     if (title.is_empty()) {
         dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Ignoring empty history title update for {}", url);
-        return;
+        return {};
     }
 
     auto normalized_url = normalize_url_for_history(url);
     if (!normalized_url.has_value())
-        return;
+        return {};
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Updating history title in {} store: url='{}' title='{}'",
         m_storage->name(),
         *normalized_url,
         title);
 
-    m_storage->update_title(*normalized_url, title);
+    if (!m_storage->update_title(*normalized_url, title))
+        return {};
+    return normalized_url;
 }
 
 void HistoryStore::update_favicon(URL::URL const& url, String const& favicon_hash, bool is_root_favicon)
@@ -697,7 +723,23 @@ Vector<HistoryEntry> HistoryStore::autocomplete_entries(StringView query, size_t
     auto title_query = autocomplete_title_query(trimmed_query);
     auto url_query = autocomplete_url_query(trimmed_query);
 
-    auto entries = m_storage->autocomplete_entries(title_query, url_query, limit);
+    auto matches_within_urls = !autocomplete_url_contains_query(url_query).is_empty();
+
+    auto hostname = !trimmed_query.is_ascii() ? single_label_hostname(trimmed_query) : Optional<String> {};
+    if (hostname.has_value())
+        url_query = *hostname;
+
+    Vector<String, MAXIMUM_URL_QUERY_FORMS> url_queries;
+    auto add_url_query = [&](StringView query) {
+        if (!query.is_empty() && !any_of(url_queries, [&](auto const& url_query) { return url_query == query; }))
+            url_queries.append(MUST(String::from_utf8(query)));
+    };
+    add_url_query(url_query);
+    for (auto const& serialized_form : serialized_forms_of_address_text(trimmed_query))
+        add_url_query(autocomplete_url_query(serialized_form));
+
+    auto url_contains_queries = matches_within_urls ? url_queries.span() : ReadonlySpan<String> {};
+    auto entries = m_storage->autocomplete_entries(title_query, url_queries, url_contains_queries, limit);
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] {} history autocomplete suggestions for '{}' (title_query='{}', url_query='{}', limit={}): {}",
         m_storage->name(),
@@ -710,10 +752,64 @@ Vector<HistoryEntry> HistoryStore::autocomplete_entries(StringView query, size_t
     return entries;
 }
 
-Vector<HistoryEntry> HistoryStore::list_entries(StringView query, size_t offset, size_t limit, HistoryListRange const& range)
+// Group the two schemes and different ports of a host together. Subdomains can be
+// different sites, so keep them distinct (apart from the conventional www prefix).
+struct HistoryStore::MostVisitedPages {
+    bool accepts(String const& url)
+    {
+        auto parsed = URL::Parser::basic_parse(url);
+        if (!parsed.has_value() || !parsed->scheme().is_one_of("http"sv, "https"sv) || parsed->includes_credentials())
+            return false;
+        if (!one_per_domain)
+            return true;
+        auto host = parsed->serialized_host();
+        if (host.starts_with("www."sv))
+            host = host.substring_view(4);
+        return hosts.set(MUST(String::from_utf8(host))) == HashSetResult::InsertedNewEntry;
+    }
+
+    void append(HistoryEntry entry)
+    {
+        if (entry.favicon_png.has_value()) {
+            if (!with_favicons || entry.favicon_png->size() > remaining_favicon_bytes)
+                entry.favicon_png.clear();
+            else
+                remaining_favicon_bytes -= entry.favicon_png->size();
+        }
+        entries.append(move(entry));
+    }
+
+    size_t limit;
+    bool one_per_domain;
+    bool with_favicons;
+    size_t remaining_favicon_bytes { 4 * MiB };
+    HashTable<String> hosts {};
+    Vector<HistoryEntry> entries {};
+};
+
+ErrorOr<Vector<HistoryEntry>> HistoryStore::most_visited_pages(size_t limit, bool one_per_domain, bool with_favicons)
 {
     if (m_is_disabled || limit == 0)
+        return Vector<HistoryEntry> {};
+    MostVisitedPages pages { .limit = limit, .one_per_domain = one_per_domain, .with_favicons = with_favicons };
+    TRY(m_storage->find_most_visited_pages(pages));
+    return move(pages.entries);
+}
+
+Vector<HistoryEntry> HistoryStore::list_entries(StringView query, size_t offset, size_t limit, HistoryListRange const& range)
+{
+    auto entries = try_list_entries(query, offset, limit, range);
+    if (entries.is_error()) {
+        dbgln("Failed to list history entries: {}", entries.error());
         return {};
+    }
+    return entries.release_value();
+}
+
+ErrorOr<Vector<HistoryEntry>> HistoryStore::try_list_entries(StringView query, size_t offset, size_t limit, HistoryListRange const& range)
+{
+    if (m_is_disabled || limit == 0)
+        return Vector<HistoryEntry> {};
 
     auto title_query = query.trim_whitespace();
     auto url_query = autocomplete_url_query(title_query);
@@ -727,7 +823,7 @@ Vector<HistoryEntry> HistoryStore::list_entries(StringView query, size_t offset,
         url_query = {};
     }
 
-    auto entries = m_storage->list_entries(title_query, url_query, offset, limit, range, words);
+    auto entries = TRY(m_storage->list_entries(title_query, url_query, offset, limit, range, words));
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] {} history page entries for '{}' (title_query='{}', url_query='{}', offset={}, limit={}): {}",
         m_storage->name(),
@@ -763,17 +859,17 @@ Vector<StoredOmniboxEngagement> HistoryStore::omnibox_engagements(StringView inp
         limit);
 }
 
-void HistoryStore::remove_entry_for_url(URL::URL const& url, RemoveHistoryEntryEngagements remove_engagements)
+HistoryStore::Removal HistoryStore::remove_entry_for_url(URL::URL const& url, RemoveHistoryEntryEngagements remove_engagements)
 {
     if (m_is_disabled)
-        return;
+        return Removal::Missing;
 
     auto normalized_url = normalize_url_for_history(url);
     if (!normalized_url.has_value())
-        return;
+        return Removal::Missing;
 
     dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Removing history entry for '{}'", *normalized_url);
-    m_storage->remove_entry_for_url(*normalized_url, remove_engagements);
+    return m_storage->remove_entry_for_url(*normalized_url, remove_engagements);
 }
 
 static Optional<String> site_key_for_history_entry(URL::URL const& url)
@@ -835,21 +931,24 @@ void HistoryStore::remove_entries_accessed_since(UnixDateTime since)
     m_storage->remove_entries_accessed_since(since);
 }
 
-void HistoryStore::TransientStorage::record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
+HistoryStore::RecordedVisit HistoryStore::TransientStorage::record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
 {
     Optional<HistoryEntry> existing_entry;
     if (auto entry = m_entries.get(url); entry.has_value())
         existing_entry = *entry;
-    m_entries.set(url, entry_after_visit(move(existing_entry), url, title, visited_at, transition));
+    auto visit = entry_after_visit(move(existing_entry), url, title, visited_at, transition);
+    m_entries.set(url, *visit.entry);
+    return visit;
 }
 
-void HistoryStore::TransientStorage::update_title(String const& url, String const& title)
+bool HistoryStore::TransientStorage::update_title(String const& url, String const& title)
 {
     auto entry = m_entries.find(url);
-    if (entry == m_entries.end())
-        return;
+    if (entry == m_entries.end() || entry->value.title == title)
+        return false;
 
-    entry->value.title = move(title);
+    entry->value.title = title;
+    return true;
 }
 
 void HistoryStore::TransientStorage::update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site)
@@ -925,16 +1024,16 @@ Optional<ByteBuffer> HistoryStore::TransientStorage::favicon_for_urls_starting_w
     return last_visited->favicon_png;
 }
 
-Vector<HistoryEntry> HistoryStore::TransientStorage::autocomplete_entries(StringView title_query, StringView url_query, size_t limit)
+Vector<HistoryEntry> HistoryStore::TransientStorage::autocomplete_entries(StringView title_query, ReadonlySpan<String> url_prefix_queries, ReadonlySpan<String> url_contains_queries, size_t limit)
 {
     Vector<HistoryEntry const*> matches;
 
     for (auto const& entry : m_entries) {
-        if (matches_query(entry.value, title_query, url_query))
+        if (matches_query(entry.value, title_query, url_prefix_queries, url_contains_queries))
             matches.append(&entry.value);
     }
 
-    sort_matching_entries(matches, title_query, url_query);
+    sort_matching_entries(matches, title_query, url_prefix_queries);
 
     Vector<HistoryEntry> entries;
     entries.ensure_capacity(min(limit, matches.size()));
@@ -968,7 +1067,7 @@ static void sort_entries_for_history_page(Vector<HistoryEntry const*>& matches)
     });
 }
 
-Vector<HistoryEntry> HistoryStore::TransientStorage::list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit, HistoryListRange const& range, ReadonlySpan<String> words)
+ErrorOr<Vector<HistoryEntry>> HistoryStore::TransientStorage::list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit, HistoryListRange const& range, ReadonlySpan<String> words)
 {
     Vector<HistoryEntry const*> matches;
 
@@ -1001,6 +1100,30 @@ Vector<HistoryEntry> HistoryStore::TransientStorage::list_entries(StringView tit
     }
 
     return entries;
+}
+
+ErrorOr<void> HistoryStore::TransientStorage::find_most_visited_pages(MostVisitedPages& pages)
+{
+    Vector<HistoryEntry const*> candidates;
+    for (auto const& entry : m_entries) {
+        if (entry.value.visit_count > 0)
+            candidates.append(&entry.value);
+    }
+    quick_sort(candidates, [](auto const* left, auto const* right) {
+        if (left->visit_count != right->visit_count)
+            return left->visit_count > right->visit_count;
+        if (left->last_visited_time != right->last_visited_time)
+            return left->last_visited_time > right->last_visited_time;
+        return left->url < right->url;
+    });
+
+    for (auto const* entry : candidates) {
+        if (pages.accepts(entry->url))
+            pages.append(*entry);
+        if (pages.entries.size() == pages.limit)
+            break;
+    }
+    return {};
 }
 
 void HistoryStore::TransientStorage::record_omnibox_engagement(OmniboxEngagement const& engagement, UnixDateTime used_at)
@@ -1065,11 +1188,11 @@ Vector<StoredOmniboxEngagement> HistoryStore::TransientStorage::omnibox_engageme
     return results;
 }
 
-void HistoryStore::TransientStorage::remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements remove_engagements)
+HistoryStore::Removal HistoryStore::TransientStorage::remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements remove_engagements)
 {
-    m_entries.remove(url);
+    auto result = m_entries.remove(url) ? Removal::Removed : Removal::Missing;
     if (remove_engagements == RemoveHistoryEntryEngagements::No)
-        return;
+        return result;
     m_omnibox_engagements.remove_all_matching([&](auto const& engagement) {
         if (engagement.destination_kind != OmniboxDestinationKind::URL)
             return false;
@@ -1077,6 +1200,7 @@ void HistoryStore::TransientStorage::remove_entry_for_url(String const& url, Rem
         return destination == url
             || (destination.bytes_as_string_view().starts_with(url) && destination.bytes_as_string_view()[url.bytes_as_string_view().length()] == '#');
     });
+    return result;
 }
 
 Vector<String> HistoryStore::TransientStorage::remove_entries_for_same_site(StringView site_key)
@@ -1116,9 +1240,16 @@ HistoryStore::PersistedStorage::PersistedStorage(Database::Database& database, S
 
 HistoryStore::PersistedStorage::~PersistedStorage() = default;
 
-void HistoryStore::PersistedStorage::record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
+HistoryStore::RecordedVisit HistoryStore::PersistedStorage::record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
 {
-    auto entry = entry_after_visit(entry_for_url(url), url, title, visited_at, transition);
+    auto previous_entry = read_entry(url, true);
+    if (previous_entry.is_error()) {
+        warn_of_store_write_failure("history"sv, s_has_warned_of_write_failure, previous_entry.release_error());
+        return {};
+    }
+
+    auto visit = entry_after_visit(previous_entry.release_value(), url, title, visited_at, transition);
+    auto const& entry = *visit.entry;
     auto result = m_database->try_execute_statement(
         m_statements.upsert_entry,
         {},
@@ -1133,11 +1264,23 @@ void HistoryStore::PersistedStorage::record_visit(String const& url, Optional<St
         entry.decayed_direct_score,
         entry.score_updated_at);
     warn_of_store_write_failure("history"sv, s_has_warned_of_write_failure, result);
+    if (result.is_error())
+        return {};
+    return visit;
 }
 
-void HistoryStore::PersistedStorage::update_title(String const& url, String const& title)
+bool HistoryStore::PersistedStorage::update_title(String const& url, String const& title)
 {
-    warn_of_store_write_failure("history"sv, s_has_warned_of_write_failure, m_database->try_execute_statement(m_statements.update_title, {}, title, url));
+    bool changed = false;
+    auto result = m_database->try_execute_statement(
+        m_statements.update_title,
+        [&](auto) -> ErrorOr<void> {
+            changed = true;
+            return {};
+        },
+        title, url);
+    warn_of_store_write_failure("history"sv, s_has_warned_of_write_failure, result);
+    return !result.is_error() && changed;
 }
 
 void HistoryStore::PersistedStorage::update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site)
@@ -1188,9 +1331,17 @@ Optional<ByteBuffer> HistoryStore::PersistedStorage::favicon_for_urls_starting_w
 
 Optional<HistoryEntry> HistoryStore::PersistedStorage::entry_for_url(String const& url)
 {
+    auto entry = read_entry(url, true);
+    if (entry.is_error())
+        return {};
+    return entry.release_value();
+}
+
+ErrorOr<Optional<HistoryEntry>> HistoryStore::PersistedStorage::read_entry(String const& url, bool with_favicon)
+{
     Optional<HistoryEntry> entry;
 
-    m_database->execute_statement(
+    TRY(m_database->try_execute_statement(
         m_statements.get_entry,
         [&](auto statement_id) -> ErrorOr<void> {
             auto title = m_database->result_column<String>(statement_id, 0);
@@ -1217,18 +1368,18 @@ Optional<HistoryEntry> HistoryStore::PersistedStorage::entry_for_url(String cons
             };
             return {};
         },
-        url);
-
+        url, with_favicon));
     return entry;
 }
 
-Vector<HistoryEntry> HistoryStore::PersistedStorage::autocomplete_entries(StringView title_query, StringView url_query, size_t limit)
+Vector<HistoryEntry> HistoryStore::PersistedStorage::autocomplete_entries(StringView title_query, ReadonlySpan<String> url_prefix_queries, ReadonlySpan<String> url_contains_queries, size_t limit)
 {
     Vector<HistoryEntry> entries;
     entries.ensure_capacity(min(limit, DEFAULT_AUTOCOMPLETE_SUGGESTION_LIMIT));
-    auto url_query_string = MUST(String::from_utf8(url_query));
     auto title_query_string = MUST(String::from_utf8(title_query));
-    auto url_contains_query_string = MUST(String::from_utf8(autocomplete_url_contains_query(url_query)));
+    auto query_at = [](ReadonlySpan<String> queries, size_t index) {
+        return index < queries.size() ? queries[index] : String {};
+    };
 
     auto outcome = m_database->execute_interruptible_statement(
         m_statements.search_entries,
@@ -1257,10 +1408,14 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::autocomplete_entries(String
             });
             return {};
         },
-        url_query_string,
-        url_contains_query_string,
+        query_at(url_prefix_queries, 0),
+        query_at(url_contains_queries, 0),
         title_query_string,
-        static_cast<i64>(limit));
+        static_cast<i64>(limit),
+        query_at(url_prefix_queries, 1),
+        query_at(url_prefix_queries, 2),
+        query_at(url_contains_queries, 1),
+        query_at(url_contains_queries, 2));
 
     if (outcome == Database::Database::StatementExecutionOutcome::Interrupted)
         entries.clear();
@@ -1268,7 +1423,7 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::autocomplete_entries(String
     return entries;
 }
 
-Vector<HistoryEntry> HistoryStore::PersistedStorage::list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit, HistoryListRange const& range, ReadonlySpan<String> words)
+ErrorOr<Vector<HistoryEntry>> HistoryStore::PersistedStorage::list_entries(StringView title_query, StringView url_query, size_t offset, size_t limit, HistoryListRange const& range, ReadonlySpan<String> words)
 {
     Vector<HistoryEntry> entries;
     JsonArray words_json;
@@ -1277,8 +1432,8 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::list_entries(StringView tit
     auto title_query_string = MUST(String::from_utf8(title_query));
     auto url_query_string = MUST(String::from_utf8(url_query));
 
-    // NB: The omnibox thread interrupts a search of extensions for a query of the user, which gets no entries.
-    auto outcome = m_database->execute_interruptible_statement(
+    // AutocompleteService retries an extension search interrupted by a user query.
+    TRY(m_database->try_execute_statement(
         m_statements.list_entries,
         [&](auto statement_id) -> ErrorOr<void> {
             auto title = m_database->result_column<String>(statement_id, 1);
@@ -1312,11 +1467,48 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::list_entries(StringView tit
         range.visited_since,
         range.visited_until,
         range.with_favicons,
-        words_json.serialized());
-    if (outcome == Database::Database::StatementExecutionOutcome::Interrupted)
-        entries.clear();
+        words_json.serialized()));
 
     return entries;
+}
+
+ErrorOr<void> HistoryStore::PersistedStorage::find_most_visited_pages(MostVisitedPages& pages)
+{
+    // A small LIMIT lets SQLite keep just the highest-ranked candidates in the common case.
+    // If too many of them share a host, scan one ordered result instead of sorting the
+    // history again for each successive batch.
+    Vector<String> urls;
+    size_t examined = 0;
+    auto scan = [&](Database::StatementID statement, auto... arguments) {
+        return m_database->try_execute_statement(
+            statement,
+            [&](auto statement_id) -> ErrorOr<void> {
+                ++examined;
+                if (urls.size() < pages.limit) {
+                    auto url = m_database->result_column<String>(statement_id, 0);
+                    if (pages.accepts(url))
+                        urls.append(move(url));
+                }
+                return {};
+            },
+            arguments...);
+    };
+
+    auto candidate_limit = pages.limit * 2;
+    TRY(scan(m_statements.most_visited_candidates, static_cast<i64>(candidate_limit)));
+    if (examined == candidate_limit && urls.size() < pages.limit) {
+        // The history can change between statements. Start over with the new ranking.
+        urls.clear();
+        pages.hosts.clear();
+        TRY(scan(m_statements.most_visited_pages));
+    }
+
+    for (auto const& url : urls) {
+        auto entry = TRY(read_entry(url, pages.with_favicons && pages.remaining_favicon_bytes > 0));
+        if (entry.has_value())
+            pages.append(entry.release_value());
+    }
+    return {};
 }
 
 Vector<String> HistoryStore::PersistedStorage::referenced_favicon_hashes()
@@ -1381,11 +1573,23 @@ Vector<StoredOmniboxEngagement> HistoryStore::PersistedStorage::omnibox_engageme
     return results;
 }
 
-void HistoryStore::PersistedStorage::remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements remove_engagements)
+HistoryStore::Removal HistoryStore::PersistedStorage::remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements remove_engagements)
 {
-    warn_of_store_delete_failure("history"sv, m_database->try_execute_statement(m_statements.delete_entry, {}, url));
-    if (remove_engagements == RemoveHistoryEntryEngagements::Yes)
-        warn_of_store_delete_failure("history"sv, m_database->try_execute_statement(m_statements.delete_omnibox_engagements_for_url, {}, url));
+    auto removal = Removal::Missing;
+    auto result = m_database->transaction([&]() -> ErrorOr<void> {
+        TRY(m_database->try_execute_statement(
+            m_statements.delete_entry,
+            [&](auto) -> ErrorOr<void> {
+                removal = Removal::Removed;
+                return {};
+            },
+            url));
+        if (remove_engagements == RemoveHistoryEntryEngagements::Yes)
+            TRY(m_database->try_execute_statement(m_statements.delete_omnibox_engagements_for_url, {}, url));
+        return {};
+    });
+    warn_of_store_delete_failure("history"sv, result);
+    return result.is_error() ? Removal::Failed : removal;
 }
 
 Vector<String> HistoryStore::PersistedStorage::remove_entries_for_same_site(StringView site_key)

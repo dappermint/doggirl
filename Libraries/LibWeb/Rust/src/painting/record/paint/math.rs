@@ -12,7 +12,6 @@ use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::{DisplayListGlyph, FontResourceId};
 use crate::painting::display_list::recorder::GlyphRunForRecording;
 use crate::painting::force_dark::ForceDarkRole;
-use crate::painting::paintable_geometry;
 use crate::painting::record::PaintRecorder;
 use libgfx_rust::{Color, FloatPoint, GlyphRunOrientation};
 
@@ -54,13 +53,17 @@ pub(crate) fn paint_foreground<O: Observer>(
             .resolve(style.current_color()),
     );
     let paint_order = style.inherited_svg().paint_order;
-    let content_box = paintable_geometry::absolute_rect(recorder.source, paintable);
+    let content_box = recorder.content_box_rect(paintable);
     let converter = recorder.converter;
     for rule in &data.rules {
         let rect = rule.translated_by(content_box.location());
+        let mut device_rect = converter.rounded_device_rect(rect);
+        if rect.height > Default::default() {
+            device_rect.height = device_rect.height.max(1);
+        }
         recorder
             .recorder
-            .fill_rect(converter.rounded_device_rect(rect), color, ForceDarkRole::Foreground);
+            .fill_rect(device_rect, color, ForceDarkRole::Foreground);
     }
     let scale = recorder.inputs.device_pixels_per_css_pixel;
     let origin = FloatPoint {
@@ -70,7 +73,7 @@ pub(crate) fn paint_foreground<O: Observer>(
     for run in &data.glyph_runs {
         let font_id = recorder.register_font(&run.font);
         // NB: Display list glyphs are positioned by the top of the font's ascent rather than by their baseline.
-        let ascent = run.font.facts().ascent;
+        let ascent = run.font.facts().metrics.ascent;
         let ink_rect = converter.enclosing_device_rect(run.ink_bounds.translated_by(content_box.location()));
         for operation in paint_order {
             let (color, width) = match operation {
@@ -83,6 +86,7 @@ pub(crate) fn paint_foreground<O: Observer>(
                 GlyphRunForRecording {
                     font_smoothing,
                     font_id: FontResourceId(font_id),
+                    horizontal_scale: 1.0,
                     glyphs: run.glyphs.iter().map(|glyph| DisplayListGlyph {
                         position: FloatPoint {
                             x: glyph.x,

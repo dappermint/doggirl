@@ -8,18 +8,20 @@
 
 use core::cell::Cell;
 
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
+use super::object_memory::ObjectKind;
 use super::state::ContextState;
 use super::web_gl_object::WebGLObject;
 use super::web_gl_shader::WebGLShader;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WebGLProgram {
     object: WebGLObject,
-    pub(crate) attached_vertex_shader: Cell<Option<Ref<WebGLShader>>>,
-    pub(crate) attached_fragment_shader: Cell<Option<Ref<WebGLShader>>>,
+    pub(crate) attached_vertex_shader: RecordedCell<Option<Ref<WebGLShader>>>,
+    pub(crate) attached_fragment_shader: RecordedCell<Option<Ref<WebGLShader>>>,
     /// How many times the program has been linked. A link assigns the program's uniforms their locations anew, so a
     /// location from before the last one names nothing in it.
     #[gc(untraced)]
@@ -33,20 +35,28 @@ impl Wrappable for WebGLProgram {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
     }
-}
 
-impl Inherits<WebGLObject> for WebGLProgram {
-    fn parent(&self) -> &WebGLObject {
-        &self.object
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.object.finalize(ObjectKind::Program);
+        // NB: GL detaches the shaders of a deleted program, and the page may have deleted them before.
+        for attached_shader in [&object.attached_vertex_shader, &object.attached_fragment_shader] {
+            if let Some(shader) = attached_shader.get() {
+                shader.finalize_attachment();
+            }
+        }
     }
 }
+
+inherits!(WebGLProgram, WebGLObject, object);
 
 impl WebGLProgram {
     pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> {
         allocate(vm, |_| Self {
             object: WebGLObject::new(context, handle),
-            attached_vertex_shader: Cell::new(None),
-            attached_fragment_shader: Cell::new(None),
+            attached_vertex_shader: RecordedCell::new(None),
+            attached_fragment_shader: RecordedCell::new(None),
             link_count: Cell::new(0),
             flush_with_last_link: Cell::new(0),
         })

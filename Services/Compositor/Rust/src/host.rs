@@ -7,66 +7,39 @@
 //! What the scroll and input logic of the contexts asks of the process around it. None of these calls comes back into
 //! that logic before it returns.
 
-use crate::cpp_object::{CppObject, FfiCppObject};
+use crate::core::web_content_connection::WebContentConnection;
 use crate::overlays::{OverlayLabel, OverlayLabelShaper};
+use crate::raster_host::NativeHandle;
+use crate::resources::Resources;
+use ak::Utf16FlyString;
 use ak::time::Duration;
-use libcompositing_rust::scrolling::CompositorContextId;
+use libcompositing_rust::display_list::commands::CompositorContextId;
+use libcompositing_rust::ipc_types::compositor_control_server::messages::SetFontService;
+use libcompositing_rust::ipc_types::compositor_web_content_client::messages::PaintContextsForScreenshot;
+use libcompositing_rust::ipc_types::{
+    compositor_presentation_client, compositor_presentation_server, compositor_web_content_client, render_clock_client,
+    render_clock_server,
+};
+use libcore_rust::anonymous_buffer::into_raw_shared_memory_handle;
 use libgfx_rust::IntRect;
-use libipc_rust::cpp_connection::RawAttachment;
+use libgfx_rust::face::FfiFaceStyle;
+use libgfx_rust::font::{FontFacts, FontHandle};
+use libgfx_rust::font_database::FontDatabase;
+use libipc_rust::CallId;
+use libipc_rust::hosted_connection::HostedConnection;
+use libipc_rust::transport_handle_ffi::{FfiTransportHandle, with_transport_handle_for_cpp};
 use libipc_rust::wire::EndpointMessage;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
+
+/// How long a screenshot waits for a client to paint. One whose script never yields keeps its connection open without
+/// answering.
+const SCREENSHOT_PAINTING_LIMIT: Duration = Duration::from_seconds(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WebContentClientId(pub u64);
-
-/// One reference to the C++ wake object, handed over by the host.
-#[repr(C)]
-pub struct FfiClientWorkQueueHost {
-    wake: FfiCppObject,
-    wake_client: unsafe extern "C" fn(*mut c_void, u64),
-    stack_preparation_completed: unsafe extern "C" fn(*mut c_void, u64, u64),
-    worker_started: extern "C" fn(),
-}
-
-pub struct ClientWorkQueueHost {
-    wake: CppObject,
-    wake_client: unsafe extern "C" fn(*mut c_void, u64),
-    stack_preparation_completed: unsafe extern "C" fn(*mut c_void, u64, u64),
-    pub(crate) worker_started: extern "C" fn(),
-}
-
-// SAFETY: The object is atomically reference counted and its drop can release a reference on any thread.
-unsafe impl Send for ClientWorkQueueHost {}
-// SAFETY: Both callbacks schedule through a thread-safe weak event loop reference. Only the scheduled callbacks
-// read the event-loop state, on its own thread.
-unsafe impl Sync for ClientWorkQueueHost {}
-
-impl ClientWorkQueueHost {
-    /// # Safety
-    ///
-    /// The caller relinquishes a reference to a live, thread-safe wake object with its callbacks.
-    pub unsafe fn new(ffi: FfiClientWorkQueueHost) -> Self {
-        Self {
-            // SAFETY: The wake object and the callbacks come from the host, which relinquishes one reference.
-            wake: unsafe { CppObject::adopt(ffi.wake) }.expect("a compositor work queue has a wake object"),
-            wake_client: ffi.wake_client,
-            stack_preparation_completed: ffi.stack_preparation_completed,
-            worker_started: ffi.worker_started,
-        }
-    }
-
-    pub fn wake_client(&self, client: WebContentClientId) {
-        // SAFETY: The host holds a reference to the wake object, and the callback is thread-safe.
-        unsafe { (self.wake_client)(self.wake.as_ptr(), client.0) };
-    }
-
-    pub fn stack_preparation_completed(&self, client: WebContentClientId, context: CompositorContextId) {
-        // SAFETY: The host holds a reference to the wake object, and the callback is thread-safe.
-        unsafe { (self.stack_preparation_completed)(self.wake.as_ptr(), client.0, context.0) };
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PresentationId(pub u64);
@@ -79,14 +52,14 @@ pub enum ContextTimer {
     CaretBlink,
     BackingStoreShrink,
     SurplusStoreRetirement,
-    HiddenStoreRetirement,
-    HiddenLastStoreRetirement,
-    HiddenTileDrop,
+    HiddenSurfaceRelease,
+    HiddenPurgeableTileDrop,
     SpareTileEviction,
     TileRasterScratchSurfaceRelease,
     RasterScaleOfZoomSettles,
     PointerRest,
     CheckOfScrollersInUse,
+    CheckOfTransformsInMotion,
 }
 
 /// A timer of the compositor, which fires once after the delay it is set to, until it is set again.
@@ -100,6 +73,17 @@ pub enum Timer {
     /// Has the remote layer show nothing where the context it was given to show has not presented a frame yet.
     RemoteLayerAwaitsFrame(u64),
     CanvasesComeToRest,
+    CanvasFrameIsDueForCapture,
+    UnpaintedVideoSinksAreDueForUpdate,
+    /// A still image is decoded that waited to be, or lets go of its pixels.
+    StillImagesAreDue,
+    /// An animated image moves on to another frame, or has other frames decoded.
+    AnimatedImagesAreDue,
+    ScreenshotsMayBeReady,
+    /// A screenshot goes ahead without what it waited for.
+    ScreenshotWaitedLongEnough,
+    /// A screenshot goes ahead with the frames that a client last handed over, as the client does not answer the call.
+    ClientPaintedLongEnough(WebContentClientId, CallId),
 }
 
 // The host knows a timer by a number of its own, which stays the same for as long as the timer exists.
@@ -160,13 +144,11 @@ pub struct DisplayTickResult {
 /// A label of an overlay as the host shaped it, lent for the call it is handed to.
 #[repr(C)]
 pub struct FfiOverlayLabel<'a> {
-    pub font_id: u64,
     pub glyph_ids: ak::Span<'a, u32>,
     pub glyph_x_positions: ak::Span<'a, f32>,
     pub width: f32,
     pub ascent: f32,
     pub descent: f32,
-    pub font_ascent: f32,
 }
 
 /// The entry points of the host and the object they are called on: `Compositor::RustFFI::FfiCompositorCoreHost`.
@@ -174,26 +156,23 @@ pub struct FfiOverlayLabel<'a> {
 #[derive(Clone, Copy)]
 pub struct FfiCompositorCoreHost {
     pub host: *mut c_void,
-    pub post_message_to_web_content:
-        unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
-    pub post_message_to_render_clock_of_web_content:
-        unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
-    pub post_message_to_presentation:
-        unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
+    /// Called on each worker thread that prepares the messages of clients, as it starts.
+    pub worker_started: extern "C" fn(),
+    /// Makes what the host draws the canvases of a client with.
+    pub create_canvas_host: unsafe extern "C" fn(*mut c_void, u64),
+    pub destroy_canvas_host: unsafe extern "C" fn(*mut c_void, u64),
+    /// Arguments: the end of the channel to the font service, and its catalog, whose size and generation follow.
+    pub set_font_service: unsafe extern "C" fn(*mut c_void, FfiTransportHandle, NativeHandle, u64, u64),
     /// Arguments: the number of the timer, and the delay in nanoseconds. Setting a timer again replaces its delay, and
     /// a timer that fires calls `compositor_core_timer_fired` with its number.
     pub set_timer: unsafe extern "C" fn(*mut c_void, u64, i64),
     pub cancel_timer: unsafe extern "C" fn(*mut c_void, u64),
     /// The timer is not set again, so the host forgets it.
     pub destroy_timer: unsafe extern "C" fn(*mut c_void, u64),
-    /// Arguments: the context, whether a font family is given, the font family, the font size in points, the device
-    /// pixel ratio, the text, and what receives the shaped label, which is not called where no font draws the label.
+    /// Arguments: the font, the device pixel ratio, the text, and what receives the shaped label, which is not called
+    /// where the rasterizer does not draw the font.
     pub shape_overlay_label: unsafe extern "C" fn(
-        *mut c_void,
-        u64,
-        bool,
-        ak::Span<'_, u8>,
-        f32,
+        *const FontFacts<'_>,
         f64,
         ak::Span<'_, u8>,
         *mut c_void,
@@ -201,59 +180,173 @@ pub struct FfiCompositorCoreHost {
     ),
 }
 
-type PostEncodedMessage = unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>);
-
 pub struct Host {
     ffi: FfiCompositorCoreHost,
+    resources: Rc<Resources>,
     display_tick_requests: RefCell<Vec<CompositorContextId>>,
     timer_numbers: RefCell<TimerNumbers>,
+    system_sans_serif_family: OnceCell<Utf16FlyString>,
+    web_contents: RefCell<HashMap<WebContentClientId, Rc<WebContentConnection>>>,
+    render_clocks: RefCell<HashMap<WebContentClientId, Rc<RenderClockConnection>>>,
+    /// What was posted to clients without a connection, encoded.
+    #[cfg(test)]
+    pub(crate) unsent_to_web_content: RefCell<Vec<Vec<u8>>>,
+    presentations: RefCell<HashMap<PresentationId, Rc<PresentationConnection>>>,
 }
+
+/// The end of the render clock channel of a WebContent process, which delivers display ticks to the render clock thread of the
+/// process without passing through its main thread.
+type RenderClockConnection = HostedConnection<render_clock_server::Endpoint, render_clock_client::Endpoint>;
+
+/// Carries the frames of the contexts bound to a presentation, the release of their buffers and the input to them.
+type PresentationConnection =
+    HostedConnection<compositor_presentation_server::Endpoint, compositor_presentation_client::Endpoint>;
 
 impl Host {
     /// # Safety
     ///
     /// `ffi.host` must outlive the `Host`, and none of its entry points may call back into the core.
-    pub unsafe fn new(ffi: FfiCompositorCoreHost) -> Self {
+    pub unsafe fn new(ffi: FfiCompositorCoreHost, resources: Rc<Resources>) -> Self {
         Self {
             ffi,
+            resources,
             display_tick_requests: RefCell::new(Vec::new()),
             timer_numbers: RefCell::default(),
+            system_sans_serif_family: OnceCell::new(),
+            web_contents: RefCell::default(),
+            render_clocks: RefCell::default(),
+            #[cfg(test)]
+            unsent_to_web_content: RefCell::default(),
+            presentations: RefCell::default(),
         }
     }
 
-    fn post<M: EndpointMessage>(&self, post_encoded_message: PostEncodedMessage, receiver_id: u64, message: M) {
-        let (bytes, attachments) = message
-            .encode_message()
-            .expect("a message of the compositor fits an IPC message");
-        let raw_attachments: Vec<RawAttachment> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
-        // SAFETY: The host outlives this, copies the bytes and takes every attachment over.
-        unsafe {
-            post_encoded_message(
-                self.ffi.host,
-                receiver_id,
-                ak::Span::new(&bytes),
-                ak::Span::new(&raw_attachments),
-            );
+    pub fn worker_started(&self) -> extern "C" fn() {
+        self.ffi.worker_started
+    }
+
+    pub fn add_web_content(&self, client_id: WebContentClientId, connection: Rc<WebContentConnection>) {
+        self.web_contents.borrow_mut().insert(client_id, connection);
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.create_canvas_host)(self.ffi.host, client_id.0) };
+    }
+
+    /// Closes the connections to the client.
+    pub fn forget_web_content(&self, client_id: WebContentClientId) {
+        self.web_contents.borrow_mut().remove(&client_id);
+        self.render_clocks.borrow_mut().remove(&client_id);
+        // SAFETY: The host outlives this.
+        unsafe { (self.ffi.destroy_canvas_host)(self.ffi.host, client_id.0) };
+    }
+
+    fn web_content(&self, client_id: WebContentClientId) -> Option<Rc<WebContentConnection>> {
+        self.web_contents.borrow().get(&client_id).cloned()
+    }
+
+    /// Nothing may borrow the core meanwhile, which handling a message uses.
+    pub fn take_messages_of_web_content(&self, client_id: WebContentClientId) {
+        if let Some(web_content) = self.web_content(client_id) {
+            web_content.take_arrived();
         }
     }
 
     /// A message for a client that is gone is dropped.
-    pub fn post_to_web_content<M: EndpointMessage>(&self, client_id: WebContentClientId, message: M) {
-        self.post(self.ffi.post_message_to_web_content, client_id.0, message);
+    pub fn post_to_web_content<M: EndpointMessage<Endpoint = compositor_web_content_client::Endpoint>>(
+        &self,
+        client_id: WebContentClientId,
+        message: M,
+    ) {
+        let web_contents = self.web_contents.borrow();
+        let Some(web_content) = web_contents.get(&client_id) else {
+            #[cfg(test)]
+            self.unsent_to_web_content
+                .borrow_mut()
+                .push(message.encode_message().unwrap().0);
+            return;
+        };
+        web_content.post(message);
+    }
+
+    /// Drops `kept_until_painted` once the client has handed over the frames of the contexts, or no longer will.
+    pub fn paint_contexts_for_screenshot<T: 'static>(
+        &self,
+        client_id: WebContentClientId,
+        context_ids: Vec<CompositorContextId>,
+        kept_until_painted: Rc<T>,
+    ) {
+        let Some(web_content) = self.web_content(client_id) else {
+            return;
+        };
+        let call = web_content
+            .connection()
+            .call_local(PaintContextsForScreenshot { context_ids }, move |_| {
+                drop(kept_until_painted);
+            });
+        if let Ok(call) = call {
+            self.schedule(
+                Timer::ClientPaintedLongEnough(client_id, call),
+                SCREENSHOT_PAINTING_LIMIT,
+            );
+        }
+    }
+
+    pub fn client_painted_long_enough(&self, client_id: WebContentClientId, call: CallId) {
+        self.destroy_timers(|&timer| timer == Timer::ClientPaintedLongEnough(client_id, call));
+        if let Some(web_content) = self.web_content(client_id) {
+            web_content.connection().cancel_call(call);
+        }
+    }
+
+    pub fn set_render_clock_of_web_content(
+        &self,
+        client_id: WebContentClientId,
+        connection: Rc<RenderClockConnection>,
+    ) {
+        self.render_clocks.borrow_mut().insert(client_id, connection);
+    }
+
+    pub fn set_font_service(&self, message: SetFontService) {
+        #[cfg(unix)]
+        let catalog = message.catalog.0;
+        #[cfg(windows)]
+        let catalog = std::fs::File::from(message.catalog.0).into();
+        let catalog = into_raw_shared_memory_handle(catalog);
+        with_transport_handle_for_cpp(message.end.into(), |end| {
+            // SAFETY: The host outlives this, and takes both handles over.
+            unsafe {
+                (self.ffi.set_font_service)(self.ffi.host, end, catalog, message.catalog_size, message.generation);
+            }
+        });
     }
 
     /// A client without a render clock channel hears nothing.
-    pub fn post_to_render_clock_of_web_content<M: EndpointMessage>(&self, client_id: WebContentClientId, message: M) {
-        self.post(
-            self.ffi.post_message_to_render_clock_of_web_content,
-            client_id.0,
-            message,
-        );
+    pub fn post_to_render_clock_of_web_content<M: EndpointMessage<Endpoint = render_clock_client::Endpoint>>(
+        &self,
+        client_id: WebContentClientId,
+        message: M,
+    ) {
+        if let Some(render_clock) = self.render_clocks.borrow().get(&client_id) {
+            render_clock.post(message);
+        }
     }
 
     /// A message for a presentation that is gone is dropped.
-    pub fn post_to_presentation<M: EndpointMessage>(&self, presentation_id: PresentationId, message: M) {
-        self.post(self.ffi.post_message_to_presentation, presentation_id.0, message);
+    pub fn post_to_presentation<M: EndpointMessage<Endpoint = compositor_presentation_client::Endpoint>>(
+        &self,
+        presentation_id: PresentationId,
+        message: M,
+    ) {
+        if let Some(presentation) = self.presentations.borrow().get(&presentation_id) {
+            presentation.post(message);
+        }
+    }
+
+    pub fn add_presentation(&self, presentation_id: PresentationId, connection: Rc<PresentationConnection>) {
+        self.presentations.borrow_mut().insert(presentation_id, connection);
+    }
+
+    pub fn forget_presentation(&self, presentation_id: PresentationId) {
+        self.presentations.borrow_mut().remove(&presentation_id);
     }
 
     /// Display ticks reach a context whose scroll and input logic says it needs animation frames, while it is visible.
@@ -333,6 +426,29 @@ impl Host {
         self.timer_numbers.borrow().timer_of_number.get(&number).copied()
     }
 
+    fn font_of_overlay_labels(&self, family: Option<&str>, point_size: f32) -> Option<FontHandle> {
+        const STYLE: FfiFaceStyle = FfiFaceStyle {
+            weight: 400,
+            width: 5,
+            slope: 0,
+        };
+        let database = FontDatabase::of_process();
+        let font = |family: &Utf16FlyString| database.font(family, STYLE, point_size);
+        family
+            .and_then(|family| font(&Utf16FlyString::from_utf8(family)))
+            .or_else(|| {
+                if self.system_sans_serif_family.get().is_none() {
+                    let sans_serif = Utf16FlyString::from_utf8("sans-serif");
+                    let family = database
+                        .provider
+                        .resolve_family(&sans_serif, STYLE.weight, STYLE.slope)?;
+                    self.system_sans_serif_family.get_or_init(|| family);
+                }
+                font(self.system_sans_serif_family.get()?)
+            })
+            .or_else(|| font(&Utf16FlyString::from_utf8("SerenitySans")))
+    }
+
     pub fn overlay_label_shaper(&self, context_id: CompositorContextId) -> ContextOverlayLabelShaper<'_> {
         ContextOverlayLabelShaper { host: self, context_id }
     }
@@ -353,32 +469,41 @@ impl OverlayLabelShaper for ContextOverlayLabelShaper<'_> {
     ) -> Option<OverlayLabel> {
         unsafe extern "C" fn receive(receiver: *mut c_void, label: *const FfiOverlayLabel<'_>) {
             // SAFETY: The receiver is the label below, and the host lends the shaped label for the call.
-            let (receiver, label) = unsafe { (&mut *receiver.cast::<Option<OverlayLabel>>(), &*label) };
-            *receiver = Some(OverlayLabel {
-                font_id: label.font_id,
+            let (receiver, label) = unsafe { (&mut *receiver.cast::<ShapedLabel>(), &*label) };
+            let ShapedLabel { font, shaped } = receiver;
+            *shaped = Some(OverlayLabel {
+                font_id: font.id().0,
                 glyph_ids: label.glyph_ids.as_slice().to_vec(),
                 glyph_x_positions: label.glyph_x_positions.as_slice().to_vec(),
                 width: label.width,
                 ascent: label.ascent,
                 descent: label.descent,
-                font_ascent: label.font_ascent,
+                font_ascent: font.facts().metrics.ascent,
             });
         }
-        let mut label: Option<OverlayLabel> = None;
-        // SAFETY: The host outlives this, shapes synchronously and never calls back into the core.
+        struct ShapedLabel {
+            font: FontHandle,
+            shaped: Option<OverlayLabel>,
+        }
+        let mut label = ShapedLabel {
+            font: self.host.font_of_overlay_labels(font_family, font_size_in_points)?,
+            shaped: None,
+        };
+        let font = label.font.as_raw().cast();
+        // SAFETY: The host shapes synchronously, and never calls back into the core.
         unsafe {
             (self.host.ffi.shape_overlay_label)(
-                self.host.ffi.host,
-                self.context_id.0,
-                font_family.is_some(),
-                ak::Span::new(font_family.unwrap_or_default().as_bytes()),
-                font_size_in_points,
+                font,
                 device_pixel_ratio,
                 ak::Span::new(text.as_bytes()),
                 (&raw mut label).cast(),
                 receive,
             );
         }
-        label
+        let shaped = label.shaped?;
+        self.host
+            .resources
+            .add_overlay_font(self.context_id, label.font)
+            .then_some(shaped)
     }
 }

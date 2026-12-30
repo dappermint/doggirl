@@ -8,10 +8,17 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigationParams.h>
+#include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
+#include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 
@@ -21,10 +28,19 @@ extern "C" {
 // Called by Bindings/Rust/src/html/navigation_params.rs.
 LocalNavigable* web_html_navigation_params_navigable(NavigationParams const&);
 Fetch::Infrastructure::ResponseView* web_html_navigation_params_response(NavigationParams const&);
+void web_html_navigation_params_set_up_a_window_environment_settings_object(NavigationParams const&, GC::Cell* realm_execution_context);
+void web_html_navigation_params_set_active_service_worker(NavigationParams const&, EnvironmentSettingsObject&);
 
 // Called by Bindings/Rust/src/html/navigable.rs.
-DOM::Document* web_html_navigable_container_document(LocalNavigable const&);
-bool web_html_navigable_is_top_level_traversable(LocalNavigable const&);
+bool web_html_navigable_container_name_is(Navigable const&, FlatPtr name);
+void web_html_navigable_set_target_name(LocalNavigable&, FlatPtr name);
+void web_html_remote_navigable_request_set_opener(RemoteNavigable&, Navigable const& opener);
+void web_html_navigable_set_closing(LocalNavigable&, bool);
+bool web_html_navigable_is_script_closable(LocalNavigable&);
+void web_html_navigable_definitely_close(LocalNavigable&);
+void web_html_navigable_stop_loading(LocalNavigable&);
+void web_html_navigable_report_opener_browsing_context(LocalNavigable&);
+void web_html_navigable_viewport_rect(LocalNavigable const&, CSSPixelRect&);
 }
 
 GC_DEFINE_ALLOCATOR(NavigationParams);
@@ -36,7 +52,6 @@ void NavigationParams::visit_edges(Visitor& visitor)
     visitor.visit(response);
     visitor.visit(commit_early_hints);
     visitor.visit(window_to_reuse);
-    visitor.visit(reserved_environment_target_browsing_context);
     visitor.visit(browsing_context);
 }
 
@@ -57,14 +72,72 @@ Fetch::Infrastructure::ResponseView* web_html_navigation_params_response(Navigat
     return navigation_params.response.ptr();
 }
 
-DOM::Document* web_html_navigable_container_document(LocalNavigable const& navigable)
+void web_html_navigation_params_set_up_a_window_environment_settings_object(NavigationParams const& navigation_params, GC::Cell* realm_execution_context)
 {
-    return navigable.container_document().ptr();
+    auto const& initialization = navigation_params.initialization;
+    auto const& new_window = initialization.window.get<NewWindow>();
+    WindowEnvironmentSettingsObject::setup(
+        navigation_params.browsing_context->page(),
+        initialization.creation_url,
+        *realm_execution_context,
+        new_window.top_level_creation_url,
+        new_window.top_level_origin,
+        new_window.agent_cluster_id,
+        new_window.cross_origin_isolation_mode,
+        initialization.environment_id);
 }
 
-bool web_html_navigable_is_top_level_traversable(LocalNavigable const& navigable)
+void web_html_navigation_params_set_active_service_worker(NavigationParams const& navigation_params, EnvironmentSettingsObject& settings_object)
 {
-    return navigable.is_top_level_traversable();
+    settings_object.active_service_worker = navigation_params.initialization.active_service_worker;
+}
+
+bool web_html_navigable_container_name_is(Navigable const& navigable, FlatPtr raw_name)
+{
+    auto container_name = navigable.container_name();
+    return container_name.has_value() && container_name->raw_identity() == raw_name;
+}
+
+void web_html_remote_navigable_request_set_opener(RemoteNavigable& navigable, Navigable const& opener)
+{
+    navigable.page().client().request_set_opener_of_remote_navigable(navigable, opener);
+}
+
+void web_html_navigable_set_target_name(LocalNavigable& navigable, FlatPtr raw_name)
+{
+    auto name = Utf16String::from_raw(raw_name);
+    navigable.active_session_history_entry()->document_state()->set_navigable_target_name(name);
+    navigable.page().client().page_did_set_navigable_target_name(navigable.id(), navigable.active_document()->id(), name);
+}
+
+void web_html_navigable_set_closing(LocalNavigable& navigable, bool is_closing)
+{
+    navigable.set_closing(is_closing);
+}
+
+bool web_html_navigable_is_script_closable(LocalNavigable& navigable)
+{
+    return navigable.is_script_closable();
+}
+
+void web_html_navigable_definitely_close(LocalNavigable& navigable)
+{
+    as<LocalTraversableNavigable>(navigable).definitely_close_top_level_traversable();
+}
+
+void web_html_navigable_stop_loading(LocalNavigable& navigable)
+{
+    navigable.stop_loading();
+}
+
+void web_html_navigable_report_opener_browsing_context(LocalNavigable& navigable)
+{
+    navigable.report_opener_browsing_context();
+}
+
+void web_html_navigable_viewport_rect(LocalNavigable const& navigable, CSSPixelRect& viewport_rect)
+{
+    viewport_rect = navigable.viewport_rect();
 }
 
 bool stop_body_delivery(RefPtr<Fetch::Engine::NetworkTransportHandle> const& network_transport)

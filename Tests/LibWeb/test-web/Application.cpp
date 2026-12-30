@@ -18,7 +18,6 @@
 #include <LibDatabase/Database.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGamepad/SDLGamepadSource.h>
-#include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -72,6 +71,7 @@ void Application::create_platform_arguments(Core::ArgsParser& args_parser)
     args_parser.add_option(test_dry_run, "List the tests that would be run, without running them", "dry-run");
     args_parser.add_option(rebaseline, "Rebaseline any executed layout or text tests", "rebaseline");
     args_parser.add_option(shuffle, "Shuffle the order of tests before running them", "shuffle", 's');
+    args_parser.add_option(run_extension_tests, "Run only the WebExtension tests", "run-extension-tests");
     args_parser.add_option(run_ui_process_session_history_tests, "Run tests that require UI-process session history seeding",
         "run-ui-process-session-history-tests");
     args_parser.add_option(verify_style, "Enable all style engine verification modes", "verify-style");
@@ -105,6 +105,10 @@ void Application::create_platform_options(WebView::BrowserOptions& browser_optio
     }
     browser_options.headless_mode = WebView::HeadlessMode::Test;
     browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
+
+    // Never send a cookie without a SameSite attribute on a cross-site POST. Otherwise, it's sent while it's recent, so a
+    // test's result depends on how long the test runs.
+    browser_options.lax_allowing_unsafe_cookies = HTTP::Cookie::LaxAllowingUnsafe::No;
 
     request_server_options.http_disk_cache_mode = WebView::HTTPDiskCacheMode::Testing;
 
@@ -143,11 +147,11 @@ void Application::create_platform_options(WebView::BrowserOptions& browser_optio
     }
 }
 
-ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
+ErrorOr<ByteString> Application::default_download_directory() const
 {
     if (!downloads_directory.has_value())
         return Error::from_errno(ECANCELED);
-    return LexicalPath::join(*downloads_directory, Web::sanitize_suggested_download_filename(file));
+    return *downloads_directory;
 }
 
 NonnullOwnPtr<WebView::NotificationBackend> Application::create_notification_backend()
@@ -190,6 +194,7 @@ ErrorOr<void> Application::load_test_extensions()
         TestExtension { "packed.xpi"sv, "packed@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000002"sv },
         TestExtension { "outside-popup"sv, "outside-popup@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000003"sv },
         TestExtension { "manifest-v3"sv, "manifest-v3@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000004"sv },
+        TestExtension { "native-messaging"sv, "native-messaging@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000005"sv },
     };
 
     for (auto const& test_extension : test_extensions) {
@@ -215,6 +220,11 @@ ErrorOr<void> Application::load_test_extensions()
 
 Optional<ByteString> Application::test_extension_directory(StringView name) const
 {
+    if (!run_extension_tests) {
+        outln("test-web: internals.loadTestExtension() requires --run-extension-tests and a test in WebExtensions/");
+        return {};
+    }
+
     // NB: A test names the extension, so only a plain name is taken, which names a directory in Extensions.
     if (name.is_empty() || !all_of(name, [](char c) { return is_ascii_lower_alpha(c) || is_ascii_digit(c) || c == '-'; }))
         return {};
@@ -222,6 +232,16 @@ Optional<ByteString> Application::test_extension_directory(StringView name) cons
     if (!FileSystem::is_directory(path))
         return {};
     return path;
+}
+
+Vector<ByteString> Application::native_messaging_host_directories() const
+{
+    if (!native_messaging_host_directory.has_value())
+        return {};
+    return {
+        LexicalPath::join(*native_messaging_host_directory, "first"sv).string(),
+        LexicalPath::join(*native_messaging_host_directory, "second"sv).string(),
+    };
 }
 
 ErrorOr<void> Application::wait_for_test_extensions(Function<bool()> const& should_stop)

@@ -4,103 +4,58 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::number_format::to_intl_mathematical_value;
 use crate::runtime::intl::plural_rules::{PluralRules, resolve_plural, resolve_plural_range};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::unicode::number_format as unicode;
 
-/// 17.3 Properties of the Intl.PluralRules Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-pluralrules-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct PluralRulesPrototype {
-    base: Object,
-}
-
-define_object_class!(PluralRulesPrototype, extends: [Object], methods: {
-    initialize: PluralRulesPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 17.3 Properties of the Intl.PluralRules Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-pluralrules-prototype-object
+define_prototype!(PluralRulesPrototype);
 
 fn typed_this_plural_rules(vm: &Vm) -> ThrowCompletionOr<Gc<PluralRules>> {
     typed_this_object::<PluralRules>(vm, "Intl.PluralRules")
 }
 
 impl PluralRulesPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PluralRulesPrototype> {
-        realm.create_prototype_object(vm, |_| PluralRulesPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 17.3.5 Intl.PluralRules.prototype [ %Symbol.toStringTag% ], https://tc39.es/ecma402/#sec-intl.pluralrules.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Intl.PluralRules")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Intl.PluralRules");
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.resolvedOptions,
-            raw_native!(PluralRulesPrototype::resolved_options),
-            0,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.select,
-            raw_native!(PluralRulesPrototype::select),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.selectRange,
-            raw_native!(PluralRulesPrototype::select_range),
-            2,
-            attr,
-            None,
+            &[
+                (
+                    &names.resolvedOptions,
+                    raw_native!(PluralRulesPrototype::resolved_options),
+                    0,
+                ),
+                (&names.select, raw_native!(PluralRulesPrototype::select), 1),
+                (&names.selectRange, raw_native!(PluralRulesPrototype::select_range), 2),
+            ],
         );
     }
 
     // 17.3.2 Intl.PluralRules.prototype.resolvedOptions ( ), https://tc39.es/ecma402/#sec-intl.pluralrules.prototype.resolvedoptions
     fn resolved_options(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = vm.current_realm().expect("a built-in function runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 1. Let pr be the this value.
         // 2. Perform ? RequireInternalSlot(pr, [[InitializedPluralRules]]).
@@ -115,10 +70,7 @@ impl PluralRulesPrototype {
 
         let plural_category_values = MarkedVec::new(vm);
         for category in available_categories {
-            plural_category_values.push(Value::from_string(PrimitiveString::create_from_utf8(
-                vm,
-                unicode::plural_category_to_string(category),
-            )));
+            plural_category_values.push(Value::from_utf8(vm, unicode::plural_category_to_string(category)));
         }
         let plural_categories = Array::create_from_list(vm, realm, &plural_category_values);
 
@@ -130,59 +82,56 @@ impl PluralRulesPrototype {
         //         i. Let v be the value of pr's internal slot whose name is the Internal Slot value of the current row.
         //     d. If v is not undefined, then
         //         i. Perform ! CreateDataPropertyOrThrow(options, p, v).
-        let create = |property: &PropertyKey, value: Value| {
+        let create_data_property = |property: &PropertyKey, value: Value| {
             options.create_data_property_or_throw(vm, property, value).must();
         };
-        let string = |string: &str| Value::from_string(PrimitiveString::create_from_utf8(vm, string));
+        let string = |string: &str| Value::from_utf8(vm, string);
 
-        create(
-            &names.locale,
-            Value::from_string(PrimitiveString::create(vm, plural_rules.locale())),
-        );
-        create(&names.type_, string(plural_rules.type_string()));
-        create(&names.notation, string(plural_rules.notation_string()));
+        create_data_property(&names.locale, Value::from_utf16_string(vm, plural_rules.locale()));
+        create_data_property(&names.type_, string(plural_rules.type_string()));
+        create_data_property(&names.notation, string(plural_rules.notation_string()));
         if plural_rules.has_compact_display() {
-            create(&names.compactDisplay, string(plural_rules.compact_display_string()));
+            create_data_property(&names.compactDisplay, string(plural_rules.compact_display_string()));
         }
-        create(
+        create_data_property(
             &names.minimumIntegerDigits,
             Value::from_i32(plural_rules.min_integer_digits()),
         );
         if plural_rules.has_min_fraction_digits() {
-            create(
+            create_data_property(
                 &names.minimumFractionDigits,
                 Value::from_i32(plural_rules.min_fraction_digits()),
             );
         }
         if plural_rules.has_max_fraction_digits() {
-            create(
+            create_data_property(
                 &names.maximumFractionDigits,
                 Value::from_i32(plural_rules.max_fraction_digits()),
             );
         }
         if plural_rules.has_min_significant_digits() {
-            create(
+            create_data_property(
                 &names.minimumSignificantDigits,
                 Value::from_i32(plural_rules.min_significant_digits()),
             );
         }
         if plural_rules.has_max_significant_digits() {
-            create(
+            create_data_property(
                 &names.maximumSignificantDigits,
                 Value::from_i32(plural_rules.max_significant_digits()),
             );
         }
-        create(&names.pluralCategories, Value::from_object(plural_categories));
-        create(
+        create_data_property(&names.pluralCategories, Value::from_object(plural_categories));
+        create_data_property(
             &names.roundingIncrement,
             Value::from_i32(plural_rules.rounding_increment()),
         );
-        create(&names.roundingMode, string(plural_rules.rounding_mode_string()));
-        create(
+        create_data_property(&names.roundingMode, string(plural_rules.rounding_mode_string()));
+        create_data_property(
             &names.roundingPriority,
             string(plural_rules.computed_rounding_priority_string()),
         );
-        create(
+        create_data_property(
             &names.trailingZeroDisplay,
             string(plural_rules.trailing_zero_display_string()),
         );
@@ -204,10 +153,7 @@ impl PluralRulesPrototype {
 
         // 4. Return ! ResolvePlural(pr, n).[[PluralCategory]].
         let plurality = resolve_plural(&plural_rules, &number);
-        Ok(Value::from_string(PrimitiveString::create_from_utf8(
-            vm,
-            unicode::plural_category_to_string(plurality),
-        )))
+        Ok(Value::from_utf8(vm, unicode::plural_category_to_string(plurality)))
     }
 
     // 17.3.4 Intl.PluralRules.prototype.selectRange ( start, end ), https://tc39.es/ecma402/#sec-intl.pluralrules.prototype.selectrange
@@ -235,9 +181,6 @@ impl PluralRulesPrototype {
 
         // 6. Return ? ResolvePluralRange(pr, x, y).
         let plurality = resolve_plural_range(vm, &plural_rules, &x, &y)?;
-        Ok(Value::from_string(PrimitiveString::create_from_utf8(
-            vm,
-            unicode::plural_category_to_string(plurality),
-        )))
+        Ok(Value::from_utf8(vm, unicode::plural_category_to_string(plurality)))
     }
 }

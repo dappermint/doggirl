@@ -34,20 +34,12 @@ namespace Parser {
 extern "C" {
 // Defined in Rust/src/html/the_end.rs.
 void rust_html_the_end_schedule_progress_check(DOM::Document&);
-void rust_html_the_end_cancel(DOM::Document&);
-// NB: Can run script.
-void rust_html_update_the_current_document_readiness(DOM::Document&, DocumentReadyState);
-
-// Defined in Rust/src/html/parser.rs.
-HTMLParser* rust_html_active_parser(DOM::Document const&);
 }
 
 }
 
 extern "C" {
-void web_html_parser_did_run(DOM::Document&);
-void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool parsing_fragment, bool has_disabled_attribute);
-void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
+void web_html_parser_did_create_media_element(HTMLMediaElement&);
 }
 
 // An HTML parser, which Rust/src/html/parser.rs lays out and allocates.
@@ -55,7 +47,7 @@ class WEB_API HTMLParser final : public GC::ForeignCell {
 public:
     static GC::Ref<HTMLParser> create_with_uncertain_encoding(DOM::Document&, ReadonlyBytes input);
     static GC::Ref<HTMLParser> create_from_byte_string(DOM::Document&, StringView input, ParserScriptingMode, StringView encoding, EncodingConfidence = EncodingConfidence::Certain);
-    static GC::Ref<HTMLParser> create_for_decoded_string(DOM::Document&, Utf16View input, ParserScriptingMode, Utf16View encoding);
+    static GC::Ref<HTMLParser> create_for_decoded_string(DOM::Document&, Utf16String const& input, ParserScriptingMode, Utf16View encoding);
 
     void run();
     void run_and_record_source();
@@ -78,9 +70,7 @@ public:
     // Parses a document from markup whose content is in the subset of in-body markup that the fragment fast path takes
     // without a parser, then runs "the end". Returns false without changing anything when the markup is not in that
     // subset.
-    static bool try_parse_document_fast(DOM::Document&, Utf16View);
-
-    bool streaming_body_is_exhausted() const;
+    static bool try_parse_document_fast(DOM::Document&, Utf16String const&);
 
     void set_allow_declarative_shadow_roots(AllowDeclarativeShadowRoots);
 
@@ -99,19 +89,8 @@ public:
     bool stopped() const;
 
     void schedule_resume_check();
-
-private:
-    friend void web_html_parser_did_run(DOM::Document&);
-    friend void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool, bool);
-    friend void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
-
-    // The badge that the functions above that set up the C++ state of nodes for the parser show.
-    static Badge<HTMLParser> badge() { return {}; }
 };
 
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
-// Also exposes the numeric value before layout clamping when parsing succeeds.
-RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View, double& unclamped_value);
 Optional<Color> parse_legacy_color_value(Utf16View);
 
 }

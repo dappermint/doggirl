@@ -1,0 +1,6 @@
+inline: exposed
+contents: exposed
+inline-block: not exposed
+block: not exposed
+row: exposed
+cell: not exposed

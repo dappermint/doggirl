@@ -13,6 +13,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibTextCodec/Decoder.h>
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/URL.h>
@@ -84,7 +85,7 @@ size_t autocomplete_preliminary_limit(size_t max_suggestions)
 
 String autocomplete_suggestion_display_text(AutocompleteSuggestion const& suggestion)
 {
-    if (suggestion.source == AutocompleteSuggestionSource::Search)
+    if (suggestion.source == AutocompleteSuggestionSource::Search || suggestion.source == AutocompleteSuggestionSource::Extension)
         return suggestion.text;
     // NB: Choosing a search engine leaves the query in the field, rather than the address of the settings.
     if (suggestion.source == AutocompleteSuggestionSource::ChooseSearchEngine)
@@ -163,6 +164,7 @@ Vector<AutocompleteSuggestion> web_ui_autocomplete_suggestions(StringView input)
             .is_verbatim = false,
             .can_be_automatically_selected = true,
             .can_be_inline_completed = true,
+            .extension_load_serial = {},
         });
     }
 
@@ -180,6 +182,13 @@ Vector<AutocompleteSuggestion> web_ui_autocomplete_suggestions(StringView input)
     return ByteString::formatted("[{}]", ByteString::join(", "sv, values));
 }
 
+URL::URL search_settings_url()
+{
+    auto url = URL::about_settings();
+    url.set_fragment("search"sv);
+    return url;
+}
+
 static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<SearchEngine> const& search_engine, StringView query)
 {
     if (query.is_empty())
@@ -191,7 +200,7 @@ static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<Sea
     if (!search_engine.has_value()) {
         return AutocompleteSuggestion {
             .source = AutocompleteSuggestionSource::ChooseSearchEngine,
-            .text = "about:settings#search"_string,
+            .text = search_settings_url().serialize(),
             .title = "Choose a search engine…"_string,
             .subtitle = MUST(String::formatted("to search for “{}”", query_string)),
             .favicon_png = {},
@@ -200,6 +209,7 @@ static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<Sea
             .is_verbatim = true,
             .can_be_automatically_selected = true,
             .can_be_inline_completed = false,
+            .extension_load_serial = {},
         };
     }
 
@@ -214,6 +224,7 @@ static Optional<AutocompleteSuggestion> search_for_query_suggestion(Optional<Sea
         .is_verbatim = true,
         .can_be_automatically_selected = true,
         .can_be_inline_completed = false,
+        .extension_load_serial = {},
     };
 }
 
@@ -230,6 +241,7 @@ static AutocompleteSuggestion make_literal_url_suggestion(StringView query)
         .is_verbatim = true,
         .can_be_automatically_selected = true,
         .can_be_inline_completed = false,
+        .extension_load_serial = {},
     };
 }
 
@@ -367,6 +379,7 @@ static Vector<AutocompleteSuggestion> make_remote_autocomplete_suggestions(Reado
             .is_verbatim = false,
             .can_be_automatically_selected = false,
             .can_be_inline_completed = false,
+            .extension_load_serial = {},
         });
     }
 
@@ -596,14 +609,14 @@ void Autocomplete::deliver_current_result()
     auto additional_suggestions = web_ui_autocomplete_suggestions(m_trimmed_query);
     Optional<AutocompleteSuggestion> verbatim_suggestion;
     if (additional_suggestions.is_empty() && m_external_url_handler_query_complete) {
-        if (m_external_url_has_handler) {
+        auto const& search_engine = m_host.autocomplete_settings().search_engine_settings().engine;
+        // Without a handler or a search engine, Return reports the missing handler.
+        if (m_external_url_has_handler || (m_external_url.has_value() && !search_engine.has_value())) {
             verbatim_suggestion = make_literal_url_suggestion(m_query);
-            // NB: The app that handles the address is where Return goes, so a search for text with a space, such as
-            //     "tel:+1 555 1234", must not outrank it.
-            if (auto search_suggestion = search_below_address_for_query_suggestion(m_host.autocomplete_settings().search_engine_settings().engine, m_query); search_suggestion.has_value())
+            // A search must not outrank an app address containing spaces, such as "tel:+1 555 1234".
+            if (auto search_suggestion = search_below_address_for_query_suggestion(search_engine, m_query); search_suggestion.has_value())
                 additional_suggestions.append(search_suggestion.release_value());
         } else {
-            auto const& search_engine = m_host.autocomplete_settings().search_engine_settings().engine;
             verbatim_suggestion = make_verbatim_autocomplete_suggestion(m_query, m_classified_query, search_engine);
             if (auto search_suggestion = make_search_suggestion_for_address_like_text(m_query, m_classified_query, search_engine); search_suggestion.has_value())
                 additional_suggestions.append(search_suggestion.release_value());

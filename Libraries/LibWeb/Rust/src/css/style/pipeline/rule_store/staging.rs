@@ -7,7 +7,7 @@
 //! The rule edits a transaction stages, which the rule store takes at the transaction barrier.
 
 use super::super::super::*;
-use super::RuleDeclarations;
+use super::{RuleDeclarations, ScopeSheets};
 use crate::css::declaration_block::SharedDeclarationBlock;
 
 #[derive(Clone)]
@@ -132,7 +132,7 @@ pub(in crate::css::style) struct ProgramStaging {
     rule_liveness: StagedField<RuleID, bool>,
     layer_orders: StagedField<TreeScopeID, HashMap<CascadeLayerID, u32>>,
     scopes_using_document_sheets: StagedField<TreeScopeID, bool>,
-    sheets_in_scope: StagedField<TreeScopeID, Vec<SheetID>>,
+    sheets_in_scope: StagedField<TreeScopeID, ScopeSheets>,
     sheet_rule_replacements: Column<Option<SheetRuleReplacement>>,
     /// Whether a registration made through `CSS.registerProperty()` waits for the next
     /// transaction, which says what moved of the registrations as it takes the registry in.
@@ -381,6 +381,15 @@ impl StyleEngine {
             .get_mut(sheet.0 as usize)
             && let Some(mut replacement) = slot.take()
         {
+            // The rules inserted since the last replacement leave with it.
+            let replaced: HashSet<RuleID> = replacement.rules.iter().map(|old| old.rule).collect();
+            for rule in self.current_rules_in_sheet(sheet) {
+                if !replaced.contains(&rule) {
+                    self.remove_rule(rule);
+                }
+            }
+            // Those deleted since then are gone, so no rule can take their place.
+            replacement.rules.retain(|old| self.current_rule_is_live(old.rule));
             replacement.reused = 0;
             replacement.reuse_disabled = false;
             self.host.sheet_rule_replacement = Some(replacement);
@@ -552,6 +561,13 @@ impl StyleEngine {
 
         changes.sheets = moved(staging.sheet_conditions.pairs()).collect();
         for (scope, before, after) in staging.sheets_in_scope.pairs() {
+            // OPTIMIZATION: A sheet usually arrives after all others, which leaves the start of the list as it was.
+            let same = before
+                .iter()
+                .zip(after)
+                .take_while(|(before, after)| before == after)
+                .count();
+            let (before, after) = (&before[same..], &after[same..]);
             let kept_before = before.iter().filter(|sheet| after.contains(sheet));
             let kept_after = after.iter().filter(|sheet| before.contains(sheet));
             if kept_before.ne(kept_after) {
@@ -670,17 +686,16 @@ impl StyleEngine {
     }
 
     pub(in crate::css::style) fn current_sheets_in_scope(&self, tree_scope: TreeScopeID) -> &[SheetID] {
-        self.host
-            .program_staging
-            .sheets_in_scope
-            .after(tree_scope)
-            .map_or_else(|| self.retained.rules.sheets_in_scope(tree_scope), Vec::as_slice)
+        self.host.program_staging.sheets_in_scope.after(tree_scope).map_or_else(
+            || self.retained.rules.sheets_in_scope(tree_scope),
+            ScopeSheets::as_slice,
+        )
     }
 
-    pub(in crate::css::style) fn stage_sheets_in_scope(&mut self, tree_scope: TreeScopeID, sheets: Vec<SheetID>) {
+    pub(in crate::css::style) fn stage_sheets_in_scope(&mut self, tree_scope: TreeScopeID, sheets: ScopeSheets) {
         self.host.program_staging.sheets_in_scope.stage(
             tree_scope,
-            || self.retained.rules.sheets_in_scope(tree_scope).to_vec(),
+            || ScopeSheets::from_slice(self.retained.rules.sheets_in_scope(tree_scope)),
             sheets,
         );
     }

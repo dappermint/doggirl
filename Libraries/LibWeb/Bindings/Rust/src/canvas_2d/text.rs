@@ -7,18 +7,14 @@
 //! The text of a 2D context: shaping it across the fonts of the cascade of the font of the context, laying it out
 //! as the text preparation algorithm does, and its outlines.
 
-use ak::unicode_utils;
-use ak::{Utf16String, Utf16StringUnits};
-use libgfx_rust::font::{
-    EmojiPresentation, FontHandle, FrozenFontList, code_point_ends_emoji_zwj_element,
-    code_point_extends_emoji_sequence, emoji_presentation_for_code_point,
-};
+use libgfx_rust::font::{FontHandle, FrozenFontList};
 use libgfx_rust::path::{GlyphRun, Path};
 use libgfx_rust::text_layout::{GlyphBuffer, ShapingLanguage, TextType, shape_text as shape_text_in_font};
 use libgfx_rust::{AffineTransform, FloatPoint};
 
 use super::context::multiply_transforms;
 use super::drawing_state::DrawingState;
+use crate::css::font_face::resolve_pending_face;
 use crate::html::canvas_rendering_context2d::{CanvasTextAlign, CanvasTextBaseline};
 
 /// A run of the text that one font of the cascade shapes.
@@ -29,14 +25,7 @@ pub(crate) struct ShapedRun {
     visual_index: i32,
 }
 
-/// The code point at `index` and its length in code units, a lone surrogate standing for itself.
-fn code_point_at(text: &[u16], index: usize) -> (u32, usize) {
-    let code_point = unicode_utils::code_point_at(text, index);
-    (code_point, unicode_utils::code_unit_length_for_code_point(code_point))
-}
-
-/// The text shaped from the baseline start, with a run for each part of it that one font of the cascade draws, as
-/// Gfx::shape_text() shapes it across a Gfx::FontCascadeList.
+/// The text shaped from the baseline start, with a run for each part of it that one font of the cascade draws.
 pub(crate) fn shape_text(
     fonts: &FrozenFontList,
     text: &[u16],
@@ -45,103 +34,40 @@ pub(crate) fn shape_text(
     letter_spacing: f32,
     word_spacing: f32,
 ) -> Vec<ShapedRun> {
-    const ZERO_WIDTH_JOINER: u32 = 0x200d;
-    // The presentation the code point at `index` has: Its default one, or the one a variation selector after it asks
-    // for.
-    let presentation_at = |index: usize, code_point: u32, length: usize| -> EmojiPresentation {
-        let next = (index + length < text.len()).then(|| code_point_at(text, index + length));
-        let code_point_after_next = next.and_then(|(_, next_length)| {
-            let index_after_next = index + length + next_length;
-            (index_after_next < text.len()).then(|| code_point_at(text, index_after_next).0)
-        });
-        emoji_presentation_for_code_point(
-            code_point,
-            next.map(|(next_code_point, _)| next_code_point),
-            code_point_after_next,
-        )
-    };
-
     let mut runs = Vec::new();
     if text.is_empty() {
         return runs;
     }
 
     let bidi = libweb_rust::BidiLine::resolve(text, is_rtl);
-    let mut add_run = |start: usize, end: usize, font: &FontHandle| {
-        let text_type = match &bidi {
-            Some(line) if line.is_rtl_at(start) => TextType::Rtl,
-            Some(_) => TextType::Ltr,
-            None => TextType::Common,
-        };
-        let shaped = shape_text_in_font(
-            font,
-            &text[start..end],
-            text_type,
-            0.0,
-            letter_spacing,
-            word_spacing,
-            ShapingLanguage::default(),
-        );
-        runs.push(ShapedRun {
-            font: font.clone(),
-            width: shaped.width(),
-            glyphs: shaped.into_glyphs(),
-            visual_index: bidi.as_ref().map_or(0, |line| line.visual_index(start)),
-        });
-    };
-
-    if bidi.is_none()
-        && let Some((first_font, ascii_mask)) = fonts.first_font_and_ascii_code_points_it_resolves_in_text_presentation()
-        && text.iter().all(|&cu| cu < 128 && (ascii_mask & (1u128 << cu)) != 0)
-    {
-        add_run(0, text.len(), first_font);
-    } else {
-        let (first_code_point, first_length) = code_point_at(text, 0);
-        let mut last_font = fonts
-            .live_font_for_code_point(first_code_point, presentation_at(0, first_code_point, first_length))
-            .into_owned();
-        let mut run_start = 0;
-        let mut previous_code_point = first_code_point;
-        let mut joiner_joins_emoji = false;
-        let mut index = first_length;
-        while index < text.len() {
-            let (code_point, length) = code_point_at(text, index);
-            // NB: A variation selector and a joiner go with the character they follow. And the font that draws that
-            //     character draws the rest of its sequence too, as far as it has the glyphs: What extends the sequence,
-            //     and what a joiner joins to it. A joiner after a character that's no emoji joins nothing, and neither
-            //     does one before a character with a variation selector that asks for its text presentation: Those are no
-            //     part of an emoji sequence.
-            if code_point == ZERO_WIDTH_JOINER {
-                // NB: A pictograph that defaults to text presentation ends an emoji ZWJ element too, when the joiner
-                //     joins it to another pictograph.
-                let joined_code_point = (index + length < text.len()).then(|| code_point_at(text, index + length).0);
-                joiner_joins_emoji = code_point_ends_emoji_zwj_element(previous_code_point)
-                    || emoji_presentation_for_code_point(previous_code_point, Some(code_point), joined_code_point)
-                        .is_emoji;
-            }
-            let presentation = presentation_at(index, code_point, length);
-            let is_joined = previous_code_point == ZERO_WIDTH_JOINER
-                && joiner_joins_emoji
-                && (presentation.is_emoji || !presentation.forced);
-            let stays_in_run = matches!(code_point, 0xfe0e | 0xfe0f | ZERO_WIDTH_JOINER)
-                || ((code_point_extends_emoji_sequence(code_point) || is_joined)
-                    && last_font.contains_glyph(code_point));
-            let level_changed = bidi
-                .as_ref()
-                .is_some_and(|line| line.level_at(index) != line.level_at(run_start));
-            if level_changed || !stays_in_run {
-                let font = fonts.live_font_for_code_point(code_point, presentation);
-                if level_changed || *font != last_font {
-                    add_run(run_start, index, &last_font);
-                    last_font = font.into_owned();
-                    run_start = index;
-                }
-            }
-            previous_code_point = code_point;
-            index += length;
-        }
-        add_run(run_start, text.len(), &last_font);
-    }
+    libweb_rust::for_each_font_run(
+        fonts,
+        text,
+        bidi.as_ref(),
+        Some(&resolve_pending_face),
+        |start, end, font| {
+            let text_type = match &bidi {
+                Some(line) if line.is_rtl_at(start) => TextType::Rtl,
+                Some(_) => TextType::Ltr,
+                None => TextType::Common,
+            };
+            let shaped = shape_text_in_font(
+                font,
+                &text[start..end],
+                text_type,
+                0.0,
+                letter_spacing,
+                word_spacing,
+                ShapingLanguage::default(),
+            );
+            runs.push(ShapedRun {
+                font: font.clone(),
+                width: shaped.width(),
+                glyphs: shaped.into_glyphs(),
+                visual_index: bidi.as_ref().map_or(0, |line| line.visual_index(start)),
+            });
+        },
+    );
 
     if bidi.is_some() {
         runs.sort_unstable_by_key(|run| run.visual_index);
@@ -175,9 +101,9 @@ pub(crate) fn path_of_runs(runs: &[ShapedRun]) -> Path {
 /// as tall as the font size, and it's divided at the baseline in the same proportion as the font's ascent and descent.
 pub(crate) fn em_square_ascent_and_descent(font: &FontHandle) -> (f32, f32) {
     let facts = font.facts();
-    let font_height = facts.ascent + facts.descent;
+    let font_height = facts.metrics.ascent + facts.metrics.descent;
     let ascent = if font_height > 0.0 {
-        facts.pixel_size * facts.ascent / font_height
+        facts.pixel_size * facts.metrics.ascent / font_height
     } else {
         facts.pixel_size / 2.0
     };
@@ -187,8 +113,8 @@ pub(crate) fn em_square_ascent_and_descent(font: &FontHandle) -> (f32, f32) {
 /// The distance from the alphabetic baseline down to the baseline that textBaseline names, in the metrics of the
 /// first font of the cascade, https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-textbaseline
 pub(crate) fn baseline_offset(text_baseline: CanvasTextBaseline, first_font: &FontHandle) -> f32 {
-    let ascent = first_font.facts().ascent;
-    let descent = first_font.facts().descent;
+    let ascent = first_font.facts().metrics.ascent;
+    let descent = first_font.facts().metrics.descent;
     let (em_ascent, em_descent) = em_square_ascent_and_descent(first_font);
     match text_baseline {
         // "The top of the em square"
@@ -272,43 +198,19 @@ pub(crate) fn text_transform(
 }
 
 /// https://infra.spec.whatwg.org/#ascii-whitespace
-fn is_ascii_whitespace_u16(code_unit: u16) -> bool {
+fn is_ascii_whitespace(code_unit: u16) -> bool {
     matches!(code_unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
 }
 
-fn replace_ascii_whitespace_byte(byte: u8) -> u16 {
-    if matches!(byte, b'\t' | b'\n' | 0x0C | b'\r') {
-        0x20
-    } else {
-        u16::from(byte)
-    }
-}
-
-/// Calls `f` with the UTF-16 code units of `text` with every ASCII whitespace replaced by U+0020 SPACE, avoiding heap
-/// allocation for common short ASCII/Latin1 strings and whitespace-free UTF-16 strings.
-pub(crate) fn with_prepared_text_utf16<R>(text: &Utf16String, f: impl FnOnce(&[u16]) -> R) -> R {
-    const STACK_LEN: usize = 128;
-    match text.as_units() {
-        Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => {
-            if bytes.len() <= STACK_LEN {
-                let mut stack = [0u16; STACK_LEN];
-                for (dst, &src) in stack[..bytes.len()].iter_mut().zip(bytes) {
-                    *dst = replace_ascii_whitespace_byte(src);
-                }
-                return f(&stack[..bytes.len()]);
+/// The text with every ASCII whitespace replaced by a U+0020 SPACE, step 2 of the text preparation algorithm.
+pub(crate) fn replace_ascii_whitespace(text: &[u16]) -> Vec<u16> {
+    text.iter()
+        .map(|&code_unit| {
+            if is_ascii_whitespace(code_unit) {
+                0x20
+            } else {
+                code_unit
             }
-            let buf: Vec<u16> = bytes.iter().map(|&b| replace_ascii_whitespace_byte(b)).collect();
-            f(&buf)
-        }
-        Utf16StringUnits::Utf16(units) => {
-            if !units.iter().any(|&cu| is_ascii_whitespace_u16(cu) && cu != 0x20) {
-                return f(units);
-            }
-            let buf: Vec<u16> = units
-                .iter()
-                .map(|&cu| if is_ascii_whitespace_u16(cu) { 0x20 } else { cu })
-                .collect();
-            f(&buf)
-        }
-    }
+        })
+        .collect()
 }

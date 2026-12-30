@@ -6,16 +6,19 @@
 
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use libgc_api::capi::{self, GCAllocator, GCGatherRootsCallback, GCHeap, GCLayout};
+pub use libgc_api::cell::InlineAllocationInfo;
+use libgc_api::layout::MIN_CELL_SIZE;
 
-use super::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, CellTypeInfo, Class, GcCell, MIN_CELL_SIZE};
+use super::class::{BLOCK_CLASS_OFFSET, BLOCK_CLASS_TAIL_TAG, BLOCK_SIZE, CellTypeInfo, Class, GcCell};
 use super::class_id::{CLASS_COUNT, ClassId};
 use super::defer_gc::DeferGc;
-use crate::build_configuration::{HEAP_REGION_OFFSET_MASK, PRIMITIVE_STORAGE_CAGE_OFFSET_MASK};
+use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
 use crate::layout::cell::{CellHeader, Gc};
 
 /// A LibGC heap, with one allocator per class of cell.
@@ -35,9 +38,9 @@ pub struct Heap {
     /// The allocator of large cells of each class, by class id, out of line, as few classes have any.
     large_allocators: Box<[OnceCell<LargeAllocator>; CLASS_COUNT]>,
     inline_allocation_info: InlineAllocationInfo,
-    /// LibGC's count of deferrals, and whether a collection waits for it to reach zero.
+    /// LibGC's count of deferrals, and the work waiting for it to reach zero.
     deferrals: NonNull<usize>,
-    collect_when_deferrals_end: NonNull<bool>,
+    deferred_work: NonNull<u8>,
 }
 
 /// An allocator that classes extending a class share, whose cells each keep their class in the word after them (see
@@ -50,17 +53,8 @@ struct SharedClassAllocator {
 /// The size classes of a class, with the type infos their blocks dispatch through, which have to outlive the
 /// allocators.
 struct SizeClassTable {
-    allocators: Box<[SizeClassAllocator]>,
+    size_classes: Box<[SizeClass]>,
     _type_infos: Box<[CellTypeInfo]>,
-}
-
-/// What code that allocates cells from the local bump runs of a heap itself needs to know (`gc_heap_allocator_local_free_list()`).
-#[derive(Clone, Copy, Debug)]
-pub struct InlineAllocationInfo {
-    /// Where an allocator keeps the cursor, the end and the cell size of the cells it bumps through.
-    pub local_cursor_offset: usize,
-    pub local_end_offset: usize,
-    pub local_cell_size_offset: usize,
 }
 
 /// An allocator of a heap, with the address of its local free list in the heap, which is null if every cell has to be
@@ -68,11 +62,11 @@ pub struct InlineAllocationInfo {
 #[derive(Clone, Copy)]
 struct HeapAllocator {
     raw: NonNull<GCAllocator>,
-    local_free_list: *mut *mut c_void,
+    local_free_list: *mut c_void,
 }
 
 impl HeapAllocator {
-    fn local_free_list(self) -> Option<NonNull<*mut c_void>> {
+    fn local_free_list(self) -> Option<NonNull<c_void>> {
         NonNull::new(self.local_free_list)
     }
 }
@@ -93,8 +87,8 @@ impl RuntimeClassAllocator {
         self.class
     }
 
-    /// Where the head of the allocator's local free list is, for code that allocates its cells itself.
-    pub fn local_free_list(&self) -> Option<NonNull<*mut c_void>> {
+    /// The allocator's local free cells, for code that allocates its cells itself.
+    pub fn local_free_list(&self) -> Option<NonNull<c_void>> {
         self.allocator.local_free_list()
     }
 }
@@ -118,50 +112,46 @@ struct LargeAllocator {
 /// as it. LibGC dispatches through the class's type info with the size class's cell size, so gc_cell_type_info() of
 /// such a cell is not the type info of its class.
 #[derive(Clone, Copy)]
-pub struct SizeClassAllocator {
-    class: &'static Class,
+struct SizeClass {
     cell_size: u32,
     allocator: HeapAllocator,
 }
 
-impl SizeClassAllocator {
-    pub fn class(&self) -> &'static Class {
-        self.class
-    }
+/// A size class of the class of T, which only Heap::size_classes() hands out. The type stands for what allocating a T
+/// in it relies on, so that no allocation has to check it: its cells are Ts with a whole number of words after them.
+#[repr(transparent)]
+pub struct SizeClassAllocator<T> {
+    size_class: SizeClass,
+    cell: PhantomData<fn() -> T>,
+}
 
-    /// The size of each cell, including the part beyond the type of the class.
+impl<T> Clone for SizeClassAllocator<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SizeClassAllocator<T> {}
+
+impl<T> SizeClassAllocator<T> {
+    /// The size of each cell, including the part beyond the T.
     pub fn cell_size(&self) -> u32 {
-        self.cell_size
+        self.size_class.cell_size
     }
 
-    /// Where the head of the allocator's local free list is, for code that allocates its cells itself.
-    pub fn local_free_list(&self) -> Option<NonNull<*mut c_void>> {
-        self.allocator.local_free_list()
-    }
-}
-
-impl PartialEq for SizeClassAllocator {
-    fn eq(&self, other: &Self) -> bool {
-        self.allocator.raw == other.allocator.raw
+    /// The allocator's local free cells, for code that allocates its cells itself.
+    pub fn local_free_list(&self) -> Option<NonNull<c_void>> {
+        self.size_class.allocator.local_free_list()
     }
 }
 
-impl Eq for SizeClassAllocator {}
-
-/// Both allocations count towards the next collection. Only an ordinary cell can trigger one,
-/// so keep collections deferred while constructing it and moving it onto the heap.
+/// All allocations count towards the next collection. Only ordinary cells can trigger one.
 #[derive(Clone, Copy)]
 enum AllocationKind<'a> {
     Cell(&'a DeferGc<'a>),
+    /// A complete cell whose tail only needs copies of a value.
+    BuiltCell,
     Storage,
-}
-
-/// Marks the GC block containing `cell` as holding at least one cell that owns resources outside the GC heap and must
-/// run its destructor during sweeping.
-#[inline(always)]
-pub(crate) fn mark_cell_needs_destruction<T>(cell: &T) {
-    // SAFETY: `cell` is a live GC cell in this heap.
-    unsafe { capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(cell).cast()) };
 }
 
 impl Heap {
@@ -177,10 +167,9 @@ impl Heap {
         // SAFETY: The caller keeps the context alive for the heap's lifetime.
         let raw = unsafe { capi::gc_heap_create(gather_roots, context, become_thread_default) };
         let raw = NonNull::new(raw).expect("LibGC creates the heap");
-        // SAFETY: The collector descriptor pointer comes from LibGC for this heap.
-        let (mut deferrals, mut collect_when_deferrals_end) = (core::ptr::null_mut(), core::ptr::null_mut());
+        let (mut deferrals, mut deferred_work) = (core::ptr::null_mut(), core::ptr::null_mut());
         // SAFETY: LibGC just created the heap.
-        capi::gc_heap_deferral_state(unsafe { raw.as_ref() }, &mut deferrals, &mut collect_when_deferrals_end);
+        capi::gc_heap_deferral_state(unsafe { raw.as_ref() }, &mut deferrals, &mut deferred_work);
         Self {
             raw,
             allocators: [const { Cell::new(None) }; CLASS_COUNT],
@@ -188,14 +177,9 @@ impl Heap {
             shared_class_allocators: RefCell::default(),
             size_class_tables: Box::new([const { OnceCell::new() }; CLASS_COUNT]),
             large_allocators: Box::new([const { OnceCell::new() }; CLASS_COUNT]),
-            inline_allocation_info: InlineAllocationInfo {
-                local_cursor_offset: layout.local_cursor_offset as usize,
-                local_end_offset: layout.local_end_offset as usize,
-                local_cell_size_offset: layout.local_cell_size_offset as usize,
-            },
+            inline_allocation_info: InlineAllocationInfo::new(raw, &layout),
             deferrals: NonNull::new(deferrals).expect("LibGC counts deferrals"),
-            collect_when_deferrals_end: NonNull::new(collect_when_deferrals_end)
-                .expect("LibGC tracks waiting collections"),
+            deferred_work: NonNull::new(deferred_work).expect("LibGC tracks deferred work"),
         }
     }
 
@@ -203,8 +187,8 @@ impl Heap {
         self.inline_allocation_info
     }
 
-    /// Where the head of the local free list of the allocator of `class` is, for code that allocates its cells itself.
-    pub fn local_free_list_of(&self, class: &'static Class) -> Option<NonNull<*mut c_void>> {
+    /// The local free cells of the allocator of `class`, for code that allocates its cells itself.
+    pub fn local_free_list_of(&self, class: &'static Class) -> Option<NonNull<c_void>> {
         assert!(
             !class.shares_allocator(),
             "a {} keeps its class after it, which only Heap::allocate() writes",
@@ -231,14 +215,14 @@ impl Heap {
         unsafe { *self.deferrals.as_ptr() += 1 };
     }
 
-    /// GC::Heap::undefer_gc(), without a call into LibGC unless a collection waits for the last deferral to end.
+    /// GC::Heap::undefer_gc(), without a call into LibGC unless the last deferral has work to do.
     #[inline]
     pub(super) fn undefer_gc(&self) {
-        // SAFETY: The count and the flag are fields of the live heap, which only this thread uses.
+        // SAFETY: The count and the deferred work are fields of the live heap, which only this thread uses.
         unsafe {
             let deferrals = self.deferrals.as_ptr();
             debug_assert!(*deferrals > 0);
-            if *deferrals == 1 && *self.collect_when_deferrals_end.as_ptr() {
+            if *deferrals == 1 && *self.deferred_work.as_ptr() != 0 {
                 capi::gc_heap_undefer_gc(self.handle());
             } else {
                 *deferrals -= 1;
@@ -246,32 +230,70 @@ impl Heap {
         }
     }
 
+    /// Like undefer_gc(), but leaves a collection that came due to the end of the next deferral, such as that of the next
+    /// allocation.
+    #[inline]
+    pub(super) fn undefer_gc_without_collecting(&self) {
+        // SAFETY: The count is a field of the live heap, which only this thread uses.
+        unsafe {
+            let deferrals = self.deferrals.as_ptr();
+            debug_assert!(*deferrals > 0);
+            *deferrals -= 1;
+        }
+    }
+
     /// Moves the cell that `build` returns into the heap, with collections deferred from before `build` runs until
     /// the cell is in the heap.
     pub fn allocate<T: GcCell>(&self, build: impl FnOnce(&DeferGc<'_>) -> T) -> Gc<T> {
         const { assert!(size_of::<T>() >= MIN_CELL_SIZE) };
-        let allocator = self.allocator_for(T::CLASS);
+        // SAFETY: The allocator is the one of the cell's static class, or the one that this class shares, whose cells
+        //         keep the class in a word after the T.
+        unsafe {
+            self.allocate_cell(
+                self.allocator_for(T::CLASS),
+                T::CLASS,
+                T::CLASS.shares_allocator(),
+                build,
+            )
+        }
+    }
+
+    /// Moves the cell of `class` that `build` returns into the storage of `allocator`, followed by the class if
+    /// `class_in_tail`.
+    ///
+    /// # Safety
+    ///
+    /// The allocator must belong to this heap and hand out storage with the size of a T, and of a word after it if
+    /// `class_in_tail`, and with the alignment of a T.
+    #[inline(always)]
+    unsafe fn allocate_cell<T: GcCell>(
+        &self,
+        allocator: HeapAllocator,
+        class: &'static Class,
+        class_in_tail: bool,
+        build: impl FnOnce(&DeferGc<'_>) -> T,
+    ) -> Gc<T> {
+        let tail_size = if class_in_tail { size_of::<&'static Class>() } else { 0 };
+        let initialize_tail = |tail: *mut u8| {
+            if class_in_tail {
+                // SAFETY: A cell of a shared allocator has room for its class right after the T, 8-byte aligned.
+                unsafe { tail.cast::<&'static Class>().write(class) };
+            }
+        };
         let defer_gc = DeferGc::of_heap(self);
         let cell = build(&defer_gc);
-        if T::CLASS.shares_allocator() {
-            let initialize_tail = |tail: *mut u8| {
-                // SAFETY: A cell of a shared allocator has room for its class right after the T, 8-byte aligned.
-                unsafe { tail.cast::<&'static Class>().write(T::CLASS) };
-            };
-            // SAFETY: The allocator is the one that the cell's static class shares, whose cells have the size of a T
-            //         and a word, and the alignment of the class with the same layout that T extends.
-            return unsafe {
-                self.allocate_with(
-                    allocator,
-                    size_of::<T>() + size_of::<&'static Class>(),
-                    AllocationKind::Cell(&defer_gc),
-                    cell,
-                    initialize_tail,
-                )
-            };
+        // SAFETY: Every cell starts with its header.
+        debug_assert!(unsafe { (*core::ptr::from_ref(&cell).cast::<CellHeader>()).kind } == class.kind());
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            self.allocate_with(
+                allocator,
+                size_of::<T>() + tail_size,
+                AllocationKind::Cell(&defer_gc),
+                cell,
+                initialize_tail,
+            )
         }
-        // SAFETY: The allocator is the one of the cell's static class, whose cells have the size and alignment of a T.
-        unsafe { self.allocate_with(allocator, size_of::<T>(), AllocationKind::Cell(&defer_gc), cell, |_| {}) }
     }
 
     /// allocate() into the storage of `allocator`, which was created for the class of the cell or a class it derives
@@ -305,74 +327,20 @@ impl Heap {
         debug_assert!(
             allocator.class.type_info.cell_size as usize == size_of::<T>() && allocator.class.is_subclass_of(T::CLASS)
         );
-        let defer_gc = DeferGc::of_heap(self);
-        let cell = build(&defer_gc);
-        // SAFETY: Every cell starts with its header.
-        debug_assert!(unsafe { (*core::ptr::from_ref(&cell).cast::<CellHeader>()).kind } == allocator.class.kind());
-        if !allocator.class_in_tail {
-            // SAFETY: The allocator's cells have the size of a T, as the caller guarantees, and T's alignment, as its
-            //         class extends T's.
-            return unsafe {
-                self.allocate_with(
-                    allocator.allocator,
-                    size_of::<T>(),
-                    AllocationKind::Cell(&defer_gc),
-                    cell,
-                    |_| {},
-                )
-            };
-        }
-        let class = allocator.class;
-        let initialize_tail = |tail: *mut u8| {
-            // SAFETY: A cell of a shared allocator has room for its class right after the T, 8-byte aligned.
-            unsafe { tail.cast::<&'static Class>().write(class) };
-        };
-        // SAFETY: The cells of a shared allocator have the size of a T and a word, and T's alignment, as its class
-        //         extends T's.
-        unsafe {
-            self.allocate_with(
-                allocator.allocator,
-                size_of::<T>() + size_of::<&'static Class>(),
-                AllocationKind::Cell(&defer_gc),
-                cell,
-                initialize_tail,
-            )
-        }
+        // SAFETY: The allocator's cells have the size of a T, as the caller guarantees, and of the class after it if
+        //         the allocator is shared, and T's alignment, as its class extends T's.
+        unsafe { self.allocate_cell(allocator.allocator, allocator.class, allocator.class_in_tail, build) }
     }
 
-    /// allocate() into a cell of `size_class`, whose class is the class of the cell or one that it extends, filling the
-    /// rest of the larger cell with copies of `tail`. Finding and tracing the part beyond the T is up to the T.
+    /// Move a fully constructed cell into the given size class and fill the remaining space
+    /// with copies of `tail`. The cell is responsible for tracing its tail.
     pub fn allocate_with_size_class<T: GcCell, E: Copy>(
         &self,
-        size_class: SizeClassAllocator,
-        build: impl FnOnce(&DeferGc<'_>) -> T,
+        size_class: SizeClassAllocator<T>,
+        cell: T,
         tail: E,
     ) -> Gc<T> {
-        let defer_gc = DeferGc::of_heap(self);
-        self.allocate_in_size_class(size_class, AllocationKind::Cell(&defer_gc), build(&defer_gc), tail)
-    }
-
-    /// allocate() into a cell of `size_class`, initializing the bytes beyond the T through `initialize_tail`.
-    ///
-    /// # Safety
-    ///
-    /// `initialize_tail` must initialize every byte in `[tail_start, tail_start + tail_size)`.
-    pub unsafe fn allocate_with_size_class_init_tail<T: GcCell>(
-        &self,
-        size_class: SizeClassAllocator,
-        build: impl FnOnce(&DeferGc<'_>) -> T,
-        initialize_tail: impl FnOnce(*mut u8, usize),
-    ) -> Gc<T> {
-        let defer_gc = DeferGc::of_heap(self);
-        // SAFETY: Passed on from the caller.
-        unsafe {
-            self.allocate_in_size_class_with(
-                size_class,
-                AllocationKind::Cell(&defer_gc),
-                build(&defer_gc),
-                initialize_tail,
-            )
-        }
+        self.allocate_in_size_class(size_class, AllocationKind::BuiltCell, cell, tail)
     }
 
     /// allocate_with_size_class() for storage whose header the caller already built. It never
@@ -381,91 +349,48 @@ impl Heap {
     /// may collect starts.
     pub fn allocate_storage_with_size_class<T: GcCell, E: Copy>(
         &self,
-        size_class: SizeClassAllocator,
+        size_class: SizeClassAllocator<T>,
         cell: T,
         tail: E,
     ) -> Gc<T> {
         self.allocate_in_size_class(size_class, AllocationKind::Storage, cell, tail)
     }
 
-    /// allocate_storage_with_size_class(), initializing the bytes beyond the T through `initialize_tail`.
-    ///
-    /// # Safety
-    ///
-    /// `initialize_tail` must initialize every byte in `[tail_start, tail_start + tail_size)`.
-    pub unsafe fn allocate_storage_with_size_class_init_tail<T: GcCell>(
-        &self,
-        size_class: SizeClassAllocator,
-        cell: T,
-        initialize_tail: impl FnOnce(*mut u8, usize),
-    ) -> Gc<T> {
-        // SAFETY: Passed on from the caller.
-        unsafe { self.allocate_in_size_class_with(size_class, AllocationKind::Storage, cell, initialize_tail) }
-    }
-
     #[inline(always)]
     fn allocate_in_size_class<T: GcCell, E: Copy>(
         &self,
-        size_class: SizeClassAllocator,
+        size_class: SizeClassAllocator<T>,
         kind: AllocationKind<'_>,
         cell: T,
         tail: E,
     ) -> Gc<T> {
         const {
             assert!(
-                size_of::<E>() > 0 && align_of::<E>() <= 8,
-                "the tail starts 8-byte aligned"
+                size_of::<E>() == 8 && align_of::<E>() <= 8,
+                "the tail is a whole number of 8-byte values, and starts 8-byte aligned"
             );
         }
-        // SAFETY: Every byte of `tail_size` is filled with `tail`.
-        unsafe {
-            self.allocate_in_size_class_with(size_class, kind, cell, |tail_start, tail_size| {
-                assert!(
-                    tail_size.is_multiple_of(size_of::<E>()),
-                    "the tail of a size class is a whole number of values"
-                );
-                let count = tail_size / size_of::<E>();
-                let tail_slice = ak::slice_from_raw_parts_mut(tail_start.cast::<core::mem::MaybeUninit<E>>(), count);
-                tail_slice.fill(core::mem::MaybeUninit::new(tail));
-            })
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn allocate_in_size_class_with<T: GcCell>(
-        &self,
-        size_class: SizeClassAllocator,
-        kind: AllocationKind<'_>,
-        cell: T,
-        initialize_tail: impl FnOnce(*mut u8, usize),
-    ) -> Gc<T> {
-        assert!(
-            size_class.class.type_info.cell_size as usize == size_of::<T>()
-                && size_class.class.is_subclass_of(T::CLASS),
-            "{} cells are not {}s",
-            size_class.class.name,
-            T::CLASS.name
-        );
         // SAFETY: Every cell starts with its header.
-        debug_assert!(unsafe { (*core::ptr::from_ref(&cell).cast::<CellHeader>()).kind } == size_class.class.kind());
-        let tail_size = size_class.cell_size as usize - size_of::<T>();
-        // SAFETY: The size class's cells are larger than a T, checked above, and have T's alignment, as its class
-        // extends T's.
-        unsafe {
-            self.allocate_with(
-                size_class.allocator,
-                size_class.cell_size as usize,
-                kind,
-                cell,
-                |tail_start| initialize_tail(tail_start, tail_size),
-            )
-        }
+        debug_assert!(unsafe { (*core::ptr::from_ref(&cell).cast::<CellHeader>()).kind } == T::CLASS.kind());
+        let cell_size = size_class.cell_size() as usize;
+        let tail_size = cell_size - size_of::<T>();
+        let initialize_tail = |tail_start: *mut u8| {
+            let tail_start = tail_start.cast::<E>();
+            for index in 0..tail_size / size_of::<E>() {
+                // SAFETY: The cell has tail_size bytes beyond the T, which starts 8-byte aligned, as each class's size
+                // is a multiple of 8.
+                unsafe { tail_start.add(index).write(tail) };
+            }
+        };
+        // SAFETY: The size class belongs to T, so its cells have room for a T and have its alignment, and the tail is a
+        //         whole number of values.
+        unsafe { self.allocate_with(size_class.size_class.allocator, cell_size, kind, cell, initialize_tail) }
     }
 
     /// # Safety
     ///
     /// The allocator must belong to this heap and hand out storage of `cell_size` bytes, at least the size of a T, with
-    /// the alignment of a T, and `initialize_tail` must write every byte beyond the T, which it gets the address of.
+    /// the alignment of a T, and `initialize_tail` must write every byte beyond the T without allocating or collecting.
     #[inline(always)]
     unsafe fn allocate_with<T: GcCell>(
         &self,
@@ -476,7 +401,21 @@ impl Heap {
         initialize_tail: impl FnOnce(*mut u8),
     ) -> Gc<T> {
         // SAFETY: The allocator belongs to this heap and hands out cells of cell_size bytes.
-        match unsafe { self.take_from_local_free_list(allocator, cell_size, kind) } {
+        let storage = unsafe { self.take_from_local_free_list(allocator, cell_size, kind) };
+        // OPTIMIZATION: Moving an already built cell and filling its tail in local storage cannot
+        //               allocate or collect. Keep the deferral when calling LibGC or when ending
+        //               it might run work left pending by a block sweep (Heap::undefer_gc()).
+        // SAFETY: As in undefer_gc(), this thread owns the live heap's deferred work flag.
+        let defer_gc;
+        let kind = if matches!(kind, AllocationKind::BuiltCell)
+            && (storage.is_none() || unsafe { self.deferred_work.read() } != 0)
+        {
+            defer_gc = DeferGc::of_heap(self);
+            AllocationKind::Cell(&defer_gc)
+        } else {
+            kind
+        };
+        match storage {
             // SAFETY: The storage is a cell of the allocator, so it has the size and the alignment the caller guarantees.
             Some(storage) => unsafe { Self::write_cell(storage.cast(), cell, initialize_tail) },
             // SAFETY: The caller's guarantees about the allocator and the tail pass on.
@@ -501,6 +440,7 @@ impl Heap {
         let storage = unsafe {
             match kind {
                 AllocationKind::Cell(_defer_gc) => capi::gc_heap_allocate_cell(self.raw.as_ptr(), raw),
+                AllocationKind::BuiltCell => unreachable!("ordinary cells defer GC before calling LibGC"),
                 AllocationKind::Storage => capi::gc_heap_allocate_storage_cell(self.raw.as_ptr(), raw),
             }
         };
@@ -530,7 +470,8 @@ impl Heap {
         }
     }
 
-    /// Takes a cell from the allocator's local bump run, returning `None` when the run is exhausted.
+    /// Takes a local free cell unless LibGC has to collect garbage first or refill the allocator.
+    /// These cells are in blocks that are swept already, so they never need marking.
     ///
     /// # Safety
     ///
@@ -540,21 +481,32 @@ impl Heap {
         &self,
         allocator: HeapAllocator,
         cell_size: usize,
-        _kind: AllocationKind<'_>,
+        kind: AllocationKind<'_>,
     ) -> Option<NonNull<c_void>> {
-        let local = allocator.local_free_list()?;
-        let info = &self.inline_allocation_info;
-        // SAFETY: `local` points to `LocalFreeCells`, whose `[cursor, end)` run stays valid while this heap lives and
-        //         is already accounted against GC thresholds at refill time.
+        // SAFETY: Guaranteed by the caller.
         unsafe {
-            let cursor_ptr = local.byte_add(info.local_cursor_offset).cast::<usize>();
-            let cursor = cursor_ptr.read();
-            let end = local.byte_add(info.local_end_offset).cast::<usize>().read();
-            if cursor >= end {
-                return None;
-            }
-            cursor_ptr.write(cursor + cell_size);
-            Some(NonNull::new_unchecked(cursor as *mut c_void))
+            self.inline_allocation_info.take_from_local_free_list(
+                allocator.local_free_list()?,
+                cell_size,
+                !matches!(kind, AllocationKind::Storage),
+            )
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The allocator must be live, not yet used and only hand out cells of this class, or of classes that have the
+    /// layout and the trace of this one.
+    unsafe fn configure_write_barriers(allocator: NonNull<GCAllocator>, class: &'static Class) {
+        if class.has_write_barriers() {
+            let values_offset = if class.id == ClassId::ValueStorage {
+                crate::runtime::value_storage::VALUES_OFFSET as u32
+            } else {
+                0
+            };
+            // SAFETY: The allocator is new, the class barriers its stores, and ValueStorage initializes its
+            //         entire tail with values, even beyond the number its owner uses.
+            unsafe { capi::gc_allocator_set_has_write_barriers(allocator.as_ptr(), values_offset) };
         }
     }
 
@@ -583,14 +535,12 @@ impl Heap {
             // SAFETY: The allocator is live and has not allocated yet.
             unsafe { capi::gc_allocator_set_traced_on_owner_thread_only(raw.as_ptr()) };
         }
+        // SAFETY: The allocator is new. The classes that share one have the layout and the trace of `class`.
+        unsafe { Self::configure_write_barriers(raw, class) };
         // NB: The classes that share an allocator are never movable, even if the class they extend is.
         if class.is_movable() && !class_in_tail {
             // SAFETY: The allocator is live and has not allocated yet.
             unsafe { capi::gc_allocator_set_movable(raw.as_ptr()) };
-        }
-        if class.has_conditional_destructor() {
-            // SAFETY: The allocator is live and has not allocated yet.
-            unsafe { capi::gc_allocator_set_conditional_destructor(raw.as_ptr()) };
         }
         if class.has_non_reentrant_destructor()
             && let Some(destroy_dead_cells) = class.destroy_dead_cells
@@ -677,28 +627,43 @@ impl Heap {
             .or_insert_with(|| unsafe { self.create_allocator(&raw const class.type_info, class, false) })
     }
 
-    /// The size classes of `class`, whose cells have `cell_sizes` bytes, in that order, which the first call for the
-    /// class creates. A class has one set of size classes, so every call for it passes the same sizes.
+    /// The size classes of the class of T, whose cells have `cell_sizes` bytes, in that order, which the first call for
+    /// the class creates. A class has one set of size classes, so every call for it passes the same sizes.
     #[inline(always)]
-    pub fn size_classes(&self, class: &'static Class, cell_sizes: &[u32]) -> &[SizeClassAllocator] {
+    pub fn size_classes<T: GcCell>(&self, cell_sizes: &[u32]) -> &[SizeClassAllocator<T>] {
+        const { assert!(size_of::<T>().is_multiple_of(8), "the tail starts 8-byte aligned") };
+        let class = T::CLASS;
         let slot = &self.size_class_tables[class.id as usize];
         // OPTIMIZATION: Only set up the initializer on the first allocation for this class.
         let table = match slot.get() {
             Some(table) => table,
-            None => slot.get_or_init(|| self.create_size_classes(class, cell_sizes)),
+            None => slot.get_or_init(|| self.create_size_classes(class, size_of::<T>(), cell_sizes)),
         };
         debug_assert!(
             table
-                .allocators
+                .size_classes
                 .iter()
-                .map(SizeClassAllocator::cell_size)
+                .map(|size_class| size_class.cell_size)
                 .eq(cell_sizes.iter().copied())
         );
-        &table.allocators
+        let size_classes: *const [SizeClass] = &raw const *table.size_classes;
+        // SAFETY: SizeClassAllocator<T> is a transparent SizeClass. Only the class of T has its ID among the classes that
+        //         create_size_classes() accepts, which checked that the cells of the table are Ts with room after them.
+        unsafe { &*(size_classes as *const [SizeClassAllocator<T>]) }
     }
 
     #[cold]
-    fn create_size_classes(&self, class: &'static Class, cell_sizes: &[u32]) -> SizeClassTable {
+    fn create_size_classes(
+        &self,
+        class: &'static Class,
+        size_of_cell_type: usize,
+        cell_sizes: &[u32],
+    ) -> SizeClassTable {
+        assert!(
+            class.type_info.cell_size as usize == size_of_cell_type,
+            "the cells of {} have another size than their type",
+            class.name
+        );
         assert!(
             !class.is_derived_at_run_time(),
             "a class derived at run time shares the id of {}",
@@ -728,23 +693,22 @@ impl Heap {
                 }
             })
             .collect();
-        let allocators = type_infos
+        let size_classes = type_infos
             .iter()
-            .map(|type_info| SizeClassAllocator {
-                class,
+            .map(|type_info| SizeClass {
                 cell_size: type_info.cell_size,
                 // SAFETY: The heap destroys the allocator before the type info, and the class name is static.
                 allocator: unsafe { self.create_allocator(type_info, class, false) },
             })
             .collect();
         SizeClassTable {
-            allocators,
+            size_classes,
             _type_infos: type_infos,
         }
     }
 
-    /// Allocates a large cell of `T`'s class, with `size` bytes, a size that gc_large_cell_capacity() gave, so that the
-    /// cell takes all of its blocks. Fills the space after `cell` with copies of `tail`. It never collects
+    /// Allocates a large cell of `T`'s class, with `size` bytes as returned by gc_large_cell_capacity().
+    /// Fills the space after `cell` with copies of `tail`. It never collects
     /// garbage, as gc_heap_allocate_large_storage_cell() says, and never moves.
     pub fn allocate_large_storage<T: GcCell, E: Copy>(&self, size: usize, cell: T, tail: E) -> Gc<T> {
         const {
@@ -754,10 +718,7 @@ impl Heap {
             );
         }
         let class = T::CLASS;
-        assert!(
-            capi::gc_large_cell_capacity(size) == size,
-            "a large cell takes all of its blocks"
-        );
+        assert_eq!(capi::gc_large_cell_capacity(size), size);
         let tail_size = size - size_of::<T>();
         assert!(
             size_of::<T>().is_multiple_of(8) && tail_size.is_multiple_of(size_of::<E>()),
@@ -782,6 +743,18 @@ impl Heap {
         unsafe { Self::write_cell(storage, cell, initialize_tail) }
     }
 
+    /// Tries to grow or shrink a large storage cell in place. A size of zero releases it.
+    ///
+    /// # Safety
+    ///
+    /// The cell must belong to this heap and need no destruction, finalization or external memory accounting.
+    /// The size must be zero or a result of gc_large_cell_capacity(). The caller must initialize any new space
+    /// before a collection and never use the released portion again, even through interior pointers.
+    pub(crate) unsafe fn try_resize_large_storage<T: GcCell>(&self, storage: Gc<T>, new_size: usize) -> bool {
+        // SAFETY: Forwarded from the caller.
+        unsafe { capi::gc_heap_try_resize_large_storage_cell(self.raw.as_ptr(), storage.as_ptr().cast(), new_size) }
+    }
+
     #[cold]
     fn create_large_allocator(&self, class: &'static Class) -> LargeAllocator {
         assert!(
@@ -789,8 +762,7 @@ impl Heap {
             "{} has large cells of its own",
             class.name
         );
-        // NB: The cell size of an allocator of large cells is the smallest size of its cells, which LibGC keeps at
-        //     least MIN_CELL_SIZE, the size of a free cell.
+        // NB: A large cell allocator's cell size is a minimum. Its fixed part can be smaller than MIN_CELL_SIZE.
         let type_info = Box::new(CellTypeInfo {
             cell_size: class.type_info.cell_size.max(MIN_CELL_SIZE as u32),
             ..class.type_info
@@ -812,6 +784,7 @@ impl Heap {
                 capi::gc_allocator_set_traced_on_owner_thread_only(raw.as_ptr());
             }
             capi::gc_allocator_set_large(raw.as_ptr());
+            Self::configure_write_barriers(raw, class);
         }
         LargeAllocator {
             allocator: HeapAllocator {
@@ -847,6 +820,10 @@ impl Heap {
         capi::gc_heap_collect_garbage(self.handle(), capi::GC_COLLECTION_TYPE_COLLECT_GARBAGE, false);
     }
 
+    pub fn collect_young_garbage(&self) {
+        capi::gc_heap_collect_garbage(self.handle(), capi::GC_COLLECTION_TYPE_COLLECT_YOUNG_GARBAGE, false);
+    }
+
     /// Collects garbage without scanning the stack, so that only roots keep cells alive, and cells may move.
     ///
     /// # Safety
@@ -878,6 +855,16 @@ impl Heap {
     pub unsafe fn register_sweep_callback(&self, callback: capi::GCCallback, context: *mut c_void) {
         // SAFETY: The heap is live, and the caller keeps the context alive for its lifetime.
         unsafe { capi::gc_heap_register_sweep_callback(self.raw.as_ptr(), callback, context) };
+    }
+
+    /// Calls `callback` with `context` before every collection that a timer starts, when it is still safe to allocate.
+    ///
+    /// # Safety
+    ///
+    /// `context` must stay valid for as long as the heap exists.
+    pub unsafe fn register_before_timer_collection_callback(&self, callback: capi::GCCallback, context: *mut c_void) {
+        // SAFETY: The heap is live, and the caller keeps the context alive for its lifetime.
+        unsafe { capi::gc_heap_register_before_timer_collection_callback(self.raw.as_ptr(), callback, context) };
     }
 
     /// Calls `callback` with `context` once the collection in progress is over, when it is safe to allocate again.
@@ -918,9 +905,9 @@ impl Heap {
         }
     }
 
-    /// Whether the heap gathers its roots and marks the live cells for a collection now, rather than for a graph dump.
-    pub fn is_marking_for_collection(&self) -> bool {
-        capi::gc_heap_is_marking_for_collection(self.handle())
+    /// Whether a full collection is marking all live cells.
+    pub fn is_marking_for_full_collection(&self) -> bool {
+        capi::gc_heap_is_marking_for_full_collection(self.handle())
     }
 
     /// Whether the collection that runs is there to give memory back to the system, for a process that is short of it.
@@ -971,7 +958,7 @@ impl Drop for Heap {
                 capi::gc_allocator_destroy(shared.allocator.raw.as_ptr());
             }
             for table in self.size_class_tables.iter().filter_map(OnceCell::get) {
-                for size_class in &table.allocators {
+                for size_class in &table.size_classes {
                     capi::gc_allocator_destroy(size_class.allocator.raw.as_ptr());
                 }
             }
@@ -1008,11 +995,6 @@ fn check_layout() -> GCLayout {
         "heap region offset mask",
         layout.heap_region_offset_mask,
         HEAP_REGION_OFFSET_MASK,
-    );
-    expect(
-        "primitive storage cage offset mask",
-        layout.primitive_storage_cage_offset_mask,
-        PRIMITIVE_STORAGE_CAGE_OFFSET_MASK,
     );
     layout
 }

@@ -15,8 +15,21 @@
 
 namespace AK::Detail {
 
+// The lowest byte of the word distinguishes three forms of storage.
+// - Short storage holds up to seven Latin-1 bytes or three UTF-16 code units inline. Bits 2..4 give the length
+//   in code units. The width flags are both clear for ASCII. Keep this layout in sync with AK/Rust/src/lib.rs.
+// - Static storage: the byte is STATIC_STRING_TAG, and the word holds the offset of the string's data in the table of
+//   static strings above it. A static string is a fly string, and a Utf16String made from one shares its word.
+// - Long storage: the word is a pointer to a Utf16StringData, which is reference-counted. Its lowest bit is clear.
+// Only long storage has a reference count, so SHORT_STRING_FLAG alone tells whether a string has one.
 class Utf16StringBase {
 public:
+    static constexpr u8 SHORT_LATIN1_FLAG = 0x20;
+    static constexpr u8 SHORT_UTF16_FLAG = 0x40;
+    static constexpr u8 SHORT_STRING_LENGTH_MASK = 0x1c;
+    static constexpr u8 STATIC_STRING_TAG = 0x80 | StringBase::SHORT_STRING_FLAG;
+    static constexpr unsigned STATIC_STRING_OFFSET_SHIFT_COUNT = 8;
+
     constexpr Utf16StringBase()
         : Utf16StringBase(ShortString::create_empty())
     {
@@ -77,17 +90,27 @@ public:
         if (has_short_ascii_storage())
             return short_ascii_string_without_union_member_assertion().bytes();
 
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->ascii_view();
         return {};
     }
 
     [[nodiscard]] ALWAYS_INLINE Utf16View utf16_view() const& LIFETIME_BOUND
     {
-        if (has_short_ascii_storage())
-            return Utf16View { ascii_view().characters_without_null_termination(), length_in_code_units(), true };
+        if (has_short_storage()) {
+            auto length = length_in_code_units();
+            if (raw() & SHORT_UTF16_FLAG) {
+                auto const* units = reinterpret_cast<char16_t const*>(&m_value);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                // The tag and one padding byte precede the aligned UTF-16 payload.
+                ++units;
+#endif
+                return Utf16View { units, length };
+            }
+            return Utf16View::from_latin1({ short_ascii_string_without_union_member_assertion().storage, length }, has_short_ascii_storage());
+        }
 
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->utf16_view();
         return {};
     }
@@ -133,7 +156,8 @@ public:
 
     [[nodiscard]] ALWAYS_INLINE bool operator==(Utf16StringBase const& other) const
     {
-        if (has_short_ascii_storage() && other.has_short_ascii_storage())
+        // NB: A string with short or static storage has no other word, so two of them are equal only as the same word.
+        if (!has_long_storage() && !other.has_long_storage())
             return bit_cast<FlatPtr>(m_value) == bit_cast<FlatPtr>(other.m_value);
 
         if (has_long_storage() && other.has_long_storage()) {
@@ -172,10 +196,10 @@ public:
 
     [[nodiscard]] ALWAYS_INLINE u32 hash() const
     {
-        if (has_short_ascii_storage())
-            return StringView { short_ascii_string_without_union_member_assertion().bytes() }.hash();
+        if (has_short_storage())
+            return utf16_view().hash();
 
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->hash();
         return string_hash<char16_t>(nullptr, 0);
     }
@@ -186,20 +210,20 @@ public:
 
     [[nodiscard]] ALWAYS_INLINE size_t length_in_code_units() const
     {
-        if (has_short_ascii_storage())
-            return short_ascii_string_without_union_member_assertion().byte_count();
+        if (has_short_storage())
+            return (raw() & SHORT_STRING_LENGTH_MASK) >> StringBase::SHORT_STRING_BYTE_COUNT_SHIFT_COUNT;
 
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->length_in_code_units();
         return 0;
     }
 
     [[nodiscard]] ALWAYS_INLINE size_t length_in_code_points() const
     {
-        if (has_short_ascii_storage())
-            return short_ascii_string_without_union_member_assertion().byte_count();
+        if (has_short_storage())
+            return utf16_view().length_in_code_points();
 
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->length_in_code_points();
         return 0;
     }
@@ -276,19 +300,50 @@ public:
         utf16_view().for_each_split_view(separator, split_behavior, forward<Callback>(callback));
     }
 
-    // This is primarily interesting to unit tests.
+    [[nodiscard]] constexpr bool has_short_storage() const
+    {
+        return (raw() & STATIC_STRING_TAG) == StringBase::SHORT_STRING_FLAG;
+    }
+
     [[nodiscard]] constexpr bool has_short_ascii_storage() const
     {
+        return (raw() & (STATIC_STRING_TAG | SHORT_LATIN1_FLAG | SHORT_UTF16_FLAG)) == StringBase::SHORT_STRING_FLAG;
+    }
+
+    [[nodiscard]] constexpr bool has_static_storage() const
+    {
         if consteval {
-            return (m_value.short_ascii_string.byte_count_and_short_string_flag & StringBase::SHORT_STRING_FLAG) != 0;
+            return m_value.short_ascii_string.byte_count_and_short_string_flag == STATIC_STRING_TAG;
         } else {
-            return (short_ascii_string_without_union_member_assertion().byte_count_and_short_string_flag & StringBase::SHORT_STRING_FLAG) != 0;
+            return short_ascii_string_without_union_member_assertion().byte_count_and_short_string_flag == STATIC_STRING_TAG;
         }
+    }
+
+    [[nodiscard]] static constexpr bool is_static_string_raw(FlatPtr raw) { return (raw & 0xff) == STATIC_STRING_TAG; }
+
+    // The offset of the data of a string with static storage in the table of static strings, in 8-byte words.
+    [[nodiscard]] constexpr u32 static_string_offset() const
+    {
+        return static_cast<u32>(raw() >> STATIC_STRING_OFFSET_SHIFT_COUNT);
+    }
+
+    [[nodiscard]] static constexpr Utf16StringBase from_static_string_offset(u32 offset_in_words)
+    {
+        ShortString static_string;
+        static_string.byte_count_and_short_string_flag = STATIC_STRING_TAG;
+        for (size_t i = 0; i < sizeof(offset_in_words) && i < MAX_SHORT_STRING_BYTE_COUNT; ++i) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            static_string.storage[i] = static_cast<u8>(offset_in_words >> (i * 8));
+#else
+            static_string.storage[MAX_SHORT_STRING_BYTE_COUNT - 1 - i] = static_cast<u8>(offset_in_words >> (i * 8));
+#endif
+        }
+        return Utf16StringBase { static_string };
     }
 
     [[nodiscard]] ALWAYS_INLINE bool has_fly_string_storage() const
     {
-        if (has_short_ascii_storage())
+        if (!has_long_storage())
             return true;
         auto const* data = data_without_union_member_assertion();
         return !data || data->is_fly_string();
@@ -299,10 +354,7 @@ public:
     // This is primarily interesting to unit tests.
     [[nodiscard]] ALWAYS_INLINE bool has_long_ascii_storage() const
     {
-        if (has_short_ascii_storage())
-            return false;
-
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->has_ascii_storage();
         return false;
     }
@@ -316,18 +368,15 @@ public:
     // This is primarily interesting to unit tests.
     [[nodiscard]] ALWAYS_INLINE bool has_long_utf16_storage() const
     {
-        if (has_short_ascii_storage())
-            return false;
-
-        if (auto const* data = data_without_union_member_assertion())
+        if (auto const* data = string_data())
             return data->has_utf16_storage();
         return false;
     }
 
-    // This is primarily interesting to unit tests.
+    // Whether the string is a pointer to reference-counted data.
     [[nodiscard]] ALWAYS_INLINE bool has_long_storage() const
     {
-        return !has_short_ascii_storage();
+        return (short_ascii_string_without_union_member_assertion().byte_count_and_short_string_flag & StringBase::SHORT_STRING_FLAG) == 0;
     }
 
     [[nodiscard]] ALWAYS_INLINE Utf16StringData const* data(Badge<Utf16FlyString>) const
@@ -365,7 +414,33 @@ public:
     }
 
 protected:
-    [[nodiscard]] constexpr FlatPtr raw() const { return bit_cast<FlatPtr>(m_value); }
+    [[nodiscard]] constexpr FlatPtr raw() const
+    {
+        if consteval {
+            // NB: A string made at compile time has short or static storage, which the short string holds.
+            FlatPtr raw_value = m_value.short_ascii_string.byte_count_and_short_string_flag;
+            for (size_t i = 0; i < MAX_SHORT_STRING_BYTE_COUNT; ++i) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                raw_value |= static_cast<FlatPtr>(m_value.short_ascii_string.storage[i]) << ((i + 1) * 8);
+#else
+                raw_value |= static_cast<FlatPtr>(m_value.short_ascii_string.storage[i]) << ((MAX_SHORT_STRING_BYTE_COUNT - i) * 8);
+#endif
+            }
+            return raw_value;
+        } else {
+            return bit_cast<FlatPtr>(m_value);
+        }
+    }
+
+    // The data of a string that does not have short storage: reference-counted data, or the data of a static string.
+    [[nodiscard]] ALWAYS_INLINE Utf16StringData const* string_data() const
+    {
+        if (has_long_storage()) [[likely]]
+            return data_without_union_member_assertion();
+        if (has_static_storage())
+            return utf16_static_string_data(static_string_offset());
+        return nullptr;
+    }
 
     ALWAYS_INLINE void destroy_string() const
     {

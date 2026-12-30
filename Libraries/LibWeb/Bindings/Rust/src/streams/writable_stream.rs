@@ -11,11 +11,10 @@ use std::collections::VecDeque;
 
 use core::cell::Cell;
 
-use ak::Utf16String;
-use libjs_rust::api::{DeferGc, Gc, GcRefCell, MarkedVec, Realm, Trace, Value, Vm};
+use libjs_rust::api::{DeferGc, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::conversions::FromJs;
-use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
+use crate::bindings::interface::{Ref, Wrappable, allocate, upcast, with_temporary_execution_context_and_callbacks};
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
@@ -72,7 +71,7 @@ impl AnyWritableStream {
     pub(crate) fn stream(self) -> Ref<WritableStream> {
         match self {
             Self::WritableStream(stream) => stream,
-            Self::FileSystemWritableFileStream(stream) => stream.stream(),
+            Self::FileSystemWritableFileStream(stream) => upcast(stream),
         }
     }
 }
@@ -80,33 +79,29 @@ impl AnyWritableStream {
 // https://streams.spec.whatwg.org/#writablestream
 #[derive(Trace)]
 pub(crate) struct WritableStream {
-    /// The cell of the stream, which the stream hands to the abstract operations that its methods perform on it.
-    /// NB: An object of an interface that inherits from WritableStream owns a WritableStream of its own, on which a
-    ///     method of WritableStream that is called on that object runs. It has no cell to run on other than this.
-    this: Cell<Option<Ref<WritableStream>>>,
     /// The realm of the stream, which its promises and the results of its operations are created in.
-    realm: Cell<Gc<Realm>>,
+    realm: RecordedCell<Gc<Realm>>,
     // https://streams.spec.whatwg.org/#writablestream-backpressure
     backpressure: Cell<bool>,
     // https://streams.spec.whatwg.org/#writablestream-closerequest
-    close_request: Cell<Option<StoredPromise>>,
+    close_request: RecordedCell<Option<StoredPromise>>,
     // https://streams.spec.whatwg.org/#writablestream-controller
-    controller: Cell<Option<Ref<WritableStreamDefaultController>>>,
+    controller: RecordedCell<Option<Ref<WritableStreamDefaultController>>>,
     // https://streams.spec.whatwg.org/#writablestream-detached
     detached: Cell<bool>,
     // https://streams.spec.whatwg.org/#writablestream-inflightwriterequest
-    in_flight_write_request: Cell<Option<StoredPromise>>,
+    in_flight_write_request: RecordedCell<Option<StoredPromise>>,
     // https://streams.spec.whatwg.org/#writablestream-inflightcloserequest
-    in_flight_close_request: Cell<Option<StoredPromise>>,
+    in_flight_close_request: RecordedCell<Option<StoredPromise>>,
     // https://streams.spec.whatwg.org/#writablestream-pendingabortrequest
-    pending_abort_request: Cell<Option<PendingAbortRequest>>,
+    pending_abort_request: RecordedCell<Option<PendingAbortRequest>>,
     // https://streams.spec.whatwg.org/#writablestream-state
     #[gc(untraced)]
     state: Cell<WritableStreamState>,
     // https://streams.spec.whatwg.org/#writablestream-storederror
-    stored_error: Cell<StoredValue>,
+    stored_error: RecordedCell<StoredValue>,
     // https://streams.spec.whatwg.org/#writablestream-writer
-    writer: Cell<Option<Ref<WritableStreamDefaultWriter>>>,
+    writer: RecordedCell<Option<Ref<WritableStreamDefaultWriter>>>,
     // https://streams.spec.whatwg.org/#writablestream-writerequests
     write_requests: GcRefCell<VecDeque<StoredPromise>>,
 }
@@ -114,27 +109,19 @@ pub(crate) struct WritableStream {
 impl Wrappable for WritableStream {}
 
 impl WritableStream {
-    /// A new WritableStream in the realm, which InitializeWritableStream has initialized.
-    pub(crate) fn allocate(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
-        let stream = allocate(vm, |defer_gc| Self::new(defer_gc, realm));
-        stream.this.set(Some(stream));
-        stream
-    }
-
-    fn new(_: &DeferGc<'_>, realm: Gc<Realm>) -> Self {
+    pub(crate) fn new(_: &DeferGc<'_>, realm: Gc<Realm>) -> Self {
         Self {
-            this: Cell::new(None),
-            realm: Cell::new(realm),
+            realm: RecordedCell::new(realm),
             backpressure: Cell::new(false),
-            close_request: Cell::new(None),
-            controller: Cell::new(None),
+            close_request: RecordedCell::new(None),
+            controller: RecordedCell::new(None),
             detached: Cell::new(false),
-            in_flight_write_request: Cell::new(None),
-            in_flight_close_request: Cell::new(None),
-            pending_abort_request: Cell::new(None),
+            in_flight_write_request: RecordedCell::new(None),
+            in_flight_close_request: RecordedCell::new(None),
+            pending_abort_request: RecordedCell::new(None),
             state: Cell::new(WritableStreamState::Writable),
-            stored_error: Cell::new(StoredValue::UNDEFINED),
-            writer: Cell::new(None),
+            stored_error: RecordedCell::new(StoredValue::UNDEFINED),
+            writer: RecordedCell::new(None),
             write_requests: GcRefCell::new(VecDeque::new()),
         }
     }
@@ -143,8 +130,10 @@ impl WritableStream {
         self.realm.get()
     }
 
-    fn this(&self) -> Ref<Self> {
-        self.this.get().expect("a stream knows its cell once it is allocated")
+    pub(crate) fn this(&self) -> Ref<Self> {
+        self.controller()
+            .expect("a stream exposed to script has a controller")
+            .stream()
     }
 
     /// Runs the steps with a context of the realm of the stream.
@@ -208,7 +197,7 @@ impl WritableStream {
         }
 
         // 4. Perform ! InitializeWritableStream(this).
-        let this = Self::allocate(cx.vm(), cx.realm());
+        let this = allocate(cx.vm(), |defer_gc| Self::new(defer_gc, cx.realm()));
 
         // 5. Let sizeAlgorithm be ! ExtractSizeAlgorithm(strategy).
         let size_algorithm = extract_size_algorithm(&strategy);
@@ -338,9 +327,9 @@ impl Transferable for WritableStream {
         with_temporary_execution_context_and_callbacks(cx.realm(), || {
             // 1. If ! IsWritableStreamLocked(value) is true, throw a "DataCloneError" DOMException.
             if is_writable_stream_locked(this) {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "DataCloneError",
-                    Utf16String::from_ascii(b"Cannot transfer locked WritableStream"),
+                    "Cannot transfer locked WritableStream",
                 ));
             }
 
@@ -373,7 +362,7 @@ impl Transferable for WritableStream {
         data_holder: &mut TransferDataReader,
     ) -> WebIdlResult<Ref<Self>> {
         with_temporary_execution_context_and_callbacks(cx.realm(), || {
-            let value = Self::allocate(cx.vm(), cx.realm());
+            let value = allocate(cx.vm(), |defer_gc| Self::new(defer_gc, cx.realm()));
 
             // 1. Let deserializedRecord be ! StructuredDeserializeWithTransfer(dataHolder.[[port]], the current
             //    Realm).
@@ -417,7 +406,7 @@ pub(crate) fn create_writable_stream(
     assert!(is_non_negative_number(Value::from_f64(high_water_mark)));
 
     // 2. Let stream be a new WritableStream.
-    let stream = WritableStream::allocate(cx.vm(), cx.realm());
+    let stream = allocate(cx.vm(), |defer_gc| WritableStream::new(defer_gc, cx.realm()));
 
     // 3. Perform ! InitializeWritableStream(stream).
     initialize_writable_stream(cx.vm(), stream);

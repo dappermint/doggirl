@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
 use std::collections::HashMap;
 
 use ak::Utf16FlyString;
@@ -12,7 +11,7 @@ use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -42,6 +41,10 @@ unsafe impl Trace for IndirectBindings {
         for indirect_binding in self.0.values() {
             indirect_binding.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        IndirectBinding::edge_stores().outside_the_heap()
     }
 }
 
@@ -88,14 +91,6 @@ pub struct ModuleEnvironment {
 }
 
 define_cell!(ModuleEnvironment, Other, extends: [DeclarativeEnvironment, Environment]);
-
-impl Deref for ModuleEnvironment {
-    type Target = DeclarativeEnvironment;
-
-    fn deref(&self) -> &DeclarativeEnvironment {
-        &self.base
-    }
-}
 
 fn module_environment(environment: &Environment) -> &ModuleEnvironment {
     environment

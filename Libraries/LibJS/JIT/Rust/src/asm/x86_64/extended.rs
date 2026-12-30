@@ -156,7 +156,7 @@ impl Assembler<'_> {
         let (x, b) = match rm {
             Rm::Reg(register) => (false, register & 8 != 0),
             Rm::Mem(address) => (
-                address.index.is_some_and(|(index, _)| index.0 & 8 != 0),
+                address.index.is_some_and(|index| index.register.0 & 8 != 0),
                 address.base.0 & 8 != 0,
             ),
             Rm::Rip(_) => (false, false),
@@ -511,20 +511,6 @@ impl Assembler<'_> {
         self.buffer.emit_u8(amount);
     }
 
-    /// `bzhi dst, src, index`: keeps the low `index` bits of `src`.
-    pub fn bzhi(&mut self, width: Width, dst: Gpr, src: Gpr, index: Gpr) {
-        self.vex_instruction(
-            VexPrefix::None,
-            VexMap::Map0F38,
-            width == Width::W64,
-            0xf5,
-            dst.0,
-            index.0,
-            Rm::Reg(src.0),
-            0,
-        );
-    }
-
     /// `andn dst, inverted, src`: `!inverted & src`.
     pub fn andn(&mut self, width: Width, dst: Gpr, inverted: Gpr, src: Gpr) {
         self.vex_instruction(
@@ -535,6 +521,20 @@ impl Assembler<'_> {
             dst.0,
             inverted.0,
             Rm::Reg(src.0),
+            0,
+        );
+    }
+
+    /// `andn dst, inverted, qword [rip + label]`: `!inverted & label`.
+    pub fn andn_r_label(&mut self, dst: Gpr, inverted: Gpr, label: Label) {
+        self.vex_instruction(
+            VexPrefix::None,
+            VexMap::Map0F38,
+            true,
+            0xf2,
+            dst.0,
+            inverted.0,
+            Rm::Rip(label),
             0,
         );
     }
@@ -573,6 +573,11 @@ impl Assembler<'_> {
     /// `mfence`.
     pub fn mfence(&mut self) {
         self.buffer.emit_bytes(&[0x0f, 0xae, 0xf0]);
+    }
+
+    /// `pause`: a hint that the code spins in a loop waiting for another thread.
+    pub fn pause(&mut self) {
+        self.buffer.emit_bytes(&[0xf3, 0x90]);
     }
 }
 
@@ -654,11 +659,16 @@ mod tests {
         let label = assembler.new_label();
         assembler.vbitwise_r_label(BitwiseOp::And, XMM1, XMM2, label);
         assembler.vmovs_r_label(Precision::Double, XMM3, label);
+        assembler.andn_r_label(R9, R10, label);
         assembler.bind(label);
         let code = assembler.finish().unwrap();
         assert_eq!(
             disassembler::x86_64(&code),
-            ["vandps xmm1, xmm2, xmmword ptr [0x10]", "vmovsd xmm3, qword ptr [0x10]"]
+            [
+                "vandps xmm1, xmm2, xmmword ptr [0x19]",
+                "vmovsd xmm3, qword ptr [0x19]",
+                "andn r9, r10, qword ptr [0x19]"
+            ]
         );
     }
 
@@ -714,8 +724,6 @@ mod tests {
             "shrx rax, r12, rcx" => |a| a.shiftx(ShiftX::Shr, W64, RAX, R12, RCX);
             "rorx eax, ecx, 7" => |a| a.rorx(W32, RAX, RCX, 7);
             "rorx r13, rbx, 0x3f" => |a| a.rorx(W64, R13, RBX, 63);
-            "bzhi eax, ecx, edx" => |a| a.bzhi(W32, RAX, RCX, RDX);
-            "bzhi r9, r10, r11" => |a| a.bzhi(W64, R9, R10, R11);
             "andn eax, ecx, edx" => |a| a.andn(W32, RAX, RCX, RDX);
             "andn r9, r10, r11" => |a| a.andn(W64, R9, R10, R11);
         });
@@ -737,6 +745,7 @@ mod tests {
             "xchg dword ptr [rax], ecx" => |a| a.xchg_mr(4, &Address::new(RAX, 0), RCX);
             "xchg qword ptr [rax], r15" => |a| a.xchg_mr(8, &Address::new(RAX, 0), R15);
             "mfence" => |a| a.mfence();
+            "pause" => |a| a.pause();
         });
     }
 }

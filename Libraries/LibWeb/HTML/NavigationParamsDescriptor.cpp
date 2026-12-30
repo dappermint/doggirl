@@ -135,12 +135,9 @@ ErrorOr<GC::Ref<NavigationParams>> create_navigation_params_from_document(Enviro
         move(document.initialization),
         response,
         create_a_policy_container_from_serialized_policy_container(document.policy_container),
-        document.iframe_element_referrer_policy,
         navigation_timing_type,
         move(document.about_base_url));
     navigation_params->window_to_reuse = window_to_reuse;
-    if (auto const* new_window = navigation_params->initialization.window.get_pointer<NewWindow>(); new_window && new_window->has_reserved_environment)
-        navigation_params->reserved_environment_target_browsing_context = navigable.active_browsing_context();
     navigation_params->fetch_timing_info = move(fetch_timing_info);
     return navigation_params;
 }

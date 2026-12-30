@@ -6,33 +6,35 @@
 
 //! createImageBitmap(), https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
 
-use core::cell::Cell;
+use core::cell::OnceCell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use std::rc::Rc;
 
-use ak::Utf16String;
 use libcompositing_rust::display_list::canvas_2d_recorder::ColorSpace;
 use libgfx_rust::image_frame::ImageFrameHandle;
+use libimagedecoderclient_rust::client::share_encoded_data;
+use libimagedecoderclient_rust::frame::DecodedImageFrame;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::image_decoder;
 
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_event_target::DomEventTarget;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::promise::{TaskSource, deferred_invoke, pending_steps, queue_a_global_task, run_pending_steps};
+use crate::bindings::promise::{OnceSteps, TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::canvas_2d::canvas::CanvasImageSourceKind;
+use crate::html::canvas_bitmap::ReadIn;
 use crate::html::canvas_draw_image::CanvasImageSource;
 use crate::html::canvas_pattern::read_back_current_video_frame;
-use crate::html::html_canvas_element::copy_of_bitmap_without_presenting;
+use crate::html::html_canvas_element::{self, canvas_element};
 use crate::html::image_bitmap::{
     ColorSpaceConversion, ImageBitmap, ImageBitmapOptions, ImageBitmapSource, ImageOrientation, PixelView,
-    ResizeQuality, copy_of_pixels,
+    PremultiplyAlpha, ResizeQuality, copy_of_pixels,
 };
 
 /// The Gfx::ScalingMode of a scaling of a bitmap, in its order.
@@ -61,52 +63,14 @@ unsafe extern "C" {
     /// frame is a Gfx::DecodedImageFrame allocated with new.
     fn web_html_image_frame_reinterpreted_in_srgb(frame: *const c_void) -> *mut c_void;
 
-    /// Begins the pending image decode of the rendering stats of the window of the settings object, if it is one,
-    /// which the decode that web_html_decode_image_for_image_bitmap() runs with the token ends.
+    /// Begins the pending image decode of the rendering stats of the window of the settings object, if it is one, which
+    /// stands for the token.
     fn web_html_begin_image_decode_for_image_bitmap(settings: *mut c_void, token: *mut c_void);
-
-    /// Decodes the image data, and then runs the steps with the cell, after ending the pending image decode of the
-    /// token and writing to the slot what came of it.
-    fn web_html_decode_image_for_image_bitmap(
-        data: *const u8,
-        size: usize,
-        token: *mut c_void,
-        slot: *const DecodedFrameSlot,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void),
-    );
-}
-
-/// What decoding the data of a Blob gives: a frame of its default image or its first frame, a Gfx::DecodedImageFrame
-/// allocated with new that the slot owns, or null if there is none. `decoded` tells whether the data was a supported
-/// image, as the frame can also be missing if there was no memory for it.
-#[repr(C)]
-struct DecodedFrameSlot {
-    frame: Cell<*mut c_void>,
-    decoded: Cell<bool>,
-}
-
-impl DecodedFrameSlot {
-    /// The frame that the decoding wrote, which the caller takes over.
-    fn take_frame(&self) -> Option<ImageFrameHandle> {
-        let frame = NonNull::new(self.frame.replace(core::ptr::null_mut()))?;
-        // SAFETY: The decoding hands over the frame, which the slot no longer owns.
-        Some(unsafe { ImageFrameHandle::adopt(frame.as_ptr()) })
-    }
-}
-
-impl Drop for DecodedFrameSlot {
-    fn drop(&mut self) {
-        drop(self.take_frame());
-    }
+    fn web_html_end_image_decode_for_image_bitmap(token: *mut c_void);
 }
 
 /// The four integers sx, sy, sw and sh, if they are given.
 type SourceRectangle = Option<(i32, i32, i32, i32)>;
-
-fn invalid_state_error(message: &str) -> Exception {
-    Exception::Dom("InvalidStateError", Utf16String::from_utf8(message))
-}
 
 /// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
 pub(crate) fn create_image_bitmap(
@@ -168,16 +132,19 @@ fn create_image_bitmap_steps(
         && (sw == 0 || sh == 0)
     {
         let (value, name) = if sw == 0 { (sw, "sw") } else { (sh, "sh") };
-        reject(Exception::RangeError(Utf16String::from_utf8(&format!(
+        reject(Exception::range_error(&format!(
             "{value} is an invalid value for {name}"
-        ))));
+        )));
         return;
     }
 
     // 2. If either options's resizeWidth or options's resizeHeight is present and is 0, then return a promise rejected
     //    with an "InvalidStateError" DOMException.
     if options.resize_width == Some(0) || options.resize_height == Some(0) {
-        reject(invalid_state_error("resizeWidth/resizeHeight must not be 0"));
+        reject(Exception::dom(
+            "InvalidStateError",
+            "resizeWidth/resizeHeight must not be 0",
+        ));
         return;
     }
 
@@ -187,7 +154,7 @@ fn create_image_bitmap_steps(
     if let Some(canvas_image_source) = image.canvas_image_source()
         && !matches!(canvas_image_source.check_usability(), Ok(true))
     {
-        reject(invalid_state_error("image argument is not usable"));
+        reject(Exception::dom("InvalidStateError", "image argument is not usable"));
         return;
     }
 
@@ -223,7 +190,7 @@ fn create_image_bitmap_steps(
             //    rejected with an "InvalidStateError" DOMException.
             let natural_size = kind.natural_size(element);
             if natural_size.is_none() && (options.resize_width.is_none() || options.resize_height.is_none()) {
-                reject(invalid_state_error("Image data is detached"));
+                reject(Exception::dom("InvalidStateError", "Image data is detached"));
                 return;
             }
             image_element_bitmap(vm, p, element, kind, natural_size, source_rectangle, options);
@@ -237,10 +204,10 @@ fn create_image_bitmap_steps(
             //         the main thread.
             let network_state = unsafe {
                 let node = DomNode::from_ptr(video.cell_ptr().as_ptr()).expect("a video is a node");
-                dom_bindings::media_network_state(node.cell())
+                dom_bindings::media_network_state(node.on_main_thread(), node.cell())
             };
             if network_state == NETWORK_EMPTY {
-                reject(invalid_state_error("Video has no media resource"));
+                reject(Exception::dom("InvalidStateError", "Video has no media resource"));
                 return;
             }
 
@@ -251,7 +218,7 @@ fn create_image_bitmap_steps(
             // NB: The colors of a video can be outside the gamut of sRGB, so the frame is read back in the widest color
             //     space of a canvas.
             let Some(frame) = read_back_current_video_frame(video, ColorSpace::DisplayP3) else {
-                reject(invalid_state_error("Video has no frame"));
+                reject(Exception::dom("InvalidStateError", "Video has no frame"));
                 return;
             };
             let bitmap_data = crop(PixelView::of_frame(&frame), source_rectangle, &options, false);
@@ -271,16 +238,15 @@ fn create_image_bitmap_steps(
             // NB: The bitmap of a canvas element is copied without presenting it, which would clear the drawing buffer
             //     of a WebGL context that does not preserve it.
             let frame = match image {
-                // SAFETY: The wrapper is a live HTMLCanvasElement, whose cell starts at its node.
-                ImageBitmapSource::HTMLCanvasElement(canvas) => copy_of_bitmap_without_presenting(&unsafe {
-                    DomNode::from_ptr(canvas.cell_ptr().as_ptr()).expect("a canvas is a node")
-                }),
+                ImageBitmapSource::HTMLCanvasElement(canvas) => {
+                    html_canvas_element::frame(&canvas_element(canvas), ReadIn::ColorSpaceOfContext)
+                }
                 _ => canvas.frame(),
             };
             // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
             //         Spec issue: https://github.com/whatwg/html/issues/3323
             let Some(frame) = frame else {
-                reject(invalid_state_error("Image size is invalid"));
+                reject(Exception::dom("InvalidStateError", "Image size is invalid"));
                 return;
             };
             let bitmap_data = crop(PixelView::of_frame(&frame), source_rectangle, &options, false);
@@ -294,7 +260,7 @@ fn create_image_bitmap_steps(
             // AD-HOC: An ImageBitmap that is not detached has no bitmap data if the bitmap it was created from had
             //         none, as that of an OffscreenCanvas that has no size.
             let Some(frame) = source_image_bitmap.frame() else {
-                reject(invalid_state_error("Image size is invalid"));
+                reject(Exception::dom("InvalidStateError", "Image size is invalid"));
                 return;
             };
 
@@ -314,10 +280,7 @@ fn create_image_bitmap_steps(
                 blob,
                 source_rectangle,
                 options,
-                slot: Rc::new(DecodedFrameSlot {
-                    frame: Cell::new(core::ptr::null_mut()),
-                    decoded: Cell::new(false),
-                }),
+                frame: Rc::new(OnceCell::new()),
             };
             // NB: The pending image decode of the rendering stats begins before the decode is deferred, so that the
             //     stats of the task that calls createImageBitmap() count it. The promise stands for the decode.
@@ -329,21 +292,28 @@ fn create_image_bitmap_steps(
                 //    object, then queue a global task, using the bitmap task source, to reject promise with an
                 //    "InvalidStateError" DOMException and abort these steps.
                 // FIXME: I guess this is always fine for us as the data is already read.
-                let (data, size) = {
-                    let image_data = decode.blob.raw_bytes();
-                    (image_data.as_ptr(), image_data.len())
-                };
+                let encoded_data = share_encoded_data(&decode.blob.raw_bytes());
 
                 // FIXME: 2. Apply the image sniffing rules to determine the file format of imageData, with MIME type
                 //           of image (as given by image's type attribute) giving the official type.
 
+                let decoded_frame = decode.frame.clone();
                 let token = decode.p.as_ptr().cast();
-                let slot = Rc::as_ptr(&decode.slot);
-                let cell = pending_steps(vm, decode, decoded_blob);
-                // SAFETY: The cell is live and keeps the promise, which is the token, and the blob and so its data
-                //         alive, which the call copies, and the slot lives as long as the cell, which keeps what the
-                //         steps capture.
-                unsafe { web_html_decode_image_for_image_bitmap(data, size, token, slot, cell, run_pending_steps) };
+                let premultiply_alpha = decode.options.premultiply_alpha != PremultiplyAlpha::None;
+                let steps = OnceSteps::new(vm, decode, decoded_blob).rooted();
+                image_decoder::decode_image(encoded_data, None, None, premultiply_alpha, move |image| {
+                    // SAFETY: The steps keep the promise, which is the token, alive.
+                    unsafe { web_html_end_image_decode_for_image_bitmap(token) };
+                    if let Ok(image) = image {
+                        // NB: Nothing shows the gain map of a bitmap.
+                        let frame = image.first_frame.map(|frame| DecodedImageFrame {
+                            gain_map: None,
+                            ..frame
+                        });
+                        let _ = decoded_frame.set(frame.and_then(ImageFrameHandle::receive));
+                    }
+                    steps.run();
+                });
             });
             return;
         }
@@ -353,11 +323,14 @@ fn create_image_bitmap_steps(
             // 2. If IsDetachedBuffer(buffer) is true, then return a promise rejected with an "InvalidStateError"
             //    DOMException.
             if image_data.is_detached() {
-                reject(invalid_state_error("Image data is detached"));
+                reject(Exception::dom("InvalidStateError", "Image data is detached"));
                 return;
             }
             let Some(pixels) = image_data.pixels() else {
-                reject(invalid_state_error("Image data is detached or out-of-bounds"));
+                reject(Exception::dom(
+                    "InvalidStateError",
+                    "Image data is detached or out-of-bounds",
+                ));
                 return;
             };
 
@@ -368,7 +341,7 @@ fn create_image_bitmap_steps(
             let fits_in_a_bitmap =
                 width <= 0xffff && height <= 0xffff && u64::from(width) * u64::from(height) * 4 <= i32::MAX as u64;
             if !fits_in_a_bitmap {
-                reject(invalid_state_error("Image size is too large"));
+                reject(Exception::dom("InvalidStateError", "Image size is too large"));
                 return;
             }
             let (width, height) = (width as i32, height as i32);
@@ -404,6 +377,7 @@ fn image_element_bitmap(
     //    formatting. If this is an animated image, imageBitmap's bitmap data must only be taken from the default image
     //    of the animation (the one that the format defines is to be used when animation is not supported or is
     //    disabled), or, if there is no such image, the first frame of the animation.
+    let premultiply_alpha = options.premultiply_alpha != PremultiplyAlpha::None;
     let frame = match natural_size {
         Some(natural_size) => {
             match rasterize_vector_image_for_resize(element, kind, natural_size, source_rectangle, options) {
@@ -412,19 +386,26 @@ fn image_element_bitmap(
                     options = raster.options;
                     Some(raster.frame)
                 }
-                None => kind.frame(element),
+                None => kind
+                    .frame_rasterized_at(element, 0, 0, premultiply_alpha)
+                    .map(|(frame, _)| frame),
             }
         }
         None => {
             let size = |length: Option<u32>| {
                 i32::try_from(length.expect("the resize options are present")).unwrap_or(i32::MAX)
             };
-            kind.frame_rasterized_at(element, size(options.resize_width), size(options.resize_height))
-                .map(|(frame, _)| frame)
+            kind.frame_rasterized_at(
+                element,
+                size(options.resize_width),
+                size(options.resize_height),
+                premultiply_alpha,
+            )
+            .map(|(frame, _)| frame)
         }
     };
     let Some(frame) = frame else {
-        p.reject_with_exception(vm, invalid_state_error("Image could not be rendered"));
+        p.reject_with_exception(vm, Exception::dom("InvalidStateError", "Image could not be rendered"));
         return;
     };
     let bitmap_data = crop_to_the_source_rectangle_with_formatting(
@@ -449,7 +430,7 @@ fn resolve_with_new_image_bitmap(vm: &Vm, p: StoredPromise, bitmap_data: Option<
     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
     //         Spec issue: https://github.com/whatwg/html/issues/3323
     let Some(bitmap_data) = bitmap_data else {
-        p.reject_with_exception(vm, invalid_state_error("Image size is invalid"));
+        p.reject_with_exception(vm, Exception::dom("InvalidStateError", "Image size is invalid"));
         return;
     };
     let image_bitmap = ImageBitmap::create(vm, Some(bitmap_data));
@@ -486,7 +467,7 @@ fn queue_rejection(vm: &Vm, p: StoredPromise, message: &'static str) {
             with_temporary_execution_context_and_callbacks(rejection.p.realm(), || {
                 rejection
                     .p
-                    .reject_with_exception(vm, invalid_state_error(rejection.message));
+                    .reject_with_exception(vm, Exception::dom("InvalidStateError", rejection.message));
             });
         },
     );
@@ -501,9 +482,10 @@ struct BlobDecode {
     source_rectangle: SourceRectangle,
     #[gc(untraced)]
     options: ImageBitmapOptions,
-    /// The slot that the decoding writes what came of it to.
+    /// The frame of the default image or the first frame, once the data is decoded, or none if there was no memory for it. It is
+    /// not set for data that is not a supported image.
     #[gc(untraced)]
-    slot: Rc<DecodedFrameSlot>,
+    frame: Rc<OnceCell<Option<ImageFrameHandle>>>,
 }
 
 /// The steps for a Blob once its data is decoded.
@@ -512,13 +494,13 @@ fn decoded_blob(vm: &Vm, decode: BlobDecode) {
     //    corrupted in some fatal way such that the image dimensions cannot be obtained (e.g., a vector graphic with no
     //    natural size), then queue a global task, using the bitmap task source, to reject promise with an
     //    "InvalidStateError" DOMException and abort these steps.
-    if !decode.slot.decoded.get() {
+    let Some(frame) = decode.frame.get() else {
         queue_rejection(vm, decode.p, "Image does not contain a supported image format");
         return;
-    }
+    };
     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
     //         Spec issue: https://github.com/whatwg/html/issues/3323
-    let Some(frame) = decode.slot.take_frame() else {
+    let Some(frame) = frame else {
         queue_rejection(vm, decode.p, "Image size is invalid");
         return;
     };
@@ -530,7 +512,7 @@ fn decoded_blob(vm: &Vm, decode: BlobDecode) {
     let bitmap_data = crop_to_the_source_rectangle_with_formatting(
         vm,
         decode.p,
-        &PixelView::of_frame(&frame),
+        &PixelView::of_frame(frame),
         decode.source_rectangle,
         &decode.options,
         true,
@@ -620,7 +602,12 @@ fn rasterize_vector_image_for_resize(
     }
 
     // NB: Only a vector image is rasterized at the raster size.
-    let (frame, rasterized) = kind.frame_rasterized_at(element, raster_width as i32, raster_height as i32)?;
+    let (frame, rasterized) = kind.frame_rasterized_at(
+        element,
+        raster_width as i32,
+        raster_height as i32,
+        options.premultiply_alpha != PremultiplyAlpha::None,
+    )?;
     if !rasterized {
         return None;
     }
@@ -738,12 +725,21 @@ fn crop_to_the_source_rectangle_with_formatting(
     //       display device color profile.
     let in_srgb = image_is_image_element_or_blob && options.color_space_conversion == ColorSpaceConversion::None;
 
+    // 10. Let val be the value of premultiplyAlpha member of options, and then run these substeps:
+    //     1. If val is "default", the alpha premultiplication behavior is implementation-specific, and should be chosen
+    //        according to implementation deems optimal for drawing images onto the canvas.
+    //     2. If val is "premultiply", the output that is not premultiplied by alpha must have its color components
+    //        multiplied by alpha and that is premultiplied by alpha must be left untouched.
+    //     3. If val is "none", the output that is not premultiplied by alpha must be left untouched and that is
+    //        premultiplied by alpha must have its color components divided by alpha.
+    let premultiply_alpha = options.premultiply_alpha != PremultiplyAlpha::None;
+
     // OPTIMIZATION: Output is flipped and put in sRGB as it is copied, unless step 7 scales it.
     let is_scaled = (output_width, output_height) != (source_rectangle.2, source_rectangle.3);
     let mut output = if is_scaled {
-        copy_of_pixels(realm, input, source_rectangle, false, false)?
+        copy_of_pixels(realm, input, source_rectangle, false, false, premultiply_alpha)?
     } else {
-        copy_of_pixels(realm, input, source_rectangle, flip, in_srgb)?
+        copy_of_pixels(realm, input, source_rectangle, flip, in_srgb, premultiply_alpha)?
     };
 
     // 7. Scale output to the size specified by outputWidth and outputHeight. The user agent should use the value of the
@@ -819,8 +815,6 @@ fn crop_to_the_source_rectangle_with_formatting(
         let relabeled = unsafe { web_html_image_frame_reinterpreted_in_srgb(output.as_raw()) };
         output = (!relabeled.is_null()).then(|| unsafe { ImageFrameHandle::adopt(relabeled) })?;
     }
-
-    // FIXME: 10. Let val be the value of premultiplyAlpha member of options, and then run these substeps:
 
     // 11. Return output.
     Some(output)

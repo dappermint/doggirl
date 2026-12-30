@@ -8,6 +8,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
@@ -69,10 +70,13 @@ private:
     void did_start_session(u64 session_generation, ByteString const& predicted_request_handle, DBusMessage& reply);
     void did_receive_signal(DBusMessage&);
     void did_respond_to_start(DBusMessage&);
+    void did_respond_to_closing_start(DBusMessage&);
+    void remember_answer_of_user(u32 response);
     void did_update_location(DBusMessage&);
     void did_close_session_from_portal();
     void did_change_portal_owner(PortalOwnerChange const&);
     void restart_session_for_watchers();
+    bool put_off_retry_that_may_ask_user();
     void retry_later_for_watchers();
     void deliver(Core::GeolocationCoordinates const&);
     void close_session_if_unused();
@@ -91,6 +95,19 @@ private:
         Started,
     };
     SessionState m_session_state { SessionState::Closed };
+    // A portal keeps the user's answer, so it doesn't ask again for each session that it starts.
+    void set_may_be_asking_user(bool);
+    void close_start_request(ByteString const& request_handle, bool may_be_asking_user);
+    void report_system_prompt();
+    bool m_may_be_asking_user { false };
+    // The requests that were given up while the portal may be asking the user. The portal can only close a request that
+    // it has replied to, and can keep the dialog open until it replies to that as well.
+    HashTable<ByteString> m_start_requests_being_closed;
+    bool m_start_has_reply { false };
+    bool m_has_reported_system_prompt { false };
+    bool m_has_answer_of_user { false };
+    // Whether no page has asked for the location since the session was started again for its watchers.
+    bool m_session_is_retry { false };
     // Bumped whenever the session closes, so the replies about a session closed since are told apart.
     u64 m_session_generation { 0 };
     u64 m_next_token { 0 };

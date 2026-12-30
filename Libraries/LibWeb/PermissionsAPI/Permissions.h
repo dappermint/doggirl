@@ -11,11 +11,10 @@
 #include <AK/Types.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibWeb/Bindings/PermissionStatus.h>
-#include <LibWeb/Bindings/Permissions.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/Bindings/PermissionStatus.h>
 #include <LibWebCommon/Permissions/Permissions.h>
 
 namespace Web::PermissionsAPI {
@@ -35,12 +34,5 @@ enum class DeviceIsNamed : u8 {
     Yes,
 };
 void request_permission_with_user_prompt(Web::Permissions::PermissionName, HTML::EnvironmentSettingsObject&, PermissionDecisionCallback, DeviceIsNamed = DeviceIsNamed::No);
-
-class Permissions : public Bindings::RustInterfaceCell {
-    WEB_RUST_INTERFACE(Permissions, permissions)
-
-public:
-    [[nodiscard]] static GC::Ref<Permissions> create();
-};
 
 }

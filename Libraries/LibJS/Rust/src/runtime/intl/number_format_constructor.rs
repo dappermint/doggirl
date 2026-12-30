@@ -5,14 +5,13 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, ordinary_create_from_constructor_of};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -25,8 +24,7 @@ use crate::runtime::intl::abstract_operations::{
 use crate::runtime::intl::intl::Intl;
 use crate::runtime::intl::number_format::{ComputedRoundingPriority, NumberFormat, NumberFormatBase, currency_digits};
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::ordinary_has_instance;
@@ -46,59 +44,25 @@ fn ascii_uppercase_currency_code(currency: Utf16View<'_>) -> Utf16String {
     Utf16String::from_utf16(&code)
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct NumberFormatConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    NumberFormatConstructor,
-    initialize: NumberFormatConstructor::initialize,
-    call: NumberFormatConstructor::call,
-    construct: NumberFormatConstructor::construct
-);
+define_constructor!(NumberFormatConstructor, NumberFormat);
 
 impl NumberFormatConstructor {
     // 16.1 The Intl.NumberFormat Constructor, https://tc39.es/ecma402/#sec-intl-numberformat-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<NumberFormatConstructor> {
-        realm.create_object(vm, |_| NumberFormatConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.NumberFormat.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 16.2.1 Intl.NumberFormat.prototype, https://tc39.es/ecma402/#sec-intl.numberformat.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().intl_number_format_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_number_format_prototype(vm));
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.supportedLocalesOf,
-            raw_native!(NumberFormatConstructor::supported_locales_of),
-            1,
-            attr,
-            None,
+            &[(
+                &NAMES.supportedLocalesOf,
+                raw_native!(NumberFormatConstructor::supported_locales_of),
+                1,
+            )],
         );
 
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 0);
     }
 
     // 16.1.1 Intl.NumberFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-intl.numberformat
@@ -123,7 +87,7 @@ impl NumberFormatConstructor {
     // 16.1.1 Intl.NumberFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-intl.numberformat
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
         let realm = vm.current_realm().expect("a constructor runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         let locales_value = vm.argument(0);
         let options_value = vm.argument(1);
@@ -346,7 +310,7 @@ pub fn set_number_format_digit_options(
     mut default_max_fraction_digits: i32,
     notation: Notation,
 ) -> ThrowCompletionOr<()> {
-    let names = &vm.names;
+    let names = &NAMES;
 
     // 1. Let mnid be ? GetNumberOption(options, "minimumIntegerDigits", 1, 21, 1).
     let min_integer_digits = get_number_option(vm, options, &names.minimumIntegerDigits, 1, 21, Some(1))?
@@ -613,7 +577,7 @@ pub fn set_number_format_digit_options(
 
 // 16.1.3 SetNumberFormatUnitOptions ( intlObj, options ), https://tc39.es/ecma402/#sec-setnumberformatunitoptions
 pub fn set_number_format_unit_options(vm: &Vm, intl_object: &NumberFormat, options: &Object) -> ThrowCompletionOr<()> {
-    let names = &vm.names;
+    let names = &NAMES;
 
     // 1. Let style be ? GetOption(options, "style", STRING, « "decimal", "percent", "currency", "unit" », "decimal").
     let style = get_option(

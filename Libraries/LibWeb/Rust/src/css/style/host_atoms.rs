@@ -9,7 +9,7 @@
 //! host's own thread, without a lock or a write to the engine: one hash lookup on the name's raw identity.
 
 use super::atoms::{AtomLease, ReclaimedStyleAtom};
-use super::engine_calls::EngineWrite;
+use super::engine_calls::{EngineWrite, with_engine};
 use super::index::{AttributeNameForms, StyleAtomID};
 use crate::css::declaration_block::SharedDeclarationBlock;
 use crate::css::ffi_support::{FfiUtf16View, ascii_lowercase};
@@ -53,12 +53,12 @@ pub(crate) struct HostAtoms {
     names_unread_attr_generation: u64,
     /// What the `attr()`s of the declarations the host handed the engine can read.
     attr_names_read: AttrNamesRead,
+    /// The generation of attr() reads at the last check of all the withheld names. A change to
+    /// the selectors that test attributes or a reclamation of atoms clears it.
+    withheld_names_checked_at: Option<u64>,
     /// The attribute names the host withheld from the engine as nothing read them, by the raw identities of their local
     /// names and namespaces, zero for none: once something may read one, the host publishes it for every element.
     withheld_attribute_names: FastMap<(usize, usize), (RetainedUtf16FlyString, Option<RetainedUtf16FlyString>)>,
-    /// Last `(selector_attribute_value_text_requirements_version, attr_names_read_generation)` at which
-    /// `document_host_take_withheld_attribute_names_now_read` verified no withheld attribute is read.
-    withheld_checked_versions: Option<(u64, u64)>,
 }
 
 /// The other names an attribute name answers to, and the local name an `attr()` reads it by where it is in no namespace.
@@ -123,7 +123,7 @@ impl HostAtoms {
         });
         self.names_read.retain(|name| !reclaimed.contains(name));
         self.names_known_unread.retain(|name| !reclaimed.contains(name));
-        self.withheld_checked_versions = None;
+        self.withheld_names_checked_at = None;
         self.generation += 1;
     }
 }
@@ -260,20 +260,6 @@ pub(crate) fn set_element_language(host: &DocumentHost, node: u32, language: u32
 /// # Safety
 /// `host` must be a live document host, on its document's thread, `local_name` the raw identity of a live
 /// `AK::Utf16FlyString`, and `namespace` that of a live non-empty one, or zero for no namespace.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_intern_attribute_name(
-    host: &DocumentHost,
-    local_name: usize,
-    namespace: usize,
-) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { intern_attribute_name(host, local_name, namespace) }.0
-}
-
-/// See [`document_host_intern_attribute_name`].
-///
-/// # Safety
-/// As for [`document_host_intern_attribute_name`].
 pub(crate) unsafe fn intern_attribute_name(host: &DocumentHost, local_name: usize, namespace: usize) -> StyleAtomID {
     // SAFETY: Guaranteed by the caller.
     let local = unsafe { intern(host, local_name) };
@@ -348,16 +334,6 @@ pub(crate) unsafe fn intern_attribute_name(host: &DocumentHost, local_name: usiz
 /// # Safety
 /// `host` must be a live document host, on its document's thread, `name` an attribute name the host interned, and
 /// `value` the raw identity of a live `AK::Utf16FlyString`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_intern_attribute_value(host: &DocumentHost, name: u32, value: usize) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { intern_attribute_value(host, StyleAtomID(name), value) }.0
-}
-
-/// See [`document_host_intern_attribute_value`].
-///
-/// # Safety
-/// As for [`document_host_intern_attribute_value`].
 pub(crate) unsafe fn intern_attribute_value(host: &DocumentHost, name: StyleAtomID, value: usize) -> StyleAtomID {
     // SAFETY: Guaranteed by the caller.
     let atom = unsafe { intern(host, value) };
@@ -422,39 +398,49 @@ fn value_text_is_known_unread(host: &DocumentHost, name: StyleAtomID) -> bool {
 
 /// Brings what the host knows of the engine's selectors up to date with the writes it queued, where a rule it queued
 /// since its last job left it not knowing: the host asks the engine, which applies them first.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_learn_selector_requirements(host: &DocumentHost, read: &BegunRead) {
+pub(crate) fn document_host_learn_selector_requirements(host: &DocumentHost, read: &BegunRead) {
     if host.known_selectors_test_local_link().is_none() {
-        host.take_frame_in_with(read);
-        if host.known_selectors_test_local_link().is_none() {
-            host.ask_shallow(read, |_| ());
-        }
+        host.ask(read, |_| ());
     }
 }
 
-/// Whether the host knows that no selector of the engine tests `:local-link`, which spares it resolving the URL of each
-/// link that arrives.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_local_link_is_known_untested(host: &DocumentHost) -> bool {
-    host.known_selectors_test_local_link() == Some(false)
+/// Whether the host knows that no selector of the engine tests `:valid`, `:invalid`, `:user-valid`, `:user-invalid`,
+/// `:in-range` or `:out-of-range`, which spares it checking the constraints of a control as its value moves. Where it
+/// does, it notes that it withheld a control's validity from the engine.
+pub(crate) fn withholds_validity(host: &DocumentHost) -> bool {
+    let is_known_untested = host.known_selectors_test_validity() == Some(false);
+    if is_known_untested {
+        host.engine_memo().validity_state_is_withheld.set(true);
+    }
+    is_known_untested
 }
 
-/// Whether the host knows that no selector of the engine tests `:valid`, `:invalid`, `:user-valid`, `:user-invalid`,
-/// `:in-range` or `:out-of-range`, which spares it checking the constraints of a control as its value moves.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_validity_is_known_untested(host: &DocumentHost) -> bool {
-    host.known_selectors_test_validity() == Some(false)
+/// The states the host withheld from the engine that a selector may test, which it withholds no longer.
+#[derive(Default)]
+pub(super) struct WithheldStatesNowRead {
+    pub(super) local_link_state: bool,
+    pub(super) validity_state: bool,
+}
+
+pub(super) fn take_withheld_states_now_read(host: &DocumentHost, read: &BegunRead) -> WithheldStatesNowRead {
+    let memo = host.engine_memo();
+    let mut now_read = WithheldStatesNowRead::default();
+    if !memo.local_link_state_is_withheld.get() && !memo.validity_state_is_withheld.get() {
+        return now_read;
+    }
+    document_host_learn_selector_requirements(host, read);
+    if host.known_selectors_test_local_link() != Some(false) {
+        now_read.local_link_state = memo.local_link_state_is_withheld.take();
+    }
+    if host.known_selectors_test_validity() != Some(false) {
+        now_read.validity_state = memo.validity_state_is_withheld.take();
+    }
+    now_read
 }
 
 /// Whether the host knows that nothing of the engine reads the attribute name `name`: no selector tests it, by `name` or
 /// the other forms the host published with it, and no `attr()` reads it, by its local name if it has one. Where it does
 /// not know, the host hands the engine each change to the attribute.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_attribute_is_known_unread(host: &DocumentHost, name: u32) -> bool {
-    attribute_is_known_unread(host, StyleAtomID(name))
-}
-
-/// See [`document_host_attribute_is_known_unread`].
 pub(crate) fn attribute_is_known_unread(host: &DocumentHost, name: StyleAtomID) -> bool {
     // The host knows nothing of the selectors where it queued a rule since its last job.
     if host
@@ -494,17 +480,6 @@ pub(crate) fn attribute_is_known_unread(host: &DocumentHost, name: StyleAtomID) 
     !read
 }
 
-/// Whether an `attr()` in the host's declarations may read the attribute `name`.
-pub(crate) fn attribute_may_be_read_by_attr_function(host: &DocumentHost, name: StyleAtomID) -> bool {
-    let atoms = host.engine_memo().atoms.borrow();
-    let Some(PublishedAttributeName { substitution_name, .. }) = atoms.published_attribute_names.get(&name) else {
-        return true;
-    };
-    substitution_name
-        .as_deref()
-        .is_some_and(|local_name| atoms.attr_names_read.may_read(local_name))
-}
-
 /// Notes the attribute in `namespace` called `local_name` as one the host withholds from the engine.
 ///
 /// # Safety
@@ -512,7 +487,6 @@ pub(crate) fn attribute_may_be_read_by_attr_function(host: &DocumentHost, name: 
 /// `AK::Utf16FlyString`, and `namespace` that of a live non-empty one, or zero for no namespace.
 pub(crate) unsafe fn note_attribute_withheld(host: &DocumentHost, local_name: usize, namespace: usize) {
     let mut atoms = host.engine_memo().atoms.borrow_mut();
-    atoms.withheld_checked_versions = None;
     atoms
         .withheld_attribute_names
         .entry((local_name, namespace))
@@ -527,55 +501,67 @@ pub(crate) unsafe fn note_attribute_withheld(host: &DocumentHost, local_name: us
         });
 }
 
-/// Hands `append` the local name and namespace, zero for none, of each attribute name the host withheld from the engine
-/// that something of the engine may read now, which the host withholds no longer. What the host knows of the engine's
-/// selectors is brought up to date first, where it withheld any name.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, and `append` must take each name synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_take_withheld_attribute_names_now_read(
+// New entries are only added for names already known to be unread. Once the whole set
+// has been checked, no name in it needs another lookup until selectors or attr() reads change.
+fn withheld_names_are_current(host: &DocumentHost, atoms: &HostAtoms) -> bool {
+    atoms.withheld_names_checked_at == Some(atoms.attr_names_read.generation())
+        && host
+            .known_selector_attribute_value_text_requirements_version()
+            .is_some()
+}
+
+/// Whether the host can keep withholding this attribute without interning its name again.
+pub(crate) fn attribute_remains_withheld(host: &DocumentHost, local_name: usize, namespace: usize) -> bool {
+    let atoms = host.engine_memo().atoms.borrow();
+    withheld_names_are_current(host, &atoms) && atoms.withheld_attribute_names.contains_key(&(local_name, namespace))
+}
+
+/// An attribute name the host withheld from the engine that something of the engine may read now.
+pub(super) struct AttributeNameNowRead {
+    pub(super) local_name: RetainedUtf16FlyString,
+    pub(super) namespace: Option<RetainedUtf16FlyString>,
+    pub(super) atom: StyleAtomID,
+}
+
+/// The attribute names the host withheld from the engine that something of the engine may read now, which the host
+/// withholds no longer. What the host knows of the engine's selectors is brought up to date first, where it withheld
+/// any name.
+pub(super) fn take_withheld_attribute_names_now_read(
     host: &DocumentHost,
     read: &BegunRead,
-    context: *mut std::ffi::c_void,
-    append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
-) {
-    let (withheld, attr_gen): (Vec<(usize, usize)>, u64) = {
+) -> Vec<AttributeNameNowRead> {
+    let mut now_read = Vec::new();
+    let withheld: Vec<_> = {
         let atoms = host.engine_memo().atoms.borrow();
-        if atoms.withheld_attribute_names.is_empty() {
-            return;
+        if atoms.withheld_attribute_names.is_empty() || withheld_names_are_current(host, &atoms) {
+            return now_read;
         }
-        let attr_gen = atoms.attr_names_read.generation();
-        if let Some(sel_ver) = host.known_selector_attribute_value_text_requirements_version()
-            && atoms.withheld_checked_versions == Some((sel_ver, attr_gen))
-        {
-            return;
-        }
-        (atoms.withheld_attribute_names.keys().copied().collect(), attr_gen)
+        atoms.withheld_attribute_names.keys().copied().collect()
     };
     document_host_learn_selector_requirements(host, read);
     for (local_name, namespace) in withheld {
         // SAFETY: The host holds a reference to each name it withheld.
-        let name = unsafe { intern_attribute_name(host, local_name, namespace) };
-        if attribute_is_known_unread(host, name) {
+        let atom = unsafe { intern_attribute_name(host, local_name, namespace) };
+        if attribute_is_known_unread(host, atom) {
             continue;
         }
-        let names = host
+        let withheld = host
             .engine_memo()
             .atoms
             .borrow_mut()
             .withheld_attribute_names
             .remove(&(local_name, namespace));
-        // SAFETY: Guaranteed by the caller. The names live until the entry is dropped after the call.
-        unsafe { append(context, local_name, namespace) };
-        drop(names);
-    }
-    if let Some(sel_ver) = host.known_selector_attribute_value_text_requirements_version() {
-        let mut atoms = host.engine_memo().atoms.borrow_mut();
-        if atoms.attr_names_read.generation() == attr_gen {
-            atoms.withheld_checked_versions = Some((sel_ver, attr_gen));
+        if let Some((local_name, namespace)) = withheld {
+            now_read.push(AttributeNameNowRead {
+                local_name,
+                namespace,
+                atom,
+            });
         }
     }
+    let mut atoms = host.engine_memo().atoms.borrow_mut();
+    atoms.withheld_names_checked_at = Some(atoms.attr_names_read.generation());
+    now_read
 }
 
 /// Notes what the `attr()`s of the declarations `change` hands the engine can read. Every write of the host goes through
@@ -604,6 +590,7 @@ pub(crate) fn note_attr_names_read_by_change(host: &DocumentHost, change: &Arena
                     .include(rules.attr_names_read(*source_identity));
             }
             Rule::RuleDeclarations { declarations: None, .. }
+            | Rule::TextSelectors(_)
             | Rule::AddSheet { .. }
             | Rule::BeginSheetRulesReplacement(_)
             | Rule::ReplaceSelectors { .. }
@@ -643,7 +630,7 @@ pub(crate) fn note_attr_names_read_by_change(host: &DocumentHost, change: &Arena
             | Engine::RetireTexts(_)
             | Engine::TreeScopeRoot { .. }
             | Engine::ElementIdName { .. }
-            | Engine::TextData { .. }
+            | Engine::TextData(..)
             | Engine::AdoptAtom(_)
             | Engine::ParkRandomBaseValues { .. }
             | Engine::UnparkRandomBaseValues { .. }
@@ -699,18 +686,17 @@ pub(crate) fn note_attr_names_read_by_tokens(
 pub(crate) fn forget_attribute_names_known_unread(host: &DocumentHost) {
     let mut atoms = host.engine_memo().atoms.borrow_mut();
     atoms.names_known_unread.clear();
-    atoms.withheld_checked_versions = None;
+    atoms.withheld_names_checked_at = None;
 }
 
 /// Brings what the host knows of the engine's requirements of attribute value text up to date, and hands the engine
 /// the text of every value the host withheld under a name something reads now: only those values, rather than every attribute
 /// of the document again.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_refresh_attribute_value_text_requirements(host: &DocumentHost, read: &BegunRead) {
+pub(super) fn refresh_attribute_value_text_requirements(host: &DocumentHost, read: &BegunRead) {
     // The host knows where the requirements are where it queued no rule since its last job.
     let selector_requirements = match host.known_selector_attribute_value_text_requirements_version() {
         Some(version) => version,
-        None => super::engine_calls::with_engine_shallow(read, host, |engine| {
+        None => with_engine(read, host, |engine| {
             engine.selector_attribute_value_text_requirements_version()
         }),
     };

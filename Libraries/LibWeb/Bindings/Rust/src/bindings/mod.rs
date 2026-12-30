@@ -19,15 +19,13 @@
     reason = "the asynchronous iterator steps are built-in functions, which can throw"
 )]
 pub(crate) mod async_iterable;
+pub(crate) mod attr_associated_elements;
 pub(crate) mod callback;
 pub(crate) mod conversions;
 pub(crate) mod cpp_cell;
-pub(crate) mod cpp_steps;
 pub(crate) mod custom_element_prototype;
-pub(crate) mod dom_event;
 pub(crate) mod dom_event_target;
 pub(crate) mod dom_node;
-pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
 #[cfg(web_idl_bindings)]
 pub(crate) mod event_handlers;
@@ -35,11 +33,12 @@ pub(crate) mod event_target;
 #[cfg(web_idl_bindings)]
 pub(crate) mod generated;
 pub(crate) mod global_object;
+#[cfg(web_idl_bindings)]
+pub(crate) mod host_member;
 pub(crate) mod interface;
 pub(crate) mod intrinsics;
 pub(crate) mod iterable;
 pub(crate) mod lent_string;
-pub(crate) mod location;
 pub(crate) mod maplike;
 pub(crate) mod new_global_object;
 pub(crate) mod pending_exception;
@@ -57,15 +56,14 @@ pub(crate) mod world_boundary;
 pub(crate) mod world_realms;
 mod world_value;
 pub(crate) mod wrapper;
+pub(crate) mod wrapper_world;
 
 use ak::Utf16String;
 use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
-use libweb_rust::dom::bindings::{
-    OnMainThreadByContract, pop_element_queue_and_invoke_custom_element_reactions, push_element_queue,
-};
+use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use crate::bindings::world::BrandedCallContext;
-use crate::webidl::dom_exception::{self, DOMExceptionFields};
+use crate::webidl::dom_exception;
 
 /// Runs the steps of a [CEReactions] construct, https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
 /// An exception of the steps is in the result, which the caller rethrows after the reactions ran.
@@ -77,20 +75,7 @@ pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> 
     // SAFETY: The bindings run on the main thread.
     let cx = unsafe { OnMainThreadByContract::new() };
 
-    // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
-    push_element_queue(cx);
-
-    // 2. Run the originally-specified steps for this construct, catching any exceptions. If the steps return a value,
-    //    let value be the returned value. If they throw an exception, let exception be the thrown exception.
-    let value_or_exception = original_steps();
-
-    // 3. Let queue be the result of popping from this object's relevant agent's custom element reactions stack.
-    // 4. Invoke custom element reactions in queue.
-    pop_element_queue_and_invoke_custom_element_reactions(cx);
-
-    // 5. If an exception exception was thrown by the original steps, rethrow exception.
-    // 6. If a value value was returned from the original steps, return value.
-    value_or_exception
+    libweb_rust::dom::bindings::with_custom_element_reactions(cx, original_steps)
 }
 
 /// What the bindings pass the implementation of an interface: the VM, and the realm that the implementation creates
@@ -133,20 +118,24 @@ impl From<Throw> for Exception {
 }
 
 impl Exception {
+    // OPTIMIZATION: Creating a message stays out of the code of the callers, which rarely throw.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn type_error(message: &str) -> Self {
         Self::TypeError(Utf16String::from_utf8(message))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn range_error(message: &str) -> Self {
         Self::RangeError(Utf16String::from_utf8(message))
     }
 
-    pub(crate) fn index_size_error(message: Utf16String) -> Self {
-        Self::Dom("IndexSizeError", message)
-    }
-
-    pub(crate) fn syntax_error(message: Utf16String) -> Self {
-        Self::Dom("SyntaxError", message)
+    /// A DOMException with the name, one of https://webidl.spec.whatwg.org/#dfn-error-names-table, and the message.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn dom(name: &'static str, message: &str) -> Self {
+        Self::Dom(name, Utf16String::from_utf8(message))
     }
 
     /// https://webidl.spec.whatwg.org/#es-exceptions
@@ -163,13 +152,11 @@ impl Exception {
             Self::Thrown(throw) => Throw::new(world::value_for_world_of_realm(vm, cx.realm(), throw.value())),
             Self::TypeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::TypeError, message)),
             Self::RangeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::RangeError, message)),
-            Self::Dom(name, message) => {
-                let fields = DOMExceptionFields {
-                    name: Utf16String::from_utf8(name),
-                    message,
-                };
-                Throw::new(Value::from_object(dom_exception::create(cx.realm(), &fields)))
-            }
+            Self::Dom(name, message) => Throw::new(Value::from_object(dom_exception::create(
+                cx.realm(),
+                Utf16String::from_utf8(name),
+                message,
+            ))),
         }
     }
 }

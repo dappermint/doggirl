@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
 use core::ops::ControlFlow;
+use liballocator::Vector;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -13,9 +13,12 @@ use libgc_api::Trace;
 use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::ecmascript_function_object::forwards_its_call;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::weak_map::WeakMap;
@@ -86,7 +89,7 @@ pub fn stack_trace_limit(vm: &Vm, realm: Option<Gc<Realm>>) -> Option<usize> {
         return Some(DEFAULT_STACK_TRACE_LIMIT as usize);
     };
     let error_constructor = realm.intrinsics().error_constructor(vm);
-    let value = error_constructor.storage_get(vm, &vm.names.stackTraceLimit)?.value;
+    let value = error_constructor.storage_get(vm, &NAMES.stackTraceLimit)?.value;
     if value.is_int32() {
         return Some(usize::try_from(value.as_i32()).unwrap_or(0));
     }
@@ -120,7 +123,7 @@ pub struct ErrorData {
     /// attached. Unlike shown_frame_count, it counts the outermost execution context when the walk got to it inside the
     /// limit.
     script_visible_frame_count: usize,
-    cached_string: Cell<Option<Gc<PrimitiveString>>>,
+    cached_string: RecordedCell<Option<Gc<PrimitiveString>>>,
     /// Whether the error data keeps the stack string of its object itself, see ErrorData::set_cached_string().
     caches_string: bool,
 }
@@ -148,6 +151,10 @@ impl ErrorData {
         let mut frames_up_to_new_target = 0;
         let mut found_new_target = false;
         vm.for_each_stack_frame_top_to_bottom(|frame| {
+            // NB: The count is of the frames that capture() walks, which are not those of forwarding builtins.
+            if frame.function.is_some_and(|function| forwards_its_call(vm, function)) {
+                return ControlFlow::Continue(());
+            }
             frames_up_to_new_target += 1;
             if frame.function == Some(new_target) {
                 found_new_target = true;
@@ -176,7 +183,7 @@ impl ErrorData {
             traceback: Vec::new(),
             shown_frame_count: Some(0),
             script_visible_frame_count: 0,
-            cached_string: Cell::new(None),
+            cached_string: RecordedCell::new(None),
             caches_string: true,
         }
     }
@@ -190,7 +197,7 @@ impl ErrorData {
             }],
             shown_frame_count: Some(0),
             script_visible_frame_count: 1,
-            cached_string: Cell::new(None),
+            cached_string: RecordedCell::new(None),
             caches_string: true,
         }
     }
@@ -208,7 +215,7 @@ impl ErrorData {
                     traceback: Vec::new(),
                     shown_frame_count: None,
                     script_visible_frame_count: 0,
-                    cached_string: Cell::new(None),
+                    cached_string: RecordedCell::new(None),
                     caches_string: true,
                 };
             }
@@ -227,7 +234,7 @@ impl ErrorData {
             traceback,
             shown_frame_count,
             script_visible_frame_count,
-            cached_string: Cell::new(None),
+            cached_string: RecordedCell::new(None),
             caches_string: true,
         }
     }
@@ -254,6 +261,9 @@ impl ErrorData {
     /// the realm of a script while code of another realm runs. The frames are left out here, at capture, so that no
     /// script of another realm can read them from the error later. The last value says whether the outermost frame the
     /// walk got to was one of them.
+    ///
+    /// The frames of the builtins that forward their call to another function are left out too, as JIT code calls
+    /// and constructs their targets without them (see forwards_its_call()).
     fn populate_stack(
         vm: &Vm,
         observer: Option<Gc<Realm>>,
@@ -264,6 +274,9 @@ impl ErrorData {
         let mut reached_limit = false;
         let mut outermost_frame_is_hidden = false;
         vm.for_each_stack_frame_top_to_bottom(|frame| {
+            if frame.function.is_some_and(|function| forwards_its_call(vm, function)) {
+                return ControlFlow::Continue(());
+            }
             match skipped_frames {
                 SkippedFrames::Count(0) => {}
                 SkippedFrames::Count(count) => {
@@ -368,9 +381,9 @@ impl ErrorData {
             return Utf16String::default();
         }
 
-        let mut stack_string_builder: Vec<u16> = Vec::new();
+        let mut stack_string_builder: Vector<u16> = Vector::new();
 
-        let append_frame = |builder: &mut Vec<u16>, frame: &TracebackFrame| {
+        let append_frame = |builder: &mut Vector<u16>, frame: &TracebackFrame| {
             let function_name = Utf16View::of_string(&frame.function_name);
             let (filename, line, column) = frame.source_position();
             if syntax == StackFrameSyntax::AtSign {

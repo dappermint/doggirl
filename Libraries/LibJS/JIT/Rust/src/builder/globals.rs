@@ -118,7 +118,7 @@ impl GraphBuilder<'_, '_> {
                 self.embed(environment);
                 let loaded = self.emit_checked(Op::LoadGlobalBinding { environment, index }, &[], Some(Repr::Tagged));
                 match value {
-                    Some(value) => self.speculate_binding_value(loaded, value),
+                    Some(value) => self.speculate_binding_value(loaded, value).unwrap_or(loaded),
                     None => loaded,
                 }
             }
@@ -154,7 +154,7 @@ impl GraphBuilder<'_, '_> {
                 };
                 let object = self.check_shapes(object, &[shape]);
                 let loaded = self.load_named(object, offset);
-                self.speculate_binding_value(loaded, value)
+                self.speculate_binding_value(loaded, value).unwrap_or(loaded)
             }
         };
         self.write(dst, value)?;
@@ -274,8 +274,9 @@ impl GraphBuilder<'_, '_> {
 
     /// Builds `dst = lhs instanceof rhs` for an `rhs` that is a function the
     /// code uses as a constant, whose `@@hasInstance` is the one of
-    /// `%Function.prototype%` while it keeps its shape. Returns false, having
-    /// built nothing, if it cannot speculate.
+    /// `%Function.prototype%` while it keeps its shape and the objects it
+    /// inherits through stay as they are. Returns false, having built
+    /// nothing, if it cannot speculate.
     pub(super) fn try_build_instance_of(
         &mut self,
         dst: Operand,
@@ -300,6 +301,9 @@ impl GraphBuilder<'_, '_> {
                 dictionary_generation: has_instance.dictionary_generation,
             }],
         );
+        if let Some(validity) = has_instance.prototype_chain_validity {
+            self.check_prototype_chain(validity, true);
+        }
         let prototype = self.load_named(function, has_instance.prototype_offset);
         let value = self.read(lhs)?;
         let result = self.emit_checked(Op::HasInPrototypeChain, &[value, prototype], Some(Repr::Bool));
@@ -343,6 +347,12 @@ impl GraphBuilder<'_, '_> {
         if let Some(has_instance) = value.has_instance {
             self.has_instance.insert(value.bits, has_instance);
         }
+        if let Some(shape) = value.stable_shape {
+            self.constant_shapes.insert(value.bits, shape);
+        }
+        if value.is_plain_object && !self.graph.plain_object_constants.contains(&value.bits) {
+            self.graph.plain_object_constants.push(value.bits);
+        }
         if let Some(typed_array) = value.typed_array
             && !self
                 .graph
@@ -357,10 +367,10 @@ impl GraphBuilder<'_, '_> {
 
     /// `loaded`, the value of a binding, as the constant `value` it
     /// held at compile time if that was an object: the load is checked
-    /// against it.
-    pub(super) fn speculate_binding_value(&mut self, loaded: NodeId, value: GlobalValueSnapshot) -> NodeId {
+    /// against it. None where the code does not speculate on it.
+    pub(super) fn speculate_binding_value(&mut self, loaded: NodeId, value: GlobalValueSnapshot) -> Option<NodeId> {
         if tag(value.bits) != OBJECT_TAG || !self.may_speculate(ExitKind::UnexpectedValue) {
-            return loaded;
+            return None;
         }
         self.emit_checked(
             Op::CheckValue {
@@ -370,6 +380,6 @@ impl GraphBuilder<'_, '_> {
             &[loaded],
             None,
         );
-        self.global_constant(value)
+        Some(self.global_constant(value))
     }
 }

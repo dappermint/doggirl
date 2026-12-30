@@ -42,6 +42,7 @@ pub mod media_support;
 pub mod media_time;
 pub mod media_timeline;
 pub mod monotonic_media_clock;
+pub mod picture_feed;
 pub mod pipeline_status;
 pub mod playback_debug_info;
 pub mod playback_manager;
@@ -55,8 +56,6 @@ pub mod seek_mode;
 pub mod sinks;
 pub mod subsampling;
 pub mod synchronized_wake_handler;
-#[cfg(all(any(test, feature = "test-support"), not(cpp_media_codecs)))]
-mod test_stubs;
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::arithmetic_side_effects)]
 pub mod test_support;

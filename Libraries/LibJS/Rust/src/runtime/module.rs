@@ -14,8 +14,9 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::collections::HashSet;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::Utf16FlyString;
 use libgc_api::Trace;
 
 use crate::embedding::host::host_module::HOST_MODULE_METHODS;
@@ -23,9 +24,10 @@ use crate::gc::class::{Class, GcCell, define_cell};
 use crate::gc::class_id::ClassId;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::root::MarkedVec;
+use crate::gc::root::{MarkedVec, Root};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
@@ -33,7 +35,7 @@ use crate::runtime::cyclic_module::{CyclicModule, continue_dynamic_import, conti
 use crate::runtime::module_environment::ModuleEnvironment;
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
-use crate::runtime::module_request::{LoadedModuleRequest, ModuleRequest, module_requests_equal};
+use crate::runtime::module_request::{LoadedModules, ModuleRequest};
 use crate::runtime::promise::{Promise, PromiseState};
 use crate::runtime::promise_capability::PromiseCapability;
 use crate::runtime::source_text_module::SOURCE_TEXT_MODULE_METHODS;
@@ -88,21 +90,38 @@ impl ResolvedBinding {
     }
 }
 
-/// The resolveSet of ResolveExport. It is passed by value, so the records a call appends are only seen by the calls it
-/// makes, not by its caller.
-pub type ResolveSet<'vm> = MarkedVec<'vm, ResolvedBinding>;
+type ResolveSetEntry = (Gc<Module>, Utf16FlyString);
 
-/// A copy of `resolve_set`, for passing it on by value.
-pub fn copy_of_resolve_set<'vm>(vm: &'vm Vm, resolve_set: &ResolveSet<'_>) -> ResolveSet<'vm> {
-    let copy = MarkedVec::with_capacity(vm, resolve_set.len());
-    for index in 0..resolve_set.len() {
-        copy.push(resolve_set.get(index).expect("the index is in bounds"));
-    }
-    copy
+#[derive(Trace)]
+pub enum ResolveSet {
+    Inline([Option<ResolveSetEntry>; 4]),
+    Large(HashSet<ResolveSetEntry>),
 }
 
-/// The exportStarSet of GetExportedNames, which every call shares.
-pub type ExportStarSet<'vm> = MarkedVec<'vm, Gc<Module>>;
+impl ResolveSet {
+    pub fn insert(&mut self, entry: ResolveSetEntry) -> bool {
+        match self {
+            Self::Inline(entries) => {
+                for slot in entries.iter_mut() {
+                    match slot {
+                        Some(previous) if *previous == entry => return false,
+                        Some(_) => continue,
+                        None => {
+                            *slot = Some(entry);
+                            return true;
+                        }
+                    }
+                }
+                *self = Self::Large(entries.iter_mut().filter_map(Option::take).chain([entry]).collect());
+                true
+            }
+            Self::Large(set) => set.insert(entry),
+        }
+    }
+}
+
+pub type RootedResolveSet<'vm> = Root<'vm, GcRefCell<ResolveSet>>;
+pub type ExportStarSet<'vm> = Root<'vm, GcRefCell<HashSet<Gc<Module>>>>;
 
 /// The stack of InnerModuleLinking and InnerModuleEvaluation.
 pub type ModuleStack<'vm> = MarkedVec<'vm, Gc<Module>>;
@@ -190,7 +209,7 @@ pub struct ModuleMethods {
     pub link: fn(&Module, &Vm) -> ThrowCompletionOr<()>,
     pub evaluate: fn(&Module, &Vm) -> ThrowCompletionOr<Gc<PromiseCapability>>,
     pub get_exported_names: fn(&Module, &Vm, &ExportStarSet<'_>) -> Vec<Utf16FlyString>,
-    pub resolve_export: fn(&Module, &Vm, &Utf16FlyString, ResolveSet<'_>) -> ResolvedBinding,
+    pub resolve_export: fn(&Module, &Vm, &Utf16FlyString, &RootedResolveSet<'_>) -> ResolvedBinding,
     pub inner_module_linking: fn(&Module, &Vm, &ModuleStack<'_>, u32) -> ThrowCompletionOr<u32>,
     pub inner_module_evaluation: fn(&Module, &Vm, &ModuleStack<'_>, u32) -> ThrowCompletionOr<u32>,
     pub load_requested_modules: fn(&Module, &Vm, ForeignCellSlot) -> Gc<PromiseCapability>,
@@ -215,10 +234,10 @@ pub const MODULE_METHODS: ModuleMethods = ModuleMethods {
 #[derive(Trace)]
 pub struct Module {
     header: CellHeader,
-    realm: Gc<Realm>,                                 // [[Realm]]
-    environment: Cell<Option<Gc<ModuleEnvironment>>>, // [[Environment]]
-    namespace: Cell<Option<Gc<Object>>>,              // [[Namespace]]
-    host_defined: ForeignCellSlot,                    // [[HostDefined]]
+    realm: Gc<Realm>,                                         // [[Realm]]
+    environment: RecordedCell<Option<Gc<ModuleEnvironment>>>, // [[Environment]]
+    namespace: RecordedCell<Option<Gc<Object>>>,              // [[Namespace]]
+    host_defined: ForeignCellSlot,                            // [[HostDefined]]
 
     // Needed for potential lookups of modules.
     filename: String,
@@ -232,8 +251,8 @@ impl Module {
         Module {
             header: CellHeader::for_class(class),
             realm,
-            environment: Cell::new(None),
-            namespace: Cell::new(None),
+            environment: RecordedCell::new(None),
+            namespace: RecordedCell::new(None),
             host_defined,
             filename,
         }
@@ -294,7 +313,7 @@ impl Module {
     }
 
     pub fn get_exported_names(&self, vm: &Vm) -> Vec<Utf16FlyString> {
-        let export_star_set = ExportStarSet::new(vm);
+        let export_star_set = ExportStarSet::new(vm, GcRefCell::default());
         self.get_exported_names_with_export_star_set(vm, &export_star_set)
     }
 
@@ -307,14 +326,15 @@ impl Module {
     }
 
     pub fn resolve_export(&self, vm: &Vm, export_name: &Utf16FlyString) -> ResolvedBinding {
-        self.resolve_export_with_resolve_set(vm, export_name, ResolveSet::new(vm))
+        let resolve_set = Root::new(vm, GcRefCell::new(ResolveSet::Inline(Default::default())));
+        self.resolve_export_with_resolve_set(vm, export_name, &resolve_set)
     }
 
     pub fn resolve_export_with_resolve_set(
         &self,
         vm: &Vm,
         export_name: &Utf16FlyString,
-        resolve_set: ResolveSet<'_>,
+        resolve_set: &RootedResolveSet<'_>,
     ) -> ResolvedBinding {
         (self.methods().resolve_export)(self, vm, export_name, resolve_set)
     }
@@ -451,7 +471,7 @@ impl Module {
 }
 
 /// The [[LoadedModules]] of a referrer that has them: only Script and CyclicModule referrers do.
-fn loaded_modules_of(referrer: &ImportedModuleReferrer) -> Option<&GcRefCell<Vec<LoadedModuleRequest>>> {
+fn loaded_modules_of(referrer: &ImportedModuleReferrer) -> Option<&GcRefCell<LoadedModules>> {
     match referrer {
         ImportedModuleReferrer::Script(script) => Some(script.loaded_modules()),
         ImportedModuleReferrer::CyclicModule(module) => Some(module.loaded_modules()),
@@ -472,25 +492,15 @@ pub fn finish_loading_imported_module(
         // NOTE: Only Script and CyclicModule referrers have the [[LoadedModules]] internal slot.
         && let Some(loaded_modules) = loaded_modules_of(&referrer)
     {
-        let mut found_record = false;
-
+        let mut loaded_modules = loaded_modules.borrow_mut(vm);
         // a. If referrer.[[LoadedModules]] contains a LoadedModuleRequest Record record such that ModuleRequestsEqual(record, moduleRequest) is true, then
-        for record in loaded_modules.borrow().iter() {
-            if module_requests_equal(record, module_request) {
-                // i. Assert: record.[[Module]] and result.[[Value]] are the same Module Record.
-                assert!(record.module == module);
-                found_record = true;
-            }
-        }
-
-        // b. Else,
-        if !found_record {
+        if let Some(record) = loaded_modules.get(module_request) {
+            // i. Assert: record.[[Module]] and result.[[Value]] are the same Module Record.
+            assert!(*record == module);
+        } else {
+            // b. Else,
             // i. Append the LoadedModuleRequest Record { [[Specifier]]: moduleRequest.[[Specifier]], [[Attributes]]: moduleRequest.[[Attributes]], [[Module]]: result.[[Value]] } to referrer.[[LoadedModules]].
-            loaded_modules.borrow_mut(vm).push(LoadedModuleRequest {
-                specifier: Utf16String::from(&module_request.module_specifier),
-                attributes: module_request.attributes.clone(),
-                module,
-            });
+            loaded_modules.insert(module_request.clone(), module);
         }
     }
 

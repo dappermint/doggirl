@@ -14,6 +14,9 @@
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/contentScripts/register
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/userScripts_legacy/register
 
+mod user_scripts;
+pub use user_scripts::UserScripts;
+
 use std::path::{Path, PathBuf};
 
 use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
@@ -66,25 +69,30 @@ const MAX_SAVED_LENGTH: u64 = 16 * 1024 * 1024;
 
 const FILE_NAME: &str = "registered-content-scripts.json";
 
+/// The scripts that a file keeps, and the configuration of the world of user scripts, if it has one.
+type SavedScripts = (Vec<Value>, Option<Value>);
+
+/// What the file keeps for the version: Some(None) for a file of another version, and None if there is no file.
+fn read_version(file: &Path, version: &str) -> Option<Option<SavedScripts>> {
+    let text = resource_path::read_at_most(file, MAX_SAVED_LENGTH).ok()?;
+    let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(&text) else {
+        return Some(None);
+    };
+    if object.get("version") != Some(&json!(version)) {
+        return Some(None);
+    }
+    match object.remove("scripts") {
+        Some(Value::Array(saved)) => Some(Some((saved, object.remove("world")))),
+        _ => Some(None),
+    }
+}
+
 /// The registrations in the file, if it keeps those of the version. The browser that owns the profile marks a file of
 /// another version as one of this version with none, so that a change back to that version does not bring them back.
 /// NB: A file that cannot be marked stays as it is, and the next load of another version by the owner tries again.
-fn read_saved(file: &Path, version: &str, ownership: ProfileOwnership) -> Option<Vec<Value>> {
-    let read = || {
-        let text = resource_path::read_at_most(file, MAX_SAVED_LENGTH).ok()?;
-        let Ok(Value::Object(mut object)) = serde_json::from_slice::<Value>(&text) else {
-            return Some(None);
-        };
-        if object.get("version") != Some(&json!(version)) {
-            return Some(None);
-        }
-        match object.remove("scripts") {
-            Some(Value::Array(saved)) => Some(Some(saved)),
-            _ => Some(None),
-        }
-    };
+fn read_saved(file: &Path, version: &str, ownership: ProfileOwnership) -> Option<SavedScripts> {
     // NB: No file is nothing to forget.
-    if let Some(saved) = read()? {
+    if let Some(saved) = read_version(file, version)? {
         return Some(saved);
     }
     if ownership != ProfileOwnership::Owner {
@@ -92,7 +100,7 @@ fn read_saved(file: &Path, version: &str, ownership: ProfileOwnership) -> Option
     }
     let _lock = profile_files::lock(&file.with_extension("json.lock"), MissingDirectory::Fail).ok()?;
     // NB: Another browser of the profile may have saved those of this version meanwhile.
-    if let Some(saved) = read()? {
+    if let Some(saved) = read_version(file, version)? {
         return Some(saved);
     }
     let marked = json!({ "version": version, "scripts": [] }).to_string();
@@ -257,9 +265,8 @@ impl Registration {
                 run_at: self.run_at,
                 world: self.world,
                 all_frames: self.all_frames,
-                // NB: The browser has no frames of data: URLs and the like that inherit an origin, so what matches the
-                //     origin of a document as a fallback matches about:blank and about:srcdoc ones.
-                match_about_blank: self.match_origin_as_fallback,
+                match_about_blank: false,
+                match_origin_as_fallback: self.match_origin_as_fallback,
             },
             js: read(&self.js)?,
             css: read(&self.css)?,
@@ -399,7 +406,7 @@ impl RegisteredContentScripts {
         let Some(file) = &scripts.file else {
             return scripts;
         };
-        let Some(saved) = read_saved(file, version, ownership) else {
+        let Some((saved, _)) = read_saved(file, version, ownership) else {
             return scripts;
         };
         let mut budget = MAX_FILES_LENGTH;
@@ -741,8 +748,6 @@ impl RegisteredContentScripts {
         };
         let (js_names, js) = sources("js")?;
         let (css_names, css) = sources("css")?;
-        let match_about_blank = optional_bool(options, "matchAboutBlank")?.unwrap_or(false)
-            || optional_bool(options, "matchOriginAsFallback")?.unwrap_or(false);
         let entry = ContentScriptEntry {
             matches,
             exclude_matches: optional_owned_strings(options, "excludeMatches")?.unwrap_or_default(),
@@ -753,7 +758,8 @@ impl RegisteredContentScripts {
             run_at,
             world,
             all_frames: optional_bool(options, "allFrames")?.unwrap_or(false),
-            match_about_blank,
+            match_about_blank: optional_bool(options, "matchAboutBlank")?.unwrap_or(false),
+            match_origin_as_fallback: optional_bool(options, "matchOriginAsFallback")?.unwrap_or(false),
         };
         matcher_of(&entry)?;
         Ok((ContentScript { entry, js, css }, is_user_style_sheet))
@@ -879,22 +885,33 @@ impl RegisteredContentScripts {
         Ok(())
     }
 
-    /// Calls `on_file` for each file of the registered content scripts that goes into the document with the URL, see
-    /// ContentScripts::for_each_file_of_document(). Only the scripts whose `may_go_into` answers true for whether they
-    /// go into about:blank and about:srcdoc documents go in. A style sheet of the user origin goes in as such, and the
-    /// files of a user script with what it has of its own.
     pub fn for_each_file_of_document<'a>(
         &'a self,
         url: &str,
         principal_url: Option<&str>,
+        fallback_url: Option<&str>,
         is_top_level: bool,
-        may_go_into: impl Fn(bool) -> bool,
+        may_go_into: impl Fn(&str, bool) -> bool,
         mut on_file: impl FnMut(ContentScriptInjection, ContentScriptWorld, Option<&'a UserScript>, &'a ContentScriptFile),
     ) {
         let matching = self.matchers.matching_entries(url, principal_url, is_top_level);
-        for (entry, matches) in self.entries.iter().zip(matching) {
+        let matching_fallback = fallback_url.map(|fallback_url| {
+            (
+                fallback_url,
+                self.matchers.matching_entries(fallback_url, None, is_top_level),
+            )
+        });
+        for (index, (entry, matches)) in self.entries.iter().zip(matching).enumerate() {
             let script = &entry.content_script;
-            if !matches || !may_go_into(script.entry.match_about_blank) {
+            let match_about_blank = script.entry.match_about_blank || script.entry.match_origin_as_fallback;
+            let goes_in = matches && may_go_into(url, match_about_blank);
+            let goes_in_by_fallback = || {
+                script.entry.match_origin_as_fallback
+                    && matching_fallback.as_ref().is_some_and(|(fallback_url, matching)| {
+                        matching[index] && may_go_into(fallback_url, match_about_blank)
+                    })
+            };
+            if !goes_in && !goes_in_by_fallback() {
                 continue;
             }
             let style_sheet = if entry.is_user_style_sheet {
@@ -920,6 +937,173 @@ impl RegisteredContentScripts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_scripts_and_their_world_last_for_one_extension_version() {
+        let directory = super::super::resource_path::tests::TemporaryDirectory::new("user-scripts");
+        let load = |version| UserScripts::load(Some(directory.path.clone()), version, ProfileOwnership::Owner, &Files);
+        let mut scripts = load("1");
+        let script = json!({"id":"shared","matches":["<all_urls>"],"js":[{"file":"one.js"},{"code":"void 0"}]});
+        let world = json!({"csp":"script-src 'unsafe-eval'","messaging":true});
+        scripts.handle("register", &[json!([script])], &Files).unwrap();
+        scripts
+            .handle("configureWorld", std::slice::from_ref(&world), &Files)
+            .unwrap();
+        let mut restored = load("1");
+        assert_eq!(restored.world, world);
+        let listed: Value = serde_json::from_str(&restored.handle("getScripts", &[], &Files).unwrap()).unwrap();
+        assert_eq!(listed[0]["id"], "shared");
+        assert_eq!(listed[0]["js"], script["js"]);
+        for version in ["2", "1"] {
+            let mut next = load(version);
+            assert_eq!(next.handle("getScripts", &[], &Files).unwrap(), "[]");
+            assert_eq!(next.world, json!({}));
+        }
+    }
+
+    #[test]
+    fn user_scripts_of_two_browsers_of_a_profile_are_all_kept() {
+        let directory = super::super::resource_path::tests::TemporaryDirectory::new("user-scripts");
+        let load = |ownership| UserScripts::load(Some(directory.path.clone()), "1", ownership, &Files);
+        let script = |id| json!([{"id":id,"matches":["<all_urls>"],"js":[{"file":"one.js"}]}]);
+        let ids = |scripts: &mut UserScripts| -> Vec<String> {
+            let listed = scripts.handle("getScripts", &[], &Files).unwrap();
+            let listed: Vec<Value> = serde_json::from_str(&listed).unwrap();
+            listed
+                .iter()
+                .map(|entry| entry["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut owner = load(ProfileOwnership::Owner);
+        owner.handle("register", &[script("removed")], &Files).unwrap();
+        let mut other = load(ProfileOwnership::NotOwner);
+        owner.handle("unregister", &[], &Files).unwrap();
+        owner.handle("register", &[script("added")], &Files).unwrap();
+        other
+            .handle("configureWorld", &[json!({"messaging":true})], &Files)
+            .unwrap();
+        assert_eq!(ids(&mut other), ["added"]);
+        owner.handle("register", &[script("last")], &Files).unwrap();
+        assert_eq!(owner.world, json!({"messaging":true}));
+
+        let mut restarted = load(ProfileOwnership::Owner);
+        assert_eq!(ids(&mut restarted), ["added", "last"]);
+        assert_eq!(restarted.world, json!({"messaging":true}));
+        assert!(other.handle("register", &[script("last")], &Files).is_err());
+    }
+
+    #[test]
+    fn user_scripts_of_another_version_in_another_browser_are_kept() {
+        let directory = super::super::resource_path::tests::TemporaryDirectory::new("user-scripts");
+        let load = |version, ownership| UserScripts::load(Some(directory.path.clone()), version, ownership, &Files);
+        let script = |id| json!([{"id":id,"matches":["<all_urls>"],"js":[{"file":"one.js"}]}]);
+        let ids = |scripts: &mut UserScripts| {
+            let listed = scripts.handle("getScripts", &[], &Files).unwrap();
+            let listed: Value = serde_json::from_str(&listed).unwrap();
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        load("1", ProfileOwnership::Owner)
+            .handle("register", &[script("old")], &Files)
+            .unwrap();
+        let mut other = load("1", ProfileOwnership::NotOwner);
+        load("2", ProfileOwnership::Owner)
+            .handle("register", &[script("new")], &Files)
+            .unwrap();
+
+        other.handle("register", &[script("late")], &Files).unwrap();
+        other
+            .handle("configureWorld", &[json!({"messaging":true})], &Files)
+            .unwrap();
+        other.handle("unregister", &[json!({"ids":["old"]})], &Files).unwrap();
+        assert_eq!(ids(&mut other), ["late"]);
+
+        let mut restarted = load("2", ProfileOwnership::Owner);
+        assert_eq!(ids(&mut restarted), ["new"]);
+        assert_eq!(restarted.world, json!({}));
+    }
+
+    #[test]
+    fn user_scripts_are_kept_after_those_of_another_version_could_not_be_forgotten() {
+        let directory = super::super::resource_path::tests::TemporaryDirectory::new("user-scripts");
+        let load = |version| UserScripts::load(Some(directory.path.clone()), version, ProfileOwnership::Owner, &Files);
+        let script = |id| json!([{"id":id,"matches":["<all_urls>"],"js":[{"file":"one.js"}]}]);
+        load("1").handle("register", &[script("old")], &Files).unwrap();
+
+        let lock_path = directory.path.join("user-scripts.json.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let mut updated = load("2");
+        std::fs::remove_dir(&lock_path).unwrap();
+        updated.handle("register", &[script("new")], &Files).unwrap();
+
+        let listed = load("2").handle("getScripts", &[], &Files).unwrap();
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], "new");
+    }
+
+    #[test]
+    fn user_scripts_go_into_documents_that_matches_or_include_globs_match() {
+        let mut scripts = UserScripts::load(None, "1", ProfileOwnership::Owner, &Files);
+        let js = json!([{"file":"one.js"}]);
+        let mut register = |script: Value| scripts.handle("register", &[json!([script])], &Files);
+        assert!(register(json!({"id":"none","js":js})).is_err());
+        assert!(register(json!({"id":"empty","matches":[],"includeGlobs":[],"js":js})).is_err());
+        assert!(register(json!({"id":"no-js","includeGlobs":["*"]})).is_err());
+        register(json!({
+            "id":"both","matches":["https://a.example/*"],"includeGlobs":["https://b.example/*"],
+            "excludeMatches":["*://*/private/*"],"excludeGlobs":["*skip*"],"js":js,
+        }))
+        .unwrap();
+        register(json!({"id":"globs","includeGlobs":["*c.example*"],"js":js})).unwrap();
+        register(json!({"id":"matches","matches":["https://d.example/*"],"includeGlobs":[],"js":js})).unwrap();
+        for (url, expected) in [
+            ("https://a.example/", 1),
+            ("https://b.example/", 1),
+            ("https://a.example/private/", 0),
+            ("https://b.example/private/", 0),
+            ("https://a.example/skip", 0),
+            ("https://b.example/skip", 0),
+            ("https://c.example/", 1),
+            ("https://d.example/", 1),
+            ("https://e.example/", 0),
+            ("data:text/html,c.example", 0),
+            ("moz-extension://c.example/", 0),
+        ] {
+            let mut count = 0;
+            scripts.for_each_file_of_document(url, true, |_, _, _| count += 1);
+            assert_eq!(count, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_saved_user_script_whose_file_is_missing_is_left_out() {
+        let directory = super::super::resource_path::tests::TemporaryDirectory::new("user-scripts");
+        let load = || UserScripts::load(Some(directory.path.clone()), "1", ProfileOwnership::Owner, &Files);
+        let script = |id, file| json!({"id":id,"matches":["<all_urls>"],"js":[{"file":file}]});
+        load()
+            .handle(
+                "register",
+                &[json!([
+                    script("first", "one.js"),
+                    script("gone", "gone.js"),
+                    script("last", "two.js")
+                ])],
+                &Files,
+            )
+            .unwrap();
+        let saved = directory.path.join("user-scripts.json");
+        let contents = std::fs::read_to_string(&saved).unwrap();
+        std::fs::write(&saved, contents.replace("gone.js", "missing.js")).unwrap();
+        let listed: Value = serde_json::from_str(&load().handle("getScripts", &[], &Files).unwrap()).unwrap();
+        let ids: Vec<_> = listed.as_array().unwrap().iter().map(|entry| &entry["id"]).collect();
+        assert_eq!(ids, ["first", "last"]);
+    }
 
     struct Files;
 
@@ -960,8 +1144,9 @@ mod tests {
         scripts.for_each_file_of_document(
             url,
             None,
+            None,
             true,
-            |_| true,
+            |_, _| true,
             |injection, world, user_script, file| {
                 let user_script = user_script.map_or(String::new(), |user_script| {
                     format!(" user script {} {}", user_script.number, user_script.metadata_json)
@@ -1028,6 +1213,65 @@ mod tests {
             call(&mut scripts, "getRegisteredContentScripts", json!({"ids": ["b"]})),
             Ok("[]".to_owned())
         );
+    }
+
+    #[test]
+    fn registered_scripts_distinguish_blank_matching_from_origin_fallback() {
+        let mut scripts = scripts();
+        for (option, file) in [("matchAboutBlank", "blank.js"), ("matchOriginAsFallback", "origin.js")] {
+            let options =
+                json!({"matches": ["https://a.example/*"], "js": [{"file": file}], "allFrames": true, (option): true});
+            scripts
+                .handle_content_scripts((1, 1), "register", &[options], &Files, |_| true)
+                .unwrap();
+        }
+        call(
+            &mut scripts,
+            "registerContentScripts",
+            json!([{
+                "id": "fallback", "matches": ["https://a.example/*"], "js": ["registered.js"],
+                "allFrames": true, "matchOriginAsFallback": true
+            }]),
+        )
+        .unwrap();
+        let files = |url, principal_url, fallback_url| {
+            let mut paths = vec![];
+            scripts.for_each_file_of_document(
+                url,
+                principal_url,
+                fallback_url,
+                false,
+                |effective, _| effective == url || Some(effective) == fallback_url,
+                |_, _, _, file| paths.push(file.path.as_str()),
+            );
+            paths
+        };
+        for url in ["about:blank", "about:srcdoc"] {
+            assert_eq!(
+                files(url, Some("https://a.example/page"), None),
+                ["blank.js", "origin.js", "registered.js"]
+            );
+            assert_eq!(
+                files(url, Some("https://a.example/page"), Some("https://a.example/")),
+                ["blank.js", "origin.js", "registered.js"]
+            );
+            assert_eq!(
+                files(url, Some("blob:https://a.example/id"), Some("https://a.example/")),
+                ["origin.js", "registered.js"]
+            );
+            assert_eq!(
+                files(url, None, Some("https://a.example/")),
+                ["origin.js", "registered.js"]
+            );
+        }
+        for url in ["data:text/html,hello", "blob:https://a.example/id"] {
+            assert!(files_of(&scripts, url).is_empty());
+            assert!(files(url, None, Some("https://b.example/")).is_empty());
+            assert_eq!(
+                files(url, None, Some("https://a.example/")),
+                ["origin.js", "registered.js"]
+            );
+        }
     }
 
     #[test]

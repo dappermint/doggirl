@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::{Cell, RefCell};
-use core::ops::Deref;
+use core::cell::RefCell;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -13,6 +12,7 @@ use libgc_api::Trace;
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::primitive_string::PrimitiveString;
@@ -27,9 +27,9 @@ pub struct Segments {
     base: Object,
     #[gc(untraced)]
     segments_segmenter: RefCell<Option<unicode::Segmenter>>, // [[SegmentsSegmenter]]
-    segments_string_value: Cell<Gc<PrimitiveString>>, // [[SegmentsStringValue]]
+    segments_string_value: RecordedCell<Gc<PrimitiveString>>, // [[SegmentsStringValue]]
     #[gc(untraced)]
-    segments_string: Utf16String,  // [[SegmentsString]]
+    segments_string: Utf16String,          // [[SegmentsString]]
 }
 
 define_cell!(
@@ -39,14 +39,6 @@ define_cell!(
     finalize: finalize,
     external_memory_size: external_memory_size
 );
-
-impl Deref for Segments {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Finalize for Segments {
     fn finalize(&self) {
@@ -89,7 +81,7 @@ impl Segments {
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
             segments_segmenter: RefCell::new(Some(segmenter)),
-            segments_string_value: Cell::new(string),
+            segments_string_value: RecordedCell::new(string),
             segments_string,
         })
     }

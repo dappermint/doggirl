@@ -6,12 +6,11 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcRefCell, PropertyKey, Realm,
+    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcRefCell, PropertyKey, Realm, RecordedCell,
     ThrowCompletionOr, Trace, Value, Vm, utf16_formatted,
 };
 
@@ -25,15 +24,14 @@ use crate::bindings::conversions::FromJs;
 use crate::bindings::conversions::{CppInterface, sequence_from_js};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::interface::Ref;
+use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_port::MessagePort;
+use crate::html::window_or_worker_global_scope::global_scope_objects;
 
 unsafe extern "C" {
     fn web_audio_create_worklet_global_scope(outside_settings: *mut c_void) -> *mut c_void;
-    /// Null if the global object is no AudioWorkletGlobalScope.
-    fn web_audio_worklet_global_scope_state(settings_object: *mut c_void) -> *mut c_void;
-    fn web_audio_worklet_global_scope_set_state(settings_object: *mut c_void, state: *mut c_void);
 }
 
 // https://webaudio.github.io/web-audio-api/#AudioWorkletGlobalScope
@@ -46,7 +44,7 @@ pub(crate) struct AudioWorkletGlobalScope {
     // https://webaudio.github.io/web-audio-api/#node-name-to-processor-constructor-map
     node_name_to_processor_constructor_map: GcRefCell<HashMap<Utf16String, CallbackFunction>>,
 
-    pending_processor_construction_data: Cell<Option<PendingProcessorConstructionData>>,
+    pending_processor_construction_data: RecordedCell<Option<PendingProcessorConstructionData>>,
 
     #[gc(untraced)]
     current_frame: Cell<u64>,
@@ -102,24 +100,24 @@ impl AudioWorkletGlobalScope {
             worklet,
             port,
             node_name_to_processor_constructor_map: GcRefCell::new(HashMap::new()),
-            pending_processor_construction_data: Cell::new(None),
+            pending_processor_construction_data: RecordedCell::new(None),
             current_frame: Cell::new(0),
             current_time: Cell::new(0.0),
             sample_rate,
         });
-        // SAFETY: The settings object, whose global object is an AudioWorkletGlobalScope, and the state are live.
-        unsafe {
-            web_audio_worklet_global_scope_set_state(state.settings_object.as_ptr(), state.as_ptr().cast());
-        }
+        // NB: The global object keeps its state in the objects of its realm.
+        global_scope_objects(vm, state.realm())
+            .audio_worklet_global_scope
+            .set(Some(state));
         state
     }
 
+    /// The state of the global object of the settings object, if it is an AudioWorkletGlobalScope.
     pub(super) fn of_settings_object(settings_object: &CppEnvironmentSettingsObject) -> Option<Gc<EmbedderCell<Self>>> {
-        // SAFETY: The settings object is live, and its global object holds a live cell of the class, or none.
-        unsafe {
-            NonNull::new(web_audio_worklet_global_scope_state(settings_object.as_ptr()).cast())
-                .map(|state| Gc::from_non_null(state))
-        }
+        realm_data(Vm::of_this_thread(), settings_object.realm())
+            .global_scope_objects
+            .get()
+            .and_then(|objects| objects.audio_worklet_global_scope.get())
     }
 
     fn of(this: &CppInterface) -> Gc<EmbedderCell<Self>> {
@@ -167,9 +165,9 @@ pub(crate) fn register_processor(
 
     // 1. If name is an empty string, throw a NotSupportedError.
     if name.is_empty() {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "NotSupportedError",
-            Utf16String::from_ascii(b"registerProcessor name must not be empty"),
+            "registerProcessor name must not be empty",
         ));
     }
 
@@ -195,7 +193,7 @@ pub(crate) fn register_processor(
     }
 
     // 4. Let prototype be the result of Get(O=processorCtor, P="prototype").
-    let prototype = processor_ctor_object.get(vm, &PropertyKey::from_utf8("prototype"))?;
+    let prototype = processor_ctor_object.get(vm, const { &PropertyKey::from_constant_string("prototype") })?;
 
     // 5. If the result of Type(argument=prototype) is not Object, throw a TypeError.
     if !prototype.is_object() {

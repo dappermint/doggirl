@@ -13,7 +13,7 @@ use num_traits::Zero;
 
 use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
 use crate::bytecode::executable::{PropertyLookupCache, StaticPropertyLookupCacheSite};
-use crate::bytecode::property_access::{GetByIdMode, get_by_id};
+use crate::bytecode::property_access::{CallAccessors, GetByIdMode, get_by_id};
 use crate::gc::class_id::ClassId;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
@@ -25,12 +25,15 @@ use crate::layout_forward::heap_region_base;
 use crate::runtime::abstract_operations::{call, call_function_object};
 use crate::runtime::accessor::Accessor;
 use crate::runtime::array::Array;
+use crate::runtime::array_prototype;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
 use crate::runtime::big_int_algorithms::{self, CompareResult};
 use crate::runtime::big_int_object::BigIntObject;
 use crate::runtime::boolean_object::BooleanObject;
 use crate::runtime::bound_function::BoundFunction;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::date::Date;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::number_object::NumberObject;
@@ -41,7 +44,7 @@ use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::string_object::StringObject;
 use crate::runtime::symbol::Symbol;
 use crate::runtime::symbol_object::SymbolObject;
-use crate::runtime::value_conversions::{self, string_to_number};
+use crate::runtime::value_conversions::{self, string_view_to_number};
 use crate::utf16::{Utf16Display, Utf16StringBuilder, Utf16View};
 use libjs_abi::Builtin;
 use libjs_abi::value as nan_box;
@@ -226,6 +229,7 @@ impl Value {
         unsafe { self.cell() }
     }
 
+    #[inline]
     pub fn as_string(self) -> Gc<PrimitiveString> {
         assert!(self.is_string());
         // SAFETY: The tag says the value holds a string.
@@ -244,6 +248,7 @@ impl Value {
         unsafe { self.cell() }
     }
 
+    #[inline]
     pub fn as_accessor(self) -> Gc<Accessor> {
         assert!(self.is_accessor());
         // SAFETY: The tag says the value holds an accessor.
@@ -424,6 +429,16 @@ impl Value {
             if let Some(string) = StringObject::string_data_if_it_converts_to_it(vm, &object) {
                 return Ok(Value::from_string(string));
             }
+            // OPTIMIZATION: An array with the builtin conversion methods converts to the join of its elements.
+            if let Some(string) = array_prototype::join_if_array_converts_to_it(vm, object, preferred_type) {
+                return Ok(string);
+            }
+            // OPTIMIZATION: A Date with the builtin conversion methods converts to its [[DateValue]] as a number.
+            if preferred_type == PreferredType::Number
+                && let Some(time) = Date::time_value_if_it_converts_to_it(vm, &object)
+            {
+                return Ok(Value::from_f64(time));
+            }
 
             // a. Let exoticToPrim be ? GetMethod(input, @@toPrimitive).
             let exotic_to_primitive = Self::finish_get_method(
@@ -445,7 +460,7 @@ impl Value {
                 };
 
                 // iv. Let result be ? Call(exoticToPrim, input, « hint »).
-                let hint_string = Value::from_string(PrimitiveString::create_from_utf8(vm, hint));
+                let hint_string = Value::from_utf8(vm, hint);
                 let result = call_function_object(vm, exotic_to_primitive, self, &[hint_string])?;
 
                 // v. If result is not an Object, return result.
@@ -565,11 +580,9 @@ impl Value {
             // 5. If argument is true, return 1𝔽.
             nan_box::BOOLEAN_TAG => Ok(Value::from_i32(i32::from(self.as_bool()))),
             // 6. If argument is a String, return StringToNumber(argument).
-            nan_box::STRING_TAG => Ok(Value::from_f64(
-                self.as_string()
-                    .utf16_string_view()
-                    .with_utf16_code_units(string_to_number),
-            )),
+            nan_box::STRING_TAG => Ok(Value::from_f64(string_view_to_number(
+                self.as_string().utf16_string_view(),
+            ))),
             // 7. Assert: argument is an Object.
             nan_box::OBJECT_TAG => {
                 // 8. Let primValue be ? ToPrimitive(argument, number).
@@ -696,7 +709,19 @@ impl Value {
         Ok(big_int_algorithms::to_u64(bigint.big_integer()))
     }
 
+    #[inline]
     pub fn to_double(self, vm: &Vm) -> ThrowCompletionOr<f64> {
+        if self.is_int32() {
+            return Ok(f64::from(self.as_i32()));
+        }
+        if self.is_double() {
+            return Ok(f64::from_bits(self.0));
+        }
+        self.to_double_slow_case(vm)
+    }
+
+    #[cold]
+    fn to_double_slow_case(self, vm: &Vm) -> ThrowCompletionOr<f64> {
         Ok(self.to_number(vm)?.as_f64())
     }
 
@@ -710,6 +735,28 @@ impl Value {
         // OPTIMIZATION: If this is already a string, we can skip all the ceremony.
         if self.is_string() {
             return Ok(self.as_string().property_key(vm));
+        }
+        if self.is_symbol() {
+            return Ok(PropertyKey::from_symbol(self.as_symbol()));
+        }
+        self.to_property_key_slow_case(vm)
+    }
+
+    #[inline(never)]
+    fn to_property_key_slow_case(self, vm: &Vm) -> ThrowCompletionOr<PropertyKey> {
+        // OPTIMIZATION: The names of these values are constant strings, so there is no string to make and intern.
+        if self.is_undefined() {
+            return Ok(NAMES.undefined.clone());
+        }
+        if self.is_null() {
+            return Ok(PropertyKey::from_constant_string("null"));
+        }
+        if self.is_boolean() {
+            return Ok(if self.as_bool() {
+                PropertyKey::from_constant_string("true")
+            } else {
+                PropertyKey::from_constant_string("false")
+            });
         }
 
         // 1. Let key be ? ToPrimitive(argument, string).
@@ -929,19 +976,26 @@ impl Value {
 
     // 7.1.17 ToString ( argument ), https://tc39.es/ecma262/#sec-tostring
     pub fn to_utf16_string(self, vm: &Vm) -> ThrowCompletionOr<Utf16String> {
+        // 1. If argument is a String, return argument.
+        if self.is_string() {
+            return Ok(self.as_string().utf16_string());
+        }
+        self.to_utf16_string_slow_case(vm)
+    }
+
+    #[inline(never)]
+    fn to_utf16_string_slow_case(self, vm: &Vm) -> ThrowCompletionOr<Utf16String> {
         if self.is_double() {
             return Ok(number_to_ascii_utf16_string(self.as_f64()));
         }
 
         match self.tag() {
-            // 1. If argument is a String, return argument.
-            nan_box::STRING_TAG => Ok(self.as_string().utf16_string()),
             // 2. If argument is a Symbol, throw a TypeError exception.
             nan_box::SYMBOL_TAG => {
                 vm.throw_completion(ErrorKind::TypeError, ErrorType::Convert, &[&"symbol", &"string"])
             }
             // 3. If argument is undefined, return "undefined".
-            nan_box::UNDEFINED_TAG => Ok(Utf16String::from_utf8("undefined")),
+            nan_box::UNDEFINED_TAG => Ok(Utf16String::from(NAMES.undefined.as_string())),
             // 4. If argument is null, return "null".
             nan_box::NULL_TAG => Ok(Utf16String::from_utf8("null")),
             // 5. If argument is true, return "true".
@@ -976,7 +1030,7 @@ impl Value {
             // OPTIMIZATION: For primitive values, we can skip allocation of temporary object and look
             //               directly into prototype where requested property is located.
             let current_realm = || vm.current_realm().expect("there is a current realm");
-            if self.is_string() && *property_key != vm.names.length {
+            if self.is_string() && *property_key != NAMES.length {
                 current_realm().string_prototype(vm)
             } else if self.is_boolean() {
                 current_realm().boolean_prototype(vm)
@@ -1004,7 +1058,7 @@ impl Value {
         if self.is_nullish() {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::ToObjectNullOrUndefined, &[]);
         }
-        get_by_id(vm, GetByIdMode::Normal, || None, property_key, self, self, cache)
+        get_by_id::<CallAccessors>(vm, GetByIdMode::Normal, || None, property_key, self, self, cache)
     }
 
     // 7.3.11 GetMethod ( V, P ), https://tc39.es/ecma262/#sec-getmethod
@@ -1804,11 +1858,63 @@ fn bound_target_function(function: Gc<FunctionObject>) -> Option<Gc<FunctionObje
         .map(|bound_function| bound_function.bound_target_function())
 }
 
+/// Whether `function` gets its `@@hasInstance` from `function_prototype`, the `%Function.prototype%` of a realm, whose
+/// `@@hasInstance` is neither writable nor configurable: every object from `function` up to `function_prototype` has the
+/// ordinary lookup of properties named by symbols, and a shape that tells that it has no `@@hasInstance` of its own. Then
+/// the lookup of the method runs no code and finds OrdinaryHasInstance.
+pub(crate) fn inherits_has_instance_from(vm: &Vm, function: Gc<Object>, function_prototype: Gc<Object>) -> bool {
+    let has_instance = PropertyKey::from(vm.well_known_symbols().has_instance);
+    let mut object = function;
+    loop {
+        if !object.has_ordinary_named_property_lookup() || object.shape().lookup(&has_instance).is_some() {
+            return false;
+        }
+        match object.shape().prototype() {
+            Some(prototype) if prototype == function_prototype => return true,
+            Some(prototype) => object = prototype,
+            None => return false,
+        }
+    }
+}
+
+/// Where `function` keeps its `prototype` property, and the value of the property, if it is a data property.
+/// NB: ECMAScript functions create their prototype property lazily, but one in their shape is the one they have.
+pub(crate) fn own_prototype_data_property(function: Gc<Object>) -> Option<(u32, Value)> {
+    let prototype = function.shape().lookup(&NAMES.prototype)?;
+    let value = function.get_direct(prototype.offset);
+    (!value.is_accessor()).then_some((prototype.offset, value))
+}
+
+/// The `prototype` property of `target`, if InstanceofOperator with this target is known to run no code before it
+/// walks the prototype chain of the value: `target` is a function that gets its `@@hasInstance` from the
+/// `%Function.prototype%` of the current realm, and its `prototype` is a data property that holds an object.
+fn prototype_for_ordinary_has_instance(vm: &Vm, target: Value) -> Option<Gc<Object>> {
+    if !target.is_function() {
+        return None;
+    }
+    let function = target.as_object();
+    // NB: OrdinaryHasInstance starts over with the target of a bound function.
+    if function.class().id == ClassId::BoundFunction {
+        return None;
+    }
+    if !inherits_has_instance_from(vm, function, vm.current_realm()?.function_prototype()) {
+        return None;
+    }
+    let (_, prototype) = own_prototype_data_property(function)?;
+    prototype.is_object().then(|| prototype.as_object())
+}
+
 // 13.10.2 InstanceofOperator ( V, target ), https://tc39.es/ecma262/#sec-instanceofoperator
 pub fn instance_of(vm: &Vm, value: Value, target: Value) -> ThrowCompletionOr<Value> {
     // 1. If target is not an Object, throw a TypeError exception.
     if !target.is_object() {
         return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&target]);
+    }
+
+    // OPTIMIZATION: For a function with the @@hasInstance of %Function.prototype% and a prototype object, the steps
+    //               below get to step 6 of OrdinaryHasInstance without running any code.
+    if let Some(prototype) = prototype_for_ordinary_has_instance(vm, target) {
+        return has_in_prototype_chain(vm, value, prototype);
     }
 
     // 2. Let instOfHandler be ? GetMethod(target, @@hasInstance).
@@ -1864,12 +1970,10 @@ pub fn ordinary_has_instance(vm: &Vm, lhs: Value, rhs: Value) -> ThrowCompletion
         return Ok(Value::FALSE);
     }
 
-    let mut lhs_object = lhs.as_object();
-
     // 4. Let P be ? Get(C, "prototype").
     let rhs_prototype = rhs.get_with_cache(
         vm,
-        &vm.names.prototype,
+        &NAMES.prototype,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::OrdinaryHasInstancePrototype),
     )?;
 
@@ -1878,17 +1982,37 @@ pub fn ordinary_has_instance(vm: &Vm, lhs: Value, rhs: Value) -> ThrowCompletion
         return vm.throw_completion(ErrorKind::TypeError, ErrorType::InstanceOfOperatorBadPrototype, &[&rhs]);
     }
 
+    has_in_prototype_chain(vm, lhs, rhs_prototype.as_object())
+}
+
+/// Steps 3 and 6 of OrdinaryHasInstance, https://tc39.es/ecma262/#sec-ordinaryhasinstance, for the P of its step 4.
+fn has_in_prototype_chain(vm: &Vm, lhs: Value, rhs_prototype: Gc<Object>) -> ThrowCompletionOr<Value> {
+    // 3. If O is not an Object, return false.
+    if !lhs.is_object() {
+        return Ok(Value::FALSE);
+    }
+
+    let mut lhs_object = lhs.as_object();
+
     // 6. Repeat,
     loop {
         // a. Set O to ? O.[[GetPrototypeOf]]().
+        // NB: The ordinary [[GetPrototypeOf]] returns the prototype of the shape, which runs no code.
+        let prototype = if lhs_object.has_ordinary_get_prototype_of() {
+            lhs_object.prototype()
+        } else {
+            lhs_object.internal_get_prototype_of(vm)?
+        };
+
         // b. If O is null, return false.
-        let Some(prototype) = lhs_object.internal_get_prototype_of(vm)? else {
+        let Some(prototype) = prototype else {
             return Ok(Value::FALSE);
         };
         lhs_object = prototype;
 
         // c. If SameValue(P, O) is true, return true.
-        if same_value(rhs_prototype, Value::from_object(lhs_object)) {
+        // NB: Both are objects, which are the same value only if they are the same object.
+        if lhs_object == rhs_prototype {
             return Ok(Value::TRUE);
         }
     }
@@ -2164,9 +2288,7 @@ pub fn is_less_than(vm: &Vm, lhs: Value, rhs: Value, left_first: bool) -> ThrowC
         //     iii. If cx < cy, return true.
         //     iv. If cx > cy, return false.
         // d. If lx < ly, return true. Otherwise, return false.
-        let is_less = x_string
-            .utf16_string_view()
-            .is_code_unit_less_than(y_string.utf16_string_view());
+        let is_less = x_string.compare_code_units(&y_string).is_lt();
         return Ok(if is_less { TriState::True } else { TriState::False });
     }
 
@@ -2456,12 +2578,13 @@ impl AsciiBuffer {
 
 /// The decimal representation of an integer, written on the stack.
 pub(crate) struct DecimalDigits {
-    // The 20 digits of u64::MAX, or a minus sign and the 19 digits of i64::MIN.
+    // The 20 digits of u64::MAX, or a minus sign and the 19 digits of i64::MIN, plus one optional prefix byte.
     digits: [u8; 21],
     start: usize,
 }
 
 impl DecimalDigits {
+    #[inline(always)]
     pub(crate) fn new(mut value: u64) -> Self {
         /// The two digits of each number below 100.
         const DIGIT_PAIRS: [[u8; 2]; 100] = {
@@ -2492,13 +2615,19 @@ impl DecimalDigits {
         Self { digits, start }
     }
 
+    #[inline(always)]
     pub(crate) fn new_signed(value: i64) -> Self {
         let mut result = Self::new(value.unsigned_abs());
         if value < 0 {
-            result.start -= 1;
-            result.digits[result.start] = b'-';
+            result.prepend(b'-');
         }
         result
+    }
+
+    #[inline]
+    pub(crate) fn prepend(&mut self, byte: u8) {
+        self.start -= 1;
+        self.digits[self.start] = byte;
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {

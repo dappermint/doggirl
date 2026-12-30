@@ -29,7 +29,7 @@ use crate::bindings::interface::{ConstructedObject, Interface, Ref, implementati
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::file_api::blob::SharedBytes;
-use crate::html::message_port::{TransferredTransport, TransportHandle};
+use crate::html::message_port::TransferredTransport;
 use crate::html::structured_serialize::cpp::{
     ImageBitmapSharedPixels, SharedPixelBuffers, data_clone_error_from_serialization_error,
 };
@@ -98,6 +98,10 @@ impl<'a, 'memory> SerializationWriter<'a, 'memory> {
 
     pub(crate) fn write_i64(&mut self, value: i64) {
         self.serialized().encode_i64(value);
+    }
+
+    pub(crate) fn write_optional_f64(&mut self, value: Option<f64>) {
+        self.serialized().encode_optional_f64(value);
     }
 
     pub(crate) fn write_optional_u64(&mut self, value: Option<u64>) {
@@ -214,6 +218,10 @@ impl<'a, 'vm, 'memory> SerializationReader<'a, 'vm, 'memory> {
 
     pub(crate) fn read_i64(&mut self) -> WebIdlResult<i64> {
         self.serialized().decode_i64()
+    }
+
+    pub(crate) fn read_optional_f64(&mut self) -> WebIdlResult<Option<f64>> {
+        self.serialized().decode_optional_f64()
     }
 
     pub(crate) fn read_optional_u64(&mut self) -> WebIdlResult<Option<u64>> {
@@ -335,7 +343,7 @@ impl<'a> TransferDataWriter<'a> {
             }
             TransferredTransport::Socket(handle) => {
                 self.write_bool(false);
-                self.data_holder.with_encoder(|encoder| handle.encode_into(encoder));
+                self.data_holder.with_encoder(|encoder| encoder.encode_owned(handle));
             }
         }
     }
@@ -437,7 +445,7 @@ impl<'a> TransferDataReader<'a> {
     /// Reads what TransferDataWriter::write_transport() writes.
     pub(crate) fn read_transport(&mut self) -> WebIdlResult<TransferredTransport> {
         if !self.read::<bool>()? {
-            return Ok(TransferredTransport::Socket(self.decoded(TransportHandle::decode)?));
+            return Ok(TransferredTransport::Socket(self.read()?));
         }
         let end = self.channel_ends.pop_front().ok_or_else(|| {
             data_clone_error_from_serialization_error(self.realm, "Missing channel end in transfer data")

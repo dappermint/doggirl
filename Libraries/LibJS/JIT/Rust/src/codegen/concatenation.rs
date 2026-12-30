@@ -20,6 +20,7 @@ use super::Codegen;
 use super::allocation::AllocationCall;
 use super::allocation::stored_fields_fit;
 use super::allocation::template_fields;
+use super::call::NewMemory;
 use crate::CompileFailure;
 use crate::asm::Address;
 use crate::asm::Condition;
@@ -155,7 +156,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let output = self.output(node);
         let rope = self.runtime.rope_allocation;
         let string_length = |string: Gpr| Address::new(string, rope.length_offset as i32);
-        let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
         // An empty string concatenates to the other one.
         let lhs_not_empty = self.masm.new_label();
@@ -188,7 +188,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch64_imm(Condition::Above, length, i64::from(rope.max_length), slow);
 
         // The cell, per the allocation contract.
-        self.emit_pop_free_list(rope.allocator, cell, other, rope.cell_size, allocate);
+        self.emit_check_heap_threshold(rope.cell_size, cell, other, allocate);
+        let new_rope = self.emit_pop_free_list(rope.allocator, cell, other, allocate);
+        self.emit_count_allocation(rope.cell_size, other, false);
 
         let mut fields = self.spare_fields.take();
         template_fields(
@@ -197,13 +199,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             &rope_stored_fields(&rope),
             &mut fields,
         )?;
-        self.emit_constant_fields(cell, other, &mut fields)?;
+        self.emit_constant_fields(NewMemory::Cell(new_rope), other, &mut fields)?;
         self.spare_fields = fields;
-        self.masm.store32(&string_length(cell), length);
+        self.masm
+            .store32(&new_rope.at(string_length(cell).displacement), length);
         // NB: The halves are compressed from their string values, whose tag
         //     the 32-bit stores drop.
-        self.emit_store_compressed_cell(&at(cell, rope.lhs_offset), lhs, other);
-        self.emit_store_compressed_cell(&at(cell, rope.rhs_offset), rhs, other);
+        self.emit_store_compressed_cell(&new_rope.at(rope.lhs_offset as i32), lhs, other);
+        self.emit_store_compressed_cell(&new_rope.at(rope.rhs_offset as i32), rhs, other);
         self.box_cell_with_tag(output, cell, value::STRING_TAG);
         self.masm.jump(done);
 
@@ -270,34 +273,53 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             return;
         }
         let scratch = self.pinned.scratch;
-        let output = self.output(node);
         let storage = layout.primitive_string_storage as i32;
         let short_flag = u32::from(layout.utf16_short_string_flag);
-        let count_shift = layout.utf16_short_string_byte_count_shift;
+        let count_shift = layout.utf16_short_string_length_shift;
 
-        // NB: Strings without storage yet (deferred ones) have no short flag.
         self.emit_unbox_cell(word, lhs);
+        self.branch_if_string_is_deferred(word, slow);
         self.masm.load64(word, &Address::new(word, storage));
         self.masm.branch_test32(Condition::Zero, word, short_flag, slow);
         self.emit_unbox_cell(other, rhs);
+        self.branch_if_string_is_deferred(other, slow);
         self.masm.load64(other, &Address::new(other, storage));
         self.masm.branch_test32(Condition::Zero, other, short_flag, slow);
 
-        // The word of the concatenation, like `concatenate_short_ascii_strings()`:
-        // the count and flag in its lowest byte, then the bytes of `lhs`, then
-        // those of `rhs`. Unused bytes of short strings are 0, and adding the
-        // tags (minus a flag) adds the counts.
-        self.masm.and32_imm(amount, word, 0xFF);
-        self.masm.shr32_imm(amount, amount, count_shift);
-        self.masm.shl32_imm(amount, amount, 3);
-        self.masm.add32_imm(amount, amount, 8);
-        self.masm.and32_imm(scratch, other, 0xFF);
+        // Like Utf16String::try_concatenate_short(), merge the one-byte
+        // payloads. Static strings and UTF-16 need the runtime.
+        self.masm.or64(scratch, word, other);
+        let unsupported = (ak::SHORT_UTF16_FLAG | (ak::STATIC_STRING_TAG & !ak::SHORT_STRING_FLAG)) as u32;
+        self.masm.branch_test32(Condition::NonZero, scratch, unsupported, slow);
+
+        // Convert the left code unit count to a bit offset. Add only the
+        // length bits of the right tag and OR in its Latin-1 flag.
+        let length_mask = ak::SHORT_STRING_LENGTH_MASK as u32;
+        self.masm.and32_imm(amount, word, length_mask);
+        self.masm.shl32_imm(amount, amount, 3 - count_shift);
+        self.masm.and32_imm(scratch, other, length_mask);
         self.masm.add64(word, word, scratch);
-        self.masm.sub64_imm(word, word, i64::from(short_flag));
-        self.masm.shr64_imm(other, other, 8);
+        self.masm.and32_imm(scratch, other, ak::SHORT_LATIN1_FLAG as u32);
+        self.masm.or64(word, word, scratch);
+        self.masm.and64_imm(other, other, !0xff);
         self.masm.shl64(other, other, amount);
         self.masm.or64(word, word, other);
 
+        self.emit_cached_fly_string(node, [word, other, amount], slow, done);
+    }
+
+    /// The caller has a nonzero fly string cache and a word with the
+    /// desired contents. A hit returns the boxed cached cell.
+    pub(super) fn emit_cached_fly_string(
+        &mut self,
+        node: NodeId,
+        [word, other, amount]: [Gpr; 3],
+        slow: Label,
+        done: Label,
+    ) {
+        let layout = self.runtime.layout;
+        let storage = layout.primitive_string_storage as i32;
+        let output = self.output(node);
         // See PrimitiveString::fly_string_cache_slot().
         self.masm.move_imm64(other, layout.fly_string_hash_multiplier);
         self.masm.mul64(other, word, other);

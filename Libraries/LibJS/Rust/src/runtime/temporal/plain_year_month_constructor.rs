@@ -6,20 +6,16 @@
 
 //! %Temporal.PlainYearMonth%.
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::to_integer_with_truncation;
 use crate::runtime::temporal::calendar::canonicalize_calendar;
@@ -28,83 +24,32 @@ use crate::runtime::temporal::plain_year_month::{create_temporal_year_month, to_
 use crate::utf16::Utf16View;
 
 // 9.1 The Temporal.PlainYearMonth Constructor, https://tc39.es/proposal-temporal/#sec-temporal-plainyearmonth-constructor
-#[repr(C)]
-#[derive(Trace)]
-pub struct PlainYearMonthConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    PlainYearMonthConstructor,
-    initialize: PlainYearMonthConstructor::initialize,
-    call: PlainYearMonthConstructor::call,
-    construct: PlainYearMonthConstructor::construct
-);
+define_constructor!(PlainYearMonthConstructor, PlainYearMonth, requires_new: "Temporal.PlainYearMonth");
 
 impl PlainYearMonthConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainYearMonthConstructor> {
-        realm.create_object(vm, |_| PlainYearMonthConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.PlainYearMonth.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 9.2.1 Temporal.PlainYearMonth.prototype, https://tc39.es/proposal-temporal/#sec-temporal.plainyearmonth.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().temporal_plain_year_month_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().temporal_plain_year_month_prototype(vm));
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 2);
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.from,
-            raw_native!(PlainYearMonthConstructor::from),
-            1,
-            attr,
-            None,
+            &[
+                (&names.from, raw_native!(PlainYearMonthConstructor::from), 1),
+                (&names.compare, raw_native!(PlainYearMonthConstructor::compare), 2),
+            ],
         );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.compare,
-            raw_native!(PlainYearMonthConstructor::compare),
-            2,
-            attr,
-            None,
-        );
-    }
-
-    // 9.1.1 Temporal.PlainYearMonth ( isoYear, isoMonth [ , calendar [ , referenceISODay ] ] ), https://tc39.es/proposal-temporal/#sec-temporal.plainyearmonth
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Temporal.PlainYearMonth"],
-        )
     }
 
     // 9.1.1 Temporal.PlainYearMonth ( isoYear, isoMonth [ , calendar [ , referenceISODay ] ] ), https://tc39.es/proposal-temporal/#sec-temporal.plainyearmonth
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let iso_year = vm.argument(0);
         let iso_month = vm.argument(1);
         let mut calendar_value = vm.argument(2);
@@ -124,7 +69,7 @@ impl PlainYearMonthConstructor {
 
         // 5. If calendar is undefined, set calendar to "iso8601".
         if calendar_value.is_undefined() {
-            calendar_value = Value::from_string(PrimitiveString::create_from_utf8(vm, "iso8601"));
+            calendar_value = Value::from_utf8(vm, "iso8601");
         }
 
         // 6. If calendar is not a String, throw a TypeError exception.

@@ -8,14 +8,25 @@ use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryHandle};
 
 use crate::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, File};
 
-#[cfg(unix)]
-fn file_of(handle: SharedMemoryHandle) -> File {
-    File(handle)
+impl From<SharedMemoryHandle> for File {
+    fn from(handle: SharedMemoryHandle) -> Self {
+        #[cfg(windows)]
+        let handle = handle.into();
+        Self(handle)
+    }
 }
 
-#[cfg(windows)]
-fn file_of(handle: SharedMemoryHandle) -> File {
-    File(handle.into())
+impl File {
+    pub fn into_shared_memory(self) -> Result<SharedMemoryHandle, DecodeError> {
+        let Self(handle) = self;
+        #[cfg(windows)]
+        if handle.is_socket() {
+            return Err(DecodeError::InvalidValue("anonymous buffer handle"));
+        }
+        #[cfg(windows)]
+        let handle = SharedMemoryHandle::from(std::fs::File::from(handle));
+        Ok(handle)
+    }
 }
 
 /// `Core::AnonymousBuffer` goes as its size and a descriptor of its shared memory, or as nothing for a buffer that
@@ -25,7 +36,7 @@ impl Encode for AnonymousBuffer {
         encoder.encode(&self.shared_memory.is_some())?;
         if let Some((size, handle)) = &self.shared_memory {
             encoder.encode(size)?;
-            encoder.encode_owned(file_of(handle.try_clone().map_err(EncodeError::Attachment)?))?;
+            encoder.encode_owned(File::from(handle.try_clone().map_err(EncodeError::Attachment)?))?;
         }
         Ok(())
     }
@@ -34,7 +45,7 @@ impl Encode for AnonymousBuffer {
         encoder.encode(&self.shared_memory.is_some())?;
         if let Some((size, handle)) = self.shared_memory {
             encoder.encode(&size)?;
-            encoder.encode_owned(file_of(handle))?;
+            encoder.encode_owned(File::from(handle))?;
         }
         Ok(())
     }
@@ -48,13 +59,7 @@ impl Decode for AnonymousBuffer {
             return Ok(Self::empty());
         }
         let size = decoder.decode()?;
-        let File(handle) = decoder.decode()?;
-        #[cfg(windows)]
-        if handle.is_socket() {
-            return Err(DecodeError::InvalidValue("anonymous buffer handle"));
-        }
-        #[cfg(windows)]
-        let handle = SharedMemoryHandle::from(std::fs::File::from(handle));
+        let handle = decoder.decode::<File>()?.into_shared_memory()?;
         Ok(Self {
             shared_memory: Some((size, handle)),
         })

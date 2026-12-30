@@ -4,17 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::call;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -26,7 +26,6 @@ use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -41,13 +40,20 @@ pub(crate) static GET_FUNCTION: RawNativeFunctionPointer = raw_native!(MapProtot
 pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(MapPrototype::has);
 /// %Map.prototype.delete%, which JIT code calls through a runtime helper.
 pub(crate) static DELETE_FUNCTION: RawNativeFunctionPointer = raw_native!(MapPrototype::delete_);
+/// The getter of %Map.prototype.size%, which JIT code calls through a runtime helper.
+pub(crate) static SIZE_GETTER: RawNativeFunctionPointer = raw_native!(MapPrototype::size_getter);
+/// %Map.prototype.entries%, which is also %Map.prototype%[@@iterator], and %Map.prototype.keys% and
+/// %Map.prototype.values%, which JIT code calls through runtime helpers.
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(MapPrototype::entries);
+pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(MapPrototype::keys);
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(MapPrototype::values);
 
 /// %Map.prototype%.
 #[repr(C)]
 #[derive(Trace)]
 pub struct MapPrototype {
     base: Object,
-    entries_function: Cell<Option<Gc<FunctionObject>>>,
+    entries_function: RecordedCell<Option<Gc<FunctionObject>>>,
 }
 
 define_object_class!(MapPrototype, extends: [Object], methods: {
@@ -71,7 +77,7 @@ impl MapPrototype {
                 Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            entries_function: Cell::new(None),
+            entries_function: RecordedCell::new(None),
         })
     }
 
@@ -83,7 +89,7 @@ impl MapPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, name, function, length, attr, None);
@@ -91,7 +97,7 @@ impl MapPrototype {
 
         define_native_function(&names.clear, raw_native!(MapPrototype::clear), 0);
         define_native_function(&names.delete_, DELETE_FUNCTION, 1);
-        define_native_function(&names.entries, raw_native!(MapPrototype::entries), 0);
+        define_native_function(&names.entries, ENTRIES_FUNCTION, 0);
         let entries_function = object.get_without_side_effects(vm, &names.entries).as_function();
         object
             .as_gc()
@@ -108,18 +114,11 @@ impl MapPrototype {
             2,
         );
         define_native_function(&names.has, HAS_FUNCTION, 1);
-        define_native_function(&names.keys, raw_native!(MapPrototype::keys), 0);
+        define_native_function(&names.keys, KEYS_FUNCTION, 0);
         define_native_function(&names.set, SET_FUNCTION, 2);
-        define_native_function(&names.values, raw_native!(MapPrototype::values), 0);
+        define_native_function(&names.values, VALUES_FUNCTION, 0);
 
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.size,
-            raw_native!(MapPrototype::size_getter),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_native_getters(vm, realm, &[(&names.size, SIZE_GETTER)]);
 
         object.define_direct_property(
             vm,
@@ -127,12 +126,7 @@ impl MapPrototype {
             Value::from_object(entries_function),
             attr,
         );
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.Map.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Map");
     }
 
     // 24.1.3.1 Map.prototype.clear ( ), https://tc39.es/ecma262/#sec-map.prototype.clear

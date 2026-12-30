@@ -14,7 +14,9 @@
 
 // Style value data allocations are thread-confined, like style_value.rs.
 
+use crate::css::style::StyleEngine;
 use crate::css::style::engine_calls::with_engine;
+use crate::css::style::sheet_input::host_of;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{
     BackgroundSizePayload, BorderImageSlicePayload, BorderRadiusPayload, BorderRadiusRectPayload, ColorFunctionPayload,
@@ -25,7 +27,13 @@ use crate::css::style_value::{
     ScrollbarColorPayload, ShadowPayload, StyleValueBox, TransformationPayload, UrlPayload,
 };
 use crate::css::style_value_arc::StyleValueArc;
+use crate::dom::bindings::main_thread_and_node;
+use crate::dom::child_index::{ChildIndexAmong, child_index, child_index_from_end};
+use crate::dom::cssom_view::forced_read;
+use crate::dom::node::NodeCell;
+use crate::dom::node_ref::NodeRef;
 use crate::render_state::{BegunRead, DocumentHost};
+use crate::stage::{MainThread, OnMainThread};
 use std::cell::Cell;
 
 #[cfg(test)]
@@ -224,10 +232,11 @@ use crate::css::color_resolution::{
     resolve_relative_form, resolve_with_reference_value, to_color,
 };
 use crate::css::css_enums::keyword;
+use crate::css::media_features::FfiViewportSize;
 use crate::css::serialize::color_function_has_missing_component;
 use crate::css::style_compute::{FfiLengthResolutionContext, absolutize_length, keyword_is_color};
 use crate::css::style_value::{
-    BasicShapeData, ColorBase, CssString, OwnedBasicShapeData, RetainedGridTrackEntryList, RetainedStyleValueData,
+    BasicShapeData, ColorBase, CssString, RetainedGridTrackEntryList, RetainedStyleValueData,
     RetainedStyleValueDataList, StyleValueData, is_none_keyword, value_depends_on_current_color,
 };
 use crate::css::value_codes::*;
@@ -470,27 +479,6 @@ fn canonical_legacy_rgb(value: &StyleValueData) -> Option<StyleValueData> {
         f64::from(rgba.a) / 255.0,
         COLOR_SYNTAX_LEGACY,
     ))
-}
-
-/// Whether `value` is the canonical computed form of a fully-resolved opaque legacy sRGB color, which
-/// computes to itself.
-pub(crate) fn color_function_is_canonical_legacy_rgb(value: &StyleValueData) -> bool {
-    let StyleValueData::ColorFunction(color_function) = value else {
-        return false;
-    };
-    let channel_is_a_byte = |channel: &RetainedStyleValueData| {
-        matches!(channel.optional_data(), Some(StyleValueData::Number { value })
-            if (0.0..=255.0).contains(value) && value.fract() == 0.0)
-    };
-    color_function.color_base.has_color_type
-        && color_function.color_base.color_type == crate::css::color_conversion::RGB
-        && color_function.color_base.color_syntax == COLOR_SYNTAX_LEGACY
-        && !color_function.has_name
-        && color_function.origin_color.optional_data().is_none()
-        && channel_is_a_byte(&color_function.channel_0)
-        && channel_is_a_byte(&color_function.channel_1)
-        && channel_is_a_byte(&color_function.channel_2)
-        && matches!(color_function.alpha.optional_data(), Some(StyleValueData::Number { value }) if *value == 1.0)
 }
 
 /// Port of hsl_to_absolutized_rgb() in ColorFunctionStyleValue.cpp.
@@ -1173,6 +1161,7 @@ fn absolutize_basic_shape(
     value: &StyleValueData,
     resolve: &mut impl FnMut(&RetainedStyleValueData, &mut bool) -> Option<RetainedStyleValueData>,
 ) -> Option<Absolutized> {
+    let shape = value.basic_shape()?;
     let BasicShapeData {
         kind,
         v0,
@@ -1180,105 +1169,71 @@ fn absolutize_basic_shape(
         v2,
         v3,
         v4,
-        fill_rule,
-        points,
-        path,
-        commands,
-    } = value.basic_shape()?;
+        ..
+    } = shape;
+    let changed_shape = |shape| {
+        Some(Absolutized::Changed(retain_new(StyleValueData::BasicShape {
+            shape: StyleValueBox::new(shape),
+        })))
+    };
     // Absolutizes a freshly built 100%-minus calculation for the inset lowering.
     let flipped = |values: &[&StyleValueData],
-                   changed: &mut bool,
                    resolve: &mut dyn FnMut(&RetainedStyleValueData, &mut bool) -> Option<RetainedStyleValueData>|
      -> Option<RetainedStyleValueData> {
-        *changed = true;
         let built = retain_new(crate::css::calc::one_hundred_percent_minus_value(values)?);
-        let mut built_changed = false;
-        resolve(&built, &mut built_changed)
+        resolve(&built, &mut false)
     };
     // rect()'s auto edges coincide with the reference box edge: 0% for top/left,
     // 100% for right/bottom.
-    let resolve_auto =
-        |side: &RetainedStyleValueData, value_of_auto: f64, changed: &mut bool| -> Option<RetainedStyleValueData> {
-            match side.optional_data()? {
-                StyleValueData::Keyword { .. } => {
-                    *changed = true;
-                    Some(retain_new(StyleValueData::Percentage { value: value_of_auto }))
-                }
-                _ => Some(side.clone_retained()),
-            }
-        };
+    let resolve_auto = |side: &RetainedStyleValueData, value_of_auto: f64| -> Option<RetainedStyleValueData> {
+        match side.optional_data()? {
+            StyleValueData::Keyword { .. } => Some(retain_new(StyleValueData::Percentage { value: value_of_auto })),
+            _ => Some(side.clone_retained()),
+        }
+    };
     match kind {
-        0 => {
-            let mut changed = false;
-            let top = resolve(v0, &mut changed)?;
-            let right = resolve(v1, &mut changed)?;
-            let bottom = resolve(v2, &mut changed)?;
-            let left = resolve(v3, &mut changed)?;
+        0..=2 => {
+            // xywh(x y w h) is inset(y calc(100% - x - w) calc(100% - y - h) x);
+            // rect(t r b l) is inset(t calc(100% - r) calc(100% - b) l).
+            let mut changed = *kind != 0;
+            let (top, right, bottom, left) = match kind {
+                0 => (
+                    resolve(v0, &mut changed)?,
+                    resolve(v1, &mut changed)?,
+                    resolve(v2, &mut changed)?,
+                    resolve(v3, &mut changed)?,
+                ),
+                1 => {
+                    let x = v0.optional_data()?;
+                    let y = v1.optional_data()?;
+                    let width = v2.optional_data()?;
+                    let height = v3.optional_data()?;
+                    (
+                        resolve(v1, &mut changed)?,
+                        flipped(&[x, width], resolve)?,
+                        flipped(&[y, height], resolve)?,
+                        resolve(v0, &mut changed)?,
+                    )
+                }
+                _ => (
+                    resolve(&resolve_auto(v0, 0.0)?, &mut changed)?,
+                    flipped(&[resolve_auto(v1, 100.0)?.data()], resolve)?,
+                    flipped(&[resolve_auto(v2, 100.0)?.data()], resolve)?,
+                    resolve(&resolve_auto(v3, 0.0)?, &mut changed)?,
+                ),
+            };
             let border_radius = resolve(v4, &mut changed)?;
             if !changed {
                 return Some(Absolutized::Unchanged);
             }
-            Some(Absolutized::Changed(retain_new(StyleValueData::BasicShape {
-                shape: OwnedBasicShapeData::new(BasicShapeData {
-                    kind: 0,
-                    v0: top,
-                    v1: right,
-                    v2: bottom,
-                    v3: left,
-                    v4: border_radius,
-                    fill_rule: *fill_rule,
-                    points: points.clone(),
-                    path: path.clone(),
-                    commands: crate::css::style_value::ShapeCommands::default(),
-                }),
-            })))
-        }
-        1 | 2 => {
-            // xywh(x y w h) is inset(y calc(100% - x - w) calc(100% - y - h) x);
-            // rect(t r b l) is inset(t calc(100% - r) calc(100% - b) l).
-            let mut changed = true;
-            let (top, right, bottom, left) = if *kind == 1 {
-                let x = v0.optional_data()?;
-                let y = v1.optional_data()?;
-                let width = v2.optional_data()?;
-                let height = v3.optional_data()?;
-                (
-                    resolve(v1, &mut changed)?,
-                    flipped(&[x, width], &mut changed, resolve)?,
-                    flipped(&[y, height], &mut changed, resolve)?,
-                    resolve(v0, &mut changed)?,
-                )
-            } else {
-                let mut auto_changed = false;
-                let top = resolve_auto(v0, 0.0, &mut auto_changed)?;
-                let right = resolve_auto(v1, 100.0, &mut auto_changed)?;
-                let bottom = resolve_auto(v2, 100.0, &mut auto_changed)?;
-                let left = resolve_auto(v3, 0.0, &mut auto_changed)?;
-                let mut child_changed = false;
-                (
-                    resolve(&top, &mut child_changed)?,
-                    flipped(&[right.optional_data()?], &mut child_changed, resolve)?,
-                    flipped(&[bottom.optional_data()?], &mut child_changed, resolve)?,
-                    resolve(&left, &mut child_changed)?,
-                )
-            };
-            let mut radius_changed = false;
-            let border_radius = resolve(v4, &mut radius_changed)?;
-            let _ = changed;
-            Some(Absolutized::Changed(retain_new(StyleValueData::BasicShape {
-                shape: OwnedBasicShapeData::new(BasicShapeData {
-                    kind: 0,
-                    v0: top,
-                    v1: right,
-                    v2: bottom,
-                    v3: left,
-                    v4: border_radius,
-                    fill_rule: *fill_rule,
-                    points: points.clone(),
-                    path: path.clone(),
-                    commands: crate::css::style_value::ShapeCommands::default(),
-                }),
-            })))
+            changed_shape(BasicShapeData {
+                v0: top,
+                v1: right,
+                v2: bottom,
+                v3: left,
+                v4: border_radius,
+                ..BasicShapeData::empty(0)
+            })
         }
         3 | 4 => {
             let mut changed = false;
@@ -1287,25 +1242,16 @@ fn absolutize_basic_shape(
             if !changed {
                 return Some(Absolutized::Unchanged);
             }
-            Some(Absolutized::Changed(retain_new(StyleValueData::BasicShape {
-                shape: OwnedBasicShapeData::new(BasicShapeData {
-                    kind: *kind,
-                    v0: radius,
-                    v1: position,
-                    v2: v2.clone_retained(),
-                    v3: v3.clone_retained(),
-                    v4: v4.clone_retained(),
-                    fill_rule: *fill_rule,
-                    points: points.clone(),
-                    path: path.clone(),
-                    commands: crate::css::style_value::ShapeCommands::default(),
-                }),
-            })))
+            changed_shape(BasicShapeData {
+                v0: radius,
+                v1: position,
+                ..BasicShapeData::empty(*kind)
+            })
         }
         // polygon() and shape() hold their coordinates as points.
         5 | 7 => {
             let mut changed = false;
-            let mut absolutized_points = Vec::with_capacity(points.as_slice().len());
+            let mut absolutized_points = Vec::with_capacity(shape.points.as_slice().len());
             // https://drafts.csswg.org/css-shapes-1/#shape-function
             // A horizontal or vertical line to a side keyword draws to that position.
             let keyword_as_percentage = |value: &RetainedStyleValueData, changed: &mut bool| {
@@ -1337,7 +1283,7 @@ fn absolutize_basic_shape(
                     Some(value)
                 }
             };
-            for point in points.as_slice() {
+            for point in shape.points.as_slice() {
                 let [x, y] = point.values();
                 let x = resolve_coordinate(x, &mut changed)?;
                 let y = resolve_coordinate(y, &mut changed)?;
@@ -1352,20 +1298,13 @@ fn absolutize_basic_shape(
             if !changed {
                 return Some(Absolutized::Unchanged);
             }
-            Some(Absolutized::Changed(retain_new(StyleValueData::BasicShape {
-                shape: OwnedBasicShapeData::new(BasicShapeData {
-                    kind: *kind,
-                    v0: radius,
-                    v1: v1.clone_retained(),
-                    v2: v2.clone_retained(),
-                    v3: v3.clone_retained(),
-                    v4: v4.clone_retained(),
-                    fill_rule: *fill_rule,
-                    points: crate::css::style_value::RetainedShapePointList::from_vec(absolutized_points),
-                    path: path.clone(),
-                    commands: commands.clone(),
-                }),
-            })))
+            changed_shape(BasicShapeData {
+                v0: radius,
+                fill_rule: shape.fill_rule,
+                points: crate::css::style_value::RetainedShapePointList::from_vec(absolutized_points),
+                commands: shape.commands.clone(),
+                ..BasicShapeData::empty(*kind)
+            })
         }
         _ => Some(Absolutized::Unchanged),
     }
@@ -1536,7 +1475,7 @@ fn map_grid_track_entries(
                 repeat_count: map(&entry.repeat_count)?,
                 repeat_is_subgrid: entry.repeat_is_subgrid,
                 repeat_preserve_line_name_sets: entry.repeat_preserve_line_name_sets,
-                repeat_entries: RetainedGridTrackEntryList::from_retained_entries(map_grid_track_entries(
+                repeat_entries: RetainedGridTrackEntryList::from_vec(map_grid_track_entries(
                     entry.repeat_entries(),
                     map,
                 )?),
@@ -1608,10 +1547,7 @@ fn map_grid_values(
             StyleValueData::GridTrackSizeList(StyleValueBox::new(GridTrackSizeListPayload {
                 is_subgrid: *is_subgrid,
                 preserve_line_name_sets: *preserve_line_name_sets,
-                entries: RetainedGridTrackEntryList::from_retained_entries(map_grid_track_entries(
-                    entries.as_slice(),
-                    map,
-                )?),
+                entries: RetainedGridTrackEntryList::from_vec(map_grid_track_entries(entries.as_slice(), map)?),
             }))
         }
         _ => unreachable!(),
@@ -1653,6 +1589,22 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
             } else {
                 Some(Absolutized::Unchanged)
             }
+        }};
+    }
+
+    // Absolutizes the children of a boxed value, which come first, and keeps the fields after the semicolon.
+    macro_rules! rebuild_children {
+        ($value:ident => $kind:ident($payload:ident { $($child:ident),+ $(; $($kept:ident),+)? })) => {{
+            let $value = &**$value;
+            let mut changed = false;
+            $(let $child = absolutize_child(&$value.$child, context, &mut changed)?;)+
+            rebuild!(
+                changed,
+                StyleValueData::$kind(StyleValueBox::new($payload {
+                    $($($kept: $value.$kept.clone(),)+)?
+                    $($child,)+
+                }))
+            )
         }};
     }
 
@@ -1727,52 +1679,16 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
         }
 
         // Structural values: recurse and rebuild only on change.
-        StyleValueData::Ratio(ratio_payload) => {
-            let RatioPayload { numerator, denominator } = &**ratio_payload;
-            let mut changed = false;
-            let numerator = absolutize_child(numerator, context, &mut changed)?;
-            let denominator = absolutize_child(denominator, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Ratio(StyleValueBox::new(RatioPayload { numerator, denominator }))
-            )
-        }
+        StyleValueData::Ratio(payload) => rebuild_children!(payload => Ratio(RatioPayload { numerator, denominator })),
         StyleValueData::Superellipse { parameter } => {
             let mut changed = false;
             let parameter = absolutize_child(parameter, context, &mut changed)?;
             rebuild!(changed, StyleValueData::Superellipse { parameter })
         }
-        StyleValueData::OpenTypeTagged(open_type_tagged_payload) => {
-            let OpenTypeTaggedPayload {
-                mode,
-                tag_name: tag,
-                packed_tag,
-                value,
-            } = &**open_type_tagged_payload;
-            let mut changed = false;
-            let value = absolutize_child(value, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::OpenTypeTagged(StyleValueBox::new(OpenTypeTaggedPayload {
-                    mode: *mode,
-                    tag_name: tag.clone(),
-                    packed_tag: *packed_tag,
-                    value,
-                }))
-            )
+        StyleValueData::OpenTypeTagged(payload) => {
+            rebuild_children!(payload => OpenTypeTagged(OpenTypeTaggedPayload { value; mode, tag_name, packed_tag }))
         }
-        StyleValueData::Function(function_payload) => {
-            let FunctionPayload { name, value } = &**function_payload;
-            let mut changed = false;
-            let value = absolutize_child(value, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Function(StyleValueBox::new(FunctionPayload {
-                    name: name.clone(),
-                    value,
-                }))
-            )
-        }
+        StyleValueData::Function(payload) => rebuild_children!(payload => Function(FunctionPayload { value; name })),
         StyleValueData::Tuple { values } => Some(match absolutize_list_if_changed(values, context)? {
             None => Absolutized::Unchanged,
             Some(values) => Absolutized::Changed(retain_new(StyleValueData::Tuple {
@@ -1791,127 +1707,27 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
                 collapsible: *collapsible,
             })),
         }),
-        StyleValueData::Content(content_payload) => {
-            let ContentPayload { content, alt_text } = &**content_payload;
-            let mut changed = false;
-            let content = absolutize_child(content, context, &mut changed)?;
-            let alt_text = absolutize_child(alt_text, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Content(StyleValueBox::new(ContentPayload { content, alt_text }))
-            )
+        StyleValueData::Content(payload) => rebuild_children!(payload => Content(ContentPayload { content, alt_text })),
+        StyleValueData::Rect(payload) => rebuild_children!(payload => Rect(RectPayload { top, right, bottom, left })),
+        StyleValueData::BorderImageSlice(payload) => {
+            rebuild_children!(payload => BorderImageSlice(BorderImageSlicePayload { top, right, bottom, left; fill }))
         }
-        StyleValueData::Rect(rect_payload) => {
-            let RectPayload {
-                top,
-                right,
-                bottom,
-                left,
-            } = &**rect_payload;
-            let mut changed = false;
-            let top = absolutize_child(top, context, &mut changed)?;
-            let right = absolutize_child(right, context, &mut changed)?;
-            let bottom = absolutize_child(bottom, context, &mut changed)?;
-            let left = absolutize_child(left, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Rect(StyleValueBox::new(RectPayload {
-                    top,
-                    right,
-                    bottom,
-                    left
-                }))
-            )
+        StyleValueData::BorderRadius(payload) => {
+            rebuild_children!(payload => BorderRadius(BorderRadiusPayload {
+                horizontal_radius, vertical_radius;
+                is_elliptical
+            }))
         }
-        StyleValueData::BorderImageSlice(border_image_slice_payload) => {
-            let BorderImageSlicePayload {
-                top,
-                right,
-                bottom,
-                left,
-                fill,
-            } = &**border_image_slice_payload;
-            let mut changed = false;
-            let top = absolutize_child(top, context, &mut changed)?;
-            let right = absolutize_child(right, context, &mut changed)?;
-            let bottom = absolutize_child(bottom, context, &mut changed)?;
-            let left = absolutize_child(left, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::BorderImageSlice(StyleValueBox::new(BorderImageSlicePayload {
-                    top,
-                    right,
-                    bottom,
-                    left,
-                    fill: *fill,
-                }))
-            )
+        StyleValueData::BorderRadiusRect(payload) => {
+            rebuild_children!(payload => BorderRadiusRect(BorderRadiusRectPayload {
+                top_left, top_right, bottom_right, bottom_left
+            }))
         }
-        StyleValueData::BorderRadius(border_radius_payload) => {
-            let BorderRadiusPayload {
-                is_elliptical,
-                horizontal_radius,
-                vertical_radius,
-            } = &**border_radius_payload;
-            let mut changed = false;
-            let horizontal_radius = absolutize_child(horizontal_radius, context, &mut changed)?;
-            let vertical_radius = absolutize_child(vertical_radius, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::BorderRadius(StyleValueBox::new(BorderRadiusPayload {
-                    is_elliptical: *is_elliptical,
-                    horizontal_radius,
-                    vertical_radius,
-                }))
-            )
+        StyleValueData::BackgroundSize(payload) => {
+            rebuild_children!(payload => BackgroundSize(BackgroundSizePayload { size_x, size_y }))
         }
-        StyleValueData::BorderRadiusRect(border_radius_rect_payload) => {
-            let BorderRadiusRectPayload {
-                top_left,
-                top_right,
-                bottom_right,
-                bottom_left,
-            } = &**border_radius_rect_payload;
-            let mut changed = false;
-            let top_left = absolutize_child(top_left, context, &mut changed)?;
-            let top_right = absolutize_child(top_right, context, &mut changed)?;
-            let bottom_right = absolutize_child(bottom_right, context, &mut changed)?;
-            let bottom_left = absolutize_child(bottom_left, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::BorderRadiusRect(StyleValueBox::new(BorderRadiusRectPayload {
-                    top_left,
-                    top_right,
-                    bottom_right,
-                    bottom_left,
-                }))
-            )
-        }
-        StyleValueData::BackgroundSize(background_size_payload) => {
-            let BackgroundSizePayload { size_x, size_y } = &**background_size_payload;
-            let mut changed = false;
-            let size_x = absolutize_child(size_x, context, &mut changed)?;
-            let size_y = absolutize_child(size_y, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::BackgroundSize(StyleValueBox::new(BackgroundSizePayload { size_x, size_y }))
-            )
-        }
-        StyleValueData::ScrollbarColor(scrollbar_color_payload) => {
-            let ScrollbarColorPayload {
-                thumb_color,
-                track_color,
-            } = &**scrollbar_color_payload;
-            let mut changed = false;
-            let thumb_color = absolutize_child(thumb_color, context, &mut changed)?;
-            let track_color = absolutize_child(track_color, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::ScrollbarColor(StyleValueBox::new(ScrollbarColorPayload {
-                    thumb_color,
-                    track_color
-                }))
-            )
+        StyleValueData::ScrollbarColor(payload) => {
+            rebuild_children!(payload => ScrollbarColor(ScrollbarColorPayload { thumb_color, track_color }))
         }
         StyleValueData::Shadow(shadow_payload) => {
             let ShadowPayload {
@@ -1990,31 +1806,11 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
                 }
             )
         }
-        StyleValueData::RadialSize(radial_size_payload) => {
-            let RadialSizePayload {
-                component_count,
-                is_extent_0,
-                extent_0,
-                value_0,
-                is_extent_1,
-                extent_1,
-                value_1,
-            } = &**radial_size_payload;
-            let mut changed = false;
-            let value_0 = absolutize_child(value_0, context, &mut changed)?;
-            let value_1 = absolutize_child(value_1, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::RadialSize(StyleValueBox::new(RadialSizePayload {
-                    component_count: *component_count,
-                    is_extent_0: *is_extent_0,
-                    extent_0: *extent_0,
-                    value_0,
-                    is_extent_1: *is_extent_1,
-                    extent_1: *extent_1,
-                    value_1,
-                }))
-            )
+        StyleValueData::RadialSize(payload) => {
+            rebuild_children!(payload => RadialSize(RadialSizePayload {
+                value_0, value_1;
+                component_count, is_extent_0, extent_0, is_extent_1, extent_1
+            }))
         }
         StyleValueData::Transformation(transformation_payload) => {
             let TransformationPayload {
@@ -2197,52 +1993,16 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
                 Some(absolutized) => Some(Absolutized::Changed(retain_new(absolutized))),
             }
         }
-        StyleValueData::Position(position_payload) => {
-            let PositionPayload { edge_x, edge_y } = &**position_payload;
-            let mut changed = false;
-            let edge_x = absolutize_child(edge_x, context, &mut changed)?;
-            let edge_y = absolutize_child(edge_y, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Position(StyleValueBox::new(PositionPayload { edge_x, edge_y }))
-            )
-        }
+        StyleValueData::Position(payload) => rebuild_children!(payload => Position(PositionPayload { edge_x, edge_y })),
 
         StyleValueData::BasicShape { .. } => {
             absolutize_basic_shape(value, &mut |child, changed| absolutize_child(child, context, changed))
         }
-        StyleValueData::Ray(ray_payload) => {
-            let RayPayload {
-                size,
-                contain,
-                angle,
-                position,
-            } = &**ray_payload;
-            let mut changed = false;
-            let angle = absolutize_child(angle, context, &mut changed)?;
-            let position = absolutize_child(position, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Ray(StyleValueBox::new(RayPayload {
-                    size: *size,
-                    contain: *contain,
-                    angle,
-                    position,
-                }))
-            )
+        StyleValueData::Ray(payload) => {
+            rebuild_children!(payload => Ray(RayPayload { angle, position; size, contain }))
         }
 
-        StyleValueData::Cursor(cursor_payload) => {
-            let CursorPayload { image, x, y } = &**cursor_payload;
-            let mut changed = false;
-            let image = absolutize_child(image, context, &mut changed)?;
-            let x = absolutize_child(x, context, &mut changed)?;
-            let y = absolutize_child(y, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::Cursor(StyleValueBox::new(CursorPayload { image, x, y }))
-            )
-        }
+        StyleValueData::Cursor(payload) => rebuild_children!(payload => Cursor(CursorPayload { image, x, y })),
         StyleValueData::Easing { .. } => {
             absolutize_easing(value, &mut |child, changed| absolutize_child(child, context, changed))
         }
@@ -2278,24 +2038,11 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
                 }))
             )
         }
-        StyleValueData::CounterStyleSystem(counter_style_system_payload) => {
-            let CounterStyleSystemPayload {
-                kind,
-                system,
-                first_symbol,
-                name,
-            } = &**counter_style_system_payload;
-            let mut changed = false;
-            let first_symbol = absolutize_child(first_symbol, context, &mut changed)?;
-            rebuild!(
-                changed,
-                StyleValueData::CounterStyleSystem(StyleValueBox::new(CounterStyleSystemPayload {
-                    kind: *kind,
-                    system: *system,
-                    first_symbol,
-                    name: name.clone(),
-                }))
-            )
+        StyleValueData::CounterStyleSystem(payload) => {
+            rebuild_children!(payload => CounterStyleSystem(CounterStyleSystemPayload {
+                first_symbol;
+                kind, system, name
+            }))
         }
         StyleValueData::GridTrackPlacement { .. } | StyleValueData::GridTrackSizeList { .. } => {
             // NB: Tracks and lines are mostly absolute already, which a walk answers without building a list.
@@ -2459,9 +2206,23 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
             } else {
                 light
             };
+            // https://drafts.csswg.org/css-color-5/#valdef-light-dark-none
+            // NB: A none in a light-dark() of images computes to image(transparent).
+            if matches!(branch.data(), StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::NONE)
+            {
+                return Some(Absolutized::Changed(retain_new(StyleValueData::ColorImage {
+                    color: retain_new(rgb_color_function(0.0, 0.0, 0.0, 0.0, COLOR_SYNTAX_LEGACY)),
+                })));
+            }
             let mut changed = false;
             let absolutized = absolutize_child(branch, context, &mut changed)?;
             Some(Absolutized::Changed(absolutized))
+        }
+
+        StyleValueData::ColorImage { color } => {
+            let mut changed = false;
+            let color = absolutize_child(color, context, &mut changed)?;
+            rebuild!(changed, StyleValueData::ColorImage { color })
         }
 
         StyleValueData::OpacityValue { value } => {
@@ -2485,46 +2246,107 @@ pub(crate) fn absolutize(value: &StyleValueData, context: &AbsolutizationContext
     }
 }
 
-/// The facts of the element a C++ caller computes a value for, which Rust asks for only when a
-/// value needs them.
-#[repr(C)]
-pub struct FfiElementFacts {
-    pub has_element: bool,
-    pub callback_context: *const core::ffi::c_void,
-    /// Fills in the container bases that the given container-relative units read, into the
-    /// given copy of the length resolution context.
-    pub fill_container_bases: unsafe extern "C" fn(*const core::ffi::c_void, u8, *mut core::ffi::c_void),
-    /// Writes the element's sibling count and index. False when there is no element.
-    pub tree_counting: unsafe extern "C" fn(*const core::ffi::c_void, &mut u64, &mut u64) -> bool,
-    /// The host of the element's document and the read the host began, which the random base values are drawn in, or
-    /// null without an element.
-    pub document_host: *const DocumentHost,
-    pub read: *const BegunRead,
-    /// The element's style node, or 0 for none.
-    pub style_node: u32,
+/// The element a value is computed for outside the style drive, or one of its pseudo-elements, which is asked for what
+/// the value needs.
+pub(crate) struct ElementFacts<'a> {
+    main_thread: MainThread<'a>,
+    host: &'a DocumentHost,
+    read: &'a BegunRead,
+    element: NodeRef,
+    pseudo_kind: Option<u8>,
 }
 
-impl FfiElementFacts {
-    pub(crate) fn fill_container_bases(&self, unit_mask: u8, length: &mut FfiLengthResolutionContext) {
-        unsafe { (self.fill_container_bases)(self.callback_context, unit_mask, std::ptr::from_mut(length).cast()) };
+impl<'a> ElementFacts<'a> {
+    pub(crate) fn new(
+        main_thread: MainThread<'a>,
+        host: &'a DocumentHost,
+        read: &'a BegunRead,
+        element: NodeRef,
+        pseudo_kind: Option<u8>,
+    ) -> Self {
+        Self {
+            main_thread,
+            host,
+            read,
+            element,
+            pseudo_kind,
+        }
     }
 
-    pub(crate) fn tree_counting(&self) -> Option<(u64, u64)> {
-        let (mut sibling_count, mut sibling_index) = (0, 0);
-        unsafe { (self.tree_counting)(self.callback_context, &mut sibling_count, &mut sibling_index) }
-            .then_some((sibling_count, sibling_index))
+    /// The facts of an element for a script call that needs the value now.
+    pub(crate) fn of_script_call(cx: impl OnMainThread, element: &NodeCell) -> ElementFacts<'static> {
+        let (main_thread, element) = main_thread_and_node(cx, element);
+        let host = host_of(element.document());
+        ElementFacts::new(
+            main_thread,
+            host,
+            host.begun_read_of_script_call(forced_read()),
+            element,
+            None,
+        )
+    }
+
+    pub(crate) fn with_engine<R>(&self, call: impl FnOnce(&mut StyleEngine, Option<StyleNodeID>) -> R) -> R {
+        let node = self.element.style_node_id();
+        with_engine(self.read, self.host, |engine| call(engine, node))
+    }
+
+    /// The viewport of the element's document, or none where that has no navigable.
+    pub(crate) fn viewport_size(&mut self) -> Option<FfiViewportSize> {
+        crate::css::media_features::viewport_size(&mut self.main_thread, self.element.document())
+    }
+
+    /// What lengths resolve against as the style the element holds computes them, but for its query containers, and
+    /// the used color scheme of that style. An element whose style is up to date holds one.
+    pub(crate) fn length_resolution_context_and_color_scheme(&mut self) -> (FfiLengthResolutionContext, u8) {
+        let viewport = self.viewport_size().unwrap_or_default();
+        self.with_engine(|engine, node| {
+            engine.held_length_resolution_context_and_color_scheme(node?, self.pseudo_kind, viewport)
+        })
+        .expect("an element that a value is computed for holds a style")
+    }
+
+    fn fill_container_bases(&self, length: &mut FfiLengthResolutionContext) {
+        *length = length.with_viewport_as_container();
+        if let Some(bases) =
+            self.with_engine(|engine, node| Some(engine.container_unit_bases(node?, self.pseudo_kind.is_some())))
+        {
+            bases.apply_to(length);
+        }
+    }
+
+    /// The sibling count and the sibling index of the element.
+    /// https://drafts.csswg.org/css-values-5/#tree-counting
+    fn tree_counting(&self) -> (u64, u64) {
+        // FIXME: When used on an element-backed pseudo-element which is also a real element, the tree counting functions
+        //        resolve for that real element. For other pseudo elements, they resolve as if they were resolved against
+        //        the originating element. It follows that for nested pseudo elements the resolution will recursively
+        //        walk the originating elements until a real element is found.
+
+        // FIXME: A tree counting function is a tree-scoped reference where it references an implicit tree-scoped name
+        //        for the element it resolves against. This is done to not leak tree information to an outer tree. A tree
+        //        counting function that is scoped to an outer tree relative to the element it resolves against, will
+        //        alway resolve to 0.
+        let node = self.element.read(&self.main_thread);
+
+        // If there is no parent we are the root node
+        if !node.parent().is_some_and(|parent| parent.is_element()) {
+            return (1, 1);
+        }
+
+        // The sibling-count() functional notation represents, as an <integer>, the total number of child elements in
+        // the parent of the element on which the notation is used.
+        let element = node.as_element().expect("a value is computed for an element");
+        let index = u64::from(child_index(element, ChildIndexAmong::Siblings));
+        let index_from_end = u64::from(child_index_from_end(element, ChildIndexAmong::Siblings));
+        (index + index_from_end - 1, index)
     }
 
     /// https://drafts.csswg.org/css-values-5/#random-caching
-    /// The random base value of a random caching key, drawn now if it was not before, or none without an element. A key
-    /// names the element by its style node, and a pseudo-element's by its element's.
-    pub(crate) fn random_base_value(&self, name: &[u16], element_shared: bool) -> Option<f64> {
-        // SAFETY: C++ lends the host and its read for as long as the facts.
-        let (host, read) = unsafe { (self.document_host.as_ref()?, self.read.as_ref()?) };
-        let node = StyleNodeID::from_raw(self.style_node);
-        Some(with_engine(read, host, |engine| {
-            engine.ensure_random_base_value(node, name, element_shared)
-        }))
+    /// The random base value of a random caching key, drawn now if it was not before. A key names the element by its
+    /// style node, and a pseudo-element's by its element's.
+    fn random_base_value(&self, name: &[u16], element_shared: bool) -> f64 {
+        self.with_engine(|engine, node| engine.ensure_random_base_value(node, name, element_shared))
     }
 }
 
@@ -2535,7 +2357,7 @@ pub(crate) fn absolutize_with_element_facts(
     length: &FfiLengthResolutionContext,
     scheme: Option<u8>,
     document_base_url: &[u8],
-    facts: Option<&FfiElementFacts>,
+    facts: Option<&ElementFacts>,
 ) -> Option<Absolutized> {
     let dependencies = crate::css::style_compute::collect_external_value_dependencies(value);
     let mut length = *length;
@@ -2543,10 +2365,10 @@ pub(crate) fn absolutize_with_element_facts(
     let mut random_base_values = Vec::new();
     if let Some(facts) = facts {
         if dependencies.container_relative_length_unit_mask != 0 {
-            facts.fill_container_bases(dependencies.container_relative_length_unit_mask, &mut length);
+            facts.fill_container_bases(&mut length);
         }
         if dependencies.uses_tree_counting_function {
-            tree_counting = facts.tree_counting();
+            tree_counting = Some(facts.tree_counting());
         }
         if dependencies.has_unfixed_random_sharing {
             let mut sharings = Vec::new();
@@ -2554,12 +2376,10 @@ pub(crate) fn absolutize_with_element_facts(
             for sharing in sharings {
                 // SAFETY: The value retains every sharing in it.
                 let (name, element_shared) = crate::css::style_compute::random_caching_key(unsafe { &*sharing });
-                if let Some(base_value) = facts.random_base_value(name, element_shared) {
-                    random_base_values.push(crate::css::style_compute::FfiRandomBaseValue {
-                        source: sharing.cast(),
-                        value: base_value,
-                    });
-                }
+                random_base_values.push(crate::css::style_compute::FfiRandomBaseValue {
+                    source: sharing.cast(),
+                    value: facts.random_base_value(name, element_shared),
+                });
             }
         }
     }
@@ -2579,50 +2399,27 @@ pub(crate) fn absolutize_with_element_facts(
     )
 }
 
-/// What a C++ caller outside the style drive gives an absolutization.
-#[repr(C)]
-pub struct FfiAbsolutizationContext {
-    /// The length resolution context, as an opaque pointer since its type lives in the computed
-    /// values header.
-    pub length: *const core::ffi::c_void,
-    pub has_scheme: bool,
-    pub scheme: u8,
-    pub document_base_url: *const u8,
-    pub document_base_url_length: usize,
-    pub element_facts: FfiElementFacts,
-}
-
-/// Absolutizes a style value for a C++ caller outside the style drive. Returns one strong
-/// reference to the new value, or null when the value computes to itself.
-///
-/// # Safety
-/// `context`'s pointers must be valid for the call, and its callbacks must accept its callback
-/// context.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_absolutize(
-    value: &StyleValueData,
-    context: &FfiAbsolutizationContext,
-) -> *const StyleValueData {
-    let document_base_url = if context.document_base_url_length == 0 {
-        &[][..]
-    } else {
-        unsafe { ak::slice_from_raw_parts(context.document_base_url, context.document_base_url_length) }
+/// What the initial value of a registered custom property computes to in a document with this viewport and base URL,
+/// and whether that depends on the viewport.
+/// https://drafts.css-houdini.org/css-properties-values-api/#calculation-of-computed-values
+pub(crate) fn compute_registered_custom_property_initial_value(
+    initial_value: &RetainedStyleValueData,
+    viewport_width: f64,
+    viewport_height: f64,
+    document_base_url: &[u8],
+    depends_on_viewport_metrics: &mut bool,
+) -> RetainedStyleValueData {
+    // NB: Our regular computed-value computation already behaves how the calculation of computed values wants.
+    let length = FfiLengthResolutionContext {
+        resolved_viewport_relative_length: std::ptr::from_mut(depends_on_viewport_metrics),
+        ..FfiLengthResolutionContext::outside_an_element(FfiViewportSize {
+            width: viewport_width,
+            height: viewport_height,
+        })
     };
-    match absolutize_with_element_facts(
-        value,
-        unsafe { &*context.length.cast::<FfiLengthResolutionContext>() },
-        context.has_scheme.then_some(context.scheme),
-        document_base_url,
-        Some(&context.element_facts),
-    ) {
-        Some(Absolutized::Changed(new_value)) => {
-            let pointer = new_value.pointer();
-            core::mem::forget(new_value);
-            pointer
-        }
-        // A value whose facts are missing, like a tree-counting function without an element,
-        // computes to itself.
-        Some(Absolutized::Unchanged) | None => core::ptr::null(),
+    match absolutize_with_element_facts(initial_value.data(), &length, None, document_base_url, None) {
+        Some(Absolutized::Changed(computed)) => computed,
+        Some(Absolutized::Unchanged) | None => initial_value.clone(),
     }
 }
 
@@ -2648,5 +2445,39 @@ mod color_channel_tests {
             };
             assert_eq!(actual.to_bits(), value.to_bits());
         }
+    }
+}
+
+/// https://drafts.csswg.org/css-viewport/#zoom-om
+/// Computed style APIs (i.e., all values returned by getComputedStyle()) that are non-auto and non-percentage lengths
+/// must be unscaled.
+/// The computed value `value` of an element whose effective zoom is `zoom`, with its lengths unscaled, retained for the
+/// caller; null where unscaling changes nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_style_value_unscaled_by_zoom(value: &StyleValueData, zoom: f64) -> *const StyleValueData {
+    if zoom == 1.0 || !zoom.is_normal() || zoom < 0.0 {
+        return std::ptr::null();
+    }
+    let length = crate::css::style_compute::FfiLengthResolutionContext {
+        zoom: 1.0 / zoom,
+        ..Default::default()
+    };
+    let context = crate::css::absolutize::AbsolutizationContext {
+        length: &length,
+        scheme: None,
+        resolved_viewport_relative_length: std::cell::Cell::new(false),
+        tree_counting: None,
+        random_base_values: &[],
+        document_base_url: &[],
+        style_sheet_resource_context: None,
+        current_color: None,
+    };
+    match crate::css::absolutize::absolutize(value, &context) {
+        Some(crate::css::absolutize::Absolutized::Changed(unscaled)) => {
+            let pointer = unscaled.pointer();
+            std::mem::forget(unscaled);
+            pointer
+        }
+        _ => std::ptr::null(),
     }
 }

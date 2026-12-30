@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ak::Utf16String;
-use libjs_rust::api::{CellRoot, EmbedderCell, GcRefCell, PromiseCapability, Trace, Vm};
-use libweb_rust::web_audio::rendering::offline_audio_renderer::{OfflineAudioRenderer, OfflineAudioRendererClient};
+use libjs_rust::api::{CellRoot, EmbedderCell, GcRefCell, PromiseCapability, RecordedCell, Trace, Vm};
+use libweb_webaudio::rendering::offline_audio_renderer::{OfflineAudioRenderer, OfflineAudioRendererClient};
 
 use super::audio_array::overwrite_float32_array;
 use super::audio_buffer::AudioBuffer;
@@ -25,15 +25,15 @@ use super::audio_listener::AudioListener;
 use super::base_audio_context::{AnyBaseAudioContext, AudioContextState, BaseAudioContext};
 use super::offline_audio_completion_event::OfflineAudioCompletionEvent;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, Wrapped, allocate, with_temporary_execution_context_and_callbacks,
+    Ref, Wrappable, Wrapped, allocate, inherits, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::event::{Event, EventInit};
 
 pub(crate) struct OfflineAudioContextOptions {
     pub number_of_channels: u32,
@@ -43,12 +43,13 @@ pub(crate) struct OfflineAudioContextOptions {
 
 // https://webaudio.github.io/web-audio-api/#OfflineAudioContext
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct OfflineAudioContext {
     context: BaseAudioContext,
     length: u32,
     number_of_channels: u32,
     rendering_started: Cell<bool>,
-    rendered_buffer: Cell<Option<Ref<AudioBuffer>>>,
+    rendered_buffer: RecordedCell<Option<Ref<AudioBuffer>>>,
     #[gc(untraced)]
     renderer: RefCell<Option<Arc<OfflineAudioRenderer>>>,
 
@@ -56,22 +57,12 @@ pub(crate) struct OfflineAudioContext {
     suspend_promises: GcRefCell<Vec<(u64, StoredPromise)>>,
 }
 
-impl Inherits<BaseAudioContext> for OfflineAudioContext {
-    fn parent(&self) -> &BaseAudioContext {
-        &self.context
-    }
-}
+inherits!(OfflineAudioContext, BaseAudioContext, context);
 
 impl Wrappable for OfflineAudioContext {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.context.cpp_parent()
-    }
-}
-
-impl GetTheParent for OfflineAudioContext {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -135,7 +126,7 @@ impl OfflineAudioContext {
             length: context_options.length,
             number_of_channels: context_options.number_of_channels,
             rendering_started: Cell::new(false),
-            rendered_buffer: Cell::new(None),
+            rendered_buffer: RecordedCell::new(None),
             renderer: RefCell::new(None),
             suspend_promises: GcRefCell::new(Vec::new()),
         });
@@ -192,18 +183,12 @@ impl OfflineAudioContext {
     pub(crate) fn start_rendering(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         // 1. If this’s relevant global object’s associated Document is not fully active then return a promise rejected with "InvalidStateError" DOMException.
         if !self.context.document_is_fully_active() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Document is not fully active"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Document is not fully active"));
         }
 
         // AD-HOC: Not in spec explicitly, but this should account for detached iframes too. See /the-offlineaudiocontext-interface/startrendering-after-discard.html WPT.
         if self.context.navigable_is_destroyed() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"The iframe has been detached"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The iframe has been detached"));
         }
 
         // 2. Let promise be a new promise.
@@ -215,10 +200,7 @@ impl OfflineAudioContext {
         if self.rendering_started.get() {
             promise.reject_with_exception(
                 cx.vm(),
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_ascii(b"Rendering is already started"),
-                ),
+                Exception::dom("InvalidStateError", "Rendering is already started"),
             );
             return Ok(());
         }
@@ -274,7 +256,7 @@ impl OfflineAudioContext {
         // 3. If a suspended context is resumed, continue to render the buffer.
         let renderer = OfflineAudioRenderer::new(
             Arc::clone(self.context.control_message_queue()),
-            self.context.destination_value().parent().node_id(),
+            self.context.destination_value().node_id(),
             self.number_of_channels as usize,
             self.length as usize,
             self.context.sample_rate_value(),
@@ -343,16 +325,13 @@ impl OfflineAudioContext {
                         // NB: The context was closed when rendering completed.
                         // 4.5.2. Queue a media element task to fire an event named complete at the OfflineAudioContext using OfflineAudioCompletionEvent whose renderedBuffer property is set to buffer.
                         context.context.queue_a_media_element_task(vm, context, |vm, context| {
-                            let event = CppEvent::create_for_owner(
-                                context.context.realm(),
+                            let event = Event::new::<OfflineAudioCompletionEvent>(
                                 &Utf16String::from_ascii(b"complete"),
-                                false,
-                                false,
-                                false,
+                                &EventInit::default(),
                             );
                             let event =
                                 OfflineAudioCompletionEvent::create(vm, event, context.rendered_buffer.get().unwrap());
-                            context.context.event_target().dispatch_event(&event.event);
+                            context.context.event_target().dispatch_event(event);
                         });
                     });
                 });
@@ -407,10 +386,7 @@ impl OfflineAudioContext {
         if self.renderer.borrow().is_none() || self.context.state_value() != AudioContextState::Suspended {
             promise.reject_with_exception(
                 cx.vm(),
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_ascii(b"The OfflineAudioContext is not suspended"),
-                ),
+                Exception::dom("InvalidStateError", "The OfflineAudioContext is not suspended"),
             );
             return Ok(());
         }
@@ -450,9 +426,9 @@ impl OfflineAudioContext {
             ));
         }
         if self.suspend_promises.borrow().iter().any(|entry| entry.0 == frame) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"A suspension is already scheduled at this time"),
+                "A suspension is already scheduled at this time",
             ));
         }
         self.suspend_promises.borrow_mut(cx.vm()).push((frame, promise));
@@ -461,9 +437,9 @@ impl OfflineAudioContext {
                 self.suspend_promises
                     .borrow_mut(cx.vm())
                     .retain(|entry| entry.0 != frame);
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "InvalidStateError",
-                    Utf16String::from_ascii(b"The rendering thread has already passed the requested suspend time"),
+                    "The rendering thread has already passed the requested suspend time",
                 ));
             }
         }

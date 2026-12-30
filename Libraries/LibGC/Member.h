@@ -28,12 +28,23 @@ class Member;
 template<typename T>
 class NonnullMember;
 
+// Has the next minor collection visit the cell that `field` is in, for a cell that changes what it holds in memory outside
+// the heap. This does nothing for an address outside the heap region.
+ALWAYS_INLINE void remember(void const* field)
+{
+    auto offset = reinterpret_cast<FlatPtr>(field) - heap_region_base();
+    if (offset < HEAP_REGION_SIZE)
+        gc_card_table[offset >> CARD_SHIFT] = 1;
+}
+
 namespace Detail {
 
-// Every store of a member goes through this hook, where a generational or moving collector will record the slot. It is
-// empty for now, so it compiles to nothing.
-ALWAYS_INLINE void member_write_barrier([[maybe_unused]] void const* slot, [[maybe_unused]] u32 compressed)
+// A minor collection visits old cells on dirty cards. Members also live on the stack and in out-of-line storage,
+// where it is up to the owner to report changes. A null store cannot create an edge.
+ALWAYS_INLINE void member_write_barrier(void const* slot, u32 compressed)
 {
+    if (compressed)
+        remember(slot);
 }
 
 template<typename T>

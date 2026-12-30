@@ -21,17 +21,15 @@
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/MediaSession/MediaMetadata.h>
 #include <LibWeb/MediaSession/MediaSession.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <math.h>
@@ -46,8 +44,8 @@ ActiveMediaSessionTracker::ActiveMediaSessionTracker(Page& page)
 
 static bool is_audible_and_controllable(HTML::HTMLMediaElement const& element)
 {
-    return element.is_playing_audio() && element.duration() >= 5
-        && !element.src_object().has<GC::Ref<MediaCapture::MediaStream>>();
+    return HTML::is_media_playing_audio(element) && HTML::media_duration(element) >= 5
+        && !HTML::has_media_stream_provider(element);
 }
 
 // https://w3c.github.io/mediasession/#active-media-session
@@ -67,7 +65,7 @@ void ActiveMediaSessionTracker::media_element_became_audible(HTML::HTMLMediaElem
         m_controlled_elements.append({ element.unique_id(), document.unique_id(), ++m_activation_counter, true });
     }
 
-    auto session = document.window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document.window());
     // A session counts as paused until its media first plays, so a position the page set before that starts
     // advancing only once playback does.
     m_position_states.ensure(document.unique_id(), [&] {
@@ -106,7 +104,7 @@ void ActiveMediaSessionTracker::update_active_document()
         auto* element = as_if<HTML::HTMLMediaElement>(DOM::Node::from_unique_id(entry.element_id));
         return !element || element->document().unique_id() != entry.document_id
             || !element->document().is_fully_active() || element->document().has_been_destroyed()
-            || element->src_object().has<GC::Ref<MediaCapture::MediaStream>>();
+            || HTML::has_media_stream_provider(*element);
     });
 
     auto previous_document = m_active_document;
@@ -135,7 +133,7 @@ void ActiveMediaSessionTracker::update_active_document()
 
 Bindings::MediaSessionPlaybackState ActiveMediaSessionTracker::actual_playback_state(DOM::Document& document)
 {
-    auto session = document.window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document.window());
 
     // https://w3c.github.io/mediasession/#actual-playback-state
     // If the declared playback state is playing, return playing.
@@ -148,7 +146,7 @@ Bindings::MediaSessionPlaybackState ActiveMediaSessionTracker::actual_playback_s
     // The browsing context's guessed playback state is "playing" if any of them is potentially playing and not muted,
     // and is "paused" otherwise.
     m_page->for_each_media_element([&](auto& element) {
-        if (&element.document() == &document && element.potentially_playing() && !element.muted())
+        if (&element.document() == &document && HTML::is_media_potentially_playing(element) && !HTML::is_media_muted(element))
             playback_state = Bindings::MediaSessionPlaybackState::Playing;
     });
     return playback_state;
@@ -158,7 +156,7 @@ void ActiveMediaSessionTracker::update_position_states()
 {
     for (auto& entry : m_position_states) {
         auto& document = as<DOM::Document>(*DOM::Node::from_unique_id(entry.key));
-        auto session = document.window()->navigator()->media_session();
+        auto session = MediaSession::of_window(*document.window());
         auto playback_state = actual_playback_state(document);
         auto& position = entry.value;
         if (position.explicit_position != session->position_state()) {
@@ -200,7 +198,7 @@ void ActiveMediaSessionTracker::handle_action(Bindings::MediaSessionAction actio
     // 3. If session is null, abort these steps.
     if (!document)
         return;
-    auto session = document->window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document->window());
 
     // 4. Let actions be session's supported media session actions.
     // 5. If actions does not contain the key action, abort these steps.
@@ -282,7 +280,7 @@ void ActiveMediaSessionTracker::run_default_action(Bindings::MediaSessionAction 
                 continue;
             auto promise = WebIDL::create_promise_for(*element);
             WebIDL::mark_promise_as_handled(promise);
-            element->play(promise);
+            HTML::play_media(*element, promise);
         }
         return;
     }
@@ -291,10 +289,10 @@ void ActiveMediaSessionTracker::run_default_action(Bindings::MediaSessionAction 
         Vector<UniqueNodeID> paused_elements;
         for (auto id : elements) {
             auto* element = as_if<HTML::HTMLMediaElement>(DOM::Node::from_unique_id(id));
-            if (!element || element->paused())
+            if (!element || HTML::is_media_paused(*element))
                 continue;
             paused_elements.append(id);
-            element->pause();
+            HTML::pause_media(*element);
         }
         if (action == Bindings::MediaSessionAction::Stop) {
             m_paused_by_user_agent.clear();
@@ -310,21 +308,21 @@ void ActiveMediaSessionTracker::run_default_action(Bindings::MediaSessionAction 
 
     for (auto id : elements) {
         auto* element = as_if<HTML::HTMLMediaElement>(DOM::Node::from_unique_id(id));
-        if (!element || !isfinite(element->duration()))
+        if (!element || !isfinite(HTML::media_duration(*element)))
             continue;
         double position;
         if (action == Bindings::MediaSessionAction::Seekto) {
-            position = min(*seek_time, element->duration());
+            position = min(*seek_time, HTML::media_duration(*element));
         } else {
             auto offset = seek_offset.value_or(15.0);
             if (action == Bindings::MediaSessionAction::Seekbackward)
                 offset = -offset;
-            position = clamp(element->current_time() + offset, 0.0, element->duration());
+            position = clamp(HTML::media_current_time(*element) + offset, 0.0, HTML::media_duration(*element));
         }
         if (action == Bindings::MediaSessionAction::Seekto && fast_seek.value_or(false))
-            element->fast_seek(position);
+            HTML::fast_seek_media(*element, position);
         else
-            element->set_current_time(position);
+            HTML::set_media_current_time(*element, position);
     }
 }
 
@@ -402,7 +400,7 @@ void ActiveMediaSessionTracker::update_artwork()
     GC::Ptr<MediaMetadata> metadata;
     if (document) {
         document_id = document->unique_id();
-        metadata = document->window()->navigator()->media_session()->metadata();
+        metadata = MediaSession::of_window(*document->window())->metadata();
     }
     auto version = metadata ? metadata->artwork_version() : 0;
     if (document_id == m_artwork_document && metadata == m_artwork_metadata && version == m_artwork_version)
@@ -512,43 +510,34 @@ void ActiveMediaSessionTracker::fetch_next_artwork()
             tracker.fetch_next_artwork();
             return;
         }
-        auto on_decoded = [page = GC::Root(page), generation](Platform::DecodedImage& image) -> ErrorOr<void> {
-            // Platform artwork uses only the first frame, so release any animation session, even for a stale decode.
-            if (image.session_id != 0)
-                Platform::ImageCodecPlugin::the().stop_animation_decode(image.session_id);
+        Platform::decode_first_frame(bytes.get<Core::ImmutableBytes>().bytes(), [page = GC::Root(page), generation](auto const* frame) {
             auto& tracker = page->active_media_session_tracker();
             if (generation != tracker.m_artwork_generation)
-                return {};
-            if (!tracker.artwork_document_is_active()) {
-                tracker.abandon_artwork_fetch();
-                return {};
-            }
+                return;
 
             // 3. If the image format is supported, use the image as the artwork for display in platform UI. Otherwise
             //    the fetch image algorithm fails and terminates.
             // AD-HOC: If an entry fails, try the next ranked entry before giving up on the session's artwork.
-            if (!image.frames.is_empty() && image.frames.first().bitmap && !image.frames.first().bitmap->size().is_empty()) {
-                auto bitmap = scale_artwork(*page, *image.frames.first().bitmap);
-                if (generation != tracker.m_artwork_generation)
-                    return {};
-                if (!tracker.artwork_document_is_active()) {
-                    tracker.abandon_artwork_fetch();
-                    return {};
-                }
-                if (!bitmap.is_error()) {
-                    tracker.finish_artwork(bitmap.release_value());
-                    return {};
-                }
-            }
-            tracker.fetch_next_artwork();
-            return {};
-        };
-        auto on_failed = [page = GC::Root(page), generation](Error&) {
-            auto& tracker = page->active_media_session_tracker();
-            if (generation == tracker.m_artwork_generation)
+            if (!frame) {
                 tracker.fetch_next_artwork();
-        };
-        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), {}, move(on_decoded), move(on_failed));
+                return;
+            }
+            if (!tracker.artwork_document_is_active()) {
+                tracker.abandon_artwork_fetch();
+                return;
+            }
+            auto bitmap = scale_artwork(*page, frame->bitmap_sharing_pixels());
+            if (generation != tracker.m_artwork_generation)
+                return;
+            if (!tracker.artwork_document_is_active()) {
+                tracker.abandon_artwork_fetch();
+                return;
+            }
+            if (bitmap.is_error())
+                tracker.fetch_next_artwork();
+            else
+                tracker.finish_artwork(bitmap.release_value());
+        });
     });
     m_artwork_fetch_controller = Fetch::Fetching::fetch(settings, request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
 }
@@ -604,7 +593,7 @@ Optional<MediaSessionState> ActiveMediaSessionTracker::compute_state()
     if (!document)
         return {};
 
-    auto session = document->window()->navigator()->media_session();
+    auto session = MediaSession::of_window(*document->window());
     MediaSessionState state;
     state.activation_counter = m_activation_counter;
 
@@ -638,13 +627,13 @@ Optional<MediaSessionState> ActiveMediaSessionTracker::compute_state()
         if (entry.document_id != *m_active_document)
             continue;
         auto& element = as<HTML::HTMLMediaElement>(*DOM::Node::from_unique_id(entry.element_id));
-        if (!isfinite(element.duration()))
+        if (!isfinite(HTML::media_duration(element)))
             continue;
         has_finite_duration = true;
         if (!state.position.has_value() && controlled_element_count == 1) {
             state.position = MediaSessionPositionState {
-                element.duration(), element.potentially_playing() ? element.playback_rate() : 0.0,
-                element.current_time(), MonotonicTime::now()
+                HTML::media_duration(element), HTML::is_media_potentially_playing(element) ? HTML::media_playback_rate(element) : 0.0,
+                HTML::media_current_time(element), MonotonicTime::now()
             };
         }
     }

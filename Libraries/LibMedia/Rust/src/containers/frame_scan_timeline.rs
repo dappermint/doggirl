@@ -116,14 +116,14 @@ enum TimestampLookup {
     Gap(Gap),
 }
 
-fn frame_duration_in_ticks(duration: &SampleDuration) -> u64 {
+pub fn frame_duration_in_ticks(duration: &SampleDuration) -> u64 {
     u64::from(duration.sample_count)
         .wrapping_mul(FRAME_DURATION_TIMEBASE)
         .checked_div(u64::from(duration.sample_rate))
         .unwrap()
 }
 
-fn duration_from_ticks(ticks: u64) -> Duration {
+pub fn duration_from_ticks(ticks: u64) -> Duration {
     Duration::from_time_units(ticks as i64, 1, FRAME_DURATION_TIMEBASE as u32)
 }
 
@@ -500,7 +500,6 @@ impl FrameScanTimeline {
         start: &ByteTimePoint,
         target: Duration,
     ) -> DecoderErrorOr<FrameWalk> {
-        let target_duration_in_ticks = (target - start.time).to_time_units(1, FRAME_DURATION_TIMEBASE as u32);
         let mut duration_in_ticks: u64 = 0;
         let mut position = start.byte;
         loop {
@@ -509,8 +508,8 @@ impl FrameScanTimeline {
                 break;
             };
 
-            let frame_ticks = frame_duration_in_ticks(&frame.duration);
-            if duration_in_ticks.wrapping_add(frame_ticks) as i64 > target_duration_in_ticks {
+            let frame_end_in_ticks = duration_in_ticks.wrapping_add(frame_duration_in_ticks(&frame.duration));
+            if start.time + duration_from_ticks(frame_end_in_ticks) > target {
                 return Ok(FrameWalk {
                     point: ByteTimePoint {
                         byte: frame.position,
@@ -519,7 +518,7 @@ impl FrameScanTimeline {
                     spans_target: true,
                 });
             }
-            duration_in_ticks = duration_in_ticks.wrapping_add(frame_ticks);
+            duration_in_ticks = frame_end_in_ticks;
             position = frame.end_position();
         }
         Ok(FrameWalk {

@@ -117,6 +117,16 @@ impl LayoutNodeArena {
         other_paint_changes: RowPaintChange,
     ) {
         self.note_paint_change(node, RowPaintChange::EVERYTHING_IT_PAINTS | other_paint_changes);
+        self.update_viewport_background_and_scroll_state(node, had_scrollable_overflow, has_scrollable_overflow);
+    }
+
+    /// The caller has already invalidated the paint of the box itself.
+    pub(crate) fn update_viewport_background_and_scroll_state(
+        &mut self,
+        node: NodeSlotId,
+        had_scrollable_overflow: bool,
+        has_scrollable_overflow: bool,
+    ) {
         // The root background covers the viewport united with the overflow of the viewport box.
         if self.node_kind_if_live(node) == Some(NodeKind::Viewport)
             && let Some(source) = self.paint_state().root_background_source
@@ -177,6 +187,12 @@ pub(crate) fn update_scrollable_overflow(arena: &mut LayoutNodeArena) -> Vec<(No
         if !met.insert(slot) || !arena.slot_is_live(slot) || !arena.paintable_row_is_populated(slot) {
             continue;
         }
+        // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+        // NB: A box that skips its contents has none to scroll over, but keeps its scroll offset for when it shows them
+        //     again, as other engines do.
+        if arena.data(slot).skips_contents() {
+            continue;
+        }
         let offset = arena.row_scroll_offset(slot);
         if offset == CssPixelPoint::default() {
             continue;
@@ -197,15 +213,6 @@ pub(crate) fn update_scrollable_overflow(arena: &mut LayoutNodeArena) -> Vec<(No
     clamped
 }
 
-/// Retain the last published transform group, overflow values and overflow directions so a style change can invalidate overflow
-/// even after the DOM or an animation has released its previous style record. The snapshot owns
-/// its reference to the group, as a style record does, and shares the immutable payload.
-pub(crate) struct OverflowStyle {
-    transform: crate::css::host_shared::HostShared<crate::css::computed_value_types::TransformValues>,
-    overflow: (u8, u8),
-    overflow_directions_are_positive: (bool, bool),
-}
-
 fn overflow_directions_are_positive(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> (bool, bool) {
     let directions = physical_overflow_directions_of_style(style);
     (
@@ -214,24 +221,12 @@ fn overflow_directions_are_positive(style: crate::css::computed_value_views::Com
     )
 }
 
-impl OverflowStyle {
-    pub(crate) fn new(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> Self {
-        let values = std::ptr::from_ref(style.transform());
-        crate::css::computed_values::retain_group_payload(
-            crate::css::computed_value_types::STYLE_GROUP_INDEX_TRANSFORM,
-            values.cast(),
-        );
-        Self {
-            transform: crate::css::host_shared::HostShared::new(values),
-            overflow: (style.overflow_x(), style.overflow_y()),
-            overflow_directions_are_positive: overflow_directions_are_positive(style),
-        }
-    }
-
-    fn transform_matches(&self, new: &crate::css::computed_value_types::TransformValues) -> bool {
-        // SAFETY: This snapshot retains the immutable group until it is replaced or dropped.
-        let old = unsafe { self.transform.deref() };
-        old.transformations == new.transformations
+fn same_transforms(
+    old: &crate::css::computed_value_types::TransformValues,
+    new: &crate::css::computed_value_types::TransformValues,
+) -> bool {
+    std::ptr::eq(old, new)
+        || (old.transformations == new.transformations
             && old.translate == new.translate
             && old.rotate == new.rotate
             && old.scale == new.scale
@@ -244,41 +239,16 @@ impl OverflowStyle {
             && old.offset_distance == new.offset_distance
             && old.offset_position == new.offset_position
             && old.offset_anchor == new.offset_anchor
-            && old.offset_rotate == new.offset_rotate
-    }
-
-    fn overflow_matches(&self, style: crate::css::computed_value_views::ComputedValuesView<'_>) -> bool {
-        self.overflow == (style.overflow_x(), style.overflow_y())
-            && self.overflow_directions_are_positive == overflow_directions_are_positive(style)
-    }
-}
-
-/// A fork's snapshot holds its own reference to the group.
-impl Clone for OverflowStyle {
-    fn clone(&self) -> Self {
-        crate::css::computed_values::retain_group_payload(
-            crate::css::computed_value_types::STYLE_GROUP_INDEX_TRANSFORM,
-            self.transform.as_ptr().cast(),
-        );
-        Self {
-            transform: self.transform,
-            overflow: self.overflow,
-            overflow_directions_are_positive: self.overflow_directions_are_positive,
-        }
-    }
-}
-
-impl Drop for OverflowStyle {
-    fn drop(&mut self) {
-        crate::css::computed_values::release_group_payload(
-            crate::css::computed_value_types::STYLE_GROUP_INDEX_TRANSFORM,
-            self.transform.as_ptr().cast(),
-        );
-    }
+            && old.offset_rotate == new.offset_rotate)
 }
 
 impl LayoutNodeArena {
-    pub(crate) fn invalidate_overflow_after_style_change(&mut self, slot: NodeSlotId) {
+    /// Compare the styles while the previous record is still pinned, as for layout inputs.
+    pub(crate) fn invalidate_overflow_after_style_change(
+        &mut self,
+        slot: NodeSlotId,
+        previous: Option<crate::layout::node_data::LayoutStyleRef>,
+    ) {
         if !self.paintable_row_is_populated(slot) {
             return;
         }
@@ -286,25 +256,18 @@ impl LayoutNodeArena {
         self.request_inline_ink_overflow_recalculation(slot);
         // A style decides whether a box can be hit, its corners, its writing mode and its stroke.
         self.note_hit_test_items_changed();
-        let Some(style) = self.node_style_if_live(slot) else {
+        let (Some(previous), Some(style)) = (previous, self.node_style_if_live(slot)) else {
             return;
         };
-        let (transform_changed, overflow_changed) =
-            if let Some(previous) = &self.paintable_side_data(slot).overflow_style {
-                let transform = style.transform();
-                let same_group = std::ptr::eq(previous.transform.as_ptr().cast(), transform);
-                let overflow_changed = !previous.overflow_matches(style);
-                // Keeping the same snapshot avoids a write to the paintable row and a
-                // retain/release pair on the transform group.
-                if same_group && !overflow_changed {
-                    return;
-                }
-                (!same_group && !previous.transform_matches(transform), overflow_changed)
-            } else {
-                (false, false)
-            };
-        let overflow_style = OverflowStyle::new(style);
-        self.paintable_side_data_mut(slot).overflow_style = Some(overflow_style);
+        // SAFETY: The caller keeps the previous style pinned through this comparison.
+        let previous = unsafe { previous.view() };
+        let transform_changed = !same_transforms(previous.transform(), style.transform());
+        let overflow_changed = previous.overflow_x() != style.overflow_x()
+            || previous.overflow_y() != style.overflow_y()
+            || overflow_directions_are_positive(previous) != overflow_directions_are_positive(style);
+        if previous.visibility() != style.visibility() || previous.empty_cells() != style.empty_cells() {
+            self.note_backgrounds_behind_cell_changed(slot);
+        }
         if transform_changed {
             self.request_containing_block_ink_overflow_recalculation(slot);
         }

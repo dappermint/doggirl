@@ -20,7 +20,7 @@ namespace Detail {
 template<size_t inline_capacity>
 class ByteBuffer {
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     ByteBuffer() = default;
 
@@ -93,21 +93,6 @@ public:
     [[nodiscard]] static ErrorOr<ByteBuffer> copy(ReadonlyBytes bytes)
     {
         return copy(bytes.data(), bytes.size());
-    }
-
-    [[nodiscard]] static ErrorOr<ByteBuffer> xor_buffers(ReadonlyBytes first, ReadonlyBytes second)
-    {
-        if (first.size() != second.size())
-            return Error::from_errno(EINVAL);
-
-        auto buffer = TRY(create_uninitialized(first.size()));
-        auto buffer_data = buffer.data();
-        auto first_data = first.data();
-        auto second_data = second.data();
-        for (size_t i = 0; i < first.size(); ++i)
-            buffer_data[i] = first_data[i] ^ second_data[i];
-
-        return { move(buffer) };
     }
 
     template<size_t other_inline_capacity>
@@ -247,12 +232,6 @@ public:
         return Bytes { data() + old_size, length };
     }
 
-    /// Like get_bytes_for_writing, but crashes if allocation fails.
-    Bytes must_get_bytes_for_writing(size_t length) LIFETIME_BOUND
-    {
-        return MUST(get_bytes_for_writing(length));
-    }
-
     void append(u8 byte)
     {
         MUST(try_append(byte));
@@ -371,7 +350,7 @@ private:
         auto* new_buffer = static_cast<u8*>(kmalloc(HeapPartition::Buffer, new_capacity));
         if (!new_buffer)
             return Error::from_errno(ENOMEM);
-        new_capacity = kmalloc_usable_size(new_buffer);
+        new_capacity = kmalloc_usable_size(new_buffer, new_capacity);
 
         if (m_inline) {
             __builtin_memcpy(new_buffer, data(), m_size);

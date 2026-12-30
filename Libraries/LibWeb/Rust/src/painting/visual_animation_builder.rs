@@ -13,7 +13,8 @@ use crate::animations::keyframes::{
     CompositeOperationOrAuto, Keyframe, KeyframeEasing, KeyframeSet, KeyframeValue, offset_of_key,
 };
 use crate::css::absolutize::number_from_value;
-use crate::css::color_resolution::{ColorResolutionInput, FfiColorResolutionStyle, to_color};
+use crate::css::color_resolution::to_color;
+use crate::css::computed_color::FfiColorResolutionStyle;
 use crate::css::css_enums::keyword;
 use crate::css::css_pixels::CssPixels;
 use crate::css::easing::Easing;
@@ -219,7 +220,7 @@ impl<'a> Request<'a> {
             inherited_text_values: self.ffi.target_inherited_text_values,
         };
         // SAFETY: The host keeps the target's style group payloads live for the build.
-        let input = unsafe { ColorResolutionInput::for_ffi_style(&raw const target_style) };
+        let input = unsafe { crate::css::computed_color::for_ffi_style(&raw const target_style) };
         let color = to_color(value, &input)?;
         Some(Color::from_rgba(color.r, color.g, color.b, color.a))
     }
@@ -1091,9 +1092,8 @@ mod tests {
     use crate::css::style_value_arc::StyleValueArc;
     use crate::css::table_group_builder::angle_unit_index;
     use crate::painting::visual_context::publish_compositor_animations;
-    use crate::painting::visual_context::{TransformData, TransformDataRole, VisualContextState, VisualContextTree};
+    use crate::painting::visual_context::{VisualContextState, VisualContextTree};
     use FfiVisualAnimationTransformOperationKind as Kind;
-    use libgfx_rust::{FloatMatrix4x4, FloatPoint};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -2001,16 +2001,7 @@ mod tests {
     }
 
     fn tree_with_one_effect() -> Arc<VisualContextTree> {
-        Arc::new(VisualContextTree::create(TransformData {
-            matrix: FloatMatrix4x4::identity(),
-            origin: FloatPoint { x: 0.0, y: 0.0 },
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: libgfx_rust::FloatRect::default(),
-        }))
+        Arc::new(VisualContextTree::create_identity())
     }
 
     fn built_opacity_animation(anchor_ns: i64) -> VisualAnimation {

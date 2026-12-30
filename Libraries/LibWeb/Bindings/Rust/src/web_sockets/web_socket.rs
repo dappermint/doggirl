@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ArrayBuffer, ArrayBufferShared, EmbedderCell, Gc, GcWeak, MarkedVec, Object, PrimitiveString, Realm, Trace, Value,
+    ArrayBuffer, ArrayBufferShared, EmbedderCell, Gc, GcWeak, MarkedVec, Object, Realm, RecordedOnceCell, Trace, Value,
     Visitor, Vm,
 };
 use liburl_rust::url::ExcludeFragment;
@@ -28,14 +28,14 @@ use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 use crate::bindings::conversions::{DOMStringOrDOMStringSequence, UsvString};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
-use crate::bindings::event_target::{CppEvent, CppEventTarget, EventListenerListChanged, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, Wrapped, allocate, cell_into_abi, wrap};
 use crate::bindings::promise::{TaskSource, queue_a_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::event::Event;
 use crate::dom::event::EventInit;
-use crate::domurl::url_input;
 use crate::file_api::blob::{Blob, BlobPart};
 use crate::html::close_event::{CloseEvent, CloseEventInit};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
@@ -92,7 +92,7 @@ pub(crate) struct WebSocket {
     realm: Gc<Realm>,
 
     /// The C++ cell that holds the connection, which the WebSocket keeps alive, and which keeps it alive in turn.
-    connection: OnceCell<CppCell>,
+    connection: RecordedOnceCell<CppCell>,
 
     // https://websockets.spec.whatwg.org/#websocket-url
     #[gc(untraced)]
@@ -117,12 +117,6 @@ impl Wrappable for WebSocket {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for WebSocket {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -168,10 +162,6 @@ pub(crate) fn forget_web_sockets_of_agent() {
     });
 }
 
-fn syntax_error(message: &str) -> Exception {
-    Exception::Dom("SyntaxError", Utf16String::from_utf8(message))
-}
-
 impl WebSocket {
     // https://websockets.spec.whatwg.org/#dom-websocket-websocket
     pub(crate) fn construct(
@@ -185,7 +175,7 @@ impl WebSocket {
         let web_socket = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
-            connection: OnceCell::new(),
+            connection: RecordedOnceCell::new(),
             url: OnceCell::new(),
             ready_state: Cell::new(ReadyState::Connecting),
             binary_type: Cell::new(BinaryType::Blob),
@@ -206,13 +196,13 @@ impl WebSocket {
 
         // 2. Let urlRecord be the result of applying the URL parser to url with baseURL.
         let url_record = basic_parse(
-            url_input(url.as_utf16_string().as_units()),
+            url.as_utf16_string().as_units(),
             BasicParseOptions::new().base_url(&base_url),
         );
 
         // 3. If urlRecord is failure, then throw a "SyntaxError" DOMException.
         let Some(mut url_record) = url_record else {
-            return Err(syntax_error("Invalid URL"));
+            return Err(Exception::dom("SyntaxError", "Invalid URL"));
         };
 
         // 4. If urlRecord’s scheme is "http", then set urlRecord’s scheme to "ws".
@@ -226,12 +216,12 @@ impl WebSocket {
 
         // 6. If urlRecord’s scheme is not "ws" or "wss", then throw a "SyntaxError" DOMException.
         if !matches!(url_record.scheme(), "ws" | "wss") {
-            return Err(syntax_error("Invalid protocol"));
+            return Err(Exception::dom("SyntaxError", "Invalid protocol"));
         }
 
         // 7. If urlRecord’s fragment is non-null, then throw a "SyntaxError" DOMException.
         if url_record.fragment().is_some() {
-            return Err(syntax_error("Presence of URL fragment is invalid"));
+            return Err(Exception::dom("SyntaxError", "Presence of URL fragment is invalid"));
         }
 
         // 8. If protocols is a string, set protocols to a sequence consisting of just that string.
@@ -254,13 +244,19 @@ impl WebSocket {
             // The elements that comprise this value MUST be non-empty strings with characters in the range U+0021 to
             // U+007E not including separator characters as defined in [RFC2616] and MUST all be unique strings.
             if protocol.is_empty() {
-                return Err(syntax_error("Found empty protocol name"));
+                return Err(Exception::dom("SyntaxError", "Found empty protocol name"));
             }
             if sorted_protocols.get(i + 1) == Some(protocol) {
-                return Err(syntax_error("Found a duplicate protocol name in the specified list"));
+                return Err(Exception::dom(
+                    "SyntaxError",
+                    "Found a duplicate protocol name in the specified list",
+                ));
             }
             if protocol.iter().any(|&code_unit| !(0x21..=0x7E).contains(&code_unit)) {
-                return Err(syntax_error("Found invalid character in subprotocol name"));
+                return Err(Exception::dom(
+                    "SyntaxError",
+                    "Found invalid character in subprotocol name",
+                ));
             }
         }
 
@@ -387,10 +383,7 @@ impl WebSocket {
             && code != 1000
             && !(3000..=4999).contains(&code)
         {
-            return Err(Exception::Dom(
-                "InvalidAccessError",
-                Utf16String::from_utf8("The close error code is invalid"),
-            ));
+            return Err(Exception::dom("InvalidAccessError", "The close error code is invalid"));
         }
 
         // 2. If reason is present, then run these substeps:
@@ -401,7 +394,10 @@ impl WebSocket {
 
             // 2. If reasonBytes is longer than 123 bytes, then throw a "SyntaxError" DOMException.
             if encoded_reason.len() > 123 {
-                return Err(syntax_error("The close reason is longer than 123 bytes"));
+                return Err(Exception::dom(
+                    "SyntaxError",
+                    "The close reason is longer than 123 bytes",
+                ));
             }
         }
 
@@ -435,10 +431,7 @@ impl WebSocket {
         // 1. If this's ready state is CONNECTING, then throw an "InvalidStateError" DOMException.
         let state = self.ready_state.get();
         if state == ReadyState::Connecting {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("Websocket is still CONNECTING"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Websocket is still CONNECTING"));
         }
 
         // 2. Run the appropriate set of steps from the following list:
@@ -491,7 +484,7 @@ impl WebSocket {
 
     fn dispatch_simple_event(&self, event_name: &str) {
         self.event_target
-            .dispatch_event(&CppEvent::create(self.realm, event_name, false, false, false));
+            .dispatch_event(Event::create(event_name, false, false, false));
     }
 
     // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
@@ -541,7 +534,7 @@ impl WebSocket {
                     // -> type indicates that the data is Text
                     //    a new DOMString containing data
                     let string = String::from_utf8_lossy(&message);
-                    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(&string)))
+                    Value::from_utf8(vm, &string)
                 } else if this.binary_type.get() == BinaryType::Blob {
                     // -> type indicates that the data is Binary and binary type is "blob"
                     //    a new Blob object, created in the relevant Realm of the WebSocket object, that represents data
@@ -563,9 +556,8 @@ impl WebSocket {
                 let mut event_init = MessageEventInit::new(vm);
                 event_init.data = data_for_event.into();
                 let origin = this.url.get().expect("The constructor sets the URL").origin();
-                let event =
-                    MessageEvent::create(vm, realm, &Utf16String::from_utf8("message"), event_init, Some(origin));
-                this.event_target.dispatch_event(event.event());
+                let event = MessageEvent::create(vm, &Utf16String::from_utf8("message"), event_init, Some(origin));
+                this.event_target.dispatch_event(event);
             },
         );
     }
@@ -643,20 +635,15 @@ impl WebSocket {
                 //    WebSocket
                 let event = CloseEvent::create(
                     vm,
-                    this.realm,
                     &Utf16String::from_ascii(b"close"),
                     CloseEventInit {
-                        parent: EventInit {
-                            bubbles: false,
-                            cancelable: false,
-                            composed: false,
-                        },
+                        parent: EventInit::default(),
                         code,
                         reason: UsvString::from_utf16_string(&reason),
                         was_clean,
                     },
                 );
-                this.event_target.dispatch_event(event.event());
+                this.event_target.dispatch_event(event);
             },
         );
     }

@@ -95,16 +95,15 @@ pub fn sniff_encoding_before_prescan(input: &[u8], transport_layer_charset: Opti
     // 5. Optionally, prescan the byte stream to determine its encoding, ...
     //    AD-HOC: Of the prescan algorithm, only its check for a UTF-16 XML declaration runs here. See
     //            EncodingDeclarationPrescan for the rest.
-    prescan_for_utf16_xml_declaration(input)
-        .and_then(|encoding| standardized_encoding(encoding.as_bytes()))
-        .map(SniffedEncoding::tentative)
+    prescan_for_utf16_xml_declaration(input).map(SniffedEncoding::tentative)
 }
 
 /// The steps of the encoding sniffing algorithm after its prescan, for when the prescan finds no declaration.
 pub fn sniff_encoding_after_prescan(input: &[u8], document: &DocumentFacts<'_>) -> SniffedEncoding {
     // AD-HOC: The prescan algorithm gets an XML encoding when it finds no declaration, so do that here.
     if let Some(encoding) = get_an_xml_encoding(input) {
-        return SniffedEncoding::tentative(encoding);
+        // INTEROP: After the prescan, a late meta declaration cannot override an XML declaration.
+        return SniffedEncoding::certain(encoding);
     }
 
     // 6. If the HTML parser for which this algorithm is being run is associated with a Document d whose container
@@ -118,7 +117,9 @@ pub fn sniff_encoding_after_prescan(input: &[u8], document: &DocumentFacts<'_>) 
         && parent_encoding != "UTF-16BE"
         && parent_encoding != "UTF-16LE"
     {
-        return SniffedEncoding::tentative(parent_encoding);
+        // INTEROP: After the prescan, a late declaration in the body doesn't override the encoding
+        //          inherited from a same-origin parent.
+        return SniffedEncoding::certain(parent_encoding);
     }
 
     // 7. Otherwise, if the user agent has information on the likely encoding for this page, e.g. based on the encoding
@@ -136,7 +137,9 @@ pub fn sniff_encoding_after_prescan(input: &[u8], document: &DocumentFacts<'_>) 
         .map(|domain| domain.rsplit(|&byte| byte == b'.').next().unwrap_or(domain))
         .filter(|tld| !tld.is_empty());
     let detected_encoding = detect_encoding(input, tld, document.is_file_url);
-    SniffedEncoding::tentative(detected_encoding)
+    // INTEROP: As with an inherited encoding, a late declaration in the body cannot override
+    //          the detected encoding once the prescan has finished.
+    SniffedEncoding::certain(detected_encoding)
 
     // 9. Otherwise, return an implementation-defined or user-specified default character encoding, with the confidence
     //    tentative. In controlled environments or in environments where the encoding of documents can be prescribed

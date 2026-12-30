@@ -1,15 +1,41 @@
+Property "onclick" cannot be used in menus.create, replace with an "onClicked" event listener.
+Property "onclick" cannot be used in menus.update, replace with an "onClicked" event listener.
 same API: true
+override without permission: undefined
 page: page
 separator ID: number
 duplicate: ID already exists: page
-no title: A menu item that is no separator needs a title
+no title: undefined
+probe tab: undefined
+probe bookmark: undefined
 update missing: error: Cannot find menu item with id missing
 getTargetElement: null
+unknown context: TypeError
+numeric id: TypeError
+invalid callback: TypeError
+extra callback: TypeError
+update ID: TypeError
+unknown update key: TypeError
+extra update argument: TypeError
+extra argument before callback: TypeError
+invalid icons: TypeError
+bad icon size: TypeError
+symbol icon size: TypeError
+missing icon path: TypeError
+array: TypeError
+omitted callback: undefined
 without host access: Everywhere
 link: Open %s
+onShown page: true, link: https://a.example/, IDs: link
+onShown without host access: {"menuIds":["everywhere"],"contexts":["link","all"],"viewType":"tab","editable":false,"frameId":0}
 click without host access: ""
 onClicked without host access: {"menuItemId":"everywhere","viewType":"tab","editable":false,"frameId":0,"modifiers":[],"button":0}
 tab without host access has url: false, title: false
+contextMenus.onHidden: true
+bookmark: Bookmark item, without permission: false
+bookmarkShown: true, no tab: true, {"menuIds":["bookmark"],"contexts":["bookmark"],"editable":false}
+click bookmark: ""
+bookmarkClicked: true, no tab: true, {"menuItemId":"bookmark","editable":false,"modifiers":[],"button":0}
 without host access: Everywhere
 image: Parent, Child (child)
 without host access: Everywhere
@@ -18,6 +44,7 @@ click Box: ""
 onclick: none
 pageUrl is this page: true, tab: true
 onClicked: {"menuItemId":"box","viewType":"tab","editable":true,"frameId":0,"selectionText":"  hello world  ","wasChecked":false,"checked":true,"modifiers":[],"button":0}
+menu request: true
 without host access: Everywhere
 selection after the click: Open hello, Box (checked), ---
 without host access: Everywhere
@@ -26,10 +53,16 @@ click Page item: ""
 onclick: page
 pageUrl is this page: true, tab: true
 onClicked: {"menuItemId":"page","viewType":"tab","editable":false,"frameId":0,"modifiers":[],"button":0}
+item request: true
+same click: error: permissions.request may only be called from a user input handler
+browser action request: true
+show without title: undefined
+reveal: undefined
 update: undefined
 without host access: Everywhere
-page after update: Renamed (disabled)
+page after update: Renamed (disabled), Revealed
 click disabled: "The item is gone"
+remove revealed: undefined
 remove parent: undefined
 update removed child: error: Cannot find menu item with id child
 without host access: Everywhere
@@ -65,13 +98,28 @@ selected link of this page: Open a link, Box (checked), ---
 click Open a link: ""
 onclick: none
 pageUrl is this page: true, tab: true
-onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":0,"linkUrl":"https://a.example/link","selectionText":"a link","modifiers":[],"button":0}
+onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":0,"targetElementId":"number","linkUrl":"https://a.example/link","linkText":"a link","selectionText":"a link","modifiers":[],"button":0}
+text under a link with z-index auto: PASS
+text of a link with z-index auto: PASS
+text under a link with z-index 1: PASS
+text of a link with z-index 1: PASS
+text of a slotted link: PASS
+text of a link in a shadow tree: PASS
+text beside the shadow tree of a link: PASS
+text of a link in a shadow tree that the selection ends in: PASS
+text after a selection that ends in a shadow tree: PASS
 without host access: Everywhere
 link of a frame of another site: Open %s, In a frame
 click Open %s: ""
 onclick: none
 pageUrl is this page: true, tab: true
-onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":"number","modifiers":[],"button":0}
+onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":"number","targetElementId":"number","modifiers":[],"button":0}
+Any extension: undefined
+Another extension: undefined
+without host access: Everywhere
+frame of the extension: Any extension
 removeAll: undefined
 without host access: Everywhere
 page after removeAll: 
+reload: ""
+click an item from before reload: "The extension of the item is gone"

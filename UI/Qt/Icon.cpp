@@ -13,9 +13,9 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Motion.h>
-#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
 
+#include <QFile>
 #include <QIconEngine>
 #include <QPainter>
 #include <QPainterPath>
@@ -32,13 +32,25 @@ namespace Ladybird {
 
 QIcon load_icon_from_uri(StringView uri)
 {
-    auto resource = MUST(Core::Resource::load_from_uri(uri));
-    auto path = qstring_from_ak_string(resource->filesystem_path());
+    auto resource_or_error = Core::Resource::load_from_uri(uri);
+    if (resource_or_error.is_error()) {
+        warnln("Unable to load the icon at '{}': {}", uri, resource_or_error.error());
+        return {};
+    }
+    auto resource = resource_or_error.release_value();
+    auto path = resource->filesystem_path();
+    auto name = QFile::decodeName(path.characters());
+    if (QFile::encodeName(name) == path.characters())
+        return QIcon { name };
 
-    return QIcon { path };
+    auto data = resource->data();
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(data.data(), static_cast<uint>(data.size())))
+        return {};
+    return QIcon { pixmap };
 }
 
-QImage image_borrowing_bitmap(Gfx::Bitmap const& bitmap)
+QImage image_from_bitmap(Gfx::Bitmap const& bitmap)
 {
     auto is_premultiplied = bitmap.alpha_type() == Gfx::AlphaType::Premultiplied;
     // NB: The bytes of BGRA8888 pixels are those of ARGB32 on a little-endian machine, while the decoders of some
@@ -60,7 +72,8 @@ QImage image_borrowing_bitmap(Gfx::Bitmap const& bitmap)
     default:
         return {};
     }
-    return QImage(bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), static_cast<qsizetype>(bitmap.pitch()), format);
+    // NB: A QPixmap made from an image that only borrows the bitmap's pixels can go on using them, so this copies them.
+    return QImage(bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), static_cast<qsizetype>(bitmap.pitch()), format).copy();
 }
 
 // Favicons get slightly rounded corners, so that square ones sit well in the round shapes of the chrome around them.
@@ -165,6 +178,15 @@ QIcon favicon_in_color(QIcon const& favicon, QColor const& color)
             return favicon;
     }
     return QIcon(new RecoloredIconEngine(favicon, color));
+}
+
+QIcon theme_icon_in_color(QString const& name, QColor const& color)
+{
+    // Qt falls back from a symbolic icon to one with a shorter name, which can be a full-color drawing that would be a
+    // blob in one color. Such an icon does not count as the theme's own.
+    if (!QIcon::hasThemeIcon(name))
+        return {};
+    return QIcon(new RecoloredIconEngine(QIcon::fromTheme(name), color));
 }
 
 // Parses the path data of an SVG <path> element. Only the commands used by the icons below are understood: moveto,
@@ -365,6 +387,8 @@ static constexpr auto SITE_SETTINGS_ICON_PATH = "M1.5 4.5h7M12.5 4.5h1M1.5 11.5h
 static constexpr auto MICROPHONE_ICON_PATH = "M7.5 1.5a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0v-4a2 2 0 0 1 2-2zM2.5 7.5a5 5 0 0 0 10 0M7.5 12.5v2M5.5 14.5h4"sv;
 // A video camera: its body, and the hood of its lens to the right.
 static constexpr auto CAMERA_ICON_PATH = "M2.5 4.5h7a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM10.5 7l4-2.5v7l-4-2.5"sv;
+// A monitor on its stand.
+static constexpr auto DISPLAY_ICON_PATH = "M2.5 2.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM7.5 10.5v3M4.5 13.5h6"sv;
 static constexpr auto LOCATION_ICON_PATH = "M7.5 14.5C4.5 11.3 2.5 8.8 2.5 6.5a5 5 0 0 1 10 0c0 2.3-2 4.8-5 8zM9.5 6.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0"sv;
 static constexpr auto NOTIFICATIONS_ICON_PATH = "M7.5 1.5a4 4 0 0 1 4 4v3l2 3h-12l2-3v-3a4 4 0 0 1 4-4zM5.5 14.5h4"sv;
 // A head over shoulders.
@@ -400,7 +424,7 @@ static constexpr auto IMAGE_ICON_PATH = "M2.5 2.5h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1
 static constexpr auto FOLDER_ICON_PATH = "M2.5 2.5h3l2 2h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"sv;
 static constexpr auto FEEDBACK_ICON_PATH = "M4 1.5h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5H7l-2.5 2.5v-2.5H4a2.5 2.5 0 0 1-2.5-2.5V4a2.5 2.5 0 0 1 2.5-2.5zM7.5 4.25v1.6M7.5 8.75v.01"sv;
 // A puzzle piece, with a knob on its top and its right.
-static constexpr auto EXTENSIONS_ICON_PATH = "M2.5 4.5h3a1.5 1.5 0 1 1 3 0h3v3a1.5 1.5 0 1 1 0 3v3h-9z"sv;
+static constexpr auto EXTENSIONS_ICON_PATH = "M 5 3.25 H 6.7 C 7.1 3.25 7.24 2.95 7.15 2.6 A 1.9 1.9 0 1 1 10.85 2.6 C 10.76 2.95 10.9 3.25 11.3 3.25 H 13 A 1.75 1.75 0 0 1 14.75 5 V 6.7 C 14.75 7.1 14.45 7.24 14.1 7.15 A 1.9 1.9 0 1 0 14.1 10.85 C 14.45 10.76 14.75 10.9 14.75 11.3 V 13 A 1.75 1.75 0 0 1 13 14.75 H 11.3 C 10.9 14.75 10.76 15.05 10.85 15.4 A 1.9 1.9 0 1 1 7.15 15.4 C 7.24 15.05 7.1 14.75 6.7 14.75 H 5 A 1.75 1.75 0 0 1 3.25 13 V 11.3 C 3.25 10.9 3.55 10.76 3.9 10.85 A 1.9 1.9 0 1 0 3.9 7.15 C 3.55 7.24 3.25 7.1 3.25 6.7 V 5 A 1.75 1.75 0 0 1 5 3.25 Z"sv;
 static constexpr auto EXTERNAL_LINK_ICON_PATH = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3M9.5 1.5h4v4M13.5 1.5l-6 6"sv;
 
 // The window controls of Windows and Linux are drawn on a 10 px box in the middle of the icon.
@@ -480,6 +504,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return MICROPHONE_ICON_PATH;
     case ChromeIcon::Camera:
         return CAMERA_ICON_PATH;
+    case ChromeIcon::Display:
+        return DISPLAY_ICON_PATH;
     case ChromeIcon::Location:
         return LOCATION_ICON_PATH;
     case ChromeIcon::Notifications:
@@ -819,7 +845,7 @@ static IconLines split_icon_lines(QPainterPath const& path)
 
 // The outline of an icon's lines. A one pixel line fills its pixels when it runs along them, but it spreads thin over a
 // slant or a curve, so these are drawn a little wider to match.
-static QPainterPath icon_outline(QPainterPath const& path, int stroke_width)
+static QPainterPath icon_outline(QPainterPath const& path, qreal stroke_width)
 {
     QPainterPathStroker stroker;
     stroker.setWidth(stroke_width);
@@ -888,6 +914,15 @@ static QPixmap create_chrome_icon_pixmap(QColor color, qreal device_pixel_ratio,
 static QPixmap create_chrome_icon_pixmap(ChromeIcon icon, QPainterPath const& path, QColor color, qreal device_pixel_ratio, int logical_size)
 {
     return create_chrome_icon_pixmap(color, device_pixel_ratio, logical_size, [&](qreal scale, int stroke_width, int canvas_size) {
+        if (icon == ChromeIcon::Extensions) {
+            // The puzzle piece uses an 18 px canvas and a diagonal stroke.
+            QTransform transform;
+            transform.scale(canvas_size / 18.0, canvas_size / 18.0);
+            transform.translate(9, 9);
+            transform.rotate(45);
+            transform.translate(-9, -9);
+            return icon_outline(transform.map(path), 1.5 * canvas_size / 18);
+        }
         auto fitted_path = fit_icon_path_to_pixels(path, scale, stroke_width, canvas_size);
         auto outline = icon_outline(fitted_path, stroke_width);
         if (icon == ChromeIcon::StarFilled)

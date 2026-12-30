@@ -16,6 +16,7 @@ use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_data::BorderEdge;
 use crate::painting::record::paint::border::{BordersDataDevicePixels, border_color};
+use crate::painting::space::{PageRect, Space};
 use crate::painting::visual_context::basic_shapes::basic_shape_device_path;
 use crate::painting::{paintable_geometry, style_queries};
 use libgfx_rust::path::Path;
@@ -145,7 +146,32 @@ fn relevant_side_width(style: ComputedValuesView<'_>, edge: BorderEdge) -> CssPi
     }
 }
 
-/// The reference box a <geometry-box> keyword names, or `default` when there is none.
+/// The outsets of the margin box of the box at `slot` from its border box, as top, right, bottom and left.
+// INTEROP: The used inline-end margin of an over-constrained block takes up the space left in its containing block, but
+//          other engines leave a margin with a fixed length at its computed value in the margin box that clip-path and
+//          shapes refer to.
+pub(crate) fn margin_box_outsets(
+    layout_arena: &impl PaintRead,
+    slot: NodeSlotId,
+    style: ComputedValuesView<'_>,
+) -> [CssPixels; 4] {
+    let used = paintable_geometry::committed_margin(layout_arena, slot);
+    // NB: Only a plain length is fixed. A percentage, or a calculation that may depend on an anchor, keeps the value
+    //     layout resolved.
+    let margin = |computed: &crate::css::computed_value_types::ComputedLengthPercentageOrAuto, used| match computed
+        .inline_length_percentage()
+    {
+        Some(crate::css::computed_value_views::InlineLengthPercentage::Length(length)) if !computed.is_auto() => length,
+        _ => used,
+    };
+    [
+        margin(style.margin_top(), used.top),
+        margin(style.margin_right(), used.right),
+        margin(style.margin_bottom(), used.bottom),
+        margin(style.margin_left(), used.left),
+    ]
+}
+
 /// FIXME: Inline boxes paint once per fragment, but this resolves against the whole element's border box, so a box
 ///        broken across lines paints the whole shape in each fragment. The spec does not say how a border shape
 ///        fragments yet.
@@ -153,31 +179,38 @@ pub(crate) fn reference_box(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
     style: ComputedValuesView<'_>,
-    geometry_box: Option<u16>,
-    default: u16,
-) -> CssPixelRect {
-    let border_box = paintable_geometry::absolute_border_box_rect(layout_arena, slot);
+    geometry_box: u16,
+    inline_border_box: Option<PageRect>,
+) -> PageRect {
+    let border_box = inline_border_box.unwrap_or_else(|| paintable_geometry::page_border_box_rect(layout_arena, slot));
     let widths = [
         style.border_top_width(),
         style.border_right_width(),
         style.border_bottom_width(),
         style.border_left_width(),
     ];
-    let inset = |rect: CssPixelRect, [top, right, bottom, left]: [CssPixels; 4]| {
-        CssPixelRect::new(
-            rect.x + left,
-            rect.y + top,
-            rect.width - left - right,
-            rect.height - top - bottom,
-        )
+    let inset = |rect: PageRect, [top, right, bottom, left]: [CssPixels; 4]| {
+        rect.map(|rect| {
+            CssPixelRect::new(
+                rect.x + left,
+                rect.y + top,
+                rect.width - left - right,
+                rect.height - top - bottom,
+            )
+        })
     };
-    match geometry_box.unwrap_or(default) {
+    match geometry_box {
         keyword::PADDING_BOX => inset(border_box, widths),
-        keyword::CONTENT_BOX => paintable_geometry::absolute_rect(layout_arena, slot),
-        keyword::MARGIN_BOX => {
-            let margin = paintable_geometry::committed_margin(layout_arena, slot);
-            inset(border_box, [-margin.top, -margin.right, -margin.bottom, -margin.left])
+        keyword::CONTENT_BOX if inline_border_box.is_some() => {
+            let padding = paintable_geometry::committed_padding(layout_arena, slot);
+            inset(border_box, widths)
+                .map(|rect| rect.shrunken(padding.top, padding.right, padding.bottom, padding.left))
         }
+        keyword::CONTENT_BOX => paintable_geometry::page_rect(layout_arena, slot),
+        keyword::MARGIN_BOX => inset(
+            border_box,
+            margin_box_outsets(layout_arena, slot, style).map(|margin| -margin),
+        ),
         // The box halfway between the border box and the padding box.
         keyword::HALF_BORDER_BOX => inset(border_box, widths.map(|width| width.scaled(0.5))),
         // FIXME: Map fill-box, stroke-box and view-box for SVG elements. They name the border box for CSS boxes.
@@ -186,9 +219,11 @@ pub(crate) fn reference_box(
 }
 
 impl BorderShape {
+    /// The border shape of the box in `slot`, in `space`.
     pub(crate) fn of(
         layout_arena: &impl PaintRead,
         slot: NodeSlotId,
+        space: Space,
         borders_data: &BordersDataDevicePixels,
         pixel_ratio: f64,
     ) -> Option<Self> {
@@ -202,7 +237,7 @@ impl BorderShape {
         };
         for item in items {
             match item {
-                StyleValueData::BasicShape { shape } => shapes.push((shape.as_ref(), None)),
+                StyleValueData::BasicShape { shape } => shapes.push((&**shape, None)),
                 StyleValueData::Keyword { keyword } => shapes.last_mut()?.1 = Some(*keyword),
                 _ => return None,
             }
@@ -221,7 +256,14 @@ impl BorderShape {
         match shapes[..] {
             // A single shape defaults to the half-border-box, so that the stroke matches the default border.
             [(shape, geometry_box)] => {
-                let reference = reference_box(layout_arena, slot, style, geometry_box, keyword::HALF_BORDER_BOX);
+                let reference = reference_box(
+                    layout_arena,
+                    slot,
+                    style,
+                    geometry_box.unwrap_or(keyword::HALF_BORDER_BOX),
+                    None,
+                )
+                .in_space(space);
                 let (path, fill_rule) = basic_shape_device_path(shape, reference, pixel_ratio);
                 let half_width = relevant_side_width(style, edge).scaled(0.5);
                 let inset_reference = |by: CssPixels| {
@@ -247,8 +289,22 @@ impl BorderShape {
             }
             // The outer shape defaults to the border box, and the inner one to the padding box.
             [(outer, outer_box), (inner, inner_box)] => {
-                let outer_reference = reference_box(layout_arena, slot, style, outer_box, keyword::BORDER_BOX);
-                let inner_reference = reference_box(layout_arena, slot, style, inner_box, keyword::PADDING_BOX);
+                let outer_reference = reference_box(
+                    layout_arena,
+                    slot,
+                    style,
+                    outer_box.unwrap_or(keyword::BORDER_BOX),
+                    None,
+                )
+                .in_space(space);
+                let inner_reference = reference_box(
+                    layout_arena,
+                    slot,
+                    style,
+                    inner_box.unwrap_or(keyword::PADDING_BOX),
+                    None,
+                )
+                .in_space(space);
                 let (outer, _) = basic_shape_device_path(outer, outer_reference, pixel_ratio);
                 let (inner, inner_fill_rule) = basic_shape_device_path(inner, inner_reference, pixel_ratio);
                 Some(Self::Fill {
@@ -262,10 +318,11 @@ impl BorderShape {
         }
     }
 
-    /// The border shape of a box being painted, with the device pixel converter's scale.
+    /// The border shape of a box being painted, in `space`, with the device pixel converter's scale.
     pub(crate) fn for_paintable(
         layout_arena: &impl PaintRead,
         slot: NodeSlotId,
+        space: Space,
         converter: &DevicePixelConverter,
     ) -> Option<Self> {
         let style = layout_arena.node_style_if_live(slot)?;
@@ -282,6 +339,7 @@ impl BorderShape {
         Self::of(
             layout_arena,
             slot,
+            space,
             &borders_data,
             converter.device_pixels_per_css_pixel(),
         )

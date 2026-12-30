@@ -7,7 +7,6 @@
 use crate::rust_panic::abort_on_panic;
 use std::ffi::c_void;
 
-use crate::ffi::url::RustUrl;
 use crate::ffi::url::RustUrlByteSlice;
 use crate::pattern::ComponentResult;
 use crate::pattern::GroupMatch;
@@ -18,7 +17,6 @@ use crate::pattern::MatchInput;
 use crate::pattern::Pattern;
 use crate::pattern::PatternErrorOr;
 use crate::pattern::Result as MatchResult;
-use crate::url::Url;
 
 /// Opaque URLPattern handle.
 pub struct RustUrlPattern(Pattern);
@@ -44,20 +42,6 @@ pub struct RustUrlPatternInit {
     pub hash: RustUrlByteSlice,
     pub has_base_url: bool,
     pub base_url: RustUrlByteSlice,
-}
-
-#[repr(u8)]
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RustUrlPatternComponent {
-    Protocol,
-    Username,
-    Password,
-    Hostname,
-    Port,
-    Pathname,
-    Search,
-    Hash,
 }
 
 #[repr(C)]
@@ -189,19 +173,6 @@ fn init_to_ffi(init: &Init) -> RustUrlPatternInit {
         hash,
         has_base_url,
         base_url,
-    }
-}
-
-fn component_pattern_string(pattern: &Pattern, component: RustUrlPatternComponent) -> &str {
-    match component {
-        RustUrlPatternComponent::Protocol => &pattern.protocol_component().pattern_string,
-        RustUrlPatternComponent::Username => &pattern.username_component().pattern_string,
-        RustUrlPatternComponent::Password => &pattern.password_component().pattern_string,
-        RustUrlPatternComponent::Hostname => &pattern.hostname_component().pattern_string,
-        RustUrlPatternComponent::Port => &pattern.port_component().pattern_string,
-        RustUrlPatternComponent::Pathname => &pattern.pathname_component().pattern_string,
-        RustUrlPatternComponent::Search => &pattern.search_component().pattern_string,
-        RustUrlPatternComponent::Hash => &pattern.hash_component().pattern_string,
     }
 }
 
@@ -412,45 +383,6 @@ pub unsafe extern "C" fn rust_url_pattern_free(pattern: *mut RustUrlPattern) {
     }
 }
 
-/// Return whether the pattern contains regexp groups.
-///
-/// # Safety
-/// `pattern` must be a valid pointer returned by a create function.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_url_pattern_has_regexp_groups(pattern: *const RustUrlPattern) -> bool {
-    if pattern.is_null() {
-        return false;
-    }
-
-    // SAFETY: caller guarantees pattern is valid.
-    let pattern = unsafe { &*pattern };
-    pattern.0.has_regexp_groups()
-}
-
-/// Return a component's canonical pattern string as a borrowed slice.
-///
-/// The returned slice is valid until `pattern` is freed.
-///
-/// # Safety
-/// `pattern` must be a valid pointer returned by a create function.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_url_pattern_component_pattern_string(
-    pattern: *const RustUrlPattern,
-    component: RustUrlPatternComponent,
-) -> RustUrlByteSlice {
-    if pattern.is_null() {
-        return empty_byte_slice();
-    }
-
-    // SAFETY: caller guarantees pattern is valid.
-    let pattern = unsafe { &*pattern };
-    let pattern_string = component_pattern_string(&pattern.0, component);
-    RustUrlByteSlice {
-        data: pattern_string.as_ptr(),
-        length: pattern_string.len(),
-    }
-}
-
 fn exec_match_result(
     result: PatternErrorOr<Option<MatchResult>>,
     error_out: *mut *const u8,
@@ -550,79 +482,5 @@ pub unsafe extern "C" fn rust_url_pattern_exec_init(
             ctx,
             on_complete,
         )
-    })
-}
-
-/// Test a compiled pattern against a string input.
-///
-/// # Safety
-/// `pattern` must be valid. `input` must be valid for `input_len` bytes of UTF-8.
-/// If `base_url` is non-null, it must be valid for `base_url_len` bytes of UTF-8.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_url_pattern_test_string(
-    pattern: *const RustUrlPattern,
-    input: *const u8,
-    input_len: usize,
-    base_url: *const u8,
-    base_url_len: usize,
-) -> bool {
-    abort_on_panic(|| {
-        if pattern.is_null() || input.is_null() {
-            return false;
-        }
-
-        // SAFETY: caller guarantees pointers are valid.
-        let pattern = unsafe { &*pattern };
-        let input_bytes = unsafe { ak::slice_from_raw_parts(input, input_len) };
-        let Ok(input_str) = std::str::from_utf8(input_bytes) else {
-            return false;
-        };
-        let base_url = optional_string_from_raw(base_url, base_url_len);
-
-        matches!(
-            pattern.0.r#match(&MatchInput::String(input_str.to_string()), &base_url),
-            Ok(Some(_))
-        )
-    })
-}
-
-/// Test a compiled pattern against an init dictionary.
-///
-/// # Safety
-/// `pattern` and `input` must be valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_url_pattern_test_init(
-    pattern: *const RustUrlPattern,
-    input: *const RustUrlPatternInit,
-) -> bool {
-    abort_on_panic(|| {
-        if pattern.is_null() || input.is_null() {
-            return false;
-        }
-
-        // SAFETY: caller guarantees pointers are valid.
-        let pattern = unsafe { &*pattern };
-        let input = init_from_ffi(unsafe { &*input });
-
-        matches!(pattern.0.r#match(&MatchInput::Init(input), &None), Ok(Some(_)))
-    })
-}
-
-/// Test a compiled pattern against a parsed URL.
-///
-/// # Safety
-/// `pattern` and `input` must be valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_url_pattern_test_url(pattern: *const RustUrlPattern, input: *const RustUrl) -> bool {
-    abort_on_panic(|| {
-        if pattern.is_null() || input.is_null() {
-            return false;
-        }
-
-        // SAFETY: caller guarantees pointers are valid.
-        let pattern = unsafe { &*pattern };
-        let input = Url::from(unsafe { (*input).borrow() });
-
-        matches!(pattern.0.r#match(&MatchInput::Url(input), &None), Ok(Some(_)))
     })
 }

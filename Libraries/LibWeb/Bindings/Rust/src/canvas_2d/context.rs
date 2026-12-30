@@ -12,18 +12,20 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 
 use ak::Utf16String;
-use ak::math;
 use libcompositing_rust::display_list::canvas_2d::{Compositing, Paint, Stroke};
 use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpace, Recorder};
 use libcompositing_rust::display_list::commands::{Canvas2DShadow, CanvasId};
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
-use libgfx_rust::{AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, WindingRule};
+use libgfx_rust::{
+    AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, ScalingMode, WindingRule,
+};
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, GcRefMut, Realm, Trace, Visitor, Vm};
 
 use libweb_rust::canvas_values::{CanvasFontMetrics, CanvasParsedFont, CanvasStyleValue, parse_color};
 
 use super::canvas::{Canvas, FontSelection, ResolvedFont, font_metrics_of};
+use super::compositor_memory::CompositorMemory;
 use super::drawing_state::{CanvasColor, DrawingState, FillOrStrokeStyle};
 use super::host::CompositorTransport;
 use crate::bindings::interface::Wrappable;
@@ -90,8 +92,28 @@ impl<K: CanvasKind> Wrappable for RenderingContext2D<K> {
 
 /// The backing storage of a context: the recorder of the commands of its context in the Compositor. Dropping it
 /// destroys that context.
-struct BackingStorage {
+pub(crate) struct BackingStorage {
     recorder: CanvasRecorder,
+}
+
+impl BackingStorage {
+    /// The backing storage of a canvas that shows the frame, if the page of the canvas has a Compositor.
+    pub(crate) fn showing_frame(canvas: Canvas, frame: &ImageFrameHandle) -> Option<Self> {
+        let size = frame.size();
+        let mut recorder = Recorder::new(canvas.create_transport()?);
+        if !recorder.create_context(size, true, false, ColorSpace::Srgb) {
+            return None;
+        }
+        let rect = IntRect::new(0, 0, size.width, size.height).to_float();
+        recorder.prepare_to_record();
+        recorder.draw_image_frame(frame, rect, rect, ScalingMode::NearestNeighbor, &Compositing::default());
+        recorder.present();
+        Some(Self { recorder })
+    }
+
+    pub(crate) fn canvas_id(&self) -> Option<CanvasId> {
+        self.recorder.canvas_id()
+    }
 }
 
 impl Drop for BackingStorage {
@@ -121,7 +143,7 @@ struct ColorCacheEntry {
     resolved_color: Option<CanvasColor>,
 }
 
-const MAX_COLOR_CACHE_SIZE: usize = 64;
+const MAX_COLOR_CACHE_SIZE: usize = 8;
 const MAX_COLOR_CACHE_INPUT_LENGTH: usize = 128;
 
 /// A value of the font attribute, parsed. An entry without a parsed value is a parse failure. A font that depends on
@@ -171,6 +193,8 @@ pub(crate) struct ContextState {
     path_transform: Cell<AffineTransform>,
     #[gc(untraced)]
     backing_storage: RefCell<Option<BackingStorage>>,
+    #[gc(untraced)]
+    backing_storage_memory: CompositorMemory,
     /// OPTIMIZATION: A readback requires a synchronous IPC to the Compositor, so its pixels are reused while no
     /// drawing command has changed them.
     #[gc(untraced)]
@@ -179,10 +203,6 @@ pub(crate) struct ContextState {
     color_cache: RefCell<Vec<ColorCacheEntry>>,
     #[gc(untraced)]
     font_cache: RefCell<Vec<FontCacheEntry>>,
-    #[gc(untraced)]
-    flushed_transform: Cell<Option<AffineTransform>>,
-    #[gc(untraced)]
-    compositor_save_depths: RefCell<Vec<usize>>,
 }
 
 fn empty_path() -> Path {
@@ -226,11 +246,10 @@ impl ContextState {
             path: RefCell::new(empty_path()),
             path_transform: Cell::new(AffineTransform::identity()),
             backing_storage: RefCell::new(None),
+            backing_storage_memory: CompositorMemory::default(),
             cached_readback: RefCell::new(None),
             color_cache: RefCell::new(Vec::new()),
             font_cache: RefCell::new(Vec::new()),
-            flushed_transform: Cell::new(None),
-            compositor_save_depths: RefCell::new(Vec::new()),
         }
     }
 
@@ -282,25 +301,13 @@ impl ContextState {
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-restore
-    pub(crate) fn pop_drawing_state(&self, vm: &Vm) -> (bool, bool) {
+    pub(crate) fn pop_drawing_state(&self, vm: &Vm) -> bool {
         let mut states = self.states.borrow_mut(vm);
         if states.len() == 1 {
-            return (false, false);
+            return false;
         }
-        let popped_depth = states.len() - 1;
         states.pop();
-        let mut depths = self.compositor_save_depths.borrow_mut();
-        let had_compositor_save = if depths.last() == Some(&popped_depth) {
-            depths.pop();
-            true
-        } else {
-            false
-        };
-        (true, had_compositor_save)
-    }
-
-    pub(crate) fn clear_flushed_transform(&self) {
-        self.flushed_transform.set(None);
+        true
     }
 
     /// The current default path, which nothing may change while the borrow lasts.
@@ -312,7 +319,7 @@ impl ContextState {
         self.path.borrow_mut()
     }
 
-    /// Empties the list of subpaths of the current default path, retaining its buffers for reuse.
+    /// Empties the list of subpaths of the current default path.
     pub(crate) fn clear_path(&self) {
         self.path.borrow_mut().clear();
     }
@@ -326,43 +333,28 @@ impl ContextState {
         self.path_transform.set(transform);
     }
 
-    /// Transforms every point of the current default path in place when non-empty.
+    /// Transforms every point of the current default path.
     pub(crate) fn transform_path(&self, transform: AffineTransform) {
-        let mut path = self.path.borrow_mut();
-        if !path.is_empty() {
-            path.transform(transform.values);
-        }
+        self.path_mut().transform(transform);
     }
 
     fn external_memory_size(&self) -> usize {
         // NB: LibGC asks while it sweeps, when nothing borrows these mutably.
-        let mut size = self
+        let readback_size = self
             .cached_readback
             .try_borrow()
             .ok()
             .and_then(|readback| readback.as_ref().map(|readback| readback.pixels.size_in_bytes()))
             .unwrap_or(0);
-        let has_backing_storage = self
-            .backing_storage
-            .try_borrow()
-            .is_ok_and(|backing_storage| backing_storage.is_some());
-        if !has_backing_storage {
-            return size;
-        }
-        let surface_size = self.size.get();
-        if surface_size.width <= 0 || surface_size.height <= 0 {
-            return size;
-        }
-        let pixel_size = usize::try_from(surface_size.width)
-            .ok()
-            .zip(usize::try_from(surface_size.height).ok())
-            .and_then(|(width, height)| width.checked_mul(height))
-            .and_then(|pixels| pixels.checked_mul(4));
-        let Some(pixel_size) = pixel_size else {
-            return usize::MAX;
-        };
-        size = size.saturating_add(pixel_size);
-        size
+        readback_size.saturating_add(self.backing_storage_memory.size())
+    }
+
+    /// The bytes of the pixels of the backing storage.
+    fn backing_storage_size(&self) -> usize {
+        let size = self.size.get();
+        let width = usize::try_from(size.width).unwrap_or(0);
+        let height = usize::try_from(size.height).unwrap_or(0);
+        width.saturating_mul(height).saturating_mul(4)
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-alpha
@@ -387,7 +379,7 @@ impl ContextState {
         };
         // FIXME: implement context attribute .color_type
         // FIXME: implement context attribute .desynchronized
-        let recorder = Recorder::new(transport);
+        let mut recorder = Recorder::new(transport);
         if !recorder.create_context(
             self.size.get(),
             self.context_attributes.alpha,
@@ -396,9 +388,9 @@ impl ContextState {
         ) {
             return false;
         }
-        self.compositor_save_depths.borrow_mut().clear();
-        self.flushed_transform.set(Some(AffineTransform::identity()));
         self.backing_storage.replace(Some(BackingStorage { recorder }));
+        self.canvas
+            .set_size_in_compositor(&self.backing_storage_memory, self.backing_storage_size());
         true
     }
 
@@ -415,10 +407,15 @@ impl ContextState {
 
     pub(crate) fn discard_backing_storage(&self) {
         self.cached_readback.replace(None);
-        self.compositor_save_depths.borrow_mut().clear();
-        self.flushed_transform.set(None);
         let backing_storage = self.backing_storage.take();
         drop(backing_storage);
+        self.canvas.set_size_in_compositor(&self.backing_storage_memory, 0);
+    }
+
+    /// Gives up the backing storage of a canvas that a collection found dead.
+    pub(crate) fn finalize_backing_storage(&self) {
+        self.backing_storage_memory.did_collect();
+        self.discard_backing_storage();
     }
 
     /// Readies the recorder of the canvas to record, which it is unless the context is lost or the canvas has no
@@ -457,7 +454,7 @@ impl ContextState {
     pub(crate) fn did_draw(&self) {
         self.cached_readback.replace(None);
         // FIXME: Make use of the rectangle that changed to reduce the invalidated area when possible.
-        self.canvas.did_change_content();
+        self.canvas.did_draw();
     }
 
     /// The pixels of the rectangle of the canvas, read back from the Compositor and converted to the color space.
@@ -556,9 +553,6 @@ impl ContextState {
         // 4. Reset everything that drawing state consists of to their initial values.
         self.states.replace(vec![DrawingState::default()]);
         self.path_transform.set(AffineTransform::identity());
-        self.compositor_save_depths.borrow_mut().clear();
-        self.flushed_transform
-            .set(has_recorder.then_some(AffineTransform::identity()));
 
         if has_recorder {
             self.did_draw();
@@ -586,17 +580,10 @@ impl ContextState {
         }
     }
 
-    /// Flushes `transform` to the recorder only when it differs from the last transform flushed to the compositor.
-    pub(crate) fn flush_pending_transform(&self, recorder: &mut CanvasRecorder, transform: AffineTransform) {
-        if self
-            .flushed_transform
-            .get()
-            .is_some_and(|flushed| flushed.values == transform.values)
-        {
-            return;
-        }
-        recorder.set_transform(transform);
-        self.flushed_transform.set(Some(transform));
+    /// Sets the transformation matrix of the recorder to the current one.
+    pub(crate) fn flush_transform(&self) {
+        let transform = self.drawing_state().transform;
+        self.record_if_ready(|recorder| recorder.set_transform(transform));
     }
 
     /// What the font of the current drawing state is resolved with, for the CSS values that are resolved against the
@@ -616,13 +603,13 @@ impl ContextState {
         if input_is_cacheable {
             let mut color_cache = self.color_cache.borrow_mut();
             if let Some(index) = color_cache.iter().rposition(|entry| entry.input == *value) {
-                if index + 1 == color_cache.len() {
-                    let entry = &color_cache[index];
-                    cached = Some((entry.parsed_value.clone(), entry.resolved_color));
-                } else {
-                    let entry = color_cache.remove(index);
-                    cached = Some((entry.parsed_value.clone(), entry.resolved_color));
-                    color_cache.push(entry);
+                let entry = &color_cache[index];
+                cached = Some((entry.parsed_value.clone(), entry.resolved_color));
+                // OPTIMIZATION: Alternating between two colors only swaps the last two entries.
+                match &mut color_cache[index..] {
+                    [_] => {}
+                    [a, b] => std::mem::swap(a, b),
+                    entries => entries.rotate_left(1),
                 }
             }
         }
@@ -632,19 +619,9 @@ impl ContextState {
             None => {
                 let resolved_color = match value.as_units() {
                     ak::Utf16StringUnits::Ascii(units) => libweb_rust::parse_simple_color_ascii(units),
-                    ak::Utf16StringUnits::Latin1(units) => {
-                        let mut stack = [0u16; 128];
-                        if units.len() <= stack.len() {
-                            for (dst, &unit) in stack[..units.len()].iter_mut().zip(units) {
-                                *dst = u16::from(unit);
-                            }
-                            libweb_rust::parse_simple_color_utf16(&stack[..units.len()])
-                        } else {
-                            libweb_rust::parse_simple_color_utf16(
-                                &units.iter().map(|&unit| u16::from(unit)).collect::<Vec<_>>(),
-                            )
-                        }
-                    }
+                    ak::Utf16StringUnits::Latin1(units) => libweb_rust::parse_simple_color_utf16(
+                        &units.iter().map(|&unit| u16::from(unit)).collect::<Vec<_>>(),
+                    ),
                     ak::Utf16StringUnits::Utf16(units) => libweb_rust::parse_simple_color_utf16(units),
                 }
                 .map(|srgb| {
@@ -838,10 +815,7 @@ impl ContextState {
     /// Resolves referenced filters and retains their image frames in the draw's command batch.
     pub(crate) fn record_draw(&self, state: &DrawingState, draw: impl FnOnce(&mut CanvasRecorder, &Compositing<'_>)) {
         let Some(operations) = &state.filter_operations else {
-            self.record(|recorder| {
-                self.flush_pending_transform(recorder, state.transform);
-                draw(recorder, &Self::compositing(state));
-            });
+            self.record(|recorder| draw(recorder, &Self::compositing(state)));
             return;
         };
 
@@ -857,7 +831,6 @@ impl ContextState {
             self.set_origin_clean(false);
         }
         self.record(|recorder| {
-            self.flush_pending_transform(recorder, state.transform);
             if let Some(filter) = &resolved {
                 for frame in &filter.image_frames {
                     recorder.add_image_frame(frame);
@@ -921,6 +894,10 @@ impl ContextState {
             if !state.fill_style.is_visible() && Self::transparent_source_paint_can_be_ignored(&state) {
                 return;
             }
+        }
+
+        {
+            let state = self.drawing_state();
             self.record_draw(&state, |recorder, compositing| {
                 let paint = paint_of(
                     recorder,
@@ -934,73 +911,6 @@ impl ContextState {
         self.did_draw();
     }
 
-    pub(crate) fn fill_rect_internal(&self, x: f32, y: f32, width: f32, height: f32) {
-        if !self.recorder_is_ready() {
-            return;
-        }
-        {
-            let state = self.drawing_state();
-            if !state.fill_style.is_visible() && Self::transparent_source_paint_can_be_ignored(&state) {
-                return;
-            }
-            self.record_draw(&state, |recorder, compositing| {
-                let paint = paint_of(
-                    recorder,
-                    &state.fill_style,
-                    self.context_attributes.color_space,
-                    state.image_smoothing_enabled,
-                );
-                recorder.fill_rect(FloatRect::new(x, y, width, height), &paint, compositing);
-            });
-        }
-        self.did_draw();
-    }
-
-    pub(crate) fn fill_current_path(&self, winding_rule: WindingRule) {
-        self.fill_internal(&self.path.borrow(), winding_rule);
-    }
-
-    fn record_stroke_with_state(
-        &self,
-        state: &DrawingState,
-        record: impl FnOnce(&mut CanvasRecorder, &Paint, &Stroke, &Compositing),
-    ) {
-        let mut dash_stack = [0.0f32; 8];
-        let dash_heap;
-        let dash_array: &[f32] = if state.dash_list.is_empty() {
-            &[]
-        } else if state.dash_list.len() <= dash_stack.len() {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "a stroke records its dashes in floats, as the C++ did"
-            )]
-            for (dst, &src) in dash_stack.iter_mut().zip(&state.dash_list) {
-                *dst = src as f32;
-            }
-            &dash_stack[..state.dash_list.len()]
-        } else {
-            dash_heap = state.dash_array();
-            &dash_heap
-        };
-        let stroke = Stroke {
-            thickness: state.line_width,
-            cap_style: state.cap_style(),
-            join_style: state.join_style(),
-            miter_limit: state.miter_limit,
-            dash_array,
-            dash_offset: state.line_dash_offset,
-        };
-        self.record_draw(state, |recorder, compositing| {
-            let paint = paint_of(
-                recorder,
-                &state.stroke_style,
-                self.context_attributes.color_space,
-                state.image_smoothing_enabled,
-            );
-            record(recorder, &paint, &stroke, compositing);
-        });
-    }
-
     pub(crate) fn stroke_internal(&self, path: &Path) {
         if !self.recorder_is_ready() {
             return;
@@ -1010,63 +920,38 @@ impl ContextState {
             if !state.stroke_style.is_visible() && Self::transparent_source_paint_can_be_ignored(&state) {
                 return;
             }
-            self.record_stroke_with_state(&state, |recorder, paint, stroke, compositing| {
-                recorder.stroke_path(path, paint, stroke, compositing);
-            });
         }
-        self.did_draw();
-    }
 
-    pub(crate) fn stroke_rect_internal(&self, x: f32, y: f32, width: f32, height: f32) {
-        if !self.recorder_is_ready() {
-            return;
-        }
+        let dash_array = self.drawing_state().dash_array();
+
         {
             let state = self.drawing_state();
-            if !state.stroke_style.is_visible() && Self::transparent_source_paint_can_be_ignored(&state) {
-                return;
-            }
-            self.record_stroke_with_state(&state, |recorder, paint, stroke, compositing| {
-                if width > 0.0 && height > 0.0 {
-                    recorder.stroke_rect(FloatRect::new(x, y, width, height), paint, stroke, compositing);
-                } else {
-                    recorder.stroke_rect_path(x, y, width, height, paint, stroke, compositing);
-                }
+            let stroke = Stroke {
+                thickness: state.line_width,
+                cap_style: state.cap_style(),
+                join_style: state.join_style(),
+                miter_limit: state.miter_limit,
+                dash_array: &dash_array,
+                dash_offset: state.line_dash_offset,
+            };
+            self.record_draw(&state, |recorder, compositing| {
+                let paint = paint_of(
+                    recorder,
+                    &state.stroke_style,
+                    self.context_attributes.color_space,
+                    state.image_smoothing_enabled,
+                );
+                recorder.stroke_path(path, &paint, &stroke, compositing);
             });
         }
         self.did_draw();
-    }
-
-    pub(crate) fn stroke_current_path(&self) {
-        self.stroke_internal(&self.path.borrow());
     }
 
     pub(crate) fn clip_internal(&self, path: &Path, winding_rule: WindingRule) {
         if !self.recorder_is_ready() {
             return;
         }
-        let (depth, transform) = {
-            let states = self.states.borrow();
-            (
-                states.len() - 1,
-                states.last().expect("a context has a current drawing state").transform,
-            )
-        };
-        self.record(|recorder| {
-            if depth > 0 {
-                let mut depths = self.compositor_save_depths.borrow_mut();
-                if depths.last() != Some(&depth) {
-                    recorder.save();
-                    depths.push(depth);
-                }
-            }
-            self.flush_pending_transform(recorder, transform);
-            recorder.clip_path(path, winding_rule);
-        });
-    }
-
-    pub(crate) fn clip_current_path(&self, winding_rule: WindingRule) {
-        self.clip_internal(&self.path.borrow(), winding_rule);
+        self.record(|recorder| recorder.clip_path(path, winding_rule));
     }
 }
 
@@ -1102,8 +987,14 @@ pub(crate) fn multiply_transforms(transform: AffineTransform, other: AffineTrans
     )
 }
 
-/// The transform rotated by the angle in radians.
-pub(crate) fn rotated(transform: AffineTransform, radians: f32) -> AffineTransform {
-    let (sin, cos) = math::sincos(radians);
-    multiply_transforms(transform, AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0))
+/// The rotation of the coordinate system and the opposite rotation that keeps the path in place.
+pub(crate) fn rotation_and_inverse(radians: f32) -> (AffineTransform, AffineTransform) {
+    if radians == 0.0 {
+        return (AffineTransform::identity(), AffineTransform::identity());
+    }
+    let (sin, cos) = libgfx_rust::trigonometry::sincos(radians);
+    (
+        AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0),
+        AffineTransform::new(cos, -sin, sin, cos, 0.0, 0.0),
+    )
 }

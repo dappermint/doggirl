@@ -8,24 +8,19 @@
 
 use crate::css::color_conversion;
 use crate::css::color_resolution::{EMPTY_INPUT, resolve_color_for_interpolation, to_color};
-use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::TokenizerInput;
+use crate::css::parser::color_parser::make_legacy_color;
 use crate::css::parser::value_parser::{ParseContext, RandomFunctionIndex, parse_entire_css_primitive_from_source};
 use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
-use crate::css::style_value::{
-    ColorBase, ColorFunctionPayload, RetainedStyleValueData, StyleValueBox, StyleValueData, shared_style_value,
-};
+use crate::css::style_value::StyleValueData;
 use crate::css::style_value_arc::StyleValueArc;
-use crate::css::value_codes::{COLOR_SYNTAX_MODERN, VALUE_TYPE_COLOR};
+use crate::css::value_codes::VALUE_TYPE_COLOR;
 use crate::dom::element::as_element;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::{StringField, equals_ignoring_ascii_case};
 use crate::html::presentational_hints::{attribute, attribute_in_no_namespace, has_attribute};
 use crate::html::text_control::{TEXT_CONTROL_DIRTY_VALUE, text_control_core};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://html.spec.whatwg.org/multipage/infrastructure.html#parse-a-css-color-value
 /// The input parsed as a <color>, unless it is not one. NB: The used color is resolved against the initial values of
@@ -82,7 +77,7 @@ fn used_color_components_in_color_space(color: &StyleValueData, color_type: u8) 
 
 /// The value of `input` as a color, resolved against the initial values of the properties, or opaque black where it
 /// does not parse as one.
-fn value_as_color(input: NodeRef) -> [u8; 4] {
+pub(crate) fn value_as_color(input: NodeRef) -> [u8; 4] {
     let value = text_control_core(&input).value();
     parse_a_css_color_value(value.as_units().into())
         .and_then(|color| to_color(&color, &EMPTY_INPUT))
@@ -108,7 +103,7 @@ pub(crate) fn update_a_color_well_control_color(
     //    2. Return element's value.
     let attribute_value;
     let value = if !text_control_core(&input).has(TEXT_CONTROL_DIRTY_VALUE) {
-        attribute_value = attribute_in_no_namespace(element, "value").map(StringField::units);
+        attribute_value = attribute_in_no_namespace(element, ak::fly_string_raw!("value")).map(StringField::units);
         attribute_value.map_or(TokenizerInput::Latin1(&[]), TokenizerInput::from)
     } else {
         element_value.as_units().into()
@@ -116,38 +111,18 @@ pub(crate) fn update_a_color_well_control_color(
 
     // 3. Let color be the result of parsing value.
     // 4. If color is failure, then set color to opaque black.
-    let color = parse_a_css_color_value(value).unwrap_or_else(opaque_black);
+    let color =
+        parse_a_css_color_value(value).unwrap_or_else(|| StyleValueArc::new(make_legacy_color([0, 0, 0, 255], None)));
 
     // 5. Set element's value to the result of serializing a color well control color given element and color.
     serialize_a_color_well_control_color(main_thread, input, &color)
-}
-
-/// Opaque black, as rgb(0, 0, 0) in the legacy syntax.
-fn opaque_black() -> StyleValueArc {
-    let number = |value| RetainedStyleValueData::from_arc(shared_style_value(StyleValueData::Number { value }));
-    StyleValueArc::new(StyleValueData::ColorFunction(StyleValueBox::new(
-        ColorFunctionPayload {
-            color_base: ColorBase {
-                has_color_type: true,
-                color_type: color_conversion::RGB,
-                color_syntax: 0,
-            },
-            channel_0: number(0.0),
-            channel_1: number(0.0),
-            channel_2: number(0.0),
-            alpha: number(1.0),
-            has_name: false,
-            name: CssString::none(),
-            origin_color: RetainedStyleValueData::none(),
-        },
-    )))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#attr-input-colorspace
 /// Whether the colorspace attribute of `input` is in the Display P3 state, rather than the Limited sRGB state.
 fn colorspace_is_display_p3(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
     // The attribute's missing value default and invalid value default are both the Limited sRGB state.
-    attribute(as_element(main_thread, input), "colorspace")
+    attribute(as_element(main_thread, input), ak::fly_string_raw!("colorspace"))
         .is_some_and(|value| equals_ignoring_ascii_case(value.units(), ak::Utf16StringUnits::Ascii(b"display-p3")))
 }
 
@@ -165,7 +140,7 @@ fn serialize_a_color_well_control_color(
     // 3. If element's alpha attribute is not specified, then set color's alpha component to be fully opaque.
     // NB: Converting color to another color space keeps its alpha component, so this is applied as part of the
     //     conversion below.
-    let has_alpha_attribute = has_attribute(as_element(main_thread, input), "alpha");
+    let has_alpha_attribute = has_attribute(as_element(main_thread, input), ak::fly_string_raw!("alpha"));
     let convert_color = |color_type| {
         let mut components = used_color_components_in_color_space(color, color_type);
         if !has_alpha_attribute {
@@ -219,41 +194,11 @@ fn serialize_a_color_well_control_color(
         return ak::Utf16String::from_ascii(format!("#{red:02x}{green:02x}{blue:02x}").as_bytes());
     }
 
-    let number = |index: usize| {
-        RetainedStyleValueData::from_arc(shared_style_value(StyleValueData::Number {
-            value: f64::from(components[index]),
-        }))
-    };
-    let serialized_color = StyleValueData::ColorFunction(StyleValueBox::new(ColorFunctionPayload {
-        color_base: ColorBase {
-            has_color_type: true,
-            color_type,
-            color_syntax: COLOR_SYNTAX_MODERN,
-        },
-        channel_0: number(0),
-        channel_1: number(1),
-        channel_2: number(2),
-        alpha: number(3),
-        has_name: false,
-        name: CssString::none(),
-        origin_color: RetainedStyleValueData::none(),
-    }));
+    let components = components.map(|value| StyleValueData::Number {
+        value: f64::from(value),
+    });
+    let serialized_color = StyleValueData::absolute_color(color_type, components);
     let mut sink = TextSink::new();
     serialize_style_value(&mut sink, &serialized_color, SerializationMode::Normal);
     sink.into_utf16_string()
-}
-
-/// The value of `input`, an input element, as a color, resolved against the initial values of the properties, or
-/// opaque black where it does not parse as one, as the word of a Gfx::Color, which Color::from_bgra() takes, for C++,
-/// which shows it in the color picker.
-///
-/// # Safety
-///
-/// The element must be a live input element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value_as_color(input: &NodeCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let (_main_thread, input) = unsafe { main_thread_and_node(input) };
-    let [red, green, blue, alpha] = value_as_color(input);
-    u32::from_be_bytes([alpha, red, green, blue])
 }

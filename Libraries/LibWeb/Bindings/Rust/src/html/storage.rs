@@ -9,30 +9,25 @@
 
 //! Storage, https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{EmbedderClass, EmbedderValue, Gc, MarkedVec, Realm, Throw, Trace, Value, Visitor, Vm};
 use liburl_rust::url::ExcludeFragment;
+use libweb_rust::dom::event_target::EventTargetCell;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::global_object::{CppWindow, active_windows, relevant_global_object, window_from_global_object};
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi};
+use crate::bindings::global_object::{CppWindow, relevant_global_object, window_from_global_object};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::EventInit;
 use crate::html::storage_event::{StorageEvent, StorageEventInit};
+use crate::html::window::active_windows;
 use crate::storage_api::storage_bottle::StorageBottle;
 use crate::storage_api::storage_key::{StorageKey, obtain_a_storage_key};
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
-
-unsafe extern "C" {
-    fn web_html_window_storage(window: *mut c_void, storage_type: u8) -> *mut c_void;
-}
+use crate::webidl::quota_exceeded_error;
 
 /// https://html.spec.whatwg.org/multipage/webstorage.html#concept-storage-type
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,20 +37,14 @@ pub(crate) enum StorageType {
     Session = 1,
 }
 
-impl StorageType {
-    /// The storage type that LibWeb passes, an HTML::Storage::Type.
-    pub(crate) fn from_abi(value: u8) -> Self {
-        match value {
-            0 => StorageType::Local,
-            1 => StorageType::Session,
-            _ => panic!("LibWeb passes a storage type"),
-        }
-    }
-}
-
 // SAFETY: A storage type holds no cells.
 unsafe impl Trace for StorageType {
     fn trace(&self, _: &mut Visitor) {}
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The value holds no cells.
+        unsafe { EdgeStores::assume_no_edges() }
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/webstorage.html#storage-2
@@ -89,11 +78,29 @@ impl EmbedderValue for StorageChange {
 }
 
 /// The Storage object that the Window's localStorage or sessionStorage getter returns, if it does not throw.
-fn window_storage(window: &CppWindow, storage_type: StorageType) -> Option<Ref<Storage>> {
-    // SAFETY: The Window is live, and LibWeb returns null or the live cell of a Storage object.
-    let storage = unsafe { web_html_window_storage(window.as_ptr(), storage_type as u8) };
-    // SAFETY: A non-null pointer is the live cell of a Storage object.
-    (!storage.is_null()).then(|| unsafe { cell_from_abi::<Storage>(storage) })
+fn window_storage(vm: &Vm, window: &CppWindow, storage_type: StorageType) -> Option<Ref<Storage>> {
+    let window = window.state();
+    match storage_type {
+        StorageType::Local => window.local_storage(vm).ok(),
+        StorageType::Session => window.session_storage(vm).ok(),
+    }
+}
+
+// A storage event made in another process reaches this one only through the mirror of the map it changed, and a
+// window that has never touched its storage has no mirror. So the moment a window starts listening for storage
+// events, its Storage objects are created, which connects the mirrors and brings the events.
+pub(crate) fn connect_storage_for_storage_event_listener(window: &EventTargetCell) {
+    let vm = Vm::of_this_thread();
+    let window = CppWindow::of_event_target(on_main_thread(vm), window).expect("the event target is a Window");
+    if !window.associated_document().is_fully_active() {
+        return;
+    }
+
+    for storage_type in [StorageType::Local, StorageType::Session] {
+        if let Some(storage) = window_storage(vm, &window, storage_type) {
+            storage.map().connect();
+        }
+    }
 }
 
 /// Fires the storage events for a change to a storage area of the type with the storage key, made by the script of
@@ -125,7 +132,7 @@ pub(crate) fn dispatch_storage_events(
     let windows = active_windows(vm);
     for window in windows.values().iter() {
         // * type is storage's type
-        let Some(storage) = window_storage(window, storage_type) else {
+        let Some(storage) = window_storage(vm, window, storage_type) else {
             continue;
         };
 
@@ -190,19 +197,18 @@ pub(crate) fn dispatch_storage_events(
                     url: change.url.clone(),
                     storage_area: Some(remote_storage),
                 };
-                let event = StorageEvent::create(
-                    vm,
-                    current_high_resolution_time(remote_storage.realm),
-                    &Utf16String::from_utf8("storage"),
-                    event_init,
-                );
-                remote_storage.window().as_event_target().dispatch_event(event.event());
+                let event = StorageEvent::create(vm, &Utf16String::from_utf8("storage"), event_init);
+                remote_storage.window().as_event_target().dispatch_event(event);
             },
         );
     }
 }
 
 impl Storage {
+    pub(crate) fn is_supported_property_name(&self, _: &BrandedCallContext<'_>, name: &Utf16String) -> bool {
+        self.map.contains_key(name)
+    }
+
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, storage_type: StorageType, map: StorageBottle) -> Ref<Storage> {
         allocate(vm, |_| Storage {
             realm,
@@ -303,17 +309,9 @@ impl Storage {
 
     fn quota_exceeded_error(&self, cx: &BrandedCallContext<'_>) -> Exception {
         let quota = self.map.quota().expect("a bottle that refuses a value has a quota");
-        let fields = QuotaExceededErrorFields {
-            dom_exception: DOMExceptionFields {
-                name: Utf16String::from_utf8("QuotaExceededError"),
-                message: Utf16String::from_utf8(&format!("Unable to store more than {quota} bytes in storage")),
-            },
-            quota: None,
-            requested: None,
-        };
         Exception::Thrown(Throw::new(Value::from_object(quota_exceeded_error::create(
             cx.realm(),
-            &fields,
+            Utf16String::from_utf8(&format!("Unable to store more than {quota} bytes in storage")),
         ))))
     }
 

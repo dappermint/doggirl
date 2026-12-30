@@ -2,6 +2,7 @@ this page: undefined [loadTimes,csi,app]
 typeof browser: object, typeof chrome: object, same: false
 runtime.id: basic@extensions.tests.ladybird.org
 runtime.getURL(): moz-extension://c0ffee00-0000-4000-8000-000000000001/war/page.html
+runtime.getURL() of a manifest URL: true
 runtime.getURL("war/page.html"): moz-extension://c0ffee00-0000-4000-8000-000000000001/war/page.html
 runtime.getURL(""): moz-extension://c0ffee00-0000-4000-8000-000000000001/
 runtime.getURL("https://example.com/x"): moz-extension://c0ffee00-0000-4000-8000-000000000001/https://example.com/x
@@ -13,18 +14,57 @@ runtime.getURL(1): TypeError
 runtime.getManifest().name: Basic test extension
 runtime.getManifest() is a copy: true
 i18n.getMessage("greeting"): Hello, extension!
+i18n.getMessage with a missing substitution: Hello, !
 i18n.getMessage("price"): $5
 i18n.getMessage("@@extension_id"): c0ffee00-0000-4000-8000-000000000001
 i18n.getMessage("missing"): ""
+i18n.getMessage with markup: <b><text></b>
+i18n.getMessage with escapeLt: &lt;b><text>&lt;/b>
+invalid message arguments []: TypeError
+invalid message arguments [123]: TypeError
+invalid message arguments [null]: TypeError
+invalid message arguments ["markup",[],{"escapeLt":1}]: TypeError
+invalid message arguments ["markup",[],{"invalid":true}]: TypeError
+i18n.detectLanguage(): {"isReliable":false,"languages":[]}
+chrome.i18n.detectLanguage(callback): {"isReliable":false,"languages":[]}
+i18n.detectLanguage(123): TypeError
 i18n.getAcceptLanguages(): true, a copy: true
 i18n.getPreferredSystemLanguages(): ["en-US"], runtime.getVersion(): 1.0
 chrome.i18n.getAcceptLanguages(callback): true
 runtime.getPlatformInfo(): string string
 runtime.getPlatformInfo(1): Too many arguments
-runtime.getPlatformInfo(function): A function cannot be sent
+callback return: undefined
+callback: true, lastError: undefined
+failed callback: 0, lastError: Invalid tab ID: 999999999
+after callback: undefined
+invalid query: TypeError: Incorrect argument types for tabs.query.
+invalid query: TypeError: Type error for parameter queryInfo (Unexpected property "unknown") for tabs.query.
+invalid query: TypeError: Type error for parameter queryInfo (Unexpected properties: a, z) for tabs.query.
+invalid query: TypeError: Type error for parameter queryInfo (Unexpected property "openerId") for tabs.query.
+invalid query: TypeError: Incorrect argument types for tabs.query.
+tab defaults: group -1, split view -1, autoDiscardable true, frozen false
+SPLIT_VIEW_ID_NONE: -1
+visible tabs: true, hidden tabs: 0
+unexpected callback: TypeError
+unexpected callback: TypeError
 runtime.nothing: undefined
+runtime.getVersion rejected extra arguments
+runtime.getURL rejected extra arguments
+extension.getURL rejected extra arguments
+extension.getBackgroundPage rejected extra arguments
+i18n.getUILanguage rejected extra arguments
+runtime.getBackgroundPage rejected extra arguments
+runtime.getBrowserInfo rejected extra arguments
+runtime.getPlatformInfo rejected extra arguments
+extension.isAllowedIncognitoAccess rejected extra arguments
+extension.isAllowedFileSchemeAccess rejected extra arguments
+i18n.getAcceptLanguages rejected extra arguments
+i18n.getPreferredSystemLanguages rejected extra arguments
+management.getSelf rejected extra arguments
+omitted callbacks: Doggirl, languages: true
 runtime.getBrowserInfo(): Doggirl, Doggirl, version: true
 chrome.runtime.getBrowserInfo: function
+browser build ID: true, same in chrome: true
 chrome callback: string, lastError: undefined
 chrome callback of a failed call: lastError: Too many arguments
 about:blank frame: string

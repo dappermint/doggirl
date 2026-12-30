@@ -262,6 +262,18 @@ describe("in- and exports", () => {
         expectModulePassed("./import-with-attributes.mjs");
     });
 
+    test("import and re-export with the same attributes in different orders", () => {
+        const module = expectModulePassed("./reordered-import-attributes.mjs");
+        expect(module.liveValue).toBe("updated");
+        expect(module.defaultValue).toBe(module.other);
+        runAfterMovingCollection(() => {
+            test("indirect exports survive a moving collection", () => {
+                expect(module.liveValue).toBe("updated");
+                expect(module.defaultValue).toBe("Well hello importer :^)");
+            });
+        });
+    });
+
     test("import attribute keys must be unique", () => {
         expectedModuleToThrowSyntaxError("./duplicate-import-attribute-key.mjs", "Duplicate import attribute key");
     });
@@ -292,6 +304,10 @@ describe("in- and exports", () => {
 
     test("namespace reads see the current values of bindings", () => {
         expectModulePassed("./namespace-live-bindings.mjs");
+    });
+
+    test("setting a property of a namespace says why it fails", () => {
+        expectModulePassed("./setting-namespace-properties.mjs");
     });
 
     test("import variable before import statement behaves as undefined and non mutable variable", () => {
@@ -512,5 +528,36 @@ describe("synchronous throw after an async dependency", () => {
 
         expect(importAndCollectError("./throw-after-async-dependency-cycle-a.mjs")).toBe(error);
         expect(importAndCollectError("./throw-after-async-dependency-cycle-b.mjs")).toBe(error);
+    });
+});
+
+describe("star export resolution", () => {
+    test("eight paths at each of ten successive renames", () => {
+        expectModulePassed("./star-many-paths.mjs");
+    });
+
+    test("a cycle beside two paths to the same binding", () => {
+        expectModulePassed("./star-named.mjs");
+    });
+
+    test("a namespace excludes conflicting bindings and default", () => {
+        const { namespace } = expectModulePassed("./star-named.mjs");
+        expect(Object.keys(namespace)).toEqual(["hidden", "ns", "other", "shared"]);
+        expect(namespace.hidden).toBe("local");
+        expect(namespace.ns.default).toBe(3);
+    });
+
+    test("a cycle of indirect exports has no binding", () => {
+        expectedModuleToThrowSyntaxError("./star-indirect-cycle.mjs", "Invalid or ambiguous export entry 'first'");
+    });
+
+    test("a default export never follows a star", () => {
+        expectedModuleToThrowSyntaxError("./star-default.mjs", "Invalid or ambiguous export entry 'default'");
+    });
+
+    test("indirect exports are checked before imports, each in source order", () => {
+        expectedModuleToThrowSyntaxError("./star-invalid-export.mjs", "Invalid or ambiguous export entry 'alias'");
+        expectedModuleToThrowSyntaxError("./star-ambiguous.mjs", "Invalid or ambiguous export entry 'conflict'");
+        expectedModuleToThrowSyntaxError("./star-missing.mjs", "Invalid or ambiguous export entry 'missing'");
     });
 });

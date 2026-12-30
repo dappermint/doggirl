@@ -1534,9 +1534,8 @@ fn declaration_changes_reuse_matches_and_still_follow_selector_changes() {
     let set_opacity = |engine: &mut StyleEngine, value, old_block| {
         let rules = super::test_support::parse_rules(&format!("div {{ opacity: {value}; }}"));
         let declarations = rules[0].declarations.properties().iter();
-        engine.set_element_declared_properties(
+        engine.set_presentational_hints(
             node,
-            ElementDeclarationKind::SvgPresentationAttribute,
             super::super::specified_value::element_declared_properties(declarations),
         );
         engine.record_element_declaration_deltas(&[FfiElementDeclarationDelta {
@@ -1664,7 +1663,7 @@ fn a_document_finds_the_user_agent_index_the_process_built_ahead() {
         add_rules(engine, sheet, ".x { width: 1px; }");
     });
     process
-        .index_user_agent_sheet_ahead(source, &[])
+        .index_user_agent_sheet_ahead(source, &[], crate::css::style_sheet::UserAgentIndexThread::OfItsOwn)
         .expect("the sheet is published")
         .join()
         .expect("the index builds");

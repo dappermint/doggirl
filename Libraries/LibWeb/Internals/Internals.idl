@@ -1,4 +1,4 @@
-[Exposed=Nobody, RustBindings]
+[Exposed=Nobody, ImplementedIn=Rust]
 interface Internals {
 
     // These members deliberately remain unimplemented to test [FIXME] binding generation.
@@ -32,6 +32,9 @@ interface Internals {
     DOMString setTimeZone(DOMString timeZone);
 
     undefined gc();
+    // Collects young garbage only, which leaves the objects that survived an earlier collection alone.
+    undefined gcYoung();
+    undefined releaseMemory();
 
     // How many worker agents are alive in this process. One that a worker's owner let go of still counts until its
     // thread has shut it down.
@@ -40,28 +43,34 @@ interface Internals {
     unsigned long networkBodyPumpCount();
     // Collects garbage once the current task is over. With moveCells, the collection moves every cell it can.
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
+    // Lets go of the image decoder of this process, as if it had crashed.
+    undefined disconnectImageDecoder();
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.
-    [ImplementedIn=Rust] unsigned long long discardDecodedImageFrames();
-    // The size of the frame an image element is shown with, as "<width>x<height>", or the empty string if it has none.
+    unsigned long long discardDecodedImageFrames();
+    // Discards the decoded image frames that can be decoded again and that nothing needs, as happens to idle ones, and
+    // returns how many were discarded.
+    unsigned long long discardUnneededImageFrames();
+    // The size of the largest frame that the page or the compositor has decoded of the image of an image element, as
+    // "<width>x<height>", or the empty string if neither has any.
     DOMString decodedImageFrameSize(Element image);
     // How long an image is drawn smaller than its frame before it is decoded smaller, where zero decodes it smaller
     // right away. The next test has the default again.
     undefined setDelayBeforeDecodingImagesSmaller(unsigned long milliseconds);
     // Clears a named environment binding and forces its current cell to be treated as garbage.
     // This does not work for values stored only in optimized locals or registers.
-    [ImplementedIn=Rust] undefined markAsGarbage(DOMString variableName);
-    [ImplementedIn=Rust] boolean wrapperIsPreserved(object object);
+    undefined markAsGarbage(DOMString variableName);
+    boolean wrapperIsPreserved(object _object);
     // A new RTCEncodedAudioFrame or RTCEncodedVideoFrame whose data is a new ArrayBuffer of the bytes, without a
     // connection that sends it.
-    [ImplementedIn=Rust] RTCEncodedAudioFrame createEncodedAudioFrame(sequence<octet> bytes);
-    [ImplementedIn=Rust] RTCEncodedVideoFrame createEncodedVideoFrame(sequence<octet> bytes);
+    RTCEncodedAudioFrame createEncodedAudioFrame(sequence<octet> bytes);
+    RTCEncodedVideoFrame createEncodedVideoFrame(sequence<octet> bytes);
     // Runs the script in the realm that the window of this document has in the world of the given name, which is a
     // world other than the main one, as that of a browser extension, made on first use. Every window of the agent names
     // the same world with the same name. Returns the completion value
     // of the script as it is, or throws what the script throws, which are of that world.
-    [ImplementedIn=Rust, ReturnsValuesOfOtherWorlds] any evaluateInWorld(DOMString worldName, DOMString source);
+    [ReturnsValuesOfOtherWorlds] any evaluateInWorld(DOMString worldName, DOMString source);
     // Asks the global of the given document, or else the global of the object's realm.
-    [ImplementedIn=Rust] boolean hasPendingActivity(object object, optional Document document);
+    boolean hasPendingActivity(object _object, optional Document document);
     unsigned long long messagePortPendingOutgoingMessageCount(MessagePort port);
     // Whether the collection holds the elements it collected, which a mutation that may change them discards.
     boolean htmlCollectionHasValidCache(HTMLCollection collection);
@@ -71,10 +80,9 @@ interface Internals {
     // True once the transport of the port closed, as it does when the port sees that its peer went.
     boolean messagePortTransportIsClosed(MessagePort port);
     XMLHttpRequest createXMLHttpRequestForDocument(Document document);
-    [ImplementedIn=Rust] object? hitTest(double x, double y);
-    [ImplementedIn=Rust] object? takeContextMenuRequest();
-    // Selects the word at the point for a dictionary lookup, as a long press or a Look Up tap does on macOS.
-    boolean selectWordForDictionaryLookup(double x, double y);
+    object? hitTest(double x, double y);
+    object? takeContextMenuRequest();
+    DOMString? dictionaryLookupAt(double x, double y);
     // Copies the image of the image context menu, as the menu's Copy Image item does.
     undefined copyContextMenuImage();
     // Enters or exits Picture-in-Picture for the media context menu's video, as the menu's item does.
@@ -116,8 +124,10 @@ interface Internals {
     const unsigned short BUTTON_RIGHT = 2;
 
     undefined sendText(HTMLElement target, DOMString text, optional unsigned short modifiers = 0);
-    undefined sendTextThroughUIProcess(DOMString text);
+    undefined sendTextThroughUIProcess(DOMString text, optional unsigned short modifiers = 0);
     undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
+    // Presses the key with Ctrl, as one that the platform binds to the text editing command, or to none for null.
+    undefined sendTextEditingKeyThroughUIProcess(DOMString keyName, DOMString? commandName);
     undefined grantTransientActivation();
     // Whether this page blocks popups that script opens without the user's activation. Tests run with it off.
     undefined setBlocksPopUps(boolean blocks);
@@ -169,9 +179,9 @@ interface Internals {
     undefined clickAndHold(double x, double y, optional unsigned short clickCount = 1, optional unsigned short button = 0, optional unsigned short modifiers = 0);
     [CreatesPromise] Promise<undefined> wheel(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {});
     // The scrolling state the compositor has installed from the frames rendered so far, its wheel routing admission,
-    // and where, in CSS pixels, it presents the scroller and how far past the edges of its scroll range. The scroller
-    // is the viewport if none is given.
-    [ImplementedIn=Rust] object compositorScrollState(optional Element? scroller = null);
+    // where, in CSS pixels, it presents the scroller and how far past the edges of its scroll range, and how many of
+    // the transforms the page keeps changing move layers of their own. The scroller is the viewport if none is given.
+    object compositorScrollState(optional Element? scroller = null);
     undefined pinch(double x, double y, double scaleDelta, optional unsigned short modifiers = 0);
     // Sends a pinch through the UI process as it sends the user's, so that the compositor zooms for it if it can.
     undefined pinchThroughUIProcess(double x, double y, double scaleDelta, optional boolean continuesGesture = false);
@@ -202,13 +212,13 @@ interface Internals {
 
     // Test-only entry point for the browser's "Copy Link to Highlight" generator.
     DOMString? generateTextFragmentURL(Range range, USVString currentURL);
-    [ImplementedIn=Rust] DOMString devtoolsGrip(any value);
-    [ImplementedIn=Rust] DOMString devtoolsProperties(any value);
-    [ImplementedIn=Rust] DOMString devtoolsLog(sequence<any> arguments);
-    [ImplementedIn=Rust] DOMString devtoolsLoggedProperties(unsigned long long objectId);
-    [ImplementedIn=Rust] DOMString devtoolsLogTable(object tableData);
+    DOMString devtoolsGrip(any value);
+    DOMString devtoolsProperties(any value);
+    DOMString devtoolsLog(sequence<any> arguments);
+    DOMString devtoolsLoggedProperties(unsigned long long objectId);
+    DOMString devtoolsLogTable(object tableData);
     // Whether errors keep long stack traces, as they do while a DevTools client or a WebDriver BiDi session is attached.
-    [ImplementedIn=Rust] undefined setLongStackTracesEnabled(boolean enabled);
+    undefined setLongStackTracesEnabled(boolean enabled);
     sequence<DOMString>? completeConsoleInput(DOMString input);
 
     // Drive marked/preedit-text composition via the same path platform input methods use. setMarkedTextFromInputMethod
@@ -250,7 +260,11 @@ interface Internals {
 
     boolean setHttpMemoryCacheEnabled(boolean enabled);
     // Whether two functions run the same compiled code, which compiles them if they did not run yet.
-    [ImplementedIn=Rust] boolean functionsShareCode(any a, any b);
+    boolean functionsShareCode(any a, any b);
+    // Compiles the function right away from the feedback it has, unless it has code or the JIT is off. Returns whether
+    // compiled code runs the new calls of the function, or true where the JIT is off, so that a test can check that
+    // compiled code runs a site with the same expectation in either mode.
+    boolean compileFunction(any function);
     // Adds a style sheet to this window's document with the given cascade origin, which no script of the document can
     // see, and returns the handle that removes it.
     unsigned long long insertCSS(DOMString css, InternalsCSSOrigin origin);
@@ -273,13 +287,13 @@ interface Internals {
     // Traces the layout passes of the document until takeLayoutTrace(), and its layout tree builds where asked.
     undefined beginLayoutTrace(optional LayoutTraceOptions options = {});
     undefined updateLayoutForTesting();
-    [ImplementedIn=Rust] DOMString takeLayoutTrace();
-    [ImplementedIn=Rust] undefined beginDisplayListTrace();
-    [ImplementedIn=Rust] DOMString takeDisplayListTrace();
+    DOMString takeLayoutTrace();
+    undefined beginDisplayListTrace();
+    DOMString takeDisplayListTrace();
     // Traces what the updates of the visual context tree do until takeVisualContextTrace(), which answers one block per
     // update: its scope, then a line per node of a box it allocated, repurposed, updated or released, and whether it
     // gave the tree a new structural epoch or needs a new recording. Updates run by the render clock are not traced.
-    [ImplementedIn=Rust] undefined beginVisualContextTrace();
+    undefined beginVisualContextTrace();
     DOMString takeVisualContextTrace();
     // Lays out and brings the visual context tree up to date, as a read of paint properties does.
     undefined updateVisualContextsForTesting();
@@ -288,16 +302,16 @@ interface Internals {
     unsigned long long describeOwnersOfVisualContextNodes();
     // Records where the compositor and this process route each input event, and why, until takeInputTrace().
     undefined beginInputTrace();
-    [ImplementedIn=Rust] object takeInputTrace();
+    object takeInputTrace();
     // Where the first step of a wheel gesture at the position would go, and why: as the compositor routes it with the
     // frames rendered so far, and as the display list this document last recorded routes it. Neither knows of a gesture
     // in progress.
-    [ImplementedIn=Rust] object compositorWheelTargetAt(double x, double y, double deltaX, double deltaY);
-    [ImplementedIn=Rust] object recordedDisplayListWheelTargetAt(double x, double y, double deltaX, double deltaY);
+    object compositorWheelTargetAt(double x, double y, double deltaX, double deltaY);
+    object recordedDisplayListWheelTargetAt(double x, double y, double deltaX, double deltaY);
     // Whether the display list this document last recorded has blocking wheel event listeners take a wheel at the
     // position.
     boolean recordedDisplayListBlocksWheelEventAt(double x, double y);
-    [ImplementedIn=Rust] object recordedAsyncScrollingState();
+    object recordedAsyncScrollingState();
     undefined recordDisplayListForTesting(optional boolean paintOverlay = false, optional boolean cold = false, optional boolean finestRuns = false);
     undefined setAutoplayPolicy(DOMString policy);
 
@@ -307,6 +321,7 @@ interface Internals {
     undefined setAccessibilityFocusTarget(Element element);
     undefined setAccessibilityInterested();
     undefined setListenForDOMMutations();
+    DOMString getEchoServerHostname();
     unsigned short getEchoServerPort();
     unsigned short getHttpsEchoServerPort();
 
@@ -362,10 +377,11 @@ interface Internals {
     boolean canvasHasUnpresentedContent(HTMLCanvasElement canvas);
     undefined crashRemoteFrameProcesses();
     long webContentProcessId();
+    boolean isWindowInThisProcess(WindowProxy window);
     // The URLs of the documents this process has not collected yet, whether or not they are still displayed.
     sequence<USVString> documentsInThisProcess();
     // Whether the object lives in the realm of a window whose document has been destroyed, which the object keeps alive.
-    [ImplementedIn=Rust] boolean isInRealmOfDestroyedDocument(object object);
+    boolean isInRealmOfDestroyedDocument(object _object);
     // Closes this tab as the browser's close button does when it has no beforeunload check to run.
     undefined closeTabThroughUIProcess();
     // Stops loading and reloads as the browser's Stop and Reload buttons do.
@@ -379,6 +395,10 @@ interface Internals {
     // Uses up this navigable's navigations and history updates until the state reset between tests, as if the page had
     // just made as many as the rate limit allows.
     undefined exhaustNavigationRateLimit();
+
+    DOMString documentSource(Document document);
+    USVString highlightedSource(Document document);
+    sequence<DOMString> debuggerSources(Document document);
 
     boolean hasHTMLParserEndState(Document document);
     boolean htmlParserBodyIsExhausted(Document document);
@@ -404,11 +424,44 @@ interface Internals {
     undefined setSystemCameraAuthorization(DOMString authorization, optional DOMString answer = "authorized", optional boolean held = false);
     undefined releaseSystemCameraAnswer();
     DOMString cameraState();
+    // Asks the UI process to capture a display for this window's document, as getDisplayMedia() does, and resolves with
+    // "granted " and the kind of the source the user selected, or with "denied " and the reason. Nothing captures the
+    // session that is granted, which lasts until its document goes away.
+    Promise<DOMString> requestDisplayCapture(optional boolean monitors = true, optional boolean windows = true);
+    // What the next selection of the ScreenCaptureServer of this process yields, whose sources are synthetic in tests:
+    // "monitor", "window", "window-whose-streams-fail-to-open", "cancelled-by-user", "failure", or "stays-pending" until
+    // it is cancelled.
+    undefined setNextDisplayCaptureSelection(DOMString selection);
+    // How many display capture sessions the UI process holds for this window's page.
+    unsigned long displayCaptureSessionCount();
+    // Ends the sources of the display capture sessions of this window's page as "gone", "stopped-by-system" or
+    // "failed", mutes or unmutes them, or resizes them.
+    undefined endDisplayCaptureSources(DOMString end);
+    undefined setDisplayCaptureSourcesMuted(boolean muted);
+    undefined resizeDisplayCaptureSources(unsigned long width, unsigned long height);
+    // Stops what this window's tab shares, and the selection or choice it waits for, as the stop control of the UI does.
+    undefined stopDisplayCapture();
+    // What the UI process holds of the display sharing of this window's tab, as JSON: whether a session of the tab is
+    // live ("sharing"), whether the tab shows that it shares, which it does while sharing and for a while after
+    // ("shown"), what it shows as shared, each as its kind and label ("sources"), and whether what it shares keeps the
+    // tab from being discarded ("keepsTabLoaded").
+    DOMString displaySharingState();
+    // Has the next display capture request of this window's tab choose its source in the browser's own picker rather
+    // than in the ScreenCaptureServer, and the picker answer it: with the synthetic "monitor" or "window" chosen, with
+    // "cancel", or "stays-open" until the request is given up on.
+    undefined setNextDisplayCaptureChoice(DOMString answer);
+    // Whether the browser's picker is open over this window's tab.
+    boolean displayCaptureChoiceIsOpen();
     // Whether this process has a capture waiting on the AudioServer for its device.
     boolean audioCaptureIsPending();
+    // Supply interleaved PCM to a track with an idle producer.
+    undefined deliverAudioFrames(MediaStreamTrack track, unsigned long sampleRate, sequence<float> samples, optional unsigned long channels = 1);
+    // As deliverAudioFrames(), but another thread delivers the PCM, at the pace of a device, and this returns only then.
+    undefined deliverAudioFramesWhileMainThreadIsBlocked(MediaStreamTrack track, unsigned long sampleRate, sequence<float> samples, optional unsigned long channels = 1);
     // A live video track that keeps delivering the encoded frames of the media's first video track, the way a track
-    // received from a peer does.
-    MediaStreamTrack createEncodedVideoTrack(BufferSource media);
+    // received from a peer does. When answersKeyFrameRequests is false, requests for key frames go unanswered, as with a
+    // peer that is slow to answer them.
+    MediaStreamTrack createEncodedVideoTrack(BufferSource media, optional boolean answersKeyFrameRequests = true);
     undefined releaseHeldPermissionPrompt(optional unsigned long waiters = 1);
     Promise<undefined> advancePermissionClock(unsigned long long milliseconds);
     sequence<DOMString> permissionCacheOrigins();
@@ -435,6 +488,13 @@ interface Internals {
     // Unloads the extension with the ID, as disabling it would. Resolves with the empty string once it is unloaded, or
     // with why it was not.
     Promise<DOMString> unloadExtension(DOMString id);
+    // Loads the test extension again as if the user re-enabled it.
+    Promise<DOMString> enableExtension(DOMString id);
+    // Simulates the desktop idle time for just this extension, leaving concurrent tests alone.
+    Promise<DOMString> setExtensionIdleTimeForTesting(DOMString id, unsigned long seconds);
+    // Lets the extension with the ID run in private windows, or not, as the user would, which loads it again. Resolves
+    // with the empty string once it loaded again, or with why it did not.
+    Promise<DOMString> setExtensionPrivateBrowsingAllowed(DOMString id, boolean allowed);
     // Resolves with the URL that opens once the user removes the loaded extension with the ID, or the empty string.
     Promise<DOMString> extensionUninstallURL(DOMString id);
     // The next prompt that asks the user whether the loaded extension with the ID gets optional permissions is answered
@@ -453,21 +513,30 @@ interface Internals {
     // Resolves with the empty string once a request waits for the background page of an extension that starts.
     Promise<DOMString> extensionRequestHeldAtStart();
     Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
-    // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read: "history-visit" with the
-    // JSON {url, title, time} records a visit of the page, "history-remove" with the JSON {url} removes the page,
-    // "bookmarks-set" with a JSON array of items sets the bookmarks, "sessions-close" with the JSON {extension, url,
-    // time} records a closed tab for the extension with that ID. Resolves with the empty string, or with why it could not.
+    // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read.
+    // "history-visit" with {url, title, time, typed} records a visit. "history-title" with {url, title} changes its title.
+    // "history-remove" with {url} removes the page.
+    // "bookmarks-set" takes {extension, items}. "bookmarks-change" reports a bookmark edit.
+    // "sessions-close" with {extension, url, time} records a closed tab for the extension with that ID.
+    // sessions-keep-values saves a tab or window's extension values before close.
+    // sessions-release-values restores or forgets those values.
+    // Resolves with the empty string, or with why it could not.
     Promise<DOMString> changeHistoryForTesting(DOMString action, DOMString json);
     // How many speculative connections, lookups and prefetches this process made so far.
     unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
     // once the click is sent, or with why it was not.
     Promise<DOMString> clickExtensionAction(DOMString id);
+    Promise<DOMString> extensionOmniboxForTesting(DOMString action, DOMString query);
     // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
     Promise<DOMString> extensionActionState(DOMString id);
     // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with
     // why it will not.
     Promise<DOMString> extensionBackgroundPageLoaded(DOMString id);
+    // Change the browser's tab layout as the user would in the UI.
+    Promise<DOMString> setVerticalTabsEnabledForTesting(boolean enabled);
+    // While starting, the UI has yet to report all its initial windows to the background pages of this test.
+    Promise<DOMString> setWindowStartupForTesting(boolean starting);
     // Sends the browser a report of a window, as a UI would, as JSON: {window, tabs, current, focused, closing, popup,
     // state, moved, close}, where a window of null is a new one, a tab of "new" is a new tab and "this" the tab of this
     // page, and close names tabs that close before the report. Resolves with the window and the tabs of the report as
@@ -616,34 +685,34 @@ interface Internals {
     // Snapshots the current, incrementally-updated layout tree, rebuilds it from scratch, and
     // returns { matches }, plus { incremental, full } on mismatch. This is a test oracle for
     // incremental tree builds.
-    [ImplementedIn=Rust] object compareLayoutTreeWithFullRebuild();
+    object compareLayoutTreeWithFullRebuild();
     // Makes the next layout update of the document build its layout tree again over the live one, as a full update
     // requested by the engine does, without tearing the tree down first.
     undefined requestFullLayoutTreeUpdate();
     // Makes the layout tree builds and layouts of the document split their work for the style and layout threads
     // however little of it there is, so that tests of a few dozen elements reach every parallel path. It lasts for the
     // life of the document.
-    [ImplementedIn=Rust] undefined forceParallelLayout();
+    undefined forceParallelLayout();
     // Makes the layouts of the document lay out and place again each clean box they would reuse the stored layout of,
     // and check that the reuse would have given the same, as debug builds always do. It lasts for the life of the
     // document.
-    [ImplementedIn=Rust] undefined verifyReusedLayouts();
+    undefined verifyReusedLayouts();
     // What the style engine and the style updates of the document counted and measured, for the style update capture
     // tools. Tests do not read it: traces and dumps say what the engine did.
-    [ImplementedIn=Rust] object styleEngineCounters();
+    object styleEngineCounters();
     // What the document's style engine holds on the heap, by owner, with the C++ style state its elements hold:
     // { owners: { name: bytes }, elements, styledElements }.
-    [ImplementedIn=Rust] object styleMemoryReport();
+    object styleMemoryReport();
 
     // What the document's layout holds on the heap: `owners` maps each owner to its bytes, beside `slots` (the rows the
     // layout node arena has room for), `liveRows` (those of them that hold a box or a text node) and `layoutNodes`
     // (the rows a C++ layout node was made for).
-    [ImplementedIn=Rust] object layoutMemoryReport();
+    object layoutMemoryReport();
     // What the style engines of the document and the documents in its frames hold on the heap, each allocation counted
     // once however many of them share it.
     unsigned long long styleMemoryOfFrames();
     // Makes the document's render state panic answering this call, which waits for it: the WebContent process crashes.
-    [ImplementedIn=Rust] undefined panicRenderStateForTesting();
+    undefined panicRenderStateForTesting();
     // Each way what live style holds for the document disagrees with a cold pass over the same inputs, or with the
     // records the host installed, one per element or pseudo-element. Empty where they agree.
     sequence<DOMString> styleSelfCheck();
@@ -675,8 +744,8 @@ interface Internals {
     // hidden for the grace period, and that grace period, both in milliseconds (60000 ms and 300000 ms by default).
     undefined setHiddenDocumentIntensiveTimerThrottling(double wakeUpInterval, double gracePeriodOnceLoaded, double gracePeriodWhileLoading);
     // Returns how many timers are armed on the given window (a Window or WindowProxy object).
-    [ImplementedIn=Rust] unsigned long long activeTimerCount(object window);
-    [ImplementedIn=Rust] sequence<long> activeTimerIds(object window);
+    unsigned long long activeTimerCount(object window);
+    sequence<long> activeTimerIds(object window);
     // Returns how many tasks sit in the main thread event loop's task queue, runnable or not.
     unsigned long long taskQueueLength();
     Node? activeFavicon();
@@ -684,11 +753,11 @@ interface Internals {
     // The URLs of the shared image requests the given document owns, sorted.
     [ImplementedAs=image_request_urls] sequence<USVString> imageRequestURLs(Document document);
     // Returns the selector-insight cache state for stylesheet invalidation tests.
-    [ImplementedIn=Rust] object imageAnimationStateForURL(USVString url);
+    object imageAnimationStateForURL(USVString url);
     boolean mediaElementIsFetching(HTMLMediaElement element);
     boolean mediaElementIsPlayingAudio(HTMLMediaElement element);
-    [ImplementedIn=Rust] any activeMediaSessionState();
-    [ImplementedIn=Rust] any nowPlayingStateForTesting();
+    any activeMediaSessionState();
+    any nowPlayingStateForTesting();
     undefined triggerNowPlayingActionForTesting(MediaSessionAction action, optional InternalMediaSessionActionDetails details = {});
     Promise<undefined> waitForMediaSessionArtwork();
     undefined triggerMediaSessionAction(MediaSessionAction action, optional InternalMediaSessionActionDetails details = {});

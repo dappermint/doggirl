@@ -12,21 +12,18 @@ use libweb_rust::typed_om::RetainedStyleValue;
 
 use super::css_style_value::{AnyCSSStyleValue, CSSStyleValue, PerformTypeCheck};
 use super::typed_om::{self, TypedOmValueType};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::{Exception, WebIdlResult};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSImageValue {
     style_value: CSSStyleValue,
 }
 
 impl Wrappable for CSSImageValue {}
 
-impl Inherits<CSSStyleValue> for CSSImageValue {
-    fn parent(&self) -> &CSSStyleValue {
-        &self.style_value
-    }
-}
+inherits!(CSSImageValue, CSSStyleValue, style_value);
 
 impl CSSImageValue {
     pub(crate) fn create(vm: &Vm, source_value: RetainedStyleValue) -> Ref<Self> {
@@ -37,10 +34,6 @@ impl CSSImageValue {
             .style_value
             .set_object(vm, AnyCSSStyleValue::CSSImageValue(object));
         object
-    }
-
-    pub(crate) fn style_value(&self) -> &CSSStyleValue {
-        &self.style_value
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
@@ -57,10 +50,10 @@ impl CSSImageValue {
         if perform_type_check == PerformTypeCheck::Yes
             && !typed_om::property_accepts_type(property_id, TypedOmValueType::Image)
         {
-            return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
+            return Err(Exception::type_error(&format!(
                 "Property '{}' does not accept <image>",
                 typed_om::to_rust_string(property_name)
-            ))));
+            )));
         }
 
         //     FIXME: If any component of property’s CSS grammar has a limited numeric range, and the corresponding part

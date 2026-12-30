@@ -20,7 +20,7 @@ pub(crate) struct LayoutScratch {
     /// The document's layout trace while a stage lays the document out, which the stage takes from the arena and hands
     /// back once it is done.
     pub(super) layout_trace: super::trace::LayoutTrace,
-    /// The chunks and grapheme segmenters of the text rows the passes laid out.
+    /// The shaping decisions and grapheme segmenters of the text rows the passes laid out.
     text_memos: super::rendered_text::TextMemos,
     prepared_inline_content_memos: super::prepared_inline_content::PreparedInlineContentMemos,
     fragment_builder_scratch: fragment_tree::FragmentBuilderScratch,
@@ -49,7 +49,7 @@ impl LayoutScratch {
             })
             + payloads_past_runs
             + self.in_flow_block_cache_store.heap_size(&mut report.sizer);
-        bytes += self.text_memos.heap_size(&mut report.sizer);
+        bytes += self.text_memos.heap_size();
         bytes += self.prepared_inline_content_memos.heap_size(&mut report.sizer);
         report.add(LayoutMemoryOwner::Memos, bytes);
         // NB: The committed fragments were counted before these, so only what the memos alone hold is counted here.
@@ -227,20 +227,19 @@ impl LayoutScratch {
         self.fc_run_cache_store.cover_slots(slot_count);
         self.in_flow_block_cache_store.cover_slots(slot_count);
         self.prepared_inline_content_memos.cover_slots(slot_count);
-        arena.drain_memo_invalidations(|notes| {
-            notes.apply_and_clear(
-                &mut self.fc_run_cache_store,
-                &mut self.in_flow_block_cache_store,
-                &mut self.text_memos,
-                &mut self.prepared_inline_content_memos,
-                &mut self.intrinsic_size_caches,
-            );
-        });
+        arena.memo_invalidations_to_apply().apply_and_clear(
+            &mut self.fc_run_cache_store,
+            &mut self.in_flow_block_cache_store,
+            &mut self.text_memos,
+            &mut self.prepared_inline_content_memos,
+            &mut self.intrinsic_size_caches,
+        );
     }
 
     /// Brings the run memos up to date with what the commit into `arena` did to their boxes, and sweeps the run cache.
     pub(crate) fn end_layout_pass(&mut self, arena: &mut LayoutNodeArena) {
         self.apply_memo_invalidations(arena);
+        arena.note_layout_pass_ended();
         arena.sweep_stale_fc_run_cache_entries(&mut self.fc_run_cache_store);
     }
 }

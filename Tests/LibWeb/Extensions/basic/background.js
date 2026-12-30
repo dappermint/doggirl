@@ -27,10 +27,15 @@ function openDatabase() {
     });
 }
 
+// The timers of a background page do not wait for the wake-ups of a hidden page, which are an hour apart here.
+internals.setHiddenDocumentTimerWakeUpInterval(60 * 60 * 1000);
+
 const report = (async () => ({
     url: location.href,
+    script: browser.runtime.getManifest().background.scripts[0] === document.currentScript.src,
     closed: window.closed,
     timer: await new Promise(resolve => setTimeout(() => resolve("fired"), 0)),
+    delayedTimer: await new Promise(resolve => setTimeout(() => resolve("fired"), 10)),
     fetch: await describe(
         fetch("/private.txt")
             .then(response => response.text())
@@ -68,6 +73,9 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case "later":
             setTimeout(() => sendResponse("answered later"), 0);
             return true;
+        case "late callback":
+            queueMicrotask(() => sendResponse("expired"));
+            return false;
         case "reject":
             return Promise.reject(new Error("the listener rejected"));
         case "function":
@@ -76,6 +84,19 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case "too long":
             sendResponse("x".repeat(64 * 1024 * 1024));
             return;
+        case "read then": {
+            let reads = 0;
+            const answer = Promise.resolve();
+            Object.defineProperty(answer, "then", {
+                get() {
+                    ++reads;
+                    return function (resolve) {
+                        resolve({ reads, receiver: this === answer });
+                    };
+                },
+            });
+            return answer;
+        }
         case "throwing then":
             return {
                 get then() {
@@ -174,12 +195,18 @@ browser.runtime.onConnect.addListener(port => {
             senderId: port.sender.id === browser.runtime.id,
             senderUrl: port.sender.url.endsWith("/war/ports-page.html"),
             senderTab: typeof port.sender.tab,
+            senderDocumentId: port.sender.documentId,
+            senderLifecycle: port.sender.documentLifecycle,
         });
     });
 });
 
 // A second listener, which answers only what the first does not.
-browser.runtime.onMessage.addListener(message => {
+browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message.kind === "late callback") {
+        queueMicrotask(() => sendResponse("kept open"));
+        return true;
+    }
     if (message.kind === "second") return Promise.resolve("answered by the second listener");
 });
 

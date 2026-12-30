@@ -658,6 +658,22 @@ fn preserves_mp3_in_mp4a_without_decoder_specific_configuration() {
     }
 }
 
+#[test]
+fn reads_mp3_sample_entry_without_a_configuration() {
+    let mut bytes = Vec::new();
+    append_audio_movie(&mut bytes, 44_100, 44_100, 1, None);
+    let format = bytes.windows(4).position(|window| window == b"mp4a").unwrap();
+    bytes[format..format + 4].copy_from_slice(b".mp3");
+
+    let movie = parse_movie(&bytes).unwrap();
+    let track_entry = movie.tracks.get(1).unwrap();
+    let entry = track_entry.sample_entries.first().unwrap();
+    assert_eq!(entry.codec_id, CodecID::MP3);
+    assert!(entry.codec_initialization_data.is_empty());
+    let track = track_from_track_entry(track_entry, true);
+    assert_eq!(track.parsed_codec().codec_id(), CodecID::MP3);
+}
+
 fn append_seek_test_tables(
     bytes: &mut Vec<u8>,
     size_width: u8,
@@ -1544,6 +1560,33 @@ fn resolves_track_run_samples_taken_entirely_from_defaults() {
 }
 
 #[test]
+fn rejects_track_run_samples_taken_entirely_from_an_empty_default_size() {
+    let mut bytes = Vec::new();
+    let movie_fragment = begin_box(&mut bytes, b"moof");
+    append_movie_fragment_header(&mut bytes);
+    let track_fragment = begin_box(&mut bytes, b"traf");
+
+    let track_fragment_header = begin_box(&mut bytes, b"tfhd");
+    append_full_box_header(&mut bytes, 0, 0x000010); // default sample size
+    append_u32(&mut bytes, 1);
+    append_u32(&mut bytes, 0);
+    finish_box(&mut bytes, track_fragment_header);
+
+    let track_run = begin_box(&mut bytes, b"trun");
+    append_full_box_header(&mut bytes, 0, 0x000001);
+    append_u32(&mut bytes, u32::MAX);
+    append_u32(&mut bytes, 0);
+    finish_box(&mut bytes, track_run);
+
+    finish_box(&mut bytes, track_fragment);
+    finish_box(&mut bytes, movie_fragment);
+
+    let result = parse_fragment(&bytes);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().category(), DecoderErrorCategory::Corrupted);
+}
+
+#[test]
 fn resolves_negative_composition_offsets_from_a_version_0_track_run() {
     let mut bytes = Vec::new();
     let movie_fragment = begin_box(&mut bytes, b"moof");
@@ -1660,6 +1703,41 @@ fn rejects_unsupported_track_run_version() {
     append_full_box_header(&mut bytes, 2, 0x000001);
     append_u32(&mut bytes, 0);
     append_u32(&mut bytes, 0);
+    finish_box(&mut bytes, track_run);
+
+    finish_box(&mut bytes, track_fragment);
+    finish_box(&mut bytes, movie_fragment);
+
+    assert!(parse_fragment(&bytes).is_err());
+}
+
+#[test]
+fn rejects_track_fragment_decode_time_after_a_track_run() {
+    let mut bytes = Vec::new();
+    let movie_fragment = begin_box(&mut bytes, b"moof");
+    append_movie_fragment_header(&mut bytes);
+    let track_fragment = begin_box(&mut bytes, b"traf");
+
+    let track_fragment_header = begin_box(&mut bytes, b"tfhd");
+    append_full_box_header(&mut bytes, 0, 0x020000);
+    append_u32(&mut bytes, 1);
+    finish_box(&mut bytes, track_fragment_header);
+
+    let track_run = begin_box(&mut bytes, b"trun");
+    append_full_box_header(&mut bytes, 0, 0x000001);
+    append_u32(&mut bytes, 1);
+    append_u32(&mut bytes, 0);
+    finish_box(&mut bytes, track_run);
+
+    let decode_time = begin_box(&mut bytes, b"tfdt");
+    append_full_box_header(&mut bytes, 0, 0);
+    append_u32(&mut bytes, 1_000);
+    finish_box(&mut bytes, decode_time);
+
+    let track_run = begin_box(&mut bytes, b"trun");
+    append_full_box_header(&mut bytes, 0, 0x000001);
+    append_u32(&mut bytes, 1);
+    append_u32(&mut bytes, 1);
     finish_box(&mut bytes, track_run);
 
     finish_box(&mut bytes, track_fragment);
@@ -1973,6 +2051,86 @@ fn rejects_a_configuration_box_that_disagrees_with_the_sample_entry_format() {
         false,
     );
     assert!(parse_movie(&av1_entry_with_vp9_configuration).is_err());
+}
+
+#[test]
+fn rejects_audio_configuration_boxes_under_sample_entries_of_another_format() {
+    let append_aac_elementary_stream_descriptor_box = |bytes: &mut Vec<u8>| {
+        let esds = begin_box(bytes, b"esds");
+        append_full_box_header(bytes, 0, 0);
+        bytes.push(3); // ES_Descriptor
+        bytes.push(22);
+        append_u16(bytes, 1); // ES_ID
+        bytes.push(0); // flags
+        bytes.push(4); // DecoderConfigDescriptor
+        bytes.push(17);
+        bytes.push(0x40); // MPEG-4 Audio
+        bytes.push(0x15); // audio stream type, reserved bit
+        bytes.push(0);
+        append_u16(bytes, 0); // bufferSizeDB
+        append_u32(bytes, 160_000);
+        append_u32(bytes, 160_000);
+        bytes.push(5); // DecoderSpecificInfo
+        bytes.push(2);
+        bytes.push(0x11);
+        bytes.push(0x90);
+        finish_box(bytes, esds);
+    };
+    let mut avc_entry_with_elementary_stream_descriptor = Vec::new();
+    append_video_movie(
+        &mut avc_entry_with_elementary_stream_descriptor,
+        b"avc1",
+        &append_aac_elementary_stream_descriptor_box,
+        ColourBoxOrder::None,
+        None,
+        false,
+    );
+    assert!(parse_movie(&avc_entry_with_elementary_stream_descriptor).is_err());
+
+    let mut aac_entry_with_opus_configuration = Vec::new();
+    append_audio_movie(
+        &mut aac_entry_with_opus_configuration,
+        48_000,
+        48_000,
+        2,
+        Some(&|bytes: &mut Vec<u8>| {
+            let configuration = begin_box(bytes, b"dOps");
+            bytes.push(0); // version
+            bytes.push(2); // channel count
+            append_u16(bytes, 312); // pre-skip
+            append_u32(bytes, 48_000);
+            append_u16(bytes, 0); // output gain
+            bytes.push(0); // channel mapping family
+            finish_box(bytes, configuration);
+        }),
+    );
+    assert!(parse_movie(&aac_entry_with_opus_configuration).is_err());
+
+    let mut aac_entry_with_flac_configuration = Vec::new();
+    append_audio_movie(
+        &mut aac_entry_with_flac_configuration,
+        48_000,
+        48_000,
+        2,
+        Some(&|bytes: &mut Vec<u8>| {
+            let configuration = begin_box(bytes, b"dfLa");
+            append_full_box_header(bytes, 0, 0);
+            finish_box(bytes, configuration);
+        }),
+    );
+    assert!(parse_movie(&aac_entry_with_flac_configuration).is_err());
+
+    let mut aac_entry_with_elementary_stream_descriptor = Vec::new();
+    append_audio_movie(
+        &mut aac_entry_with_elementary_stream_descriptor,
+        48_000,
+        48_000,
+        2,
+        Some(&append_aac_elementary_stream_descriptor_box),
+    );
+    let movie = parse_movie(&aac_entry_with_elementary_stream_descriptor).unwrap();
+    let entry = movie.tracks.get(1).unwrap().sample_entries.first().unwrap();
+    assert_eq!(entry.codec_id, CodecID::AAC);
 }
 
 #[test]

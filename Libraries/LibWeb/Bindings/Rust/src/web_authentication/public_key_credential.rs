@@ -7,6 +7,7 @@
 //! PublicKeyCredential, https://w3c.github.io/webauthn/#publickeycredential
 
 use ak::Utf16String;
+use ak::base64::{self, Alphabet, LastChunkHandling};
 use libjs_rust::api::{ArrayBuffer, Gc, MarkedVec, Object, PropertyKey, ThrowCompletionOr, Trace, Value};
 
 use super::authenticator_assertion_response::AuthenticatorAssertionResponse;
@@ -16,7 +17,7 @@ use super::ceremony::is_user_verifying_platform_authenticator_available;
 use crate::bindings::conversions::{BufferSource, ToJs, record_to_js, sequence_to_js};
 use crate::bindings::environment_settings_object::current_settings_object;
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, create_dictionary_object, set_dictionary_member, wrap};
+use crate::bindings::interface::{Ref, Wrappable, create_dictionary_object, inherits, set_dictionary_member, wrap};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::credential_management::credential::Credential;
@@ -174,6 +175,7 @@ pub(crate) enum AnyAuthenticatorResponse {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct PublicKeyCredential {
     credential: Credential,
     // https://w3c.github.io/webauthn/#dom-publickeycredential-identifier-slot
@@ -189,42 +191,32 @@ pub(crate) struct PublicKeyCredential {
 
 impl Wrappable for PublicKeyCredential {}
 
-impl Inherits<Credential> for PublicKeyCredential {
-    fn parent(&self) -> &Credential {
-        &self.credential
-    }
-}
+inherits!(PublicKeyCredential, Credential, credential);
 
 // https://w3c.github.io/webauthn/#base64url-encoding
-pub(crate) fn base64url_encode(bytes: &[u8]) -> Utf16String {
+fn base64url_encode(bytes: &[u8]) -> Utf16String {
     // The term Base64url Encoding refers to the base64 encoding using the URL- and filename-safe character set defined
     // in Section 5 of [RFC4648], with all trailing '=' characters omitted (as permitted by Section 3.2) and without the
     // inclusion of any line breaks, whitespace, or other additional characters.
-    ak::encode_base64(bytes, ak::Base64Alphabet::Base64Url, true)
+    base64::encode(bytes, Alphabet::Url, true)
 }
 
 fn base64url_decode(string: &Utf16String, member: &str) -> WebIdlResult<Vec<u8>> {
     // NB: The decoder takes '=' padding and skips ASCII whitespace, which the encoding does not have.
-    let is_other_character = |unit: u16| matches!(unit, 0x3d | 0x09 | 0x0a | 0x0c | 0x0d | 0x20);
-    let has_other_characters = match string.as_units() {
-        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => {
-            units.iter().any(|&unit| is_other_character(u16::from(unit)))
-        }
-        ak::Utf16StringUnits::Utf16(units) => units.iter().any(|&unit| is_other_character(unit)),
-    };
-    let result = ak::decode_base64(
-        string.as_units(),
-        ak::Base64Alphabet::Base64Url,
-        ak::LastChunkHandling::Loose,
-        None,
-    );
-    if has_other_characters || result.error.is_some() {
-        return Err(Exception::Dom(
+    let input = ak::Utf16View::from(string.as_units());
+    let invalid = || {
+        Exception::dom(
             "EncodingError",
-            Utf16String::from_utf8(&format!("'{member}' is not a valid base64url encoding")),
-        ));
+            &format!("'{member}' is not a valid base64url encoding"),
+        )
+    };
+    if input
+        .code_units()
+        .any(|unit| matches!(unit, 0x3d | 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
+    {
+        return Err(invalid());
     }
-    Ok(result.bytes)
+    base64::decode(input, Alphabet::Url, LastChunkHandling::Loose).map_err(|_| invalid())
 }
 
 fn base64url_decode_to_array_buffer(
@@ -296,7 +288,7 @@ fn set_member(cx: &BrandedCallContext<'_>, object: Gc<Object>, name: &str, value
 /// NB: These are the bytes that script of every world writes through its buffer, which detaching a buffer leaves as
 ///     they are, so the JSON describes the credential whatever buffer script of any world detached.
 fn base64url_value(cx: &BrandedCallContext<'_>, bytes: WorldBytesRef) -> ThrowCompletionOr<Value> {
-    base64url_encode(&bytes.to_vec()).to_js(cx)
+    bytes.base64url_encode().to_js(cx)
 }
 
 impl PublicKeyCredential {
@@ -359,7 +351,7 @@ impl PublicKeyCredential {
                     cx,
                     response,
                     "clientDataJSON",
-                    base64url_value(cx, attestation.parent().client_data_json_bytes())?,
+                    base64url_value(cx, attestation.client_data_json_bytes())?,
                 )?;
                 set_member(
                     cx,
@@ -400,7 +392,7 @@ impl PublicKeyCredential {
                     cx,
                     response,
                     "clientDataJSON",
-                    base64url_value(cx, assertion.parent().client_data_json_bytes())?,
+                    base64url_value(cx, assertion.client_data_json_bytes())?,
                 )?;
                 set_member(
                     cx,
@@ -468,11 +460,7 @@ impl PublicKeyCredential {
     pub(crate) fn is_conditional_mediation_available<'w>(
         cx: &mut BrandedCallContext<'w>,
     ) -> WebIdlResult<world::Promise<'w>> {
-        // NB: Conditional mediation needs an authenticator whose credentials the client can list without the user,
-        //     which the built-in authenticator is.
-        let is_available = window_from_global_object(current_settings_object(cx.vm()).global_object())
-            .is_some_and(|window| is_user_verifying_platform_authenticator_available(&window));
-        Ok(StoredPromise::create_resolved(cx.vm(), cx.realm(), is_available).load(cx))
+        Ok(StoredPromise::create_resolved(cx.vm(), cx.realm(), true).load(cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-isuserverifyingplatformauthenticatoravailable
@@ -500,7 +488,7 @@ impl PublicKeyCredential {
             .is_some_and(|window| is_user_verifying_platform_authenticator_available(&window));
         let capabilities = vec![
             ("conditionalCreate", false),
-            ("conditionalGet", has_platform_authenticator),
+            ("conditionalGet", true),
             ("extension:credProps", true),
             ("hybridTransport", false),
             ("passkeyPlatformAuthenticator", has_platform_authenticator),

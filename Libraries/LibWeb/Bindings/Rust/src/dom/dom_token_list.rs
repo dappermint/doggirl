@@ -9,19 +9,18 @@
 
 //! https://dom.spec.whatwg.org/#interface-domtokenlist
 
-use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
+use core::cell::{Cell, RefCell, RefMut};
 
-use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Trace, Utf16StringBuilder, Utf16View, utf16_string_external_memory_size};
+use ak::{Utf16FlyString, Utf16String, Utf16StringBuilder};
+use libjs_rust::api::{Trace, Utf16View, Vm, utf16_string_external_memory_size};
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
-use libweb_rust::dom::bindings::{self as dom_bindings, TokenListAttribute};
+use libweb_rust::dom::bindings::{self as dom_bindings, InterfaceObjectRef, TokenListAttribute};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::node_classes;
 
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, interface_cell, interface_object_ref};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::element::CppElement;
@@ -38,6 +37,7 @@ pub(crate) struct DOMTokenList {
 
 impl Wrappable for DOMTokenList {
     const OWNS_EXTERNAL_MEMORY: bool = true;
+    const RECORDS_EXTERNAL_MEMORY_SIZE: bool = true;
 
     fn external_memory_size(&self) -> usize {
         let token_set = self.token_set.borrow();
@@ -50,6 +50,15 @@ impl Wrappable for DOMTokenList {
 }
 
 impl DOMTokenList {
+    /// The token set, to change it. Every change goes through this, as the size of the set is external memory of the
+    /// list, see Wrappable::RECORDS_EXTERNAL_MEMORY_SIZE.
+    fn token_set_mut(&self) -> RefMut<'_, Vec<Utf16String>> {
+        // SAFETY: The list is in a live cell of the heap of this thread, as it is borrowed. Nothing allocates a cell
+        //         while the set is borrowed, so no collection comes between the record and the change.
+        unsafe { libgc_api::member::remember(&raw const self.token_set) };
+        self.token_set.borrow_mut()
+    }
+
     // https://dom.spec.whatwg.org/#ref-for-domtokenlist%E2%91%A0%E2%91%A2
     fn new(associated_element: CppElement, associated_attribute: Utf16FlyString) -> Self {
         // When a DOMTokenList object set is created:
@@ -75,7 +84,7 @@ impl DOMTokenList {
         let value = self
             .associated_element
             .get_attribute_ns(None, &self.associated_attribute);
-        let mut token_set = self.token_set.borrow_mut();
+        let mut token_set = self.token_set_mut();
         // 1. If localName is set’s attribute name, namespace is null, and value is null, then empty token set.
         // 2. Otherwise, if localName is set’s attribute name and namespace is null, then set set’s token set to value,
         //    parsed.
@@ -138,7 +147,7 @@ impl DOMTokenList {
 
         // 2. For each token of tokens: append token to this’s token set.
         for token in tokens {
-            append_to_ordered_set(&mut self.token_set.borrow_mut(), Utf16View::of_string(token));
+            append_to_ordered_set(&mut self.token_set_mut(), Utf16View::of_string(token));
         }
 
         // 3. Run the update steps.
@@ -163,7 +172,7 @@ impl DOMTokenList {
 
         // 2. For each token of tokens: remove token from this’s token set.
         for token in tokens {
-            remove_from_ordered_set(&mut self.token_set.borrow_mut(), Utf16View::of_string(token));
+            remove_from_ordered_set(&mut self.token_set_mut(), Utf16View::of_string(token));
         }
 
         // 3. Run the update steps.
@@ -192,7 +201,7 @@ impl DOMTokenList {
         if self.token_set.borrow().contains(&token) {
             // a. If force is either not given or is false, then remove token from this’s token set, run the update steps and return false.
             if force != Some(true) {
-                remove_from_ordered_set(&mut self.token_set.borrow_mut(), Utf16View::of_string(&token));
+                remove_from_ordered_set(&mut self.token_set_mut(), Utf16View::of_string(&token));
                 self.run_update_steps();
                 return Ok(false);
             }
@@ -203,7 +212,7 @@ impl DOMTokenList {
 
         // 4. Otherwise, if force not given or is true, append token to this’s token set, run the update steps, and return true.
         if force != Some(false) {
-            append_to_ordered_set(&mut self.token_set.borrow_mut(), Utf16View::of_string(&token));
+            append_to_ordered_set(&mut self.token_set_mut(), Utf16View::of_string(&token));
             self.run_update_steps();
             return Ok(true);
         }
@@ -236,7 +245,7 @@ impl DOMTokenList {
 
         // 4. Replace token in this’s token set with newToken.
         replace_in_ordered_set(
-            &mut self.token_set.borrow_mut(),
+            &mut self.token_set_mut(),
             Utf16View::of_string(&token),
             Utf16View::of_string(&new_token),
         );
@@ -312,7 +321,7 @@ impl DOMTokenList {
             message.append_ascii("Attribute ");
             message.append(attribute);
             message.append_ascii(" does not define any supported tokens");
-            return Err(Exception::TypeError(message.to_utf16_string()));
+            return Err(Exception::TypeError(message.into_utf16_string()));
         };
 
         // 2. Let lowercaseToken be token, in ASCII lowercase.
@@ -374,9 +383,7 @@ fn validate_token(token: &Utf16String) -> WebIdlResult<()> {
 
 fn validate_token_not_empty(token: &Utf16String) -> WebIdlResult<()> {
     if token.is_empty() {
-        return Err(Exception::syntax_error(Utf16String::from_utf8(
-            "Non-empty DOM tokens are not allowed",
-        )));
+        return Err(Exception::dom("SyntaxError", "Non-empty DOM tokens are not allowed"));
     }
     Ok(())
 }
@@ -386,9 +393,9 @@ fn validate_token_not_whitespace(token: &Utf16String) -> WebIdlResult<()> {
         .code_units()
         .any(|unit| is_ascii_whitespace(u32::from(unit)))
     {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "InvalidCharacterError",
-            Utf16String::from_utf8("DOM tokens containing ASCII whitespace are not allowed"),
+            "DOM tokens containing ASCII whitespace are not allowed",
         ));
     }
     Ok(())
@@ -473,7 +480,7 @@ fn serialize_ordered_set(token_set: &[Utf16String]) -> Utf16String {
         }
         builder.append(Utf16View::of_string(token));
     }
-    builder.to_utf16_string()
+    builder.into_utf16_string()
 }
 
 /// The DOMTokenList of the reflected IDL attribute of `this`, an element of a class whose payload Rust does not define,
@@ -484,25 +491,24 @@ pub(crate) fn reflected_token_list(
     cx: &BrandedCallContext<'_>,
     attribute: TokenListAttribute,
 ) -> WebIdlResult<Ref<DOMTokenList>> {
-    let list = dom_bindings::reflected_token_list(cx, this.cell(), attribute);
-    // SAFETY: The element keeps the DOMTokenList, a cell of an interface implemented in Rust, alive.
-    Ok(unsafe { cell_from_abi(list.as_ptr()) })
+    Ok(interface_cell(&dom_bindings::reflected_token_list(cx, this.cell(), attribute)).object())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_token_list_create(
-    element: &LentCppCell<cpp_class::Element>,
-    attribute: LentUtf16FlyString<'_>,
-) -> *mut c_void {
-    let vm = element.vm();
-    let (element, attribute) = (CppElement::from_lent(element), attribute.to_utf16_fly_string());
-    cell_into_abi(allocate(vm, |_| DOMTokenList::new(element, attribute)))
+/// A new DOMTokenList of `element` for `attribute`, for libweb_rust.
+pub(crate) fn create_dom_token_list(element: &NodeCell, attribute: TokenListAttribute) -> InterfaceObjectRef {
+    let element = DomNode::from(element)
+        .downcast::<node_classes::Element>()
+        .expect("only an element has token lists");
+    let attribute = Utf16FlyString::from_utf8(attribute.local_name());
+    interface_object_ref(allocate(Vm::of_this_thread(), |_| {
+        DOMTokenList::new(element.into(), attribute)
+    }))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_token_list_attribute_changed(list: &InterfaceCell) {
-    let list = list.object::<DOMTokenList>();
-    list.associated_attribute_changed();
+pub(crate) fn dom_token_list_attribute_changed(list: InterfaceObjectRef) {
+    interface_cell(&list)
+        .implementation::<DOMTokenList>()
+        .associated_attribute_changed();
 }
 
 #[unsafe(no_mangle)]

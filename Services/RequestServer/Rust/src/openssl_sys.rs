@@ -133,6 +133,8 @@ pub const SSL_VERIFY_NONE: c_int = 0x00;
 pub const SSL_VERIFY_PEER: c_int = 0x01;
 pub const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
 pub const SSL_CTRL_SET_GROUPS_LIST: c_int = 92;
+pub const SSL_CTRL_GET_MAX_PROTO_VERSION: c_int = 131;
+pub const TLS1_3_VERSION: c_long = 0x0304;
 pub const CRYPTO_EX_INDEX_SSL_CTX: c_int = 1;
 
 // libcrypto
@@ -245,21 +247,29 @@ unsafe extern "C" {
     pub fn X509_cmp_current_time(time: *const ASN1_TIME) -> c_int;
     pub fn X509_get0_notBefore(certificate: *const X509) -> *const ASN1_TIME;
     pub fn X509_get0_notAfter(certificate: *const X509) -> *const ASN1_TIME;
+}
+
+// Used only by the macOS system trust support, and by the tests of the Windows one.
+#[cfg(any(target_os = "macos", all(test, windows)))]
+unsafe extern "C" {
     pub fn X509_STORE_get0_objects(store: *const X509_STORE) -> *mut OPENSSL_STACK;
-    pub fn X509_STORE_up_ref(store: *mut X509_STORE) -> c_int;
-    pub fn X509_STORE_free(store: *mut X509_STORE);
-    pub fn SSL_CTX_set_cert_store(context: *mut SSL_CTX, store: *mut X509_STORE);
 }
 
 // Used only by the macOS and Windows system trust support.
 #[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" {
+    pub fn X509_STORE_up_ref(store: *mut X509_STORE) -> c_int;
+    pub fn X509_STORE_free(store: *mut X509_STORE);
+    pub fn SSL_CTX_set_cert_store(context: *mut SSL_CTX, store: *mut X509_STORE);
     pub fn SSL_CTX_get_cert_store(context: *const SSL_CTX) -> *mut X509_STORE;
 }
 
 // Used only by the Windows system trust support.
 #[cfg(windows)]
 unsafe extern "C" {
+    pub fn X509_STORE_new() -> *mut X509_STORE;
+    pub fn X509_STORE_get0_param(store: *const X509_STORE) -> *mut X509_VERIFY_PARAM;
+    pub fn X509_STORE_set1_param(store: *mut X509_STORE, param: *const X509_VERIFY_PARAM) -> c_int;
     pub fn X509_STORE_add_cert(store: *mut X509_STORE, certificate: *mut X509) -> c_int;
 }
 
@@ -313,6 +323,13 @@ pub unsafe fn SSL_CTX_get_ex_new_index(
 pub unsafe fn SSL_CTX_set1_groups_list(context: *mut SSL_CTX, groups: *const c_char) -> c_long {
     // SAFETY: The caller gave a live context and a string, which OpenSSL only reads.
     unsafe { SSL_CTX_ctrl(context, SSL_CTRL_SET_GROUPS_LIST, 0, groups.cast_mut().cast()) }
+}
+
+/// # Safety
+/// `context` must be a live SSL context.
+pub unsafe fn SSL_CTX_get_max_proto_version(context: *mut SSL_CTX) -> c_long {
+    // SAFETY: The caller gave a live context, which OpenSSL only reads.
+    unsafe { SSL_CTX_ctrl(context, SSL_CTRL_GET_MAX_PROTO_VERSION, 0, std::ptr::null_mut()) }
 }
 
 /// # Safety

@@ -11,10 +11,9 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libaudio_rust::playback_group_id::PlaybackGroupId;
 use libjs_rust::api::{CellRoot, EmbedderCell, GcRefCell, Trace, Vm};
-use libweb_rust::web_audio::rendering::realtime_audio_renderer::{RealtimeAudioRenderer, RealtimeAudioRendererClient};
+use libweb_webaudio::rendering::realtime_audio_renderer::{RealtimeAudioRenderer, RealtimeAudioRendererClient};
 
 use super::audio_destination_node::AudioDestinationNode;
 use super::audio_listener::AudioListener;
@@ -25,10 +24,9 @@ use super::media_stream_audio_destination_node::MediaStreamAudioDestinationNode;
 use super::media_stream_audio_source_node::{MediaStreamAudioSourceNode, MediaStreamAudioSourceOptions};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::{self, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
@@ -60,6 +58,7 @@ pub(crate) struct AudioTimestamp {
 
 // https://webaudio.github.io/web-audio-api/#AudioContext
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioContext {
     context: BaseAudioContext,
     base_latency: f64,
@@ -72,11 +71,7 @@ pub(crate) struct AudioContext {
     renderer: RefCell<Option<Arc<RealtimeAudioRenderer>>>,
 }
 
-impl Inherits<BaseAudioContext> for AudioContext {
-    fn parent(&self) -> &BaseAudioContext {
-        &self.context
-    }
-}
+inherits!(AudioContext, BaseAudioContext, context);
 
 impl Wrappable for AudioContext {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
@@ -92,12 +87,6 @@ impl Wrappable for AudioContext {
             renderer.stop();
             renderer.set_client(None);
         }
-    }
-}
-
-impl GetTheParent for AudioContext {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -144,10 +133,7 @@ impl AudioContext {
             fn web_audio_context_responsible_document_is_fully_active(global: *mut c_void) -> bool;
         }
         if !unsafe { web_audio_context_responsible_document_is_fully_active(global.as_ptr()) } {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Document is not fully active"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Document is not fully active"));
         }
 
         // AD-HOC: The spec doesn't currently require the sample rate to be validated here,
@@ -304,10 +290,7 @@ impl AudioContext {
     pub(crate) fn resume(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         // 1. If this’s relevant global object’s associated Document is not fully active then return a promise rejected with "InvalidStateError" DOMException.
         if !self.context.document_is_fully_active() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Document is not fully active"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Document is not fully active"));
         }
 
         // 2. Let promise be a new Promise.
@@ -317,10 +300,7 @@ impl AudioContext {
         if self.context.control_state() == AudioContextState::Closed {
             promise.reject_with_exception(
                 cx.vm(),
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_ascii(b"Audio context is already closed."),
-                ),
+                Exception::dom("InvalidStateError", "Audio context is already closed."),
             );
             return Ok(());
         }
@@ -435,10 +415,7 @@ impl AudioContext {
     pub(crate) fn suspend(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         // 1. If this’s relevant global object’s associated Document is not fully active then return a promise rejected with "InvalidStateError" DOMException.
         if !self.context.document_is_fully_active() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Document is not fully active"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Document is not fully active"));
         }
 
         // 2. Let promise be a new Promise.
@@ -448,10 +425,7 @@ impl AudioContext {
         if self.context.control_state() == AudioContextState::Closed {
             promise.reject_with_exception(
                 cx.vm(),
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_ascii(b"Audio context is already closed."),
-                ),
+                Exception::dom("InvalidStateError", "Audio context is already closed."),
             );
             return Ok(());
         }
@@ -518,10 +492,7 @@ impl AudioContext {
     pub(crate) fn close(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         // 1. If this’s relevant global object’s associated Document is not fully active then return a promise rejected with "InvalidStateError" DOMException.
         if !self.context.document_is_fully_active() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Document is not fully active"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Document is not fully active"));
         }
 
         // 2. Let promise be a new Promise.
@@ -531,10 +502,7 @@ impl AudioContext {
         if self.context.control_state() == AudioContextState::Closed {
             promise.reject_with_exception(
                 cx.vm(),
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_ascii(b"Audio context is already closed."),
-                ),
+                Exception::dom("InvalidStateError", "Audio context is already closed."),
             );
             return Ok(());
         }
@@ -573,10 +541,7 @@ impl AudioContext {
                     context.settle_pending_resume_promises(vm, |promise| {
                         promise.reject_with_exception(
                             vm,
-                            Exception::Dom(
-                                "InvalidStateError",
-                                Utf16String::from_ascii(b"Audio context closed before it could resume."),
-                            ),
+                            Exception::dom("InvalidStateError", "Audio context closed before it could resume."),
                         );
                     });
 
@@ -608,7 +573,7 @@ impl AudioContext {
         let playback_group = unsafe { web_audio_context_playback_group(self.context.global_event_target().as_ptr()) };
         let renderer = RealtimeAudioRenderer::new(
             Arc::clone(self.context.control_message_queue()),
-            self.context.destination_value().parent().node_id(),
+            self.context.destination_value().node_id(),
             self.context.sample_rate_value(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
             PlaybackGroupId::new(playback_group),

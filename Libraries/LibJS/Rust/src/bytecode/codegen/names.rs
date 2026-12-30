@@ -46,7 +46,6 @@ pub(super) enum NameClass {
     Undefined,
     NaN,
     Infinity,
-    Eval,
     Length,
 }
 
@@ -58,8 +57,6 @@ impl NameClass {
             Self::NaN
         } else if text == utf16!("Infinity") {
             Self::Infinity
-        } else if text == utf16!("eval") {
-            Self::Eval
         } else if text == utf16!("length") {
             Self::Length
         } else {
@@ -313,26 +310,6 @@ pub(super) struct NameTables {
     length_property_key: Option<u32>,
 }
 
-macro_rules! define_intern_methods {
-    ($name_method:ident, $text_method:ident, $index_type:ident, $table:ident, $slot_field:ident) => {
-        #[inline(always)]
-        pub(super) fn $name_method(&mut self, tree: &SyntaxTree<'_>, name: Name) -> $index_type {
-            let index = self.name_indices.slot_of(name).$slot_field;
-            if index != NO_INDEX {
-                return $index_type(index);
-            }
-            let hash = self.script_names.facts_of(tree, name).hash;
-            let index = self.$table.intern_name(tree, name, hash);
-            self.name_indices.slot_of(name).$slot_field = index;
-            $index_type(index)
-        }
-
-        pub(super) fn $text_method(&mut self, tree: &SyntaxTree<'_>, text: Utf16View<'_>) -> $index_type {
-            $index_type(self.$table.intern_text(tree, &mut self.script_names, text))
-        }
-    };
-}
-
 impl NameTables {
     pub(super) fn begin_compile(&mut self, script: &Arc<ScriptData>) {
         self.script_names.adopt(script);
@@ -346,30 +323,39 @@ impl NameTables {
         self.length_property_key = None;
     }
 
-    define_intern_methods!(
-        intern_identifier,
-        intern_identifier_text,
-        IdentifierTableIndex,
-        identifiers,
-        identifier
-    );
+    #[inline(always)]
+    pub(super) fn intern_identifier(&mut self, tree: &SyntaxTree<'_>, name: Name) -> IdentifierTableIndex {
+        let slot = self.name_indices.slot_of(name);
+        if slot.identifier == NO_INDEX {
+            let hash = self.script_names.facts_of(tree, name).hash;
+            slot.identifier = self.identifiers.intern_name(tree, name, hash);
+        }
+        IdentifierTableIndex(slot.identifier)
+    }
+
+    pub(super) fn intern_identifier_text(
+        &mut self,
+        tree: &SyntaxTree<'_>,
+        text: Utf16View<'_>,
+    ) -> IdentifierTableIndex {
+        IdentifierTableIndex(self.identifiers.intern_text(tree, &mut self.script_names, text))
+    }
+
     pub(super) fn intern_string_text(&mut self, tree: &SyntaxTree<'_>, text: Utf16View<'_>) -> StringTableIndex {
         StringTableIndex(self.strings.intern_text(tree, &mut self.script_names, text))
     }
 
     #[inline(always)]
     pub(super) fn intern_property_key(&mut self, tree: &SyntaxTree<'_>, name: Name) -> PropertyKeyTableIndex {
-        let index = self.name_indices.slot_of(name).property_key;
-        if index != NO_INDEX {
-            return PropertyKeyTableIndex(index);
+        let slot = self.name_indices.slot_of(name);
+        if slot.property_key == NO_INDEX {
+            let facts = self.script_names.facts_of(tree, name);
+            slot.property_key = self.property_keys.intern_name(tree, name, facts.hash);
+            if facts.class == NameClass::Length {
+                self.length_property_key = Some(slot.property_key);
+            }
         }
-        let facts = self.script_names.facts_of(tree, name);
-        let index = self.property_keys.intern_name(tree, name, facts.hash);
-        self.name_indices.slot_of(name).property_key = index;
-        if facts.class == NameClass::Length {
-            self.length_property_key = Some(index);
-        }
-        PropertyKeyTableIndex(index)
+        PropertyKeyTableIndex(slot.property_key)
     }
 
     pub(super) fn intern_property_key_text(
@@ -430,7 +416,7 @@ impl NameTables {
 
     /// How much of a block the table that only linking reads takes.
     pub(super) fn room_for_link_tables(&self) -> usize {
-        SliceBlock::room_for::<crate::runtime::property_key::NonSymbolPropertyKey>(self.property_keys.entries.len())
+        SliceBlock::room_for::<Utf16FlyString>(self.property_keys.entries.len())
     }
 
     /// Hands out the tables, as an executable keeps them: identifiers from `block`, property keys from `link_block`, and
@@ -442,7 +428,7 @@ impl NameTables {
         link_block: &mut SliceBlockBuilder,
     ) -> (
         BlockSlice<Utf16FlyString>,
-        BlockSlice<crate::runtime::property_key::NonSymbolPropertyKey>,
+        BlockSlice<Utf16FlyString>,
         Box<[Utf16FlyString]>,
     ) {
         let script_names = &mut self.script_names;
@@ -452,12 +438,7 @@ impl NameTables {
         };
         (
             block.slice(self.identifiers.entries.iter().map(&mut fly_string_of)),
-            link_block.slice(self.property_keys.entries.iter().map(|entry| {
-                crate::runtime::property_key::NonSymbolPropertyKey::new(
-                    crate::runtime::property_key::PropertyKey::from(fly_string_of(entry)),
-                )
-                .expect("property key table entries are never symbols")
-            })),
+            link_block.slice(self.property_keys.entries.iter().map(&mut fly_string_of)),
             self.strings.entries.iter().map(&mut fly_string_of).collect(),
         )
     }

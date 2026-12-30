@@ -10,7 +10,9 @@
 //! A procedure changes the records it runs on and records what it asks the host to do as `HostEffects`, in the order
 //! its steps ask for them, which the host performs once it has returned.
 
-use super::animation::{AnimationCell, AnimationHandle, AnimationKind, AnimationRecord, CssAnimationFlag};
+use super::animation::{
+    AnimationCell, AnimationHandle, AnimationKind, AnimationRecord, CssAnimationFlag, WaitsForUpdate,
+};
 use super::composite_order::{TreeOrder, composite_order};
 use super::effect::{EffectFlag, EffectHandle};
 use super::host_effects::{HostEffectKind, HostEffects, PlaybackEventType};
@@ -53,6 +55,9 @@ pub(crate) enum SynchronouslyNotify {
 pub(crate) enum Invalidate {
     No,
     Yes,
+    /// The effect produces the same style as before, but the animation may no longer run as the last rendering update
+    /// planned it.
+    PlanOnly,
 }
 
 /// https://www.w3.org/TR/web-animations-1/#playing-an-animation-section
@@ -530,6 +535,9 @@ impl Procedures<'_> {
             DidSeek::No => self.current_time_without_hold_time(),
             DidSeek::Yes => self.current_time(),
         });
+        // NB: The start time that a seek gives an animation is rounded, so the current time that follows from it may
+        //     miss the boundary that was sought by a bit, and the animation would go on.
+        let unconstrained_current_time = unconstrained_current_time.map(|time| self.snapped_to_finished_boundary(time));
 
         // 2. If all three of the following conditions are true,
         //    - the unconstrained current time is resolved, and
@@ -589,9 +597,26 @@ impl Procedures<'_> {
             self.animation.borrow_mut().disassociation_from_target_pending = true;
         }
 
-        if invalidate == Invalidate::Yes {
-            self.invalidate_effect();
+        match invalidate {
+            Invalidate::No => {}
+            Invalidate::Yes => self.invalidate_effect(),
+            Invalidate::PlanOnly => self.emit(HostEffectKind::InvalidateEffectPlan),
         }
+    }
+
+    /// `time`, or the current time at which the animation finishes, if that is less than half a microsecond away.
+    /// https://www.w3.org/TR/web-animations-1/#precision-of-time-values
+    fn snapped_to_finished_boundary(&self, time: TimeValue) -> TimeValue {
+        const TOLERANCE_IN_MILLISECONDS: f64 = 0.0005;
+        let boundary = if self.playback_rate() < 0.0 {
+            self.zero()
+        } else {
+            self.associated_effect_end()
+        };
+        let is_at_boundary = time.r#type == TimeValueType::Milliseconds
+            && boundary.r#type == TimeValueType::Milliseconds
+            && (time.value - boundary.value).abs() < TOLERANCE_IN_MILLISECONDS;
+        if is_at_boundary { boundary } else { time }
     }
 
     /// Step 2 of https://www.w3.org/TR/web-animations-1/#update-an-animations-finished-state
@@ -943,9 +968,13 @@ impl Procedures<'_> {
         // 7. If has finite timeline and auto-rewind is true:
         //    1. Set the flag auto align start time to true.
         //    2. Set the animation’s hold time to previous current time.
-        // AD-HOC: The flag is set when previous current time is unresolved, whatever auto-rewind is, and the hold time
-        //         is left as it is.
-        if has_finite_timeline && previous_current_time.is_none() {
+        if has_finite_timeline && auto_rewind == AutoRewind::Yes {
+            self.set_auto_align_start_time(true);
+            self.set_hold_time(previous_current_time);
+        }
+        // AD-HOC: An animation played without auto-rewind, as a CSS animation is, also gets an auto-aligned start
+        //         time where it has no current time yet, or it would never start on its finite timeline.
+        else if has_finite_timeline && previous_current_time.is_none() {
             self.set_auto_align_start_time(true);
         }
 
@@ -1030,20 +1059,19 @@ impl Procedures<'_> {
             return Ok(());
         }
 
-        // 3. Let seek time be a time value that is initially unresolved.
-        let mut seek_time = None;
-
-        // 4. Let has finite timeline be true if animation has an associated timeline that is not monotonically
+        // https://drafts.csswg.org/web-animations-2/#pausing-an-animation-section
+        // 3. Let has finite timeline be true if animation has an associated timeline that is not monotonically
         //    increasing.
         let has_finite_timeline = self.has_finite_timeline();
 
-        // 5. If the animation’s current time is unresolved, perform the steps according to the first matching
-        //    condition below:
-        if self.current_time().is_none() {
+        // 4. If the animation’s current time is unresolved and has finite timeline is false, perform the steps
+        //    according to the first matching condition below:
+        let current_time_is_unresolved = self.current_time().is_none();
+        if current_time_is_unresolved && !has_finite_timeline {
             // -> If animation’s playback rate is ≥ 0,
             if self.playback_rate() >= 0.0 {
-                // Set seek time to zero.
-                seek_time = Some(self.zero());
+                // Set hold time to zero.
+                self.set_hold_time(Some(self.zero()));
             }
             // -> Otherwise
             else {
@@ -1057,23 +1085,15 @@ impl Procedures<'_> {
                 }
 
                 // Otherwise,
-                //     Set seek time to animation’s associated effect end.
-                seek_time = Some(associated_effect_end);
+                //     Set hold time to animation’s associated effect end.
+                self.set_hold_time(Some(associated_effect_end));
             }
         }
 
-        // 6. If seek time is resolved,
-        if let Some(seek_time) = seek_time {
-            // If has finite timeline is true,
-            if has_finite_timeline {
-                // Set animation’s start time to seek time.
-                self.set_start_time(Some(seek_time));
-            }
-            // Otherwise,
-            else {
-                // Set animation’s hold time to seek time.
-                self.set_hold_time(Some(seek_time));
-            }
+        // 5. If has finite timeline is true, and the animation’s current time is unresolved
+        //    * Set the auto align start time flag to true.
+        if has_finite_timeline && current_time_is_unresolved {
+            self.set_auto_align_start_time(true);
         }
 
         // 7. Let has pending ready promise be a boolean flag that is initially false.
@@ -1190,7 +1210,8 @@ impl Procedures<'_> {
 
         // 3. Let animation’s pending playback rate be the additive inverse of its effective playback rate (i.e.
         //    -effective playback rate).
-        self.set_pending_playback_rate(Some(-self.playback().effective_playback_rate()));
+        // NB: Subtracting from zero keeps a playback rate of zero from becoming negative zero.
+        self.set_pending_playback_rate(Some(0.0 - self.playback().effective_playback_rate()));
 
         // 4. Run the steps to play an animation for animation with the auto-rewind flag set to true.
         //    If the steps to play an animation throw an exception, set animation’s pending playback rate to original
@@ -1249,6 +1270,27 @@ impl Procedures<'_> {
             .map(TimeValue::milliseconds)
     }
 
+    /// The progress that decides the values the effect of a CSS transition on an element produces, where it produces
+    /// any. Unresolved for any other animation.
+    fn output_progress_of_transition(&self) -> Option<f64> {
+        let animation = self.animation.borrow();
+        if !matches!(animation.kind(), AnimationKind::CssTransition(_)) {
+            return None;
+        }
+        let effect = animation.effect()?.borrow();
+        if effect.pseudo_element().is_some() {
+            return None;
+        }
+        let timing = effect.timing();
+        let resolved = timing::resolve_timing(
+            &timing,
+            self.current_time(),
+            Some(animation.playback()),
+            self.timeline.as_ref().map(|timeline| &timeline.sample),
+        );
+        timing::transformed_progress(&timing, &resolved, effect.timing_function().as_easing())
+    }
+
     /// Whether the animation is a CSS transition a compositor animation runs.
     fn is_compositor_driven_transition(&self) -> bool {
         let animation = self.animation.borrow();
@@ -1274,6 +1316,9 @@ impl Procedures<'_> {
             self.timeline_time()
                 .expect("an animation is ready only on an active timeline")
         });
+
+        // NB: The style may show an earlier time of an animation that is running, but not of one that holds its time.
+        let held_output_progress = self.hold_time().and_then(|_| self.output_progress_of_transition());
 
         // 3. Perform the steps corresponding to the first matching condition below, if any:
 
@@ -1336,8 +1381,12 @@ impl Procedures<'_> {
         // OPTIMIZATION: A new CSS transition can already have a provisional compositor descriptor anchored to its style
         //               change event time. Keep that descriptor so resolving this task does not restart its visual
         //               time.
+        // OPTIMIZATION: The style change that starts a CSS transition samples it, and its clock mostly starts running
+        //               from the time of that sample, so sampling the transition again would give the same style.
         let invalidate = if self.is_compositor_driven_transition() {
             Invalidate::No
+        } else if held_output_progress.is_some() && self.output_progress_of_transition() == held_output_progress {
+            Invalidate::PlanOnly
         } else {
             Invalidate::Yes
         };
@@ -1412,6 +1461,12 @@ impl Procedures<'_> {
             return;
         };
         if self.animation.borrow().normalized_attachment_interval == Some(interval) {
+            // NB: The timeline can move its named timeline ranges, and the keyframes attached to them, without moving
+            //     the attachment range.
+            let effect = self.animation.borrow().effect().cloned();
+            if effect.is_some_and(|effect| effect.borrow_mut().place_named_range_keyframes(self.timeline.as_ref())) {
+                self.invalidate_effect();
+            }
             return;
         }
         self.normalize_effect_timing();
@@ -1481,7 +1536,10 @@ impl Procedures<'_> {
             self.set_start_time(Some(end_offset));
         }
 
-        // 8. Clear hold time.
+        // 8. Apply any pending playback rate on animation.
+        self.apply_any_pending_playback_rate();
+
+        // 9. Clear hold time.
         self.set_hold_time(None);
     }
 
@@ -1540,10 +1598,17 @@ impl Procedures<'_> {
             }
         }
 
-        // NB: Act on the pending play or pause task.
-        self.run_pending_play_task_if_ready();
+        // NB: Act on the pending play or pause task, unless the update that would have created the animation is this one,
+        //     whose style update comes after this.
+        let waits = matches!(
+            self.animation.borrow().waits_for_update,
+            WaitsForUpdate::EndOfNext | WaitsForUpdate::EndOfNextOnly
+        );
+        if !waits {
+            self.run_pending_play_task_if_ready();
+        }
 
-        if self.playback().has_pending_pause_task && self.is_ready_to_run_pending_pause_task() {
+        if !waits && self.playback().has_pending_pause_task && self.is_ready_to_run_pending_pause_task() {
             self.set_has_pending_pause_task(false);
             self.run_pending_pause_task();
         }
@@ -1676,6 +1741,11 @@ impl Procedures<'_> {
                 AnimationPlayState::Finished | AnimationPlayState::Running
             ) {
                 // 1. Schedule a pending play task
+                // AD-HOC: As the play procedure does, an animation that had no pending task waits on a new ready
+                //         promise for it. This matches other engines.
+                if !self.pending() {
+                    self.emit(HostEffectKind::ReplaceReadyPromise);
+                }
                 self.set_has_pending_play_task(true);
             }
 
@@ -1718,6 +1788,25 @@ impl Procedures<'_> {
                 self.set_start_time(None);
             }
             self.set_hold_time(None);
+        }
+
+        // AD-HOC: A pause on a finite timeline with no current time leaves both times unresolved for an auto-aligned
+        //         start time. A timeline that is not finite never aligns one, so the pending pause takes the seek time
+        //         that pausing on it would have given.
+        if !to_finite_timeline
+            && self.playback().has_pending_pause_task
+            && self.start_time().is_none()
+            && self.hold_time().is_none()
+        {
+            self.set_auto_align_start_time(false);
+            if self.playback_rate() >= 0.0 {
+                self.set_hold_time(Some(self.zero()));
+            } else {
+                let associated_effect_end = self.associated_effect_end();
+                if associated_effect_end.value != f64::INFINITY {
+                    self.set_hold_time(Some(associated_effect_end));
+                }
+            }
         }
 
         // 11. Run the procedure to update an animation’s finished state for animation with the did seek flag set to
@@ -1851,16 +1940,21 @@ impl Procedures<'_> {
     /// AD-HOC: The target's animation list is our own cache of the animations whose effect targets it, which an
     ///         animation that produces nothing leaves until it is revived.
     pub(crate) fn disassociate_from_target_if_inert(&mut self) {
+        if let Some(effect) = self.leave_target_if_inert() {
+            // NB: The target's animated style keeps the effect's values until they are recomputed without it.
+            self.emit(HostEffectKind::RecomputeEffectStyle { effect });
+        }
+    }
+
+    /// Disassociates the animation from the target of its associated effect where it is inert, answering the effect,
+    /// whose values the target's animated style may still have.
+    pub(crate) fn leave_target_if_inert(&mut self) -> Option<EffectHandle> {
         self.animation.borrow_mut().disassociation_from_target_pending = false;
         // NB: Script may have revived the animation since the disassociation was scheduled.
-        let Some(effect) = self.animation.borrow().effect().cloned() else {
-            return;
-        };
-        let Some(element) = effect.borrow().target_element() else {
-            return;
-        };
+        let effect = self.animation.borrow().effect().cloned()?;
+        let element = effect.borrow().target_element()?;
         if self.pending() || self.is_relevant() {
-            return;
+            return None;
         }
         self.emit(HostEffectKind::DisassociateFromTarget {
             element,
@@ -1868,8 +1962,7 @@ impl Procedures<'_> {
         });
         let play_state = self.play_state();
         self.animation.borrow_mut().play_state_when_disassociated_from_target = Some(play_state);
-        // NB: The target's animated style keeps the effect's values until they are recomputed without it.
-        self.emit(HostEffectKind::RecomputeEffectStyle { effect });
+        Some(effect)
     }
 
     /// https://www.w3.org/TR/web-animations-1/#animation-replace-state
@@ -2006,6 +2099,7 @@ impl Procedures<'_> {
         procedure(self)?;
         if self.play_state() != previous_play_state {
             self.note_script_play_state_override();
+            self.animation.borrow_mut().note_revived_by_script();
         }
         Ok(())
     }
@@ -2021,6 +2115,7 @@ impl Procedures<'_> {
     pub(crate) fn pause(&mut self) -> Result<(), AnimationError> {
         self.pause_an_animation()?;
         self.note_script_play_state_override();
+        self.animation.borrow_mut().note_revived_by_script();
         Ok(())
     }
 
@@ -2055,7 +2150,14 @@ impl Procedures<'_> {
     /// Plays a CSS animation as its animation-play-state asks.
     /// https://drafts.csswg.org/css-animations-1/#animation-play-state
     pub(crate) fn play_from_css(&mut self) -> Result<(), AnimationError> {
-        self.play_an_animation(AutoRewind::Yes, Invalidate::Yes)
+        // The animation is played with the auto-rewind flag set to false.
+        // AD-HOC: The first play of a CSS animation, before it has a current time, rewinds it so that it starts at all.
+        let auto_rewind = if self.current_time().is_none() {
+            AutoRewind::Yes
+        } else {
+            AutoRewind::No
+        };
+        self.play_an_animation(auto_rewind, Invalidate::Yes)
     }
 
     /// Pauses a CSS animation as its animation-play-state asks.
@@ -2228,6 +2330,7 @@ mod tests {
             },
             duration: None,
             attachment_interval: None,
+            view_metrics: None,
             is_progress_based: false,
         }
     }
@@ -2407,6 +2510,7 @@ mod tests {
         effect.borrow_mut().set_target_element(Some(target));
         let keyframe = |key| ProcessedKeyframe {
             key,
+            named_range_offset: None,
             composite: CompositeOperationOrAuto::Auto,
             easing: None,
             declarations: properties

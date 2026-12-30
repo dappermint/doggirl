@@ -19,7 +19,7 @@
 #include <AK/Utf16String.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
-#include <LibHTTP/Cookie/Cookie.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibHTTP/Forward.h>
 #include <LibRequests/Forward.h>
 #include <LibRequests/Request.h>
@@ -28,10 +28,12 @@
 #include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebView/DownloadRequestContext.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/NavigationParams.h>
 #include <LibWebView/OngoingNavigation.h>
+#include <LibWebView/PageCoverHold.h>
 #include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/WebContentPage.h>
@@ -74,9 +76,11 @@ public:
     using PopulationCompletionSteps = Function<void(RefPtr<WebContentPage>)>;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
-    [[nodiscard]] bool attempt_to_populate_the_history_entrys_document(CanonicalSessionHistoryEntry&, CanonicalNavigable&, WebContentPage& population_page, Optional<WebContentPage::SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, StartedInBrowserUI, PopulationCompletionSteps);
+    [[nodiscard]] bool attempt_to_populate_the_history_entrys_document(CanonicalSessionHistoryEntry&, CanonicalNavigable&, WebContentPage& population_page, WebContentPage::NavigationInitiator const&, AllowPOST, MayReadLocalFile, PopulationCompletionSteps);
     void choose_page_to_populate(WebContentPage&);
     RefPtr<NavigationParamsCreation> const& navigation_params_creation() const { return m_navigation_params_creation; }
+    // The URL that a server was asked for, if the navigation has too little of the response yet to go on.
+    Optional<URL::URL const&> url_awaited_from_server() const;
     RefPtr<WebContentPage> const& page_to_populate() const { return m_page_to_populate; }
     RefPtr<CanonicalDocument> take_populated_document();
     CanonicalDocument const* populated_document() const { return m_populated_document; }
@@ -86,18 +90,22 @@ public:
     void cancel();
     // The origin of the document that started the navigation, if any.
     Optional<URL::Origin> const& source_origin() const { return m_source_origin; }
+    // The origin of the document that created the history entry, which stays the same however often the entry is
+    // populated, and the origin that content scripts match in place of an opaque one.
+    Optional<URL::Origin> const& creator_origin() const { return m_creator_origin; }
+    String const& creator_content_script_precursor() const { return m_creator_content_script_precursor; }
 
     // Building the response's descriptor left the end of its WebDriver BiDi events, in the context given, to the
     // process that takes the result. The loader reports that end as a fetch error if it lets go of the response first.
     void did_finish_navigation_params_creation(NavigationPopulationResult, Optional<String> webdriver_bidi_context);
     // Takes the response body of a navigation the UI process fetched through the client's request, which hold the body
     // until a host adopts it. The client stays connected while the loader holds the body.
-    [[nodiscard]] bool acquire_response_body_fetched_through(RefPtr<PartitionedRequestServerClient>, RefPtr<Requests::Request>, HTTP::Cookie::SameSiteContext);
+    [[nodiscard]] bool acquire_response_body_fetched_through(RefPtr<PartitionedRequestServerClient>, RefPtr<Requests::Request>, RefPtr<Web::Fetch::Infrastructure::Request const> navigation_request);
     // The lease of the response body that RequestServer holds, which a download takes over, and the client holding it.
     struct ResponseBodyForDownload {
         Requests::RequestTransferLeaseKey transfer_lease;
         int owner_client_id { -1 };
-        HTTP::Cookie::SameSiteContext same_site_context;
+        DownloadRequestContext request_context;
     };
     Optional<ResponseBodyForDownload> response_body_for_a_download() const;
     WeakPtr<Requests::Request> response_body_request() const { return m_response_body_request; }
@@ -123,6 +131,7 @@ public:
     Web::HTML::HistoryEntryUpdates const& history_entry_updates() const { return result().history_entry_updates; }
     // The URL that the response came from after redirects, once it has one.
     Optional<URL::URL> response_url() const { return m_result.has_value() ? m_result->history_entry_updates.url : Optional<URL::URL> {}; }
+    bool was_redirected() const;
     Web::HTML::NavigationPopulation take_population();
     // A host that refused the population before adopting its response body leaves the response's end to the loader.
     void did_refuse_handoff_before_adopting_response_body();
@@ -136,6 +145,7 @@ private:
     };
     Variant<Web::HTML::NavigationResponseHandling, ResponseBodyBytesToRead> document_loading_result(Optional<ReadonlyBytes> resource_header) const;
     void load_document();
+    void set_is_waiting_for_response_body(bool);
     void populate_document(Web::HTML::NavigationDocumentContent, IsNavigationFailure);
     void end_population_before_deciding_response_handling();
     void did_decide_response_handling(Web::HTML::NavigationResponseHandling, Requests::RequestTimingInfo const* = nullptr);
@@ -145,7 +155,7 @@ private:
     void did_designate_response_body_adopter(bool designated);
     Web::HTML::NavigationResponseBodyHandle* response_body_handle();
     void release_response_body();
-    void finish_response_without_body(Requests::RequestTimingInfo const*);
+    void finish_response_without_body(Requests::RequestTimingInfo const*, Optional<StringView> error = {});
     void report_webdriver_bidi_response_end(Optional<StringView> error, Requests::RequestTimingInfo const* = nullptr);
     bool navigation_response_is_current() const;
     void process_navigation_response();
@@ -170,10 +180,11 @@ private:
     RefPtr<PartitionedRequestServerClient> m_response_body_client;
     RefPtr<RequestServerInstance> m_response_body_request_server;
     Optional<Requests::RequestTransferLeaseKey> m_response_body_transfer_lease;
-    HTTP::Cookie::SameSiteContext m_same_site_context;
+    RefPtr<Web::Fetch::Infrastructure::Request const> m_navigation_request;
     // The top-level site of the document the response creates.
     Optional<Utf16String> m_top_level_site;
     bool m_response_body_was_handed_off { false };
+    bool m_is_waiting_for_response_body { false };
     Function<void(bool)> m_completion_steps;
     Function<void(bool)> m_steps_after_adopter_designation;
     RefPtr<NavigationParamsCreation> m_navigation_params_creation;
@@ -183,11 +194,16 @@ private:
     OngoingNavigation m_expected_ongoing_navigation;
     RefPtr<CanonicalSessionHistoryEntry> m_entry;
     RefPtr<WebContentPage> m_population_page;
-    RefPtr<WebContentPage> m_source_page;
+    // Whether the Hub found the source document's activation that the source snapshot claims.
+    bool m_source_snapshot_has_transient_activation { false };
+    Optional<Web::PageId> m_source_page_id;
     Optional<URL::Origin> m_source_origin;
+    Optional<URL::Origin> m_creator_origin;
+    String m_creator_content_script_precursor;
     RefPtr<CanonicalDocumentState> m_document_state;
     RefPtr<CanonicalDocument> m_populated_document;
     RefPtr<WebContentPage> m_page_to_populate;
+    RefPtr<PageCoverHold> m_page_cover_hold;
 };
 
 // Reports a violation of a navigation response's policy in the process hosting the navigable's active document.

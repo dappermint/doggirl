@@ -7,26 +7,27 @@
 //! The members of Node that are implemented in Rust, https://dom.spec.whatwg.org/#interface-node
 
 use ak::Utf16String;
-use libweb_rust::dom::bindings::{self as dom_bindings, CloneNodeError, HookException, NodesOrStringsMethod, TreeLink};
-use libweb_rust::dom::node::NodeCell;
-
-use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{
-    DomNode, NodeOrDOMString, check_validity, dom_exception, hook_exception, insert_nodes_or_strings,
-    validity_exception,
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, ChildCollection, CloneNodeError, HookException, NodesOrStringsMethod, TreeLink,
 };
+
+use crate::bindings::Exception;
+use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::UsvString;
+use crate::bindings::dom_node::{
+    DomNode, NodeOrDOMString, check_validity, hook_exception, insert_nodes_or_strings, validity_exception,
+};
+use crate::bindings::interface::Ref;
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::document_or_shadow_root::{NodeObject, node_object};
-use crate::dom::element::relevant_global_object_of_node_document;
+use crate::dom::document_or_shadow_root::child_collection;
+use crate::dom::node_list::NodeList;
 use crate::html::html_insertion::{
     FragmentParserMode, InsertionOptions, filter_and_pre_insert_html, filter_and_replace_with_html,
-    parent_for_html_insertion,
+    get_trusted_type_compliant_input_for_unsafe_sink, parent_for_html_insertion,
 };
 use crate::html::sanitizer::SetHTMLOptions;
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
 use crate::trusted_types::trusted_html_parser_options::SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions;
-use crate::trusted_types::trusted_type_policy::{DocumentType, get_trusted_type_compliant_input};
 
 /// https://dom.spec.whatwg.org/#dom-node-nodetype
 #[inline(always)]
@@ -40,18 +41,16 @@ pub(crate) fn is_connected(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     Ok(dom_bindings::is_connected(cx, this.cell()))
 }
 
-/// The node that the cell is, which the DOM keeps alive for as long as it keeps `this` alive.
+/// The node, as the bindings hold it.
 #[inline(always)]
-pub(crate) fn node_of(cell: &NodeCell) -> DomNode {
-    // SAFETY: The entry points of libweb_rust return live nodes.
-    unsafe { DomNode::from_cell(cell) }
+pub(crate) fn node_of(node: impl Into<DomNode>) -> DomNode {
+    node.into()
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-ownerdocument
 #[inline(always)]
 pub(crate) fn owner_document(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::owner_document(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::owner_document(cx, this.cell()).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-getrootnode
@@ -61,10 +60,7 @@ pub(crate) fn get_root_node(
     cx: &BrandedCallContext<'_>,
     options: GetRootNodeOptions,
 ) -> WebIdlResult<DomNode> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(node_of(unsafe {
-        dom_bindings::get_root_node(cx, this.cell(), options.composed)
-    }))
+    Ok(node_of(dom_bindings::get_root_node(cx, this.cell(), options.composed)))
 }
 
 /// https://dom.spec.whatwg.org/#dictdef-getrootnodeoptions
@@ -79,10 +75,10 @@ pub(crate) fn parent_node(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdl
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-childnodes
-pub(crate) fn child_nodes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn child_nodes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<NodeList>> {
     // The childNodes getter steps are to return a NodeList rooted at this matching only children.
-    // NB: A node keeps the NodeList it returns in its C++ rare data, and so returns the same one each time.
-    Ok(node_object(this, cx, NodeObject::ChildNodes).expect("a node keeps its child nodes list"))
+    // NB: A node keeps the NodeList it returns in its rare data, and so returns the same one each time.
+    Ok(child_collection(this, cx, ChildCollection::ChildNodes))
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-firstchild
@@ -111,15 +107,13 @@ pub(crate) fn next_sibling(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 
 #[inline(always)]
 pub(crate) fn tree_link(this: &DomNode, cx: &BrandedCallContext<'_>, link: TreeLink) -> Option<DomNode> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    unsafe { dom_bindings::tree_link(cx, this.cell(), link) }.map(node_of)
+    dom_bindings::tree_link(cx, this.cell(), link).map(node_of)
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-parentelement
 #[inline(always)]
 pub(crate) fn parent_element(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::parent_element(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::parent_element(cx, this.cell()).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-haschildnodes
@@ -176,15 +170,13 @@ pub(crate) fn contains(this: &DomNode, cx: &BrandedCallContext<'_>, other: Optio
 /// https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild
 #[inline(always)]
 pub(crate) fn first_element_child(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::first_element_child(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::first_element_child(cx, this.cell()).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-parentnode-lastelementchild
 #[inline(always)]
 pub(crate) fn last_element_child(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::last_element_child(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::last_element_child(cx, this.cell()).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-parentnode-childelementcount
@@ -200,22 +192,19 @@ pub(crate) fn get_element_by_id(
     cx: &BrandedCallContext<'_>,
     element_id: Utf16String,
 ) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::get_element_by_id(cx, this.cell(), &element_id) }.map(node_of))
+    Ok(dom_bindings::get_element_by_id(cx, this.cell(), &element_id).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-previouselementsibling
 #[inline(always)]
 pub(crate) fn previous_element_sibling(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::previous_element_sibling(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::previous_element_sibling(cx, this.cell()).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-nextelementsibling
 #[inline(always)]
 pub(crate) fn next_element_sibling(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::next_element_sibling(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::next_element_sibling(cx, this.cell()).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-nodename
@@ -280,7 +269,7 @@ pub(crate) fn clone_node(this: &DomNode, cx: &BrandedCallContext<'_>, subtree: b
     // SAFETY: The node is live, the slot holds no exception, and the bindings run on the main thread.
     match unsafe { dom_bindings::clone_node(cx, this.cell(), subtree, &mut exception) } {
         Ok(copy) => Ok(node_of(copy)),
-        Err(CloneNodeError::IsAShadowRoot) => Err(dom_exception("NotSupportedError", "Cannot clone shadow root")),
+        Err(CloneNodeError::IsAShadowRoot) => Err(Exception::dom("NotSupportedError", "Cannot clone shadow root")),
         Err(CloneNodeError::Append(validity)) => Err(validity_exception(validity)),
         Err(CloneNodeError::Threw) => Err(hook_exception(cx.vm(), &mut exception)),
     }
@@ -363,7 +352,7 @@ pub(crate) fn replace_child(
 pub(crate) fn remove_child(this: &DomNode, cx: &BrandedCallContext<'_>, child: DomNode) -> WebIdlResult<DomNode> {
     // The removeChild(child) method steps are to return the result of pre-removing child from this.
     if !dom_bindings::pre_remove(cx, this.cell(), child.cell()) {
-        return Err(dom_exception("NotFoundError", "Child does not belong to this node"));
+        return Err(Exception::dom("NotFoundError", "Child does not belong to this node"));
     }
     Ok(child)
 }
@@ -530,15 +519,8 @@ pub(crate) fn before_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Node beforeHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Node beforeHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Node beforeHTMLUnsafe")?;
 
     // 2. Let parent be the parent for HTML insertion given this.
     // 3. If parent is null, then return.
@@ -566,15 +548,8 @@ pub(crate) fn after_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Node afterHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Node afterHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Node afterHTMLUnsafe")?;
 
     // 2. Let parent be the parent for HTML insertion given this.
     // 3. If parent is null, then return.
@@ -602,15 +577,8 @@ pub(crate) fn replace_with_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Node replaceWithHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Node replaceWithHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Node replaceWithHTMLUnsafe")?;
 
     // 2. Let parent be the parent for HTML insertion given this.
     // 3. If parent is null, then return.

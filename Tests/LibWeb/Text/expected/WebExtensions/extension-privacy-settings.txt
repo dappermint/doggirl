@@ -1,8 +1,10 @@
 at first: 3 speculative requests
+first, get incognito: resolves {"value":true,"levelOfControl":"not_controllable"}
 first, set false: resolves true
 first, changes: {"value":false,"levelOfControl":"controlled_by_this_extension"}
 first, get: resolves {"value":false,"levelOfControl":"controlled_by_this_extension"}
 second, get: resolves {"value":false,"levelOfControl":"controllable_by_this_extension"}
+first, get incognito: resolves {"value":false,"levelOfControl":"not_controllable"}
 off: 0 speculative requests
 second, set true: resolves true
 first, changes: {"value":true,"levelOfControl":"controlled_by_other_extensions"}
@@ -13,6 +15,15 @@ second unloaded: ""
 first, changes: {"value":false,"levelOfControl":"controlled_by_this_extension"}
 first, get: resolves {"value":false,"levelOfControl":"controlled_by_this_extension"}
 off again: 0 speculative requests
+first, get without details: throws Incorrect argument types for types.Setting.get.
+first, get bad incognito: throws incognito is not a boolean
+first, set misspelled scope: throws Type error for parameter details (Unexpected property "scopes") for types.Setting.set.
+first, set without value: throws The value property is required
+first, clear bad scope: throws scope is not a string
+first, clear extra argument: throws Incorrect argument types for types.Setting.clear.
+first, clear without details: throws Incorrect argument types for types.Setting.clear.
+first, get: resolves {"value":false,"levelOfControl":"controlled_by_this_extension"}
+first, changes: none
 first, set private scope: rejects The browser does not support the incognito_persistent settings scope
 first, set number: rejects The value is not a boolean
 first, webRTC default: resolves true

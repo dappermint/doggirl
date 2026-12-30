@@ -1,6 +1,19 @@
 {
+  "-libweb-html-document": {
+    "argument": ""
+  },
+  "-libweb-list-box": {
+    "argument": "",
+    "style-engine-state": true
+  },
+  "-webkit-any-link": {
+    "legacy-alias-for": "any-link"
+  },
   "-webkit-autofill": {
     "legacy-alias-for": "autofill"
+  },
+  "-webkit-full-screen": {
+    "legacy-alias-for": "fullscreen"
   },
   "active": {
     "argument": "",
@@ -76,6 +89,9 @@
   "has": {
     "argument": "<relative-selector-list>"
   },
+  "has-text": {
+    "argument": "<string>"
+  },
   "heading": {
     "argument": "<level>#?"
   },
@@ -85,6 +101,9 @@
   },
   "host": {
     "argument": "<compound-selector>?"
+  },
+  "host-context": {
+    "argument": "<compound-selector>"
   },
   "hover": {
     "argument": "",

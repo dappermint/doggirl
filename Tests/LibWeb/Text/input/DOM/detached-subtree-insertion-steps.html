@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    test(() => {
+        const parent = document.createElement("section");
+        const branch = document.createElement("div");
+        branch.innerHTML = "<p>A <b>plain</b> branch</p>";
+        const text = branch.querySelector("b").firstChild;
+        parent.innerHTML = "<b></b><div></div><div></div>";
+        const last = parent.lastChild;
+        const children = parent.children;
+        println("Before insertion " + children.length + " " + last.matches(":nth-child(3):nth-of-type(2)"));
+        parent.insertBefore(branch, last);
+        println("After insertion " + children.length + " " + last.matches(":nth-child(4):nth-of-type(3)"));
+        println("Text root after plain insertion " + (text.getRootNode() === parent));
+
+        const input = document.createElement("input");
+        const holder = document.createElement("div");
+        const shadow = holder.attachShadow({ mode: "open" });
+        shadow.innerHTML = "<span>Shadow</span>";
+        const shadowText = shadow.firstChild.firstChild;
+        branch.append(input, holder);
+
+        const form = document.createElement("form");
+        form.appendChild(branch);
+        println("Form owner " + (input.form === form));
+        println("Text root in form " + (text.getRootNode() === form));
+        println("Shadow root in form " + (shadowText.getRootNode() === shadow));
+        println("Composed root in form " + (shadowText.getRootNode({ composed: true }) === form));
+
+        const host = document.createElement("div");
+        host.attachShadow({ mode: "open" }).innerHTML = "<slot></slot>";
+        host.appendChild(branch);
+        println("Form owner cleared " + (input.form === null));
+        println("Assigned slot " + (branch.assignedSlot === host.shadowRoot.firstChild));
+        println("Text root in host " + (text.getRootNode() === host));
+        println("Composed root in host " + (shadowText.getRootNode({ composed: true }) === host));
+
+        const section = document.createElement("section");
+        section.innerHTML = "<p>Plain <b>text</b></p><div><span>Light</span></div><i>After</i>";
+        const shadowHost = section.children[1];
+        const root = shadowHost.attachShadow({ mode: "open" });
+        root.innerHTML = "<em>Shadow</em>";
+        document.body.append(section);
+        const inner = root.firstChild.firstChild;
+        println("Shadow connected " + (inner.isConnected && inner.getRootNode() === root && inner.getRootNode({ composed: true }) === document));
+        println("Light child connected " + (shadowHost.firstChild.isConnected && shadowHost.firstChild.getRootNode() === document));
+        println("Following sibling connected " + (section.lastChild.isConnected && section.lastChild.getRootNode() === document));
+
+        const subtree = document.createElement("section");
+        subtree.innerHTML = "<p>A plain prefix</p><div inert><span><button>Inside</button></span></div><button>Outside</button>";
+        document.body.append(subtree);
+        const inside = subtree.querySelector("button");
+        inside.focus();
+        println("Descendant of inert element rejected focus " + (document.activeElement !== inside));
+        subtree.lastChild.focus();
+        println("Plain sibling accepted focus " + (document.activeElement === subtree.lastChild));
+
+        const editor = document.createElement("div");
+        editor.contentEditable = "true";
+        document.body.append(editor);
+        const paragraph = document.createElement("p");
+        paragraph.innerHTML = "Text <b>in an editor</b>";
+        editor.append(paragraph);
+        println("Descendant inherited editability " + paragraph.lastChild.isContentEditable);
+    });
+</script>

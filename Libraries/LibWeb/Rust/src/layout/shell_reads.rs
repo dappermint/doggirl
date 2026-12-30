@@ -17,7 +17,7 @@
 use super::node_data::{CompositorAnimationFrameKind, FfiNodeLink, NodeSlotId};
 use super::row_reads::{RowIdentities, RowSnapshot};
 use crate::css::style::tree::StyleNodeID;
-use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
+use crate::painting::paint_read::{PaintRead, PaintSource};
 use crate::render_state::{BegunRead, DocumentHost, RenderWait};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -120,8 +120,7 @@ pub extern "C" fn layout_row_is_atomic_inline(host: &DocumentHost, id: NodeSlotI
     rows(host, node_read()).is_atomic_inline(id)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_is_fragmented_inline(host: &DocumentHost, id: NodeSlotId) -> bool {
+pub(crate) fn row_is_fragmented_inline(host: &DocumentHost, id: NodeSlotId) -> bool {
     rows(host, node_read()).is_fragmented_inline(id)
 }
 
@@ -164,95 +163,6 @@ pub extern "C" fn layout_row_bound_shell(host: &DocumentHost, read: &BegunRead, 
         return std::ptr::null_mut();
     };
     bound_shell(host, read, |identities| identities.bound_row(style_node))
-}
-
-/// The live row slot bound to `style_node`, or [`NodeSlotId::INVALID`], without making a C++ shell.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_bound_slot_id(host: &DocumentHost, read: &BegunRead, style_node: u32) -> NodeSlotId {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return NodeSlotId::INVALID;
-    };
-    identities(host, read)
-        .bound_row(style_node)
-        .unwrap_or(NodeSlotId::INVALID)
-}
-
-/// The layout node of the row bound to `style_node` (and `generated_for`, or 0 for the node itself) for swapping in
-/// `style_record`. Where `skip_if_render_installed` holds, no shell exists yet for the row, and the render side
-/// already installed `style_record` in the row, returns null without making a shell.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_bound_shell_for_style_swap(
-    host: &DocumentHost,
-    read: &BegunRead,
-    style_node: u32,
-    generated_for: u8,
-    style_record: u64,
-    skip_if_render_installed: bool,
-) -> *mut c_void {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return std::ptr::null_mut();
-    };
-    let facts = {
-        let identities = identities(host, read);
-        let row = if generated_for == 0 {
-            identities.bound_row(style_node)
-        } else {
-            identities.bound_pseudo_element_row(style_node, generated_for)
-        };
-        row.and_then(|id| identities.shell_facts(id))
-    };
-    let Some(facts) = facts else {
-        return std::ptr::null_mut();
-    };
-    if let Some(shell) = host.host_tables().existing_shell(facts.id) {
-        return shell;
-    }
-    if skip_if_render_installed
-        && style_record != 0
-        && host.render_state_installed_box_record(facts.id) == Some(style_record)
-    {
-        return std::ptr::null_mut();
-    }
-    host.host_tables().shell_of(facts)
-}
-
-/// The row the element or text node with `style_node` is bound to, or the invalid slot if the node has no row. It makes
-/// no layout node.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_bound_to_style_node(host: &DocumentHost, read: &BegunRead, style_node: u32) -> NodeSlotId {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return NodeSlotId::INVALID;
-    };
-    let identities = identities(host, read);
-    identities
-        .bound_row(style_node)
-        .filter(|&id| identities.shell_facts(id).is_some())
-        .unwrap_or(NodeSlotId::INVALID)
-}
-
-/// The content size of the committed box of the row the element with `style_node` is bound to, or none where the
-/// element has no row or its row no committed box. It makes no layout node, so a host callback a layout round makes
-/// on the render owner may ask it.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_bound_committed_content_size(
-    host: &DocumentHost,
-    read: &BegunRead,
-    style_node: u32,
-    size: &mut crate::layout::FfiCssPixelSize,
-) -> bool {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return false;
-    };
-    let Some(row) = identities(host, read).bound_row(style_node) else {
-        return false;
-    };
-    host.read_rows(read, false, |rows| {
-        if !rows.paintable_row_is_populated(row) {
-            return false;
-        }
-        *size = crate::painting::paintable_geometry::committed_content_size(rows, row);
-        true
-    })
 }
 
 /// The layout node of the row the pseudo-element of kind `generated_for` on the element with `style_node` is bound to,

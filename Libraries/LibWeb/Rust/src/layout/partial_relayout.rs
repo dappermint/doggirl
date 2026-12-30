@@ -4,12 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::layout::LayoutNodeArena;
+use crate::css::css_enums::{continue_value, display_inside, flex_direction, flex_wrap, overflow, writing_mode};
+use crate::css::css_pixels::CssPixels;
 use crate::layout::abspos_inputs::AbsposLayoutInputs;
+use crate::layout::box_alignment::SelfKeyword;
 use crate::layout::formatting_context::{FormattingContextType, formatting_context_type_created_by_node_data};
+use crate::layout::fragment_tree::{ItemSizing, SizeHeld};
 use crate::layout::layout_node_arena::{AncestorIntrinsicSizes, AncestorInvalidation};
-use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
+use crate::layout::node_data::{AncestorFact, NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
+use crate::layout::sizing_context::is_plain_auto;
+use crate::layout::{ComputedValuesView, LayoutNodeArena};
 use crate::painting::paint_read::PaintRead;
 
 /// The boxes registered as roots of a partial relayout since a layout last took them, in the order they were
@@ -137,14 +142,11 @@ impl LayoutNodeArena {
             return node_facts::has_flag(data, NodeFlag::HasCommittedFragmentLink);
         }
 
+        if node_facts::has_flag(data, NodeFlag::Anonymous) || node_facts::has_flag(data, NodeFlag::IsDocumentElement) {
+            return false;
+        }
         if !style_is_absolutely_positioned {
-            return false;
-        }
-        if node_facts::has_flag(data, NodeFlag::Anonymous) {
-            return false;
-        }
-        if node_facts::has_flag(data, NodeFlag::IsDocumentElement) {
-            return false;
+            return style.is_some_and(|style| self.can_reuse_in_flow_geometry(node, style));
         }
         if self.saved_abspos_layout_inputs(node).is_none() {
             return false;
@@ -181,6 +183,7 @@ impl LayoutNodeArena {
                 style,
                 node_facts::node_is_flex_or_grid_container(parent_style),
                 || parent_style.map(|style| style.writing_mode()),
+                || self.uses_math_layout(node),
             ),
             Some(
                 FormattingContextType::Block
@@ -189,6 +192,197 @@ impl LayoutNodeArena {
                     | FormattingContextType::Svg
             )
         )
+    }
+
+    fn can_reuse_in_flow_geometry(&self, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
+        let data = self.data(node);
+        if data.kind.get() != NodeKind::BlockContainer
+            || !node_facts::has_flag(data, NodeFlag::HasCommittedFragmentLink)
+            || !(style.width().is_length() || style.width().is_percentage())
+            || !style.height().is_length()
+            || !matches!(style.overflow_x(), overflow::HIDDEN | overflow::VISIBLE)
+            || style.overflow_y() != style.overflow_x()
+            || !style.display().is_block_outside()
+            || !matches!(style.display().inside, display_inside::FLOW | display_inside::FLOW_ROOT)
+            || style.is_floating()
+            || node_facts::has_flag(data, NodeFlag::IsBody)
+            || node_facts::has_flag(data, NodeFlag::IsReplacedElement)
+            || node_facts::has_flag(data, NodeFlag::UsesButtonLayout)
+            || node_facts::has_flag(data, NodeFlag::NeedsOwnGeometryUpdate)
+            || node_facts::has_ancestor_fact(data, AncestorFact::InsideMulticolContainer)
+            || node_facts::node_lays_out_in_columns(data, style)
+            || style.box_values().aspect_ratio.has_preferred_ratio
+            || style.continue_() != continue_value::AUTO
+            || style.writing_mode() != writing_mode::HORIZONTAL_TB
+        {
+            return false;
+        }
+
+        if !(is_plain_auto(style.min_width()) || style.min_width().is_length())
+            || !(is_plain_auto(style.min_height()) || style.min_height().is_length())
+            || !(style.max_width().is_none() || style.max_width().is_length())
+            || !(style.max_height().is_none() || style.max_height().is_length())
+        {
+            return false;
+        }
+        if node_facts::has_flag(data, NodeFlag::IsFlexItem)
+            && (style.flex_basis_is_content() || !(is_plain_auto(style.flex_basis()) || style.flex_basis().is_length()))
+        {
+            return false;
+        }
+
+        let visible = style.overflow_x() == overflow::VISIBLE;
+        if visible
+            && !style.own_style_establishes_block_formatting_context()
+            && !node_facts::has_flag(data, NodeFlag::IsFlexItem)
+            && !node_facts::has_flag(data, NodeFlag::IsGridItem)
+        {
+            return false;
+        }
+        if (visible || style.width().is_percentage()) && !self.item_size_is_independent_of_contents(node, style) {
+            return false;
+        }
+        if style.width().is_percentage()
+            && !node_facts::has_flag(data, NodeFlag::IsGridItem)
+            && !self.percentage_width_has_independent_basis(data.parent.get())
+        {
+            return false;
+        }
+        self.ancestors_ignore_content_baselines(data.parent.get(), style)
+    }
+
+    fn item_sizing(&self, node: NodeSlotId) -> ItemSizing {
+        self.with_committed_fragment_link(node, |link| {
+            link.map_or(ItemSizing::Unknown, |link| link.placement.item_sizing)
+        })
+    }
+
+    fn item_size_is_independent_of_contents(&self, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
+        let data = self.data(node);
+        if node_facts::has_flag(data, NodeFlag::IsGridItem) {
+            return self.item_sizing(node) == ItemSizing::FixedGridColumns
+                && (style.overflow_x() == overflow::HIDDEN || style.min_height().is_length());
+        }
+        if !node_facts::has_flag(data, NodeFlag::IsFlexItem) {
+            return true;
+        }
+        let Some(parent) = self.style_view(data.parent.get()) else {
+            return false;
+        };
+        if !matches!(
+            parent.effective_flex_direction(),
+            flex_direction::COLUMN | flex_direction::COLUMN_REVERSE
+        ) || parent.flex_wrap() != flex_wrap::NOWRAP
+        {
+            return false;
+        }
+        // The specified height caps the automatic minimum. With an auto basis, the minimum can only affect the
+        // result if the line has to shrink its items.
+        style.overflow_x() == overflow::HIDDEN
+            || style.min_height().is_length()
+            || (is_plain_auto(style.flex_basis())
+                && matches!(
+                    self.item_sizing(node),
+                    ItemSizing::FlexColumn {
+                        line_has_room: true,
+                        ..
+                    }
+                ))
+    }
+
+    fn percentage_width_has_independent_basis(&self, mut node: NodeSlotId) -> bool {
+        while !node.is_invalid() {
+            let data = self.data(node);
+            if data.kind.get() == NodeKind::Viewport {
+                return true;
+            }
+            let Some(style) = node_facts::node_style_view(data) else {
+                return false;
+            };
+            if style.is_floating()
+                || style.is_absolutely_positioned()
+                || style.box_values().aspect_ratio.has_preferred_ratio
+                || !(is_plain_auto(style.min_width()) || style.min_width().is_length())
+                || !(style.max_width().is_none() || style.max_width().is_length())
+            {
+                return false;
+            }
+            if node_facts::has_flag(data, NodeFlag::IsGridItem) || node_facts::has_flag(data, NodeFlag::IsFlexItem) {
+                match self.item_sizing(node) {
+                    ItemSizing::FixedGridColumns => return true,
+                    ItemSizing::FlexRowWithDefiniteBasis => {
+                        return style.min_width().is_length()
+                            && style.max_width().is_length()
+                            && style.min_width().to_px(Default::default())
+                                >= style.max_width().to_px(Default::default());
+                    }
+                    // A definite width in the last layout can itself have come from the contents of the grid.
+                    ItemSizing::FlexibleGridColumns
+                    | ItemSizing::FlexColumn {
+                        width_follows_container: true,
+                        ..
+                    } => {
+                        node = data.parent.get();
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            if style.width().is_length() {
+                return true;
+            }
+            if !(is_plain_auto(style.width()) || style.width().is_percentage())
+                || !self.with_committed_fragment_link(node, |link| {
+                    link.is_some_and(|link| link.placement.size_held().holds(SizeHeld::INLINE))
+                })
+            {
+                return false;
+            }
+            node = data.parent.get();
+        }
+        false
+    }
+
+    fn ancestors_ignore_content_baselines<'a>(
+        &'a self,
+        mut parent: NodeSlotId,
+        mut child_style: ComputedValuesView<'a>,
+    ) -> bool {
+        // A block can pass its first baseline through several ancestors before another box aligns to it.
+        while !parent.is_invalid() {
+            let parent_data = self.data(parent);
+            if parent_data.kind.get() == NodeKind::Viewport {
+                return true;
+            }
+            let Some(parent_style) = node_facts::node_style_view(parent_data) else {
+                return false;
+            };
+            let display = parent_style.display();
+            if !matches!(parent_data.kind.get(), NodeKind::BlockContainer | NodeKind::Box)
+                || !display.is_block_outside()
+                || parent_style.writing_mode() != writing_mode::HORIZONTAL_TB
+                || parent_style.continue_() != continue_value::AUTO
+                || node_facts::has_flag(parent_data, NodeFlag::UsesButtonLayout)
+            {
+                return false;
+            }
+            match display.inside {
+                display_inside::FLOW | display_inside::FLOW_ROOT => {}
+                display_inside::FLEX | display_inside::GRID => {
+                    if SelfKeyword::align_self_of(child_style, Some(parent_style)).0 == SelfKeyword::Baseline
+                        || SelfKeyword::justify_self_of(child_style, Some(parent_style)).0 == SelfKeyword::Baseline
+                        || child_style.align_self_is_last_baseline()
+                        || parent_style.align_items_is_last_baseline()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            child_style = parent_style;
+            parent = parent_data.parent.get();
+        }
+        false
     }
 
     pub(crate) fn register_partial_relayout_boundary_root(&mut self, node: NodeSlotId) {
@@ -214,6 +408,7 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn take_partial_relayout_boundary_roots(&mut self) -> Vec<NodeSlotId> {
+        self.skipped_contents_changes_await_layout = false;
         std::mem::take(&mut self.partial_relayout_boundary_roots).roots
     }
 
@@ -252,7 +447,9 @@ impl LayoutNodeArena {
         !(root.is_invalid()
             || self.needs_full_layout_tree_update()
             || self.pending_updates_escape_partial_relayout
-            || (registered_root_slots.is_empty() && !self.child_list_changes_await_build)
+            || (registered_root_slots.is_empty()
+                && !self.child_list_changes_await_build
+                && !self.skipped_contents_changes_await_layout)
             || self.node_needs_layout_update(root)
             || facts.container_query_evaluation_is_pending
             || facts.should_collect_devtools_layout_data)
@@ -287,7 +484,7 @@ impl LayoutNodeArena {
         self.for_each_node_in_layout_subtree_in_pre_order_with_pruning(root, |node| {
             let data = self.data(node);
             affects_anchor_positioning = affects_anchor_positioning
-                || self.node_is_anchor_candidate(node)
+                || self.node_is_anchor_candidate(node, data)
                 || (will_relayout_subtree
                     && (node_facts::node_uses_anchor_positioning(data)
                         || self.implicit_anchor_element(node).is_some()));
@@ -382,7 +579,14 @@ impl LayoutNodeArena {
             }
         }
 
+        let mut skipped_rebuilt_subtrees = false;
         for &rebuilt_root in rebuilt_subtree_root_slots {
+            // NB: A subtree rebuilt in the contents of a box that skips them is not laid out, and changes nothing around
+            //     the box, which has size containment.
+            if !self.nearest_ancestor_skipping_contents(rebuilt_root).is_invalid() {
+                skipped_rebuilt_subtrees = true;
+                continue;
+            }
             // Every rebuilt subtree must lie inside a boundary for its dirt to be confined.
             // The rebuilt box itself may qualify with its committed row still pending; boundaries
             // above it were not replaced and must have one.
@@ -404,6 +608,9 @@ impl LayoutNodeArena {
             true
         });
 
+        if partial_relayout_roots.is_empty() && skipped_rebuilt_subtrees && registered_root_slots.is_empty() {
+            return Some(Vec::new());
+        }
         if partial_relayout_roots.is_empty()
             || partial_relayout_roots
                 .iter()
@@ -492,23 +699,22 @@ impl LayoutNodeArena {
             // NB: A boundary lays out alone, as a child list change cannot change its own box.
             let propagate_through_ancestors = !self.node_is_partial_relayout_boundary(parent);
             if !build_changes_are_confined {
-                self.set_needs_layout_update(parent, propagate_through_ancestors);
+                self.set_needs_layout_update_for_child_list_change(parent, propagate_through_ancestors);
                 continue;
             }
-            let inserted: Vec<NodeSlotId> = inserted
+            let mut inserted = inserted
                 .iter()
                 .copied()
                 .filter(|&child| self.slot_is_live(child) && self.data(child).parent.get() == parent)
-                .collect();
-            if inserted.is_empty() {
+                .peekable();
+            if inserted.peek().is_none() {
                 continue;
             }
             let confined_inputs: Option<Vec<(NodeSlotId, AbsposLayoutInputs)>> = (!self
                 .node_needs_layout_update(parent))
             .then(|| {
                 inserted
-                    .iter()
-                    .map(|&child| Some((child, self.abspos_layout_inputs_confined_to_parent(child)?)))
+                    .map(|child| Some((child, self.abspos_layout_inputs_confined_to_parent(child)?)))
                     .collect()
             })
             .flatten();
@@ -518,7 +724,13 @@ impl LayoutNodeArena {
                     self.confined_abspos_layout_inputs.extend(confined_inputs);
                 }
                 None => {
-                    self.set_needs_layout_update_with(parent, propagate_through_ancestors, AnonymousChildren::Leave);
+                    self.mark_anonymous_children_with_text_indent_for_layout(parent);
+                    self.set_needs_layout_update_with(
+                        parent,
+                        propagate_through_ancestors,
+                        AnonymousChildren::Leave,
+                        AncestorInvalidation::ChildListChange,
+                    );
                 }
             }
         }
@@ -569,28 +781,8 @@ impl LayoutNodeArena {
         {
             return None;
         }
-        // Anchor functions resolve against anchors this path does not look up.
-        let side_contains_anchor_function = |side: &crate::layout::ComputedLengthPercentageOrAuto| {
-            side.length_percentage()
-                .is_some_and(|length_percentage| length_percentage.contains_anchor_function())
-        };
-        let surround = style.surround();
-        if [
-            style.width(),
-            style.min_width(),
-            style.max_width(),
-            style.height(),
-            style.min_height(),
-            style.max_height(),
-        ]
-        .into_iter()
-        .any(crate::layout::ComputedSize::contains_anchor_function)
-            || [&surround.inset, &surround.margin].into_iter().any(|sides| {
-                [&sides.top, &sides.right, &sides.bottom, &sides.left]
-                    .into_iter()
-                    .any(side_contains_anchor_function)
-            })
-        {
+        // This path cannot resolve anchors. The row flag already ruled out anchor functions in the insets.
+        if node_facts::style_sizes_use_anchor_functions(style) {
             return None;
         }
         // A static position depends on where the box would have been in flow.
@@ -613,6 +805,7 @@ impl LayoutNodeArena {
                 parent_style,
                 node_facts::node_is_flex_or_grid_container(grandparent_style),
                 || grandparent_style.map(|style| style.writing_mode()),
+                || self.uses_math_layout(parent),
             ),
             None | Some(FormattingContextType::Block | FormattingContextType::Flex)
         ) {
@@ -679,7 +872,7 @@ impl LayoutNodeArena {
     /// that still describe it and the scrollable overflow it contributed to are invalidated.
     pub(crate) fn note_contained_abspos_child_removal(&mut self, parent: NodeSlotId, child: NodeSlotId) {
         if !self.can_confine_abspos_child_change(parent, child, false) {
-            self.set_needs_layout_update(parent, true);
+            self.set_needs_layout_update_for_child_list_change(parent, true);
             return;
         }
         self.note_contained_child_list_change(parent);
@@ -734,14 +927,107 @@ impl LayoutNodeArena {
                 }
             }
         }
+        // NB: A box can render its part of a first formatted line in another cascade than the rest of its text.
+        users.extend(
+            self.first_line_styles()
+                .iter()
+                .filter(|(_, style)| font_lists.contains(&(style.style().font().frozen_font_list.as_raw() as u64)))
+                .map(|(&slot, _)| slot),
+        );
         for user in users {
+            self.enroll_node_for_replaced_content_facts_sync_if_eligible(user);
             self.set_needs_layout_update(user, true);
         }
     }
 
     pub(crate) fn set_needs_layout_update(&mut self, node: NodeSlotId, propagate_through_ancestors: bool) {
         self.note_row_marked_for_layout_itself(node);
-        self.set_needs_layout_update_with(node, propagate_through_ancestors, AnonymousChildren::Mark);
+        self.set_needs_layout_update_with(
+            node,
+            propagate_through_ancestors,
+            AnonymousChildren::Mark,
+            AncestorInvalidation::ContentChange,
+        );
+    }
+
+    /// Marks `node` for layout because its child list changed, and nothing else about it.
+    pub(crate) fn set_needs_layout_update_for_child_list_change(
+        &mut self,
+        node: NodeSlotId,
+        propagate_through_ancestors: bool,
+    ) {
+        self.note_row_marked_for_layout_itself(node);
+        self.mark_anonymous_children_with_text_indent_for_layout(node);
+        self.set_needs_layout_update_with(
+            node,
+            propagate_through_ancestors,
+            AnonymousChildren::Mark,
+            AncestorInvalidation::ChildListChange,
+        );
+    }
+
+    /// Marks the anonymous boxes in `node`, whose child list changed, for layout if it has a text-indent. Only the first
+    /// of them is indented, which can be another one now. `node` can be marked already without them being so.
+    fn mark_anonymous_children_with_text_indent_for_layout(&mut self, node: NodeSlotId) {
+        let has_text_indent = self.style_view(node).is_some_and(|style| {
+            let indent = style.text_indent();
+            indent.contains_percentage() || indent.to_px(CssPixels::default()) != CssPixels::default()
+        });
+        if has_text_indent {
+            self.mark_anonymous_children_for_layout(node);
+        }
+    }
+
+    fn mark_anonymous_children_for_layout(&mut self, node: NodeSlotId) {
+        let mut child = self.data(node).first_child.get();
+        while !child.is_invalid() {
+            let child_data = self.data(child);
+            let (child_kind, child_is_anonymous, next_sibling) = (
+                child_data.kind.get(),
+                node_facts::has_flag(child_data, NodeFlag::Anonymous),
+                child_data.next_sibling.get(),
+            );
+            if node_facts::kind_is_box(child_kind) && child_is_anonymous && child_kind != NodeKind::TableWrapper {
+                self.invalidate_one(child, AncestorInvalidation::ContentChange, true);
+                self.set_node_flag(child, NodeFlag::NeedsLayoutUpdate, true);
+            }
+            child = next_sibling;
+        }
+    }
+
+    pub(super) fn relayout_boundary_contents(&mut self, node: NodeSlotId) {
+        // The tree update already recorded whether the box itself changed. Marking it again would force layout
+        // on a geometry read even when only its child list changed.
+        self.set_needs_layout_update_with(
+            node,
+            false,
+            AnonymousChildren::Mark,
+            AncestorInvalidation::ContentChange,
+        );
+    }
+
+    /// The nearest ancestor of `node` that skips its contents, where the next layout does not lay them out, or an invalid
+    /// id where there is none.
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    fn nearest_ancestor_skipping_contents(&self, node: NodeSlotId) -> NodeSlotId {
+        if !self.may_skip_contents() {
+            return NodeSlotId::INVALID;
+        }
+        let mut child = node;
+        let mut ancestor = self.data(node).parent.get();
+        while !ancestor.is_invalid() {
+            let data = self.data(ancestor);
+            // NB: The mask and the clip path of a box are laid out where it skips its contents.
+            if data.skips_contents()
+                && !self.lays_out_skipped_contents_of(ancestor)
+                && !matches!(self.data(child).kind.get(), NodeKind::SVGClipBox | NodeKind::SVGMaskBox)
+            {
+                return ancestor;
+            }
+            child = ancestor;
+            ancestor = data.parent.get();
+        }
+        NodeSlotId::INVALID
     }
 
     fn set_needs_layout_update_with(
@@ -749,23 +1035,33 @@ impl LayoutNodeArena {
         node: NodeSlotId,
         propagate_through_ancestors: bool,
         anonymous_children: AnonymousChildren,
+        invalidation: AncestorInvalidation,
     ) {
+        // OPTIMIZATION: A box that skips its contents has size containment and lays out none of them, so a change in
+        //               them reaches neither it nor its ancestors. The walks below stop there, and the box marks its
+        //               contents for layout when it lays them out again.
+        let stop_at = self.nearest_ancestor_skipping_contents(node);
+        if !stop_at.is_invalid() {
+            self.skipped_contents_changes_await_layout = true;
+            self.rows_with_changed_skipped_contents.insert(stop_at);
+        }
         let data = self.data(node);
-        let (node_was_already_dirty, node_is_box, first_child, parent) = {
+        let (node_was_already_dirty, node_is_box, parent) = {
             (
                 data.flags.get() & NodeFlag::NeedsLayoutUpdate as u32 != 0,
                 node_facts::kind_is_box(data.kind.get()),
-                data.first_child.get(),
                 data.parent.get(),
             )
         };
-        let ancestor_intrinsic_sizes_after_change =
-            if node_is_box && Self::box_contributes_to_no_ancestor_intrinsic_size(data) {
-                AncestorIntrinsicSizes::Kept
-            } else {
-                AncestorIntrinsicSizes::Reset
-            };
-        self.invalidate_one(node, AncestorInvalidation::ContentChange, node_is_box);
+        // A boundary can keep its used width while its percentage width acts as auto for intrinsic sizing.
+        let mut ancestor_intrinsic_sizes = if (node_is_box && Self::box_contributes_to_no_ancestor_intrinsic_size(data))
+            || (!propagate_through_ancestors && data.kind.get() == NodeKind::SVGSVGBox)
+        {
+            AncestorIntrinsicSizes::Kept
+        } else {
+            AncestorIntrinsicSizes::Reset
+        };
+        self.invalidate_one(node, invalidation, node_is_box);
 
         // A dirty node normally implies dirty ancestors, but the walk that marked a partial
         // relayout boundary stopped there and left its ancestors clean, so a through-ancestors
@@ -777,11 +1073,18 @@ impl LayoutNodeArena {
             // NB: A dirty node does not imply that its whole ancestor chain was bumped for the current epoch values or
             //     had its intrinsic sizes reset: the walk that dirtied it may have stopped resetting below it. Doing
             //     either again is free.
-            self.invalidate_ancestors_for_change_below(
-                node,
-                AncestorInvalidation::ContentChange,
-                ancestor_intrinsic_sizes_after_change,
-            );
+            if stop_at.is_invalid() {
+                self.invalidate_ancestors_for_change_below(parent, invalidation, ancestor_intrinsic_sizes);
+            } else {
+                let mut ancestor = parent;
+                while !ancestor.is_invalid() && ancestor != stop_at {
+                    ancestor = self.invalidate_ancestor_for_change_below(
+                        ancestor,
+                        invalidation,
+                        &mut ancestor_intrinsic_sizes,
+                    );
+                }
+            }
             return;
         }
 
@@ -789,62 +1092,50 @@ impl LayoutNodeArena {
 
         // Mark any anonymous children generated by this node for layout update.
         // NOTE: if this node generated an anonymous parent, all ancestors are indiscriminately marked below.
-        let mut child = match anonymous_children {
-            AnonymousChildren::Mark => first_child,
-            AnonymousChildren::Leave => NodeSlotId::INVALID,
-        };
-        while !child.is_invalid() {
-            let child_data = self.data(child);
-            let (child_kind, child_is_anonymous, next_sibling) = {
-                (
-                    child_data.kind.get(),
-                    child_data.flags.get() & NodeFlag::Anonymous as u32 != 0,
-                    child_data.next_sibling.get(),
-                )
-            };
-            if node_facts::kind_is_box(child_kind) && child_is_anonymous && child_kind != NodeKind::TableWrapper {
-                self.invalidate_one(child, AncestorInvalidation::ContentChange, true);
-                self.set_node_flag(child, NodeFlag::NeedsLayoutUpdate, true);
-            }
-            child = next_sibling;
+        if matches!(anonymous_children, AnonymousChildren::Mark) {
+            self.mark_anonymous_children_for_layout(node);
         }
 
         let mut marks_ancestors_for_layout_update = propagate_through_ancestors;
-        let mut ancestor_intrinsic_sizes = if propagate_through_ancestors {
-            ancestor_intrinsic_sizes_after_change
-        } else {
-            AncestorIntrinsicSizes::Kept
-        };
+        let mut descendant = node;
         let mut ancestor = parent;
-        while !ancestor.is_invalid() {
-            ancestor_intrinsic_sizes = self.invalidate_ancestor_for_change_below(
-                ancestor,
-                AncestorInvalidation::ContentChange,
-                ancestor_intrinsic_sizes,
-            );
-            let ancestor_data = self.data(ancestor);
-            let (ancestor_is_box, ancestor_is_dirty, ancestor_parent) = {
-                (
-                    node_facts::kind_is_box(ancestor_data.kind.get()),
-                    ancestor_data.flags.get() & NodeFlag::NeedsLayoutUpdate as u32 != 0,
-                    ancestor_data.parent.get(),
-                )
-            };
+        while !ancestor.is_invalid() && ancestor != stop_at {
+            if !marks_ancestors_for_layout_update
+                && self.ancestor_is_already_invalidated(ancestor, invalidation, ancestor_intrinsic_sizes)
+            {
+                break;
+            }
+            let ancestor_parent =
+                self.invalidate_ancestor_for_change_below(ancestor, invalidation, &mut ancestor_intrinsic_sizes);
             if marks_ancestors_for_layout_update {
-                if ancestor_is_dirty {
+                let data = self.data(ancestor);
+                if node_facts::has_flag(data, NodeFlag::NeedsLayoutUpdate) {
                     marks_ancestors_for_layout_update = false;
                 } else {
+                    let ancestor_is_box = node_facts::kind_is_box(data.kind.get());
                     self.set_node_flag(ancestor, NodeFlag::NeedsLayoutUpdate, true);
                     if ancestor_is_box && self.node_is_partial_relayout_boundary(ancestor) {
-                        self.register_partial_relayout_boundary_root(ancestor);
+                        if self
+                            .style_view(ancestor)
+                            .is_some_and(|style| style.is_absolutely_positioned() && is_plain_auto(style.width()))
+                            && self
+                                .style_view(descendant)
+                                .is_some_and(|style| style.width().is_percentage())
+                        {
+                            self.record_partial_relayout_escape();
+                        }
+                        if stop_at.is_invalid() {
+                            self.register_partial_relayout_boundary_root(ancestor);
+                        }
                         marks_ancestors_for_layout_update = false;
                     }
                 }
             }
+            descendant = ancestor;
             ancestor = ancestor_parent;
         }
 
-        if !propagate_through_ancestors {
+        if !propagate_through_ancestors && stop_at.is_invalid() {
             self.register_partial_relayout_boundary_root(node);
         }
     }
@@ -945,7 +1236,7 @@ mod tests {
                         first_line_max_content: FirstLineMaxContent::default(),
                         depends_on_percentage_block_size: false,
                         depends_on_percentage_inline_basis: false,
-                        depends_on_block_size: false,
+                        depends_on_block_size: Some(false),
                     },
                 );
         }

@@ -5,6 +5,7 @@
  */
 
 use crate::css::css_enums::{flex_direction, positioning};
+use crate::dom::entry_node::EntryHost;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
@@ -29,8 +30,6 @@ use ak::float_format::format_f32;
 use std::ffi::c_void;
 
 crate::render_state::held_node_entries!();
-
-crate::stage::main_thread_ffi_entries!();
 
 /// The layout root of a document nested in a row's node, which the dump hands back to the host
 /// to dump, without reading it.
@@ -161,21 +160,20 @@ impl FfiLayoutTreeDumpCallbacks {
     }
 }
 
+///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread. The host callbacks fill their sinks synchronously
-/// through `layout_arena_paint_push_bytes`; `dump_nested_layout_tree` may re-enter this function for a different
-/// document.
+/// The host callbacks fill their sinks synchronously through `layout_arena_paint_push_bytes`; `dump_nested_layout_tree`
+/// may re-enter this function for a different document.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_dump_layout_tree(
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     root: NodeSlotId,
     initial_indent: usize,
     interactive: bool,
     callbacks: FfiLayoutTreeDumpCallbacks,
 ) {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let mut main_thread = unsafe { main_thread(host) };
+    let (mut main_thread, host) = host.enter();
     let plan = {
         crate::painting::ffi::read_arena(
             host,
@@ -374,7 +372,7 @@ fn push_box_model(output: &mut Vec<u8>, rows: &PaintableRowsRef<'_>, slot: NodeS
 
 fn push_box_fragments(output: &mut Vec<u8>, rows: &PaintableRowsRef<'_>, slot: NodeSlotId) {
     for index in 1..paintable_geometry::fragment_count(rows, slot) {
-        let rect = paintable_geometry::absolute_fragment_rect(rows, slot, index);
+        let rect = paintable_geometry::page_fragment_rect(rows, slot, index).on_page();
         output.extend_from_slice(b" fragment at ");
         push_css_pixel_point(&mut Utf8Sink(output), rect.location());
         output.extend_from_slice(b" [");
@@ -396,7 +394,10 @@ fn push_position_and_box_model(
         return;
     }
     output.extend_from_slice(b"at ");
-    push_css_pixel_point(&mut Utf8Sink(output), paintable_geometry::absolute_position(rows, slot));
+    push_css_pixel_point(
+        &mut Utf8Sink(output),
+        paintable_geometry::page_position(rows, slot).on_page(),
+    );
     push_box_model(output, rows, slot);
     push_box_fragments(output, rows, slot);
 }
@@ -496,6 +497,7 @@ fn push_box_suffix(
         arena.node_style_if_live(slot),
         crate::layout::node_facts::node_is_flex_or_grid_container(parent_style),
         || parent_style.map(|style| style.writing_mode()),
+        || arena.uses_math_layout(slot),
     )
     .and_then(formatting_context_name)
     {
@@ -562,7 +564,10 @@ fn push_layout_node_line(
     }
     if has_committed_box {
         output.extend_from_slice(b"at ");
-        push_css_pixel_point(&mut Utf8Sink(output), paintable_geometry::absolute_position(rows, slot));
+        push_css_pixel_point(
+            &mut Utf8Sink(output),
+            paintable_geometry::page_position(rows, slot).on_page(),
+        );
     } else {
         output.extend_from_slice(b"(not painted)");
     }
@@ -600,10 +605,10 @@ fn plan_layout_node(
     }
     let has_committed_box = arena.paintable_row_is_populated(slot);
     if paintable_geometry::has_scrollable_overflow(rows, slot)
-        && let Some(rect) = paintable_geometry::scrollable_overflow_rect(rows, slot)
+        && let Some(rect) = paintable_geometry::page_scrollable_overflow_rect(rows, slot)
     {
         plan.text.extend_from_slice(b" overflow: ");
-        push_css_pixel_rect(&mut Utf8Sink(&mut plan.text), rect);
+        push_css_pixel_rect(&mut Utf8Sink(&mut plan.text), rect.on_page());
     }
     plan.text.push(b'\n');
     if let Some(node) = layout_node {

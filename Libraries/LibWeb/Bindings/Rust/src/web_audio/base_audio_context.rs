@@ -15,17 +15,16 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::CellRoot;
 use libjs_rust::api::DeferGc;
-use libjs_rust::api::{ArrayBuffer, EmbedderClass, EmbedderValue, detach_array_buffer};
+use libjs_rust::api::{ArrayBuffer, EmbedderClass, EmbedderValue, RecordedCell, detach_array_buffer};
 use libjs_rust::api::{
     EmbedderCell, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, Realm, ThrowCompletionOr, Trace, Value, Visitor, Vm,
 };
 use libmediaclient_rust::client::{Client, DecodedAudioData};
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::control_message_queue::ControlMessageQueue;
-use libweb_rust::web_audio::rendering::audio_worklet_pipe::{AudioWorkletPipe, WorkletPipeState};
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::control_message_queue::ControlMessageQueue;
+use libweb_webaudio::rendering::audio_worklet_pipe::{AudioWorkletPipe, WorkletPipeState};
 
 #[cfg(web_idl_bindings)]
 use super::analyser_node::{AnalyserNode, AnalyserOptions};
@@ -72,13 +71,14 @@ use crate::bindings::conversions::EmptyDictionary;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, Wrapped, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, Wrapped, cell_into_abi};
 use crate::bindings::promise::{exception_value, pending_steps, run_pending_steps};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
-use crate::html::exception_reporting::report_the_exception;
+use crate::dom::event::Event;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudioContextState {
@@ -98,18 +98,18 @@ impl Drop for MediaElementTaskSource {
 // https://webaudio.github.io/web-audio-api/#BaseAudioContext
 pub(crate) struct BaseAudioContext {
     event_target: CppEventTarget,
-    pub(crate) destination: Cell<Option<Ref<AudioDestinationNode>>>,
+    pub(crate) destination: RecordedCell<Option<Ref<AudioDestinationNode>>>,
     pub(crate) pending_promises: GcRefCell<Vec<StoredPromise>>,
     next_node_id: Cell<u64>,
     sample_rate: Cell<f32>,
-    pub(crate) listener: Cell<Option<Ref<AudioListener>>>,
+    pub(crate) listener: RecordedCell<Option<Ref<AudioListener>>>,
     global_object: CppCell,
     state: Cell<AudioContextState>,
     control_thread_state: Cell<AudioContextState>,
     rendering_thread_state: Cell<AudioContextState>,
     media_element_event_task_source: MediaElementTaskSource,
     document_observer: GcRefCell<Option<CppCell>>,
-    audio_worklet: Cell<Option<Ref<AudioWorklet>>>,
+    audio_worklet: RecordedCell<Option<Ref<AudioWorklet>>>,
     control_message_queue: Arc<ControlMessageQueue>,
     playing_sources: GcRefCell<Vec<(u64, AnyAudioNode)>>,
     script_processor_nodes: RefCell<Vec<GcWeak<EmbedderCell<Wrapped<ScriptProcessorNode>>>>>,
@@ -117,7 +117,7 @@ pub(crate) struct BaseAudioContext {
 
     // Kept alive only while they can still produce audio; see visit_edges().
     media_stream_sources: RefCell<Vec<GcWeak<EmbedderCell<Wrapped<MediaStreamAudioSourceNode>>>>>,
-    this: Cell<Option<AnyBaseAudioContext>>,
+    this: RecordedCell<Option<AnyBaseAudioContext>>,
 }
 
 // SAFETY: This traces the context’s strong edges and the weak nodes it keeps alive while rendering.
@@ -141,7 +141,7 @@ unsafe impl Trace for BaseAudioContext {
         //          reaches through its listener keeps producing audio.
         for node in &*self.script_processor_nodes.borrow() {
             if let Some(node) = node.get() {
-                if node.parent().event_target().has_event_listener("audioprocess") {
+                if node.event_target().has_event_listener("audioprocess") {
                     visitor.visit(node);
                 }
             }
@@ -167,12 +167,6 @@ impl Wrappable for BaseAudioContext {
     }
 }
 
-impl GetTheParent for BaseAudioContext {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 unsafe extern "C" {
     fn web_audio_context_create_task_source() -> *mut c_void;
     fn web_audio_context_destroy_task_source(source: *mut c_void);
@@ -184,7 +178,6 @@ unsafe extern "C" {
     );
     fn web_audio_context_observe_document(global: *mut c_void, cell: *mut c_void) -> *mut c_void;
     fn web_audio_context_global_settings_object(global: *mut c_void) -> *mut c_void;
-    fn web_audio_context_document_is_fully_active(global: *mut c_void) -> bool;
     fn web_audio_context_navigable_is_destroyed(global: *mut c_void) -> bool;
 }
 
@@ -192,7 +185,7 @@ impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbuffer-numberofchannels
     // > An implementation MUST support at least 32 channels.
     // Other browsers appear to only allow 32 channels - so let's limit ourselves to that too.
-    pub(crate) const MAX_NUMBER_OF_CHANNELS: u32 = libweb_rust::web_audio::MAX_NUMBER_OF_CHANNELS as u32;
+    pub(crate) const MAX_NUMBER_OF_CHANNELS: u32 = libweb_webaudio::MAX_NUMBER_OF_CHANNELS as u32;
 
     // https://webaudio.github.io/web-audio-api/#sample-rates
     // Implementations MUST support sample rates between 3000 Hz and 768000 Hz, inclusive. A NotSupportedError MUST
@@ -206,11 +199,11 @@ impl BaseAudioContext {
     pub(crate) fn new(_defer_gc: &DeferGc<'_>, global_object: CppCell, sample_rate: f32) -> Self {
         Self {
             event_target: CppEventTarget::new(),
-            destination: Cell::new(None),
+            destination: RecordedCell::new(None),
             pending_promises: GcRefCell::new(Vec::new()),
             next_node_id: Cell::new(0),
             sample_rate: Cell::new(sample_rate),
-            listener: Cell::new(None),
+            listener: RecordedCell::new(None),
             global_object,
             state: Cell::new(AudioContextState::Suspended),
             control_thread_state: Cell::new(AudioContextState::Suspended),
@@ -219,13 +212,13 @@ impl BaseAudioContext {
                 NonNull::new(unsafe { web_audio_context_create_task_source() }).unwrap(),
             ),
             document_observer: GcRefCell::new(None),
-            audio_worklet: Cell::new(None),
+            audio_worklet: RecordedCell::new(None),
             control_message_queue: Arc::new(ControlMessageQueue::default()),
             playing_sources: GcRefCell::new(Vec::new()),
             script_processor_nodes: RefCell::new(Vec::new()),
             audio_worklet_pipes: RefCell::new(Vec::new()),
             media_stream_sources: RefCell::new(Vec::new()),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
         }
     }
 
@@ -260,7 +253,9 @@ impl BaseAudioContext {
     }
 
     pub(crate) fn document_is_fully_active(&self) -> bool {
-        unsafe { web_audio_context_document_is_fully_active(self.global_object.as_ptr()) }
+        // SAFETY: The global object of an audio context is a live Window.
+        let window = unsafe { CppWindow::from_raw(self.global_object.as_ptr()) };
+        window.associated_document().is_fully_active()
     }
 
     pub(crate) fn navigable_is_destroyed(&self) -> bool {
@@ -362,13 +357,8 @@ impl BaseAudioContext {
                 continue;
             };
             self.queue_a_media_element_task(vm, node, |_, node| {
-                node.event_target().dispatch_event(&CppEvent::create(
-                    node.context_value().realm(),
-                    "ended",
-                    false,
-                    false,
-                    false,
-                ));
+                node.event_target()
+                    .dispatch_event(Event::create("ended", false, false, false));
             });
         }
     }
@@ -395,7 +385,7 @@ impl BaseAudioContext {
 
     pub(crate) fn dispatch_statechange(&self) {
         self.event_target
-            .dispatch_event(&CppEvent::create(self.realm(), "statechange", false, false, false));
+            .dispatch_event(Event::create("statechange", false, false, false));
     }
 
     pub(super) fn audio_worklet_value(&self, vm: &Vm) -> Ref<AudioWorklet> {
@@ -465,9 +455,9 @@ impl BaseAudioContext {
 
     pub(crate) fn verify_sample_rate(sample_rate: f32) -> WebIdlResult<()> {
         if sample_rate < Self::MIN_SAMPLE_RATE || sample_rate > Self::MAX_SAMPLE_RATE {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"Sample rate is outside of allowed range"),
+                "Sample rate is outside of allowed range",
             ));
         }
         Ok(())
@@ -481,21 +471,21 @@ impl BaseAudioContext {
     ) -> WebIdlResult<()> {
         // A NotSupportedError exception MUST be thrown if any of the arguments is negative, zero, or outside its nominal range.
         if number_of_channels == 0 {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"Number of channels must not be '0'"),
+                "Number of channels must not be '0'",
             ));
         }
         if number_of_channels > Self::MAX_NUMBER_OF_CHANNELS {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"Number of channels is greater than allowed range"),
+                "Number of channels is greater than allowed range",
             ));
         }
         if length == 0 {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"Length of buffer must be at least 1"),
+                "Length of buffer must be at least 1",
             ));
         }
         Self::verify_sample_rate(sample_rate)
@@ -712,8 +702,8 @@ impl Deref for AnyBaseAudioContext {
     fn deref(&self) -> &BaseAudioContext {
         match self {
             Self::BaseAudioContext(context) => context,
-            Self::AudioContext(context) => context.parent(),
-            Self::OfflineAudioContext(context) => context.parent(),
+            Self::AudioContext(context) => context,
+            Self::OfflineAudioContext(context) => context,
         }
     }
 }
@@ -780,7 +770,6 @@ impl EmbedderValue for DecodingOperation {
 
 #[derive(Trace)]
 struct DetachedAudioDataError {
-    realm: Gc<Realm>,
     callback: CallbackFunction,
     error: StoredValue,
 }
@@ -807,19 +796,14 @@ impl BaseAudioContext {
             let error = StoredValue::from(exception_value(
                 vm,
                 promise.realm(),
-                Exception::Dom("DataCloneError", Utf16String::from_ascii(b"Audio data is detached.")),
+                Exception::dom("DataCloneError", "Audio data is detached."),
             ));
             promise.reject(vm, error);
             if let Some(callback) = error_callback.flatten() {
-                let state = DETACHED_AUDIO_DATA_ERROR_CLASS.allocate(vm, |_| DetachedAudioDataError {
-                    realm: cx.realm(),
-                    callback,
-                    error,
-                });
+                let state =
+                    DETACHED_AUDIO_DATA_ERROR_CLASS.allocate(vm, |_| DetachedAudioDataError { callback, error });
                 self.queue_a_media_element_task(vm, state, |vm, state| {
-                    if let Err(Exception::Thrown(error)) = state.callback.invoke_detached(vm, (), (state.error,)) {
-                        report_the_exception(vm, error.value(), state.realm);
-                    }
+                    state.callback.invoke_and_report(vm, (), (state.error,));
                 });
             }
             return Ok(promise.load(cx));
@@ -839,10 +823,7 @@ impl BaseAudioContext {
         // 1. If this's relevant global object's associated Document is not fully active then return a
         //    promise rejected with "InvalidStateError" DOMException.
         if !self.document_is_fully_active() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"The document is not fully active."),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The document is not fully active."));
         }
 
         // 3. Append promise to [[pending promises]] and queue a decoding operation.
@@ -890,7 +871,7 @@ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
                 let error = StoredValue::from(exception_value(
                     vm,
                     realm,
-                    Exception::Dom("EncodingError", Utf16String::from_ascii(b"Unable to decode.")),
+                    Exception::dom("EncodingError", "Unable to decode."),
                 ));
                 operation.promise.reject(vm, error);
                 {
@@ -900,9 +881,7 @@ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
                     }
                 }
                 if let Some(callback) = &operation.error_callback {
-                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (error,)) {
-                        report_the_exception(vm, error.value(), realm);
-                    }
+                    callback.invoke_and_report(vm, (), (error,));
                 }
             });
         });
@@ -959,9 +938,7 @@ fn audio_context_decoded(operation: Gc<EmbedderCell<DecodingOperation>>, decoded
                     }
                 }
                 if let Some(callback) = &operation.success_callback {
-                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (buffer,)) {
-                        report_the_exception(vm, error.value(), realm);
-                    }
+                    callback.invoke_and_report(vm, (), (buffer,));
                 }
             });
         },

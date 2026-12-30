@@ -23,6 +23,11 @@
     };
     const storageChanges = () => browser.runtime.sendMessage({ kind: "storageChanges", page });
 
+    // The following two listeners should still see the original values, including the nested array.
+    browser.storage.onChanged.addListener(changes => {
+        const change = changes[key("b")];
+        if (change) (change.newValue ?? change.oldValue).c.push("edited");
+    });
     browser.storage.onChanged.addListener((changes, areaName) => {
         if (Object.keys(own(changes)).length > 0) report(`onChanged in ${areaName}: ${JSON.stringify(own(changes))}`);
     });
@@ -38,11 +43,35 @@
     report(`get("a"): ${await describeOwn(browser.storage.local.get(key("a")))}`);
     report(`get(["a", "x"]): ${await describeOwn(browser.storage.local.get([key("a"), key("x")]))}`);
     report(`get({ a: 5, x: 6 }): ${await describeOwn(browser.storage.local.get(keys({ a: 5, x: 6 })))}`);
+    report(`get({ x: NaN }): ${await describeOwn(browser.storage.local.get(keys({ x: NaN })))}`);
     report(
         `get({ a: undefined, x: undefined, y: { u: undefined } }): ${await describeOwn(
             browser.storage.local.get(keys({ a: undefined, x: undefined, y: { u: undefined } }))
         )}`
     );
+    report(
+        `chrome get({ a: undefined, x: 5 }): ${await describeOwn(chrome.storage.local.get(keys({ a: undefined, x: 5 })))}`
+    );
+    const defaultObject = { toJSON: () => undefined };
+    report(
+        `chrome get with an object default: ${await describeOwn(chrome.storage.local.get(keys({ a: defaultObject })))}`
+    );
+    for (const [method, argument] of [
+        ["get", NaN],
+        ["get", [key("b"), 2]],
+        ["getBytesInUse", Infinity],
+        ["getBytesInUse", {}],
+        ["remove", null],
+        ["remove", [key("a"), 2]],
+    ]) {
+        const label = `${method} with ${Array.isArray(argument) ? "mixed keys" : String(argument)}`;
+        try {
+            await describe(browser.storage.local[method](argument));
+            report(`${label}: returned a promise`);
+        } catch (error) {
+            report(`${label}: ${error.name}`);
+        }
+    }
     report(`getBytesInUse("a"): ${await describe(browser.storage.local.getBytesInUse(key("a")))}`);
     const ownKeys = async area => {
         const keys = await area.getKeys();
@@ -72,7 +101,7 @@
         })
     );
     // NB: Each copy removes only its own items, as clear() would remove those of the other copies too.
-    report(`remove the rest: ${await describe(browser.storage.local.remove([key("b")]))}`);
+    report(`remove the rest: ${await describe(browser.storage.local.remove([key("b"), key("u")]))}`);
     await browser.storage.sync.remove(key("s"));
     await browser.storage.session.remove(key("s"));
     report(`background page saw: ${await describe(storageChanges())}`);

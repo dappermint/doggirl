@@ -95,6 +95,11 @@ impl RetainedState {
         self.projection.assigned_slot_of(node)
     }
 
+    /// The two ways shadow DOM can supply an element's children, from the same row.
+    pub(crate) fn shadow_root_and_assigned_nodes(&self, node: StyleNodeID) -> (Option<StyleNodeID>, &[StyleNodeID]) {
+        self.projection.shadow_root_and_assigned_nodes(node)
+    }
+
     /// How many nodes are assigned to the slot.
     #[must_use]
     pub fn assigned_node_count(&self, slot: StyleNodeID) -> usize {
@@ -120,23 +125,24 @@ impl RetainedState {
         if node.text_index().is_none() {
             return self.projection.inheritance_parent(node);
         }
+        self.text_inheritance_parent(node, self.text_parent(node))
+    }
+
+    pub(super) fn text_inheritance_parent(
+        &self,
+        node: StyleNodeID,
+        dom_parent: Option<StyleNodeID>,
+    ) -> Option<StyleNodeID> {
         if let Some(slot) = self.assigned_slot_of(node) {
             return Some(slot);
         }
-        let parent = self.text_parent(node)?;
+        let parent = dom_parent?;
         Some(self.host_of(parent).unwrap_or(parent))
     }
 
-    /// Whether the text node is in a user agent shadow tree.
     #[must_use]
-    pub fn text_is_in_user_agent_shadow_tree(&self, node: StyleNodeID) -> bool {
-        self.tree.text_is_in_user_agent_shadow_tree(node)
-    }
-
-    /// Whether the text node's data is empty, and whether it ends in white space.
-    #[must_use]
-    pub(crate) fn text_data_ends(&self, node: StyleNodeID) -> (bool, bool) {
-        self.tree.text_data_ends(node)
+    pub(crate) fn text_flags(&self, node: StyleNodeID) -> super::tree::TextFlags {
+        self.tree.text_flags(node)
     }
 
     /// The node's DOM children in order, text nodes included.

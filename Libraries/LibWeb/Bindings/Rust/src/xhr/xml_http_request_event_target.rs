@@ -13,7 +13,7 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::Trace;
 
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::Wrappable;
 
 // https://xhr.spec.whatwg.org/#xmlhttprequesteventtarget
@@ -25,12 +25,6 @@ pub(crate) struct XMLHttpRequestEventTarget {
 impl Wrappable for XMLHttpRequestEventTarget {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for XMLHttpRequestEventTarget {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

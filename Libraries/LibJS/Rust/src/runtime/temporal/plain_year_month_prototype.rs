@@ -6,23 +6,19 @@
 
 //! %Temporal.PlainYearMonth.prototype%.
 
-use ak::Utf16String;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::get_options_object;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::date_time_format::{FormattableDateTime, format_date_time};
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionRequired, create_date_time_format};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -43,16 +39,7 @@ use crate::runtime::temporal::plain_year_month::{
 use crate::utf16::Utf16View;
 
 // 9.3 Properties of the Temporal.PlainYearMonth Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-plainyearmonth-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct PlainYearMonthPrototype {
-    base: Object,
-}
-
-define_object_class!(PlainYearMonthPrototype, extends: [Object], methods: {
-    initialize: PlainYearMonthPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(PlainYearMonthPrototype);
 
 fn typed_this_plain_year_month(vm: &Vm) -> ThrowCompletionOr<Gc<PlainYearMonth>> {
     typed_this_object::<PlainYearMonth>(vm, "Temporal.PlainYearMonth")
@@ -70,33 +57,12 @@ fn calendar_date_of_this_plain_year_month(vm: &Vm) -> ThrowCompletionOr<Calendar
     ))
 }
 
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
-}
-
 impl PlainYearMonthPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainYearMonthPrototype> {
-        realm.create_prototype_object(vm, |_| PlainYearMonthPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 9.3.2 Temporal.PlainYearMonth.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.plainyearmonth.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.PlainYearMonth")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.PlainYearMonth");
 
         let define_getter = |name: &PropertyKey, getter| {
             object.define_native_accessor(
@@ -169,10 +135,7 @@ impl PlainYearMonthPrototype {
         let plain_year_month = typed_this_plain_year_month(vm)?;
 
         // 3. Return plainYearMonth.[[Calendar]].
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            plain_year_month.calendar(),
-        )))
+        Ok(Value::from_utf16_string(vm, plain_year_month.calendar()))
     }
 
     // 9.3.4 get Temporal.PlainYearMonth.prototype.era, https://tc39.es/proposal-temporal/#sec-get-temporal.plainyearmonth.prototype.era
@@ -183,7 +146,7 @@ impl PlainYearMonthPrototype {
         let result = calendar_date_of_this_plain_year_month(vm)?.era;
 
         Ok(match result {
-            Some(era) => Value::from_string(PrimitiveString::create(vm, era)),
+            Some(era) => Value::from_utf16_string(vm, era),
             None => Value::UNDEFINED,
         })
     }
@@ -224,7 +187,7 @@ impl PlainYearMonthPrototype {
         // 2. Perform ? RequireInternalSlot(plainYearMonth, [[InitializedTemporalYearMonth]]).
         // 3. Return CalendarISOToDate(plainYearMonth.[[Calendar]], plainYearMonth.[[ISODate]]).[[MonthCode]].
         let month_code = calendar_date_of_this_plain_year_month(vm)?.month_code;
-        Ok(Value::from_string(PrimitiveString::create(vm, month_code)))
+        Ok(Value::from_utf16_string(vm, month_code))
     }
 
     // 9.3.9 get Temporal.PlainYearMonth.prototype.daysInYear, https://tc39.es/proposal-temporal/#sec-get-temporal.plainyearmonth.prototype.daysinyear
@@ -430,7 +393,7 @@ impl PlainYearMonthPrototype {
         let show_calendar = get_temporal_show_calendar_name_option(vm, &resolved_options)?;
 
         // 5. Return TemporalYearMonthToString(plainYearMonth, showCalendar).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_year_month_to_string(&plain_year_month, show_calendar),
         ))
@@ -461,7 +424,7 @@ impl PlainYearMonthPrototype {
 
         // 4. Return ? FormatDateTime(dateFormat, plainYearMonth).
         let formatted = format_date_time(vm, &date_format, &FormattableDateTime::PlainYearMonth(plain_year_month))?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 9.3.21 Temporal.PlainYearMonth.prototype.toJSON ( ), https://tc39.es/proposal-temporal/#sec-temporal.plainyearmonth.prototype.tojson
@@ -471,7 +434,7 @@ impl PlainYearMonthPrototype {
         let plain_year_month = typed_this_plain_year_month(vm)?;
 
         // 3. Return TemporalYearMonthToString(plainYearMonth, AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_year_month_to_string(&plain_year_month, ShowCalendar::Auto),
         ))

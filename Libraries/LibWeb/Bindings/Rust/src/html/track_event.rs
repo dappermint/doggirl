@@ -9,17 +9,16 @@
 //! TrackEvent, https://html.spec.whatwg.org/multipage/media.html#trackevent
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 use crate::html::audio_track::AudioTrack;
 use crate::html::text_track::TextTrack;
 use crate::html::video_track::VideoTrack;
@@ -41,35 +40,25 @@ pub(crate) enum VideoTrackOrAudioTrackOrTextTrack {
 
 // https://html.spec.whatwg.org/multipage/media.html#trackevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct TrackEvent {
-    event: CppEvent,
+    event: Event,
     track: Option<VideoTrackOrAudioTrackOrTextTrack>,
 }
 
-impl Wrappable for TrackEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(TrackEvent, Event, event);
+
+impl Wrappable for TrackEvent {}
 
 impl TrackEvent {
     fn create(
         vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         track: Option<VideoTrackOrAudioTrackOrTextTrack>,
     ) -> Ref<TrackEvent> {
-        let event = CppEvent::create_for_owner_at(
-            time_stamp,
-            event_name,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
-        let object = allocate(vm, |_| TrackEvent { event, track });
-        object.event.set_owner(object);
-        object
+        let event = Event::new::<TrackEvent>(event_name, event_init);
+        allocate(vm, |_| TrackEvent { event, track })
     }
 
     pub(crate) fn construct(
@@ -79,15 +68,10 @@ impl TrackEvent {
     ) -> WebIdlResult<Ref<TrackEvent>> {
         Ok(Self::create(
             cx.vm(),
-            current_high_resolution_time(cx.realm()),
             &r#type,
             &event_init_dict.parent,
             event_init_dict.track,
         ))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-trackevent-track
@@ -96,42 +80,16 @@ impl TrackEvent {
     }
 }
 
-/// The Event of a new TrackEvent in the realm with the type and the track, for the implementation to fire.
-pub(crate) fn create_track_event(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    r#type: &str,
-    track: VideoTrackOrAudioTrackOrTextTrack,
-) -> CppEvent {
-    let event_init = EventInit {
-        bubbles: false,
-        cancelable: false,
-        composed: false,
-    };
-    let event = TrackEvent::create(
-        vm,
-        current_high_resolution_time(realm),
-        &Utf16String::from_utf8(r#type),
-        &event_init,
-        Some(track),
-    );
-    event.event().clone()
+pub(crate) fn create_track_event(vm: &Vm, r#type: &str, track: VideoTrackOrAudioTrackOrTextTrack) -> Ref<TrackEvent> {
+    let event_init = EventInit::default();
+    TrackEvent::create(vm, &Utf16String::from_utf8(r#type), &event_init, Some(track))
 }
 
-/// The Event of a new trusted TrackEvent, for the implementation to fire. The track is a VideoTrack, an
-/// AudioTrack or a TextTrack.
+/// The track is a VideoTrack, an AudioTrack or a TextTrack.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_track_event_create(
-    time_stamp: f64,
-    r#type: LentUtf16FlyString<'_>,
-    track: &InterfaceCell,
-) -> *mut c_void {
+pub extern "C" fn web_rust_track_event_create(r#type: LentUtf16FlyString<'_>, track: &InterfaceCell) -> *mut c_void {
     let vm = Vm::of_this_thread();
-    let event_init = EventInit {
-        bubbles: false,
-        cancelable: false,
-        composed: false,
-    };
+    let event_init = EventInit::default();
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
     let track = if let Some(track) = track.object_if::<VideoTrack>() {
         VideoTrackOrAudioTrackOrTextTrack::VideoTrack(track)
@@ -140,6 +98,6 @@ pub extern "C" fn web_rust_track_event_create(
     } else {
         VideoTrackOrAudioTrackOrTextTrack::TextTrack(track.object::<TextTrack>())
     };
-    let event = TrackEvent::create(vm, time_stamp, &r#type, &event_init, Some(track));
-    event.event().as_ptr()
+    let event = TrackEvent::create(vm, &r#type, &event_init, Some(track));
+    cell_into_abi(event)
 }

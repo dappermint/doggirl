@@ -100,7 +100,7 @@ fn parse_delta_seconds(value: &[u8]) -> Option<Duration> {
 }
 
 // https://httpwg.org/specs/rfc9110.html#field.date
-fn parse_http_date(date: &[u8]) -> Option<UnixDateTime> {
+pub fn parse_http_date(date: &[u8]) -> Option<UnixDateTime> {
     const SHORT_DAY_NAMES: [&[u8]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
     const SHORT_MONTH_NAMES: [&[u8]; 12] = [
         b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
@@ -271,6 +271,13 @@ mod keys {
             //
             // NB: Offset present-field counts to distinguish absent and empty fields.
             let values = normalize_request_vary_header_values(field_name, request_headers);
+
+            // AD-HOC: RequestServer adds stored credentials after cache lookup, so a request without an `Authorization`
+            //         header cannot be matched against a response that varies on it.
+            if values.is_none() && field_name == b"authorization" {
+                return None;
+            }
+
             hasher.update_with_count(values.as_ref().map_or(0, |values| values.len() + 1));
 
             for value in values.iter().flatten() {
@@ -299,7 +306,10 @@ mod keys {
 pub use keys::{cache_entry_file_name, create_cache_key, create_vary_key, path_for_cache_entry};
 
 /// Calls `callback` with each member of the Vary headers, until it returns false.
-fn for_each_vary_header<'a>(headers: &'a (impl HeaderListView + ?Sized), mut callback: impl FnMut(&'a [u8]) -> bool) {
+pub fn for_each_vary_header<'a>(
+    headers: &'a (impl HeaderListView + ?Sized),
+    mut callback: impl FnMut(&'a [u8]) -> bool,
+) {
     for value in headers.values_of(b"Vary") {
         for header in value.split(|&byte| byte == b',').filter(|header| !header.is_empty()) {
             if !callback(normalize_header_value(header)) {
@@ -450,6 +460,12 @@ pub fn is_cacheable_response(status_code: u32, headers: &(impl HeaderListView + 
 
     // FIXME: Neither the disk cache nor the memory cache handle partial responses yet. So we don't cache them for now.
     if status_code == 206 {
+        return false;
+    }
+
+    // AD-HOC: A response that asks for credentials is not stored. The request that sends the credentials would get the
+    //         stored response otherwise.
+    if status_code == 401 || status_code == 407 {
         return false;
     }
 
@@ -1031,6 +1047,15 @@ pub fn update_header_fields(
 
             // * The Content-Length header field.
             || name.eq_ignore_ascii_case(b"Content-Length")
+            // In some cases, caches (especially in user agents) store the results of processing the received response,
+            // rather than the response itself, and updating header fields that affect that processing can cause
+            // inconsistent behavior and security issues. Caches in this situation MAY omit these header fields from
+            // updating stored responses on an exceptional basis but SHOULD limit such omission to those fields
+            // necessary to ensure integrity of the stored response.
+            //
+            // NB: These describe the stored body, which a 304 does not replace. Some servers send a default
+            //     Content-Type with every 304.
+            || is_one_of_ignoring_ascii_case(name, &[b"Content-Encoding", b"Content-Range", b"Content-Type"])
     };
 
     let updated_headers: Vec<Header> = updated_headers
@@ -1380,6 +1405,9 @@ mod tests {
         assert!(cacheable(302, &[("Cache-Control", "max-age=1")]));
         assert!(cacheable(302, &[("Cache-Control", "private")]));
         assert!(!cacheable(302, &[("Cache-Control", "max-age")]));
+        assert!(cacheable(403, &[("Cache-Control", "max-age=1")]));
+        assert!(!cacheable(401, &[("Cache-Control", "max-age=1")]));
+        assert!(!cacheable(407, &[("Cache-Control", "max-age=1")]));
         assert!(!cacheable(200, &[("Vary", "*")]));
         assert!(!cacheable(200, &[("Vary", "cookie")]));
         assert!(cacheable(200, &[("Vary", "Accept")]));
@@ -1676,6 +1704,7 @@ mod tests {
     fn updating_header_fields() {
         let mut stored_headers = list(&[
             ("Content-Length", "10"),
+            ("Content-Type", "text/html"),
             ("Vary", "Accept"),
             ("X-A", "1"),
             ("x-a", "2"),
@@ -1687,6 +1716,8 @@ mod tests {
                 ("Connection", "X-Hop"),
                 ("X-Hop", "h"),
                 ("Content-Length", "0"),
+                ("Content-Type", "text/plain"),
+                ("Content-Encoding", "gzip"),
                 ("Vary", "Origin"),
                 ("Set-Cookie", "a=b"),
                 ("x-a", "4"),
@@ -1698,6 +1729,7 @@ mod tests {
             stored_headers,
             list(&[
                 ("Content-Length", "10"),
+                ("Content-Type", "text/html"),
                 ("Vary", "Accept"),
                 ("X-B", "3"),
                 ("x-a", "4"),

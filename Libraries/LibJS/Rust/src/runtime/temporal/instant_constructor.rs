@@ -6,19 +6,17 @@
 
 //! %Temporal.Instant%.
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::big_int::{BigInt, number_to_bigint};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::instant::{
@@ -27,42 +25,14 @@ use crate::runtime::temporal::instant::{
 };
 
 // 8.1 The Temporal.Instant Constructor, https://tc39.es/proposal-temporal/#sec-temporal-instant-constructor
-#[repr(C)]
-#[derive(Trace)]
-pub struct InstantConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    InstantConstructor,
-    initialize: InstantConstructor::initialize,
-    call: InstantConstructor::call,
-    construct: InstantConstructor::construct
-);
+define_constructor!(InstantConstructor, Instant, requires_new: "Temporal.Instant");
 
 impl InstantConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<InstantConstructor> {
-        realm.create_object(vm, |_| InstantConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Instant.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 8.2.1 Temporal.Instant.prototype, https://tc39.es/proposal-temporal/#sec-temporal.instant.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().temporal_instant_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().temporal_instant_prototype(vm));
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name, function, length| {
@@ -81,26 +51,14 @@ impl InstantConstructor {
         );
         define_native_function(&names.compare, raw_native!(InstantConstructor::compare), 2);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 8.1.1 Temporal.Instant ( epochNanoseconds ), https://tc39.es/proposal-temporal/#sec-temporal.instant
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Temporal.Instant"],
-        )
+        object.define_function_length(vm, 1);
     }
 
     // 8.1.1 Temporal.Instant ( epochNanoseconds ), https://tc39.es/proposal-temporal/#sec-temporal.instant
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         // 2. Let epochNanoseconds be ? ToBigInt(epochNanoseconds).
         let epoch_nanoseconds = vm.argument(0).to_bigint(vm)?;
 

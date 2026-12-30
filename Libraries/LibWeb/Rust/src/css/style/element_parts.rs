@@ -17,13 +17,10 @@ use super::index::StyleAtomID;
 use super::tree::StyleNodeID;
 use crate::dom::attributes;
 use crate::dom::element_core::ELEMENT_INITIAL_STYLE_FEATURES_PENDING;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
-use crate::dom::strings::{BorrowedString, units_equal, units_equal_ascii, units_slice};
+use crate::dom::strings::{BorrowedString, units_equal, units_slice};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The part names of an element, see [`update_part_names`].
 #[derive(Default)]
@@ -34,25 +31,6 @@ pub(crate) fn with_part_names<R>(element: NodeRef, callback: impl FnOnce(&[ak::U
     match rare_extras(element).and_then(|extras| extras.rarer()) {
         Some(rarer) => callback(&rarer.part_names.0.borrow()),
         None => callback(&[]),
-    }
-}
-
-fn code_unit_at(units: Utf16StringUnits<'_>, index: usize) -> u16 {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => u16::from(units[index]),
-        Utf16StringUnits::Utf16(units) => units[index],
-    }
-}
-
-fn fly_string_of(units: Utf16StringUnits<'_>) -> ak::Utf16FlyString {
-    match units {
-        Utf16StringUnits::Ascii(units) => {
-            ak::Utf16FlyString::from_utf8(std::str::from_utf8(units).expect("the units are ASCII"))
-        }
-        Utf16StringUnits::Latin1(units) => {
-            ak::Utf16FlyString::from_utf16(&units.iter().map(|&unit| u16::from(unit)).collect::<Vec<_>>())
-        }
-        Utf16StringUnits::Utf16(units) => ak::Utf16FlyString::from_utf16(units),
     }
 }
 
@@ -73,13 +51,13 @@ pub(crate) fn update_part_names(
     let length = value.len();
     let mut start = 0;
     for i in 0..=length {
-        if i != length && !is_ascii_whitespace(u32::from(code_unit_at(value, i))) {
+        if i != length && !is_ascii_whitespace(u32::from(value.code_unit_at(i))) {
             continue;
         }
         if i > start {
             let part = units_slice(value, start, i);
             if !parts.iter().any(|existing| units_equal(existing.as_units(), part)) {
-                parts.push(fly_string_of(part));
+                parts.push(ak::Utf16View::from(part).into());
             }
         }
         start = i + 1;
@@ -92,7 +70,7 @@ pub(crate) fn update_part_names(
 }
 
 fn trim_ascii_whitespace(units: Utf16StringUnits<'_>) -> Utf16StringUnits<'_> {
-    let is_space = |index: usize| matches!(code_unit_at(units, index), 0x20 | 0x0A | 0x09 | 0x0B | 0x0C | 0x0D);
+    let is_space = |index: usize| matches!(units.code_unit_at(index), 0x20 | 0x0A | 0x09 | 0x0B | 0x0C | 0x0D);
     let length = units.len();
     let start = (0..length).find(|&index| !is_space(index)).unwrap_or(length);
     let end = (start..length)
@@ -107,7 +85,7 @@ fn split_units(units: Utf16StringUnits<'_>, separator: u8) -> impl Iterator<Item
     let length = units.len();
     let mut start = 0;
     (0..=length).filter_map(move |i| {
-        if i != length && code_unit_at(units, i) != u16::from(separator) {
+        if i != length && units.code_unit_at(i) != u16::from(separator) {
             return None;
         }
         let piece = units_slice(units, start, i);
@@ -123,7 +101,7 @@ fn for_each_exported_part(
     host: NodeRef,
     mut callback: impl FnMut(Utf16StringUnits<'_>, Utf16StringUnits<'_>),
 ) {
-    let exportparts = ak::Utf16FlyString::from_utf8("exportparts");
+    let exportparts = ak::fly_string!("exportparts");
     let Some(index) = attributes::get_an_attribute_by_name(main_thread, host, BorrowedString::of(&exportparts)) else {
         return;
     };
@@ -176,7 +154,7 @@ fn collect_part_exposure(
                 return;
             }
             if !forwarded.iter().any(|name| units_equal(name.as_units(), outer)) {
-                forwarded.push(fly_string_of(outer));
+                forwarded.push(ak::Utf16View::from(outer).into());
             }
         });
         names = forwarded;
@@ -233,30 +211,13 @@ pub(super) fn record_parts_of_subtree_changed(main_thread: &mut MainThread<'_>, 
     }
 }
 
-/// The part names of `element`, as the `count` fly strings at the returned address, which stay there until its `part`
-/// attribute next changes.
-///
-/// # Safety
-///
-/// `element` must be a live element, on its document's thread, and the caller must not read the names after its `part`
-/// attribute changes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_element_part_names(element: &NodeCell, count: &mut usize) -> *const usize {
-    // SAFETY: Guaranteed by the caller.
-    let (_main_thread, element) = unsafe { main_thread_and_node(element) };
-    with_part_names(element, |names| {
-        *count = names.len();
-        names.as_ptr().cast()
-    })
-}
-
 /// Parses the part names of `element` and publishes the names it is exposed under as a part, as its `part` attribute
 /// changed.
 pub(super) fn record_part_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let core = element.element_core().expect("the node is an element");
     let value = core.attributes().iter().find_map(|attribute| {
         let name = attribute.name();
-        (name.namespace().is_none() && units_equal_ascii(name.local_name().units(), "part"))
+        (name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("part"))
             .then(|| attribute.value().units())
     });
     update_part_names(main_thread, element, value);

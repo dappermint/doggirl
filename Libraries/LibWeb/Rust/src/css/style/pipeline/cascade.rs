@@ -55,6 +55,9 @@ impl CascadeCounters {
 /// the best declaration of each longhand, which saves sorting them all.
 const ORDERED_BLOCKS: usize = 16;
 
+/// Up to this many distinct custom properties, a linear search avoids building an index.
+const LINEAR_CUSTOM_CANDIDATES: usize = 16;
+
 /// The best declaration of one longhand so far, in a cascade offered blocks in any order.
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -107,7 +110,7 @@ pub(super) struct Cascade {
     /// The longhands with a declaration offered, in the order they were first.
     offered: Vec<u16>,
     custom_candidates: Vec<CustomCandidate>,
-    custom_scratch: Vec<CustomCandidate>,
+    custom_candidate_indices: HashMap<StyleAtomID, usize>,
     /// The declaration that won each decided longhand, highest priority first.
     pub(super) winners: Vec<Winner>,
     /// The custom property declaration that won each name, highest priority first, with the
@@ -161,7 +164,7 @@ impl Cascade {
             best: Box::new_uninit_slice(LONGHAND_COUNT),
             offered: Vec::new(),
             custom_candidates: Vec::new(),
-            custom_scratch: Vec::new(),
+            custom_candidate_indices: HashMap::default(),
             winners: Vec::new(),
             custom_winners: Vec::new(),
             decided_names: Vec::new(),
@@ -173,23 +176,6 @@ impl Cascade {
             statistics: CascadeCounters::default(),
             declared_only: None,
         }
-    }
-
-    pub(super) fn reset_for_reuse(&mut self) {
-        self.blocks.clear();
-        self.decided = [0; LONGHAND_WORDS];
-        self.offered.clear();
-        self.custom_candidates.clear();
-        self.custom_scratch.clear();
-        self.winners.clear();
-        self.custom_winners.clear();
-        self.decided_names.clear();
-        self.reverting_names.clear();
-        self.backed_kind = u8::MAX;
-        self.pseudo_kind = u8::MAX;
-        self.animation_name_scope = DeclarationScope::Unscoped;
-        self.statistics = CascadeCounters::default();
-        self.declared_only = None;
     }
 
     /// The cascade of `declared` alone, the own declarations of an element no rule reaches, keyed
@@ -304,7 +290,7 @@ impl Cascade {
         // target's; its greatest specificity decides for the rule.
         let mut targeted = matches
             .iter()
-            .filter(|matched| matched.styles(index, target))
+            .filter(|matched| matched.styles(state, index, target))
             .peekable();
         while let Some(first) = targeted.next() {
             let mut specificity: Specificity = first.specificity;
@@ -489,6 +475,7 @@ impl Cascade {
     fn cascade_unordered(&mut self, state: &RetainedState, index: &RuleIndex, node: StyleNodeID) {
         self.offered.clear();
         self.custom_candidates.clear();
+        self.custom_candidate_indices.clear();
         for block in 0..self.blocks.len() {
             let (priority, source, important, entry, scope, declares_custom_properties) = self.blocks[block];
             let declarations = block_declarations(state, self.declared_only.as_deref(), node, source);
@@ -546,18 +533,32 @@ impl Cascade {
                 if declaration.important() != important {
                     continue;
                 }
-                match self
-                    .custom_candidates
-                    .iter_mut()
-                    .find(|candidate| candidate.declaration.name == declaration.name)
-                {
+                let candidates = &mut self.custom_candidates;
+                let candidate = if candidates.len() < LINEAR_CUSTOM_CANDIDATES {
+                    candidates
+                        .iter_mut()
+                        .find(|candidate| candidate.declaration.name == declaration.name)
+                } else {
+                    let indices = &mut self.custom_candidate_indices;
+                    if indices.is_empty() {
+                        indices.extend(
+                            candidates
+                                .iter()
+                                .enumerate()
+                                .map(|(index, candidate)| (candidate.declaration.name, index)),
+                        );
+                    }
+                    let slot = *indices.entry(declaration.name).or_insert(candidates.len());
+                    candidates.get_mut(slot)
+                };
+                match candidate {
                     Some(candidate) if priority > candidate.priority => {
                         candidate.priority = priority;
                         candidate.declaration = *declaration;
                         candidate.written = written.clone();
                     }
                     Some(_) => {}
-                    None => self.custom_candidates.push(CustomCandidate {
+                    None => candidates.push(CustomCandidate {
                         priority,
                         declaration: *declaration,
                         written: written.clone(),
@@ -569,12 +570,9 @@ impl Cascade {
         // https://drafts.csswg.org/css-variables-2/#defining-variables
         // A custom property cascades by its name, the way a longhand does.
         if !self.custom_candidates.is_empty() {
-            self.custom_candidates
-                .sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.priority));
-            let mut custom_scratch = std::mem::take(&mut self.custom_scratch);
-            custom_scratch.clear();
-            std::mem::swap(&mut self.custom_candidates, &mut custom_scratch);
-            for mut candidate in custom_scratch.drain(..) {
+            let mut candidates = std::mem::take(&mut self.custom_candidates);
+            candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.priority));
+            for mut candidate in candidates.drain(..) {
                 if is_revert(candidate.declaration.operator()) {
                     let mut reverted: SmallVec<[Reverting; 2]> =
                         smallvec::smallvec![(candidate.priority, candidate.declaration.operator())];
@@ -608,7 +606,7 @@ impl Cascade {
                     }
                 }
             }
-            self.custom_scratch = custom_scratch;
+            self.custom_candidates = candidates;
         }
 
         let animation_name_slot = usize::from(ANIMATION_NAME - FIRST_LONGHAND_PROPERTY_ID);
@@ -621,24 +619,16 @@ impl Cascade {
             let best = self.best(position_try_fallbacks_slot);
             self.position_try_fallbacks_scope = style_sheet_scope(&index.entries, best.entry, best.scope);
         }
+        let mut winners: SmallVec<[Candidate; 16]> =
+            self.offered.iter().map(|&slot| *self.best(usize::from(slot))).collect();
         // Highest priority first, and a block's later declarations before its earlier ones, as the
         // ordered cascade has them.
-        let best = &self.best;
-        self.offered.sort_unstable_by(|&a, &b| {
-            // SAFETY: Every slot in `self.offered` has its `decided` bit set and was initialized in `self.best`.
-            let ca = unsafe { best[usize::from(a)].assume_init_ref() };
-            let cb = unsafe { best[usize::from(b)].assume_init_ref() };
-            cb.priority.cmp(&ca.priority).then(cb.index.cmp(&ca.index))
-        });
-        self.winners.extend(self.offered.iter().map(|&slot| {
-            // SAFETY: Same invariant as above.
-            let candidate = unsafe { best[usize::from(slot)].assume_init_ref() };
-            Winner {
-                property: candidate.property,
-                important: candidate.important,
-                source: candidate.source,
-                index: candidate.index,
-            }
+        winners.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then(b.index.cmp(&a.index)));
+        self.winners.extend(winners.iter().map(|candidate| Winner {
+            property: candidate.property,
+            important: candidate.important,
+            source: candidate.source,
+            index: candidate.index,
         }));
         self.statistics.winners += self.winners.len() as u64;
     }

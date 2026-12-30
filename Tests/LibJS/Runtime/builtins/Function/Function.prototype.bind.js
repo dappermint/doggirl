@@ -248,6 +248,76 @@ describe("length and name of bound functions", () => {
         expect(h.bind().name).toBe("bound été");
     });
 
+    test("length and name of targets that did not look at them yet", () => {
+        function f(a, b) {}
+        const bound = f.bind();
+        expect(bound.length).toBe(2);
+        expect(bound.name).toBe("bound f");
+        expect(Object.getOwnPropertyNames(f)).toEqual(["length", "name", "prototype"]);
+        expect(Object.getOwnPropertyDescriptor(f, "name")).toEqual({
+            value: "f",
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        });
+
+        const arrow = (a, b, c) => a;
+        expect(arrow.bind(null, 1).length).toBe(2);
+        expect(arrow.bind(null, 1).name).toBe("bound arrow");
+        expect(function () {}.bind().name).toBe("bound ");
+        expect(async function* generator(a) {}.bind().name).toBe("bound generator");
+        expect(Object.getOwnPropertyDescriptor({ get x() {} }, "x").get.bind().name).toBe("bound get x");
+
+        class WithMethod {
+            static name() {}
+        }
+        expect(WithMethod.bind().name).toBe("bound ");
+        class WithField {
+            static name = "field";
+        }
+        expect(WithField.bind().name).toBe("bound field");
+        class Empty {}
+        expect(Empty.bind().name).toBe("bound Empty");
+        expect(Empty.bind().length).toBe(0);
+    });
+
+    test("length and name of targets that deleted or redefined them before looking at them", () => {
+        function deleted(a, b) {}
+        delete deleted.name;
+        delete deleted.length;
+        expect(deleted.bind().name).toBe("bound ");
+        expect(deleted.bind().length).toBe(0);
+        expect(Object.getOwnPropertyNames(deleted)).toEqual(["prototype"]);
+
+        function redefined(a, b) {}
+        Object.defineProperty(redefined, "name", { value: "other" });
+        Object.defineProperty(redefined, "length", { value: 5 });
+        expect(redefined.bind(null, 1).name).toBe("bound other");
+        expect(redefined.bind(null, 1).length).toBe(4);
+    });
+
+    test("length and name of targets that read or changed them", () => {
+        function read(a) {}
+        expect(read.name).toBe("read");
+        expect(read.bind().name).toBe("bound read");
+        expect(read.bind().length).toBe(1);
+
+        function renamed(a, b) {}
+        Object.defineProperty(renamed, "name", { value: "other" });
+        Object.defineProperty(renamed, "length", { value: 1.5 });
+        expect(renamed.bind().name).toBe("bound other");
+        expect(renamed.bind().length).toBe(1);
+
+        const frozen = Object.freeze(function frozen(a, b, c) {});
+        expect(frozen.bind(null, 1).name).toBe("bound frozen");
+        expect(frozen.bind(null, 1).length).toBe(2);
+
+        function ñameThatIsLongerThanThirtyTwoCharacters() {}
+        expect(ñameThatIsLongerThanThirtyTwoCharacters.bind().name).toBe(
+            "bound ñameThatIsLongerThanThirtyTwoCharacters"
+        );
+    });
+
     test("targets with another prototype or behind a proxy", () => {
         function f(a, b) {}
         const prototype = function () {};
@@ -263,6 +333,30 @@ describe("length and name of bound functions", () => {
 
         expect(Math.max.bind().name).toBe("bound max");
         expect(Math.max.bind().length).toBe(2);
+    });
+
+    test("length and name of functions bound by compiled code", () => {
+        const bindOften = (target, ...args) => {
+            let bound;
+            for (let i = 0; i < 300; ++i) bound = target.bind(null, ...args);
+            const { length, name } = bound;
+            expect(Reflect.ownKeys(bound)).toEqual(["length", "name"]);
+            expect(Object.getPrototypeOf(bound)).toBe(Object.getPrototypeOf(target));
+            return [length, name];
+        };
+        const withLength = value => Object.defineProperty(function target() {}, "length", { value });
+
+        expect(bindOften(function target(a, b) {})).toEqual([2, "bound target"]);
+        expect(bindOften(function target(a, b) {}, 1, 2, 3)).toEqual([0, "bound target"]);
+        expect(bindOften(async function target(a, b) {}, 1)).toEqual([1, "bound target"]);
+        expect(bindOften(function* target(a, b) {}, 1)).toEqual([1, "bound target"]);
+        expect(bindOften(Array.prototype.push)).toEqual([1, "bound push"]);
+        expect(bindOften(withLength(-5))).toEqual([0, "bound target"]);
+        expect(bindOften(withLength(3.7), 1)).toEqual([2, "bound target"]);
+        expect(bindOften(withLength(Infinity), 1)).toEqual([Infinity, "bound target"]);
+        expect(bindOften(withLength(-Infinity))).toEqual([0, "bound target"]);
+        expect(bindOften(withLength(2147483648), 1)).toEqual([2147483647, "bound target"]);
+        expect(bindOften(withLength("7"))).toEqual([0, "bound target"]);
     });
 
     test("a very deep chain of bound functions does not overflow the stack", () => {
@@ -299,4 +393,34 @@ test("bind preserves arguments across a proxy's getPrototypeOf trap", () => {
         gc();
         expect(bound("last")).toEqual([...args, "last"]);
     }
+});
+
+test("bound arguments live as long as the bound function", () => {
+    function list(...args) {
+        return args.map(arg => arg.value ?? arg);
+    }
+    const bound = [];
+    for (let count = 0; count < 5; ++count) {
+        bound.push(list.bind(null, ...Array.from({ length: count }, (_, index) => ({ value: `${count}-${index}` }))));
+    }
+    bound.push(bound[1].bind(null, { value: "outer" }), bound[2].bind(null, { value: "outer" }));
+    for (let round = 0; round < 3; ++round) {
+        gc();
+        expect(bound[0]("x")).toEqual(["x"]);
+        expect(bound[1]()).toEqual(["1-0"]);
+        expect(bound[1]("x", "y")).toEqual(["1-0", "x", "y"]);
+        expect(bound[2]("x")).toEqual(["2-0", "2-1", "x"]);
+        expect(bound[4]("x")).toEqual(["4-0", "4-1", "4-2", "4-3", "x"]);
+        expect(bound[5]("x")).toEqual(["1-0", "outer", "x"]);
+        expect(bound[6]("x")).toEqual(["2-0", "2-1", "outer", "x"]);
+    }
+});
+
+test("undefined counts as a bound argument", () => {
+    function count() {
+        return arguments.length;
+    }
+    expect(count.bind(null)()).toBe(0);
+    expect(count.bind(null, undefined)()).toBe(1);
+    expect(count.bind(null, undefined, undefined)()).toBe(2);
 });

@@ -1,12 +1,12 @@
 include_guard()
 
+include("${CMAKE_CURRENT_LIST_DIR}/find_program.cmake")
+
 find_package(PkgConfig REQUIRED)
 
 if (NOT WIN32 AND NOT ANDROID)
     pkg_check_modules(LIBEDIT REQUIRED IMPORTED_TARGET libedit)
 endif()
-
-find_package(mimalloc CONFIG REQUIRED)
 
 # AK dependencies
 find_package(Backtrace)
@@ -23,6 +23,18 @@ find_package(LIBAVIF REQUIRED)
 find_package(PDFJS QUIET)
 find_package(WebP REQUIRED)
 find_path(WUFFS_INCLUDE_DIR NAMES wuffs/wuffs-v0.3.c REQUIRED)
+
+# CameraServer dependencies
+find_package(libyuv CONFIG)
+if (NOT libyuv_FOUND)
+    find_path(LIBYUV_INCLUDE_DIR libyuv.h REQUIRED)
+    find_library(LIBYUV_LIBRARY yuv REQUIRED)
+    add_library(yuv UNKNOWN IMPORTED)
+    set_target_properties(yuv PROPERTIES
+        IMPORTED_LOCATION "${LIBYUV_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${LIBYUV_INCLUDE_DIR}"
+    )
+endif()
 
 # TODO: Figure out if we can do this the same way on all platforms
 if (NOT ANDROID)
@@ -82,7 +94,7 @@ endif()
 if (NOT APPLE AND NOT WIN32)
     find_package(VulkanHeaders CONFIG QUIET)
     find_package(Vulkan QUIET)
-    find_program(GLSLANG_VALIDATOR glslangValidator)
+    ladybird_find_program(GLSLANG_VALIDATOR glslangValidator)
     if (VulkanHeaders_FOUND AND Vulkan_FOUND)
         set(HAS_VULKAN ON CACHE BOOL "" FORCE)
         add_cxx_compile_definitions(USE_VULKAN=1)
@@ -122,7 +134,6 @@ find_package(CURL REQUIRED)
 find_package(ICU 78.3 EXACT REQUIRED COMPONENTS data i18n uc)
 find_package(OpenSSL REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
-find_package(simdjson CONFIG REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -192,6 +203,10 @@ endif()
 
 if (ENABLE_GUI_TARGETS AND NOT ANDROID)
     set(LADYBIRD_QT_COMPONENTS Core Gui Widgets)
+    if (LINUX)
+        list(APPEND LADYBIRD_QT_COMPONENTS DBus)
+    endif()
+
     if (NOT APPLE)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()

@@ -26,11 +26,11 @@ use crate::utf16::Utf16View;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
 use libjs_parser::columns::tag;
+use libjs_parser::intern::NameTables;
 use libjs_parser::token::N_PROTO;
 use libjs_parser::token::T;
 pub(crate) use libjs_parser::tree::CapturedName;
 pub use libjs_parser::tree::DeclarationKind;
-pub use libjs_parser::tree::LocalType;
 pub use libjs_parser::tree::Name;
 pub use libjs_parser::tree::PatternMode;
 pub(crate) use libjs_parser::tree::Resolution;
@@ -287,8 +287,31 @@ pub(crate) struct NameTable {
 }
 
 impl NameTable {
+    /// The table of the names of a parse, whose interner has these `tables`.
+    pub(crate) fn from_interner_tables(tables: &NameTables<'_>) -> Self {
+        // OPTIMIZATION: Text that is all ASCII is the same here as in the interner.
+        if tables.text.is_ascii() {
+            let spans = tables.spans.iter().map(|&(start, length)| NameSpan {
+                start,
+                length,
+                is_ascii: true,
+            });
+            return Self {
+                spans: spans.collect(),
+                ascii_text: tables.text.into(),
+                ..Self::default()
+            };
+        }
+        Self::from_parser_names(
+            tables
+                .spans
+                .iter()
+                .map(|&(start, length)| &tables.text[start as usize..(start + length) as usize]),
+        )
+    }
+
     /// The table of `names`, in the order of their ids, which works out the size of each list first.
-    pub(crate) fn from_parser_names<'a>(names: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Self {
+    fn from_parser_names<'a>(names: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Self {
         let (mut ascii_bytes, mut utf16_units, mut utf8_bytes, mut utf8_names) = (0, 0, 0, 0);
         for name in names.clone() {
             if name.is_ascii() {
@@ -396,8 +419,18 @@ impl<'t> Deref for SyntaxTree<'t> {
 }
 
 impl SyntaxTree<'_> {
+    /// The name that the source gives itself with a sourceURL comment.
+    pub(crate) fn source_url(&self) -> Option<Utf16String> {
+        let (start, end) = self.view.source_url?;
+        Some(
+            Utf16View::of_string(&self.source)
+                .substring_view(start as usize, (end - start) as usize)
+                .to_utf16_string(),
+        )
+    }
+
     fn range(&self, offset: u32) -> SourceRange {
-        let position = self.script.positions.lines.position(offset);
+        let position = self.script.positions.position(offset);
         SourceRange {
             start: position,
             end: position,
@@ -406,8 +439,8 @@ impl SyntaxTree<'_> {
 
     pub(crate) fn range_between(&self, start: u32, end: u32) -> SourceRange {
         SourceRange {
-            start: self.script.positions.lines.position(start),
-            end: self.script.positions.lines.position(end),
+            start: self.script.positions.position(start),
+            end: self.script.positions.position(end),
         }
     }
 
@@ -429,7 +462,7 @@ impl SyntaxTree<'_> {
         let mut text = Utf16StringBuilder::new();
         text.append_ascii("#");
         text.append(self.name_text(name));
-        text.to_utf16_string()
+        text.into_utf16_string()
     }
 
     fn identifier(&self, name: Name, offset: u32) -> Identifier<'_> {
@@ -1719,11 +1752,6 @@ pub struct FunctionDeclarationData<'a> {
     pub function_id: FunctionId,
     pub name: Option<Identifier<'a>>,
     pub kind: FunctionKind,
-}
-
-/// The digits of the source text of a BigInt literal, which ends in `n`.
-pub fn bigint_literal_digits(literal: Utf16View<'_>) -> Utf16View<'_> {
-    literal.substring_view(0, literal.length_in_code_units() - 1)
 }
 
 #[derive(Clone, Copy)]

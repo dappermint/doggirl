@@ -211,8 +211,8 @@ fn is_not_available_for_aarch64_windows() {
 fn dispatches_on_the_byte_the_instruction_pointer_points_at_on_aarch64() {
     let assembly = compile_aarch64(PROGRAM).unwrap();
     let nop = handler(&assembly, "Nop");
-    assert!(nop.contains("ldrb w9, [x21, #1]\n"), "{nop}");
-    assert!(nop.contains("add x21, x21, #1\n"), "{nop}");
+    assert!(nop.contains("ldrb w9, [x21, #1]!\n"), "{nop}");
+    assert!(!nop.contains("add x21, x21, #1\n"), "{nop}");
     assert!(nop.contains("ldr x10, [x19, x9, lsl #3]\n    br x10"), "{nop}");
     assert!(!assembly.contains("x26, w25"), "{assembly}");
 
@@ -666,7 +666,7 @@ handler Fallback() @fallback {
     .unwrap();
     let grow = handler(&assembly, "Grow");
     assert!(
-        grow.contains("mov rdi, rcx\n    call CSYM(wasm_runtime_memory_grow)"),
+        grow.contains("mov rdi, QWORD PTR [rbx]\n    call CSYM(wasm_runtime_memory_grow)"),
         "{grow}"
     );
     let entry = assembly.split("CSYM(wasm_interpreter):\n").nth(1).unwrap();

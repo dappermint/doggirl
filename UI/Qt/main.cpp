@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <Hub/LaunchArguments.h>
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/Environment.h>
 #include <LibCore/GeolocationProvider.h>
@@ -17,6 +18,7 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/InputMethodModules.h>
 #include <UI/Qt/SystemAppearance.h>
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)
 #    include <UI/Qt/GeolocationProviderQt.h>
@@ -74,29 +76,29 @@ static void print_to_console_of_parent_process_if_asked_to()
     use_utf8_console_output();
 }
 
-static void hold_mutex_that_tells_installer_the_browser_is_running()
-{
-    (void)CreateMutexA(nullptr, FALSE, LADYBIRD_MUTEX_HELD_WHILE_RUNNING);
-}
-
 static BOOL WINAPI leave_console_interrupts_to_the_hub(DWORD event)
 {
     return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
 }
 
-static ErrorOr<int> run_hub_in_place_of_this_process(ByteString const& hub_path, Main::Arguments const& arguments)
+static ErrorOr<int> run_hub_in_place_of_this_process(ByteString const& hub_path, ReadonlySpan<StringView> arguments, size_t options_end)
 {
     Vector<ByteString> hub_arguments;
-    for (auto argument : arguments.strings.slice(1))
+    for (auto argument : arguments)
         hub_arguments.append(argument);
-    hub_arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
+    hub_arguments.insert(options_end, ByteString::formatted("--ui-pid={}", Core::System::getpid()));
 
     Core::ProcessSpawnOptions spawn_options {
         .name = "ladybird-hub"sv,
         .executable = hub_path,
         .arguments = hub_arguments,
     };
-    spawn_options.without_console = GetConsoleWindow() == nullptr;
+    // The console of the parent process is where the Hub is sent the Ctrl+C or Ctrl+Break that stops it.
+    if (Core::Environment::has("LADYBIRD_ATTACH_CONSOLE"sv))
+        AttachConsole(ATTACH_PARENT_PROCESS);
+
+    // A console that has no window still delivers Ctrl+C and Ctrl+Break.
+    spawn_options.without_console = GetConsoleCP() == 0;
 
     SetConsoleCtrlHandler(leave_console_interrupts_to_the_hub, TRUE);
     auto hub = TRY(Core::Process::spawn(spawn_options));
@@ -108,18 +110,20 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
 #if defined(AK_OS_WINDOWS)
     print_to_console_of_parent_process_if_asked_to();
-    hold_mutex_that_tells_installer_the_browser_is_running();
 #else
     MUST(Core::System::signal(SIGPIPE, SIG_IGN));
 #endif
 
     AK::set_rich_debug_enabled(true);
 
-    // Headless mode has no use for a UI, so the Hub takes over this process.
-    if (any_of(arguments.strings, [](auto argument) { return argument.starts_with("--headless"sv); })) {
+    // Neither headless mode nor printing the version or usage has a use for a UI, so the Hub takes over this process.
+    // Starting Qt fails without a display.
+    auto browser_arguments = arguments.strings.slice(1);
+    auto launch = Hub::LaunchArguments::inspect(browser_arguments);
+    if (launch.headless || launch.prints_information) {
         auto hub_path = TRY(Ladybird::Application::hub_executable_path());
 #if defined(AK_OS_WINDOWS)
-        return run_hub_in_place_of_this_process(hub_path, arguments);
+        return run_hub_in_place_of_this_process(hub_path, browser_arguments, launch.options_end);
 #else
         execv(hub_path.characters(), arguments.argv);
         return Error::from_syscall("execv"sv, errno);
@@ -132,6 +136,15 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         auto executable_dir = QFileInfo(QFile::decodeName(executable_path.value().characters())).absolutePath();
         QCoreApplication::addLibraryPath(executable_dir + QStringLiteral("/" LADYBIRD_QT_PLUGINS_PATH));
     }
+#endif
+
+#ifdef LADYBIRD_BUNDLED_QT
+    // Fcitx 5 serves the IBus portal even without ibus-daemon, which Qt checks for outside portal mode.
+    auto fallbacks = Ladybird::input_method_fallbacks(qgetenv("QT_IM_MODULE"), qEnvironmentVariableIsSet("QT_IM_MODULES"), qEnvironmentVariableIsSet("IBUS_USE_PORTAL"));
+    if (!fallbacks.modules.isEmpty())
+        qputenv("QT_IM_MODULES", fallbacks.modules);
+    if (fallbacks.set_ibus_use_portal)
+        qputenv("IBUS_USE_PORTAL", "1");
 #endif
 
     // The web content view is presented in a native child window. Without this attribute, a widget
@@ -176,8 +189,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 #endif
                 view.setFocus();
                 window->show();
-                window->activateWindow();
-                window->raise();
+                window->bring_to_front();
                 return;
             }
             app->new_window({ file_url });
@@ -187,21 +199,28 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         app->on_new_tab = [&](auto const& urls) {
             auto* non_private_window = app->non_private_window_if_any();
             if (!non_private_window) {
-                app->new_window(urls);
+                if (urls.is_empty())
+                    app->open_new_window(WebView::IsPrivate::No);
+                else
+                    app->new_window(urls);
                 return;
             }
 
             auto& window = *non_private_window;
+            if (urls.is_empty())
+                window.open_new_tab();
             for (size_t i = 0; i < urls.size(); ++i) {
                 window.new_tab_from_url(urls[i], (i == 0) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, Ladybird::BrowserWindow::TabLocation::end());
             }
             window.show();
-            window.activateWindow();
-            window.raise();
+            window.bring_to_front();
         };
 
         app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private) {
-            app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
+            if (urls.is_empty())
+                app->open_new_window(is_private);
+            else
+                app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
         };
 
         auto configuration = app->configuration_for_new_window();

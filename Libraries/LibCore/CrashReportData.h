@@ -27,8 +27,19 @@ struct Image {
     BinaryID binary;
 };
 
+// Records are read by later launches, which may be other builds, so these values never change.
+enum class FailureKind : u32 {
+    None = 0,
+    Verification = 1,
+    Assertion = 2,
+    RustPanic = 3,
+    SandboxViolation = 4,
+    MainReturnedError = 5,
+    UnexpectedError = 6,
+};
+
 struct Assertion {
-    u32 kind { 0 }; // 1: VERIFY, 2: ASSERT, 3: Rust panic, 4: sandbox violation, 5: error returned from main, 6: error a MUST() got.
+    FailureKind kind { FailureKind::None };
     u32 length { 0 };
     u32 truncated { 0 };
     Array<char, 2048> message {};
@@ -80,6 +91,17 @@ struct SignalContext {
 constexpr u64 build_description_offset = process_description_offset;
 constexpr size_t maximum_build_description_length = 16 * KiB;
 constexpr u64 signal_context_offset = build_description_offset + sizeof(u32) + maximum_build_description_length;
+
+// On Linux, the files of the binaries a process has loaded, which a report names its binaries by. A process records
+// them when it lists its binaries, not when it crashes.
+struct ModuleFile {
+    BinaryID binary;
+    Array<char, 256> path {};
+};
+constexpr size_t maximum_module_files = 512;
+constexpr u64 module_file_count_offset = signal_context_offset + sizeof(SignalContext);
+constexpr u64 module_files_offset = module_file_count_offset + sizeof(u64);
+constexpr u64 record_size = module_files_offset + maximum_module_files * sizeof(ModuleFile);
 
 // Bounded and allocation-free, suitable for a fatal assertion callback.
 CORE_API Assertion sanitize_assertion(AK::AssertionFailureKind, char const* message);

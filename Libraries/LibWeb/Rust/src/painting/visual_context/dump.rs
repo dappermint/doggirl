@@ -8,11 +8,16 @@ use super::{
     ClipMode, ClipNodeData, ClipNodeIndex, EffectNodeData, EffectNodeIndex, MaskLayerOrigin, SpatialData,
     SpatialNodeIndex, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
 };
+use crate::layout::LayoutNodeArena;
+use crate::layout::node_data::{CompositorAnimationFrameKind, NodeSlotId};
 use crate::painting::display_list::commands::DisplayListCommandRun;
 use crate::painting::display_list::dump_format::{
-    DumpNames, path_description, push_clip_radii, push_corner_radii, push_filter_bytes, push_matrix,
+    DumpNames, path_description, push_clip_radii, push_color, push_corner_radii, push_filter_bytes, push_matrix,
 };
 use crate::painting::dump::{push_float_point, push_float_rect, push_float_size, push_int_rect_components};
+use crate::painting::host::FfiVisualAnimationTargetKind;
+use crate::painting::paint_read::PaintRead;
+use crate::painting::visual_animation::VisualAnimationValue;
 use ak::float_format::format_f32;
 use libgfx_rust::{
     CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntRect, MaskKind,
@@ -25,6 +30,66 @@ pub enum SlotKind {
     Spatial,
     Clip,
     Effect,
+}
+
+/// Each node of the visual context tree of `arena` that the box in `slot` owns, one line each: its kind (`s` for spatial,
+/// `c` for clip and `e` for effect), its index and how the tree dump describes it, with the colors of the keyframes of
+/// the compositor animations driving the background color of an effect. Lines on the frames the box keeps for compositor
+/// animations follow. None where `slot` has no committed box.
+pub(crate) fn dump_box_visual_context_nodes(arena: &LayoutNodeArena, slot: NodeSlotId) -> Option<String> {
+    if !arena.paintable_rows().paintable_row_is_populated(slot) {
+        return None;
+    }
+    let mut text = String::new();
+    if let Some(tree) = arena.paint_state().visual_context.tree.clone() {
+        arena.with_paintable_visual_context_node_handles(slot, |handles| {
+            for &index in &handles.spatial {
+                writeln!(text, "[s{}] {}", index.0, tree.dump_spatial_node(index)).unwrap();
+            }
+            for index in handles.clip_handles() {
+                writeln!(text, "[c{}] {}", index.0, tree.dump_clip_node(index)).unwrap();
+            }
+            for &index in &handles.effects {
+                write!(text, "[e{}] {}", index.0, tree.dump_effect_node(index)).unwrap();
+                push_background_color_keyframes(&mut text, &tree, index);
+                text.push('\n');
+            }
+        });
+    }
+    if arena.node_has_compositor_animation_frame(slot, CompositorAnimationFrameKind::Opacity) {
+        text.push_str("compositor effects layer\n");
+    }
+    if arena.node_has_compositor_animation_frame(slot, CompositorAnimationFrameKind::BackgroundColor) {
+        text.push_str("compositor background-color frame\n");
+    }
+    Some(text)
+}
+
+/// Appends the colors of the keyframes of the compositor animations driving the background color of the effect node, in
+/// keyframe order, if any do.
+fn push_background_color_keyframes(text: &mut String, tree: &VisualContextTree, index: EffectNodeIndex) {
+    let animations_of_node = tree.visual_animations().iter().filter(|animation| {
+        animation.target_kind == FfiVisualAnimationTargetKind::BackgroundColor
+            && animation.node_indices.contains(&index.0)
+    });
+    let mut colors = animations_of_node
+        .flat_map(|animation| &animation.keyframes)
+        .filter_map(|keyframe| match keyframe.value {
+            VisualAnimationValue::BackgroundColor(color) => Some(color),
+            _ => None,
+        })
+        .peekable();
+    if colors.peek().is_none() {
+        return;
+    }
+    text.push_str(" keyframes=[");
+    for (position, color) in colors.enumerate() {
+        if position > 0 {
+            text.push_str(", ");
+        }
+        push_color(text, color);
+    }
+    text.push(']');
 }
 
 fn format_point(point: FloatPoint) -> String {
@@ -176,6 +241,9 @@ impl VisualContextTreeDump for VisualContextTree {
                     TransformDataRole::SvgViewportTransform => "svg-viewport-transform",
                 };
                 push_transform_matrix(&mut text, keyword, &transform.matrix);
+                if transform.position != libgfx_rust::IntPoint::default() {
+                    let _ = write!(text, " position=({},{})", transform.position.x, transform.position.y);
+                }
                 let _ = write!(
                     text,
                     " origin=({},{})",
@@ -512,16 +580,7 @@ mod node_dump_tests {
     };
 
     fn tree() -> VisualContextTree {
-        VisualContextTree::create(TransformData {
-            matrix: FloatMatrix4x4::identity(),
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        })
+        VisualContextTree::create_identity()
     }
 
     #[test]
@@ -538,25 +597,15 @@ mod node_dump_tests {
                     ],
                 },
                 origin: FloatPoint { x: 58.0, y: 58.0 },
-                sorting_context_root_index: None,
-                flattens_inherited_transform: false,
-                role: TransformDataRole::CssTransform,
-                synthetic_plane: false,
-                establishes_sorting_context: false,
-                bounds: FloatRect::default(),
+                ..Default::default()
             }),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
         let svg_viewport = tree.append_spatial(
             SpatialData::Transform(TransformData {
                 matrix: translation_matrix(1.0, 0.0, 0.0),
-                origin: FloatPoint::default(),
-                sorting_context_root_index: None,
-                flattens_inherited_transform: false,
                 role: TransformDataRole::SvgViewportTransform,
-                synthetic_plane: false,
-                establishes_sorting_context: false,
-                bounds: FloatRect::default(),
+                ..Default::default()
             }),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
@@ -628,13 +677,12 @@ mod node_dump_tests {
                         [0.0, 0.0, 0.0, 1.0],
                     ],
                 },
-                origin: FloatPoint::default(),
                 sorting_context_root_index: Some(transformed),
                 flattens_inherited_transform: true,
-                role: TransformDataRole::CssTransform,
                 synthetic_plane: true,
                 establishes_sorting_context: true,
                 bounds: FloatRect::new(0.0, 0.0, 10.0, 20.0),
+                ..Default::default()
             }),
             VISUAL_VIEWPORT_NODE_INDEX,
         );
@@ -802,10 +850,9 @@ mod section_dump_tests {
     use crate::painting::display_list::dump_format::DumpNames;
     use crate::painting::visual_context::{
         ClipData, ClipMode, ClipNodeData, ClipNodeIndex, EffectNodeData, EffectNodeIndex, EffectsData, ScrollData,
-        SpatialData, TransformData, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
-        scroll_state::NO_SCROLL_STATE_SLOT,
+        SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, scroll_state::NO_SCROLL_STATE_SLOT,
     };
-    use libgfx_rust::{CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, IntRect};
+    use libgfx_rust::{CompositingAndBlendingOperator, CornerRadii, FloatRect};
 
     fn tree_section_text_of(
         tree: &VisualContextTree,
@@ -822,23 +869,13 @@ mod section_dump_tests {
             offset: 0,
             size: 0,
             context: ContextRef { spatial, ..context },
-            ink_bounds: IntRect::default(),
-            has_compositor_metadata: false,
+            ..Default::default()
         }
     }
 
     #[test]
     fn the_dump_lists_reachable_nodes_in_first_seen_order_with_owner_labels() {
-        let mut tree = VisualContextTree::create(TransformData {
-            matrix: FloatMatrix4x4::identity(),
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        });
+        let mut tree = VisualContextTree::create_identity();
         let scroll_node = tree.append_spatial(
             SpatialData::Scroll(ScrollData {
                 state_slot: NO_SCROLL_STATE_SLOT,
@@ -915,16 +952,7 @@ mod section_dump_tests {
 
     #[test]
     fn nodes_are_numbered_in_the_order_the_dump_first_prints_them() {
-        let mut tree = VisualContextTree::create(TransformData {
-            matrix: FloatMatrix4x4::identity(),
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
-        });
+        let mut tree = VisualContextTree::create_identity();
         let scroll_node = |tree: &mut VisualContextTree| {
             tree.append_spatial(
                 SpatialData::Scroll(ScrollData {

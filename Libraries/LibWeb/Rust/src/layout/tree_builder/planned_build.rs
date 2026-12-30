@@ -14,7 +14,7 @@ use crate::layout::tree_plan::content_items::{
     ContentCounters, DocumentStart, PendingContent, RemovedItem, fill_pending_content,
 };
 use crate::layout::tree_plan::planner::{PlanContext, PlanEvent, Planner, SubtreePlan};
-use crate::layout::tree_plan::{OneByOneRowSource, RowCommittedOneByOne, box_fact};
+use crate::layout::tree_plan::{OneByOneRowSource, RowCommittedOneByOne, TextWrapperKind, box_fact};
 
 /// Builds every box below `viewport`, the viewport just made for `document`, from a plan.
 pub(super) fn build_document_descendants(
@@ -23,6 +23,7 @@ pub(super) fn build_document_descendants(
     viewport: LayoutNode,
     document: StyleNodeID,
 ) {
+    host.arena_mut().may_have_counters_without_boxes = false;
     let (layout_node, identity) = (viewport, document);
     let free_slots = host.arena_mut().take_free_slots();
     let arena = host.arena();
@@ -164,7 +165,7 @@ pub(super) fn commit_plan(
         if !lists.text_rows.is_empty() {
             has_text_rows = true;
             // A text row renders what the mirror publishes for its node, synced before layout.
-            arena.enroll_built_text_rows_for_content_sync(lists.text_rows.iter().copied());
+            arena.enroll_built_text_rows_for_content_sync(lists.text_rows);
         }
     });
     let mut one_by_one = RowsCommittedOneByOne::default();
@@ -184,10 +185,6 @@ pub(super) fn commit_plan(
             commit_row_one_by_one(host, state, root, row, unit, &mut one_by_one);
         }
     });
-    if one_by_one.new_children_of_root > 1 {
-        host.arena_mut()
-            .note_children_attached_to_built_parent(root, one_by_one.new_children_of_root - 1);
-    }
     host.arena_mut()
         .note_planned_style_may_have_facts(plan.style_may_have_facts());
     // NB: The texts of the generated content go to their rows once the boxes they are in are stamped.
@@ -206,7 +203,7 @@ pub(super) fn commit_plan(
     let RowsCommittedOneByOne {
         elements_cleared_by_their_backdrop: _,
         wrapper_styles: _,
-        new_children_of_root: _,
+        root_noted_new_children: _,
         rows_derived_on_commit,
         absolutely_positioned_rows,
     } = one_by_one;
@@ -287,7 +284,7 @@ struct RowsCommittedOneByOne {
     wrapper_styles: HashMap<u64, u64>,
     /// The elements a top layer member's backdrop, which goes before it, cleared the pseudo-element boxes of.
     elements_cleared_by_their_backdrop: Vec<StyleNodeID>,
-    new_children_of_root: u32,
+    root_noted_new_children: bool,
     rows_derived_on_commit: Vec<NodeSlotId>,
     absolutely_positioned_rows: Vec<NodeSlotId>,
 }
@@ -375,19 +372,41 @@ fn commit_row_one_by_one(
             assert_eq!(stamped, slot, "the builder stamps the row the plan made");
             host.arena_mut().give_back_planned_row(slot, taken, !derived_on_commit);
         }
-        OneByOneRowSource::DisplayContentsTextWrapper { text, record } => {
+        OneByOneRowSource::TextWrapper {
+            text,
+            record,
+            kind: wrapper_kind,
+        } => {
             let kind = host.data(slot).kind.get();
             let taken = host.arena_mut().allocate_preallocated_row(slot);
             let wrapper = host
                 .create_anonymous_box_from_style_record(
                     record,
-                    AnonymousStyleKind::InlineStyleWrapper,
+                    wrapper_kind.style_kind(),
                     AnonymousStyleOverrides::default(),
                     kind,
                 )
                 .into_slot();
             assert_eq!(wrapper, slot, "the builder stamps the row the plan made");
-            host.arena_mut().note_display_contents_text_wrapper(wrapper, text);
+            host.arena_mut().note_text_wrapper(wrapper, text, wrapper_kind);
+            host.arena_mut().give_back_planned_row(slot, taken, !derived_on_commit);
+        }
+        OneByOneRowSource::GeneratedTextCombine {
+            generator,
+            style_parent,
+        } => {
+            let taken = host.arena_mut().allocate_preallocated_row(slot);
+            let wrapper = host
+                .create_anonymous_box(
+                    style_parent,
+                    TextWrapperKind::TextCombine.style_kind(),
+                    AnonymousStyleOverrides::default(),
+                    TextWrapperKind::TextCombine.node_kind(),
+                )
+                .into_slot();
+            assert_eq!(wrapper, slot, "the builder stamps the row the plan made");
+            host.arena_mut()
+                .note_text_wrapper(wrapper, generator, TextWrapperKind::TextCombine);
             host.arena_mut().give_back_planned_row(slot, taken, !derived_on_commit);
         }
         OneByOneRowSource::ContentsWrapper {
@@ -520,16 +539,11 @@ fn commit_row_one_by_one(
         return;
     }
     let parent_is_planned = parent_slot != root && unit.is_none_or(|unit| !unit.reused_wrappers.contains(&parent_slot));
-    if !parent_is_planned {
-        // The first child makes the root's and its ancestors' committed geometry stale.
-        // No layout pass runs or changes that ancestry during commit. Account for the
-        // rest of these structural changes in a single walk after committing the rows.
-        if parent_slot == root {
-            one_by_one.new_children_of_root += 1;
-        }
-        if parent_slot != root || one_by_one.new_children_of_root == 1 {
-            host.arena_mut().note_children_attached_to_built_parent(parent_slot, 1);
-        }
+    // OPTIMIZATION: No layout pass runs during the commit, so the first new child of the root changes all that the
+    //               others would for the boxes above.
+    if !parent_is_planned && !(parent_slot == root && one_by_one.root_noted_new_children) {
+        one_by_one.root_noted_new_children |= parent_slot == root;
+        host.arena_mut().note_children_attached_to_built_parent(parent_slot);
     }
     if host.arena_mut().note_planned_child_attached_with_derived_facts(
         parent_slot,
@@ -543,11 +557,15 @@ fn commit_row_one_by_one(
 
 /// An element whose box is built again from scratch loses every pseudo-element box it held. Its ::backdrop is a
 /// sibling of the element, a viewport child, so removing it restructures the tree outside every rebuild root.
+#[track_caller]
 fn clear_pseudo_element_boxes_of_rebuilt_element(
     host: &mut TreeBuilderHost<'_>,
     state: &mut TreeBuilderState,
     element: StyleNodeID,
 ) {
+    if !host.arena().has_bound_pseudo_element_rows(element) {
+        return;
+    }
     let old_backdrop = host.arena().bound_pseudo_element_row(element, GENERATED_FOR_BACKDROP);
     if !old_backdrop.is_invalid() {
         state.layout_tree_update_escaped_rebuild_roots = true;
@@ -588,6 +606,7 @@ pub(super) fn run_post_commit_events(host: &mut TreeBuilderHost<'_>, plan: &Subt
 /// Does what `event` of `plan` asks for.
 fn run_event(host: &mut TreeBuilderHost<'_>, plan: &SubtreePlan, event: &PlanEvent) {
     match *event {
+        PlanEvent::CounterWithoutBox => host.arena_mut().may_have_counters_without_boxes = true,
         PlanEvent::ResolveCounters {
             element,
             may_change_counters,
@@ -634,17 +653,19 @@ fn run_event(host: &mut TreeBuilderHost<'_>, plan: &SubtreePlan, event: &PlanEve
 }
 
 /// Takes the rows of the items of generated content that turned out to make nothing out of the tree, each with the
-/// anonymous box that held it where that holds nothing else now, and gives the boxes they leave empty the flags they
+/// anonymous boxes that held it where they hold nothing else now, and gives the boxes they leave empty the flags they
 /// had before their items went in.
 fn remove_generated_items(host: &mut TreeBuilderHost<'_>, removed: &[RemovedItem]) {
     for item in removed {
-        let parent = host.parent(item.row);
-        host.arena_mut().detach_child(parent, item.row);
-        host.free_subtree(item.row);
-        if parent != item.box_row && host.first_child(parent).is_invalid() {
-            let grandparent = host.parent(parent);
-            host.arena_mut().detach_child(grandparent, parent);
-            host.free_subtree(parent);
+        let mut row = item.row;
+        loop {
+            let parent = host.parent(row);
+            host.arena_mut().detach_child(parent, row);
+            host.free_subtree(row);
+            if parent == item.box_row || !host.first_child(parent).is_invalid() {
+                break;
+            }
+            row = parent;
         }
         if host.first_child(item.box_row).is_invalid() {
             let children_are_inline = item.flags_before_items & NodeFlag::ChildrenAreInline as u32 != 0;

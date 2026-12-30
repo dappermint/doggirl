@@ -9,22 +9,16 @@
 //! libweb_rust compiles and evaluates the expressions, see libweb_rust::dom::xpath. The interfaces here hold what they
 //! give script: an XPathExpression its compiled expression, and an XPathResult the value of an evaluation.
 
-#[cfg(not(test))]
 pub(crate) mod x_path_evaluator;
-#[cfg(not(test))]
 pub(crate) mod x_path_expression;
-#[cfg(not(test))]
 pub(crate) mod x_path_result;
 
-#[cfg(not(test))]
 pub(crate) use evaluation::{compile, evaluate};
 
 /// A callback interface value of XPathNSResolver, whose lookupNamespaceURI() returns a DOMString?,
 /// https://dom.spec.whatwg.org/#mixin-xpathevaluatorbase
-#[cfg(not(test))]
 pub(crate) type XPathNSResolver = crate::bindings::callback::TypedCallbackInterface<Option<ak::Utf16String>>;
 
-#[cfg(not(test))]
 mod evaluation {
     use crate::bindings::world::with_call_context;
     use ak::{Utf16FlyString, Utf16String};
@@ -68,7 +62,7 @@ mod evaluation {
     ) -> WebIdlResult<Expression> {
         Expression::compile(source.as_units(), |prefix| resolve_prefix(vm, resolver, prefix)).map_err(|error| {
             match error {
-                CompileError::Syntax(message) => Exception::Dom("SyntaxError", Utf16String::from_utf8(message)),
+                CompileError::Syntax(message) => Exception::dom("SyntaxError", message),
                 CompileError::Prefix(prefix, ()) => Exception::Dom(
                     "NamespaceError",
                     utf16_formatted("The prefix '{}' in the XPath expression has no namespace", &[&prefix]),

@@ -15,9 +15,32 @@ use ak::ZoneVec;
 
 use crate::ir::BlockId;
 use crate::ir::Graph;
-use crate::tables::Lists;
 use ak::ZoneBitSet;
 use core::cell::OnceCell;
+
+/// A block's children in reverse block order, as GVN pushes them onto its stack.
+#[derive(Clone, Copy)]
+struct Links {
+    last_child: BlockId,
+    previous_sibling: BlockId,
+}
+
+// MAX_BLOCKS leaves this value unused. Keep both links in eight bytes per block.
+const NO_BLOCK: BlockId = BlockId(u32::MAX);
+
+impl Links {
+    const EMPTY: Self = Self {
+        last_child: NO_BLOCK,
+        previous_sibling: NO_BLOCK,
+    };
+
+    fn children(links: &[Self], parent: usize) -> impl Iterator<Item = BlockId> + '_ {
+        let linked = |block| (block != NO_BLOCK).then_some(block);
+        core::iter::successors(linked(links[parent].last_child), move |child| {
+            linked(links[child.index()].previous_sibling)
+        })
+    }
+}
 
 /// A natural loop and the back edges to its header.
 pub(super) struct Loop<'w> {
@@ -25,6 +48,7 @@ pub(super) struct Loop<'w> {
     pub blocks: ZoneBitSet<'w>,
     pub back_edge_sources: ZoneVec<'w, BlockId>,
 }
+
 /// The dominator tree of a graph, in lists of a work zone. `compute()` makes them anew for the graph as it is then,
 /// in the memory they have where it is enough.
 pub struct Dominators<'w> {
@@ -35,20 +59,17 @@ pub struct Dominators<'w> {
     /// When a depth first walk of the dominator tree enters and leaves each reachable block. A block dominates those
     /// it enters and leaves while it is entered.
     tree_intervals: ZoneVec<'w, (u32, u32)>,
-    /// The children of each block in the dominator tree, in linear order.
-    children: Lists<'w, BlockId>,
-    /// The reachable blocks in reverse postorder.
+    /// One entry per block and one for the virtual root.
+    links: ZoneVec<'w, Links>,
+    /// The targets of edges that go backwards in block order. For the iterative algorithm,
+    /// the reachable blocks in reverse postorder, then just those with several predecessors.
     order: ZoneVec<'w, BlockId>,
-    /// The place of each reachable block in `order`, plus one (0 if unreachable).
+    /// The rank of each block in reverse postorder, or zero until we first visit it.
     ranks: ZoneVec<'w, u32>,
-    /// Immediate dominator indexed by RPO rank (0 = virtual root, 1..=order.len() = RPO rank, u32::MAX = unprocessed).
-    idom_rpo: ZoneVec<'w, u32>,
     /// The blocks that a walk still has to enter or leave, and whether it is to leave them.
     pending: ZoneVec<'w, (BlockId, bool)>,
     loops: OnceCell<ZoneVec<'w, Loop<'w>>>,
 }
-
-const UNPROCESSED_RPO: u32 = u32::MAX;
 
 impl<'w> Dominators<'w> {
     /// The most blocks a graph has whose dominators a compile computes. A compile whose graph has more fails (see
@@ -61,12 +82,29 @@ impl<'w> Dominators<'w> {
             idom: ZoneVec::new_in(work),
             reachable: ZoneVec::new_in(work),
             tree_intervals: ZoneVec::new_in(work),
-            children: Lists::new_in(work),
+            links: ZoneVec::new_in(work),
             order: ZoneVec::new_in(work),
             ranks: ZoneVec::new_in(work),
-            idom_rpo: ZoneVec::new_in(work),
             pending: ZoneVec::new_in(work),
             loops: OnceCell::new(),
+        }
+    }
+
+    /// Compute the tree the first time a pass asks for it. Passes sharing
+    /// the tree must call `compute()` again if they change the CFG.
+    pub(super) fn ensure_tree(&mut self, graph: &Graph) {
+        if self.links.is_empty() {
+            self.compute_tree(graph);
+        }
+        debug_assert_eq!(self.links.len(), graph.blocks.len() + 1);
+    }
+
+    /// The first pass may only need the tree for a walk. Number the tree
+    /// when a later pass needs to ask dominance questions.
+    pub(super) fn ensure_numbered(&mut self, graph: &Graph) {
+        self.ensure_tree(graph);
+        if self.tree_intervals.is_empty() {
+            self.compute_tree_intervals();
         }
     }
 
@@ -93,51 +131,83 @@ impl<'w> Dominators<'w> {
 
     fn compute_tree(&mut self, graph: &Graph) {
         self.loops.take();
-        self.tree_intervals.clear();
         let count = graph.blocks.len();
         self.reachable.clear();
         self.reachable.resize(count, false);
         self.idom.clear();
         self.idom.resize(count, None);
-        if graph
-            .blocks
-            .iter()
-            .enumerate()
-            .all(|(index, block)| block.predecessors.iter().all(|predecessor| predecessor.index() < index))
-        {
-            self.compute_forward(graph);
-        } else {
+        self.links.clear();
+        self.links.resize(count + 1, Links::EMPTY);
+        if !self.try_compute_forward(graph) {
+            self.reachable.fill(false);
+            self.idom.fill(None);
             self.compute_iterative(graph);
+            // The forward walk linked children as it went. Rebuild the lists from the final
+            // dominators now that a backwards edge has changed the tree.
+            self.links.fill(Links::EMPTY);
+            for block in 0..count {
+                if self.reachable[block] {
+                    self.link_child(block, self.idom[block]);
+                }
+            }
         }
-        self.compute_children();
     }
 
-    /// With only forward edges the blocks are already in topological order. Each reachable predecessor's
-    /// dominators are final when we reach its successors, even with multiple entries.
-    fn compute_forward(&mut self, graph: &Graph) {
+    /// Compute the dominators using only forward edges. The blocks are then in topological order,
+    /// so each predecessor has its final dominators by the time we visit its successors.
+    fn try_compute_forward(&mut self, graph: &Graph) -> bool {
+        self.order.clear();
         for entry in graph.entries() {
             self.reachable[entry.index()] = true;
         }
+        let rank = |block: BlockId| block.0 + 1;
         for (index, block) in graph.blocks.iter().enumerate() {
             // The common case is a single edge from an earlier, reachable block.
-            if let [predecessor] = block.predecessors.as_slice() {
-                if self.reachable[predecessor.index()] {
-                    self.reachable[index] = true;
-                    self.idom[index] = Some(*predecessor);
+            if let [predecessor] = block.predecessors.as_slice()
+                && predecessor.index() < index
+                && self.reachable[predecessor.index()]
+            {
+                self.set_dominator(index, Some(*predecessor));
+                continue;
+            }
+            let mut has_backwards_edge = false;
+            let mut predecessors = block.predecessors.iter().copied().filter(|predecessor| {
+                if predecessor.index() >= index {
+                    has_backwards_edge = true;
+                    return false;
                 }
-                continue;
+                self.reachable[predecessor.index()]
+            });
+            if let Some(first) = predecessors.next() {
+                let mut common = Some(first);
+                for predecessor in predecessors {
+                    common = intersect(&self.idom, rank, common, Some(predecessor));
+                }
+                self.set_dominator(index, common);
+            } else if self.reachable[index] {
+                self.link_child(index, None);
             }
-            let mut predecessors = block.predecessors.iter().filter(|block| self.reachable[block.index()]);
-            let Some(first) = predecessors.next() else {
-                continue;
-            };
-            let mut common = Some(*first);
-            for predecessor in predecessors {
-                common = intersect(&self.idom, |block| block.0 + 1, common, Some(*predecessor));
+            if has_backwards_edge {
+                self.order.push(BlockId::from_index(index));
             }
-            self.reachable[index] = true;
-            self.idom[index] = common;
         }
+
+        // A loop's back edge doesn't change the dominators of its header. More generally, we
+        // have the final tree if every edge we skipped leaves its target reachable as before
+        // and passes through its target's immediate dominator.
+        for &target in &self.order {
+            let index = target.index();
+            for &source in &graph.blocks[index].predecessors {
+                if source.index() < index || !self.reachable[source.index()] {
+                    continue;
+                }
+                let parent = self.idom[index];
+                if !self.reachable[index] || intersect(&self.idom, rank, parent, Some(source)) != parent {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Cooper, Harvey and Kennedy's iterative algorithm visits blocks in reverse postorder.
@@ -146,7 +216,10 @@ impl<'w> Dominators<'w> {
         self.order.clear();
         self.order.reserve(count);
         self.pending.clear();
-        self.pending.reserve(count * 2 + graph.osr_entries.len() + 1);
+        // NB: A block waits to be left one time, and to be entered one time for each edge into it and for each entry
+        //     it is.
+        let edges = graph.blocks.iter().map(|block| block.predecessors.len()).sum::<usize>();
+        self.pending.reserve(count + edges + graph.entries().count());
         for entry in graph.entries() {
             self.pending.push((entry, false));
         }
@@ -160,118 +233,65 @@ impl<'w> Dominators<'w> {
             }
             self.reachable[block.index()] = true;
             self.pending.push((block, true));
-            let reachable = &self.reachable;
-            let pending = &mut self.pending;
             graph.control(block).op.for_each_successor(|successor| {
-                if !reachable[successor.index()] {
-                    pending.push((successor, false));
+                if !self.reachable[successor.index()] {
+                    self.pending.push((successor, false));
                 }
             });
         }
         self.order.reverse();
-        let rpo_len = self.order.len();
-        // NB: Rank zero is the virtual root. Storing idom indexed by RPO rank lets intersection walk
-        //     without indirection through `ranks`.
+        // NB: Rank zero is the virtual root. Walking to an immediate
+        //     dominator decreases the rank, avoiding ancestor-depth scans.
         self.ranks.clear();
         self.ranks.resize(count, 0);
-        for (index, block) in self.order.iter().enumerate() {
-            self.ranks[block.index()] = index as u32 + 1;
-        }
-
-        self.idom_rpo.clear();
-        self.idom_rpo.resize(rpo_len + 1, UNPROCESSED_RPO);
-        self.idom_rpo[0] = 0;
-
-        // First pass: if there are no reachable back edges, every predecessor is already finalized and
-        // no second verification pass is needed.
-        let compute_idom =
-            |predecessors: &[BlockId], rpo: u32, ranks: &[u32], idom_rpo: &[u32], has_back_edge: &mut bool| {
-                match predecessors {
-                    [] => Some(0),
-                    [pred] => {
-                        let pred_rpo = ranks[pred.index()];
-                        if pred_rpo >= rpo {
-                            *has_back_edge = true;
-                        }
-                        if pred_rpo == 0 || idom_rpo[pred_rpo as usize] == UNPROCESSED_RPO {
-                            None
-                        } else {
-                            Some(pred_rpo)
-                        }
-                    }
-                    preds => {
-                        let mut new_idom = UNPROCESSED_RPO;
-                        for &pred in preds {
-                            let pred_rpo = ranks[pred.index()];
-                            if pred_rpo >= rpo {
-                                *has_back_edge = true;
-                            }
-                            if pred_rpo == 0 || idom_rpo[pred_rpo as usize] == UNPROCESSED_RPO {
-                                continue;
-                            }
-                            new_idom = if new_idom == UNPROCESSED_RPO {
-                                pred_rpo
-                            } else {
-                                intersect_rpo(idom_rpo, new_idom, pred_rpo)
-                            };
-                        }
-                        (new_idom != UNPROCESSED_RPO).then_some(new_idom)
-                    }
-                }
-            };
-
-        let mut has_back_edge = false;
-        for (index, &block_id) in self.order.iter().enumerate() {
-            let rpo = index as u32 + 1;
-            let predecessors = &graph.blocks[block_id.index()].predecessors;
-            if let Some(new_idom) = compute_idom(predecessors, rpo, &self.ranks, &self.idom_rpo, &mut has_back_edge) {
-                self.idom_rpo[rpo as usize] = new_idom;
+        let common_dominator = |predecessors: &[BlockId], idom: &[Option<BlockId>], ranks: &[u32]| {
+            let mut candidates = predecessors
+                .iter()
+                .filter(|predecessor| ranks[predecessor.index()] != 0);
+            let mut common = Some(*candidates.next()?);
+            for predecessor in candidates {
+                common = intersect(idom, |block| ranks[block.index()], common, Some(*predecessor));
             }
-        }
+            common
+        };
+        // In reverse postorder every reachable non-entry block already has a ranked predecessor
+        // on the first pass. A block with just that predecessor has its final immediate dominator.
+        let mut rank = 0;
+        self.order.retain(|block| {
+            let index = block.index();
+            let predecessors = &graph.blocks[index].predecessors;
+            self.idom[index] = common_dominator(predecessors, &self.idom, &self.ranks);
+            rank += 1;
+            self.ranks[index] = rank;
+            predecessors.len() > 1
+        });
 
-        if has_back_edge {
-            let mut changed = true;
-            let mut ignored_back_edge = false;
-            while changed {
-                changed = false;
-                for (index, &block_id) in self.order.iter().enumerate() {
-                    let rpo = index as u32 + 1;
-                    let predecessors = &graph.blocks[block_id.index()].predecessors;
-                    let Some(new_idom) =
-                        compute_idom(predecessors, rpo, &self.ranks, &self.idom_rpo, &mut ignored_back_edge)
-                    else {
-                        continue;
-                    };
-                    if self.idom_rpo[rpo as usize] != new_idom {
-                        self.idom_rpo[rpo as usize] = new_idom;
-                        changed = true;
-                    }
+        loop {
+            let mut changed = false;
+            for block in self.order.iter().map(|block| block.index()) {
+                let new_idom = common_dominator(&graph.blocks[block].predecessors, &self.idom, &self.ranks);
+                if self.idom[block] != new_idom {
+                    self.idom[block] = new_idom;
+                    changed = true;
                 }
             }
-        }
-
-        for (index, &block_id) in self.order.iter().enumerate() {
-            let parent_rpo = self.idom_rpo[index + 1];
-            if parent_rpo != 0 && parent_rpo != UNPROCESSED_RPO {
-                self.idom[block_id.index()] = Some(self.order[parent_rpo as usize - 1]);
+            if !changed {
+                break;
             }
         }
     }
 
-    fn compute_children(&mut self) {
-        let count = self.idom.len();
-        // Only the iterative solver populates order. The two solvers both leave unreachable blocks without an idom.
-        self.children.begin_counts(count);
-        for idom in self.idom.iter().flatten() {
-            self.children.count(idom.index());
-        }
-        self.children.end_counts(BlockId(0));
-        for block in 0..count {
-            if let Some(idom) = self.idom[block] {
-                self.children.fill(idom.index(), BlockId::from_index(block));
-            }
-        }
-        self.children.end_fill();
+    fn set_dominator(&mut self, block: usize, parent: Option<BlockId>) {
+        self.reachable[block] = true;
+        self.idom[block] = parent;
+        self.link_child(block, parent);
+    }
+
+    /// Reachable blocks without an immediate dominator are children of the virtual root.
+    fn link_child(&mut self, block: usize, parent: Option<BlockId>) {
+        let parent = parent.map_or(self.idom.len(), BlockId::index);
+        self.links[block].previous_sibling =
+            core::mem::replace(&mut self.links[parent].last_child, BlockId::from_index(block));
     }
 
     fn compute_tree_intervals(&mut self) {
@@ -279,22 +299,22 @@ impl<'w> Dominators<'w> {
         self.tree_intervals.clear();
         self.tree_intervals.resize(count, (0, 0));
         let mut time = 0;
-        self.pending.clear();
-        for block in 0..count {
-            if self.reachable[block] && self.idom[block].is_none() {
-                self.pending.push((BlockId::from_index(block), false));
-            }
-        }
-        while let Some((block, leaving)) = self.pending.pop() {
+        let mut next = self.links[count].last_child;
+        while next != NO_BLOCK {
+            let block = next;
             time += 1;
-            if leaving {
-                self.tree_intervals[block.index()].1 = time;
-                continue;
-            }
             self.tree_intervals[block.index()].0 = time;
-            self.pending.push((block, true));
-            for child in self.children.get(block.index()) {
-                self.pending.push((*child, false));
+            next = self.links[block.index()].last_child;
+            // Leave each completed subtree until we reach the next sibling.
+            let mut current = block;
+            while next == NO_BLOCK {
+                time += 1;
+                self.tree_intervals[current.index()].1 = time;
+                next = self.links[current.index()].previous_sibling;
+                let Some(parent) = self.idom[current.index()] else {
+                    break;
+                };
+                current = parent;
             }
         }
     }
@@ -379,10 +399,13 @@ impl<'w> Dominators<'w> {
     pub fn dominates(&self, dominator: BlockId, block: BlockId) -> bool {
         // OPTIMIZATION: Walking up from the block would take time proportional to the depth of the dominator tree,
         //               which is large in long straight-line code with many branches, like inlined assertions.
-        if self.reachable[dominator.index()] && self.reachable[block.index()] {
+        if !self.tree_intervals.is_empty() {
+            // The walk enters a descendant while its ancestor's interval
+            // is open. Unreachable blocks have the empty interval (0, 0)
+            // and only dominate themselves.
             let (enter, leave) = self.tree_intervals[dominator.index()];
-            let (block_enter, block_leave) = self.tree_intervals[block.index()];
-            return enter <= block_enter && block_leave <= leave;
+            let (block_enter, _) = self.tree_intervals[block.index()];
+            return dominator == block || (enter..leave).contains(&block_enter);
         }
         let mut current = Some(block);
         while let Some(candidate) = current {
@@ -394,75 +417,15 @@ impl<'w> Dominators<'w> {
         false
     }
 
-    /// The children of `block` in the dominator tree, in linear order.
-    pub fn children(&self, block: BlockId) -> &[BlockId] {
-        self.children.get(block.index())
-    }
-}
-
-/// Lazily computed `Dominators` shared across consecutive CFG-preserving passes.
-pub struct CachedDominators<'w> {
-    dominators: Dominators<'w>,
-    tree_valid: bool,
-    numbered: bool,
-}
-
-impl<'w> CachedDominators<'w> {
-    pub fn new_in(work: &'w Zone) -> Self {
-        Self {
-            dominators: Dominators::new_in(work),
-            tree_valid: false,
-            numbered: false,
-        }
+    /// The roots of the dominator forest, in reverse linear order.
+    pub fn roots_in_reverse(&self) -> impl Iterator<Item = BlockId> + '_ {
+        Links::children(&self.links, self.idom.len())
     }
 
-    pub fn invalidate(&mut self) {
-        self.tree_valid = false;
-        self.numbered = false;
+    /// The children of `block` in the dominator tree, in reverse linear order.
+    pub fn children_in_reverse(&self, block: BlockId) -> impl Iterator<Item = BlockId> + '_ {
+        Links::children(&self.links, block.index())
     }
-
-    pub fn get_or_compute_tree(&mut self, graph: &Graph) -> &Dominators<'w> {
-        if !self.tree_valid {
-            self.dominators.compute_tree(graph);
-            self.tree_valid = true;
-            self.numbered = false;
-        }
-        &self.dominators
-    }
-
-    pub fn get_or_compute(&mut self, graph: &Graph) -> &Dominators<'w> {
-        if !self.tree_valid {
-            self.dominators.compute_tree(graph);
-            self.tree_valid = true;
-            self.numbered = false;
-        }
-        if !self.numbered {
-            self.dominators.compute_tree_intervals();
-            self.numbered = true;
-        }
-        &self.dominators
-    }
-
-    pub fn recompute(&mut self, graph: &Graph) -> &Dominators<'w> {
-        self.dominators.compute(graph);
-        self.tree_valid = true;
-        self.numbered = true;
-        &self.dominators
-    }
-}
-
-/// The nearest common dominator of two RPO ranks, 0 standing for the virtual root above every entry.
-#[inline(always)]
-fn intersect_rpo(idom_rpo: &[u32], mut a: u32, mut b: u32) -> u32 {
-    while a != b {
-        while a > b {
-            a = idom_rpo[a as usize];
-        }
-        while b > a {
-            b = idom_rpo[b as usize];
-        }
-    }
-    a
 }
 
 /// The nearest common dominator of two blocks, `None` standing for the
@@ -582,8 +545,6 @@ mod tests {
             assert_eq!(&*dominators.reachable, &reachable[..]);
             assert_eq!(&*tree.reachable, &reachable[..]);
             assert_eq!(&*tree.idom, &*dominators.idom);
-            tree.compute_tree_intervals();
-            assert_eq!(&*tree.tree_intervals, &*dominators.tree_intervals);
             // NB: Independently solve the defining set equations: each
             //     block dominates itself and inherits the intersection of
             //     its predecessors' dominators.
@@ -616,25 +577,36 @@ mod tests {
                     break;
                 }
             }
-            for (block, expected) in sets.iter().enumerate() {
+            for (block, expected) in sets.iter_mut().enumerate() {
                 let block = BlockId::from_index(block);
                 if !dominators.is_reachable(block) {
-                    continue;
+                    expected.fill(false);
+                    expected[block.index()] = true;
                 }
                 for (candidate, expected) in expected.iter().enumerate() {
+                    assert_eq!(tree.dominates(BlockId::from_index(candidate), block), *expected);
                     assert_eq!(
                         dominators.dominates(BlockId::from_index(candidate), block),
                         *expected,
                         "seed {seed}, block {block:?}, candidate {candidate}"
                     );
                 }
-                if let Some(parent) = dominators.idom(block) {
-                    assert!(dominators.children(parent).contains(&block));
-                }
             }
-            for block in 0..count {
-                let children = dominators.children(BlockId::from_index(block));
-                assert!(children.windows(2).all(|pair| pair[0].index() < pair[1].index()));
+            tree.ensure_numbered(&graph);
+            assert_eq!(&*tree.tree_intervals, &*dominators.tree_intervals);
+            let reachable = (0..count)
+                .rev()
+                .map(BlockId::from_index)
+                .filter(|&block| dominators.is_reachable(block));
+            let roots = reachable.clone().filter(|&block| dominators.idom(block).is_none());
+            assert!(dominators.roots_in_reverse().eq(roots.clone()));
+            assert!(tree.roots_in_reverse().eq(roots));
+            for parent in (0..count).map(BlockId::from_index) {
+                let children = reachable
+                    .clone()
+                    .filter(|&block| dominators.idom(block) == Some(parent));
+                assert!(dominators.children_in_reverse(parent).eq(children.clone()));
+                assert!(tree.children_in_reverse(parent).eq(children));
             }
         }
     }

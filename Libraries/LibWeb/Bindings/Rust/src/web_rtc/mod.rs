@@ -7,7 +7,13 @@
 //! WebRTC, https://w3c.github.io/webrtc-pc/, and WebRTC Encoded Transform,
 //! https://w3c.github.io/webrtc-encoded-transform/
 
+mod agent;
+mod frame_source_log;
+mod helper_connection;
 pub(crate) mod key_frame_request_event;
+mod peer_connection_events;
+mod peer_connection_media;
+mod remote_tracks;
 pub(crate) mod rtc_certificate;
 pub(crate) mod rtc_data_channel;
 pub(crate) mod rtc_data_channel_event;
@@ -21,6 +27,7 @@ pub(crate) mod rtc_ice_transport;
 pub(crate) mod rtc_peer_connection;
 pub(crate) mod rtc_peer_connection_ice_error_event;
 pub(crate) mod rtc_peer_connection_ice_event;
+mod rtc_rtp_capabilities;
 pub(crate) mod rtc_rtp_receiver;
 pub(crate) mod rtc_rtp_script_transform;
 pub(crate) mod rtc_rtp_script_transformer;

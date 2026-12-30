@@ -1,0 +1,166 @@
+<!doctype html>
+<title>Library tab</title>
+<script src="../include.js"></script>
+<script src="message-queue.js"></script>
+<script>
+    // Only one installed extension at a time can own the keyword.
+    promiseTest(() => httpTestServer().withLock("extension-omnibox", run));
+
+    async function run() {
+        const { id, uuid } = JSON.parse(await internals.loadTestExtension("omnibox"));
+        const { nextMessage } = messageQueue();
+        const input = (action, text) => internals.extensionOmniboxForTesting(action, text);
+        let unloaded = false;
+        try {
+            const frame = document.createElement("iframe");
+            frame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(frame);
+            println(`Before Enter: ${(await nextMessage(m => m.initialTitle)).initialTitle}`);
+            println(`First row: ${await input("description", "books ")}`);
+            for (const text of ["book", "books", "bookshelf lamp", "my books", "books\ttitle"]) {
+                println(`${JSON.stringify(text)} unclaimed: ${(await input("currentTab", text)) === ""}`);
+            }
+            const rows = async () => JSON.parse(await input("suggestions", "books "));
+            if ((await input("input", "books ")) !== id) {
+                println("no keyword session");
+                return;
+            }
+            const change = async text => {
+                await input("input", `books ${text}`);
+                const update = await nextMessage(m => m.changed);
+                const suggestions = await rows();
+                println(`Events: ${JSON.stringify(update.changed)}, tab: ${update.title}`);
+                println(`Suggestions: ${suggestions.map(row => row.content).join(", ") || "none"}`);
+                return suggestions;
+            };
+            const [old] = await change("a");
+            const [beforeReopen] = await change("ab");
+            const [afterReopen, removable] = await change("ab");
+            println(`Fresh suggestions when reopened: ${beforeReopen.id !== afterReopen.id}`);
+            const remove = row => input("delete", "books " + row.id);
+            println(`Kept fixed row: ${(await remove(afterReopen)) === ""}`);
+            if ((await remove(removable)) === id) {
+                println(`Deleted: ${JSON.stringify((await nextMessage(m => m.deleted)).deleted)}`);
+                println(`Second deletion ignored: ${(await remove(removable)) === ""}`);
+            }
+            println(`Rows left: ${(await rows()).map(row => row.content).join(", ")}`);
+            await change("");
+            await input("cancel", "books ");
+            const cancelled = await nextMessage(m => m.cancelled);
+            println(`After cancellation: ${(await rows()).length} rows, tab: ${cancelled.title}`);
+
+            await change("many");
+            const [row] = await change("pick");
+            println(`Selected label: ${row.description}`);
+            println(`Old row ignored: ${(await input("select", "books " + old.id)) === ""}`);
+            if ((await input("select", "books " + row.id)) === id) {
+                const { entered, title } = await nextMessage(m => m.entered);
+                await nextMessage(m => m.chrome);
+                println(`Selected: ${JSON.stringify(entered)} in ${title}, ${(await rows()).length} rows left`);
+            }
+
+            for (const [disposition, text] of [
+                ["currentTab", "books A Study in Scarlet"],
+                ["newForegroundTab", "books  two spaces"],
+                ["newBackgroundTab", "books "],
+            ]) {
+                if ((await input(disposition, text)) !== id) {
+                    println("keyword not found");
+                    continue;
+                }
+                const { entered, title } = await nextMessage(m => m.entered);
+                if (disposition === "currentTab") println(`Updated row: ${await input("description", text)}`);
+                const { chrome } = await nextMessage(m => m.chrome);
+                println(`${JSON.stringify(entered)} in ${title}, same in chrome: ${JSON.stringify(entered) === JSON.stringify(chrome)}`);
+            }
+            frame.remove();
+            println(`restart: "${await internals.restartExtensionAsAtBrowserStart(id)}"`);
+            println(`queued before background start: ${(await input("currentTab", "books startup")) === id}`);
+            println(`second queued input: ${(await input("currentTab", "books next")) === id}`);
+            println(`start: "${await internals.startExtensionBackgroundPage(id)}"`);
+            println(`loaded: "${await internals.extensionBackgroundPageLoaded(id)}"`);
+            const restartedFrame = document.createElement("iframe");
+            restartedFrame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(restartedFrame);
+            await nextMessage(m => m.initialTitle);
+            restartedFrame.contentWindow.postMessage("read background input", "*");
+            const { backgroundInput } = await nextMessage(m => m.backgroundInput);
+            println(`background input: ${JSON.stringify(backgroundInput)}`);
+            restartedFrame.remove();
+
+            println(`restart for changed input: "${await internals.restartExtensionAsAtBrowserStart(id)}"`);
+            println(`changed before background start: ${(await input("input", "books queued")) === id}`);
+            println(`loaded changed input: "${await internals.extensionBackgroundPageLoaded(id)}"`);
+            const changedFrame = document.createElement("iframe");
+            changedFrame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(changedFrame);
+            await nextMessage(m => m.initialTitle);
+            changedFrame.contentWindow.postMessage("read background changes", "*");
+            const { backgroundChanges } = await nextMessage(m => m.backgroundChanges);
+            println(`background changes: ${JSON.stringify(backgroundChanges)}`);
+            changedFrame.remove();
+
+            println(`restart for cancelled input: "${await internals.restartExtensionAsAtBrowserStart(id)}"`);
+            println(`input before cancellation: ${(await input("input", "books stopping")) === id}`);
+            println(`cancel before background start: ${(await input("cancel", "books ")) === id}`);
+            println(`loaded cancelled input: "${await internals.extensionBackgroundPageLoaded(id)}"`);
+            const cancelledFrame = document.createElement("iframe");
+            cancelledFrame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(cancelledFrame);
+            await nextMessage(m => m.initialTitle);
+            cancelledFrame.contentWindow.postMessage("read background changes", "*");
+            const { backgroundChanges: cancelledChanges } = await nextMessage(m => m.backgroundChanges);
+            println(`cancelled background changes: ${JSON.stringify(cancelledChanges)}`);
+            cancelledFrame.remove();
+
+            println(`restart for accepted input: "${await internals.restartExtensionAsAtBrowserStart(id)}"`);
+            println(`input before acceptance: ${(await input("input", "books accepted")) === id}`);
+            println(`accept before background start: ${(await input("currentTab", "books accepted")) === id}`);
+            println(`loaded accepted input: "${await internals.extensionBackgroundPageLoaded(id)}"`);
+            const acceptedFrame = document.createElement("iframe");
+            acceptedFrame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(acceptedFrame);
+            await nextMessage(m => m.initialTitle);
+            acceptedFrame.contentWindow.postMessage("read background changes", "*");
+            const { backgroundChanges: acceptedChanges } = await nextMessage(m => m.backgroundChanges);
+            println(`accepted background changes: ${JSON.stringify(acceptedChanges)}`);
+            acceptedFrame.remove();
+
+            println(`restart for redirect: "${await internals.restartExtensionAsAtBrowserStart(id)}"`);
+            const fallbackFrame = document.createElement("iframe");
+            fallbackFrame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(fallbackFrame);
+            await nextMessage(m => m.initialTitle);
+            fallbackFrame.contentWindow.postMessage("leave background origin", "*");
+            await nextMessage(m => m.redirectReady);
+            println(`queued before redirect: ${(await input("currentTab", "books fallback")) === id}`);
+            println(`redirected background: "${await internals.extensionBackgroundPageLoaded(id)}"`);
+            const fallback = await nextMessage(m => m.entered && m.entered[0] === "fallback");
+            println(`delivered after redirect: ${JSON.stringify(fallback.entered)}`);
+            println(`second input after redirect: ${(await input("currentTab", "books later")) === id}`);
+            const later = await nextMessage(m => m.entered && m.entered[0] === "later");
+            println(`delivered after failed load: ${JSON.stringify(later.entered)}`);
+            fallbackFrame.remove();
+
+            println(`restart for unload: "${await internals.restartExtensionAsAtBrowserStart(id)}"`);
+            const unloadFrame = document.createElement("iframe");
+            unloadFrame.src = `moz-extension://${uuid}/page.html`;
+            document.body.appendChild(unloadFrame);
+            await nextMessage(m => m.initialTitle);
+            unloadFrame.contentWindow.postMessage("hold background load", "*");
+            await nextMessage(m => m.holdReady);
+            println(`start held background: "${await internals.startExtensionBackgroundPage(id)}"`);
+            await nextMessage(m => m.backgroundHeld);
+            println(`queued before unload: ${(await input("currentTab", "books abandoned")) === id}`);
+            println(`unload: "${await internals.unloadExtension(id)}"`);
+            unloaded = true;
+            unloadFrame.contentWindow.postMessage("read page input", "*");
+            const { pageInput } = await nextMessage(m => m.pageInput);
+            println(`pending input after unload: ${pageInput.length}`);
+            unloadFrame.remove();
+        } finally {
+            if (!unloaded) await internals.unloadExtension(id);
+        }
+        println(`Unclaimed after unload: ${(await input("currentTab", "books more")) === ""}`);
+    }
+</script>

@@ -12,13 +12,14 @@ use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::{NativeRule, RuleInsertionResult, RuleRemovalResult, cssom};
 
-use super::css_rule::{CSSRule, css_style_sheet, native_rules_of_sheet};
+use super::css_rule::CSSRule;
 use super::css_rule_list::CSSRuleList;
-use crate::bindings::interface::{Inherits, Ref, Wrappable};
+use crate::bindings::interface::{Ref, Wrappable, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSGroupingRule {
     rule: CSSRule,
     /// The list of the child rules, which the first read makes, as most style rules nest none.
@@ -27,25 +28,19 @@ pub(crate) struct CSSGroupingRule {
 
 impl Wrappable for CSSGroupingRule {}
 
-impl Inherits<CSSRule> for CSSGroupingRule {
-    fn parent(&self) -> &CSSRule {
-        &self.rule
-    }
-}
+inherits!(CSSGroupingRule, CSSRule, rule);
 
 pub(crate) fn insertion_error(result: RuleInsertionResult) -> WebIdlResult<()> {
     match result {
         RuleInsertionResult::Success => Ok(()),
-        RuleInsertionResult::IndexSizeError => Err(Exception::index_size_error(Utf16String::from_utf8(
-            "CSS rule index out of bounds.",
-        ))),
-        RuleInsertionResult::HierarchyRequestError => Err(Exception::Dom(
+        RuleInsertionResult::IndexSizeError => Err(Exception::dom("IndexSizeError", "CSS rule index out of bounds.")),
+        RuleInsertionResult::HierarchyRequestError => Err(Exception::dom(
             "HierarchyRequestError",
-            Utf16String::from_utf8("Cannot insert rule at specified index."),
+            "Cannot insert rule at specified index.",
         )),
-        RuleInsertionResult::InvalidStateError => Err(Exception::Dom(
+        RuleInsertionResult::InvalidStateError => Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_utf8("Cannot insert @namespace rule into a stylesheet with non-namespace/import rules"),
+            "Cannot insert @namespace rule into a stylesheet with non-namespace/import rules",
         )),
     }
 }
@@ -54,12 +49,10 @@ pub(crate) fn insertion_error(result: RuleInsertionResult) -> WebIdlResult<()> {
 pub(crate) fn validate_rule_removal(result: RuleRemovalResult) -> WebIdlResult<()> {
     match result {
         RuleRemovalResult::Success => Ok(()),
-        RuleRemovalResult::IndexSizeError => Err(Exception::index_size_error(Utf16String::from_utf8(
-            "CSS rule index out of bounds.",
-        ))),
-        RuleRemovalResult::InvalidStateError => Err(Exception::Dom(
+        RuleRemovalResult::IndexSizeError => Err(Exception::dom("IndexSizeError", "CSS rule index out of bounds.")),
+        RuleRemovalResult::InvalidStateError => Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_utf8("Cannot remove @namespace rule from a stylesheet with non-namespace/import rules."),
+            "Cannot remove @namespace rule from a stylesheet with non-namespace/import rules.",
         )),
     }
 }
@@ -72,10 +65,6 @@ impl CSSGroupingRule {
         }
     }
 
-    pub(crate) fn rule(&self) -> &CSSRule {
-        &self.rule
-    }
-
     pub(crate) fn existing_css_rules(&self) -> Option<Ref<CSSRuleList>> {
         *self.rules.borrow()
     }
@@ -85,11 +74,10 @@ impl CSSGroupingRule {
             return rules;
         }
         let native_rules = self
-            .rule
             .native_rule()
             .cssom_children()
             .expect("a grouping rule has child rules");
-        let rules = CSSRuleList::create_for_rule(vm, native_rules, self.rule.object());
+        let rules = CSSRuleList::create_for_rule(vm, native_rules, self.object());
         *self.rules.borrow_mut(vm) = Some(rules);
         rules
     }
@@ -112,23 +100,21 @@ impl CSSGroupingRule {
 
         // 2. If index is greater than length, then throw an IndexSizeError exception.
         if index as usize > length {
-            return Err(Exception::index_size_error(Utf16String::from_utf8(
-                "CSS rule index out of bounds.",
-            )));
+            return Err(Exception::dom("IndexSizeError", "CSS rule index out of bounds."));
         }
 
         // 3. Set new rule to the results of performing parse a CSS rule on argument rule.
         // 4. If new rule is a syntax error, and nested is set, perform the following substeps:
-        let mut ancestors = vec![self.rule.native_rule().cssom_type()];
-        let mut parent = self.rule.parent_rule_object();
+        let mut ancestors = vec![self.native_rule().cssom_type()];
+        let mut parent = self.parent_rule_object();
         while let Some(rule) = parent {
             ancestors.push(rule.native_rule().cssom_type());
             parent = rule.parent_rule_object();
         }
-        let sheet_rules = self.rule.parent_sheet().as_ref().map(native_rules_of_sheet);
+        let sheet_rules = self.rules_of_parent_sheet();
         // 5. If new rule is a syntax error, throw a SyntaxError exception.
         let new_rule = cssom::parse_a_nested_rule_to_insert(&rule, &ancestors, sheet_rules.as_deref())
-            .map_err(|message| Exception::syntax_error(Utf16String::from_utf8(message)))?;
+            .map_err(|message| Exception::dom("SyntaxError", message))?;
 
         insertion_error(
             rules
@@ -160,15 +146,9 @@ impl CSSGroupingRule {
         inserted: Option<&NativeRule>,
         removed: Option<&NativeRule>,
     ) {
-        if let Some(sheet) = self.rule.parent_sheet() {
-            let native = self.rule.native_rule();
-            libweb_rust::sheet_input::nested_rules_changed(
-                cx,
-                css_style_sheet(&sheet).native(),
-                native,
-                inserted,
-                removed,
-            );
+        if let Some(sheet) = self.parent_sheet() {
+            let native = self.native_rule();
+            libweb_rust::sheet_input::nested_rules_changed(cx, sheet.native(), native, inserted, removed);
         }
     }
 }

@@ -15,10 +15,11 @@
 //! faults.
 
 use core::cell::{Cell, RefCell};
+#[cfg(all(feature = "address-sanitizer", not(windows)))]
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use super::code::{DetachedJitCode, JitCode};
+use super::code::{DetachedJitCode, JitCode, JitEntry};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::sweep::Sweep;
 use crate::layout::cell::{CellHeader, Gc};
@@ -51,20 +52,20 @@ pub const NO_JIT_ENTRY_SLOT: u32 = 0;
 #[cfg(windows)]
 const SLOTS_COMMITTED_AT_ONCE: u32 = (64 * 1024 / 8) as u32;
 
-/// One reserved mapping of three parallel arrays, indexed by slot: the entries (`*const c_void`), the owners (the
+/// One reserved mapping of three parallel arrays, indexed by slot: the entries (`Option<JitEntry>`), the owners (the
 /// address of the owning executable's head, as `u64`) and the code (`Option<Box<JitCode>>`). Its address stays the
 /// same for the VM's life, so JIT code embeds it.
 pub struct JitEntryTable {
     base: NonNull<u8>,
     /// What freed slots and new executables' slots get as their entry.
-    not_compiled_entry: *const c_void,
+    not_compiled_entry: JitEntry,
     /// The first slot no executable ever had.
     next_slot: Cell<u32>,
     free_slots: RefCell<Vec<u32>>,
 }
 
 impl JitEntryTable {
-    pub fn new(not_compiled_entry: *const c_void) -> Self {
+    pub fn new(not_compiled_entry: JitEntry) -> Self {
         #[cfg(not(windows))]
         // SAFETY: A fresh anonymous mapping, which no one else uses. Its pages read as zeroes until written: no owner
         //         and no code in every slot.
@@ -94,7 +95,7 @@ impl JitEntryTable {
             table.commit_slots_from(NO_JIT_ENTRY_SLOT),
             "committing the JIT entry table failed"
         );
-        table.entry_cell(NO_JIT_ENTRY_SLOT).set(not_compiled_entry);
+        table.entry_cell(NO_JIT_ENTRY_SLOT).set(Some(not_compiled_entry));
         // NB: The leak checker does not look into mappings for pointers, and would report the JIT code of a VM that
         //     lives until the process exits (js) as leaked.
         #[cfg(all(feature = "address-sanitizer", not(windows)))]
@@ -140,7 +141,7 @@ impl JitEntryTable {
         self.address() + 8 * u64::from(slot & JIT_ENTRY_SLOT_MASK)
     }
 
-    fn entry_cell(&self, slot: u32) -> &Cell<*const c_void> {
+    fn entry_cell(&self, slot: u32) -> &Cell<Option<JitEntry>> {
         // SAFETY: The masked slot is inside the entries, which live as long as the table.
         unsafe { &*self.base.as_ptr().add(8 * (slot & JIT_ENTRY_SLOT_MASK) as usize).cast() }
     }
@@ -186,7 +187,7 @@ impl JitEntryTable {
                 slot
             }
         };
-        self.entry_cell(slot).set(self.not_compiled_entry);
+        self.entry_cell(slot).set(Some(self.not_compiled_entry));
         self.owner_cell(slot).set(owner);
         slot
     }
@@ -201,7 +202,7 @@ impl JitEntryTable {
             self.is_owned_by(slot, owner),
             "only the owner of a JIT entry slot frees it"
         );
-        self.entry_cell(slot).set(self.not_compiled_entry);
+        self.entry_cell(slot).set(Some(self.not_compiled_entry));
         self.owner_cell(slot).set(0);
         self.free_slots.borrow_mut().push(slot);
         self.code_cell(slot).take().map(|code| *code)
@@ -222,9 +223,17 @@ impl JitEntryTable {
         owner != 0 && self.owner_cell(slot).get() == owner
     }
 
+    /// Where calls through the slot, which an executable has or had, enter.
+    pub fn entry(&self, slot: u32) -> JitEntry {
+        self.entry_cell(slot)
+            .get()
+            .expect("a slot that was allocated has an entry")
+    }
+
     /// Makes calls through the slot enter `entry`, or else have the interpreter run the frame.
-    pub fn set_entry(&self, slot: u32, entry: Option<*const c_void>) {
-        self.entry_cell(slot).set(entry.unwrap_or(self.not_compiled_entry));
+    pub fn set_entry(&self, slot: u32, entry: Option<JitEntry>) {
+        self.entry_cell(slot)
+            .set(Some(entry.unwrap_or(self.not_compiled_entry)));
     }
 
     /// The code attached to the slot.
@@ -234,10 +243,14 @@ impl JitEntryTable {
         unsafe { (*self.code_cell(slot).as_ptr()).as_deref() }
     }
 
-    /// Attaches `code` to the slot, which has none.
+    /// Attaches `code` to the slot, which has none, and has the next minor collection visit its executable, which holds
+    /// the cells of the code.
     pub fn attach_code(&self, slot: u32, code: JitCode, _: &DeferGc<'_>) {
         assert_ne!(slot & JIT_ENTRY_SLOT_MASK, NO_JIT_ENTRY_SLOT);
+        // NB: The first executable is the one the code is attached to.
+        let executable = code.snapshot_executable(0).executable;
         assert!(self.code_cell(slot).replace(Some(Box::new(code))).is_none());
+        executable.record_jit_code_change();
     }
 
     /// Drops the code attached to the slot, or moves it to `parking`, whose owner drops it later.

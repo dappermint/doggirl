@@ -23,6 +23,9 @@
 //! properties has seen yet keep their facts too: no other code can reach
 //! them.
 
+use core::cmp::Ordering;
+use core::ops::ControlFlow;
+
 use crate::code::Repr;
 use crate::ir::BranchCondition;
 use crate::ir::ElementsKind;
@@ -65,6 +68,21 @@ impl<'w, T: Copy> Part<'w, T> {
         match self {
             Part::Owned(values) => values,
             Part::Frozen(_) => unreachable!("the list was copied"),
+        }
+    }
+
+    /// Insert while copying a shared list, so the copy has room for
+    /// the new entry and its tail moves only once.
+    fn insert(&mut self, zone: &'w Zone, index: usize, value: T) {
+        match self {
+            Part::Owned(values) => values.insert(index, value),
+            Part::Frozen(values) => {
+                let mut copy = ZoneVec::with_capacity_in(values.len() + 1, zone);
+                copy.extend_from_slice(&values[..index]);
+                copy.push(value);
+                copy.extend_from_slice(&values[index..]);
+                *self = Part::Owned(copy);
+            }
         }
     }
 
@@ -171,8 +189,8 @@ pub(super) struct Moved<'n> {
     nodes: MovedLists<'n, NodeId>,
     cells: MovedLists<'n, CellId>,
     contents: MovedLists<'n, (Location, NodeId)>,
-    refinements: MovedLists<'n, (NodeId, NodeId)>,
-    branch_outcomes: MovedLists<'n, (BranchKey, bool)>,
+    anchors: MovedLists<'n, ((NodeId, Established), NodeId)>,
+    branch_outcomes: MovedLists<'n, (BranchKeyId, bool)>,
 }
 
 impl<'n> Moved<'n> {
@@ -188,7 +206,7 @@ impl<'n> Moved<'n> {
             nodes: MovedLists::new_in(zone),
             cells: MovedLists::new_in(zone),
             contents: MovedLists::new_in(zone),
-            refinements: MovedLists::new_in(zone),
+            anchors: MovedLists::new_in(zone),
             branch_outcomes: MovedLists::new_in(zone),
         }
     }
@@ -209,42 +227,30 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
     }
 
     fn find(&self, key: &K) -> Result<usize, usize> {
-        self.as_slice().binary_search_by(|(known, _)| known.cmp(key))
+        let entries = self.as_slice();
+        // Definitions usually arrive in increasing node order.
+        if entries.last().is_none_or(|(last, _)| last < key) {
+            return Err(entries.len());
+        }
+        entries.binary_search_by(|(known, _)| known.cmp(key))
     }
 
     fn get(&self, key: &K) -> Option<&V> {
         self.find(key).ok().map(|index| &self.as_slice()[index].1)
     }
 
-    fn insert(&mut self, zone: &'w Zone, key: K, value: V) {
-        let entries = self.0.make_mut(zone);
-        // Definitions usually arrive in increasing node order.
-        if entries.last().is_none_or(|(last, _)| *last < key) {
-            entries.push((key, value));
-            return;
-        }
-        match entries.binary_search_by(|(known, _)| known.cmp(&key)) {
-            Ok(index) => entries[index].1 = value,
-            Err(index) => entries.insert(index, (key, value)),
-        }
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
     }
 
-    fn insert_if_changed(&mut self, zone: &'w Zone, key: K, value: V)
+    fn insert(&mut self, zone: &'w Zone, key: K, value: V)
     where
         V: PartialEq,
     {
-        let slice = self.as_slice();
-        if slice.last().is_none_or(|(last, _)| *last < key) {
-            self.0.make_mut(zone).push((key, value));
-            return;
-        }
-        match slice.binary_search_by(|(known, _)| known.cmp(&key)) {
-            Ok(index) => {
-                if slice[index].1 != value {
-                    self.0.make_mut(zone)[index].1 = value;
-                }
-            }
-            Err(index) => self.0.make_mut(zone).insert(index, (key, value)),
+        match self.find(&key) {
+            Ok(index) if self.as_slice()[index].1 == value => {}
+            Ok(index) => self.0.make_mut(zone)[index].1 = value,
+            Err(index) => self.0.insert(zone, index, (key, value)),
         }
     }
 
@@ -254,26 +260,39 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
         }
     }
 
-    fn retain(&mut self, zone: &'w Zone, mut keep: impl FnMut(&K, &V) -> bool) {
-        match &mut self.0 {
-            Part::Frozen(slice) => {
-                if let Some(first_dropped) = slice.iter().position(|(key, value)| !keep(key, value)) {
-                    let mut kept = ZoneVec::with_capacity_in(slice.len() - 1, zone);
-                    kept.extend_from_slice(&slice[..first_dropped]);
-                    for entry in &slice[first_dropped + 1..] {
-                        if keep(&entry.0, &entry.1) {
-                            kept.push(*entry);
+    /// Visit the two lists in key order together, keeping only the facts that hold on both paths.
+    fn merge(&mut self, zone: &'w Zone, other: &Self, mut combine: impl FnMut(&mut V, V) -> bool) {
+        let mut candidates = other.as_slice();
+        narrow_unless_shared(&mut self.0, &other.0, zone, |entries| {
+            entries.retain_mut(|(key, value)| {
+                while let Some(((other_key, other_value), rest)) = candidates.split_first() {
+                    match other_key.cmp(key) {
+                        Ordering::Less => candidates = rest,
+                        Ordering::Equal => {
+                            candidates = rest;
+                            return combine(value, *other_value);
                         }
+                        Ordering::Greater => return false,
                     }
-                    self.0 = Part::Owned(kept);
                 }
-            }
-            Part::Owned(values) => {
-                if !values.is_empty() {
-                    values.retain(|(key, value)| keep(key, value));
-                }
-            }
-        }
+                false
+            });
+        });
+    }
+
+    fn intersect(&mut self, zone: &'w Zone, other: &Self)
+    where
+        V: PartialEq,
+    {
+        self.merge(zone, other, |a, b| *a == b);
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.as_slice().iter().map(|(key, _)| key)
+    }
+
+    fn retain(&mut self, zone: &'w Zone, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.0.make_mut(zone).retain_mut(|(key, value)| keep(key, value));
     }
 
     fn is_empty(&self) -> bool {
@@ -313,28 +332,24 @@ impl<'w, K: Ord + Copy> FactSet<'w, K> {
     }
 
     fn insert(&mut self, zone: &'w Zone, key: K) {
-        let slice = self.as_slice();
-        if slice.last().is_none_or(|last| *last < key) {
-            self.0.make_mut(zone).push(key);
-            return;
-        }
-        if let Err(index) = slice.binary_search(&key) {
-            self.0.make_mut(zone).insert(index, key);
+        if let Err(index) = self.as_slice().binary_search(&key) {
+            self.0.insert(zone, index, key);
         }
     }
 
-    fn remove(&mut self, zone: &'w Zone, key: &K) -> bool {
+    fn remove(&mut self, zone: &'w Zone, key: &K) {
         if let Ok(index) = self.as_slice().binary_search(key) {
             self.0.make_mut(zone).remove(index);
-            true
-        } else {
-            false
         }
     }
 
     /// The elements, in key order.
     fn iter(&self) -> impl Iterator<Item = &K> {
         self.as_slice().iter()
+    }
+
+    fn retain(&mut self, zone: &'w Zone, keep: impl FnMut(&K) -> bool) {
+        self.0.make_mut(zone).retain(keep);
     }
 
     fn is_empty(&self) -> bool {
@@ -363,18 +378,41 @@ impl<K: PartialEq + Copy> PartialEq for FactSet<'_, K> {
 /// A branch on a condition that tests nothing but the values of its inputs,
 /// which never change, so that a branch decides every later one on the same
 /// values: the condition, and the inputs, where constants are their values.
-/// Packed into 24 bytes (input kinds in the top 4 bits of `condition`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BranchKey {
     condition: u64,
-    inputs: [u64; 2],
+    inputs: [BranchInput; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BranchInput {
+    Absent,
+    Value(NodeId),
+    Constant(u64),
+}
+
+/// The number of a `BranchKey` in `BranchKeys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BranchKeyId(u32);
+
+/// Numbers for the branch keys of a function.
+// OPTIMIZATION: Facts remember the outcome of every branch on the way to a point, and both edges of each branch copy
+//               that list. So the lists hold these numbers instead of the keys, which are several times as large.
+pub struct BranchKeys<'w>(ZoneMap<'w, BranchKey, BranchKeyId>);
+
+impl<'w> BranchKeys<'w> {
+    pub fn new_in(zone: &'w Zone) -> Self {
+        Self(ZoneMap::new_in(zone))
+    }
+
+    /// The number of `key`, which stays the same from now on.
+    pub fn id(&mut self, key: BranchKey) -> BranchKeyId {
+        let next = BranchKeyId(u32::try_from(self.0.len()).expect("the branches of a graph fit in 2^32"));
+        *self.0.entry(key).or_insert(next)
+    }
 }
 
 impl BranchKey {
-    const INPUT_ABSENT: u64 = 0;
-    const INPUT_VALUE: u64 = 1;
-    const INPUT_CONSTANT: u64 = 2;
-
     /// The key of a branch on `condition` of `inputs` (as the analysis knows
     /// them), if the condition tests their values alone.
     pub fn of(graph: &Graph, condition: BranchCondition, inputs: &[NodeId]) -> Option<Self> {
@@ -383,24 +421,21 @@ impl BranchKey {
             BranchCondition::Int32(comparison) => 1 << 32 | comparison as u64,
             BranchCondition::Float64(comparison) => 2 << 32 | comparison as u64,
             BranchCondition::TaggedEquals { equal } => 3 << 32 | u64::from(equal),
-            BranchCondition::Builtin(builtin) => 4 << 32 | u64::from(builtin),
+            BranchCondition::Builtin(builtin) => 4 << 32 | builtin as u64,
             _ => return None,
+        };
+        let input = |index: usize| match inputs.get(index) {
+            None => BranchInput::Absent,
+            Some(input) => graph
+                .constant_value(*input)
+                .map_or(BranchInput::Value(*input), BranchInput::Constant),
         };
         if inputs.len() > 2 {
             return None;
         }
-        let encode = |index: usize| match inputs.get(index) {
-            None => (Self::INPUT_ABSENT, 0u64),
-            Some(input) => match graph.constant_value(*input) {
-                Some(bits) => (Self::INPUT_CONSTANT, bits),
-                None => (Self::INPUT_VALUE, u64::from(input.0)),
-            },
-        };
-        let (kind0, value0) = encode(0);
-        let (kind1, value1) = encode(1);
         Some(Self {
-            condition: condition | (kind0 << 60) | (kind1 << 62),
-            inputs: [value0, value1],
+            condition,
+            inputs: [input(0), input(1)],
         })
     }
 }
@@ -488,7 +523,7 @@ impl Kinds {
 }
 
 /// A location whose contents a fact knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Location {
     /// The named property at `offset` of `object`.
     Named { object: NodeId, offset: u32 },
@@ -508,6 +543,14 @@ pub(super) enum Location {
     ElementCount { count: ElementCount, object: NodeId },
     /// The cached storage offset of a typed array.
     TypedArrayDataOffset { object: NodeId },
+    /// The time value of the Date object `object`.
+    DateValue { object: NodeId },
+    /// The entry of `key` in the Map `collection`, or in the WeakMap if `weak`.
+    CollectionEntry {
+        collection: NodeId,
+        key: NodeId,
+        weak: bool,
+    },
     /// The element at `index` of the elements of `kind` of `storage`: the
     /// object whose elements they are (a typed array for its data address
     /// where the address is known to be its), or else the data address.
@@ -516,55 +559,6 @@ pub(super) enum Location {
         index: NodeId,
         kind: ElementsKind,
     },
-}
-
-impl Location {
-    #[inline(always)]
-    fn sort_key(self) -> (u64, u64) {
-        match self {
-            Location::Named { object, offset } => (u64::from(object.0), u64::from(offset)),
-            Location::DirectGetter {
-                object,
-                getter,
-                immutable,
-            } => {
-                // SAFETY: Used only as an internal ordering key during pass execution; never emitted into code or tables.
-                (
-                    ((64u64 + u64::from(immutable)) << 32) | u64::from(object.0),
-                    unsafe { getter.address() },
-                )
-            }
-            Location::GlobalBinding { environment, index } => {
-                // SAFETY: Used only as an internal ordering key during pass execution; never emitted into code or tables.
-                ((1u64 << 32) | u64::from(index), unsafe { environment.address() })
-            }
-            Location::Binding { environment, index } => ((2u64 << 32) | u64::from(environment.0), u64::from(index)),
-            Location::ElementCount { count, object } => ((3u64 << 32) | (count as u64), u64::from(object.0)),
-            Location::TypedArrayDataOffset { object } => ((4u64 << 32) | u64::from(object.0), 0),
-            Location::Element { storage, index, kind } => {
-                let kind_code = match kind {
-                    ElementsKind::Packed => 0u64,
-                    ElementsKind::Holey => 1u64,
-                    ElementsKind::TypedArray(element) => 2u64 + element as u64,
-                };
-                (((5u64 + kind_code) << 32) | u64::from(storage.0), u64::from(index.0))
-            }
-        }
-    }
-}
-
-impl Ord for Location {
-    #[inline(always)]
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.sort_key().cmp(&other.sort_key())
-    }
-}
-
-impl PartialOrd for Location {
-    #[inline(always)]
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 /// The element counts of objects, which the op loading each names.
@@ -599,8 +593,19 @@ impl Location {
             Location::DirectGetter { .. } => Locations::HOST_FIELDS,
             Location::GlobalBinding { .. } => Locations::GLOBAL_BINDINGS,
             Location::Binding { .. } => Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS),
-            Location::ElementCount { .. } | Location::TypedArrayDataOffset { .. } => Locations::ELEMENT_COUNTS,
-            Location::Element { .. } => Locations::ELEMENTS_AND_COUNTS,
+            Location::ElementCount {
+                count: ElementCount::TypedArrayLength,
+                ..
+            }
+            | Location::TypedArrayDataOffset { .. } => Locations::TYPED_ARRAY_STORAGE,
+            Location::ElementCount { .. } => Locations::ELEMENT_COUNTS,
+            // NB: Which bytes the elements are depends on the storage too.
+            Location::Element { kind, .. } => kind.locations().union(match kind {
+                ElementsKind::TypedArray(_) => Locations::TYPED_ARRAY_STORAGE,
+                _ => Locations::ELEMENT_COUNTS,
+            }),
+            Location::DateValue { .. } => Locations::DATES,
+            Location::CollectionEntry { .. } => Locations::COLLECTIONS,
         }
     }
 
@@ -611,13 +616,30 @@ impl Location {
             | Location::ElementCount { object, .. }
             | Location::TypedArrayDataOffset { object } => Some(object),
             // NB: Typed arrays may share their buffers. Likewise a call may change a host field through
-            //     another object, e.g. removing a node changes its siblings.
+            //     another object, e.g. removing a node changes its siblings. Only native calls change the time
+            //     value of a Date, and they may reach it through other objects. The same goes for the entries of
+            //     collections.
             Location::GlobalBinding { .. }
             | Location::Binding { .. }
             | Location::Element { .. }
-            | Location::DirectGetter { .. } => None,
+            | Location::DirectGetter { .. }
+            | Location::DateValue { .. }
+            | Location::CollectionEntry { .. } => None,
         }
     }
+}
+
+/// What a node can establish about a value (see `Facts::anchor()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Established {
+    /// It is an object.
+    Object,
+    /// It has one of a set of shapes.
+    Shapes,
+    /// It has elements of a kind.
+    ElementsKind,
+    /// It is a constant.
+    Value,
 }
 
 /// What is known at one point of the program. Its lists are in a work zone, and the facts at other points may share
@@ -652,14 +674,15 @@ pub(super) struct Facts<'w> {
     /// Whether the code is known to be valid (see `Op::AssumeValid`): no
     /// other code ran since an `AssumeValid`.
     code_valid: bool,
-    /// For values, the latest node that refines them (see `Op::Refine`) on
-    /// every path here, or the value itself where it is what it is known to
-    /// be by its definition: what replaces a check that is known to pass,
-    /// so that the nodes using it stay behind the check that passed.
-    refinements: FactMap<'w, NodeId, NodeId>,
+    /// For what is known about values, the node that established it on every
+    /// path here (see `Established`): what a check that is known to pass is
+    /// replaced by comes from it, so that the nodes using it stay behind what
+    /// they rely on. Facts that different nodes established on different
+    /// paths have none. Killed with the facts.
+    anchors: FactMap<'w, (NodeId, Established), NodeId>,
     /// Whether branches on conditions of the values they test alone (see
     /// `BranchKey`) held, where they went the same way on every path here.
-    branch_outcomes: FactMap<'w, BranchKey, bool>,
+    branch_outcomes: FactMap<'w, BranchKeyId, bool>,
 }
 
 impl PartialEq for Facts<'_> {
@@ -675,7 +698,7 @@ impl PartialEq for Facts<'_> {
             contents,
             unexposed,
             code_valid,
-            refinements,
+            anchors,
             branch_outcomes,
         } = self;
         *kinds == other.kinds
@@ -687,14 +710,10 @@ impl PartialEq for Facts<'_> {
             && *contents == other.contents
             && *unexposed == other.unexposed
             && *code_valid == other.code_valid
-            && *refinements == other.refinements
+            && *anchors == other.anchors
             && *branch_outcomes == other.branch_outcomes
     }
 }
-
-/// Precomputed union of a phi's input kinds.
-#[derive(Clone, Copy)]
-pub struct PhiKinds(Kinds);
 
 impl<'w> Facts<'w> {
     /// Knowing nothing, with the lists that change in `zone`.
@@ -710,7 +729,7 @@ impl<'w> Facts<'w> {
             contents: FactMap::new(),
             unexposed: FactSet::new(),
             code_valid: false,
-            refinements: FactMap::new(),
+            anchors: FactMap::new(),
             branch_outcomes: FactMap::new(),
         }
     }
@@ -728,7 +747,7 @@ impl<'w> Facts<'w> {
             contents,
             unexposed,
             code_valid,
-            refinements,
+            anchors,
             branch_outcomes,
         } = self;
         Self {
@@ -742,7 +761,7 @@ impl<'w> Facts<'w> {
             contents: contents.share(),
             unexposed: unexposed.share(),
             code_valid: *code_valid,
-            refinements: refinements.share(),
+            anchors: anchors.share(),
             branch_outcomes: branch_outcomes.share(),
         }
     }
@@ -760,7 +779,7 @@ impl<'w> Facts<'w> {
             contents,
             unexposed,
             code_valid,
-            refinements,
+            anchors,
             branch_outcomes,
         } = self;
         let shape_lists = &mut moved.shape_lists;
@@ -777,7 +796,7 @@ impl<'w> Facts<'w> {
             contents: FactMap(contents.0.move_copied(&mut moved.contents)),
             unexposed: FactSet(unexposed.0.move_copied(&mut moved.nodes)),
             code_valid: *code_valid,
-            refinements: FactMap(refinements.0.move_copied(&mut moved.refinements)),
+            anchors: FactMap(anchors.0.move_copied(&mut moved.anchors)),
             branch_outcomes: FactMap(branch_outcomes.0.move_copied(&mut moved.branch_outcomes)),
         }
     }
@@ -806,26 +825,12 @@ impl<'w> Facts<'w> {
     }
 
     fn narrow_kinds(&mut self, value: NodeId, kinds: Kinds) {
-        let slice = self.kinds.as_slice();
-        match slice.binary_search_by(|(known, _)| known.cmp(&value)) {
-            Ok(index) => {
-                let known = slice[index].1;
-                let narrowed = known.intersect(kinds);
-                if narrowed == known {
-                    return;
-                }
-                if narrowed == Kinds::ALL {
-                    self.kinds.0.make_mut(self.zone).remove(index);
-                } else {
-                    self.kinds.0.make_mut(self.zone)[index].1 = narrowed;
-                }
-            }
-            Err(index) => {
-                let narrowed = Kinds::ALL.intersect(kinds);
-                if narrowed != Kinds::ALL {
-                    self.kinds.0.make_mut(self.zone).insert(index, (value, narrowed));
-                }
-            }
+        let known = self.kinds(value);
+        let narrowed = known.intersect(kinds);
+        if narrowed == Kinds::ALL {
+            self.kinds.remove(self.zone, &value);
+        } else {
+            self.kinds.insert(self.zone, value, narrowed);
         }
     }
 
@@ -835,15 +840,19 @@ impl<'w> Facts<'w> {
         Kinds::of_condition(condition).is_some()
     }
 
-    /// Whether a branch like the one `key` names held, if it went the same
-    /// way on every path here.
-    pub fn branch_outcome(&self, key: &BranchKey) -> Option<bool> {
-        self.branch_outcomes.get(key).copied()
-    }
+    /// If this branch already went the same way on every path here, return its outcome.
+    /// Otherwise split the facts at the branch, keeping the false edge here and returning the true edge.
+    pub fn split_on_branch(&mut self, key: BranchKeyId) -> ControlFlow<bool, Self> {
+        let index = match self.branch_outcomes.find(&key) {
+            Ok(index) => return ControlFlow::Break(self.branch_outcomes.as_slice()[index].1),
+            Err(index) => index,
+        };
 
-    /// Records whether a branch like the one `key` names held.
-    pub fn set_branch_outcome(&mut self, key: BranchKey, holds: bool) {
-        self.branch_outcomes.insert_if_changed(self.zone, key, holds);
+        // Both edges insert the same key into the same sorted list.
+        let mut passed = self.share();
+        passed.branch_outcomes.0.insert(self.zone, index, (key, true));
+        self.branch_outcomes.0.insert(self.zone, index, (key, false));
+        ControlFlow::Continue(passed)
     }
 
     /// Records that `value` is of `kind`, narrowing what was known.
@@ -851,29 +860,8 @@ impl<'w> Facts<'w> {
         self.narrow_kinds(value, Kinds::of(kind));
     }
 
-    /// Computes the union of the kinds of a phi's inputs from their incoming facts, so callers
-    /// can compute phi kinds before consuming incoming `Facts` into `Facts::merge` without freezing them.
-    pub fn compute_phi_kinds<'a>(
-        graph: &Graph,
-        inputs: impl Iterator<Item = (&'a Facts<'w>, NodeId)>,
-    ) -> Option<PhiKinds>
-    where
-        'w: 'a,
-    {
-        let kinds = inputs.fold(Kinds(0), |kinds, (facts, input)| {
-            kinds.union(facts.kinds_in(graph, input))
-        });
-        (kinds != Kinds(0) && kinds != Kinds::ALL).then_some(PhiKinds(kinds))
-    }
-
-    /// Applies precomputed phi kinds (from `compute_phi_kinds`).
-    pub fn apply_phi_kinds(&mut self, phi: NodeId, kinds: PhiKinds) {
-        self.narrow_kinds(phi, kinds.0);
-    }
-
     /// Records that the phi `phi` is of a kind one of its inputs is, given
     /// as each input with the facts where it comes from.
-    #[allow(dead_code)]
     pub fn set_phi_kinds<'a>(
         &mut self,
         graph: &Graph,
@@ -950,7 +938,7 @@ impl<'w> Facts<'w> {
     }
 
     pub fn set_elements_kind(&mut self, value: NodeId, kind: ElementsKind) {
-        self.elements.insert_if_changed(self.zone, value, kind);
+        self.elements.insert(self.zone, value, kind);
     }
 
     pub fn shapes(&self, value: NodeId) -> Option<&'w [ShapeCheck]> {
@@ -984,12 +972,14 @@ impl<'w> Facts<'w> {
     /// Records that `value` has one of `shapes`, narrowing what was known
     /// (unless that holds only if the code is still valid).
     pub fn set_shapes(&mut self, value: NodeId, shapes: &[ShapeCheck]) {
-        let unvalidated = self.unvalidated.remove(self.zone, &value);
-        let existing = self.shapes(value);
-        if existing == Some(shapes) {
-            return;
+        let unvalidated = self.unvalidated.contains(&value);
+        if unvalidated {
+            self.unvalidated.remove(self.zone, &value);
+            // NB: What established the shape did so before other code ran.
+            self.anchors.remove(self.zone, &(value, Established::Shapes));
         }
-        let narrowed: &'w [ShapeCheck] = match existing {
+        let narrowed: &'w [ShapeCheck] = match self.shapes(value) {
+            Some(known) if known == shapes => return,
             Some(known) if !unvalidated => self
                 .zone
                 .alloc_slice_from_iter(shapes.iter().filter(|shape| known.contains(shape)).copied()),
@@ -1011,13 +1001,18 @@ impl<'w> Facts<'w> {
     }
 
     pub fn set_contents(&mut self, location: Location, value: NodeId) {
-        self.contents.insert_if_changed(self.zone, location, value);
+        self.contents.insert(self.zone, location, value);
     }
 
-    /// `object` gets a new shape: the values that may be it, which are those
-    /// that may have a shape it may have, may have the new shape too.
+    /// Forget the shapes of the object and its possible aliases. Until
+    /// the object is exposed no other value can be the same object.
     pub fn forget_shapes_of(&mut self, object: NodeId) {
         if self.shapes.is_empty() {
+            return;
+        }
+        if self.unexposed.contains(&object) {
+            self.shapes.remove(self.zone, &object);
+            self.anchors.remove(self.zone, &(object, Established::Shapes));
             return;
         }
         match self.shapes(object) {
@@ -1027,11 +1022,22 @@ impl<'w> Facts<'w> {
             }
             None => self.shapes.clear(),
         }
+        self.forget_anchors_of_killed_facts();
     }
 
-    /// A store to `offset` of some object, which may alias any object.
-    pub fn forget_named_properties_at(&mut self, offset: u32) {
-        if self.contents.is_empty() {
+    pub fn store_named(&mut self, object: NodeId, offset: u32, value: NodeId) {
+        if !self.unexposed.contains(&object) {
+            self.forget_named_properties_at(offset);
+        }
+        self.set_contents(Location::Named { object, offset }, value);
+    }
+
+    fn forget_named_properties_at(&mut self, offset: u32) {
+        if !self
+            .contents
+            .keys()
+            .any(|location| matches!(location, Location::Named { offset: known, .. } if *known == offset))
+        {
             return;
         }
         self.contents.retain(
@@ -1043,7 +1049,7 @@ impl<'w> Facts<'w> {
     /// A store to binding `index` of some environment, which may be any
     /// environment with such a binding, a global one too.
     pub fn forget_bindings_at(&mut self, index: u32) {
-        if self.contents.is_empty() {
+        if !self.contents.keys().any(|location| matches!(location, Location::GlobalBinding { index: known, .. } | Location::Binding { index: known, .. } if *known == index)) {
             return;
         }
         self.contents.retain(self.zone, |location, _| match location {
@@ -1052,13 +1058,8 @@ impl<'w> Facts<'w> {
         });
     }
 
-    #[inline(always)]
-    pub fn has_unexposed(&self) -> bool {
+    pub fn has_unexposed_objects(&self) -> bool {
         !self.unexposed.is_empty()
-    }
-
-    pub fn is_unexposed(&self, object: NodeId) -> bool {
-        self.unexposed.contains(&object)
     }
 
     pub fn set_unexposed(&mut self, object: NodeId) {
@@ -1070,18 +1071,29 @@ impl<'w> Facts<'w> {
         self.unexposed.remove(self.zone, &object);
     }
 
-    pub fn refinement(&self, value: NodeId) -> Option<NodeId> {
-        self.refinements.get(&value).copied()
+    /// The node that established what is known about `value`, if it is the
+    /// same one on every path here.
+    pub fn anchor(&self, value: NodeId, established: Established) -> Option<NodeId> {
+        self.anchors.get(&(value, established)).copied()
     }
 
-    pub fn set_refinement(&mut self, value: NodeId, refinement: NodeId) {
-        self.refinements.insert_if_changed(self.zone, value, refinement);
+    /// Records that `node` established what is known about `value`.
+    pub fn set_anchor(&mut self, value: NodeId, established: Established, node: NodeId) {
+        self.anchors.insert(self.zone, (value, established), node);
     }
 
-    /// A branch establishes facts about `value`, which only the branch's
-    /// refinement of it can stand for.
-    pub fn forget_refinement(&mut self, value: NodeId) {
-        self.refinements.remove(self.zone, &value);
+    /// Forgets what established facts that were killed.
+    fn forget_anchors_of_killed_facts(&mut self) {
+        let (shapes, elements) = (&self.shapes, &self.elements);
+        let holds = |(value, established): &(NodeId, Established)| match established {
+            Established::Shapes => shapes.contains_key(value),
+            Established::ElementsKind => elements.contains_key(value),
+            Established::Object | Established::Value => true,
+        };
+        if self.anchors.keys().all(holds) {
+            return;
+        }
+        self.anchors.retain(self.zone, |key, _| holds(key));
     }
 
     pub fn is_code_valid(&self) -> bool {
@@ -1110,7 +1122,7 @@ impl<'w> Facts<'w> {
             location.locations().intersects(writes)
                 && !location.object().is_some_and(|object| unexposed.contains(&object))
         };
-        if !self.contents.is_empty() {
+        if self.contents.keys().any(killed) {
             self.contents.retain(zone, |location, _| !killed(location));
         }
         if writes.intersects(Locations::ELEMENT_COUNTS) && !self.elements.is_empty() {
@@ -1129,9 +1141,7 @@ impl<'w> Facts<'w> {
                     continue;
                 }
                 if is_stable(shapes) {
-                    if !self.unvalidated.contains(value) {
-                        self.unvalidated.insert(zone, *value);
-                    }
+                    self.unvalidated.insert(zone, *value);
                 } else {
                     killed_any = true;
                 }
@@ -1141,11 +1151,17 @@ impl<'w> Facts<'w> {
                     .retain(zone, |value, shapes| unexposed.contains(value) || is_stable(shapes));
             }
         }
-        if writes.intersects(Locations::SHAPES) && !self.unvalidated.is_empty() {
-            retain_set_in_map_keys(&mut self.unvalidated.0, &self.shapes.0, zone);
+        if writes.intersects(Locations::SHAPES) {
+            let shapes = &self.shapes;
+            if self.unvalidated.iter().any(|value| !shapes.contains_key(value)) {
+                self.unvalidated.retain(zone, |value| shapes.contains_key(value));
+            }
         }
         if writes.intersects(Locations::SHAPES) && !self.valid_prototype_chains.is_empty() {
             self.valid_prototype_chains.clear();
+        }
+        if writes.intersects(Locations::SHAPES) || writes.intersects(Locations::ELEMENT_COUNTS) {
+            self.forget_anchors_of_killed_facts();
         }
     }
 
@@ -1158,388 +1174,66 @@ impl<'w> Facts<'w> {
         let mut merged = first;
         let zone = merged.zone;
         for other in facts {
-            merge_sorted_map(
-                &mut merged.kinds.0,
-                &other.kinds.0,
-                zone,
-                |a, b| a.union(*b),
-                |a, b| a.union(*b) == *a,
-            );
-            intersect_sorted_set(&mut merged.checked_values.0, &other.checked_values.0, zone);
-            intersect_sorted_map_eq(&mut merged.elements.0, &other.elements.0, zone);
-            intersect_sorted_set(
+            merged.kinds.merge(zone, &other.kinds, |kinds, other| {
+                *kinds = kinds.union(other);
+                true
+            });
+            narrow_unless_shared(&mut merged.checked_values.0, &other.checked_values.0, zone, |values| {
+                values.retain(|value| other.checked_values.contains(value));
+            });
+            merged.elements.intersect(zone, &other.elements);
+            narrow_unless_shared(
                 &mut merged.valid_prototype_chains.0,
                 &other.valid_prototype_chains.0,
                 zone,
-            );
-            intersect_sorted_map_eq(&mut merged.contents.0, &other.contents.0, zone);
-            intersect_sorted_set(&mut merged.unexposed.0, &other.unexposed.0, zone);
-            union_sorted_set(&mut merged.unvalidated.0, &other.unvalidated.0, zone);
-            merged.code_valid &= other.code_valid;
-            intersect_sorted_map_eq(&mut merged.branch_outcomes.0, &other.branch_outcomes.0, zone);
-            intersect_sorted_map_eq(&mut merged.refinements.0, &other.refinements.0, zone);
-            merge_sorted_map(
-                &mut merged.shapes.0,
-                &other.shapes.0,
-                zone,
-                |shapes, other_shapes| {
-                    if other_shapes.iter().any(|shape| !shapes.contains(shape)) {
-                        let mut united = ZoneVec::from_slice_in(shapes, zone);
-                        for shape in *other_shapes {
-                            if !united.contains(shape) {
-                                united.push(*shape);
-                            }
-                        }
-                        united.into_slice()
-                    } else {
-                        *shapes
-                    }
+                |chains| {
+                    chains.retain(|cell| other.valid_prototype_chains.contains(cell));
                 },
-                |shapes, other_shapes| !other_shapes.iter().any(|shape| !shapes.contains(shape)),
             );
+            merged.contents.intersect(zone, &other.contents);
+            narrow_unless_shared(&mut merged.unexposed.0, &other.unexposed.0, zone, |unexposed| {
+                unexposed.retain(|object| other.unexposed.contains(object));
+            });
+            if !merged.unvalidated.0.is_same(&other.unvalidated.0) {
+                for value in other.unvalidated.iter() {
+                    merged.unvalidated.insert(zone, *value);
+                }
+            }
+            merged.code_valid &= other.code_valid;
+            merged.branch_outcomes.intersect(zone, &other.branch_outcomes);
+            merged.anchors.intersect(zone, &other.anchors);
+            merged.shapes.merge(zone, &other.shapes, |shapes, other_shapes| {
+                if other_shapes.iter().any(|shape| !shapes.contains(shape)) {
+                    let mut united = ZoneVec::from_slice_in(shapes, zone);
+                    for shape in other_shapes {
+                        if !united.contains(shape) {
+                            united.push(*shape);
+                        }
+                    }
+                    *shapes = united.into_slice();
+                }
+                true
+            });
         }
-        if !merged.unvalidated.is_empty() {
-            retain_set_in_map_keys(&mut merged.unvalidated.0, &merged.shapes.0, zone);
+        let shapes = &merged.shapes;
+        if merged.unvalidated.iter().any(|value| !shapes.contains_key(value)) {
+            merged.unvalidated.retain(zone, |value| shapes.contains_key(value));
         }
         merged
     }
 }
 
-/// Two-pointer sorted intersection keeping entries of `set` whose keys are present in `map`.
-fn retain_set_in_map_keys<'w, K: Ord + Copy, V: Copy>(set: &mut Part<'w, K>, map: &Part<'w, (K, V)>, zone: &'w Zone) {
-    if set.as_slice().is_empty() {
-        return;
-    }
-    let b = map.as_slice();
-    if b.is_empty() {
-        set.clear();
-        return;
-    }
-    match set {
-        Part::Frozen(a) => {
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Greater => bi += 1,
-                    core::cmp::Ordering::Less => break,
-                }
-            }
-            if ai == a.len() {
-                return;
-            }
-            let mut kept = ZoneVec::with_capacity_in(a.len().min(b.len()), zone);
-            kept.extend_from_slice(&a[..ai]);
-            while ai < a.len() && bi < b.len() {
-                match a[ai].cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        kept.push(a[ai]);
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            *set = Part::Owned(kept);
-        }
-        Part::Owned(a) => {
-            let mut write = 0usize;
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        if write != ai {
-                            a[write] = a[ai];
-                        }
-                        write += 1;
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            a.truncate(write);
-        }
-    }
-}
-
-/// Two-pointer sorted intersection of key-value maps keeping entries present with equal values in both.
-fn intersect_sorted_map_eq<'w, K: Ord + Copy, V: PartialEq + Copy>(
-    merged: &mut Part<'w, (K, V)>,
-    other: &Part<'w, (K, V)>,
+/// Merges `other` into the facts `merged` with `merge`, unless both are the
+/// same facts, which then hold on both paths as they are.
+fn narrow_unless_shared<'w, T: Copy>(
+    merged: &mut Part<'w, T>,
+    other: &Part<'w, T>,
     zone: &'w Zone,
+    merge: impl FnOnce(&mut ZoneVec<'w, T>),
 ) {
-    if merged.is_same(other) || merged.as_slice().is_empty() {
-        return;
+    if !merged.is_same(other) {
+        merge(merged.make_mut(zone));
     }
-    let b = other.as_slice();
-    if b.is_empty() {
-        merged.clear();
-        return;
-    }
-    match merged {
-        Part::Frozen(a) => {
-            // Check whether every entry in `a` already matches `b` so shared storage stays zero-copy.
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].0.cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        if a[ai].1 != b[bi].1 {
-                            break;
-                        }
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Greater => bi += 1,
-                    core::cmp::Ordering::Less => break,
-                }
-            }
-            if ai == a.len() {
-                return;
-            }
-            let mut kept = ZoneVec::with_capacity_in(a.len().min(b.len()), zone);
-            kept.extend_from_slice(&a[..ai]);
-            while ai < a.len() && bi < b.len() {
-                match a[ai].0.cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        if a[ai].1 == b[bi].1 {
-                            kept.push(a[ai]);
-                        }
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            *merged = Part::Owned(kept);
-        }
-        Part::Owned(a) => {
-            let mut write = 0usize;
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].0.cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        if a[ai].1 == b[bi].1 {
-                            if write != ai {
-                                a[write] = a[ai];
-                            }
-                            write += 1;
-                        }
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            a.truncate(write);
-        }
-    }
-}
-
-/// Two-pointer sorted intersection of key-value maps combining matching values with `combine`.
-fn merge_sorted_map<'w, K: Ord + Copy, V: Copy>(
-    merged: &mut Part<'w, (K, V)>,
-    other: &Part<'w, (K, V)>,
-    zone: &'w Zone,
-    mut combine: impl FnMut(&V, &V) -> V,
-    mut is_unchanged: impl FnMut(&V, &V) -> bool,
-) {
-    if merged.is_same(other) || merged.as_slice().is_empty() {
-        return;
-    }
-    let b = other.as_slice();
-    if b.is_empty() {
-        merged.clear();
-        return;
-    }
-    match merged {
-        Part::Frozen(a) => {
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].0.cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        if !is_unchanged(&a[ai].1, &b[bi].1) {
-                            break;
-                        }
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Greater => bi += 1,
-                    core::cmp::Ordering::Less => break,
-                }
-            }
-            if ai == a.len() {
-                return;
-            }
-            let mut kept = ZoneVec::with_capacity_in(a.len().min(b.len()), zone);
-            kept.extend_from_slice(&a[..ai]);
-            while ai < a.len() && bi < b.len() {
-                match a[ai].0.cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        let combined = combine(&a[ai].1, &b[bi].1);
-                        kept.push((a[ai].0, combined));
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            *merged = Part::Owned(kept);
-        }
-        Part::Owned(a) => {
-            let mut write = 0usize;
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].0.cmp(&b[bi].0) {
-                    core::cmp::Ordering::Equal => {
-                        let combined = combine(&a[ai].1, &b[bi].1);
-                        a[write] = (a[ai].0, combined);
-                        write += 1;
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            a.truncate(write);
-        }
-    }
-}
-
-/// Two-pointer sorted intersection of sets.
-fn intersect_sorted_set<'w, K: Ord + Copy>(merged: &mut Part<'w, K>, other: &Part<'w, K>, zone: &'w Zone) {
-    if merged.is_same(other) || merged.as_slice().is_empty() {
-        return;
-    }
-    let b = other.as_slice();
-    if b.is_empty() {
-        merged.clear();
-        return;
-    }
-    match merged {
-        Part::Frozen(a) => {
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].cmp(&b[bi]) {
-                    core::cmp::Ordering::Equal => {
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Greater => bi += 1,
-                    core::cmp::Ordering::Less => break,
-                }
-            }
-            if ai == a.len() {
-                return;
-            }
-            let mut kept = ZoneVec::with_capacity_in(a.len().min(b.len()), zone);
-            kept.extend_from_slice(&a[..ai]);
-            while ai < a.len() && bi < b.len() {
-                match a[ai].cmp(&b[bi]) {
-                    core::cmp::Ordering::Equal => {
-                        kept.push(a[ai]);
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            *merged = Part::Owned(kept);
-        }
-        Part::Owned(a) => {
-            let mut write = 0usize;
-            let mut ai = 0usize;
-            let mut bi = 0usize;
-            while ai < a.len() && bi < b.len() {
-                match a[ai].cmp(&b[bi]) {
-                    core::cmp::Ordering::Equal => {
-                        if write != ai {
-                            a[write] = a[ai];
-                        }
-                        write += 1;
-                        ai += 1;
-                        bi += 1;
-                    }
-                    core::cmp::Ordering::Less => ai += 1,
-                    core::cmp::Ordering::Greater => bi += 1,
-                }
-            }
-            a.truncate(write);
-        }
-    }
-}
-
-/// Two-pointer sorted union of sets.
-fn union_sorted_set<'w, K: Ord + Copy>(merged: &mut Part<'w, K>, other: &Part<'w, K>, zone: &'w Zone) {
-    if merged.is_same(other) || other.as_slice().is_empty() {
-        return;
-    }
-    let a = merged.as_slice();
-    let b = other.as_slice();
-    if a.is_empty() {
-        *merged = match *other {
-            Part::Frozen(slice) => Part::Frozen(slice),
-            Part::Owned(_) => Part::Owned(ZoneVec::from_slice_in(b, zone)),
-        };
-        return;
-    }
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    let mut all_present = true;
-    while bi < b.len() {
-        while ai < a.len() && a[ai] < b[bi] {
-            ai += 1;
-        }
-        if ai >= a.len() || a[ai] != b[bi] {
-            all_present = false;
-            break;
-        }
-        ai += 1;
-        bi += 1;
-    }
-    if all_present {
-        return;
-    }
-    let mut out = ZoneVec::with_capacity_in(a.len() + b.len(), zone);
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    while ai < a.len() && bi < b.len() {
-        match a[ai].cmp(&b[bi]) {
-            core::cmp::Ordering::Less => {
-                out.push(a[ai]);
-                ai += 1;
-            }
-            core::cmp::Ordering::Greater => {
-                out.push(b[bi]);
-                bi += 1;
-            }
-            core::cmp::Ordering::Equal => {
-                out.push(a[ai]);
-                ai += 1;
-                bi += 1;
-            }
-        }
-    }
-    out.extend_from_slice(&a[ai..]);
-    out.extend_from_slice(&b[bi..]);
-    *merged = Part::Owned(out);
 }
 
 /// Whether an object whose elements are known to be of kind `known` has
@@ -1579,6 +1273,31 @@ mod tests {
     }
 
     #[test]
+    fn both_edges_remember_the_outcome_of_a_branch() {
+        let mut keys = BranchKeys::new_in(crate::test_zone());
+        let mut key = |value| {
+            keys.id(BranchKey {
+                condition: 0,
+                inputs: [BranchInput::Value(NodeId(value)), BranchInput::Absent],
+            })
+        };
+        assert!(key(1) < key(2) && key(2) < key(3));
+        let mut failed = facts();
+        // Insert between two outcomes that the edges have in common.
+        let _ = failed.split_on_branch(key(1));
+        let _ = failed.split_on_branch(key(3));
+        let ControlFlow::Continue(mut passed) = failed.split_on_branch(key(2)) else {
+            panic!("the branch was not decided");
+        };
+        assert_eq!(passed.split_on_branch(key(2)), ControlFlow::Break(true));
+        assert_eq!(failed.split_on_branch(key(2)), ControlFlow::Break(false));
+        let mut merged = Facts::merge(crate::test_zone(), [passed, failed].into_iter());
+        assert_eq!(merged.split_on_branch(key(1)), ControlFlow::Break(false));
+        assert_eq!(merged.split_on_branch(key(3)), ControlFlow::Break(false));
+        assert!(merged.split_on_branch(key(2)).is_continue());
+    }
+
+    #[test]
     fn merges_intersect_knowledge_and_union_shape_sets() {
         let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
         let mut left = facts();
@@ -1604,6 +1323,26 @@ mod tests {
     }
 
     #[test]
+    fn intersecting_maps_skips_missing_keys_on_either_side() {
+        let zone = crate::test_zone();
+        let mut left = FactMap::new();
+        let mut right = FactMap::new();
+        for key in [1, 3, 5, 6, 8, 9] {
+            left.insert(zone, key, key);
+        }
+        for key in [2, 3, 4, 6, 7, 8] {
+            right.insert(zone, key, key);
+        }
+        right.insert(zone, 6, 0);
+        let before = left.share();
+        left.intersect(zone, &right);
+        assert_eq!(left.as_slice(), &[(3, 3), (8, 8)]);
+        right.intersect(zone, &before);
+        assert_eq!(left, right);
+        assert_eq!(before.as_slice().len(), 6);
+    }
+
+    #[test]
     fn fact_maps_keep_order_through_updates_and_filtering() {
         let zone = crate::test_zone();
         let mut facts = FactMap::new();
@@ -1613,14 +1352,14 @@ mod tests {
         assert_eq!(facts.as_slice(), [(1, 10), (2, 20), (3, 31), (4, 40)]);
         facts.remove(zone, &2);
         facts.remove(zone, &9);
-        facts.retain(zone, |key, value| *key != 3 && *value > 0);
-        assert_eq!(facts.as_slice(), [(1, 10), (4, 40)]);
-        assert_eq!(facts.get(&4), Some(&40));
+        facts.retain(zone, |key, value| {
+            *value += 1;
+            *key != 3
+        });
+        assert_eq!(facts.as_slice(), [(1, 11), (4, 41)]);
+        assert_eq!(facts.get(&4), Some(&41));
         assert_eq!(facts.get(&2), None);
-        let shared = facts.share();
-        facts.retain(zone, |key, _| *key != 99);
-        assert!(facts.0.is_same(&shared.0));
-        assert_eq!(shared, facts);
+        assert_eq!(facts.share(), facts);
     }
 
     #[test]
@@ -1667,6 +1406,32 @@ mod tests {
         };
         facts.apply(&write, &[]);
         assert!(!facts.is_unvalidated(value));
+    }
+
+    #[test]
+    fn stores_to_an_unexposed_object_leave_other_objects_alone() {
+        let (a, b, value) = (NodeId(1), NodeId(2), NodeId(3));
+        let mut facts = facts();
+        facts.set_unexposed(a);
+        facts.set_shapes(b, &[shape(1)]);
+        facts.set_anchor(b, Established::Shapes, b);
+        facts.set_contents(named(b, 0), b);
+
+        for exposed in [false, true] {
+            if exposed {
+                facts.expose(a);
+            }
+            facts.set_shapes(a, &[shape(1)]);
+            facts.set_anchor(a, Established::Shapes, a);
+            facts.store_named(a, 0, value);
+            facts.forget_shapes_of(a);
+            assert_eq!(facts.contents(named(a, 0)), Some(value));
+            assert_eq!(facts.anchor(a, Established::Shapes), None);
+            assert_eq!(facts.shapes(a), None);
+            assert_eq!(facts.contents(named(b, 0)), (!exposed).then_some(b));
+            assert_eq!(facts.anchor(b, Established::Shapes), (!exposed).then_some(b));
+            assert_eq!(facts.shapes(b).is_some(), !exposed);
+        }
     }
 
     #[test]

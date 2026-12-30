@@ -15,25 +15,26 @@ block0:
   [  27] End value:reg5
 
 
-C$16234245
-  Registers: 5
+C$141d94fa class-computed-field-lhs-name.js:1:9
+  Registers: 6
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
   [   0] Enter
-  [   1] End value:Undefined
+  [   1] CallFieldInitializer dst:reg5, object:this, index:0
+  [   8] DefineField object:this, index:0, value:reg5, has_fixed_name:false
+  [  12] End value:Undefined
 
 
-field$0637c7b4 class-computed-field-lhs-name.js:2:15
+field$f6bc84e7 class-computed-field-lhs-name.js:2:15
   Registers: 7
   Blocks:    1
-  Function environment: (empty)
 
 block0:
   [   0] Enter
   [   1] GetClassFieldInitializerName dst:reg5
   [   3] NewFunction dst:reg6, shared_function_data_index:0
   [   8] SetFunctionName function:reg6, name:reg5
-  [   c] Return value:reg6
+  [   b] Return value:reg6

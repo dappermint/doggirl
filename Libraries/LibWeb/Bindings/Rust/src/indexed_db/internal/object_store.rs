@@ -11,8 +11,11 @@
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
-use libjs_rust::api::{DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, RecordedCell, Trace, Vm,
+};
 
+use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::internal::algorithms::KeyPath;
 use crate::indexed_db::internal::database::{Database, DatabaseRef};
 use crate::indexed_db::internal::index::IndexRef;
@@ -41,7 +44,7 @@ pub(crate) struct ObjectStore {
     deleted: Cell<bool>,
 
     // AD-HOC: Tracks mutations for revert on request failure or transaction abort.
-    mutation_log: Cell<Option<MutationLogRef>>,
+    mutation_log: RecordedCell<Option<MutationLogRef>>,
 }
 
 static OBJECT_STORE_CLASS: EmbedderClass<ObjectStore> = EmbedderClass::new("IndexedDBObjectStore");
@@ -67,7 +70,7 @@ impl ObjectStore {
             key_path,
             auto_increment,
             deleted: Cell::new(false),
-            mutation_log: Cell::new(None),
+            mutation_log: RecordedCell::new(None),
         });
         Database::add_object_store(database, vm, object_store);
         object_store
@@ -143,6 +146,14 @@ impl ObjectStore {
 
     pub(crate) fn is_deleted(&self) -> bool {
         self.deleted.get()
+    }
+
+    /// Throws if the object store has been deleted.
+    pub(crate) fn check_that_it_exists(&self) -> WebIdlResult<()> {
+        if !self.is_deleted() {
+            return Ok(());
+        }
+        Err(Exception::dom("InvalidStateError", "Object store has been deleted"))
     }
 
     pub(crate) fn set_deleted(&self, deleted: bool) {

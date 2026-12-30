@@ -14,6 +14,7 @@
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
@@ -23,6 +24,7 @@
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebWorkerClient.h>
@@ -31,7 +33,7 @@
 
 namespace WebView::ExtensionWebRequests {
 
-using Decision = Requests::RequestControlClient::WebRequestDecision;
+using Decision = Requests::WebRequestDecision;
 
 // A document whose blocking listeners got an event, with its page and its extension.
 struct AwaitedDocument {
@@ -84,6 +86,14 @@ struct PendingEvent {
     };
     Vector<Answer> answers;
     Decision decision;
+    Optional<ExtensionWebRequest> original_request;
+    Optional<Vector<HTTP::Header>> rule_headers;
+
+    void refresh_rule_headers(Extension const* unloading = nullptr)
+    {
+        if (original_request.has_value())
+            rule_headers = Extension::evaluate_request_rules(event_name, *original_request, unloading).headers;
+    }
 
     void decide_from_answers()
     {
@@ -136,11 +146,12 @@ static constexpr size_t max_blocking_response_length = 4 * MiB;
 static constexpr size_t max_request_body_url_patterns = 1024;
 
 // NB: RequestServer asks about an event of a request only while a listener of the event exists, so that no request
-//     waits for the Hub for nothing.
-static ObservedEvents& current_listened_events()
+//     waits for the Hub for nothing. Only the listeners of extensions that run in private sessions count for those.
+static ObservedEvents& current_listened_events(IsPrivate is_private)
 {
     static NeverDestroyed<ObservedEvents> events;
-    return *events;
+    static NeverDestroyed<ObservedEvents> private_events;
+    return is_private == IsPrivate::Yes ? *private_events : *events;
 }
 
 // Whether any extension keeps something for its documents, which it forgets as they go away.
@@ -148,55 +159,53 @@ static bool s_extensions_keep_state_of_documents = false;
 
 ObservedEvents observed_events(IsPrivate is_private)
 {
-    // FIXME: Let extensions run in private sessions once the user can allow them to.
-    if (is_private == IsPrivate::Yes)
-        return {};
-    return current_listened_events();
+    return current_listened_events(is_private);
 }
 
-static Vector<String>& observed_urls()
+static Vector<String>& observed_urls(IsPrivate is_private)
 {
     static NeverDestroyed<Vector<String>> urls;
-    return *urls;
+    static NeverDestroyed<Vector<String>> private_urls;
+    return is_private == IsPrivate::Yes ? *private_urls : *urls;
 }
 
 ReadonlySpan<String> urls_that_extensions_observe(IsPrivate is_private)
 {
-    // FIXME: Let extensions run in private sessions once the user can allow them to.
-    if (is_private == IsPrivate::Yes)
-        return {};
-    return observed_urls();
+    return observed_urls(is_private);
 }
 
-static void observed_urls_may_have_changed()
+static void observed_urls_may_have_changed(IsPrivate is_private)
 {
     Vector<String> urls;
-    for (auto const& extension : Application::extension_registry().extensions())
-        urls.extend(extension->web_request_url_patterns());
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (extension->may_run_in(is_private))
+            urls.extend(extension->web_request_url_patterns());
+    }
     quick_sort(urls);
     Vector<String> unique_urls;
     for (auto& url : urls) {
         if (unique_urls.is_empty() || unique_urls.last() != url)
             unique_urls.append(move(url));
     }
-    if (unique_urls == observed_urls())
+    if (unique_urls == observed_urls(is_private))
         return;
-    observed_urls() = move(unique_urls);
-    WebContentClient::for_each_client([](WebContentClient& client) {
-        if (client.is_private() == IsPrivate::No)
-            client.async_set_urls_that_extensions_observe(observed_urls());
+    observed_urls(is_private) = move(unique_urls);
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (client.is_private() == is_private)
+            client.async_set_urls_that_extensions_observe(observed_urls(is_private));
         return IterationDecision::Continue;
     });
 }
 
-void listeners_may_have_changed()
+static bool listened_events_may_have_changed(IsPrivate is_private)
 {
-    observed_urls_may_have_changed();
+    observed_urls_may_have_changed(is_private);
 
     ObservedEvents listened_events;
-    s_extensions_keep_state_of_documents = false;
+    listened_events.observed_url_patterns = observed_urls(is_private);
     for (auto const& extension : Application::extension_registry().extensions()) {
-        s_extensions_keep_state_of_documents |= extension->keeps_state_of_documents();
+        if (!extension->may_run_in(is_private))
+            continue;
         listened_events.before_request |= extension->has_web_request_listeners("onBeforeRequest"sv);
         listened_events.before_send_headers |= extension->has_web_request_listeners("onBeforeSendHeaders"sv);
         // NB: The events that listeners only see go out once RequestServer asks about the stage they come after.
@@ -221,10 +230,21 @@ void listeners_may_have_changed()
     // NB: The Hub names a request, and the requests that follow its redirects, as RequestServer asks about their start.
     //     So RequestServer asks about the start of each request for the listeners of any event.
     listened_events.before_request |= listened_events.before_send_headers || listened_events.headers_received || listened_events.finished;
-    if (current_listened_events() == listened_events)
-        return;
-    current_listened_events() = move(listened_events);
-    RequestServerManager::the().web_request_interception_changed();
+    if (current_listened_events(is_private) == listened_events)
+        return false;
+    current_listened_events(is_private) = move(listened_events);
+    return true;
+}
+
+void listeners_may_have_changed()
+{
+    s_extensions_keep_state_of_documents = any_of(Application::extension_registry().extensions(), [](auto const& extension) {
+        return extension->keeps_state_of_documents();
+    });
+    auto changed = listened_events_may_have_changed(IsPrivate::No);
+    changed |= listened_events_may_have_changed(IsPrivate::Yes);
+    if (changed)
+        RequestServerManager::the().web_request_interception_changed();
 }
 
 static RefPtr<CanonicalDocument> hosted_document(int client_id, Optional<u64> page_id, Optional<u64> document_namespace_id, Optional<u64> document_local_id)
@@ -247,7 +267,9 @@ RequestFrame frame_of_request(int client_id, Optional<u64> page_id, Optional<u64
 {
     if (auto instance = RequestServerManager::the().instance_for_client(client_id); instance && instance->has_navigation_client(client_id)) {
         auto frame = instance->navigation_client_frame(client_id);
-        return frame.has_value() ? RequestFrame { frame->frame_id, frame->parent_frame_id } : RequestFrame {};
+        if (!frame.has_value())
+            return {};
+        return { frame->frame_id, frame->parent_frame_id, move(frame->document_origin), move(frame->parent_document_url) };
     }
     if (!page_id.has_value() || !document_namespace_id.has_value() || !document_local_id.has_value())
         return {};
@@ -271,7 +293,7 @@ RequestFrame frame_of_document(WebContentPage const& page, Web::HTML::CrossProce
         if (!document || document->host() != &page)
             return IterationDecision::Continue;
         auto const* parent = navigable.parent();
-        request_frame = { navigable.extension_frame_id(), parent ? static_cast<i64>(parent->extension_frame_id()) : -1 };
+        request_frame = { navigable.extension_frame_id(), parent ? static_cast<i64>(parent->extension_frame_id()) : -1, document->origin(), {}, document_id };
         return IterationDecision::Break;
     });
     return request_frame;
@@ -343,8 +365,17 @@ RefPtr<Extension> extension_of_client(int client_id)
 //     URL may have changed since the document was created, but its origin did not.
 Optional<URL::URL> document_url_of_request(int client_id, Optional<u64> page_id, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<URL::URL> document_url)
 {
-    if (auto instance = RequestServerManager::the().instance_for_client(client_id); instance && instance->has_navigation_client(client_id))
+    if (document_url.has_value()) {
+        auto session = Application::the().session_for_request_server_client(client_id);
+        (void)rebind_blob_url_entry_named_by_process(session ? session->blob_url_store.ptr() : nullptr, *document_url, [](auto const&) { return false; });
+    }
+    if (auto instance = RequestServerManager::the().instance_for_client(client_id); instance && instance->has_navigation_client(client_id)) {
+        if (document_url.has_value() && document_url->scheme() == "about"sv) {
+            if (auto frame = instance->navigation_client_frame(client_id); frame.has_value() && frame->inherited_url.has_value())
+                return move(frame->inherited_url);
+        }
         return document_url;
+    }
     if (auto document = hosted_document(client_id, page_id, document_namespace_id, document_local_id)) {
         if (document_url.has_value() && document_url->origin().is_same_origin(document->origin()))
             return document_url;
@@ -539,17 +570,38 @@ static void decide(u64 token)
     // NB: RequestServer learns of the filter whatever the decision, so that it ends the filter of a request that does
     //     not get a response, which frees the filters of the extensions.
     pending.decision.response_body_filter_id = pending.response_body_filter_id;
+    if (!pending.decision.cancel && !pending.decision.headers.has_value())
+        pending.decision.headers = move(pending.rule_headers);
     pending.on_decided(move(pending.decision));
 }
 
+// The requests that RequestServer waits for the decision of the listeners on, by the ID of the decision, with the ID that
+// the Hub gave each, which RequestServer learns only with the decision, and whether each finished meanwhile.
+struct RequestAwaitingDecision {
+    u64 id { 0 };
+    bool has_finished { false };
+};
+static HashMap<DecisionID, RequestAwaitingDecision>& requests_awaiting_decision()
+{
+    static NeverDestroyed<HashMap<DecisionID, RequestAwaitingDecision>> requests;
+    return *requests;
+}
+
 // An event of a request that waits until the background pages of extensions added the blocking listeners again that
-// they had in their last session.
+// they had in their last session, or until the document that made the request is the active one of its navigable.
 struct HeldDispatch {
     StringView event_name;
     ExtensionWebRequest request;
     DecisionID web_request_id;
     Function<void(Decision)> on_decided;
     Optional<ResourceRequesterID> requester;
+    // Whether the event waits, or waited, for the document that made the request to become active.
+    enum class Commit : u8 {
+        NotAwaited,
+        Awaited,
+        Done,
+    };
+    Commit commit { Commit::NotAwaited };
 };
 
 static Vector<HeldDispatch>& held_dispatches()
@@ -564,9 +616,74 @@ static Vector<Function<void()>>& on_request_held_for_testing()
     return *callbacks;
 }
 
+static bool must_wait_for_start_of(Extension const& extension, StringView event_name, ExtensionWebRequest const& request)
+{
+    auto is_private = request.is_private ? IsPrivate::Yes : IsPrivate::No;
+    return extension.may_run_in(is_private) && extension.web_request_holds_at_start(event_name, request.url, request.resource_type, is_private);
+}
+
+enum class RequestingDocument : u8 {
+    WaitsForCommit,
+    IsActive,
+    IsGone,
+};
+
+static RequestingDocument state_of_document(Web::HTML::CrossProcessId document_id)
+{
+    auto state = RequestingDocument::IsGone;
+    ViewImplementation::for_each_view([&](ViewImplementation& view) {
+        if (!view.has_traversable())
+            return IterationDecision::Continue;
+        view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+            auto document = navigable.document_with_id(document_id);
+            if (!document)
+                return IterationDecision::Continue;
+            state = document == &navigable.active_document() ? RequestingDocument::IsActive : RequestingDocument::WaitsForCommit;
+            return IterationDecision::Break;
+        });
+        return state == RequestingDocument::IsGone ? IterationDecision::Continue : IterationDecision::Break;
+    });
+    return state;
+}
+
+// A document sends the preloads of its Link headers before it is active, and the Hub can learn of its other requests from
+// RequestServer before the page's process says that it is. A listener that then injects a script into the tab of the
+// request, or sends a message there, would reach the document that is about to go away.
+static HeldDispatch::Commit commit_to_wait_for(StringView event_name, ExtensionWebRequest const& request)
+{
+    if (!request.document_id.has_value())
+        return HeldDispatch::Commit::NotAwaited;
+    auto is_private = request.is_private ? IsPrivate::Yes : IsPrivate::No;
+    if (!any_of(Application::extension_registry().extensions(), [&](auto const& extension) { return (extension->may_run_in(is_private) && extension->has_web_request_recipients(event_name, request)) || must_wait_for_start_of(*extension, event_name, request); }))
+        return HeldDispatch::Commit::NotAwaited;
+    // NB: The events of a document stay in order, also between its commit and the release of those that waited for it.
+    for (auto const& held : held_dispatches()) {
+        if (held.commit != HeldDispatch::Commit::NotAwaited && held.request.document_id == request.document_id)
+            return held.commit;
+    }
+    return state_of_document(*request.document_id) == RequestingDocument::WaitsForCommit ? HeldDispatch::Commit::Awaited : HeldDispatch::Commit::NotAwaited;
+}
+
+// The document never became active, so no listener is told of its request, which could only reach the page that stayed.
+static void end_request_of_abandoned_document(HeldDispatch held)
+{
+    auto awaiting = requests_awaiting_decision().find(held.web_request_id);
+    if (awaiting == requests_awaiting_decision().end())
+        return;
+    awaiting->value.has_finished = true;
+    Decision decision;
+    decision.cancel = true;
+    held.on_decided(move(decision));
+}
+
+bool is_holding_request_for(Extension const& extension)
+{
+    return any_of(held_dispatches(), [&](auto const& held) { return must_wait_for_start_of(extension, held.event_name, held.request); });
+}
+
 void when_request_held_for_testing(Function<void()> callback)
 {
-    if (!held_dispatches().is_empty()) {
+    if (any_of(Application::extension_registry().extensions(), [](auto const& extension) { return is_holding_request_for(*extension); })) {
         callback();
         return;
     }
@@ -574,15 +691,20 @@ void when_request_held_for_testing(Function<void()> callback)
 }
 
 static void dispatch(StringView event_name, ExtensionWebRequest const& request, DecisionID web_request_id, Optional<ResourceRequesterID> requester, Function<void(Decision)> on_decided);
-void start_hold_may_have_ended()
+void hold_may_have_ended()
 {
     static bool is_releasing = false;
     if (is_releasing || held_dispatches().is_empty())
         return;
     TemporaryChange releasing { is_releasing, true };
     // NB: An event that a listener of the last session still matches is held again.
-    for (auto& held : exchange(held_dispatches(), {}))
+    for (auto& held : exchange(held_dispatches(), {})) {
+        if (held.commit == HeldDispatch::Commit::Awaited && state_of_document(*held.request.document_id) == RequestingDocument::IsGone) {
+            end_request_of_abandoned_document(move(held));
+            continue;
+        }
         dispatch(held.event_name, held.request, held.web_request_id, held.requester, move(held.on_decided));
+    }
 }
 
 // Sends the event of the request to the webRequest listeners of each extension that it matches, and calls on_decided
@@ -592,14 +714,20 @@ void start_hold_may_have_ended()
 // web_request_id: the decision that RequestServer awaits, if any.
 static void dispatch(StringView event_name, ExtensionWebRequest const& request, DecisionID web_request_id, Optional<ResourceRequesterID> requester, Function<void(Decision)> on_decided)
 {
+    if (auto commit = commit_to_wait_for(event_name, request); commit != HeldDispatch::Commit::NotAwaited) {
+        held_dispatches().append({ event_name, request, web_request_id, move(on_decided), requester, commit });
+        return;
+    }
+
     // NB: As other browsers do, the request waits at start until the background page of each extension that had a
     //     blocking listener for it in its last session added its listeners again, or failed to. The requests of the
     //     pages of extensions, and of the frames in background pages, do not wait, as the background page may need
     //     them to start.
     bool is_of_extension_page = request.document_url.has_value() && URL::is_extension_scheme(request.document_url->scheme());
+    auto is_private = request.is_private ? IsPrivate::Yes : IsPrivate::No;
     if (!is_of_extension_page && !request.is_of_background_page) {
         for (auto const& extension : Application::extension_registry().extensions()) {
-            if (extension->web_request_holds_at_start(event_name, request.url, request.resource_type)) {
+            if (must_wait_for_start_of(*extension, event_name, request)) {
                 held_dispatches().append({ event_name, request, web_request_id, move(on_decided), requester });
                 if (auto* background_page = extension->background_page())
                     background_page->request_waits_for_start();
@@ -610,26 +738,39 @@ static void dispatch(StringView event_name, ExtensionWebRequest const& request, 
         }
     }
 
+    ExtensionBlockingResponse rules;
+    if (event_name.is_one_of("onBeforeRequest"sv, "onBeforeSendHeaders"sv, "onHeadersReceived"sv))
+        rules = Extension::evaluate_request_rules(event_name, request);
+    bool decided = rules.cancel || rules.redirect_url.has_value();
+    Optional<ExtensionWebRequest> modified;
+    if (rules.headers.has_value()) {
+        modified = request;
+        if (event_name == "onBeforeSendHeaders"sv)
+            modified->request_headers = *rules.headers;
+        else
+            modified->response_headers = *rules.headers;
+    }
     auto token = Extension::allocate_event_token();
     auto pending = make<PendingEvent>(event_name, web_request_id, request, move(on_decided));
     pending->requester = requester;
     auto event_type = MUST(String::formatted("webRequest.{}", event_name));
 
+    bool forgot_listeners = false;
     for (auto const& extension : Application::extension_registry().extensions()) {
-        if (!extension->uses_web_requests())
+        if (!extension->uses_web_requests() || !extension->may_run_in(is_private))
             continue;
         Vector<Web::HTML::CrossProcessId> documents;
         HashMap<Web::HTML::CrossProcessId, NonnullRefPtr<WebContentPage>> pages;
-        WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
+        WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
             documents.append(document_id);
             pages.set(document_id, page); }, WebContentPage::IncludeDocumentsToCommit::Yes);
-        extension->for_each_web_request_recipient(event_name, request, documents, [&](Web::HTML::CrossProcessId document_id, bool blocking, String arguments_json) {
+        forgot_listeners |= extension->for_each_web_request_recipient(event_name, modified.has_value() ? *modified : request, documents, [&](Web::HTML::CrossProcessId document_id, bool blocking, String arguments_json) {
             auto page = pages.get(document_id);
             if (!page.has_value())
                 return;
             // NB: A listener that only sees the request has nothing to answer.
             u64 delivery_token = 0;
-            if (blocking) {
+            if (blocking && !decided) {
                 delivery_token = Extension::allocate_event_token();
                 auto& awaited = pending->awaited_documents.ensure(document_id, [&] {
                     auto watch = ResponsivenessWatch::create(**page, [process = NonnullRefPtr { (*page)->client() }] { process_stopped_responding(process); });
@@ -653,12 +794,21 @@ static void dispatch(StringView event_name, ExtensionWebRequest const& request, 
             (*page)->async_deliver_extension_web_request_event(document_id, delivery_token, event_type, move(arguments_json), is_request_of_this_process);
         });
     }
-    // NB: Finding the recipients forgot the listeners of the documents that went away.
-    listeners_may_have_changed();
+    // OPTIMIZATION: Finding the recipients only changes the listeners if it forgot those of a document that went away.
+    if (forgot_listeners)
+        listeners_may_have_changed();
 
     if (pending->awaited_documents.is_empty()) {
-        pending->on_decided({});
+        Decision decision;
+        decision.cancel = rules.cancel;
+        decision.redirect_url = move(rules.redirect_url);
+        decision.headers = move(rules.headers);
+        pending->on_decided(move(decision));
         return;
+    }
+    if (rules.headers.has_value()) {
+        pending->original_request = request;
+        pending->rule_headers = move(rules.headers);
     }
     pending_events().set(token, move(pending));
 }
@@ -697,6 +847,8 @@ static StringView error_name(Requests::NetworkError network_error)
     case Requests::NetworkError::SSLVerificationFailed:
     case Requests::NetworkError::SSLCertificateInvalid:
         return "net::ERR_CERT_INVALID"sv;
+    case Requests::NetworkError::ProxyCertificateInvalid:
+        return "net::ERR_PROXY_CERTIFICATE_INVALID"sv;
     case Requests::NetworkError::MalformedUrl:
         return "net::ERR_INVALID_URL"sv;
     case Requests::NetworkError::IncompleteContent:
@@ -740,18 +892,6 @@ static Optional<URL::URL> redirect_url_of(ExtensionWebRequest const& request)
 // extensions name the request with in each of its events. The Hub gives the request that ID when it first sees it.
 // The events that listeners only see follow once the decision is known: a request that a listener cancels fails here, as
 // RequestServer does not report it, and the callback sends the others.
-// The requests that RequestServer waits for the decision of the listeners on, by the ID of the decision, with the ID that
-// the Hub gave each, which RequestServer learns only with the decision, and whether each finished meanwhile.
-struct RequestAwaitingDecision {
-    u64 id { 0 };
-    bool has_finished { false };
-};
-static HashMap<DecisionID, RequestAwaitingDecision>& requests_awaiting_decision()
-{
-    static NeverDestroyed<HashMap<DecisionID, RequestAwaitingDecision>> requests;
-    return *requests;
-}
-
 // continue_after_decision: what follows a decision that lets the request go on, which then gives RequestServer the
 // decision itself.
 using ContinueAfterDecision = Function<void(ExtensionWebRequest, Decision, Requests::RequestControlClient::DecideWebRequest)>;
@@ -772,6 +912,8 @@ static void dispatch_for_request_server(StringView event_name, DecisionID web_re
                 // NB: RequestServer answers a redirect to a data: URL with its body, which the client then sees as the
                 //     response of the request. The redirect is told of as RequestServer would tell of one to a URL.
                 request.status_code = 307;
+                request.status_line = "HTTP/1.1 307 Temporary Redirect"sv;
+                request.ip = {};
                 request.response_headers = { { "Location"sv, decision.redirect_url->serialize().to_byte_string() } };
                 request.redirect_url = decision.redirect_url;
                 notify("onBeforeRedirect"sv, request);
@@ -780,7 +922,7 @@ static void dispatch_for_request_server(StringView event_name, DecisionID web_re
                 return;
             }
         }
-        decide_request(move(decision));
+        decide_request(decision);
     });
 }
 
@@ -843,6 +985,7 @@ void will_start_request(RefPtr<BrowsingSession> const& session, int client_id, D
         decide_request({});
         return;
     }
+    request.is_private = session->is_private() == IsPrivate::Yes;
     // NB: A request that follows a redirect has the name of the request that redirected. The random ID comes from the
     //     process that makes the request, so it only names the requests of that process. The Hub makes the requests of
     //     navigations itself, also when a redirect moves the navigation to another process.
@@ -869,7 +1012,7 @@ void will_start_request(RefPtr<BrowsingSession> const& session, int client_id, D
 //        request fails, as the listener did not want the file to load.
 void will_load_extension_resource(ExtensionWebRequest request, ResourceRequesterID requester, Function<void(bool may_load)> on_decided)
 {
-    if (!observed_events(IsPrivate::No).before_request) {
+    if (!observed_events(request.is_private ? IsPrivate::Yes : IsPrivate::No).before_request) {
         on_decided(true);
         return;
     }
@@ -907,11 +1050,12 @@ void will_send_headers(RefPtr<BrowsingSession> const& session, DecisionID web_re
         decide_request({});
         return;
     }
+    request.is_private = session->is_private() == IsPrivate::Yes;
     dispatch_for_request_server("onBeforeSendHeaders"sv, web_request_id, move(request), move(decide_request), [](ExtensionWebRequest request, Decision decision, auto decide_request) {
         if (decision.headers.has_value())
             request.request_headers = *decision.headers;
         notify("onSendHeaders"sv, request);
-        decide_request(move(decision));
+        decide_request(decision);
     });
 }
 
@@ -924,11 +1068,17 @@ void headers_received(RefPtr<BrowsingSession> const& session, DecisionID web_req
         decide_request({});
         return;
     }
+    request.is_private = session->is_private() == IsPrivate::Yes;
     dispatch_for_request_server("onHeadersReceived"sv, web_request_id, move(request), move(decide_request), [web_request_id, takes_supplied_credentials](ExtensionWebRequest request, Decision decision, auto decide_request) {
         if (decision.redirect_url.has_value())
-            return decide_request(move(decision));
-        if (decision.headers.has_value())
+            return decide_request(decision);
+        // onAuthRequired names the challenge of the server, which RequestServer answers, whatever headers the listeners
+        // of onHeadersReceived gave the response.
+        if (decision.headers.has_value()) {
+            if (request.status_code == 401u || request.status_code == 407u)
+                request.challenge_headers = move(request.response_headers);
             request.response_headers = *decision.headers;
+        }
         auto response_started = [](ExtensionWebRequest const& request) {
             if (!redirect_url_of(request).has_value())
                 notify("onResponseStarted"sv, request);
@@ -941,7 +1091,7 @@ void headers_received(RefPtr<BrowsingSession> const& session, DecisionID web_req
             notify("onAuthRequired"sv, request);
         if (request.status_code != 401u || !takes_supplied_credentials) {
             response_started(request);
-            return decide_request(move(decision));
+            return decide_request(decision);
         }
         // NB: The blocking listeners of onAuthRequired answer while the response waits. RequestServer sends the request
         //     once more with the credentials that they supply, as other browsers do, and the process of the page never
@@ -951,12 +1101,14 @@ void headers_received(RefPtr<BrowsingSession> const& session, DecisionID web_req
             if (!decision.response_body_filter_id.has_value())
                 decision.response_body_filter_id = auth_decision.response_body_filter_id;
             auto awaiting = requests_awaiting_decision().take(web_request_id);
-            if (awaiting.has_value() && awaiting->has_finished)
-                return decide_request(move(decision));
+            if (awaiting.has_value() && awaiting->has_finished) {
+                decision.cancel |= auth_decision.cancel;
+                return decide_request(decision);
+            }
             if (auth_decision.cancel) {
                 did_cancel(request);
                 decision.cancel = true;
-                return decide_request(move(decision));
+                return decide_request(decision);
             }
             if (auth_decision.supplied_username.has_value()) {
                 decision.supplied_username = move(auth_decision.supplied_username);
@@ -964,7 +1116,7 @@ void headers_received(RefPtr<BrowsingSession> const& session, DecisionID web_req
             } else {
                 response_started(request);
             }
-            decide_request(move(decision));
+            decide_request(decision);
         });
     });
 }
@@ -1000,6 +1152,7 @@ void request_did_finish(RefPtr<BrowsingSession> const& session, ExtensionWebRequ
     }
     if (!session || !observed_events(session->is_private()).finished)
         return;
+    request.is_private = session->is_private() == IsPrivate::Yes;
     if (request.id == 0)
         request.id = Extension::allocate_event_token();
     // NB: RequestServer reports a redirect that the client stopped as it followed it as one that was not stopped.
@@ -1031,6 +1184,8 @@ static void stop_awaiting(Function<bool(Web::HTML::CrossProcessId, AwaitedDocume
             retire_deliveries(document_id, awaited);
             return true;
         });
+        if (unloaded_extension)
+            pending->refresh_rule_headers(unloaded_extension);
         if (unloaded_extension && pending->answers.remove_all_matching([&](auto const& answer) { return answer.extension.ptr() == unloaded_extension; }))
             pending->decide_from_answers();
         if (pending->awaited_documents.is_empty())
@@ -1043,8 +1198,13 @@ static void stop_awaiting(Function<bool(Web::HTML::CrossProcessId, AwaitedDocume
 void documents_may_have_gone_away()
 {
     // NB: A document whose listener got an event may have removed its listeners since, so the event still waits for it.
-    if (!s_extensions_keep_state_of_documents && pending_events().is_empty() && response_filter_peers().is_empty())
+    if (!s_extensions_keep_state_of_documents && pending_events().is_empty() && response_filter_peers().is_empty() && held_dispatches().is_empty())
         return;
+    // NB: A document that is active now may be gone again by the time the events are released.
+    for (auto& held : held_dispatches()) {
+        if (held.commit == HeldDispatch::Commit::Awaited && state_of_document(*held.request.document_id) == RequestingDocument::IsActive)
+            held.commit = HeldDispatch::Commit::Done;
+    }
     static bool s_is_scheduled = false;
     if (exchange(s_is_scheduled, true))
         return;
@@ -1053,12 +1213,13 @@ void documents_may_have_gone_away()
         for (auto const& extension : Application::extension_registry().extensions()) {
             Vector<Web::HTML::CrossProcessId> documents;
             // NB: A document adds its listeners as its scripts run, which they may before the Hub commits it.
-            WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage&, Web::HTML::CrossProcessId document_id) { documents.append(document_id); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+            WebContentPage::for_each_extension_document(*extension, [&](WebContentPage&, Web::HTML::CrossProcessId document_id) { documents.append(document_id); }, WebContentPage::IncludeDocumentsToCommit::Yes);
             extension->retain_documents(documents);
             drop_response_filters([&](auto const& peer) { return peer.extension.ptr() == extension.ptr() && !documents.contains_slow(peer.document_id); });
             stop_awaiting([&](auto document_id, auto const& awaited) { return awaited.extension.ptr() == extension.ptr() && !documents.contains_slow(document_id); });
         }
         listeners_may_have_changed();
+        hold_may_have_ended();
     });
 }
 
@@ -1080,6 +1241,7 @@ void extension_permissions_did_change(Extension const& extension)
 {
     Vector<u64> decided_tokens;
     for (auto& [token, pending] : pending_events()) {
+        pending->refresh_rule_headers();
         if (extension.web_request_may_block(pending->event_name, pending->url, pending->resource_type, pending->document_url))
             continue;
         pending->awaited_documents.remove_all_matching([&](auto document_id, auto const& awaited) {
@@ -1098,7 +1260,7 @@ void extension_permissions_did_change(Extension const& extension)
     // NB: The rest of the body goes on unfiltered.
     drop_response_filters([&](auto const& peer) { return peer.extension.ptr() == &extension && !extension.may_filter_response(peer.url, peer.resource_type, peer.document_url); }, ResponseFilterDrop::PermissionRemoved);
     // NB: A request that the extension held at start, which it may no longer do, goes on.
-    start_hold_may_have_ended();
+    hold_may_have_ended();
     listeners_may_have_changed();
 }
 

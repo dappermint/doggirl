@@ -31,7 +31,7 @@ use super::custom_element_registry::CallbackType;
 use super::custom_element_registry::CustomElementDefinition;
 use super::custom_element_registry::LifecycleCallback;
 use super::custom_element_registry::custom_element_definition;
-use crate::dom::hooks::custom_element_hooks;
+use super::custom_element_registry::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
@@ -40,6 +40,7 @@ use crate::dom::rare_extras::rare_extras;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::rooted_nodes::elements_of_element_queues;
 use crate::dom::rooted_nodes::with_rooted_nodes;
+use crate::dom::strings::{BorrowedString, FlyStringField};
 use crate::dom::trace::WrappableMember;
 use crate::stage::MainThread;
 
@@ -52,7 +53,7 @@ unsafe extern "C" {
 }
 
 /// The arguments of a callback reaction.
-enum CallbackReactionArguments {
+pub enum CallbackReactionArguments {
     None,
     Adopted {
         old_document: NodeMember,
@@ -176,12 +177,10 @@ unsafe impl Trace for CustomElementReactionQueueField {
 /// Each item in the stack is an element queue, which is initially empty as well. Each item in an element queue is an
 /// element. (The elements are not necessarily custom yet, since this queue is used for upgrades as well.)
 // NB: Every agent has a thread of its own, and only the main thread has nodes, so there is one stack.
-// NB: The element queues of the stack are kept end to end in one rooted list, elements_of_element_queues(), with where
-//     each of them starts, so that neither a new queue nor an element added to one allocates. Only the queue at the top
-//     of the stack takes elements, so each queue is the elements from its start to the start of the next one.
+// NB: The queues share one rooted list. Only the top queue takes elements,
+// so the caller can keep its start on the call stack until it pops the queue.
 struct CustomElementReactionsStack {
-    element_queue_starts: RefCell<Vec<usize>>,
-
+    has_element_queue: Cell<bool>,
     // https://html.spec.whatwg.org/multipage/custom-elements.html#backup-element-queue
     // Each custom element reactions stack has an associated backup element queue, which an initially-empty element
     // queue.
@@ -197,7 +196,7 @@ struct CustomElementReactionsStack {
 unsafe impl Sync for CustomElementReactionsStack {}
 
 static CUSTOM_ELEMENT_REACTIONS_STACK: CustomElementReactionsStack = CustomElementReactionsStack {
-    element_queue_starts: RefCell::new(Vec::new()),
+    has_element_queue: Cell::new(false),
     backup_element_queue: RefCell::new(VecDeque::new()),
     processing_the_backup_element_queue: Cell::new(false),
 };
@@ -205,24 +204,26 @@ static CUSTOM_ELEMENT_REACTIONS_STACK: CustomElementReactionsStack = CustomEleme
 /// The capacity up to which the list of the elements of the element queues keeps its storage once the stack is empty.
 const ELEMENT_QUEUES_CAPACITY_TO_KEEP: usize = 64;
 
-/// Pushes a new element queue onto the custom element reactions stack.
-#[inline(always)]
-pub(crate) fn push_element_queue(main_thread: &mut MainThread<'_>) {
-    CUSTOM_ELEMENT_REACTIONS_STACK
-        .element_queue_starts
-        .borrow_mut()
-        .push(elements_of_element_queues(main_thread).len());
+#[must_use]
+pub(crate) struct ElementQueue {
+    start: usize,
+    had_outer_queue: bool,
 }
 
-/// Pops the element queue at the top of the custom element reactions stack, and invokes the custom element reactions in
-/// it.
+/// Pushes a new element queue onto the custom element reactions stack.
 #[inline(always)]
-pub(crate) fn pop_element_queue_and_invoke_reactions(main_thread: &mut MainThread<'_>) {
-    let start = CUSTOM_ELEMENT_REACTIONS_STACK
-        .element_queue_starts
-        .borrow_mut()
-        .pop()
-        .expect("the stack has the queue that was pushed");
+pub(crate) fn push_element_queue(main_thread: &mut MainThread<'_>) -> ElementQueue {
+    ElementQueue {
+        start: elements_of_element_queues(main_thread).len(),
+        had_outer_queue: CUSTOM_ELEMENT_REACTIONS_STACK.has_element_queue.replace(true),
+    }
+}
+
+/// Pops the element queue, restoring the enclosing queue before invoking any reactions.
+#[inline(always)]
+pub(crate) fn pop_element_queue_and_invoke_reactions(main_thread: &mut MainThread<'_>, queue: ElementQueue) {
+    let ElementQueue { start, had_outer_queue } = queue;
+    CUSTOM_ELEMENT_REACTIONS_STACK.has_element_queue.set(had_outer_queue);
 
     // OPTIMIZATION: Invoking the custom element reactions in an empty queue does nothing.
     if elements_of_element_queues(main_thread).len() != start {
@@ -236,7 +237,7 @@ fn invoke_reactions_in_popped_element_queue(main_thread: &mut MainThread<'_>, st
     // NB: The list keeps its storage for the next queues, unless it grew large and the stack is empty again.
     let shrink = |elements: &mut RootedNodes<'_>| {
         elements.truncate(start);
-        if CUSTOM_ELEMENT_REACTIONS_STACK.element_queue_starts.borrow().is_empty()
+        if !CUSTOM_ELEMENT_REACTIONS_STACK.has_element_queue.get()
             && elements.capacity() > ELEMENT_QUEUES_CAPACITY_TO_KEEP
         {
             elements.clear_and_free();
@@ -277,7 +278,7 @@ fn enqueue_an_element_on_the_appropriate_element_queue(main_thread: &mut MainThr
     let reactions_stack = &CUSTOM_ELEMENT_REACTIONS_STACK;
 
     // 2. If reactionsStack is empty, then:
-    if reactions_stack.element_queue_starts.borrow().is_empty() {
+    if !reactions_stack.has_element_queue.get() {
         // 1. Add element to reactionsStack's backup element queue.
         // SAFETY: The element is the start of a live cell, of the heap of the main thread.
         let weak_element = unsafe { WeakImpl::for_cell(NonNull::from(element.cell()).cast()) };
@@ -379,6 +380,14 @@ pub(crate) fn enqueue_a_custom_element_upgrade_reaction(
     enqueue_an_element_on_the_appropriate_element_queue(main_thread, element);
 }
 
+/// The callback that a field of a reaction holds, if any.
+fn callback_of(member: &WrappableMember) -> Option<CallbackType> {
+    // SAFETY: The callback fields of the reactions hold live callbacks, see callback_member().
+    member
+        .get()
+        .map(|callback| unsafe { CallbackType::from_cell(callback) })
+}
+
 /// The field of a reaction that holds `callback`.
 fn callback_member(callback: Option<CallbackType>) -> WrappableMember {
     let member = WrappableMember::null();
@@ -444,7 +453,7 @@ fn enqueue_a_custom_element_callback_reaction_with_arguments(
         };
 
         // 2. If definition's observed attributes does not contain attributeName, then return.
-        if !definition.observes_attribute(attribute_name.raw_identity()) {
+        if !definition.observes_attribute(BorrowedString::of(attribute_name)) {
             return;
         }
     }
@@ -503,41 +512,33 @@ pub(crate) fn enqueue_an_adopted_callback_reaction(
 }
 
 /// Enqueues a custom element callback reaction with `element`, callback name "attributeChangedCallback", and
-/// « `attribute_name`, the old value, the new value, `namespace` ». `attribute_name` and `namespace` are the raw words of
-/// live interned strings, 0 for a null namespace, and `values` gives the old and the new value.
+/// « `attribute_name`, the old value, the new value, `namespace` ». `values` gives the old and the new value.
 ///
 /// Runs no script, and leaves the tree as it is.
 pub(crate) fn enqueue_an_attribute_changed_callback_reaction(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    attribute_name: usize,
-    namespace: usize,
+    attribute_name: &FlyStringField,
+    namespace: Option<&FlyStringField>,
     values: impl FnOnce() -> (Option<ak::Utf16String>, Option<ak::Utf16String>),
 ) {
     // OPTIMIZATION: A definition is told of the attributes it observes only, which are few of those that change, so
     //               the arguments of the others are never put together.
     let definition = custom_element_definition(element).expect("the element has a custom element definition");
-    if !definition.observes_attribute(attribute_name) {
+    if !definition.observes_attribute(BorrowedString::of(attribute_name)) {
         return;
     }
 
     let (old_value, new_value) = values();
-    // SAFETY: The strings are live.
-    let (attribute_name, namespace) = unsafe {
-        (
-            ak::Utf16FlyString::from_raw_borrowed(attribute_name),
-            (namespace != 0).then(|| ak::Utf16FlyString::from_raw_borrowed(namespace)),
-        )
-    };
     enqueue_a_custom_element_callback_reaction_with_arguments(
         main_thread,
         element,
         LifecycleCallback::AttributeChangedCallback,
         CallbackReactionArguments::AttributeChanged {
-            attribute_name,
+            attribute_name: attribute_name.to_fly_string(),
             old_value,
             new_value,
-            namespace,
+            namespace: namespace.map(FlyStringField::to_fly_string),
         },
     );
 }
@@ -577,56 +578,6 @@ pub(crate) fn enqueue_a_form_disabled_callback_reaction(
     );
 }
 
-/// Invokes `callback`, the callback function of a callback reaction of `element`, with `arguments` and "report", and
-/// callback this value set to `element`.
-fn invoke_callback_reaction(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    callback: CallbackType,
-    arguments: &CallbackReactionArguments,
-) {
-    // SAFETY: The arguments are on the stack, which keeps the nodes they name alive.
-    let node = |member: &NodeMember| unsafe { NodeRef::from_member(member) };
-    let raw_string = |string: &Option<ak::Utf16String>| string.as_ref().map_or(0, ak::Utf16String::raw_identity);
-    // NB: The callback can change the DOM, as the exclusive borrow of the main thread says.
-    let _ = main_thread;
-    let hooks = custom_element_hooks();
-    let callback = callback.cell();
-    // SAFETY: The element, the callback and the nodes are live, and the strings are live for the call.
-    unsafe {
-        match arguments {
-            CallbackReactionArguments::None => (hooks.invoke_callback)(element, callback),
-            CallbackReactionArguments::Adopted {
-                old_document,
-                new_document,
-            } => {
-                let old_document = node(old_document).expect("the reaction has an old document");
-                let new_document = node(new_document).expect("the reaction has a new document");
-                (hooks.invoke_adopted_callback)(element, callback, old_document, new_document);
-            }
-            CallbackReactionArguments::AttributeChanged {
-                attribute_name,
-                old_value,
-                new_value,
-                namespace,
-            } => (hooks.invoke_attribute_changed_callback)(
-                element,
-                callback,
-                attribute_name.raw_identity(),
-                raw_string(old_value),
-                raw_string(new_value),
-                namespace.as_ref().map_or(0, ak::Utf16FlyString::raw_identity),
-            ),
-            CallbackReactionArguments::FormAssociated { form } => {
-                (hooks.invoke_form_associated_callback)(element, callback, node(form).into());
-            }
-            CallbackReactionArguments::FormDisabled { is_disabled } => {
-                (hooks.invoke_form_disabled_callback)(element, callback, *is_disabled);
-            }
-        }
-    }
-}
-
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#invoke-custom-element-reactions
 ///
 /// `dequeue` dequeues from queue: it gives none once queue is empty, and none for an element that was collected since it
@@ -659,21 +610,18 @@ fn invoke_custom_element_reactions(
                 } => {
                     let definition = custom_element_definition
                         .get()
-                        .map(CustomElementDefinition::from_cell)
                         .expect("an upgrade reaction has a definition");
-                    // SAFETY: The element and the definition are live.
-                    unsafe { (custom_element_hooks().upgrade_an_element_and_report)(element, Some(definition).into()) };
+                    // SAFETY: The reaction holds a live definition.
+                    let definition = unsafe { CustomElementDefinition::from_cell(definition) };
+                    (hooks().upgrade_an_element_and_report)(element.cell(), definition);
                 }
 
                 // -> callback reaction
                 //      Invoke reaction's callback function with reaction's arguments and "report", and callback this
                 //      value set to element.
                 CustomElementReaction::Callback { callback, arguments } => {
-                    let callback = callback
-                        .get()
-                        .map(CallbackType::from_cell)
-                        .expect("a callback reaction has a callback");
-                    invoke_callback_reaction(main_thread, element, callback, arguments);
+                    let callback = callback_of(callback).expect("a callback reaction has a callback");
+                    (hooks().invoke_callback_reaction)(element.cell(), callback, arguments);
                 }
 
                 // -> callback reaction with connectedMoveCallback fallback steps
@@ -682,15 +630,13 @@ fn invoke_custom_element_reactions(
                     connected_callback,
                 } => {
                     //      If disconnectedCallback is not null, then call disconnectedCallback with no arguments.
-                    if let Some(callback) = disconnected_callback.get().map(CallbackType::from_cell) {
-                        // SAFETY: The element and the callback are live.
-                        unsafe { (custom_element_hooks().invoke_callback)(element, callback.cell()) };
+                    if let Some(callback) = callback_of(disconnected_callback) {
+                        (hooks().invoke_callback_reaction)(element.cell(), callback, &CallbackReactionArguments::None);
                     }
 
                     //      If connectedCallback is not null, then call connectedCallback with no arguments.
-                    if let Some(callback) = connected_callback.get().map(CallbackType::from_cell) {
-                        // SAFETY: The element and the callback are live.
-                        unsafe { (custom_element_hooks().invoke_callback)(element, callback.cell()) };
+                    if let Some(callback) = callback_of(connected_callback) {
+                        (hooks().invoke_callback_reaction)(element.cell(), callback, &CallbackReactionArguments::None);
                     }
                 }
             }

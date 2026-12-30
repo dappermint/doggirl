@@ -7,6 +7,7 @@
 //! The CSS Object Model, https://drafts.csswg.org/cssom/
 
 pub(crate) mod animation_event;
+pub(crate) mod content_visibility_auto_state_change_event;
 #[allow(clippy::module_inception)]
 pub(crate) mod css;
 pub(crate) mod css_animation;
@@ -73,10 +74,14 @@ pub(crate) mod css_translate;
 pub(crate) mod css_unit_value;
 pub(crate) mod css_unparsed_value;
 pub(crate) mod css_variable_reference_value;
+pub(crate) mod devtools_applied_rules;
+mod document_media_query_lists;
 pub(crate) mod exports;
+pub(crate) mod font_computer;
 pub(crate) mod font_face;
 pub(crate) mod font_face_set;
 pub(crate) mod font_face_set_load_event;
+pub(crate) mod font_loader;
 pub(crate) mod highlight;
 pub(crate) mod highlight_registry;
 pub(crate) mod image_resources;

@@ -33,6 +33,8 @@ pub(crate) mod host;
 #[cfg(not(test))]
 pub(crate) mod indexed_bindings;
 #[cfg(not(test))]
+pub(crate) mod object_memory;
+#[cfg(not(test))]
 pub(crate) mod oes_vertex_array_object;
 #[cfg(not(test))]
 pub(crate) mod parameters;
@@ -58,6 +60,8 @@ pub(crate) mod web_gl_context_event;
 pub(crate) mod web_gl_draw_buffers;
 #[cfg(not(test))]
 pub(crate) mod web_gl_framebuffer;
+#[cfg(not(test))]
+pub(crate) mod web_gl_lose_context;
 #[cfg(not(test))]
 pub(crate) mod web_gl_object;
 #[cfg(not(test))]
@@ -118,6 +122,8 @@ extensions::modules_of_extension_interfaces_without_operations! {
     oes_texture_float::OESTextureFloat,
     /// https://registry.khronos.org/webgl/extensions/OES_texture_half_float/
     oes_texture_half_float::OESTextureHalfFloat,
+    /// https://registry.khronos.org/webgl/extensions/WEBGL_color_buffer_float/
+    web_gl_color_buffer_float::WebGLColorBufferFloat,
     /// https://registry.khronos.org/webgl/extensions/WEBGL_compressed_texture_s3tc/
     web_gl_compressed_texture_s3tc::WebGLCompressedTextureS3tc {
         compressed_texture_formats_enabled_when_created: [
@@ -145,15 +151,15 @@ extensions::modules_of_extension_interfaces_without_operations! {
 //     pub(crate) mod web_gl_query {
 //         pub(crate) struct WebGLQuery { object: WebGLObject }
 //         impl Wrappable for WebGLQuery { .. }
-//         impl Inherits<WebGLObject> for WebGLQuery { .. }
+//         inherits!(WebGLQuery, WebGLObject, object);
 //         impl WebGLQuery { pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> { .. } }
 //     }
 #[cfg(not(test))]
 web_gl_object::modules_of_interfaces_that_only_inherit_from_web_gl_object! {
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.2
-    web_gl_query::WebGLQuery,
+    web_gl_query::WebGLQuery => Query,
     /// https://registry.khronos.org/webgl/specs/latest/1.0/#5.7
-    web_gl_renderbuffer::WebGLRenderbuffer,
+    web_gl_renderbuffer::WebGLRenderbuffer => Renderbuffer,
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.3
-    web_gl_sampler::WebGLSampler,
+    web_gl_sampler::WebGLSampler => Sampler,
 }

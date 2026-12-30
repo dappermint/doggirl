@@ -10,11 +10,10 @@
 
 #include <AK/Utf16FlyString.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Animations/RustFFI.h>
-#include <LibWeb/Bindings/Animatable.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Export.h>
 
 namespace Web::Animations {
@@ -69,19 +68,12 @@ class WEB_API Animatable {
 public:
     ElementAnimationList associated_animations_in_composite_order();
     ElementAnimationList associated_animations_unordered() const;
-    void invalidate_associated_animation_composite_order();
     bool has_associated_animations() const;
     // The element's lists of its animations, where it holds any.
     RustFFI::ElementAnimations const* element_animations_if_created() const { return m_animations; }
     // The element's lists of its animations, created where it holds none yet, which also follow what the element
     // published of the effects that target it to the style engine.
     RustFFI::ElementAnimations& ensure_animations();
-    // Forgets what the element published to the style engine of the effects that target it, as its identity there
-    // changes.
-    void forget_published_effect_descriptions();
-    // The bytes of the element's lists of its animations and transitions, with the records of the animations associated
-    // with it and of their effects, and of the keyframe sets those run that `first_counted` answers are counted first.
-    size_t animation_record_memory_size(bool (*first_counted)(void*, RustFFI::KeyframeSet const*), void* context) const;
 
     void associate_with_animation(AnimationRef const&);
     // Disassociates the animation from the element, which `effect`, the animation's associated effect, targeted.
@@ -97,28 +89,15 @@ public:
     // The list of the element, or of one of its known pseudo-elements, of the CSS animations and transitions it owns.
     static Optional<RustFFI::AnimationOwnerSlot> owner_slot(Optional<CSS::PseudoElement>);
 
-    bool has_css_animations_or_transitions() const;
-    bool has_css_defined_animations(Optional<CSS::PseudoElement>) const;
-
-    // Whether the installed style gives any longhand a matching transition-property entry, answered without listing them.
-    bool has_matching_transition_property_entry(Optional<CSS::PseudoElement>) const;
-    bool has_existing_transitions(Optional<CSS::PseudoElement>) const;
-
 protected:
     ~Animatable();
 
     void visit_edges(GC::Cell::Visitor&);
     // Lets go of the animations as the GC finalizes the element, so that an animation that only the lists held is no
     // longer alive to the host before anything else runs.
-    ALWAYS_INLINE void finalize_animations()
-    {
-        if (m_animations) [[unlikely]]
-            finalize_animations_slow();
-    }
+    void finalize_animations();
 
 private:
-    static void finalize_dead_animated_elements(GC::Heap&);
-    void finalize_animations_slow();
     // The lists, created as the element first holds an animation, which the element owns.
     RustFFI::ElementAnimations* m_animations { nullptr };
 };

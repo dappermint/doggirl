@@ -696,6 +696,9 @@ impl<'a> ArtifactWriter<'a> {
                 Dependency::GlobalPropertyUnassigned { object, offset } => (3, object, u64::from(offset)),
                 Dependency::NoHtmlDdaObjects => (4, CellId::NULL, 0),
                 Dependency::StableShape(cell) => (5, cell, 0),
+                Dependency::TypedArrayStorage { array, offset } => (6, array, offset),
+                Dependency::OnlyClosure(cell) => (7, cell, 0),
+                Dependency::CapturedBindingUnassigned { environment, index } => (8, environment, u64::from(index)),
             };
             let mut record = [kind; DEPENDENCY_WORDS];
             // SAFETY: The runtime reads the section once, as it installs the code, before a collection can move a cell.
@@ -849,8 +852,9 @@ impl<'a, W: Word> Artifact<'a, W> {
             })
     }
 
-    /// Cells the code depends on (compares against or uses). The runtime keeps them alive for as long as the code
-    /// may run. Only tables that have every section have them.
+    /// Cells the code depends on (compares against or uses), in the order of the addresses they had as the code was
+    /// compiled, each once. The runtime keeps them alive for as long as the code may run. Only tables that have every
+    /// section have them.
     pub fn embedded_cells(self) -> impl ExactSizeIterator<Item = CellId> {
         self.records(Section::EmbeddedCells, CELL_WORDS)
             .map(|record| CellId::from_address(from_halves(record)))
@@ -878,6 +882,15 @@ impl<'a, W: Word> Artifact<'a, W> {
                 },
                 4 => Dependency::NoHtmlDdaObjects,
                 5 => Dependency::StableShape(cell),
+                6 => Dependency::TypedArrayStorage {
+                    array: cell,
+                    offset: value,
+                },
+                7 => Dependency::OnlyClosure(cell),
+                8 => Dependency::CapturedBindingUnassigned {
+                    environment: cell,
+                    index: value as u32,
+                },
                 kind => unreachable!("{kind} is no kind of dependency"),
             }
         })

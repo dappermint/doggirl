@@ -16,8 +16,8 @@ use std::fmt;
 
 use liburl_rust::url::{is_double_dot_path_segment, is_single_dot_path_segment, is_url_scheme_string};
 
-use super::extension_files::FileReader;
 use super::registry::{Extension, ResourceAccess, ResourceSource};
+use super::resource_path::split_page_path;
 
 /// Why an extension has no popup that the browser opens.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,10 +43,7 @@ impl fmt::Display for PopupError {
 /// The path of the extension URL of the popup that the manifest path names, with its query and fragment, as
 /// "/popup/index.html?view=popup".
 pub fn popup_url_path_of(manifest_path: &str) -> Result<String, PopupError> {
-    let (path, suffix) = match manifest_path.find(['?', '#']) {
-        Some(index) => manifest_path.split_at(index),
-        None => (manifest_path, ""),
-    };
+    let (path, suffix) = split_page_path(manifest_path);
     if path.is_empty() {
         return Err(PopupError::InvalidPath("is empty"));
     }
@@ -108,18 +105,14 @@ pub fn popup_url_path(extension: &Extension) -> Result<String, PopupError> {
 /// names a file of the extension.
 pub fn popup_file_url_path(extension: &Extension, manifest_path: &str) -> Result<String, PopupError> {
     let url_path = popup_url_path_of(manifest_path)?;
-    let file_path = match url_path.find(['?', '#']) {
-        Some(index) => &url_path[..index],
-        None => url_path.as_str(),
-    };
+    let (file_path, _) = split_page_path(&url_path);
     // NB: Only a file of the extension is a popup: not a directory, and not the page that the browser makes for the
     //     background scripts.
     let located = extension
         .locate_resource(file_path, ResourceAccess::All)
         .map_err(|_| PopupError::MissingFile)?;
     match located.source {
-        ResourceSource::File(FileReader::File(path)) if path.is_file() => Ok(url_path),
-        ResourceSource::File(FileReader::ArchiveEntry { .. }) => Ok(url_path),
+        ResourceSource::File(reader) if reader.is_file() => Ok(url_path),
         _ => Err(PopupError::MissingFile),
     }
 }
@@ -150,6 +143,8 @@ mod tests {
         };
         let (extension, _directory) = load(&manifest("popup/index.html?view=popup"), &["popup/index.html"]);
         assert_eq!(popup_url_path(&extension).unwrap(), "/popup/index.html?view=popup");
+        let (extension, _directory) = load(&manifest("popup.css"), &["popup.css"]);
+        assert_eq!(popup_url_path(&extension).unwrap(), "/popup.css");
         let (extension, _directory) = load(&manifest("missing.html"), &["popup.html"]);
         assert_eq!(popup_url_path(&extension).unwrap_err(), PopupError::MissingFile);
         let (extension, _directory) = load(&manifest("popup"), &["popup/index.html"]);

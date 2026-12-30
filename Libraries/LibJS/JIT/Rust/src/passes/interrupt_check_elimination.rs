@@ -28,9 +28,7 @@
 use ak::Zone;
 use ak::ZoneVec;
 
-use super::dominators::CachedDominators;
-use super::dominators::Dominators;
-use super::dominators::Loop;
+use super::dominators::{Dominators, Loop};
 use crate::ir::BinaryOp;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
@@ -191,7 +189,7 @@ fn is_small_and_innermost(graph: &Graph, loop_: &Loop) -> bool {
         let block = graph.block(BlockId::from_index(index));
         if !block.is_cold {
             size += block.body.len();
-            if block.body.iter().any(|node| graph.node(*node).op.properties().is_call) {
+            if block.body.iter().any(|node| graph.node(*node).op.is_call()) {
                 return false;
             }
         }
@@ -227,27 +225,11 @@ fn has_loop_around(graph: &Graph, loop_: &Loop, visited: &mut ZoneBitSet, workli
     false
 }
 
-pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut CachedDominators) {
-    let has_interrupt_check = graph.blocks.iter().any(|block| {
-        block
-            .body
-            .iter()
-            .any(|node| matches!(graph.node(*node).op, Op::CheckInterrupt))
-    });
-    if !has_interrupt_check {
+pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
+    if !graph.nodes.iter().any(|node| matches!(node.op, Op::CheckInterrupt)) {
         return;
     }
-    // NB: Loops have a back edge from a later block or the block itself.
-    let has_loops = graph.blocks.iter().enumerate().any(|(index, block)| {
-        block
-            .predecessors
-            .iter()
-            .any(|predecessor| predecessor.index() >= index)
-    });
-    if !has_loops {
-        return;
-    }
-    let dominators = dominators.get_or_compute(graph);
+    dominators.ensure_numbered(graph);
     let mut visited = ZoneBitSet::new_in(graph.blocks.len(), work);
     let mut worklist = ZoneVec::new_in(work);
     for loop_ in dominators.loops(graph) {

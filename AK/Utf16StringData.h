@@ -10,6 +10,7 @@
 #include <AK/Checked.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/NumericLimits.h>
+#include <AK/Platform.h>
 #include <AK/Span.h>
 #include <AK/StringView.h>
 #include <AK/Types.h>
@@ -18,14 +19,13 @@
 
 namespace AK {
 
-class Utf16FlyString;
 class Utf16String;
 
 }
 
 namespace AK::Detail {
 
-void did_destroy_utf16_fly_string_data(Badge<Detail::Utf16StringData>, Detail::Utf16StringData const&);
+void will_destroy_utf16_fly_string_data(Badge<Detail::Utf16StringData>, Detail::Utf16StringData const&);
 
 // The most code units a string can have. Unicode libraries measure text with a signed 32-bit integer.
 static constexpr size_t MAX_LENGTH_IN_CODE_UNITS = NumericLimits<i32>::max();
@@ -35,18 +35,16 @@ static constexpr size_t MAX_LENGTH_IN_CODE_UNITS = NumericLimits<i32>::max();
 struct alignas(8) Utf16StringDataHeader {
     mutable u32 reference_count { 1 };
     u32 length_in_code_units { 0 };
-    mutable u32 length_in_code_points { NumericLimits<u32>::max() };
     mutable u32 hash { 0 };
     mutable u32 flags { 0 };
 };
 
-static_assert(sizeof(Utf16StringDataHeader) == 24);
+static_assert(sizeof(Utf16StringDataHeader) == 16);
 static_assert(alignof(Utf16StringDataHeader) == 8);
 static_assert(offsetof(Utf16StringDataHeader, reference_count) == 0);
 static_assert(offsetof(Utf16StringDataHeader, length_in_code_units) == 4);
-static_assert(offsetof(Utf16StringDataHeader, length_in_code_points) == 8);
-static_assert(offsetof(Utf16StringDataHeader, hash) == 12);
-static_assert(offsetof(Utf16StringDataHeader, flags) == 16);
+static_assert(offsetof(Utf16StringDataHeader, hash) == 8);
+static_assert(offsetof(Utf16StringDataHeader, flags) == 12);
 
 class Utf16StringData final {
     AK_MAKE_NONCOPYABLE(Utf16StringData);
@@ -96,8 +94,6 @@ public:
     ~Utf16StringData()
     {
         VERIFY(ref_count() == 0);
-        if (is_fly_string())
-            did_destroy_utf16_fly_string_data({}, *this);
     }
 
     ALWAYS_INLINE void ref() const
@@ -105,18 +101,6 @@ public:
         auto old_reference_count = atomic_fetch_add(&m_header.reference_count, 1u, memory_order_relaxed);
         VERIFY(old_reference_count > 0);
         VERIFY(!Checked<RefCountType>::addition_would_overflow(old_reference_count, 1));
-    }
-
-    [[nodiscard]] bool try_ref() const
-    {
-        auto expected = atomic_load(&m_header.reference_count, memory_order_relaxed);
-        for (;;) {
-            if (expected == 0)
-                return false;
-            VERIFY(!Checked<RefCountType>::addition_would_overflow(expected, 1));
-            if (atomic_compare_exchange_strong(&m_header.reference_count, expected, expected + 1, memory_order_acquire))
-                return true;
-        }
     }
 
     ALWAYS_INLINE bool unref() const
@@ -129,6 +113,10 @@ public:
         // NB: Every decrement before ours is in one release sequence, so this load synchronizes with all of them, as an
         //     acquire fence would. ThreadSanitizer sees a load, but it does not model fences.
         (void)atomic_load(&m_header.reference_count, memory_order_acquire);
+        // The intern table may still be comparing this string under its lock.
+        // Remove the weak entry before the lifetime of the storage ends.
+        if (is_fly_string())
+            will_destroy_utf16_fly_string_data({}, *this);
         delete this;
         return true;
     }
@@ -180,20 +168,18 @@ public:
     [[nodiscard]] ALWAYS_INLINE size_t length_in_code_units() const { return m_header.length_in_code_units; }
     [[nodiscard]] ALWAYS_INLINE size_t length_in_code_points() const
     {
-        if (has_latin1_storage())
+        auto flags = atomic_load(&m_header.flags, memory_order_acquire);
+        if (!(flags & HasUtf16Storage))
             return length_in_code_units();
 
-        auto length_in_code_points = atomic_load(&m_header.length_in_code_points, memory_order_acquire);
-        if (length_in_code_points != NumericLimits<u32>::max())
-            return length_in_code_points;
+        auto cached = flags >> pair_count_shift;
+        if (cached)
+            return length_in_code_units() - (cached - 1);
 
-        auto calculated_length = calculate_code_point_length();
-        VERIFY(calculated_length < NumericLimits<u32>::max());
-
-        auto expected = NumericLimits<u32>::max();
-        if (atomic_compare_exchange_strong(&m_header.length_in_code_points, expected, static_cast<u32>(calculated_length), memory_order_acq_rel))
-            return calculated_length;
-        return expected;
+        auto length = calculate_code_point_length();
+        if (auto encoded = encoded_pair_count(length))
+            atomic_fetch_or(&m_header.flags, encoded, memory_order_relaxed);
+        return length;
     }
 
     [[nodiscard]] ALWAYS_INLINE StringView ascii_view() const LIFETIME_BOUND
@@ -209,24 +195,28 @@ public:
             return { reinterpret_cast<char const*>(latin1_data()), length_in_code_units(), !(flags & ContainsNonAscii) };
 
         Utf16View view { utf16_data(), length_in_code_units() };
-        auto length_in_code_points = atomic_load(&m_header.length_in_code_points, memory_order_acquire);
-        if (length_in_code_points != NumericLimits<u32>::max())
-            view.m_length_in_code_points = length_in_code_points;
+        if (auto cached = flags >> pair_count_shift)
+            view.m_length_in_code_points = length_in_code_units() - (cached - 1);
 
         return view;
     }
 
-    ALWAYS_INLINE void set_precomputed_hash(Badge<Utf16FlyString>, u32 hash) const
-    {
-        atomic_store(&m_header.hash, hash, memory_order_relaxed);
-        atomic_fetch_or(&m_header.flags, static_cast<u32>(HasHash), memory_order_release);
-    }
-
-    ALWAYS_INLINE void mark_as_fly_string(Badge<Utf16FlyString>) const { atomic_fetch_or(&m_header.flags, static_cast<u32>(IsFlyString), memory_order_release); }
     [[nodiscard]] ALWAYS_INLINE bool is_fly_string() const { return has_flag(IsFlyString); }
 
 private:
     friend class AK::Utf16String;
+
+    // UTF-16 storage does not use ContainsNonAscii. Starting at that bit,
+    // cache the number of surrogate pairs plus one, with zero for unknown.
+    static constexpr u32 pair_count_shift = 3;
+
+    [[nodiscard]] u32 encoded_pair_count(size_t code_point_count) const
+    {
+        auto pairs = length_in_code_units() - code_point_count;
+        if (pairs >= (NumericLimits<u32>::max() >> pair_count_shift))
+            return 0;
+        return static_cast<u32>(pairs + 1) << pair_count_shift;
+    }
 
     ALWAYS_INLINE Utf16StringData(StorageType storage_type, size_t code_unit_length)
     {
@@ -287,5 +277,23 @@ private:
 static_assert(Utf16StringData::offset_of_string_storage() == sizeof(Utf16StringDataHeader));
 static_assert(sizeof(Utf16StringData) == sizeof(Utf16StringDataHeader));
 static_assert(alignof(Utf16StringData) == alignof(Utf16StringDataHeader));
+
+// The data of every static string: strings that are known when the engine is built. Each has the layout of a
+// Utf16StringData, with its hash and its flags already there, so that it is never written to. A static string has no
+// reference count to keep, and its Utf16FlyString is a constant: STATIC_STRING_TAG below the offset of its data in this
+// table, in 8-byte words. Meta/Generators/generate_utf16_static_strings.py generates the table from the lists that
+// Meta/static-fly-string-sources.txt names.
+#if defined(AK_OS_WINDOWS)
+// NB: A DLL cannot import data without an annotation that AK does not have, so the table is behind a function there.
+[[nodiscard]] u32 const* utf16_static_string_data_table();
+#else
+extern "C" u32 const g_utf16_static_string_data[];
+[[nodiscard]] ALWAYS_INLINE u32 const* utf16_static_string_data_table() { return g_utf16_static_string_data; }
+#endif
+
+[[nodiscard]] ALWAYS_INLINE Utf16StringData const* utf16_static_string_data(u32 offset_in_words)
+{
+    return reinterpret_cast<Utf16StringData const*>(reinterpret_cast<u8 const*>(utf16_static_string_data_table()) + (static_cast<size_t>(offset_in_words) * 8));
+}
 
 }

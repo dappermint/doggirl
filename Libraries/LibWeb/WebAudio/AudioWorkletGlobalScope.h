@@ -14,25 +14,18 @@ namespace Web::WebAudio {
 
 // https://webaudio.github.io/web-audio-api/#AudioWorkletGlobalScope
 class WEB_API AudioWorkletGlobalScope final : public HTML::WorkletGlobalScope {
-    WEB_WRAPPABLE(AudioWorkletGlobalScope, HTML::WorkletGlobalScope);
+    GC_CELL(AudioWorkletGlobalScope, HTML::WorkletGlobalScope);
     GC_DECLARE_ALLOCATOR(AudioWorkletGlobalScope);
 
 public:
+    static constexpr u8 event_target_core_flag = DOM::RustFFI::EVENT_TARGET_IS_AUDIO_WORKLET_GLOBAL_SCOPE;
+
     static GC::Ref<AudioWorkletGlobalScope> create();
 
     virtual ~AudioWorkletGlobalScope() override;
 
-    GC::Ptr<GC::ForeignCell> state() const { return m_state; }
-    void set_state(GC::Ref<GC::ForeignCell> state) { m_state = state; }
-
-    virtual void initialize_web_interfaces_impl() override;
-
 private:
     AudioWorkletGlobalScope();
-
-    virtual void visit_edges(Cell::Visitor&) override;
-
-    GC::Ptr<GC::ForeignCell> m_state;
 };
 
 }

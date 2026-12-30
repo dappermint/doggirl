@@ -34,8 +34,8 @@ use crate::runtime::temporal::abstract_operations::{
     temporal_unit_category,
 };
 use crate::runtime::temporal::calendar::{
-    CalendarField, CalendarFieldListOrPartial, ISO8601_CALENDAR, calendar_date_add, calendar_date_until,
-    calendar_equals, canonicalize_calendar, format_calendar_annotation,
+    CalendarField, CalendarFieldListOrPartial, DATE_FIELDS, ISO8601_CALENDAR, TIME_AND_ZONE_FIELDS, calendar_date_add,
+    calendar_date_until, calendar_equals, canonicalize_calendar, format_calendar_annotation,
     get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
 };
 use crate::runtime::temporal::duration::{
@@ -73,14 +73,6 @@ pub struct ZonedDateTime {
 }
 
 define_cell!(ZonedDateTime, Object, extends: [Object]);
-
-impl core::ops::Deref for ZonedDateTime {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl ZonedDateTime {
     fn new(
@@ -319,22 +311,8 @@ pub fn to_temporal_zoned_date_time(vm: &Vm, item: Value, options: Value) -> Thro
             vm,
             Utf16View::of_string(&calendar),
             &object,
-            &[
-                CalendarField::Year,
-                CalendarField::Month,
-                CalendarField::MonthCode,
-                CalendarField::Day,
-            ],
-            &[
-                CalendarField::Hour,
-                CalendarField::Minute,
-                CalendarField::Second,
-                CalendarField::Millisecond,
-                CalendarField::Microsecond,
-                CalendarField::Nanosecond,
-                CalendarField::Offset,
-                CalendarField::TimeZone,
-            ],
+            &DATE_FIELDS,
+            &TIME_AND_ZONE_FIELDS,
             CalendarFieldListOrPartial::List(&[CalendarField::TimeZone]),
         )?;
 

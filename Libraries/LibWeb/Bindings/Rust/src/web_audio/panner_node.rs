@@ -6,35 +6,28 @@
  */
 
 use std::cell::Cell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 
-use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetPannerParameters};
-use libweb_rust::web_audio::rendering::render_nodes::create_panner_render_node;
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetPannerParameters};
+use libweb_webaudio::rendering::render_nodes::create_panner_render_node;
 
 use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
 };
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::node_message::{DistanceModelType, PanningModelType};
+pub(crate) use libweb_webaudio::rendering::node_message::{DistanceModelType, PanningModelType};
 
 // https://webaudio.github.io/web-audio-api/#PannerNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct PannerNode {
     node: AudioNode,
-
-    // https://webaudio.github.io/web-audio-api/#dom-pannernode-panningmodel
-    #[gc(untraced)]
-    panning_model: Cell<PanningModelType>,
 
     // https://webaudio.github.io/web-audio-api/#dom-pannernode-positionx
     position_x: Ref<AudioParam>,
@@ -53,6 +46,10 @@ pub(crate) struct PannerNode {
 
     // https://webaudio.github.io/web-audio-api/#dom-pannernode-orientationz
     orientation_z: Ref<AudioParam>,
+
+    // https://webaudio.github.io/web-audio-api/#dom-pannernode-panningmodel
+    #[gc(untraced)]
+    panning_model: Cell<PanningModelType>,
 
     // https://webaudio.github.io/web-audio-api/#dom-pannernode-distancemodel
     #[gc(untraced)]
@@ -77,29 +74,7 @@ pub(crate) struct PannerNode {
     cone_outer_gain: Cell<f64>,
 }
 
-impl Inherits<AudioNode> for PannerNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for PannerNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for PannerNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(PannerNode, AudioNode);
 
 pub(crate) struct PannerOptions {
     pub parent: AudioNodeOptions,
@@ -227,9 +202,8 @@ impl PannerNode {
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#PannerNode
         let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
             channel_count_mode: ChannelCountMode::ClampedMax,
-            channel_interpretation: ChannelInterpretation::Speakers,
+            ..Default::default()
         };
 
         // FIXME: Set tail-time to maybe
@@ -284,9 +258,9 @@ impl PannerNode {
         // https://webaudio.github.io/web-audio-api/#dom-pannernode-coneoutergain
         // It is a linear value (not dB) in the range [0, 1]. An InvalidStateError MUST be thrown if the parameter is outside this range.
         if options.cone_outer_gain < 0. || options.cone_outer_gain > 1. {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"coneOuterGain must be in the range of [0, 1]"),
+                "coneOuterGain must be in the range of [0, 1]",
             ));
         }
         Ok(())
@@ -421,9 +395,9 @@ impl PannerNode {
     pub(crate) fn set_cone_outer_gain(&self, _: &BrandedCallContext<'_>, value: f64) -> WebIdlResult<()> {
         // It is a linear value (not dB) in the range [0, 1]. An InvalidStateError MUST be thrown if the parameter is outside this range.
         if value < 0. || value > 1. {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"coneOuterGain must be in the range of [0, 1]"),
+                "coneOuterGain must be in the range of [0, 1]",
             ));
         }
         self.cone_outer_gain.set(value);
@@ -453,37 +427,5 @@ impl PannerNode {
         AudioParam::set_value(&self.orientation_y, cx, y)?;
         AudioParam::set_value(&self.orientation_z, cx, z)?;
         Ok(())
-    }
-
-    // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcount
-    pub(crate) fn set_channel_count_override(
-        &self,
-        _: &BrandedCallContext<'_>,
-        channel_count: u32,
-    ) -> WebIdlResult<()> {
-        if channel_count > 2 {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"PannerNode does not support channel count greater than 2"),
-            ));
-        }
-
-        self.node.set_channel_count_impl(channel_count)
-    }
-
-    // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcountmode
-    pub(crate) fn set_channel_count_mode_override(
-        &self,
-        _: &BrandedCallContext<'_>,
-        mode: ChannelCountMode,
-    ) -> WebIdlResult<()> {
-        if mode == ChannelCountMode::Max {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"PannerNode does not support 'max' as channelCountMode."),
-            ));
-        }
-
-        self.node.set_channel_count_mode_impl(mode)
     }
 }

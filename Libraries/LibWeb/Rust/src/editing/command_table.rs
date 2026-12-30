@@ -17,7 +17,7 @@ use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::node_core::{DOCUMENT_EDITING_CSS_STYLING_FLAG, DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_nodes;
-use crate::dom::strings::{equals_ignoring_ascii_case, units_equal_ascii};
+use crate::dom::strings::equals_ignoring_ascii_case;
 use crate::editing::algorithms::JustifyAlignment;
 use crate::editing::algorithms::{
     NodeOrName, active_range, ascii, block_extend_a_range, has_local_name, is_additional_formattable_block_name,
@@ -43,7 +43,7 @@ use crate::editing::history::{self, HistoryAction, apply_history_action};
 use crate::editing::insertion::{
     InsertedHtml, insert_html, insert_linebreak_action, insert_paragraph_action, insert_text_action,
 };
-use crate::html::title::body_element;
+use crate::html::body::body_element;
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
 
@@ -368,8 +368,8 @@ fn format_block_action(main_thread: &mut MainThread<'_>, document: NodeRef, valu
                 //    disallowed ancestors of the result.
                 // INTEROP: Browsers do not merge the sectioning and grouping elements that they also support with
                 //          their siblings.
-                let merges_with_siblings = !units_equal_ascii(tag_name.as_units(), "div")
-                    && !units_equal_ascii(tag_name.as_units(), "p")
+                let merges_with_siblings = tag_name.raw_identity() != ak::fly_string_raw!("div")
+                    && tag_name.raw_identity() != ak::fly_string_raw!("p")
                     && !is_additional_formattable_block_name(tag_name.as_units());
                 let result = wrap(
                     main_thread,
@@ -527,7 +527,7 @@ pub(super) fn take_the_action(
         // https://w3c.github.io/editing/docs/execCommand/#the-insertorderedlist-command
         EditingCommand::InsertOrderedList => {
             // Toggle lists with tag name "ol", then return true.
-            toggle_lists(main_thread, document, &ak::Utf16FlyString::from_utf8("ol"));
+            toggle_lists(main_thread, document, &ak::fly_string!("ol"));
             true
         }
         EditingCommand::InsertParagraph => insert_paragraph_action(main_thread, document),
@@ -535,7 +535,7 @@ pub(super) fn take_the_action(
         // https://w3c.github.io/editing/docs/execCommand/#the-insertunorderedlist-command
         EditingCommand::InsertUnorderedList => {
             // Toggle lists with tag name "ul", then return true.
-            toggle_lists(main_thread, document, &ak::Utf16FlyString::from_utf8("ul"));
+            toggle_lists(main_thread, document, &ak::fly_string!("ul"));
             true
         }
         EditingCommand::Outdent => outdent_command_action(main_thread, document),

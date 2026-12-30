@@ -11,8 +11,10 @@
 #include <LibGfx/SharedImageBuffer.h>
 
 #ifdef USE_DIRECTX
+#    include <AK/Windows.h>
 #    include <LibGfx/D3DSharedTexture.h>
 #    include <LibGfx/Direct3DContext.h>
+#    include <d3d11.h>
 #    include <gpu/ganesh/GrDirectContext.h>
 #endif
 
@@ -41,7 +43,7 @@ ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create_for_st
 #ifdef AK_OS_MACOS
     return try_create_over_new_iosurface(size, skia_backend_context);
 #elif defined(USE_DIRECTX)
-    auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context));
+    auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, Gfx::PaintingSurface::TextAntialiasing::LCD));
     return create_copied_into_swap_chain(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft);
 #else
     return Error::from_string_literal("No window server shows the stores");
@@ -66,21 +68,20 @@ ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create_over_n
     auto buffer = make<Gfx::SharedImageBuffer>(TRY(Gfx::SharedImageBuffer::try_create(size, pixel_range)));
     auto painting_surface = skia_backend_context
         ? TRY(Gfx::PaintingSurface::create_from_shared_image_buffer(*buffer, *skia_backend_context))
-        : Gfx::PaintingSurface::wrap_bitmap(*buffer->bitmap());
+        : Gfx::PaintingSurface::wrap_iosurface_bitmap(*buffer);
     auto const& buffer_of_surface = *buffer;
     return create_over_iosurface(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, buffer_of_surface, move(buffer));
 }
 #endif
 
 #ifdef USE_DIRECTX
-NonnullRefPtr<PresentableSurface> PresentableSurface::create_over_d3d_shared_texture(NonnullRefPtr<Gfx::PaintingSurface> painting_surface, Gfx::PaintingSurface::Origin origin, NonnullRefPtr<Gfx::D3DSharedTexture> shared_texture)
+NonnullRefPtr<PresentableSurface> PresentableSurface::create_over_d3d_shared_texture(NonnullRefPtr<Gfx::PaintingSurface> painting_surface, Gfx::PaintingSurface::Origin origin, NonnullRefPtr<Gfx::D3DSharedTexture> shared_texture, ID3D11Texture2D& d3d11_texture)
 {
-    auto* handle = shared_texture->shared_handle();
     RustFFI::FfiCppObject owner {
         .object = &shared_texture.leak_ref(),
         .destroy = [](void* texture) { static_cast<Gfx::D3DSharedTexture*>(texture)->unref(); },
     };
-    return create_with_window_server_surface(move(painting_surface), origin, { .kind = RustFFI::WindowServerSurfaceKind::D3DSharedTexture, .handle = handle, .owner = owner });
+    return create_with_window_server_surface(move(painting_surface), origin, { .kind = RustFFI::WindowServerSurfaceKind::D3DSharedTexture, .handle = &d3d11_texture, .owner = owner });
 }
 
 NonnullRefPtr<PresentableSurface> PresentableSurface::create_copied_into_swap_chain(NonnullRefPtr<Gfx::PaintingSurface> painting_surface, Gfx::PaintingSurface::Origin origin)
@@ -93,13 +94,15 @@ NonnullRefPtr<PresentableSurface> PresentableSurface::create_copied_into_swap_ch
 static ErrorOr<NonnullRefPtr<PresentableSurface>> create_surface_shown_by_window_server(Gfx::IntSize size, Gfx::SkiaBackendContext& skia_backend_context)
 {
     auto main_thread_context = Gfx::SkiaBackendContext::the_main_thread_context();
-    if (!size.is_empty() && &skia_backend_context == main_thread_context.ptr() && skia_backend_context.sk_context() && skia_backend_context.sk_context()->backend() == GrBackendApi::kDirect3D
-        && RustFFI::compositor_window_server_can_show_surfaces_shared_with_it(skia_backend_context.direct3d_context().adapter())) {
-        auto shared_texture = TRY(Gfx::D3DSharedTexture::create(skia_backend_context.direct3d_context(), size));
-        auto painting_surface = TRY(Gfx::PaintingSurface::create_from_d3d_texture_also_drawn_from(skia_backend_context, shared_texture));
-        return PresentableSurface::create_over_d3d_shared_texture(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, move(shared_texture));
+    if (!size.is_empty() && &skia_backend_context == main_thread_context.ptr() && skia_backend_context.sk_context() && skia_backend_context.sk_context()->backend() == GrBackendApi::kDirect3D) {
+        if (auto* device = static_cast<ID3D11Device*>(RustFFI::compositor_window_server_d3d11_device(skia_backend_context.direct3d_context().adapter()))) {
+            auto d3d11_texture = TRY(Gfx::D3DSharedTexture::create_d3d11_texture(*device, size));
+            auto shared_texture = TRY(Gfx::D3DSharedTexture::open(skia_backend_context.direct3d_context(), *d3d11_texture.Get()));
+            auto painting_surface = TRY(Gfx::PaintingSurface::create_from_d3d_texture_also_drawn_from(skia_backend_context, shared_texture, Gfx::PaintingSurface::Origin::TopLeft, Gfx::PaintingSurface::TextAntialiasing::LCD));
+            return PresentableSurface::create_over_d3d_shared_texture(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft, move(shared_texture), *d3d11_texture.Get());
+        }
     }
-    auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context));
+    auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, Gfx::PaintingSurface::TextAntialiasing::LCD));
     return PresentableSurface::create_copied_into_swap_chain(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft);
 }
 #endif
@@ -124,75 +127,7 @@ void PresentableSurface::unref() const
     RustFFI::compositor_presentable_surface_release(this);
 }
 
-WeakPresentableSurface::WeakPresentableSurface(PresentableSurface const& surface)
-    : m_weak(RustFFI::compositor_presentable_surface_downgrade(&surface))
-{
-}
-
-WeakPresentableSurface::WeakPresentableSurface(WeakPresentableSurface&& other)
-    : m_weak(exchange(other.m_weak, nullptr))
-{
-}
-
-WeakPresentableSurface& WeakPresentableSurface::operator=(WeakPresentableSurface&& other)
-{
-    if (this != &other) {
-        RustFFI::compositor_weak_presentable_surface_destroy(m_weak);
-        m_weak = exchange(other.m_weak, nullptr);
-    }
-    return *this;
-}
-
-WeakPresentableSurface::~WeakPresentableSurface()
-{
-    RustFFI::compositor_weak_presentable_surface_destroy(m_weak);
-}
-
-RefPtr<PresentableSurface> WeakPresentableSurface::strong_ref() const
-{
-    if (!m_weak)
-        return nullptr;
-    auto const* surface = RustFFI::compositor_weak_presentable_surface_upgrade(m_weak);
-    if (!surface)
-        return nullptr;
-    return adopt_presentable_surface(surface);
-}
-
-PresentableSurfacePool::PresentableSurfacePool()
-    : m_pool(RustFFI::compositor_presentable_surface_pool_create())
-{
-}
-
-PresentableSurfacePool::PresentableSurfacePool(PresentableSurfacePool&& other)
-    : m_pool(exchange(other.m_pool, nullptr))
-{
-}
-
-PresentableSurfacePool& PresentableSurfacePool::operator=(PresentableSurfacePool&& other)
-{
-    if (this != &other) {
-        RustFFI::compositor_presentable_surface_pool_destroy(m_pool);
-        m_pool = exchange(other.m_pool, nullptr);
-    }
-    return *this;
-}
-
-PresentableSurfacePool::~PresentableSurfacePool()
-{
-    RustFFI::compositor_presentable_surface_pool_destroy(m_pool);
-}
-
-namespace {
-
-struct SurfaceCreation {
-    Gfx::IntSize size;
-    RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context;
-    Optional<Error> error;
-};
-
-}
-
-ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurfacePool::create_surface(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::PixelRange pixel_range)
+ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurface::try_create(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::PixelRange pixel_range)
 {
     // NB: A surface larger than the GPU's largest texture can't be a sublayer of its own, so it's drawn into the frame
     //     from memory instead.
@@ -208,31 +143,6 @@ ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurfacePool::create_surfac
         return Error::from_string_literal("No window server surface for extended-range tiles");
     auto painting_surface = TRY(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context));
     return PresentableSurface::create(move(painting_surface), Gfx::PaintingSurface::Origin::TopLeft);
-}
-
-static PresentableSurface const* create_surface_for_pool(void* context)
-{
-    auto& creation = *static_cast<SurfaceCreation*>(context);
-    auto surface = PresentableSurfacePool::create_surface(creation.size, creation.skia_backend_context);
-    if (surface.is_error()) {
-        creation.error = surface.release_error();
-        return nullptr;
-    }
-    return &surface.release_value().leak_ref();
-}
-
-ErrorOr<NonnullRefPtr<PresentableSurface>> PresentableSurfacePool::surface_for_next_content(Gfx::IntSize size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
-{
-    if (!m_pool)
-        m_pool = RustFFI::compositor_presentable_surface_pool_create();
-    SurfaceCreation creation { size, skia_backend_context, {} };
-    auto const* surface = RustFFI::compositor_presentable_surface_pool_surface_for_next_content(m_pool, size, skia_backend_context.ptr(), create_surface_for_pool, &creation);
-    if (!surface) {
-        if (creation.error.has_value())
-            return creation.error.release_value();
-        return Error::from_string_literal("Every surface of the pool is busy");
-    }
-    return adopt_presentable_surface(surface);
 }
 
 }

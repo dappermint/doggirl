@@ -7,7 +7,6 @@
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 
-use ak::time::UnixDateTime;
 use libhttp_rust::cache::CacheMode;
 use libipc_rust::wire::ByteString;
 
@@ -18,7 +17,7 @@ use super::tls_server::{ApplicationProtocol, TlsServer, enabled_cipher_suites, r
 use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
     RequestServer_SiteBinding, Requests_CertificateError, Requests_NetworkError, request_client, request_server,
-    request_server_control, request_server_control_client,
+    request_server_control_client,
 };
 use crate::server::Options;
 
@@ -35,7 +34,7 @@ use crate::server::Options;
 // - PARTIAL_WILDCARD: issued by NAME_TEST_CA to DNS:w*.device.test.
 // - IP_AS_DNS_NAME: issued by NAME_TEST_CA to DNS:127.0.0.1, without an iPAddress name.
 // - CLIENT_ONLY_SELF_SIGNED: a self-signed certificate for device.test, for TLS client authentication only.
-const SELF_SIGNED_A_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+pub(super) const SELF_SIGNED_A_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
 MIIBZDCCAQqgAwIBAgIBATAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlsb2NhbGhv
 c3QwIBcNMjAwMTAxMDAwMDAwWhgPMjA1MDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMM
 CWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABO9Zmgz9JJ+yYsdb
@@ -45,12 +44,12 @@ EzARgglsb2NhbGhvc3SHBH8AAAEwDAYDVR0TAQH/BAIwADAKBggqhkjOPQQDAgNI
 ADBFAiAptd6uWBDjWlh8EqsB14lrQ1pz+Rf+5OaPDPgTMtxrBQIhALF84JTwcteB
 a9KHLuihxdmnOEJHCOvmkyPTo5C0l+eG
 -----END CERTIFICATE-----";
-const SELF_SIGNED_A_KEY: &str = "-----BEGIN PRIVATE KEY-----
+pub(super) const SELF_SIGNED_A_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgy9/s6BM6FpyYR9Lq
 gbX/FNOKvPDW8NSdr0W2k9rHT2WhRANCAATvWZoM/SSfsmLHW+vMmTQomR+500Wz
 8dseyUZ9Vx4h4wEgGFRlKHZLwJSEbIRZuKMpJLWkSLCo9bRVbGPiIcAP
 -----END PRIVATE KEY-----";
-const SELF_SIGNED_B_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+pub(super) const SELF_SIGNED_B_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
 MIIBZDCCAQqgAwIBAgIBATAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlsb2NhbGhv
 c3QwIBcNMjAwMTAxMDAwMDAwWhgPMjA1MDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMM
 CWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABO+lbIADnuw8EzYD
@@ -60,7 +59,7 @@ EzARgglsb2NhbGhvc3SHBH8AAAEwDAYDVR0TAQH/BAIwADAKBggqhkjOPQQDAgNI
 ADBFAiBbHM0jkzqs8ayK9uudf0pDK+yBLqP+n1jjv1AwBY1wHwIhANevnjgnJYJ+
 QYHtA90qRSZzF88B3WieMuZXzzszXEXM
 -----END CERTIFICATE-----";
-const SELF_SIGNED_B_KEY: &str = "-----BEGIN PRIVATE KEY-----
+pub(super) const SELF_SIGNED_B_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgCrzyL/sUk5v7lfIU
 jK3bfEkeHFQEZOai+87RG+MwneKhRANCAATvpWyAA57sPBM2A1cS2TOWJW+Pwc7m
 9ivpowSqVtgOa4mLFbfCZVVYy6A4EfwP8FERc/O+TuP2zJZUU2P1SzMu
@@ -123,7 +122,7 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgARDe2t0Cw7bhGF2R
 WVNoBL6T0f7VohXoKklul39phsmhRANCAAQEBjjfZb5MsAjgRlGN37BzpalJzdrz
 YVFJYjew4RGw3v2DxA1/RaA0cP+BvHYSQfZm8Rzb5d/NUeSxQc5W2jrE
 -----END PRIVATE KEY-----";
-const NAME_TEST_CA_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+pub(super) const NAME_TEST_CA_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
 MIIBjTCCATOgAwIBAgIBATAKBggqhkjOPQQDAjAtMSswKQYDVQQDDCJDZXJ0aWZp
 Y2F0ZSBFeGNlcHRpb24gTmFtZSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIw
 NTAwMTAxMDAwMDAwWjAtMSswKQYDVQQDDCJDZXJ0aWZpY2F0ZSBFeGNlcHRpb24g
@@ -134,7 +133,7 @@ EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAoGCCqGSM49BAMCA0gAMEUCIQC/
 RS3IsvtuvcYNkbKD8qNsZ4SKlAQPuVUL0yVBYPQnWQIgPGdAMao7UEMM5uDmukHC
 MHGGMAGWj9WXAbtuLClBAH4=
 -----END CERTIFICATE-----";
-const PARTIAL_WILDCARD_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+pub(super) const PARTIAL_WILDCARD_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
 MIIBYjCCAQigAwIBAgIBBDAKBggqhkjOPQQDAjAtMSswKQYDVQQDDCJDZXJ0aWZp
 Y2F0ZSBFeGNlcHRpb24gTmFtZSBUZXN0IENBMCAXDTIwMDEwMTAwMDAwMFoYDzIw
 NTAwMTAxMDAwMDAwWjAZMRcwFQYDVQQDDA53Ki5kZXZpY2UudGVzdDBZMBMGByqG
@@ -144,7 +143,7 @@ MBCCDncqLmRldmljZS50ZXN0MAwGA1UdEwEB/wQCMAAwCgYIKoZIzj0EAwIDSAAw
 RQIgCH+/ygRkA2V5+sHuSamsw+u1Ljy2rAV18tvMfDFwwAcCIQDQAwAggxuK4x33
 sOi+3h6xHRmZCztULswCNeYo5yJ6Ng==
 -----END CERTIFICATE-----";
-const PARTIAL_WILDCARD_KEY: &str = "-----BEGIN PRIVATE KEY-----
+pub(super) const PARTIAL_WILDCARD_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgtMywkaXIKfR0rgbc
 l6guYImTnzidJxLlr9lEoraItwyhRANCAASk1N1oatPfEemGBC/ZM88UhAfzK4WU
 qgIh+EwMA0bSfaUbL7Kc9U8K243FXaL8CwutGk61acdL4dOWUJ2/urVf
@@ -181,13 +180,13 @@ PlmYVN+50AdEbRuiLj47Lf+kqT+hRANCAARyThVCK4pSpEguKZRuDn32qJ8EpZYc
 rnJf2a3gKzjLSOwWAnbuKHjIw3CcaXTC55ETZA2T650qwrbYDVud6Rb6
 -----END PRIVATE KEY-----";
 
-const HOST: &str = "device.test";
+pub(super) const HOST: &str = "device.test";
 
-const SELF_SIGNED_AND_NAME_MISMATCH: Requests_CertificateError =
+pub(super) const SELF_SIGNED_AND_NAME_MISMATCH: Requests_CertificateError =
     Requests_CertificateError::SELF_SIGNED.union(Requests_CertificateError::NAME_MISMATCH);
 
 /// Serves HTTPS and WebSocket handshakes with the same certificate on a loopback port.
-fn start_server(certificate: &str, key: &str) -> TlsServer {
+pub(super) fn start_server(certificate: &str, key: &str) -> TlsServer {
     TlsServer::start(certificate, key, ApplicationProtocol::Unnegotiated, |stream| {
         let Some(request) = stream.read_request_head() else {
             return;
@@ -214,7 +213,7 @@ fn start_server(certificate: &str, key: &str) -> TlsServer {
 
 /// What the service is started with to trust the certificates that a fixture root issued, and no others. Names under
 /// the "test" top-level domain, which every request goes to, are this machine.
-fn options_trusting(trusted_ca: Option<&str>, directory: &TemporaryDirectory) -> Options {
+pub(super) fn options_trusting(trusted_ca: Option<&str>, directory: &TemporaryDirectory) -> Options {
     let certificate_path = trusted_ca.map(|trusted_ca| {
         let path = directory.path().join("fixture-root.pem");
         std::fs::write(&path, trusted_ca).expect("the fixture root is written");
@@ -278,26 +277,14 @@ async fn fetch_from(service: &mut TestService, server: &TlsServer, hostname: &st
 
     // NB: The service tells the UI process of a certificate that it refused before it tells the client that the
     //     request failed, so that is among what the UI process hears before the answer to what it asks now.
-    const CACHE_SIZE_ESTIMATION_ID: u64 = 1;
-    service.post(request_server_control::messages::EstimateCacheSizeAccessedSince {
-        cache_size_estimation_id: CACHE_SIZE_ESTIMATION_ID,
-        since: UnixDateTime::epoch(),
-    });
     let mut rejected_certificate = None;
     service
-        .wait_for(|message| match message {
-            request_server_control_client::Message::RejectedCertificate(rejected) => {
+        .observe_until_messages_are_handled(|(message, _)| {
+            if let request_server_control_client::Message::RejectedCertificate(rejected) = message {
                 assert_eq!(rejected.host.0, hostname.as_bytes());
                 assert_eq!(rejected.port, server.port());
                 rejected_certificate = Some(rejected);
-                None
             }
-            request_server_control_client::Message::EstimatedCacheSize(estimated)
-                if estimated.cache_size_estimation_id == CACHE_SIZE_ESTIMATION_ID =>
-            {
-                Some(())
-            }
-            _ => None,
         })
         .await;
 
@@ -373,11 +360,11 @@ async fn connect_websocket_to(service: &mut TestService, server: &TlsServer, hos
         .await
 }
 
-async fn connect_websocket(service: &mut TestService, server: &TlsServer) -> bool {
+pub(super) async fn connect_websocket(service: &mut TestService, server: &TlsServer) -> bool {
     connect_websocket_to(service, server, HOST).await
 }
 
-fn fingerprint_of(pem: &str) -> String {
+pub(super) fn fingerprint_of(pem: &str) -> String {
     read_certificate(pem).as_ref().fingerprint()
 }
 

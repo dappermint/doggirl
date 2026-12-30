@@ -1,0 +1,28 @@
+child frames: 1
+pinned: true, popup: true, discarded: false,false,false
+Chrome blocked: undefined, active: undefined
+Chrome already discarded: undefined
+language while discarded: und
+discarded: false,true,true, requests: 2
+no history target: false,true,true, requests: 2
+kept: true, Load 1, muted: true, index: 1
+removed: 0
+frames while unloaded: null
+old document: null
+reload: Load 2, discarded: false,false,true
+frames after reload: 2
+state after reload: first,9,42
+scroll after reload: 350
+site zoom: 1.25, discarded: false,false,true
+selected: Load 2, discarded: false,false,false
+scroll after activation: 250
+zoom after activation: 1.25
+other storage: second, requests: 4
+updates: true/true,false/false
+updates: true/true,false/false
+Chrome promise: true, true, true
+discard again: false,true,false
+activate during forward: Load 3, discarded: false,false,false
+browser result: undefined, discarded: true
+back: Load 4, first,7
+Chrome callback: true, true, true

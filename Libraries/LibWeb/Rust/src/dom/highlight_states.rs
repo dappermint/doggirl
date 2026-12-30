@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The boxes the selection, the find-in-page matches and the spelling errors of a document highlight, which are found
-//! from the nodes the ranges and markers cover and handed to the render state of the document.
+//! The boxes the selection, the find-in-page matches, the spelling errors and the custom highlights of a document paint
+//! through, which are found from the nodes the ranges and markers cover and handed to the render state of the document.
 
+use super::document_highlights::{
+    for_each_custom_highlight, for_each_find_in_page_highlighted_match, range_is_paintable,
+};
+use super::flat_tree::FlatRange;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
@@ -18,14 +22,15 @@ use crate::css::css_enums::user_select;
 use crate::css::style::host_atoms::intern;
 use crate::editing::spelling::for_each_spelling_marked_text;
 use crate::html::focus::{focused_area, is_inert};
+use crate::html::fragment_scrolling::{for_each_text_fragment_range, has_text_fragment_ranges};
 use crate::html::text_control::{is_text_control, text_control_core, text_node};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::row_reads::{RowIdentities, RowSnapshot};
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::painting::host::FfiTextFragmentIndicationRange;
 use crate::painting::paint_changes::{
-    apply_custom_highlights, apply_search_text, apply_selection, apply_spelling_errors, clear_selection,
-    render_state_clear_custom_highlights,
+    apply_custom_highlights, apply_search_text, apply_selection, apply_spelling_errors, clear_custom_highlights,
+    clear_selection,
 };
 use crate::painting::paintable_data::{
     FfiCustomHighlightReplacedEntry, FfiCustomHighlightTextEntry, FfiSearchTextRange, FfiSelectionEntry,
@@ -33,10 +38,10 @@ use crate::painting::paintable_data::{
 };
 use crate::painting::record::inputs::{FocusedAreaOutline, FocusedTextControlSelection};
 use crate::render_state::{BegunRead, DocumentHost};
+use crate::selection::core::BoundaryPoint;
 use crate::stage::MainThread;
+use core::ptr::NonNull;
 use std::rc::Rc;
-
-crate::stage::main_thread_ffi_entries!();
 
 /// What finding the highlighted boxes of a document reads: the document, the rows of its layout, and the row each of
 /// its nodes is bound to.
@@ -47,7 +52,16 @@ struct HighlightReads<'a, 'm> {
     identities: RowIdentities,
 }
 
-impl HighlightReads<'_, '_> {
+impl<'a, 'm> HighlightReads<'a, 'm> {
+    fn new(main_thread: &'a mut MainThread<'m>, host: &'a DocumentHost, document: NodeRef, read: &BegunRead) -> Self {
+        Self {
+            main_thread,
+            host,
+            document,
+            identities: host.row_identities(read),
+        }
+    }
+
     /// The row of the layout node of `node`, as DOM::Node::unsafe_layout_node() finds it: the row the arena has bound
     /// to the StyleNodeID of an element or a text node, or the viewport row for the document.
     fn row_of(&self, node: NodeRef) -> Option<NodeSlotId> {
@@ -87,7 +101,7 @@ fn is_text(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::Text)
 }
 
-fn child_at_index(node: NodeRef, index: u32) -> Option<NodeRef> {
+pub(super) fn child_at_index(node: NodeRef, index: u32) -> Option<NodeRef> {
     core::iter::successors(node.first_child(), |child| child.next_sibling()).nth(index as usize)
 }
 
@@ -186,44 +200,29 @@ fn boundary_points(main_thread: &MainThread<'_>, range: &RangeCell) -> ((NodeRef
     ((start.into(), start_offset), (end.into(), end_offset))
 }
 
-/// Hands the render state of `document` the boxes its selection `range` highlights, or clears the selection highlight
-/// where `range` is null. Runs no script.
-///
-/// # Safety
-///
-/// `host` must be the host of the live document `document`, `range` must be null or live, and the call must be made on
-/// the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_paint_selection_states(
-    document: &NodeCell,
+/// Hands the render state of `document`, whose host is `host`, the boxes its selection highlights, from `points`, its
+/// start to its end, or clears the selection highlight where there is none. Runs no script.
+pub(super) fn paint_selection(
+    main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
+    document: NodeRef,
     read: &BegunRead,
-    range: Option<&RangeCell>,
+    points: Option<(BoundaryPoint, BoundaryPoint)>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    let mut reads = HighlightReads {
-        main_thread: &mut main_thread,
-        host,
-        document,
-        identities: host.row_identities(read),
-    };
+    let mut reads = HighlightReads::new(main_thread, host, document, read);
     let viewport = reads.viewport_row();
-    let Some(range) = range else {
+    // NOTE: A zero-length selection should not be visible.
+    let Some(range) = points.and_then(|(start, end)| FlatRange::between(reads.main_thread, start, end)) else {
         clear_selection(host, viewport);
         return;
     };
-    let (start, end) = boundary_points(reads.main_thread, range);
 
     // https://drafts.csswg.org/css-ui/#valdef-user-select-none
     // "The content of the element must be excluded from selection by [...] the selection methods of the Selection API
     // and the like." We honor this by leaving such nodes at SelectionState::None — even when they fall inside the
     // range. So, the selection highlight skips them.
-    // NB: A collapsed selection walks no nodes, so the rows are only fetched once a node asks for them.
     let mut rows: Option<Rc<RowSnapshot>> = None;
-    let is_excluded_from_selection = |reads: &mut HighlightReads<'_, '_>, node: NodeRef| {
+    let mut is_excluded_from_selection = |reads: &mut HighlightReads<'_, '_>, node: NodeRef| {
         if is_inert(node) {
             return true;
         }
@@ -234,43 +233,32 @@ pub unsafe extern "C" fn rust_paint_selection_states(
     };
 
     let mut entries = Vec::new();
-    for_each_node_in_highlight_range(
-        &mut reads,
-        start,
-        end,
-        is_excluded_from_selection,
-        |reads, node, state| entries.extend(reads.highlight_entry(node, state)),
+    for (node, state) in range.nodes_with_selection_state() {
+        if !is_excluded_from_selection(&mut reads, node) {
+            entries.extend(reads.highlight_entry(node, state));
+        }
+    }
+    apply_selection(
+        host,
+        viewport,
+        entries.into(),
+        range.start.offset as usize,
+        range.end.offset as usize,
     );
-    apply_selection(host, viewport, entries.into(), start.1 as usize, end.1 as usize);
 }
 
-/// Hands the render state of `document` the boxes its find-in-page matches highlight: each of `highlighted_matches`
-/// but `active_match`, then `active_match`, which paints over the dim of the page where `active_match_is_painted_over_dim`.
-/// Runs no script.
-///
-/// # Safety
-///
-/// `host` must be the host of the live document `document`, the ranges must be live, and the call must be made on the
-/// main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_paint_search_text_states(
-    document: &NodeCell,
+/// Hands the render state of `document`, whose host is `host`, the boxes its find-in-page matches highlight: each of its
+/// highlighted matches but `active_match`, then `active_match`, which paints over the dim of the page where
+/// `active_match_is_painted_over_dim`. Runs no script.
+pub(super) fn paint_search_text(
+    main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
+    document: NodeRef,
     read: &BegunRead,
-    active_match: Option<&RangeCell>,
-    highlighted_matches: ak::Span<'_, super::range::RangeRef>,
+    active_match: Option<NonNull<RangeCell>>,
     active_match_is_painted_over_dim: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    let mut reads = HighlightReads {
-        main_thread: &mut main_thread,
-        host,
-        document,
-        identities: host.row_identities(read),
-    };
+    let mut reads = HighlightReads::new(main_thread, host, document, read);
 
     let mut ranges = Vec::new();
     let mut entries = Vec::new();
@@ -300,37 +288,29 @@ pub unsafe extern "C" fn rust_paint_search_text_states(
             is_painted_over_dim: is_current && active_match_is_painted_over_dim,
         });
     };
-    let active_match_pointer = active_match.map_or(std::ptr::null(), |range| range as *const RangeCell);
-    for range in highlighted_matches.as_slice() {
-        let range = range.cell();
-        if !std::ptr::eq(range, active_match_pointer) {
+    for_each_find_in_page_highlighted_match(document, |range| {
+        if Some(NonNull::from(range)) != active_match {
             append_range(&mut reads, range, false);
         }
-    }
+    });
     if let Some(active_match) = active_match {
+        // SAFETY: The document keeps the match alive.
+        let active_match = unsafe { active_match.as_ref() };
         append_range(&mut reads, active_match, true);
     }
     let viewport = reads.viewport_row();
     apply_search_text(host, viewport, ranges.into(), entries.into());
 }
 
-/// Hands the render state of `document` the boxes of the text its spelling markers mark. Runs no script.
-///
-/// # Safety
-///
-/// `host` must be the host of the live document `document`, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_paint_spelling_error_states(document: &NodeCell, host: &DocumentHost, read: &BegunRead) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    let reads = HighlightReads {
-        main_thread: &mut main_thread,
-        host,
-        document,
-        identities: host.row_identities(read),
-    };
+/// Hands the render state of `document`, whose host is `host`, the boxes of the text its spelling markers mark. Runs no
+/// script.
+pub(super) fn paint_spelling_errors(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
+    document: NodeRef,
+    read: &BegunRead,
+) {
+    let reads = HighlightReads::new(main_thread, host, document, read);
     let mut errors = Vec::new();
     for_each_spelling_marked_text(reads.main_thread, document, |text, markers| {
         let Some(row) = reads.row_of(text) else {
@@ -346,46 +326,26 @@ pub unsafe extern "C" fn rust_paint_spelling_error_states(document: &NodeCell, h
     apply_spelling_errors(host, viewport, errors.into());
 }
 
-/// Hands the render state of `document` the boxes its custom highlights highlight. The highlights come in stacking
-/// order, each named by the raw identity of an AK::Utf16String in `highlight_names`, and each of `ranges` is a
-/// paintable range of the highlight `range_highlights` gives at the same index. A highlight that covers nothing takes
-/// no layer. Runs no script.
-///
-/// # Safety
-///
-/// `host` must be the host of the live document `document`, the ranges must be live, the names must stay alive for the
-/// call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_paint_custom_highlight_states(
-    document: &NodeCell,
+/// Hands the render state of `document`, whose host is `host`, the boxes its custom highlights highlight. A highlight
+/// that covers nothing takes no layer. Runs no script.
+pub(super) fn paint_custom_highlights(
+    main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
+    document: NodeRef,
     read: &BegunRead,
-    highlight_names: ak::Span<'_, usize>,
-    ranges: ak::Span<'_, super::range::AbstractRangeRef>,
-    range_highlights: ak::Span<'_, u32>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    let mut reads = HighlightReads {
-        main_thread: &mut main_thread,
-        host,
-        document,
-        identities: host.row_identities(read),
-    };
-    let ranges = ranges.as_slice();
-    let range_highlights = range_highlights.as_slice();
+    let mut reads = HighlightReads::new(main_thread, host, document, read);
     let mut layers = Vec::new();
     let mut text_entries = Vec::new();
     let mut replaced_entries = Vec::new();
-    let mut next_range = 0;
-    for (highlight, &name) in highlight_names.as_slice().iter().enumerate() {
+    for_each_custom_highlight(document, |highlight| {
         let layer = layers.len() as u32;
         let mut covers_something = false;
-        while next_range < ranges.len() && range_highlights[next_range] as usize == highlight {
-            let range = ranges[next_range].cell();
-            next_range += 1;
+        for range in highlight.ranges {
+            let range = range.cell();
+            if !range_is_paintable(reads.main_thread, document, range) {
+                continue;
+            }
             let (start, end) = boundary_points(reads.main_thread, range);
             for_each_node_in_highlight_range(
                 &mut reads,
@@ -425,15 +385,13 @@ pub unsafe extern "C" fn rust_paint_custom_highlight_states(
             );
         }
         if covers_something {
-            // SAFETY: The caller keeps the name alive for the call, and lends it without a reference of its own.
-            let name = unsafe { ak::Utf16String::from_raw_borrowed(name) };
-            let name = ak::Utf16FlyString::from_utf16_string(&name);
+            let name = ak::Utf16FlyString::from_utf16_string(highlight.name);
             // SAFETY: The fly string is alive for the call.
             layers.push(unsafe { intern(host, name.raw_identity()) });
         }
-    }
+    });
     if text_entries.is_empty() && replaced_entries.is_empty() {
-        render_state_clear_custom_highlights(host);
+        clear_custom_highlights(host);
         return;
     }
     let viewport = reads.viewport_row();
@@ -446,32 +404,26 @@ pub unsafe extern "C" fn rust_paint_custom_highlight_states(
     );
 }
 
-/// What a recording of `document` paints of its focused text control's selection, of its focused area element and of
-/// its text fragment directives, which it reads off the document rather than the boxes.
+/// The unique ID of `document`, and what a recording of it paints of its focused text control's selection, of its focused
+/// area element and of its text fragment directives, which it reads off the document rather than the boxes.
 pub(crate) struct DocumentRecordingFacts {
+    pub document_id: i64,
     pub focused_text_control: Option<FocusedTextControlSelection>,
     pub focused_area_outline: Option<FocusedAreaOutline>,
     pub text_fragment_indications: Box<[FfiTextFragmentIndicationRange]>,
 }
 
-/// The facts a recording of `document` reads off it, where `text_fragment_ranges` are the ranges of its text fragment
-/// directives. Runs no script.
+/// The facts a recording of `document` reads off it. Runs no script.
 pub(crate) fn document_recording_facts(
     main_thread: &mut MainThread<'_>,
     document: &NodeCell,
     host: &DocumentHost,
     read: &BegunRead,
-    text_fragment_ranges: &[super::range::RangeRef],
 ) -> DocumentRecordingFacts {
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, main_thread) };
+    let document = NodeRef::from_cell(document, main_thread);
+    let document_id = crate::dom::node_directory::unique_id(main_thread, document);
     let focused_area = focused_area(document);
-    let reads = HighlightReads {
-        main_thread,
-        host,
-        document,
-        identities: host.row_identities(read),
-    };
+    let reads = HighlightReads::new(main_thread, host, document, read);
     let focused_text_control = focused_area.filter(is_text_control).and_then(|text_control| {
         let text_node = text_node(&text_control)?;
         let core = text_control_core(&text_control);
@@ -513,7 +465,7 @@ pub(crate) fn document_recording_facts(
             })
         });
     let mut text_fragment_indications = Vec::new();
-    if !text_fragment_ranges.is_empty() {
+    if has_text_fragment_ranges(document) {
         for_each_shadow_including_inclusive_descendant(document, &mut |node| {
             if !is_text(node) {
                 return;
@@ -528,20 +480,21 @@ pub(crate) fn document_recording_facts(
             };
             let main_thread = &*reads.main_thread;
             let text = node.read(main_thread);
-            for range in text_fragment_ranges {
-                let (start, end) = range_boundary_points(main_thread, range.cell());
+            for_each_text_fragment_range(document, |range| {
+                let (start, end) = range_boundary_points(main_thread, range);
                 if !boundary_points_intersect_node(start, end, text) {
-                    continue;
+                    return;
                 }
                 let start = if start.0 == text { start.1 as usize } else { 0 };
                 let end = if end.0 == text { end.1 as usize } else { text.length() };
                 if start < end {
                     text_fragment_indications.push(FfiTextFragmentIndicationRange { text_node, start, end });
                 }
-            }
+            });
         });
     }
     DocumentRecordingFacts {
+        document_id,
         focused_text_control,
         focused_area_outline,
         text_fragment_indications: text_fragment_indications.into(),

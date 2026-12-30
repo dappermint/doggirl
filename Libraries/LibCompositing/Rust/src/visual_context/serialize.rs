@@ -169,7 +169,7 @@ impl VisualContextTree {
                         return false;
                     }
                 }
-                // resolve_sticky_offsets() reads the referenced nodes by kind, so a hostile tree must not
+                // sticky_offset() reads the referenced nodes by kind, so a hostile tree must not
                 // get past this point with references of the wrong kind.
                 SpatialData::Sticky(sticky) => {
                     let scroller_is_valid = sticky.scroller == VISUAL_VIEWPORT_NODE_INDEX
@@ -341,12 +341,7 @@ mod tests {
         TransformData {
             matrix,
             origin: FloatPoint { x: 1.0, y: 2.0 },
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
+            ..Default::default()
         }
     }
 
@@ -640,6 +635,7 @@ mod tests {
             scroll_node_index: viewport,
             parent_scroll_node_index: VISUAL_VIEWPORT_NODE_INDEX,
             scrollport_rect: IntRect::new(0, 0, 800, 600),
+            page_step: FloatPoint { x: 760.0, y: 460.0 },
             min_scroll_offset: FloatPoint { x: -12.5, y: 0.0 },
             max_scroll_offset: FloatPoint { x: 42.25, y: 1200.0 },
             scroll_node_kind: CompositorScrollNodeKind::Viewport,
@@ -837,14 +833,16 @@ mod tests {
         rejected(|tree| std::sync::Arc::make_mut(&mut tree.compositor_scroll_table.snap_areas)[0].align_x = 4);
         rejected(|tree| std::sync::Arc::make_mut(&mut tree.compositor_scroll_table.snap_areas)[0].align_y = 4);
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            for coordinate in 0..4 {
+            for coordinate in 0..6 {
                 let mut tree = tree_with_compositor_scroll_table();
                 let node = &mut node_records(&mut tree)[0];
                 match coordinate {
                     0 => node.min_scroll_offset.x = value,
                     1 => node.min_scroll_offset.y = value,
                     2 => node.max_scroll_offset.x = value,
-                    _ => node.max_scroll_offset.y = value,
+                    3 => node.max_scroll_offset.y = value,
+                    4 => node.page_step.x = value,
+                    _ => node.page_step.y = value,
                 }
                 assert!(VisualContextTree::from_bytes(&tree.to_bytes()).is_err());
             }
@@ -876,8 +874,8 @@ mod tests {
             invalid[offset..offset + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
             assert!(VisualContextTree::from_bytes(&invalid).is_err());
         }
-        for offset in std::iter::once(nodes_start + 48)
-            .chain((nodes_start + 50)..(nodes_start + 57))
+        for offset in std::iter::once(nodes_start + 56)
+            .chain((nodes_start + 58)..(nodes_start + 65))
             .chain((container_start + 36)..(container_start + 40))
             .chain((area_start + 25)..(area_start + 28))
         {

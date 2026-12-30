@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import groupby
+
 from orca import focus_manager
+from orca.ax_hypertext import AXHypertext
 from orca.ax_object import AXObject
+from orca.ax_text import AXText
 from orca.ax_utilities import AXUtilities
 from orca.scripts import web
 
@@ -93,15 +98,14 @@ def _install_scroll_patch():
 
     try:
         from orca.ax_event_synthesizer import AXEventSynthesizer
-        from orca.ax_text import AXText
 
         _orig_scroll_to_center = AXEventSynthesizer.scroll_to_center
 
         @staticmethod
-        def _patched_scroll_to_center(obj, start_offset=None, end_offset=None):
+        def _patched_scroll_to_center(obj, start_offset=None, end_offset=None, *args, **kwargs):
+            result = _orig_scroll_to_center(obj, start_offset, end_offset, *args, **kwargs)
             if not _ladybird_is_active():
-                return _orig_scroll_to_center(obj, start_offset, end_offset)
-            _orig_scroll_to_center(obj, start_offset, end_offset)
+                return result
             try:
                 length = AXText.get_character_count(obj)
                 if length:
@@ -109,9 +113,10 @@ def _install_scroll_patch():
                         start_offset = 0
                     if end_offset is None:
                         end_offset = length - 1
-                    AXText.scroll_substring_to_location(obj, 0, start_offset, end_offset)
+                    AXText.scroll_substring_to_location(obj, 0, start_offset=start_offset, end_offset=end_offset)
             except Exception:
                 pass
+            return result
 
         AXEventSynthesizer.scroll_to_center = _patched_scroll_to_center
     except Exception:
@@ -132,34 +137,32 @@ def _install_sayall_patch():
     _sayall_patched = True
 
     try:
-        from orca import focus_manager
+        from orca import command_manager
         from orca import say_all_presenter
 
         presenter = say_all_presenter.get_presenter()
         _orig_say_all = presenter.say_all
 
-        def _patched_say_all(script, event=None, notify_user=True, obj=None, offset=None):
-            if not _ladybird_is_active():
-                return _orig_say_all(script, event, notify_user, obj, offset)
-            if obj is None and hasattr(script, "utilities"):
-                candidate = focus_manager.get_manager().get_locus_of_focus()
+        def _patched_say_all(script, event=None, notify_user=True, obj=None, offset=None, **kwargs):
+            if obj is None and _ladybird_is_active():
+                manager = focus_manager.get_manager()
+                candidate = manager.get_locus_of_focus()
                 if candidate is None or not script.utilities.in_document_content(candidate):
                     doc = script.utilities.active_document()
-                    if doc is not None:
-                        first = (
-                            script.utilities._find_first_content_child(doc)
-                            if hasattr(script.utilities, "_find_first_content_child")
-                            else None
-                        )
-                        if first is not None:
+                    first = script.utilities._find_first_content_child(doc)
+                    if first is not None:
+                        if hasattr(manager, "set_caret_position"):
+                            manager.set_caret_position(script, first, 0, root=doc)
+                        else:
                             script.utilities.set_caret_context(first, 0, doc)
-                            obj = first
-                            offset = 0
-            return _orig_say_all(script, event, notify_user, obj, offset)
+                        obj = first
+                        offset = 0
+            return _orig_say_all(script, event, notify_user=notify_user, obj=obj, offset=offset, **kwargs)
 
         presenter.say_all = _patched_say_all
-        if hasattr(presenter, "_handlers") and "sayAllHandler" in presenter._handlers:
-            presenter._handlers["sayAllHandler"].function = _patched_say_all
+        command = command_manager.get_manager().get_command("sayAllHandler")
+        if command and hasattr(command, "set_function") and command.get_function() == _orig_say_all:
+            command.set_function(_patched_say_all)
     except Exception:
         pass
 
@@ -176,12 +179,51 @@ def _install_collection_fallback_patch():
     try:
         from orca.ax_utilities_collection import AXUtilitiesCollection
 
+        def _wrap_role_search(name):
+            search = getattr(AXUtilities, name, None)
+            if not hasattr(search, "__wrapped__") or search.__wrapped__ is not getattr(AXUtilitiesCollection, name):
+                return
+
+            @staticmethod
+            def _search(root, *args, **kwargs):
+                if _ladybird_is_active() and not AXObject.supports_collection(root):
+                    return getattr(AXUtilitiesCollection, name)(root, *args, **kwargs)
+                return search(root, *args, **kwargs)
+
+            setattr(AXUtilities, name, _search)
+
+        for name in (
+            "find_all_with_role",
+            "find_all_with_role_and_all_states",
+            "find_all_annotations",
+            "find_all_block_quotes",
+            "find_all_buttons",
+            "find_all_check_boxes",
+            "find_all_combo_boxes",
+            "find_all_form_fields",
+            "find_all_headings",
+            "find_all_images_and_image_maps",
+            "find_all_internal_frames",
+            "find_all_landmarks",
+            "find_all_links",
+            "find_all_list_items",
+            "find_all_lists",
+            "find_all_math",
+            "find_all_paragraphs",
+            "find_all_radio_buttons",
+            "find_all_separators",
+            "find_all_visited_links",
+        ):
+            _wrap_role_search(name)
+
         _original_find_all_with_role = AXUtilitiesCollection.find_all_with_role
 
         @staticmethod
         def _patched_find_all_with_role(root, role_list, pred=None):
             if not _ladybird_is_active():
                 return _original_find_all_with_role(root, role_list, pred)
+            if not AXObject.supports_collection(root):
+                return _tree_search_by_role(root, role_list, pred)
             try:
                 results = _original_find_all_with_role(root, role_list, pred)
                 if results:
@@ -198,6 +240,8 @@ def _install_collection_fallback_patch():
         def _patched_find_all_with_role_and_all_states(root, role_list, state_list, pred=None):
             if not _ladybird_is_active():
                 return _original_find_all_with_role_and_all_states(root, role_list, state_list, pred)
+            if not AXObject.supports_collection(root):
+                return _tree_search_by_role_and_states(root, role_list, state_list, pred)
             try:
                 results = _original_find_all_with_role_and_all_states(root, role_list, state_list, pred)
                 if results:
@@ -215,12 +259,6 @@ def _install_flat_review_dedup_patch():
     """Monkey-patch AXUtilities._get_on_screen_objects to hide descendant objects whose text is already fully included
     in an ancestor's flattened text.
 
-    Context: a list item like <li>See <a>here</a> for details</li> exposes to AT-SPI2 a listitem with text "See here for
-    details" (flattened via build_hypertext) *and* a link child with text "here". Orca's flat review creates a Zone per
-    on-screen object – so, without this patch, the user hears "See here for details" from the listitem zone, and then
-    *also* "here" *again*, from the link zone — duplicated. So, this patch filters the descendant zone when its full
-    text is a substring of an ancestor's text that is also in the object list.
-
     This fix is only needed for flat review – and only affects flat review. Collection-based structural nav and the DOM
     focus chain don't go through _get_on_screen_objects — so they're unaffected by this."""
 
@@ -235,17 +273,14 @@ def _install_flat_review_dedup_patch():
         gi.require_version("Atspi", "2.0")
         from gi.repository import Atspi
         from orca.ax_object import AXObject
-        from orca.ax_text import AXText
         from orca.ax_utilities import AXUtilities
 
         _orig = AXUtilities._get_on_screen_objects
 
         @staticmethod
-        def _patched_get_on_screen_objects(root, cancellation_event, bounding_box=None):
-            if not _ladybird_is_active():
-                return _orig(root, cancellation_event, bounding_box)
-            objects = _orig(root, cancellation_event, bounding_box)
-            if not objects:
+        def _patched_get_on_screen_objects(root, *args, **kwargs):
+            objects = _orig(root, *args, **kwargs)
+            if not objects or not _ladybird_is_active():
                 return objects
 
             obj_set = set(objects)
@@ -257,17 +292,10 @@ def _install_flat_review_dedup_patch():
                 except Exception:
                     return ""
 
-            # Only dedup against ancestors that flatten descendant text into their own Atspi.Text: the leaf-like
-            # container roles in AccessibilityInterface.cpp (listitem, button, heading, link, etc.). For non-leaf-like
-            # containers (paragraph, section, etc.), build_hypertext emits U+FFFC for embedded objects rather than their
-            # text. Thus, a descendant's text can never be a substring of the ancestor's text, and dedup must not fire —
-            # otherwise links inside paragraphs end up filtered out of flat review on pages whose link text happens to
-            # coincide with surrounding text.
+            # Text beside an embedded object can repeat its label. Only deduplicate roles that inline their children.
             _flattening_roles = {
-                Atspi.Role.LIST_ITEM,
                 Atspi.Role.PUSH_BUTTON,
                 Atspi.Role.TOGGLE_BUTTON,
-                Atspi.Role.HEADING,
                 Atspi.Role.LINK,
                 Atspi.Role.IMAGE,
                 Atspi.Role.MENU_ITEM,
@@ -324,7 +352,6 @@ def _install_flat_review_document_scope_patch():
         from gi.repository import Atspi
         from orca import flat_review
         from orca.ax_component import AXComponent
-        from orca.ax_object import AXObject
         from orca.ax_utilities import AXUtilities
 
         _orig_get_showing_zones = flat_review.Context._get_showing_zones
@@ -334,7 +361,7 @@ def _install_flat_review_document_scope_patch():
                 return None
             if AXUtilities.is_document_web(root):
                 return root
-            return AXObject.find_descendant(root, AXUtilities.is_document_web)
+            return AXUtilities.find_descendant(root, AXUtilities.is_document_web)
 
         def _patched_get_showing_zones(self, root, boundingbox=None):
             if not _ladybird_is_active():
@@ -464,9 +491,7 @@ def _install_hypertext_fallback_patch():
     _hypertext_fallback_patched = True
 
     try:
-        from orca.ax_hypertext import AXHypertext
         from orca.ax_object import AXObject
-        from orca.ax_text import AXText
 
         def _child_fffc_offset(obj):
             """Return the U+FFFC position of obj inside its parent's text, or -1."""
@@ -493,8 +518,6 @@ def _install_hypertext_fallback_patch():
                         return i
                     count += 1
             return -1
-
-        _orig_find_child = AXHypertext.find_child_at_offset
 
         @staticmethod
         def _patched_find_child(obj, offset):
@@ -561,7 +584,20 @@ def _install_hypertext_fallback_patch():
             except Exception:
                 return -1
 
-        AXHypertext.find_child_at_offset = _patched_find_child
+        if hasattr(AXHypertext, "get_child_at_link_index"):
+            _orig_child_at_index = AXHypertext.get_child_at_link_index
+
+            @staticmethod
+            def _patched_child_at_index(obj, index):
+                child = _orig_child_at_index(obj, index)
+                if child is None and _ladybird_is_active() and 0 <= index < AXObject.get_child_count(obj):
+                    return AXObject.get_child(obj, index)
+                return child
+
+            AXHypertext.get_child_at_link_index = _patched_child_at_index
+        else:
+            _orig_find_child = AXHypertext.find_child_at_offset
+            AXHypertext.find_child_at_offset = _patched_find_child
         AXHypertext.get_link_start_offset = _patched_link_start
         AXHypertext.get_link_end_offset = _patched_link_end
         AXHypertext.get_character_offset_in_parent = _patched_char_offset
@@ -573,6 +609,11 @@ class Utilities(web.Utilities):
     def __init__(self, script):
         super().__init__(script)
         self._cached_active_document = None
+        self._sentence_start = None
+        if hasattr(self, "get_caret_policy"):
+            self._caret_policy = self._with_sentence_boundaries(self.get_caret_policy())
+        elif hasattr(self, "caret_policy"):
+            self.caret_policy = self._with_sentence_boundaries(self.caret_policy)
         _install_collection_fallback_patch()
         _install_scroll_patch()
         _install_sayall_patch()
@@ -580,6 +621,75 @@ class Utilities(web.Utilities):
         _install_flat_review_document_scope_patch()
         _install_flat_review_scroll_patch()
         _install_hypertext_fallback_patch()
+
+    def is_text_block_element(self, obj):
+        if AXUtilities.is_section(obj):
+            parent = AXObject.get_parent(obj)
+            if AXUtilities.is_heading(parent) or AXUtilities.is_list_item(parent):
+                return False
+        return super().is_text_block_element(obj)
+
+    def _with_sentence_boundaries(self, policy):
+        def is_sentence_boundary(obj):
+            return self._sentence_start is not None and (AXUtilities.is_heading(obj) or AXUtilities.is_list_item(obj))
+
+        def is_boundary(obj):
+            return is_sentence_boundary(obj) or policy.is_boundary(obj)
+
+        def in_document_content(obj):
+            if is_sentence_boundary(obj) and not AXUtilities.is_ancestor(self._sentence_start, obj, inclusive=True):
+                return False
+            return policy.in_document_content(obj)
+
+        return replace(policy, is_boundary=is_boundary, in_document_content=in_document_content)
+
+    def get_sentence_contents_at_offset(self, obj, offset, use_cache=True):
+        sentence_start = self._sentence_start
+        self._sentence_start = obj
+        try:
+            return super().get_sentence_contents_at_offset(obj, offset, use_cache=use_cache)
+        finally:
+            self._sentence_start = sentence_start
+
+    def _get_line_contents_at_offset(self, obj, offset, layout_mode=None, use_cache=True):
+        line = super()._get_line_contents_at_offset(obj, offset, layout_mode=layout_mode, use_cache=use_cache)
+        if len(line) > 1 and hasattr(self, "_is_block_list_descendant") and self.is_link(obj):
+            for _, run in groupby(line[:], key=lambda entry: self._is_block_list_descendant(entry[0])):
+                run = list(run)
+                if any(AXUtilities.find_ancestor_inclusive(entry[0], lambda x: x == obj) for entry in run):
+                    line[:] = run
+                    break
+        return line
+
+    def ends_heading_or_list_item(self, obj, offset):
+        if not obj:
+            return False
+        length = AXText.get_character_count(obj) if self.treat_as_text_object(obj) else 1
+        if offset + 1 != length:
+            return False
+        while parent := AXObject.get_parent(obj):
+            if AXUtilities.is_document_web(parent):
+                return False
+            if AXObject.supports_text(parent):
+                if AXHypertext.get_link_end_offset(obj) != AXText.get_character_count(parent):
+                    return False
+            elif AXObject.get_next_sibling(obj):
+                return False
+            if AXUtilities.is_heading(parent) or AXUtilities.is_list_item(parent):
+                return True
+            obj = parent
+        return False
+
+    def find_next_caret_in_order(self, obj=None, offset=-1):
+        if self._sentence_start is not None and self.ends_heading_or_list_item(obj, offset):
+            return None, -1
+        return super().find_next_caret_in_order(obj, offset)
+
+    def find_previous_caret_in_order(self, obj=None, offset=-1):
+        previous = super().find_previous_caret_in_order(obj, offset)
+        if self._sentence_start is not None and self.ends_heading_or_list_item(*previous):
+            return None, -1
+        return previous
 
     def active_document(self):
         """Returns the active document for the currently-visible tab.
@@ -639,13 +749,13 @@ class Utilities(web.Utilities):
             self._cached_active_document = doc
         return doc
 
-    def get_caret_context(self, document=None, get_replicant=False, search_if_needed=True):
+    def get_caret_context(self, document=None, *args, **kwargs):
         """Returns the current caret context.
 
         If there's no existing context in document content, find the document and return its first content element – so
         Say All starts from the web content, rather than from the window title."""
 
-        obj, offset = super().get_caret_context(document, get_replicant, search_if_needed)
+        obj, offset = super().get_caret_context(document, *args, **kwargs)
 
         if obj is not None and self.in_document_content(obj):
             # If the caret context is the document root itself (which has no text), redirect to the first content child.

@@ -10,14 +10,14 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libjs_rust::api::{Gc, MarkedVec, Object, Trace, Utf16View};
-use libweb_rust::dom::cssom_view::{ElementScroll, LayoutMetric, element_scroll};
+use libweb_rust::dom::cssom_view::{self, ElementScroll, LayoutMetric, ScrollLayoutUpdate, element_scroll};
 
 use super::document::CppDocument;
-use super::document_or_shadow_root::{NodeCollection, node_collection};
 pub(crate) use super::document_or_shadow_root::{
-    assigned_slot, children, custom_element_registry, move_before, query_selector, query_selector_all,
+    assigned_slot, children, custom_element_registry, get_elements_by_class_name, get_elements_by_tag_name,
+    get_elements_by_tag_name_ns, invalid_selectors, move_before, query_selector, query_selector_all,
 };
 pub(crate) use super::node::{
     after, after_html, after_html_unsafe, append, before, before_html, before_html_unsafe, child_element_count,
@@ -27,39 +27,40 @@ pub(crate) use super::node::{
 use super::node::{node_of, tree_link};
 use crate::animations::animatable::{self, GetAnimationsOptions, UnrestrictedDoubleOrKeyframeAnimationOptions};
 use crate::animations::animation::AnyAnimation;
-use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, hook_exception, validate_and_extract_exception,
+    DomNode, check_validity, hook_exception, kept_object, validate_and_extract_exception, validity_exception,
 };
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{Interface, Ref, allocate, cell_from_abi, cell_into_abi};
-use crate::bindings::promise::WebIdlPromise;
+use crate::bindings::interface::{Ref, allocate, cell_from_abi, interface_cell, realm_of_node_document};
 use crate::bindings::services::{
     web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
-    web_bindings_node_document, web_bindings_relevant_settings_object_of_node_document,
+    web_bindings_relevant_settings_object_of_node_document,
 };
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css::{
     CheckVisibilityOptions, ScrollBehavior, ScrollIntoViewContainer, ScrollIntoViewOptions, ScrollLogicalPosition,
     ScrollToOptions,
 };
 use crate::css::style_property_map_read_only::StylePropertyMapReadOnly;
-use crate::dom::dom_token_list::DOMTokenList;
+use crate::dom::dom_token_list::{DOMTokenList, reflected_token_list};
 use crate::dom::named_node_map::NamedNodeMap;
 use crate::dom::shadow_root::{ShadowRootMode, SlotAssignmentMode};
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
-use crate::html::custom_element_registry::CustomElementRegistry;
-use crate::html::environments::realm_execution_context_of_raw_settings_object;
+use crate::html::custom_element_registry::{CustomElementRegistry, handle_of_registry};
 use crate::html::html_insertion::{
-    FragmentFastPath, FragmentParserMode, InsertionOptions, create_body_element, filter_and_pre_insert_html,
-    filter_and_set_html, filter_and_set_html_with_fast_path, fragment_parsing_algorithm_steps,
-    fragment_serializing_algorithm_steps, get_trusted_type_compliant_input_for_legacy_sink,
+    FragmentFastPath, FragmentParserMode, InsertionOptions, create_body_element, create_body_element_with_registry_of,
+    filter_and_pre_insert_html, filter_and_set_html, filter_and_set_html_with_fast_path,
+    fragment_parsing_algorithm_steps, fragment_serializing_algorithm_steps,
+    get_trusted_type_compliant_input_for_legacy_sink, get_trusted_type_compliant_input_for_unsafe_sink,
     html_fragment_serialization, insert, is_in_xml_document, target_for_html_insertion,
 };
+use crate::html::navigable_scrolling::scroll_into_view::scroll_element_into_view;
 use crate::html::sanitizer::SetHTMLOptions;
+use crate::page::pointers;
 use crate::trusted_types::require_trusted_types_for_directive::does_sink_require_trusted_types;
 use crate::trusted_types::trusted_html::{TrustedHTML, TrustedHTMLOrDOMString};
 use crate::trusted_types::trusted_html_parser_options::{
@@ -68,18 +69,18 @@ use crate::trusted_types::trusted_html_parser_options::{
 use crate::trusted_types::trusted_script::TrustedScript;
 use crate::trusted_types::trusted_script_url::TrustedScriptURL;
 use crate::trusted_types::trusted_type_policy::{
-    DocumentType, SCRIPT_SINK_GROUP, TrustedType, TrustedTypeOrString, get_trusted_type_compliant_input,
-    get_trusted_types_compliant_attribute_value,
+    SCRIPT_SINK_GROUP, TrustedType, TrustedTypeOrString, get_trusted_types_compliant_attribute_value,
 };
 use crate::trusted_types::trusted_type_policy_factory::HTML_NAMESPACE;
 use libweb_rust::dom::attributes;
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, ElementNamePart, HookException, OnMainThread, SetAnAttributeResult, SetAttributeNsError,
-    TreeLink,
+    self as dom_bindings, ElementNamePart, HookException, KeptObject, OnMainThread, PreInsertValidity,
+    SetAnAttributeResult, SetAttributeNsError, TokenListAttribute, TreeLink,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::{NodeClassId, node_classes};
 use libweb_rust::dom::qualified_name;
+use libweb_rust::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewMode};
 
 /// https://dom.spec.whatwg.org/#concept-element
 #[derive(Clone, Trace)]
@@ -129,6 +130,10 @@ impl CppElement {
         attributes::element_local_name(self.on_main_thread(), self.cell())
     }
 
+    pub(crate) fn namespace_uri(&self) -> Option<Utf16FlyString> {
+        attributes::element_namespace(self.on_main_thread(), self.cell())
+    }
+
     pub(crate) fn get_attribute_ns(
         &self,
         namespace: Option<&Utf16FlyString>,
@@ -139,8 +144,7 @@ impl CppElement {
     }
 
     pub(crate) fn set_attribute_value(&self, name: &Utf16FlyString, value: Utf16String) {
-        // SAFETY: The element is live, and this runs on the main thread.
-        unsafe { attributes::element_set_attribute_value(self.cell(), name, value) };
+        attributes::element_set_attribute_value(self.on_main_thread(), self.cell(), name, value);
     }
 
     /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
@@ -151,14 +155,12 @@ impl CppElement {
         prefix: &Utf16FlyString,
         namespace: &Utf16FlyString,
     ) {
-        // SAFETY: The element is live, and this runs on the main thread.
-        unsafe { attributes::element_set_attribute_value_ns(self.cell(), name, value, prefix, namespace) };
+        attributes::element_set_attribute_value_ns(self.on_main_thread(), self.cell(), name, value, prefix, namespace);
     }
 
     /// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
     pub(crate) fn remove_attribute(&self, name: &Utf16FlyString) {
-        // SAFETY: The element is live, and this runs on the main thread.
-        unsafe { attributes::element_remove_attribute(self.cell(), name) };
+        attributes::element_remove_attribute(self.on_main_thread(), self.cell(), name);
     }
 
     /// Calls `callback` with the qualified name and the value of each attribute in the element's attribute list, in
@@ -175,16 +177,22 @@ impl CppElement {
         unsafe { attributes::element_get_attribute_by_fly_name(self.cell(), name) }
     }
 
-    /// https://dom.spec.whatwg.org/#concept-element-attributes-get-value
-    pub(crate) fn attribute(&self, name: &str) -> Option<Utf16String> {
-        // SAFETY: The element is live, and this runs on the main thread.
-        unsafe { attributes::element_get_attribute(self.cell(), &Utf16String::from_utf8(name)) }
+    /// Whether the shadow-including root of the element is the document.
+    /// https://dom.spec.whatwg.org/#concept-shadow-including-root
+    pub(crate) fn shadow_including_root_is(&self, document: &CppDocument) -> bool {
+        core::ptr::eq(
+            dom_bindings::get_root_node(self.on_main_thread(), self.cell(), true).cell(),
+            document.cell(),
+        )
     }
 
     /// https://dom.spec.whatwg.org/#concept-node-document
     pub(crate) fn document(&self) -> CppDocument {
-        // SAFETY: The element is live, and LibWeb returns its live node document.
-        unsafe { CppDocument::from_raw(web_bindings_node_document(self.0.as_ptr())) }
+        // SAFETY: The element is live, and so is its node document, which the handle keeps alive.
+        unsafe {
+            let document = dom_bindings::node_document(self.on_main_thread(), self.cell());
+            CppDocument::from_raw(core::ptr::from_ref(document.cell()).cast_mut().cast())
+        }
     }
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#relevant-settings-object
@@ -317,7 +325,7 @@ pub(crate) fn remove_attribute_ns(
 #[cold]
 #[inline(never)]
 fn invalid_attribute_name() -> crate::bindings::Exception {
-    dom_exception(
+    Exception::dom(
         "InvalidCharacterError",
         "Attribute name must not be empty or contain invalid characters",
     )
@@ -385,15 +393,7 @@ impl From<TrustedTypeOrDOMString> for TrustedTypeOrString {
 
 /// The relevant global object of the element's node document.
 pub(crate) fn relevant_global_object_of_node_document(this: &DomNode) -> Gc<Object> {
-    // SAFETY: The node is live.
-    let settings_object = unsafe {
-        web_bindings_relevant_settings_object_of_node_document(core::ptr::from_ref(this.cell()).cast_mut().cast())
-    };
-    // SAFETY: LibWeb returns a live settings object.
-    unsafe { realm_execution_context_of_raw_settings_object(settings_object).as_ref() }
-        .realm()
-        .expect("a settings object has a realm")
-        .global_object()
+    realm_of_node_document(this.cell()).global_object()
 }
 
 /// Whether the CSP list of the relevant global object of the element's node document requires Trusted Types for the
@@ -546,8 +546,7 @@ pub(crate) fn get_attribute_node(
         return Ok(None);
     }
     attribute_map(this, cx);
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::get_attribute_node(cx, this.cell(), &qualified_name) }.map(node_of))
+    Ok(dom_bindings::get_attribute_node(cx, this.cell(), &qualified_name).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-getattributenodens
@@ -562,8 +561,7 @@ pub(crate) fn get_attribute_node_ns(
         return Ok(None);
     }
     attribute_map(this, cx);
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::get_attribute_node_ns(cx, this.cell(), namespace.as_ref(), &local_name) }.map(node_of))
+    Ok(dom_bindings::get_attribute_node_ns(cx, this.cell(), namespace.as_ref(), &local_name).map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-setattributenode
@@ -576,10 +574,9 @@ pub(crate) fn set_attribute_node(
     // attribute given attr and this.
     attribute_map(this, cx);
     let mut exception = HookException::new();
-    // SAFETY: The node is wrapped before anything calls into C++.
-    match unsafe { dom_bindings::set_attribute_node(cx, this.cell(), attr.cell(), &mut exception) } {
+    match dom_bindings::set_attribute_node(cx, this.cell(), attr.cell(), &mut exception) {
         Ok(old_attr) => Ok(old_attr.map(node_of)),
-        Err(SetAnAttributeResult::InUseAttribute) => Err(dom_exception(
+        Err(SetAnAttributeResult::InUseAttribute) => Err(Exception::dom(
             "InUseAttributeError",
             "Attribute must not already be in use",
         )),
@@ -604,7 +601,7 @@ pub(crate) fn remove_attribute_node(
     attr: DomNode,
 ) -> WebIdlResult<DomNode> {
     if !dom_bindings::remove_attribute_node(cx, this.cell(), attr.cell()) {
-        return Err(dom_exception("NotFoundError", "Attribute not found"));
+        return Err(Exception::dom("NotFoundError", "Attribute not found"));
     }
     Ok(attr)
 }
@@ -612,8 +609,7 @@ pub(crate) fn remove_attribute_node(
 /// https://dom.spec.whatwg.org/#dom-element-shadowroot
 #[inline(always)]
 pub(crate) fn shadow_root(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::open_shadow_root(cx, this.cell()) }.map(node_of))
+    Ok(dom_bindings::open_shadow_root(cx, this.cell()).map(node_of))
 }
 
 /// The metrics of an element that web_dom_element_metric() reads, which C++ finds from the style.
@@ -624,6 +620,9 @@ enum ElementMetric {
     ClientLeft = 1,
     CurrentCSSZoom = 2,
 }
+
+use crate::page::fullscreen::{self, FullscreenRequester};
+use libweb_rust::dom::fullscreen::FullscreenRequestType;
 
 unsafe extern "C" {
     fn web_dom_element_metric(element: *mut c_void, metric: ElementMetric) -> f64;
@@ -736,99 +735,40 @@ pub(crate) enum BooleanOrScrollIntoViewOptions {
     ScrollIntoViewOptions(ScrollIntoViewOptions),
 }
 
-/// The objects of an element that web_dom_element_object() reads or makes.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum ElementObject {
-    ClassList = 0,
-    Part = 1,
-    ComputedStyleMap = 2,
-}
-
-/// The steps with a pointer ID that web_dom_element_pointer_capture() runs.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum PointerCapture {
-    Set = 0,
-    Release = 1,
-    Has = 2,
-}
-
-unsafe extern "C" {
-    fn web_dom_element_object(element: *mut c_void, which: ElementObject) -> *mut c_void;
-    fn web_dom_element_matches(
-        exception: *mut HookException,
-        element: *mut c_void,
-        selectors: usize,
-        result: *mut bool,
-    ) -> bool;
-    fn web_dom_element_closest(
-        exception: *mut HookException,
-        element: *mut c_void,
-        selectors: usize,
-        result: *mut *mut c_void,
-    ) -> bool;
-    fn web_dom_element_insert_adjacent(
-        exception: *mut HookException,
-        element: *mut c_void,
-        r#where: usize,
-        new_element: *mut c_void,
-        data: usize,
-        result: *mut *mut c_void,
-    ) -> bool;
-    fn web_dom_element_check_visibility(element: *mut c_void, flags: u8) -> bool;
-    fn web_dom_element_scroll_into_view(
-        element: *mut c_void,
-        behavior: u8,
-        block: u8,
-        inline: u8,
-        container: u8,
-        promise: *mut c_void,
-    );
-    fn web_dom_element_attach_shadow(
-        exception: *mut HookException,
-        element: *mut c_void,
-        mode: u8,
-        delegates_focus: bool,
-        slot_assignment: u8,
-        clonable: bool,
-        serializable: bool,
-        has_registry: bool,
-        registry: *mut c_void,
-        result: *mut *mut c_void,
-    ) -> bool;
-    fn web_dom_element_pointer_capture(
-        exception: *mut HookException,
-        element: *mut c_void,
-        which: PointerCapture,
-        pointer_id: i32,
-        result: *mut bool,
-    ) -> bool;
-    fn web_dom_element_request_fullscreen(element: *mut c_void, promise: *mut c_void);
-}
-
-/// The object of the element, which is the cell of an interface implemented in Rust.
-fn element_object<T: Interface>(this: &DomNode, which: ElementObject) -> Ref<T> {
-    // SAFETY: The node is a live element, and LibWeb returns the live cell of the interface that the IDL names.
-    unsafe { cell_from_abi(web_dom_element_object(this.as_ptr(), which)) }
-}
-
 /// https://dom.spec.whatwg.org/#dom-element-classlist
-pub(crate) fn class_list(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
-    Ok(element_object(this, ElementObject::ClassList))
+pub(crate) fn class_list(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
+    Ok(interface_cell(&dom_bindings::class_list(cx, this.cell())).object())
 }
 
 /// https://drafts.csswg.org/css-shadow-1/#dom-element-part
-pub(crate) fn part(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
-    Ok(element_object(this, ElementObject::Part))
+pub(crate) fn part(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
+    // The part attribute’s getter must return a DOMTokenList object whose associated element is the context object and
+    // whose associated attribute’s local name is part.
+    reflected_token_list(this, cx, TokenListAttribute::Part)
 }
 
 /// https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemap
 pub(crate) fn computed_style_map(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
 ) -> WebIdlResult<Ref<StylePropertyMapReadOnly>> {
-    Ok(element_object(this, ElementObject::ComputedStyleMap))
+    // The computedStyleMap() method must, when called on an Element this, perform the following steps:
+
+    // 1. If this’s [[computedStyleMapCache]] internal slot is set to null, set its value to a new
+    //    StylePropertyMapReadOnly object, whose [[declarations]] internal slot are the name and computed value of
+    //    every longhand CSS property supported by the User Agent, every registered custom property, and every
+    //    non-registered custom property which is not set to its initial value on this, in the standard order.
+    //
+    //    The computed values in the [[declarations]] of this object must remain up-to-date, changing as style
+    //    resolution changes the properties on this and how they’re computed.
+    //
+    // NOTE: In practice, since the values are "hidden" behind a .get() method call, UAs can delay computing anything
+    //    until a given property is actually requested.
+    // 2. Return this’s [[computedStyleMapCache]] internal slot.
+    Ok(kept_object(this, cx, KeptObject::ComputedStyleMap, |vm| {
+        // SAFETY: The node is a live element.
+        StylePropertyMapReadOnly::create_computed_style(vm, unsafe { CppCell::from_raw(this.as_ptr()) })
+    }))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect
@@ -870,29 +810,20 @@ pub(crate) fn attach_shadow(
     cx: &BrandedCallContext<'_>,
     init: ShadowRootInit,
 ) -> WebIdlResult<DomNode> {
-    let registry = init.custom_element_registry;
-    let mut exception = HookException::new();
-    let mut shadow_root = core::ptr::null_mut();
-    // SAFETY: The slot holds no exception, the node is a live element, and the registry is lent for the call.
-    let completed = unsafe {
-        web_dom_element_attach_shadow(
-            &raw mut exception,
-            this.as_ptr(),
-            init.mode as u8,
-            init.delegates_focus,
-            init.slot_assignment as u8,
-            init.clonable,
-            init.serializable,
-            registry.is_some(),
-            registry.flatten().map_or(core::ptr::null_mut(), cell_into_abi),
-            &raw mut shadow_root,
-        )
+    let init = dom_bindings::ShadowRootInit {
+        closed: init.mode == ShadowRootMode::Closed,
+        delegates_focus: init.delegates_focus,
+        slot_assignment: init.slot_assignment as u8,
+        clonable: init.clonable,
+        serializable: init.serializable,
+        custom_element_registry: init
+            .custom_element_registry
+            .map(|registry| registry.map(handle_of_registry)),
     };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
+    match dom_bindings::attach_shadow(cx, this.cell(), &init) {
+        Ok(shadow_root) => Ok(node_of(shadow_root)),
+        Err(error) => Err(Exception::dom("NotSupportedError", error.message())),
     }
-    // SAFETY: LibWeb wrote a live shadow root where the call completed normally.
-    Ok(unsafe { DomNode::from_ptr(shadow_root) }.expect("attachShadow() returns a shadow root"))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-closest
@@ -901,102 +832,32 @@ pub(crate) fn closest(
     cx: &BrandedCallContext<'_>,
     selectors: Utf16String,
 ) -> WebIdlResult<Option<DomNode>> {
-    let mut exception = HookException::new();
-    let mut element = core::ptr::null_mut();
-    // SAFETY: The slot holds no exception, the node is a live element, and the selectors are lent for the call.
-    let completed = unsafe {
-        web_dom_element_closest(
-            &raw mut exception,
-            this.as_ptr(),
-            selectors.raw_identity(),
-            &raw mut element,
-        )
-    };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
-    }
-    // SAFETY: LibWeb wrote null or a live element where the call completed normally.
-    Ok(unsafe { DomNode::from_ptr(element) })
+    let element = dom_bindings::closest(cx, this.cell(), &selectors);
+    Ok(element.map_err(invalid_selectors)?.map(node_of))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-matches
 pub(crate) fn matches(this: &DomNode, cx: &BrandedCallContext<'_>, selectors: Utf16String) -> WebIdlResult<bool> {
-    let mut exception = HookException::new();
-    let mut result = false;
-    // SAFETY: The slot holds no exception, the node is a live element, and the selectors are lent for the call.
-    let completed = unsafe {
-        web_dom_element_matches(
-            &raw mut exception,
-            this.as_ptr(),
-            selectors.raw_identity(),
-            &raw mut result,
-        )
-    };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
+    dom_bindings::matches(cx, this.cell(), &selectors).map_err(invalid_selectors)
+}
+
+/// Throws the DOMException that libweb_rust's answer `validity` to running insert adjacent with `where` says to throw.
+#[cold]
+#[inline(never)]
+fn insert_adjacent_exception(validity: PreInsertValidity, r#where: &Utf16String) -> Exception {
+    // -> Otherwise
+    // Throw a "SyntaxError" DOMException.
+    if validity == PreInsertValidity::InvalidAdjacentPosition {
+        return Exception::Dom(
+            "SyntaxError",
+            Utf16String::from_units_concatenation([
+                Utf16StringUnits::Ascii(b"Unknown position '"),
+                r#where.as_units(),
+                Utf16StringUnits::Ascii(b"'. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'"),
+            ]),
+        );
     }
-    Ok(result)
-}
-
-/// https://dom.spec.whatwg.org/#dom-element-getelementsbytagname
-pub(crate) fn get_elements_by_tag_name(
-    this: &DomNode,
-    cx: &BrandedCallContext<'_>,
-    qualified_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::TagName, Some(&qualified_name), None)
-}
-
-/// https://dom.spec.whatwg.org/#dom-element-getelementsbytagnamens
-pub(crate) fn get_elements_by_tag_name_ns(
-    this: &DomNode,
-    cx: &BrandedCallContext<'_>,
-    namespace: Option<Utf16String>,
-    local_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(
-        this,
-        cx,
-        NodeCollection::TagNameNS,
-        namespace.as_ref(),
-        Some(&local_name),
-    )
-}
-
-/// https://dom.spec.whatwg.org/#dom-element-getelementsbyclassname
-pub(crate) fn get_elements_by_class_name(
-    this: &DomNode,
-    cx: &BrandedCallContext<'_>,
-    class_names: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::ClassName, Some(&class_names), None)
-}
-
-fn insert_adjacent(
-    this: &DomNode,
-    cx: &BrandedCallContext<'_>,
-    r#where: &Utf16String,
-    element: Option<DomNode>,
-    data: Option<&Utf16String>,
-) -> WebIdlResult<Option<DomNode>> {
-    let mut exception = HookException::new();
-    let mut result = core::ptr::null_mut();
-    // SAFETY: The slot holds no exception, the nodes are live, and the strings are lent for the call.
-    let completed = unsafe {
-        web_dom_element_insert_adjacent(
-            &raw mut exception,
-            this.as_ptr(),
-            r#where.raw_identity(),
-            element.map_or(core::ptr::null_mut(), |element| element.as_ptr()),
-            data.map_or(0, Utf16String::raw_identity),
-            &raw mut result,
-        )
-    };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
-    }
-    // SAFETY: LibWeb wrote null or a live element where the call completed normally.
-    Ok(unsafe { DomNode::from_ptr(result) })
+    validity_exception(validity)
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-insertadjacentelement
@@ -1006,7 +867,10 @@ pub(crate) fn insert_adjacent_element(
     r#where: Utf16String,
     element: DomNode,
 ) -> WebIdlResult<Option<DomNode>> {
-    insert_adjacent(this, cx, &r#where, Some(element), None)
+    match dom_bindings::insert_adjacent_element(cx, this.cell(), &r#where, element.cell()) {
+        Ok(inserted) => Ok(inserted.then_some(element)),
+        Err(validity) => Err(insert_adjacent_exception(validity, &r#where)),
+    }
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-insertadjacenttext
@@ -1016,23 +880,28 @@ pub(crate) fn insert_adjacent_text(
     r#where: Utf16String,
     data: Utf16String,
 ) -> WebIdlResult<()> {
-    insert_adjacent(this, cx, &r#where, None, Some(&data))?;
-    Ok(())
+    dom_bindings::insert_adjacent_text(cx, this.cell(), &r#where, &data)
+        .map_err(|validity| insert_adjacent_exception(validity, &r#where))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility
 pub(crate) fn check_visibility(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     options: CheckVisibilityOptions,
 ) -> WebIdlResult<bool> {
-    let flags = u8::from(options.check_opacity)
-        | (u8::from(options.check_visibility_css) << 1)
-        | (u8::from(options.content_visibility_auto) << 2)
-        | (u8::from(options.opacity_property) << 3)
-        | (u8::from(options.visibility_property) << 4);
-    // SAFETY: The node is a live element.
-    Ok(unsafe { web_dom_element_check_visibility(this.as_ptr(), flags) })
+    let options = libweb_rust::dom::element_visibility::CheckVisibilityOptions {
+        check_opacity: options.check_opacity,
+        check_visibility_css: options.check_visibility_css,
+        content_visibility_auto: options.content_visibility_auto,
+        opacity_property: options.opacity_property,
+        visibility_property: options.visibility_property,
+    };
+    Ok(libweb_rust::dom::element_visibility::check_visibility(
+        cx,
+        this.cell(),
+        options,
+    ))
 }
 
 fn scroll_with_options(
@@ -1040,15 +909,14 @@ fn scroll_with_options(
     cx: &BrandedCallContext<'_>,
     kind: ElementScroll,
     options: &ScrollToOptions,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
 ) {
     let options = libweb_rust::dom::cssom_view::ScrollToOptions {
         left: options.left,
         top: options.top,
-        behavior: options.parent.behavior as u8,
+        behavior: options.parent.behavior.into(),
     };
-    // SAFETY: The promise is live.
-    unsafe { element_scroll(cx, this.cell(), kind, options, promise.as_ptr().cast()) };
+    element_scroll(cx, this.cell(), kind, options, Some(promise.into()));
 }
 
 fn scroll_with_coordinates(
@@ -1057,7 +925,7 @@ fn scroll_with_coordinates(
     kind: ElementScroll,
     x: f64,
     y: f64,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
 ) {
     // 2. If invoked with two arguments, follow these substeps:
     //     1. Let options be null converted to a ScrollToOptions dictionary. [WEBIDL]
@@ -1069,10 +937,9 @@ fn scroll_with_coordinates(
     let options = libweb_rust::dom::cssom_view::ScrollToOptions {
         left: Some(x),
         top: Some(y),
-        behavior: ScrollBehavior::Auto as u8,
+        behavior: ScrollBehavior::Auto.into(),
     };
-    // SAFETY: The promise is live.
-    unsafe { element_scroll(cx, this.cell(), kind, options, promise.as_ptr().cast()) };
+    element_scroll(cx, this.cell(), kind, options, Some(promise.into()));
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview
@@ -1082,16 +949,23 @@ pub(crate) fn scroll_into_view(
     promise: StoredPromise,
     arg: BooleanOrScrollIntoViewOptions,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
+    // 1. Let behavior be "auto".
+    // 2. Let block be "start".
+    // 3. Let inline be "nearest".
+    // 5. If arg is a ScrollIntoViewOptions dictionary, then:
+    //    1. Set behavior to the behavior dictionary member of options.
+    //    2. Set block to the block dictionary member of options.
+    //    3. Set inline to the inline dictionary member of options.
+    // 6. Otherwise, if arg is false, then set block to "end".
     let (behavior, block, inline, container) = match arg {
         BooleanOrScrollIntoViewOptions::Boolean(align_to_top) => (
             ScrollBehavior::Auto,
-            if align_to_top {
+            Some(if align_to_top {
                 ScrollLogicalPosition::Start
             } else {
                 ScrollLogicalPosition::End
-            },
-            ScrollLogicalPosition::Nearest,
+            }),
+            Some(ScrollLogicalPosition::Nearest),
             ScrollIntoViewContainer::All,
         ),
         BooleanOrScrollIntoViewOptions::ScrollIntoViewOptions(options) => (
@@ -1101,17 +975,37 @@ pub(crate) fn scroll_into_view(
             options.container,
         ),
     };
-    // SAFETY: The node is a live element, and the promise is live.
-    unsafe {
-        web_dom_element_scroll_into_view(
-            this.as_ptr(),
-            behavior as u8,
-            block as u8,
-            inline as u8,
-            container as u8,
-            promise.as_ptr().cast(),
-        );
-    }
+    let alignment = |position| match position {
+        ScrollLogicalPosition::Start => ScrollIntoViewAlignment::Start,
+        ScrollLogicalPosition::Center => ScrollIntoViewAlignment::Center,
+        ScrollLogicalPosition::End => ScrollIntoViewAlignment::End,
+        ScrollLogicalPosition::Nearest => ScrollIntoViewAlignment::Nearest,
+    };
+    // INTEROP: Where the options leave block or inline out, the element's scroll-snap-align in that axis decides it,
+    //          as in other engines, and otherwise block is "start" and inline is "nearest".
+    let (snap_block, snap_inline) = if block.is_none() || inline.is_none() {
+        cssom_view::update_layout_for_scroll(this.on_main_thread(), this.cell(), ScrollLayoutUpdate::ScrollIntoView);
+        cssom_view::scroll_snap_align_positions(this.on_main_thread(), this.cell())
+    } else {
+        (None, None)
+    };
+    let block = block
+        .map(alignment)
+        .or(snap_block)
+        .unwrap_or(ScrollIntoViewAlignment::Start);
+    let inline = inline
+        .map(alignment)
+        .or(snap_inline)
+        .unwrap_or(ScrollIntoViewAlignment::Nearest);
+    scroll_element_into_view(
+        this.cell(),
+        behavior.into(),
+        block,
+        inline,
+        matches!(container, ScrollIntoViewContainer::Nearest),
+        Some(promise),
+        ScrollIntoViewMode::Always,
+    );
     Ok(())
 }
 
@@ -1122,7 +1016,6 @@ pub(crate) fn scroll(
     promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
     scroll_with_options(this, cx, ElementScroll::Scroll, &options, promise);
     Ok(())
 }
@@ -1135,7 +1028,6 @@ pub(crate) fn scroll_coordinates(
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
     scroll_with_coordinates(this, cx, ElementScroll::Scroll, x, y, promise);
     Ok(())
 }
@@ -1147,7 +1039,6 @@ pub(crate) fn scroll_by(
     promise: StoredPromise,
     options: ScrollToOptions,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
     scroll_with_options(this, cx, ElementScroll::ScrollBy, &options, promise);
     Ok(())
 }
@@ -1160,33 +1051,13 @@ pub(crate) fn scroll_by_coordinates(
     x: f64,
     y: f64,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
     scroll_with_coordinates(this, cx, ElementScroll::ScrollBy, x, y, promise);
     Ok(())
 }
 
-fn pointer_capture(
-    this: &DomNode,
-    cx: &BrandedCallContext<'_>,
-    which: PointerCapture,
-    pointer_id: i32,
-) -> WebIdlResult<bool> {
-    let mut exception = HookException::new();
-    let mut result = false;
-    // SAFETY: The slot holds no exception, and the node is a live element.
-    let completed = unsafe {
-        web_dom_element_pointer_capture(&raw mut exception, this.as_ptr(), which, pointer_id, &raw mut result)
-    };
-    if !completed {
-        return Err(hook_exception(cx.vm(), &mut exception));
-    }
-    Ok(result)
-}
-
 /// https://w3c.github.io/pointerevents/#dom-element-setpointercapture
 pub(crate) fn set_pointer_capture(this: &DomNode, cx: &BrandedCallContext<'_>, pointer_id: i32) -> WebIdlResult<()> {
-    pointer_capture(this, cx, PointerCapture::Set, pointer_id)?;
-    Ok(())
+    pointers::set_pointer_capture(cx.vm(), *this, pointer_id)
 }
 
 /// https://w3c.github.io/pointerevents/#dom-element-releasepointercapture
@@ -1195,13 +1066,12 @@ pub(crate) fn release_pointer_capture(
     cx: &BrandedCallContext<'_>,
     pointer_id: i32,
 ) -> WebIdlResult<()> {
-    pointer_capture(this, cx, PointerCapture::Release, pointer_id)?;
-    Ok(())
+    pointers::release_pointer_capture(cx.vm(), *this, pointer_id)
 }
 
 /// https://w3c.github.io/pointerevents/#dom-element-haspointercapture
 pub(crate) fn has_pointer_capture(this: &DomNode, cx: &BrandedCallContext<'_>, pointer_id: i32) -> WebIdlResult<bool> {
-    pointer_capture(this, cx, PointerCapture::Has, pointer_id)
+    Ok(pointers::has_pointer_capture(cx.vm(), *this, pointer_id))
 }
 
 /// https://w3c.github.io/pointerlock/#dom-element-requestpointerlock
@@ -1218,19 +1088,24 @@ pub(crate) fn request_pointer_lock(
 /// https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen
 pub(crate) fn request_fullscreen(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     promise: StoredPromise,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
-    // SAFETY: The node is a live element, and the promise is live.
-    unsafe { web_dom_element_request_fullscreen(this.as_ptr(), promise.as_ptr().cast()) };
+    let request_type = FullscreenRequestType::Standard;
+    fullscreen::request_fullscreen(
+        cx.vm(),
+        *this,
+        Some(promise),
+        FullscreenRequester::Bindings,
+        request_type,
+    );
     Ok(())
 }
 
 /// https://fullscreen.spec.whatwg.org/#dom-element-webkitrequestfullscreen
-pub(crate) fn webkit_request_fullscreen(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-    // SAFETY: The node is a live element.
-    unsafe { web_dom_element_request_fullscreen(this.as_ptr(), core::ptr::null_mut()) };
+pub(crate) fn webkit_request_fullscreen(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    let request_type = FullscreenRequestType::WebKit;
+    fullscreen::request_fullscreen(cx.vm(), *this, None, FullscreenRequester::Bindings, request_type);
     Ok(())
 }
 
@@ -1305,15 +1180,8 @@ pub(crate) fn set_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element setHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Element setHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Element setHTMLUnsafe")?;
 
     // 2. Let target be the target for HTML insertion given this.
     let target = target_for_html_insertion(this, cx);
@@ -1337,15 +1205,8 @@ pub(crate) fn append_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element appendHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Element appendHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Element appendHTMLUnsafe")?;
 
     // 2. Let target be the target for HTML insertion given this.
     let target = target_for_html_insertion(this, cx);
@@ -1370,15 +1231,8 @@ pub(crate) fn prepend_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "Element prependHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "Element prependHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "Element prependHTMLUnsafe")?;
 
     // 2. Let target be the target for HTML insertion given this.
     let target = target_for_html_insertion(this, cx);
@@ -1417,7 +1271,7 @@ pub(crate) fn set_inner_html(
 }
 
 /// The innerHTML setter steps of Element that follow the get trusted type compliant input algorithm.
-fn set_inner_html_to_compliant_input(
+pub(crate) fn set_inner_html_to_compliant_input(
     this: &DomNode,
     cx: impl OnMainThread,
     compliant_string: &Utf16String,
@@ -1494,8 +1348,7 @@ pub(crate) fn set_outer_html(
 }
 
 fn parent_of(node: &DomNode, cx: impl OnMainThread) -> Option<DomNode> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    unsafe { dom_bindings::tree_link(cx, node.cell(), TreeLink::Parent) }.map(node_of)
+    dom_bindings::tree_link(cx, node.cell(), TreeLink::Parent).map(node_of)
 }
 
 fn node_is_a(node: &DomNode, cx: impl OnMainThread, class: NodeClassId) -> bool {
@@ -1518,7 +1371,7 @@ fn set_outer_html_to_compliant_input(
 
     // 4. If parent is a Document, throw a "NoModificationAllowedError" DOMException.
     if node_is_a(&parent, cx, NodeClassId::Document) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "NoModificationAllowedError",
             "Cannot set outer HTML on document",
         ));
@@ -1527,7 +1380,7 @@ fn set_outer_html_to_compliant_input(
     // 5. If parent is a DocumentFragment, set parent to the result of creating an element given this's node document,
     //    "body", and the HTML namespace.
     if node_is_a(&parent, cx, NodeClassId::DocumentFragment) {
-        parent = create_body_element(this)?;
+        parent = create_body_element(this);
     }
 
     // 6. Let fragment be the result of invoking the fragment parsing algorithm steps given parent, compliantString,
@@ -1588,7 +1441,7 @@ pub(crate) fn insert_adjacent_html(
     } else {
         // -> Otherwise
         //    Throw a "SyntaxError" DOMException.
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "SyntaxError",
             "insertAdjacentHTML: invalid position argument",
         ));
@@ -1604,7 +1457,7 @@ pub(crate) fn insert_adjacent_html(
             match context {
                 Some(context) if !node_is_a(&context, cx, NodeClassId::Document) => context,
                 _ => {
-                    return Err(dom_exception(
+                    return Err(Exception::dom(
                         "NoModificationAllowedError",
                         "insertAdjacentHTML: context is null or a Document",
                     ));
@@ -1624,7 +1477,11 @@ pub(crate) fn insert_adjacent_html(
     //    then set context to the result of creating an element given this's node document, "body", and the HTML
     //    namespace.
     if !node_is_a(&context, cx, NodeClassId::Element) || is_html_element_of_html_document(&context, cx) {
-        context = create_body_element(this)?;
+        // AD-HOC: The new body element takes the custom element registry of a shadow root it stands in for, so that
+        //         the fragment's elements use the registry of the tree they are inserted into. This matches other
+        //         engines.
+        let registry_node = node_is_a(&context, cx, NodeClassId::ShadowRoot).then_some(context);
+        context = create_body_element_with_registry_of(this, registry_node.as_ref());
     }
 
     // 5. Let fragment be the result of invoking the fragment parsing algorithm steps given context, compliantString,
@@ -1639,8 +1496,7 @@ pub(crate) fn insert_adjacent_html(
     )?;
 
     // 6. Use the first matching item from this list:
-    // SAFETY: The node is wrapped before anything calls into C++.
-    let tree_link = |link| unsafe { dom_bindings::tree_link(cx, this.cell(), link) }.map(node_of);
+    let tree_link = |link| dom_bindings::tree_link(cx, this.cell(), link).map(node_of);
     match position {
         // -> If position is an ASCII case-insensitive match for the string "beforebegin"
         //    Insert fragment into this's parent before this.
@@ -1670,7 +1526,7 @@ pub(crate) fn insert_adjacent_html(
 
 /// Whether the element's node document is an HTML document, its local name is "html", and its namespace is the HTML
 /// namespace.
-fn is_html_element_of_html_document(element: &DomNode, cx: impl OnMainThread) -> bool {
+pub(crate) fn is_html_element_of_html_document(element: &DomNode, cx: impl OnMainThread) -> bool {
     let (local_name, namespace) = (
         dom_bindings::element_name_part(cx, element.cell(), ElementNamePart::LocalName)
             .expect("an element has a local name"),
@@ -1679,20 +1535,6 @@ fn is_html_element_of_html_document(element: &DomNode, cx: impl OnMainThread) ->
     !is_in_xml_document(element)
         && Utf16View::of_fly_string(&local_name) == "html"
         && namespace.is_some_and(|namespace| Utf16View::of_fly_string(&namespace) == HTML_NAMESPACE)
-}
-
-/// Sets the innerHTML of the element for C++, which has no Trusted Types step: false if the steps threw.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_dom_element_set_inner_html(element: &NodeCell, html: usize) -> bool {
-    // SAFETY: C++ gives its reference to the string.
-    let html = unsafe { Utf16String::from_raw_owned(html) };
-    // SAFETY: Guaranteed by the caller.
-    let cx = unsafe { OnMainThreadByContract::new() };
-    set_inner_html_to_compliant_input(&node_of(element), cx, &html, None).is_ok()
 }
 
 /// Sets the outerHTML of the element for C++, which has no Trusted Types step: false if the steps threw.

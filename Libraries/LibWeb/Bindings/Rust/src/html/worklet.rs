@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Vm, utf16_formatted};
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, RecordedCell, Trace, Vm, utf16_formatted,
+};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::CppCell;
@@ -27,7 +27,7 @@ use crate::web_audio::audio_worklet::AudioWorklet;
 #[derive(Trace)]
 pub(crate) struct Worklet {
     realm: Gc<Realm>,
-    this: Cell<Option<AnyWorklet>>,
+    this: RecordedCell<Option<AnyWorklet>>,
 }
 
 impl Wrappable for Worklet {}
@@ -61,7 +61,7 @@ impl Worklet {
     pub(crate) fn new(realm: Gc<Realm>) -> Self {
         Self {
             realm,
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
         }
     }
 
@@ -90,10 +90,10 @@ impl Worklet {
         let module_url = module_url.as_utf16_string();
         let Some(module_url_record) = outside_settings.encoding_parse_url(module_url) else {
             // 3. If moduleURLRecord is failure, then return a promise rejected with a "SyntaxError" DOMException.
-            return Err(Exception::syntax_error(utf16_formatted(
-                "addModule: '{}' is not a valid URL",
-                &[module_url],
-            )));
+            return Err(Exception::Dom(
+                "SyntaxError",
+                utf16_formatted("addModule: '{}' is not a valid URL", &[module_url]),
+            ));
         };
 
         // 4. Let promise be a new promise.
@@ -167,10 +167,7 @@ impl AddModule {
                 //         2. Reject promise with an "AbortError" DOMException.
                 promise.reject_with_exception(
                     vm,
-                    Exception::Dom(
-                        "AbortError",
-                        ak::Utf16String::from_ascii(b"Failed to fetch worklet module script"),
-                    ),
+                    Exception::dom("AbortError", "Failed to fetch worklet module script"),
                 );
 
                 // 2. Abort these steps.

@@ -7,36 +7,42 @@
 //! Snapshots of executables for compile jobs, captured on the main thread straight from the runtime's structures.
 //! A snapshot refers to cells only by address; the cells it captured are kept alive by whoever owns the job.
 
+use crate::bytecode::executable_data::{ExecutableData, SHARED_CALL_FLAGS_MASK};
 use core::num::NonZeroU64;
 use libjs_abi::Builtin;
-use std::sync::{Arc, OnceLock, PoisonError};
+use libjs_abi::host_member::HostMember;
+use std::sync::{Arc, PoisonError};
 
-use libjs_jit::bytecode::{EnvironmentCoordinate, ExceptionHandler, FrameLayout, OpCode};
+use libjs_jit::bytecode::{EnvironmentCoordinate, ExceptionHandler, FrameLayout, InliningCost, OpCode};
 use libjs_jit::code::ExitKind;
+use libjs_jit::snapshot::FinalBindingSnapshot;
 use libjs_jit::snapshot::{
     AccessorFunctionSnapshot, BytecodeSlice, CallFeedbackSnapshot, CellId, ClosureTemplateSnapshot, CompileOptions,
-    ConstructTarget, DerivedInstanceFields, DirectCallTarget, EnvironmentTemplateSnapshot, ExecutableSnapshot,
-    FeedbackSnapshot, ForwardedCallSnapshot, Forwarding, FunctionFrameFields, GlobalCacheSnapshot, GlobalValueSnapshot,
-    GlobalsSnapshot, ImportSnapshot, InlinedFunctionSnapshot, InliningLimits, Intrinsic, KeyedFeedbackSnapshot,
-    LexicalEnvironmentTemplateSnapshot, List, ModuleBindingSnapshot, NamespaceExportSnapshot, NativeCallTarget,
-    ObjectShapeCacheSnapshot, OrdinaryHasInstanceSnapshot, PrimitiveMethodSnapshot, PrimitiveReceiver,
-    PropertyCacheEntrySnapshot, PropertyCacheEntryType, PropertyCacheKind, PropertyCacheSnapshot, ShapeSnapshot,
-    Snapshot, SnapshotWriter, StressOptions, SuperBaseSnapshot, SuperConstructTarget, TypedArraySnapshot,
+    ConstructTarget, DirectCallTarget, EnvironmentTemplateSnapshot, ExecutableSnapshot, FeedbackSnapshot,
+    FieldDefinitionSnapshot, FieldInitializersSnapshot, ForwardedCallSnapshot, Forwarding, FunctionFrameFields,
+    GlobalCacheSnapshot, GlobalValueSnapshot, GlobalsSnapshot, ImportSnapshot, InlinedFunctionSnapshot, InliningLimits,
+    Intrinsic, KeyedFeedbackSnapshot, LexicalEnvironmentTemplateSnapshot, List, ModuleBindingSnapshot,
+    NamespaceExportSnapshot, NativeCallTarget, OrdinaryHasInstanceSnapshot, PrimitiveMethodSnapshot, PrimitiveReceiver,
+    PrivateMethodSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType, PropertyCacheKind,
+    PropertyCacheSnapshot, ProxyGetSnapshot, Row, ShapeSnapshot, Snapshot, SnapshotWriter, StressOptions,
+    SuperBaseSnapshot, SuperConstructTarget, TypedArraySnapshot,
 };
 
 use super::allocation::{
     SampleSlots, allocation_infos, closure_template_snapshots, closure_templates, function_environment_template,
     lexical_environment_templates,
 };
-use super::code::{ImportLoads, InlinedFunction, SnapshotExecutable, SnapshotExecutables};
-use super::runtime_info::RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS;
+use super::code::{ImportLoads, InlinedFunction, SnapshotExecutable, SnapshotExecutables, speculated_cache_size};
+use super::helper_calls::{NATIVE_INTRINSICS, builtin_intrinsic, constructor_intrinsic};
 use super::tier_up::CompileTarget;
 use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryData, PropertyLookupCacheTier};
-use crate::bytecode::executable_data::{ExecutableData, SHARED_CALL_FLAGS_MASK};
-use crate::bytecode::feedback::{CallFeedback, CallFeedbackForwarding, call_feedback_flags};
+use crate::bytecode::feedback::{
+    CallFeedbackForwarding, CallSite, ExecutableFeedback, call_feedback_flags, keyed_feedback_bits,
+};
 use crate::bytecode::instruction::instruction_length_from_bytes;
 use crate::bytecode::{instruction_at, op};
-use crate::gc::class::Extends;
+use crate::fast_hash::HashMap;
+use crate::gc::class::{Extends, GcCell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
@@ -48,41 +54,30 @@ use crate::layout::function_object::{
 };
 use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, TypedArrayBase};
 use crate::layout::property_lookup_cache::{GlobalVariableCache, PropertyLookupCache, PropertyLookupCacheEntryType};
+use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 use crate::layout::value::Value;
-use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::array_constructor::{self, ArrayConstructor};
-use crate::runtime::array_prototype;
-use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldInitializer};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
-use crate::runtime::function_prototype::{self, FunctionPrototype};
-use crate::runtime::map_prototype;
-use crate::runtime::math_object;
+use crate::runtime::function_prototype::FunctionPrototype;
 use crate::runtime::module_environment::ExportTarget;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::number_constructor::NumberConstructor;
-use crate::runtime::object_constructor::{self, ObjectConstructor};
-use crate::runtime::object_prototype;
-use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::object::{MAX_PLAIN_OBJECT_INLINE_CAPACITY, attributes_for};
+use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
-use crate::runtime::reflect_object;
-use crate::runtime::regexp_prototype;
-use crate::runtime::set_prototype;
+use crate::runtime::reflect_object::ReflectObject;
 use crate::runtime::shape::{Shape, ShapeKey};
 use crate::runtime::shared_function_instance_data::ClosureCount;
 use crate::runtime::shared_function_instance_data::ConstructorKind;
 use crate::runtime::shared_function_instance_data::FunctionKind;
 use crate::runtime::shared_function_instance_data::ThisMode;
 use crate::runtime::source_text_module::SourceTextModule;
-use crate::runtime::string_constructor::StringConstructor;
-use crate::runtime::string_prototype;
-use crate::runtime::typed_array_prototype;
-use crate::runtime::weak_map_prototype;
-use crate::runtime::weak_set_prototype;
+use crate::runtime::typed_array::typed_array_constructor_kind;
+use crate::runtime::value::{inherits_has_instance_from, own_prototype_data_property};
 
 /// Candidates with at most this many bytecode instructions are always inlined, without counting against the inlining
 /// budget.
@@ -109,32 +104,24 @@ pub struct CapturedSnapshot<'d> {
 pub(crate) struct SnapshotScratch {
     environment_templates: Vec<EnvironmentTemplateSnapshot>,
     bound_arguments: Vec<u64>,
-    super_constructors: Vec<(u32, SuperConstructTarget)>,
-    literal_instance_fields: Vec<(u32, LiteralFieldValues)>,
-    derived_instance_fields: Vec<(u32, DerivedInstanceFields)>,
     property_cache_ranges: Vec<(u32, u32)>,
     shared_call_flags: Vec<u8>,
     shared_call_value: Vec<u16>,
     shared_max_cache_sizes: Vec<u8>,
     shared_exit_sites: Vec<(u32, ExitKind)>,
     shared_shape_exit_sizes: Vec<(u32, u8)>,
-    changed_captured_bindings: Vec<EnvironmentCoordinate>,
 }
 
 impl SnapshotScratch {
     pub(crate) fn clear(&mut self) {
         self.environment_templates.clear();
         self.bound_arguments.clear();
-        self.super_constructors.clear();
-        self.literal_instance_fields.clear();
-        self.derived_instance_fields.clear();
         self.property_cache_ranges.clear();
         self.shared_call_flags.clear();
         self.shared_call_value.clear();
         self.shared_max_cache_sizes.clear();
         self.shared_exit_sites.clear();
         self.shared_shape_exit_sizes.clear();
-        self.changed_captured_bindings.clear();
     }
 
     #[inline]
@@ -158,24 +145,19 @@ struct SnapshotBuilder<'vm> {
     defer_gc: &'vm DeferGc<'vm>,
     /// The snapshot that is being captured.
     snapshot: SnapshotWriter<'vm>,
-    /// Strong handles to every `ExecutableData` whose bytecode is borrowed zero-copy by `snapshot`.
     bytecode_owners: Vec<Arc<ExecutableData>>,
+    property_cache_sizes: Vec<u8>,
+    scratch: &'vm mut SnapshotScratch,
+    use_shared_learning: bool,
     cells: Vec<Gc<CellHeader>>,
     entries: Vec<Entry>,
-    indices: Vec<(InlinedFunction, u32)>,
-    /// Flat buffer accumulating speculated property lookup cache sizes across every entry in `entries`.
-    property_cache_sizes: Vec<u8>,
-    /// Reusable non-GC scratch vectors owned by `JitState`.
-    scratch: &'vm mut SnapshotScratch,
-    /// The realm of the compiled executable and its inlined callees, along with its pre-noted prototype/shape cells.
-    compiled_realm: Gc<Realm>,
-    realm_new_object_shape: ShapeSnapshot,
-    realm_string_prototype: CellId,
-    realm_number_prototype: CellId,
-    realm_boolean_prototype: CellId,
-    realm_primitive_prototype_shapes: [Gc<Shape>; 3],
-    /// The function the compiled executable runs, or `None` for the top-level code of a script or of a module.
+    indices: HashMap<InlinedFunction, u32>,
+    /// What the compiled executable runs.
     target: CompileTarget,
+    /// See `Executable::may_rely_on_stable_shapes()`.
+    may_rely_on_stable_shapes: bool,
+    /// See `Executable::may_rely_on_unassigned_bindings()`.
+    may_rely_on_unassigned_bindings: bool,
     /// The words the compiled executable's frames start with (see `FunctionFrameFields`).
     compiled_function_fields: FunctionFrameFields,
     /// The closure templates of the compiled executable.
@@ -188,9 +170,13 @@ struct SnapshotBuilder<'vm> {
     lexical_environment_templates: List<Option<LexicalEnvironmentTemplateSnapshot>>,
     /// For the constructors among the inlining candidates, by index: the shape of the `this` value their inlined
     /// constructs create, whose entries their megamorphic caches describe.
-    construct_this_shapes: Vec<(u32, Gc<Shape>)>,
-    /// Whether this snapshot merges non-GC feedback, megamorphic hints, and exit sites from `ExecutableData`.
-    use_shared_learning: bool,
+    construct_this_shapes: HashMap<u32, Gc<Shape>>,
+    /// For the derived constructors among the inlining candidates, by index: what their super() constructs with in
+    /// inlined constructs of them (see `ExecutableSnapshot::super_constructor`).
+    super_constructors: HashMap<u32, SuperConstructTarget>,
+    /// The kinds of iterators that the GetIterator instructions of the executables in the snapshot got (the
+    /// `keyed_feedback_bits::ITERATOR_KINDS_MASK` bits of their keyed feedback, which no other instruction records).
+    iterator_kinds: u32,
 }
 
 #[inline]
@@ -199,56 +185,51 @@ fn cell_slice_as_values<T: Copy>(slice: &[core::cell::Cell<T>]) -> &[T] {
     unsafe { ak::slice_from_raw_parts(slice.as_ptr().cast::<T>(), slice.len()) }
 }
 
-#[inline]
-fn vec_map_get<K: PartialEq, V: Copy>(entries: &[(K, V)], key: &K) -> Option<V> {
-    for (entry_key, value) in entries {
-        if entry_key == key {
-            return Some(*value);
-        }
-    }
-    None
-}
-
-#[inline]
-fn vec_map_insert<K: PartialEq, V>(entries: &mut Vec<(K, V)>, key: K, value: V) {
-    for (entry_key, entry_value) in &mut *entries {
-        if *entry_key == key {
-            *entry_value = value;
-            return;
-        }
-    }
-    entries.push((key, value));
-}
-
-/// The property offset of a literal field, its value, and the shape its definition gives the object if it adds the
-/// property, if asked for (see `SnapshotBuilder::literal_field_definitions()`).
-type FieldDefinition = (u32, u64, Option<CellId>);
-
-/// The values of literal fields, by property offset (see `ExecutableSnapshot::literal_instance_fields`).
-type LiteralFieldValues = List<(u32, u64)>;
-
-/// The number of bytecode instructions of an executable, counted up to one past `limit`.
+/// How much of the limits on inlining an executable takes, in instructions, like
+/// `libjs_jit::bytecode::inlined_instruction_count()`, or something above `limit`.
 fn instruction_count(executable: &Executable, limit: u32) -> u32 {
-    let code = executable.code();
-    let (cached_count, is_exact) = code.cached_instruction_count();
-    if is_exact || cached_count > limit {
-        return cached_count;
-    }
+    /// Callees with more bytecode than this for each instruction of the limit are not inlined, whatever they cost, which
+    /// spares looking at all instructions of large ones.
+    const MAX_BYTES_PER_INSTRUCTION: usize = 64;
     let bytecode = executable.bytecode();
-    let mut count = 0;
+    if bytecode.len() / MAX_BYTES_PER_INSTRUCTION > limit as usize {
+        return u32::MAX;
+    }
+    let mut cost = InliningCost::default();
     let mut offset = 0;
-    while offset < bytecode.len() && count <= limit {
-        let Ok(length) = instruction_length_from_bytes(bytecode[offset], bytecode, offset) else {
+    while offset < bytecode.len() {
+        let (Some(opcode), Ok(length)) = (
+            OpCode::from_u8(bytecode[offset]),
+            instruction_length_from_bytes(bytecode[offset], bytecode, offset),
+        ) else {
             break;
         };
+        // NB: Definitions of fields with constant values are little more than a store each.
+        let defines_constant_field = opcode == OpCode::DefineField && {
+            let value = instruction_at::<op::DefineField>(executable, offset as u32).value;
+            (executable.registers_and_locals_count()..executable.head.registers_and_locals_and_constants_count.get())
+                .contains(&value.0.into())
+        };
         offset += length;
-        count += 1;
+        if !defines_constant_field {
+            cost.add(opcode);
+        }
     }
-    let exact = offset >= bytecode.len();
-    if exact || count > cached_count {
-        code.update_cached_instruction_count(count, exact);
-    }
-    count
+    let feedback = executable.feedback().map(ExecutableFeedback::arith).unwrap_or_default();
+    cost.in_instructions(feedback.iter().map(core::cell::Cell::get))
+}
+
+/// The function `target` if JIT code could inline it by its size, but does not yet as it still warms up, which leaves
+/// it without feedback.
+pub(super) fn small_callee_without_feedback(vm: &Vm, target: Gc<CellHeader>) -> Option<Gc<EcmascriptFunctionObject>> {
+    let limit = vm.jit.options.inline_max_size;
+    ecmascript_function(Some(target)).filter(|function| {
+        function.can_inline_call() && {
+            let executable = function.inline_call_executable();
+            executable.interpreter_tier() == super::InterpreterTier::WarmingUp
+                && instruction_count(&executable, limit) <= limit
+        }
+    })
 }
 
 pub(crate) fn ecmascript_function(cell: Option<Gc<CellHeader>>) -> Option<Gc<EcmascriptFunctionObject>> {
@@ -257,10 +238,11 @@ pub(crate) fn ecmascript_function(cell: Option<Gc<CellHeader>>) -> Option<Gc<Ecm
 
 /// The target of a call site if it is a builtin written in JavaScript that JIT code can inline: a normal function
 /// without a function environment of the caller's realm, which already ran.
-fn builtin_inlining_candidate_typed(
-    builtin: Gc<NativeJavaScriptBackedFunction>,
+fn builtin_inlining_candidate(
+    target: Option<Gc<CellHeader>>,
     caller_realm: Gc<Realm>,
 ) -> Option<Gc<NativeJavaScriptBackedFunction>> {
+    let builtin = target?.downcast::<NativeJavaScriptBackedFunction>()?;
     let shared_data = builtin.shared_data();
     (shared_data.kind() == FunctionKind::Normal
         && !builtin.function_environment_needed()
@@ -269,189 +251,56 @@ fn builtin_inlining_candidate_typed(
         .then_some(builtin)
 }
 
-fn builtin_inlining_candidate(
-    target: Option<Gc<CellHeader>>,
-    caller_realm: Gc<Realm>,
-) -> Option<Gc<NativeJavaScriptBackedFunction>> {
-    builtin_inlining_candidate_typed(target?.downcast::<NativeJavaScriptBackedFunction>()?, caller_realm)
-}
-
-/// The intrinsic the compiler knows a raw native function as, if it is one.
-fn intrinsic_of_raw_native(vm: &Vm, function: Gc<RawNativeFunction>) -> Option<Intrinsic> {
-    match function.builtin() {
-        Some(Builtin::StringFromCharCode) => return Some(Intrinsic::StringFromCharCode),
-        Some(Builtin::RegExpPrototypeExec) => return Some(Intrinsic::RegExpPrototypeExec),
-        _ => {}
-    }
-    let address = function.native_function(vm)? as usize;
-    lookup_native_intrinsic(address)
-}
-
-/// The intrinsic the compiler knows a non-raw-native, non-ECMAScript object as, if it is one.
-fn intrinsic_of_constructor(cell: Gc<CellHeader>) -> Option<Intrinsic> {
-    if cell.downcast::<StringConstructor>().is_some() {
-        return Some(Intrinsic::StringConstructor);
-    }
-    if cell.downcast::<ArrayConstructor>().is_some() {
-        return Some(Intrinsic::ArrayConstructor);
-    }
-    if cell.downcast::<ObjectConstructor>().is_some() {
-        return Some(Intrinsic::ObjectConstructor);
-    }
-    if cell.downcast::<NumberConstructor>().is_some() {
-        return Some(Intrinsic::NumberConstructor);
-    }
-    if cell.downcast::<BooleanConstructor>().is_some() {
-        return Some(Intrinsic::BooleanConstructor);
-    }
-    None
-}
-
 /// The intrinsic the compiler knows an object as, if it is one.
 fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
-    let cell = cell?;
-    if let Some(function) = cell.downcast::<RawNativeFunction>() {
-        return intrinsic_of_raw_native(vm, function);
+    // NB: Every intrinsic is a native function, while most of the cells asked about are not.
+    let function = cell?.downcast::<NativeFunction>()?;
+    if let Some(intrinsic) = constructor_intrinsic(function) {
+        return Some(intrinsic);
     }
-    if cell.downcast::<EcmascriptFunctionObject>().is_some() {
+    if typed_array_constructor_kind(&function).is_some() {
+        return Some(Intrinsic::TypedArrayConstructor);
+    }
+    let function = function.downcast::<RawNativeFunction>()?;
+    if let Some(intrinsic) = function.builtin().and_then(builtin_intrinsic) {
+        return Some(intrinsic);
+    }
+    let address = function.native_function(vm)? as usize;
+    NATIVE_INTRINSICS
+        .iter()
+        .find(|(native_function, _)| native_function.is_some_and(|native_function| native_function as usize == address))
+        .map(|(_, intrinsic)| *intrinsic)
+}
+
+/// The intrinsic the compiler knows an object as in code of `realm`, if it is one. A builtin takes its steps in its own
+/// realm, like the errors it throws, which code compiled for another realm would not: the compiler knows one of another
+/// realm only as a native callee, which it calls in a native frame of that realm.
+fn intrinsic_in_realm(vm: &Vm, cell: Option<Gc<CellHeader>>, realm: Gc<Realm>) -> Option<Intrinsic> {
+    if cell?
+        .downcast::<RawNativeFunction>()
+        .is_some_and(|function| function.realm() != realm)
+    {
         return None;
     }
-    intrinsic_of_constructor(cell)
+    intrinsic_of(vm, cell)
 }
 
-/// The intrinsics the compiler knows by their native functions (of any realm).
-static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 57] = [
-    (&crate::runtime::intrinsics::IS_NAN_FUNCTION, Intrinsic::GlobalIsNaN),
-    (
-        &crate::runtime::number_constructor::IS_NAN_FUNCTION,
-        Intrinsic::NumberIsNaN,
-    ),
-    (&function_prototype::APPLY_FUNCTION, Intrinsic::FunctionPrototypeApply),
-    (&function_prototype::CALL_FUNCTION, Intrinsic::FunctionPrototypeCall),
-    (&object_constructor::IS_FUNCTION, Intrinsic::ObjectIs),
-    (&object_constructor::KEYS_FUNCTION, Intrinsic::ObjectKeys),
-    (&array_constructor::IS_ARRAY_FUNCTION, Intrinsic::ArrayIsArray),
-    (&array_prototype::PUSH_FUNCTION, Intrinsic::ArrayPrototypePush),
-    (&array_prototype::POP_FUNCTION, Intrinsic::ArrayPrototypePop),
-    (&array_prototype::SHIFT_FUNCTION, Intrinsic::ArrayPrototypeShift),
-    (&array_prototype::SLICE_FUNCTION, Intrinsic::ArrayPrototypeSlice),
-    (&array_prototype::SPLICE_FUNCTION, Intrinsic::ArrayPrototypeSplice),
-    (&array_prototype::INDEX_OF_FUNCTION, Intrinsic::ArrayPrototypeIndexOf),
-    (&array_prototype::INCLUDES_FUNCTION, Intrinsic::ArrayPrototypeIncludes),
-    (&array_prototype::JOIN_FUNCTION, Intrinsic::ArrayPrototypeJoin),
-    (
-        &object_prototype::HAS_OWN_PROPERTY_FUNCTION,
-        Intrinsic::ObjectPrototypeHasOwnProperty,
-    ),
-    (
-        &object_prototype::TO_STRING_FUNCTION,
-        Intrinsic::ObjectPrototypeToString,
-    ),
-    (&object_constructor::VALUES_FUNCTION, Intrinsic::ObjectValues),
-    (&object_constructor::ENTRIES_FUNCTION, Intrinsic::ObjectEntries),
-    (&object_constructor::CREATE_FUNCTION, Intrinsic::ObjectCreate),
-    (
-        &object_constructor::GET_PROTOTYPE_OF_FUNCTION,
-        Intrinsic::ObjectGetPrototypeOf,
-    ),
-    (&object_constructor::HAS_OWN_FUNCTION, Intrinsic::ObjectHasOwn),
-    (&object_constructor::ASSIGN_FUNCTION, Intrinsic::ObjectAssign),
-    (&reflect_object::GET_FUNCTION, Intrinsic::ReflectGet),
-    (&regexp_prototype::TEST_FUNCTION, Intrinsic::RegExpPrototypeTest),
-    (
-        &typed_array_prototype::LENGTH_GETTER,
-        Intrinsic::TypedArrayPrototypeLength,
-    ),
-    (&math_object::MAX_FUNCTION, Intrinsic::MathMax),
-    (&math_object::MIN_FUNCTION, Intrinsic::MathMin),
-    (&math_object::IMUL_FUNCTION, Intrinsic::MathImul),
-    (&string_prototype::INDEX_OF_FUNCTION, Intrinsic::StringPrototypeIndexOf),
-    (
-        &string_prototype::TO_LOWERCASE_FUNCTION,
-        Intrinsic::StringPrototypeToLowerCase,
-    ),
-    (
-        &string_prototype::TO_UPPERCASE_FUNCTION,
-        Intrinsic::StringPrototypeToUpperCase,
-    ),
-    (
-        &string_prototype::LAST_INDEX_OF_FUNCTION,
-        Intrinsic::StringPrototypeLastIndexOf,
-    ),
-    (&string_prototype::INCLUDES_FUNCTION, Intrinsic::StringPrototypeIncludes),
-    (
-        &string_prototype::STARTS_WITH_FUNCTION,
-        Intrinsic::StringPrototypeStartsWith,
-    ),
-    (
-        &string_prototype::ENDS_WITH_FUNCTION,
-        Intrinsic::StringPrototypeEndsWith,
-    ),
-    (&string_prototype::SLICE_FUNCTION, Intrinsic::StringPrototypeSlice),
-    (
-        &string_prototype::SUBSTRING_FUNCTION,
-        Intrinsic::StringPrototypeSubstring,
-    ),
-    (&string_prototype::TRIM_FUNCTION, Intrinsic::StringPrototypeTrim),
-    (
-        &string_prototype::TRIM_START_FUNCTION,
-        Intrinsic::StringPrototypeTrimStart,
-    ),
-    (&string_prototype::TRIM_END_FUNCTION, Intrinsic::StringPrototypeTrimEnd),
-    (&string_prototype::SPLIT_FUNCTION, Intrinsic::StringPrototypeSplit),
-    (&string_prototype::REPLACE_FUNCTION, Intrinsic::StringPrototypeReplace),
-    (&map_prototype::GET_FUNCTION, Intrinsic::MapPrototypeGet),
-    (&map_prototype::HAS_FUNCTION, Intrinsic::MapPrototypeHas),
-    (&map_prototype::SET_FUNCTION, Intrinsic::MapPrototypeSet),
-    (&map_prototype::DELETE_FUNCTION, Intrinsic::MapPrototypeDelete),
-    (&set_prototype::HAS_FUNCTION, Intrinsic::SetPrototypeHas),
-    (&set_prototype::ADD_FUNCTION, Intrinsic::SetPrototypeAdd),
-    (&set_prototype::DELETE_FUNCTION, Intrinsic::SetPrototypeDelete),
-    (&weak_map_prototype::GET_FUNCTION, Intrinsic::WeakMapPrototypeGet),
-    (&weak_map_prototype::HAS_FUNCTION, Intrinsic::WeakMapPrototypeHas),
-    (&weak_map_prototype::SET_FUNCTION, Intrinsic::WeakMapPrototypeSet),
-    (&weak_map_prototype::DELETE_FUNCTION, Intrinsic::WeakMapPrototypeDelete),
-    (&weak_set_prototype::HAS_FUNCTION, Intrinsic::WeakSetPrototypeHas),
-    (&weak_set_prototype::ADD_FUNCTION, Intrinsic::WeakSetPrototypeAdd),
-    (&weak_set_prototype::DELETE_FUNCTION, Intrinsic::WeakSetPrototypeDelete),
-];
-
-const NATIVE_INTRINSIC_TABLE_SIZE: usize = 128;
-const _: () = assert!(NATIVE_INTRINSICS.len() < NATIVE_INTRINSIC_TABLE_SIZE);
-
-#[inline(always)]
-fn native_intrinsic_slot(address: usize) -> usize {
-    ((address as u64 >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize
+/// The prototypes that primitives get their properties from (see `base_object_for_get_impl()`).
+struct PrimitivePrototypes {
+    string: Gc<Object>,
+    number: Gc<Object>,
+    // NB: Realms create these when something first asks for them, and no cache has an entry for their shapes before then.
+    boolean: Option<Gc<Object>>,
 }
 
-#[inline]
-fn lookup_native_intrinsic(address: usize) -> Option<Intrinsic> {
-    static TABLE: OnceLock<[(usize, Option<Intrinsic>); NATIVE_INTRINSIC_TABLE_SIZE]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut entries = [(0usize, None); NATIVE_INTRINSIC_TABLE_SIZE];
-        for &(native_function, intrinsic) in &NATIVE_INTRINSICS {
-            let Some(pointer) = *native_function else {
-                continue;
-            };
-            let key = pointer as usize;
-            let mut slot = native_intrinsic_slot(key);
-            while entries[slot].0 != 0 {
-                slot = (slot + 1) & (NATIVE_INTRINSIC_TABLE_SIZE - 1);
-            }
-            entries[slot] = (key, Some(intrinsic));
+impl PrimitivePrototypes {
+    fn of_realm(vm: &Vm, realm: Gc<Realm>) -> Self {
+        let intrinsics = realm.intrinsics();
+        Self {
+            string: realm.string_prototype(vm),
+            number: realm.number_prototype(vm),
+            boolean: intrinsics.boolean_prototype_if_created(),
         }
-        entries
-    });
-    let mut slot = native_intrinsic_slot(address);
-    loop {
-        let (key, intrinsic) = table[slot];
-        if key == address {
-            return intrinsic;
-        }
-        if key == 0 {
-            return None;
-        }
-        slot = (slot + 1) & (NATIVE_INTRINSIC_TABLE_SIZE - 1);
     }
 }
 
@@ -459,7 +308,7 @@ fn lookup_native_intrinsic(address: usize) -> Option<Intrinsic> {
 fn array_iterator_next(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<FunctionObject>> {
     let next = realm
         .array_iterator_prototype()
-        .get_without_side_effects(vm, &vm.names.next);
+        .get_without_side_effects(vm, &NAMES.next);
     if !next.is_function() {
         return None;
     }
@@ -467,23 +316,42 @@ fn array_iterator_next(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<FunctionObject>> 
     (next.as_native_function().is_some() && next.is_array_prototype_next_builtin()).then_some(next)
 }
 
+/// The builtin `next` method of the realm, if `prototype` holds it. The runtime steps iterators whose next method it is
+/// without calling it (see `iterator_step_impl()`).
+fn builtin_next(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>, builtin: Builtin) -> Option<Gc<FunctionObject>> {
+    let next = prototype.get_without_side_effects(vm, &NAMES.next);
+    if !next.is_function() {
+        return None;
+    }
+    let next = next.as_function();
+    (next.as_native_function().is_some() && next.builtin() == Some(builtin) && next.realm() == Some(realm))
+        .then_some(next)
+}
+
+/// The object the holder of a prototype chain lookup cache entry has in the property the entry describes, if the entry
+/// is still valid and the property holds an object (such as a method).
+fn prototype_property_object(entry: &PropertyLookupCacheEntryData) -> Option<Gc<Object>> {
+    if entry.entry_type != PropertyLookupCacheEntryType::GetPropertyInPrototypeChain {
+        return None;
+    }
+    let value = prototype_property_value(entry)?;
+    value.is_object().then(|| value.as_object())
+}
+
 /// Whether the own property an entry reads or writes is writable in the shape of the object, which makes it a data
 /// property for as long as the object keeps the shape (see `Object::storage_set()`). Loads of the properties of
 /// prototypes always check, as they are guarded by no check of the object they load from.
 fn property_holds_data(entry: &PropertyLookupCacheEntryData) -> bool {
-    match entry.entry_type {
-        PropertyLookupCacheEntryType::ChangeOwnProperty if entry.writes_data_property => true,
-        PropertyLookupCacheEntryType::GetOwnProperty if entry.getter.is_some() => false,
-        PropertyLookupCacheEntryType::GetOwnProperty | PropertyLookupCacheEntryType::ChangeOwnProperty => {
-            let Some(ShapeKey { shape, .. }) = entry.shape else {
-                return false;
-            };
-            shape
-                .property_metadata_at_offset(entry.property_offset)
-                .is_some_and(|metadata| metadata.attributes.is_writable())
-        }
-        _ => false,
+    if !matches!(
+        entry.entry_type,
+        PropertyLookupCacheEntryType::GetOwnProperty | PropertyLookupCacheEntryType::ChangeOwnProperty
+    ) {
+        return false;
     }
+    entry
+        .shape
+        .and_then(|key| key.shape.attributes_at_offset(entry.property_offset))
+        .is_some_and(|attributes| attributes.is_writable())
 }
 
 /// The value the prototype of a GetPropertyInPrototypeChain or ChangePropertyInPrototypeChain entry holds in the
@@ -497,10 +365,12 @@ fn prototype_property_value(entry: &PropertyLookupCacheEntryData) -> Option<Valu
         return None;
     }
     let holder = entry.prototype?;
+    // NB: Changing a dictionary prototype in place invalidates its chain too, even when
+    //     deleting one property moves another into its slot.
     if !entry.prototype_chain_validity?.is_valid() {
         return None;
     }
-    if holder.shape().is_dictionary() || entry.property_offset >= holder.shape().property_count() {
+    if entry.property_offset >= holder.shape().property_count() {
         return None;
     }
     Some(holder.get_direct(entry.property_offset))
@@ -509,14 +379,11 @@ fn prototype_property_value(entry: &PropertyLookupCacheEntryData) -> Option<Valu
 /// The function of the accessor an entry calls: for a GetPropertyInPrototypeChain
 /// entry, the getter of the accessor its prototype holds in the property, for a ChangePropertyInPrototypeChain entry
 /// its setter, and for a GetOwnProperty entry the getter the interpreter last called.
-fn entry_accessor_function_with_proto_value(
-    entry: &PropertyLookupCacheEntryData,
-    proto_value: Option<Value>,
-) -> Option<Gc<FunctionObject>> {
+pub(super) fn entry_accessor_function(entry: &PropertyLookupCacheEntryData) -> Option<Gc<FunctionObject>> {
     let (accessor, setter) = match entry.entry_type {
         PropertyLookupCacheEntryType::GetOwnProperty if entry.key == 0 => return entry.getter,
         entry_type => {
-            let value = proto_value?;
+            let value = prototype_property_value(entry)?;
             if !value.is_accessor() {
                 return None;
             }
@@ -527,27 +394,86 @@ fn entry_accessor_function_with_proto_value(
         }
     };
     if setter {
-        accessor.setter_if_made()
-    } else {
-        accessor.getter_if_made()
+        return accessor.setter_if_made();
     }
+    // NB: No cache entry leads to the getter of an accessor with a cached value (see ordinary_get()), since a call
+    //     of it would make a new value where the runtime gives the cached one. JIT code calls the getters this
+    //     returns, so it does not rely on that rule alone.
+    if accessor.cached_value_key().is_some() {
+        return None;
+    }
+    accessor.getter_if_made()
 }
 
 /// Whether the property of an entry held an accessor: the accessor the interpreter last called the getter of for a
 /// GetOwnProperty entry, or the value its prototype holds in the property for entries of a prototype.
-fn entry_holds_accessor_with_proto_value(entry: &PropertyLookupCacheEntryData, proto_value: Option<Value>) -> bool {
+fn entry_holds_accessor(entry: &PropertyLookupCacheEntryData) -> bool {
     match entry.entry_type {
         PropertyLookupCacheEntryType::GetOwnProperty if entry.key == 0 => entry.getter.is_some(),
-        _ => proto_value.is_some_and(|value| value.is_accessor()),
+        _ => prototype_property_value(entry).is_some_and(|value| value.is_accessor()),
     }
 }
 
-/// `target` if it is a native function that JIT code can call directly, and the entry it calls it at, if it can.
-/// Function.prototype.call and apply forward their calls, which the runtime does for JIT code.
-fn native_function_call_target(vm: &Vm, target: Gc<CellHeader>) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
+/// The target of a call site if JIT code can call it directly, building its frame the way the interpreter's call
+/// fast path does, and the function environment as libjs_jit_prepare_call_environment() does if it needs one, with
+/// whether the site also called other closures of it.
+fn direct_call_target(feedback: CallSite<'_>, flags: u8) -> Option<(Gc<EcmascriptFunctionObject>, bool)> {
+    let closures = flags & call_feedback_flags::POLYMORPHIC != 0;
+    if closures && flags & (call_feedback_flags::OTHER_FUNCTIONS | call_feedback_flags::SAW_NATIVE) != 0 {
+        return None;
+    }
+    let function = ecmascript_function(feedback.target())?;
+    function.can_inline_call().then_some((function, closures))
+}
+
+/// The target of a call site if it is a native function, which JIT code can call directly in the frame the
+/// interpreter's call fast path builds for it, or replace with an intrinsic, and the entry it calls it at, if it has
+/// one. Function.prototype.call and apply of `realm`, the realm of the code, forward their calls, which the runtime
+/// does for JIT code, and so do Reflect.apply and Reflect.construct of `realm` where they forwarded calls before.
+fn native_call_target(
+    vm: &Vm,
+    feedback: CallSite<'_>,
+    realm: Gc<Realm>,
+) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
+    if feedback.flags.get() & call_feedback_flags::POLYMORPHIC != 0 {
+        return None;
+    }
+    let target = feedback.target()?;
+    // NB: Reflect.apply and Reflect.construct record where they forward calls to functions the runtime calls for JIT
+    //     code directly. Their other calls are native calls like any other, and so are all calls of those of other
+    //     realms, which the runtime does not forward.
+    if feedback.forwarded_target().is_some()
+        && let Some(raw) = target.downcast::<RawNativeFunction>()
+        && raw.realm() == realm
+        && (ReflectObject::is_apply_function(vm, &raw) || ReflectObject::is_construct_function(vm, &raw))
+    {
+        return None;
+    }
+    // NB: The site of a construct records its constructs only, which JIT code makes at the construct entry.
+    if feedback.flags.get() & call_feedback_flags::SAW_CONSTRUCT != 0 {
+        let function = target.downcast::<NativeFunction>()?;
+        let entry = function
+            .construct_entry()
+            .and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
+        return Some((function, entry));
+    }
+    native_function_call_target(vm, target, realm)
+}
+
+/// `target` if it is a native function that JIT code of `realm` can call like `native_call_target()` describes, and
+/// the entry it calls it at, if it can.
+fn native_function_call_target(
+    vm: &Vm,
+    target: Gc<CellHeader>,
+    realm: Gc<Realm>,
+) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
     let function = target.downcast::<NativeFunction>()?;
     let entry = if let Some(raw) = function.downcast::<RawNativeFunction>() {
-        if FunctionPrototype::is_call_function(vm, &raw) || FunctionPrototype::is_apply_function(vm, &raw) {
+        // NB: The runtime forwards only the calls of builtins of the code's realm (see call_other_function_from_jit()).
+        //     Those of other realms are native calls like any other.
+        if raw.realm() == realm
+            && (FunctionPrototype::is_call_function(vm, &raw) || FunctionPrototype::is_apply_function(vm, &raw))
+        {
             return None;
         }
         raw.native_function(vm)
@@ -557,6 +483,15 @@ fn native_function_call_target(vm: &Vm, target: Gc<CellHeader>) -> Option<(Gc<Na
     let entry = entry.and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
     Some((function, entry))
 }
+
+/// The member of a host interface whose native function JIT code would call at `entry`, if the embedder gave the
+/// member an entry (see HostMember).
+fn host_member_of(vm: &Vm, entry: Option<NonZeroU64>) -> Option<&'static HostMember> {
+    vm.host_classes()
+        .borrow()
+        .host_member(entry?.get() as usize as *const ())
+}
+
 /// The words of an ECMAScript function its frames start with, which stay the same for its lifetime.
 fn function_frame_fields(function: Gc<EcmascriptFunctionObject>) -> FunctionFrameFields {
     let shared_data = function.shared_data();
@@ -567,6 +502,9 @@ fn function_frame_fields(function: Gc<EcmascriptFunctionObject>) -> FunctionFram
         }),
     }
 }
+
+/// How many cells the list of the cells a snapshot refers to has room for from the start, which is enough for most.
+const TYPICAL_CELL_COUNT: usize = 128;
 
 /// Adds `cell` to `cells`, the cells a snapshot refers to, and returns what the snapshot knows it as.
 fn note_cell<T: Extends<CellHeader>>(cells: &mut Vec<Gc<CellHeader>>, cell: Gc<T>) -> CellId {
@@ -600,6 +538,13 @@ impl SnapshotBuilder<'_> {
         function_frame_fields(function)
     }
 
+    /// Adds `rows` to the snapshot as a list.
+    fn list<T: Row>(&mut self, rows: impl IntoIterator<IntoIter: ExactSizeIterator<Item = T>>) -> List<T> {
+        let list = self.snapshot.begin();
+        self.snapshot.extend(rows.into_iter());
+        self.snapshot.end(list)
+    }
+
     fn optional_cell<T: Extends<CellHeader>>(&mut self, cell: Option<Gc<T>>) -> Option<CellId> {
         cell.map(|cell| self.cell(cell))
     }
@@ -608,305 +553,230 @@ impl SnapshotBuilder<'_> {
         ShapeSnapshot {
             shape: self.cell(shape),
             property_count: shape.property_count(),
+            // NB: Code makes no room inline for more than the largest size class holds.
+            property_count_after_additions: shape
+                .property_count_after_only_transitions(u32::from(MAX_PLAIN_OBJECT_INLINE_CAPACITY) + 1),
         }
     }
 
-    fn property_cache_entry(
-        &mut self,
-        entry: PropertyLookupCacheEntryData,
-        caller: &Entry,
-        primitive_prototype_shapes: &[Gc<Shape>; 3],
-        sees_primitives: &mut bool,
-    ) -> Option<PropertyCacheEntrySnapshot> {
-        let shape = entry.shape.map(|key| key.shape);
-        if shape.is_some_and(|shape| primitive_prototype_shapes.contains(&shape)) {
-            *sees_primitives = true;
-            return None;
-        }
-        let entry_type = match entry.entry_type {
-            // NB: Only the VM's keyed property lookup cache has entries for missing own properties.
-            PropertyLookupCacheEntryType::Empty | PropertyLookupCacheEntryType::MissingOwnProperty => return None,
-            PropertyLookupCacheEntryType::AddOwnProperty => PropertyCacheEntryType::AddOwnProperty,
-            PropertyLookupCacheEntryType::ChangeOwnProperty => PropertyCacheEntryType::ChangeOwnProperty,
-            PropertyLookupCacheEntryType::GetOwnProperty => PropertyCacheEntryType::GetOwnProperty,
-            PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain => {
-                PropertyCacheEntryType::ChangePropertyInPrototypeChain
-            }
-            PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
-                PropertyCacheEntryType::GetPropertyInPrototypeChain
-            }
-            // NB: Like the interpreter, compiled code relies on an entry for a missing property only where the
-            //     property is also missing from an unchanged prototype chain, which an entry without a prototype
-            //     chain validity can only tell for shapes without a prototype.
-            PropertyLookupCacheEntryType::GetMissingProperty
-                if entry.prototype_chain_validity.is_none()
-                    && shape.is_some_and(|shape| shape.prototype().is_some()) =>
-            {
-                return None;
-            }
-            PropertyLookupCacheEntryType::GetMissingProperty => PropertyCacheEntryType::GetMissingProperty,
-        };
-        let proto_value = prototype_property_value(&entry);
-        let prototype_property = if entry.entry_type == PropertyLookupCacheEntryType::GetPropertyInPrototypeChain {
-            proto_value
-                .filter(|value| value.is_object())
-                .map(|value| value.as_object())
-        } else {
-            None
-        };
-        let cached_value_offset = proto_value
-            .filter(|value| value.is_accessor() && value.as_accessor().cache_on_receiver())
-            .and_then(|value| value.as_accessor().cached_value_key())
-            .and_then(|key| shape?.lookup(&PropertyKey::from_symbol(key)))
-            .map(|metadata| metadata.offset);
-        let accessor_function = entry_accessor_function_with_proto_value(&entry, proto_value).map(|function| {
-            let cell = self.cell(function);
-            let (intrinsic, inline_executable, native) =
-                if let Some(raw_native) = function.downcast::<RawNativeFunction>() {
-                    (
-                        intrinsic_of_raw_native(self.vm, raw_native),
-                        None,
-                        self.native_accessor_target_raw(raw_native, cell),
-                    )
-                } else if let Some(ecmascript) = as_ecmascript_function_object(function.upcast::<Object>()) {
-                    (
-                        None,
-                        self.inlining_candidate_ecmascript(ecmascript, caller.realm)
-                            .and_then(|f| self.inlined_function_index(f, caller)),
-                        None,
-                    )
-                } else if let Some(builtin) = function.downcast::<NativeJavaScriptBackedFunction>() {
-                    (
-                        None,
-                        builtin_inlining_candidate_typed(builtin, caller.realm)
-                            .and_then(|b| self.inlined_builtin_index(b, caller)),
-                        None,
-                    )
-                } else {
-                    (intrinsic_of_constructor(function.upcast::<CellHeader>()), None, None)
-                };
-            AccessorFunctionSnapshot {
-                cached_value_offset,
-                function: cell,
-                intrinsic,
-                inline_executable,
-                native,
-            }
-        });
-        let (prototype_property_intrinsic, prototype_property_inline_executable, prototype_property_direct_call) =
-            match prototype_property {
-                Some(object) => {
-                    if let Some(raw_native) = object.downcast::<RawNativeFunction>() {
-                        (intrinsic_of_raw_native(self.vm, raw_native), None, None)
-                    } else if let Some(ecmascript) = as_ecmascript_function_object(object) {
-                        (
-                            None,
-                            self.inlining_candidate_ecmascript(ecmascript, caller.realm)
-                                .and_then(|f| self.inlined_function_index(f, caller)),
-                            self.prototype_method_direct_call_ecmascript(ecmascript),
-                        )
-                    } else if let Some(builtin) = object.downcast::<NativeJavaScriptBackedFunction>() {
-                        (
-                            None,
-                            builtin_inlining_candidate_typed(builtin, caller.realm)
-                                .and_then(|b| self.inlined_builtin_index(b, caller)),
-                            None,
-                        )
-                    } else {
-                        (intrinsic_of_constructor(object.upcast::<CellHeader>()), None, None)
-                    }
+    /// Constructors with different prototypes can share a body. The last receiver at
+    /// a megamorphic GetById can belong to another constructor. When inlining, look
+    /// up the property on the initial shape in the shared cache.
+    ///
+    /// The size limit on inlined constructors bounds the search for the property name.
+    fn constructor_lookup(
+        &self,
+        executable: &Executable,
+        cache_index: usize,
+        shape: Gc<Shape>,
+    ) -> Option<PropertyLookupCacheEntryData> {
+        let bytecode = executable.bytecode();
+        let mut pc = 0;
+        while pc < bytecode.len() {
+            if bytecode[pc] == OpCode::GetById as u8 {
+                let instruction = instruction_at::<op::GetById>(executable, u32::try_from(pc).ok()?);
+                if instruction.cache as usize == cache_index {
+                    let key = executable.get_property_key(&instruction.property);
+                    return self
+                        .vm
+                        .keyed_property_lookup_cache()
+                        .lookup(shape, key)
+                        .map(|entry| entry.site_entry(0));
                 }
-                None => (None, None, None),
-            };
-        Some(PropertyCacheEntrySnapshot {
-            entry_type,
-            property_offset: entry.property_offset,
-            shape_dictionary_generation: entry.shape.map_or(0, |key| key.dictionary_generation),
-            shape_is_dictionary: shape.is_some_and(|shape| shape.is_dictionary()),
-            shape_is_stable: shape.is_some_and(|shape| shape.is_stable()),
-            writes_data_property: entry.writes_data_property,
-            new_shape: self.optional_cell(entry.new_shape),
-            shape: self.optional_cell(shape),
-            prototype: self.optional_cell(entry.prototype),
-            prototype_chain_validity: self.optional_cell(entry.prototype_chain_validity),
-            prototype_chain_valid: entry
-                .prototype_chain_validity
-                .is_some_and(|validity| validity.is_valid()),
-            key: (entry.key != 0).then(|| self.cell(Value::from_bits(entry.key).as_cell())),
-            key_value: entry.key,
-            prototype_property: self.optional_cell(prototype_property),
-            prototype_property_intrinsic,
-            prototype_property_inline_executable,
-            prototype_property_direct_call,
-            // NB: Watching a slot allocates, which collects no garbage while the snapshot is taken. Slots
-            //     replaced while watched are checked instead, as invalidated code learns nothing, while the
-            //     check learns from its exit.
-            prototype_property_watchpoint: prototype_property
-                .and(entry.prototype)
-                .filter(|holder| !holder.shape().was_slot_replaced(entry.property_offset))
-                .and_then(|holder| {
-                    holder
-                        .shape()
-                        .watch_slot_for_replacements(self.vm, entry.property_offset)
-                })
-                .map(|set| self.cell(set)),
-            accessor_function,
-            property_holds_data: property_holds_data(&entry),
-            holds_accessor: entry_holds_accessor_with_proto_value(&entry, proto_value),
-        })
+            }
+            pc += instruction_length_from_bytes(bytecode[pc], bytecode, pc).ok()?;
+        }
+        None
     }
 
-    /// Capture the property lookup cache of `caller`, along with its speculated cache size (matching
-    /// `speculated_cache_size(cache)`). For a megamorphic cache, prefer the entry for `known_shape` so the compiler
-    /// can specialize on the shape of a freshly constructed object.
+    /// Capture the property lookup cache of `caller`.
     fn property_cache(
         &mut self,
-        cache: &PropertyLookupCache,
         caller: &Entry,
+        cache_index: usize,
         known_shape: Option<Gc<Shape>>,
-        primitive_prototype_shapes: &[Gc<Shape>; 3],
-        shared_max_size: u8,
-    ) -> (PropertyCacheSnapshot, u8) {
-        if shared_max_size == u8::MAX && cache.tier() != PropertyLookupCacheTier::Megamorphic {
-            return (
-                PropertyCacheSnapshot {
-                    kind: PropertyCacheKind::Megamorphic,
-                    entries: List::empty(),
-                    primitive_method: None,
-                },
-                u8::MAX,
-            );
-        }
-        if shared_max_size > 1 && cache.tier() != PropertyLookupCacheTier::Megamorphic {
-            let local_size = super::code::speculated_cache_size(cache);
-            if local_size > 0 && local_size < shared_max_size {
-                return (
-                    PropertyCacheSnapshot {
-                        kind: PropertyCacheKind::Empty,
-                        entries: List::empty(),
-                        primitive_method: None,
-                    },
-                    0,
-                );
-            }
-        }
+        primitive_prototypes: &PrimitivePrototypes,
+    ) -> PropertyCacheSnapshot {
+        let cache = caller.executable.property_lookup_cache(cache_index);
         let kind = match cache.tier() {
-            PropertyLookupCacheTier::Empty => {
-                return (
-                    PropertyCacheSnapshot {
-                        kind: PropertyCacheKind::Empty,
-                        entries: List::empty(),
-                        primitive_method: None,
-                    },
-                    0,
-                );
-            }
+            PropertyLookupCacheTier::Empty => PropertyCacheKind::Empty,
             PropertyLookupCacheTier::Monomorphic => PropertyCacheKind::Monomorphic,
             PropertyLookupCacheTier::Polymorphic => PropertyCacheKind::Polymorphic,
             PropertyLookupCacheTier::Megamorphic => PropertyCacheKind::Megamorphic,
         };
-        // NB: The interpreter caches the properties strings, numbers and booleans get from their prototypes as
-        //     properties of those prototypes. JIT code speculating on such entries would check for an object and exit
-        //     for every primitive, so caches with them are left to the fast paths, which look these up themselves.
-        let is_megamorphic = kind == PropertyCacheKind::Megamorphic;
-        let mut primitive_method = None;
-        let known_shape_slot = if is_megamorphic {
-            known_shape.and_then(|shape| cache.megamorphic_entry_for_shape(shape, 0))
-        } else {
-            None
-        };
-        let slots = match known_shape_slot {
-            Some(slot) => core::slice::from_ref(slot),
-            None => cache.entries(),
-        };
-        if slots.len() == 1 {
-            let slot = &slots[0];
-            if slot.entry_type.get() == PropertyLookupCacheEntryType::Empty {
-                return (
-                    PropertyCacheSnapshot {
-                        kind,
-                        entries: List::empty(),
-                        primitive_method,
-                    },
-                    if is_megamorphic { u8::MAX } else { 0 },
-                );
-            }
-            let entry = slot.get();
-            // The most recent entry of a megamorphic site can vary between identical loads.
-            // Generated probes consult the live cache. Only specialize on an entry selected
-            // for a known shape, an accessor or a property addition that can size an allocation.
-            if is_megamorphic
-                && known_shape_slot.is_none()
-                && entry.entry_type != PropertyLookupCacheEntryType::AddOwnProperty
-                && !entry_holds_accessor_with_proto_value(&entry, prototype_property_value(&entry))
+        // A primitive uses a property of its prototype. Speculating on the prototype's shape would
+        // exit for every primitive, but a monomorphic site may still have a known method.
+        if cache.saw_primitive() {
+            let primitive_method = if kind == PropertyCacheKind::Monomorphic
+                && let Some(entry) = cache.first_entry()
             {
-                return (
-                    PropertyCacheSnapshot {
-                        kind,
-                        entries: List::empty(),
-                        primitive_method,
-                    },
-                    u8::MAX,
-                );
-            }
-            if kind == PropertyCacheKind::Monomorphic
-                && entry
-                    .shape
-                    .is_some_and(|key| primitive_prototype_shapes.contains(&key.shape))
-            {
-                let realm = caller.realm;
-                primitive_method = [
-                    (PrimitiveReceiver::String, realm.string_prototype(self.vm)),
-                    (PrimitiveReceiver::Number, realm.number_prototype(self.vm)),
+                [
+                    (PrimitiveReceiver::String, primitive_prototypes.string),
+                    (PrimitiveReceiver::Number, primitive_prototypes.number),
                 ]
                 .into_iter()
-                .find_map(|(receiver, prototype)| self.primitive_method(&entry, receiver, prototype));
-            }
-            let mut sees_primitives = false;
-            let entries =
-                match self.property_cache_entry(entry, caller, primitive_prototype_shapes, &mut sees_primitives) {
-                    Some(row) if !sees_primitives => self.snapshot.add(core::slice::from_ref(&row)),
-                    _ => List::empty(),
-                };
-            return (
-                PropertyCacheSnapshot {
-                    kind,
-                    entries,
-                    primitive_method,
-                },
-                if is_megamorphic { u8::MAX } else { 1 },
-            );
-        }
-        let mut sees_primitives = false;
-        let mut non_empty = 0usize;
-        let entries = self.snapshot.begin();
-        for slot in slots {
-            if slot.entry_type.get() == PropertyLookupCacheEntryType::Empty {
-                continue;
-            }
-            non_empty += 1;
-            if let Some(row) =
-                self.property_cache_entry(slot.get(), caller, primitive_prototype_shapes, &mut sees_primitives)
-            {
-                self.snapshot.push(row);
-            }
-        }
-        if sees_primitives {
-            self.snapshot.drop_rows(&entries);
-        }
-        let cache_size = if is_megamorphic {
-            u8::MAX
-        } else {
-            u8::try_from(non_empty).expect("caches that are not megamorphic have few entries")
-        };
-        (
-            PropertyCacheSnapshot {
+                .find_map(|(receiver, prototype)| self.primitive_method(&entry, receiver, prototype, caller.realm))
+            } else {
+                None
+            };
+            return PropertyCacheSnapshot {
                 kind,
-                entries: self.snapshot.end(entries),
+                megamorphic_for_primitives: kind == PropertyCacheKind::Megamorphic,
                 primitive_method,
-            },
-            cache_size,
-        )
+                ..Default::default()
+            };
+        }
+        let entries = self.snapshot.begin();
+        for mut entry in cache.entries() {
+            // A megamorphic site retains only its most recent entry. Specialize on a known
+            // shape, an accessor or a property addition that can size an allocation.
+            let matches_known_shape = entry.shape.is_some_and(|key| Some(key.shape) == known_shape);
+            if cache.is_megamorphic() && !matches_known_shape {
+                if let Some(shape) = known_shape
+                    && let Some(lookup) = self.constructor_lookup(&caller.executable, cache_index, shape)
+                {
+                    entry = lookup;
+                } else if entry.entry_type != PropertyLookupCacheEntryType::AddOwnProperty
+                    && !entry_holds_accessor(&entry)
+                {
+                    continue;
+                }
+            }
+            let shape = entry.shape.map(|key| key.shape);
+            let entry_type = match entry.entry_type {
+                // NB: Only the VM's keyed property lookup cache has entries for missing own properties.
+                // NB: proxy_get() reads the entries for proxies.
+                PropertyLookupCacheEntryType::Empty
+                | PropertyLookupCacheEntryType::MissingOwnProperty
+                | PropertyLookupCacheEntryType::GetThroughProxy => continue,
+                PropertyLookupCacheEntryType::AddOwnProperty => PropertyCacheEntryType::AddOwnProperty,
+                PropertyLookupCacheEntryType::ChangeOwnProperty => PropertyCacheEntryType::ChangeOwnProperty,
+                PropertyLookupCacheEntryType::GetOwnProperty => PropertyCacheEntryType::GetOwnProperty,
+                PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain => {
+                    PropertyCacheEntryType::ChangePropertyInPrototypeChain
+                }
+                PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
+                    PropertyCacheEntryType::GetPropertyInPrototypeChain
+                }
+                // NB: Like the interpreter, compiled code relies on an entry for a missing property only where the
+                //     property is also missing from an unchanged prototype chain, which an entry without a prototype
+                //     chain validity can only tell for shapes without a prototype.
+                PropertyLookupCacheEntryType::GetMissingProperty
+                    if entry.prototype_chain_validity.is_none()
+                        && shape.is_some_and(|shape| shape.prototype().is_some()) =>
+                {
+                    continue;
+                }
+                PropertyLookupCacheEntryType::GetMissingProperty => PropertyCacheEntryType::GetMissingProperty,
+            };
+            let prototype_property = prototype_property_object(&entry);
+            let accessor_function = entry_accessor_function(&entry).map(|function| {
+                let cell = self.cell(function);
+                let direct_call = self.method_direct_call(function.upcast::<Object>());
+                AccessorFunctionSnapshot {
+                    function: cell,
+                    intrinsic: intrinsic_of(self.vm, Some(Value::from_object(function.upcast::<Object>()).as_cell())),
+                    inline_executable: self.inline_executable_index(
+                        Some(Value::from_object(function.upcast::<Object>()).as_cell()),
+                        caller,
+                    ),
+                    native: self.native_accessor_target(function, cell),
+                    direct_call: self.snapshot.add_optional(direct_call),
+                }
+            });
+            let prototype_property_direct_call = prototype_property.and_then(|object| self.method_direct_call(object));
+            let row = PropertyCacheEntrySnapshot {
+                entry_type,
+                property_offset: entry.property_offset,
+                shape_dictionary_generation: entry.shape.map_or(0, |key| key.dictionary_generation),
+                shape_is_dictionary: shape.is_some_and(|shape| shape.is_dictionary()),
+                shape_is_stable: self.may_rely_on_stable_shapes && shape.is_some_and(|shape| shape.is_stable()),
+                writes_data_property: entry.writes_data_property,
+                new_shape: self.optional_cell(entry.new_shape),
+                shape: self.optional_cell(shape),
+                prototype: self.optional_cell(entry.prototype),
+                prototype_chain_validity: self.optional_cell(entry.prototype_chain_validity),
+                prototype_chain_valid: entry
+                    .prototype_chain_validity
+                    .is_some_and(|validity| validity.is_valid()),
+                key: (entry.key != 0).then(|| self.cell(Value::from_bits(entry.key).as_cell())),
+                key_value: entry.key,
+                prototype_property: self.optional_cell(prototype_property),
+                prototype_property_intrinsic: intrinsic_in_realm(
+                    self.vm,
+                    prototype_property.map(|object| Value::from_object(object).as_cell()),
+                    caller.realm,
+                ),
+                prototype_property_inline_executable: prototype_property.and_then(|object| {
+                    self.inline_executable_index(Some(Value::from_object(object).as_cell()), caller)
+                }),
+                prototype_property_direct_call: self.snapshot.add_optional(prototype_property_direct_call),
+                // NB: Watching a slot allocates, which collects no garbage while the snapshot is taken. Slots
+                //     replaced while watched are checked instead, as invalidated code learns nothing, while the
+                //     check learns from its exit.
+                prototype_property_watchpoint: entry
+                    .prototype
+                    .filter(|_| prototype_property.is_some() || accessor_function.is_some())
+                    .filter(|holder| !holder.shape().was_slot_replaced(entry.property_offset))
+                    .and_then(|holder| {
+                        holder
+                            .shape()
+                            .watch_slot_for_replacements(self.vm, entry.property_offset)
+                    })
+                    .map(|set| self.cell(set)),
+                accessor_function,
+                property_holds_data: property_holds_data(&entry),
+                holds_accessor: entry_holds_accessor(&entry),
+            };
+            self.snapshot.push(row);
+        }
+        PropertyCacheSnapshot {
+            kind,
+            entries: self.snapshot.end(entries),
+            ..Default::default()
+        }
+    }
+
+    /// How the proxies that `cache`, of a GetById of `executable`, saw get the property, if it saw nothing else and JIT
+    /// code may call the trap that the handler it remembers has or inherits.
+    fn proxy_get(&mut self, executable: Gc<Executable>, cache: &PropertyLookupCache) -> Option<ProxyGetSnapshot> {
+        let entry = cache.first_entry()?;
+        if entry.entry_type != PropertyLookupCacheEntryType::GetThroughProxy {
+            return None;
+        }
+        let key = executable.property_key(entry.property_offset as usize);
+        let handler = entry.prototype?;
+        if !key.is_string() {
+            return None;
+        }
+        let shape = handler.shape();
+        let (holder, trap_offset) = ProxyObject::find_get_trap(handler)?;
+        let trap_holder = if holder == handler {
+            None
+        } else {
+            let validity = shape.prototype()?.shape().prototype_chain_validity()?;
+            if !validity.is_valid() {
+                return None;
+            }
+            Some((self.cell(holder), self.cell(validity)))
+        };
+        let trap = holder.get_direct(trap_offset);
+        if !trap.is_object() {
+            return None;
+        }
+        let trap = self.method_direct_call(trap.as_object())?;
+        // NB: Making the string allocates, which collects no garbage while the snapshot is taken.
+        let key = key.to_value(self.vm);
+        Some(ProxyGetSnapshot {
+            shape: self.cell(entry.shape?.shape),
+            handler_shape: self.cell(shape),
+            handler_dictionary_generation: shape.is_dictionary().then(|| shape.dictionary_generation()),
+            trap_holder,
+            trap_offset,
+            trap,
+            key: key.0,
+            key_cell: self.cell(key.as_cell()),
+        })
     }
 
     /// The object `prototype`, the prototype of the primitives of `receiver`, holds in the property of `cache`, if the
@@ -917,6 +787,7 @@ impl SnapshotBuilder<'_> {
         entry: &PropertyLookupCacheEntryData,
         receiver: PrimitiveReceiver,
         prototype: Gc<Object>,
+        realm: Gc<Realm>,
     ) -> Option<PrimitiveMethodSnapshot> {
         let shape = prototype.shape();
         if entry.entry_type != PropertyLookupCacheEntryType::GetOwnProperty
@@ -936,7 +807,7 @@ impl SnapshotBuilder<'_> {
         Some(PrimitiveMethodSnapshot {
             receiver,
             method: self.cell(value.as_object()),
-            intrinsic: intrinsic_of(self.vm, Some(value.as_cell())),
+            intrinsic: intrinsic_in_realm(self.vm, Some(value.as_cell()), realm),
             watchpoint: self.cell(watchpoint),
         })
     }
@@ -949,11 +820,10 @@ impl SnapshotBuilder<'_> {
         let environment = realm.global_declarative_environment();
         let environment_serial = environment.environment_serial_number();
         let shape = object.shape();
-        let global_caches = executable.global_variable_caches();
         let caches = self.snapshot.begin();
-        for cache in global_caches {
-            let entry = self.global_cache(cache, object, environment, environment_serial, shape, caller);
-            self.snapshot.push(entry);
+        for cache in executable.global_variable_caches() {
+            let row = self.global_cache(cache, object, environment, environment_serial, shape, caller);
+            self.snapshot.push(row);
         }
         let caches = self.snapshot.end(caches);
         GlobalsSnapshot {
@@ -1020,7 +890,12 @@ impl SnapshotBuilder<'_> {
             bits: value.0,
             inline_executable: caller.and_then(|caller| self.inline_executable_index(cell, caller)),
             cell: cell.map(|cell| self.cell(cell)),
-            intrinsic: intrinsic_of(self.vm, cell),
+            is_plain_object: value.is_object() && core::ptr::eq(value.as_object().class(), Object::CLASS),
+            stable_shape: (self.may_rely_on_stable_shapes && value.is_object())
+                .then(|| value.as_object().shape())
+                .filter(|shape| shape.is_stable())
+                .map(|shape| self.cell(shape)),
+            intrinsic: intrinsic_in_realm(self.vm, cell, realm),
             has_instance: self.ordinary_has_instance(value, realm),
             typed_array: value
                 .is_object()
@@ -1041,10 +916,13 @@ impl SnapshotBuilder<'_> {
                         Kind::Float64Array => TypedArrayElement::Float64,
                         _ => return None,
                     };
+                    let data_offset = array.cached_data_offset();
                     Some(TypedArraySnapshot {
                         element,
-                        fixed_length: (array.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID)
-                            .then(|| array.array_length.length.get())
+                        storage: (data_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID)
+                            .then(|| (CellId::from_address(array.as_ptr() as u64), data_offset as u64)),
+                        fixed_length: (data_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID)
+                            .then(|| array.array_length().length())
                             .and_then(|length| u32::try_from(length).ok()),
                     })
                 }),
@@ -1052,30 +930,37 @@ impl SnapshotBuilder<'_> {
     }
 
     /// How `instanceof` with `value` on its right-hand side runs, if `value` is a function that inherits the
-    /// `@@hasInstance` of `%Function.prototype%` of `realm`, which is neither writable nor configurable: its shape, which
-    /// tells that while the function keeps it, and where its `prototype` property is.
+    /// `@@hasInstance` of `%Function.prototype%` of `realm`, which is neither writable nor configurable: its shape, where
+    /// its `prototype` property is, and what tells that the objects it inherits through still have no `@@hasInstance`.
     fn ordinary_has_instance(&mut self, value: Value, realm: Gc<Realm>) -> Option<OrdinaryHasInstanceSnapshot> {
         if !value.is_function() || value.as_function().downcast::<BoundFunction>().is_some() {
             return None;
         }
         let function = value.as_object();
         let shape = function.shape();
-        let has_instance = PropertyKey::from(self.vm.well_known_symbols().has_instance);
-        if !function.has_ordinary_get_own_property_for(self.vm, &has_instance)
-            || shape.prototype() != Some(realm.function_prototype())
-            || shape.lookup(&has_instance).is_some()
-        {
+        let function_prototype = realm.function_prototype();
+        if !inherits_has_instance_from(self.vm, function, function_prototype) {
             return None;
         }
-        // NB: ECMAScript functions create their prototype property lazily, but one in their shape is the one they have.
-        let prototype = shape.lookup(&self.vm.names.prototype)?;
-        if function.get_direct(prototype.offset).is_accessor() {
-            return None;
-        }
+        // NB: The shape of the function tells its prototype. A function that does not inherit from %Function.prototype%
+        //     directly, like a derived class, finds the method past the objects in between only while they and their
+        //     prototypes stay as they are, which the prototype chain validity of the first of them tells.
+        let prototype_chain_validity = match shape.prototype() {
+            Some(prototype) if prototype == function_prototype => None,
+            Some(prototype) => Some(
+                prototype
+                    .shape()
+                    .prototype_chain_validity()
+                    .filter(|validity| validity.is_valid())?,
+            ),
+            None => return None,
+        };
+        let (prototype_offset, _) = own_prototype_data_property(function)?;
         Some(OrdinaryHasInstanceSnapshot {
             shape: self.cell(shape),
             dictionary_generation: shape.is_dictionary().then(|| shape.dictionary_generation()),
-            prototype_offset: prototype.offset,
+            prototype_chain_validity: self.optional_cell(prototype_chain_validity),
+            prototype_offset,
         })
     }
 
@@ -1088,8 +973,7 @@ impl SnapshotBuilder<'_> {
             function: self.cell(function),
             formal_parameter_count: function.formal_parameter_count(),
             strict: executable.is_strict_mode(),
-            // NB: Arrow functions resolve `this` through their environments.
-            uses_this: function.uses_this() && function.this_mode() != ThisMode::Lexical,
+            uses_this: function.uses_this(),
             global_this: self.cell(realm.global_environment().global_this_value()),
             realm: self.cell(realm),
             shared_data: self.cell(function.shared_data()),
@@ -1129,12 +1013,13 @@ impl SnapshotBuilder<'_> {
         }
     }
 
-    /// Whether an ECMAScript function can be inlined, per the inlining contract in the JIT design.
-    fn inlining_candidate_ecmascript(
+    /// Whether the target of a call site can be inlined, per the inlining contract in the JIT design.
+    fn inlining_candidate(
         &self,
-        function: Gc<EcmascriptFunctionObject>,
+        target: Option<Gc<CellHeader>>,
         caller_realm: Gc<Realm>,
     ) -> Option<Gc<EcmascriptFunctionObject>> {
+        let function = ecmascript_function(target)?;
         // NB: can_inline_call() rules out generators, async functions and class constructors.
         if !function.can_inline_call()
             || function.needs_environment_or_this_value_resolution()
@@ -1145,16 +1030,6 @@ impl SnapshotBuilder<'_> {
         }
         let limit = self.vm.jit.options.inline_max_size;
         (instruction_count(&function.inline_call_executable(), limit) <= limit).then_some(function)
-    }
-
-    /// Whether the target of a call site can be inlined, per the inlining contract in the JIT design.
-    fn inlining_candidate(
-        &self,
-        target: Option<Gc<CellHeader>>,
-        caller_realm: Gc<Realm>,
-    ) -> Option<Gc<EcmascriptFunctionObject>> {
-        let function = ecmascript_function(target)?;
-        self.inlining_candidate_ecmascript(function, caller_realm)
     }
 
     fn inline_executable_index(&mut self, target: Option<Gc<CellHeader>>, caller: &Entry) -> Option<u32> {
@@ -1169,13 +1044,18 @@ impl SnapshotBuilder<'_> {
     /// inlining budget: their calls are what the code would otherwise spend the most on.
     fn inlined_builtin_index(&mut self, builtin: Gc<NativeJavaScriptBackedFunction>, caller: &Entry) -> Option<u32> {
         let function = InlinedFunction::Builtin(builtin);
-        if let Some(index) = vec_map_get(&self.indices, &function) {
-            return Some(index);
+        if let Some(index) = self.indices.get(&function) {
+            return Some(*index);
         }
         if caller.depth + 1 > self.vm.jit.options.inline_depth {
             return None;
         }
         let executable = builtin.shared_data().executable()?;
+        // NB: A callee still in WarmingUp has collected no feedback, so inlining it would only fill the caller with
+        //     NoFeedback exits. Its own calls warm it up.
+        if executable.interpreter_tier() == super::InterpreterTier::WarmingUp {
+            return None;
+        }
         let index = u32::try_from(self.entries.len()).expect("the executable count fits in u32");
         self.entries.push(Entry {
             executable,
@@ -1183,7 +1063,7 @@ impl SnapshotBuilder<'_> {
             realm: builtin.realm(),
             depth: caller.depth + 1,
         });
-        self.indices.push((function, index));
+        self.indices.insert(function, index);
         Some(index)
     }
 
@@ -1191,27 +1071,31 @@ impl SnapshotBuilder<'_> {
     /// it captures by their size and depth; the graph builder decides which it inlines, within the budget of
     /// `InliningLimits`.
     fn inlined_function_index(&mut self, function: Gc<EcmascriptFunctionObject>, caller: &Entry) -> Option<u32> {
-        let key = InlinedFunction::Ecmascript(function);
-        if let Some(index) = vec_map_get(&self.indices, &key) {
-            return Some(index);
+        if let Some(index) = self.indices.get(&InlinedFunction::Ecmascript(function)) {
+            return Some(*index);
         }
         let executable = function.bytecode_executable()?;
+        // NB: A callee still in WarmingUp has collected no feedback, so inlining it would only fill the caller with
+        //     NoFeedback exits. Its own calls warm it up.
+        if executable.interpreter_tier() == super::InterpreterTier::WarmingUp {
+            return None;
+        }
         if caller.depth + 1 > self.vm.jit.options.inline_depth {
             return None;
         }
         let index = u32::try_from(self.entries.len()).expect("the executable count fits in u32");
         self.entries.push(Entry {
             executable,
-            function: Some(key),
+            function: Some(InlinedFunction::Ecmascript(function)),
             realm: function.realm().expect("an ECMAScript function has a realm"),
             depth: caller.depth + 1,
         });
-        self.indices.push((key, index));
+        self.indices.insert(InlinedFunction::Ecmascript(function), index);
         Some(index)
     }
 
     /// Describes how the single callee of a call site forwarded its calls, if the snapshot can describe it.
-    fn forwarded_call(&mut self, call: &CallFeedback, caller: &Entry) -> Option<ForwardedCallSnapshot> {
+    fn forwarded_call(&mut self, call: CallSite<'_>, caller: &Entry) -> Option<ForwardedCallSnapshot> {
         let target = call.forwarded_target()?;
         let forwarding = match call.forwarding.get() {
             forwarding if forwarding == CallFeedbackForwarding::Apply as u8 => Forwarding::Apply,
@@ -1227,10 +1111,7 @@ impl SnapshotBuilder<'_> {
         let mut snapshot = ForwardedCallSnapshot {
             forwarding,
             target: self.cell(target),
-            target_intrinsic: intrinsic_of(self.vm, Some(target)),
-            target_realm: target
-                .downcast::<RawNativeFunction>()
-                .map(|raw_native| self.cell(raw_native.realm())),
+            target_intrinsic: intrinsic_in_realm(self.vm, Some(target), caller.realm),
             argument_count: u32::from(call.forwarded_argument_count.get()),
             inline_executable: match bound {
                 Some(bound) if bound.bound_arguments().len() > ForwardedCallSnapshot::MAX_INLINED_BOUND_ARGUMENTS => {
@@ -1242,20 +1123,29 @@ impl SnapshotBuilder<'_> {
             bound_arguments_start: 0,
             bound_argument_count: 0,
             native_call: None,
+            direct_call: List::empty(),
         };
-        if forwarding == Forwarding::Call
-            && let Some((function, entry)) = native_function_call_target(self.vm, target)
+        if forwarding == Forwarding::Callback {
+            self.describe_callback(&mut snapshot, call, target, caller);
+        }
+        let passes_arguments_on = match bound {
+            Some(bound) => bound.bound_arguments().is_empty(),
+            None => forwarding == Forwarding::Call,
+        };
+        if passes_arguments_on
+            && let Some((function, entry)) = native_function_call_target(self.vm, target, caller.realm)
         {
             snapshot.native_call = Some(NativeCallTarget {
                 function: self.cell(function),
                 realm: self.cell(function.realm()),
                 entry,
                 direct_getter: None,
+                host_member: host_member_of(self.vm, entry),
             });
         }
-        // NB: Only calls of inlining candidates use the bound values.
+        // NB: Only calls of inlining candidates and of native functions use the bound values.
         if let Some(bound) = bound
-            && snapshot.inline_executable.is_some()
+            && (snapshot.inline_executable.is_some() || snapshot.native_call.is_some())
         {
             // NB: The bound function, which the code checks the callee against and so embeds, keeps its bound values
             //     alive. The snapshot notes their cells, which keeps them in place until the code is installed.
@@ -1271,22 +1161,45 @@ impl SnapshotBuilder<'_> {
         Some(snapshot)
     }
 
-    /// Describes the single constructor of a construct site if JIT code can inline its construct: a base constructor
-    /// without fields (whose construct only creates `this` before running its body), or a derived constructor whose
-    /// chain of [[Prototype]]s up to such a base constructor are derived constructors, with a function object of a
-    /// shape that has its "prototype" as a data property holding an object.
-    fn construct_target_ecmascript(
+    /// Describes the callback that the single callee of a call site, a builtin written in JavaScript, called back,
+    /// like `call_feedback()` describes the single callee of a call site: which intrinsic it is, if it is one of the
+    /// code's realm, and how JIT code can call it directly. The builtin's calls of its callback are built from this.
+    fn describe_callback(
         &mut self,
-        function: Gc<EcmascriptFunctionObject>,
+        snapshot: &mut ForwardedCallSnapshot,
+        call: CallSite<'_>,
+        target: Gc<CellHeader>,
         caller: &Entry,
-    ) -> Option<ConstructTarget> {
-        // NB: The super() of an inlined derived constructor initializes its instance elements through the slow path of
-        //     BindThisFromSuperCall.
+    ) {
+        let closures = call.flags.get() & call_feedback_flags::FORWARDED_CLOSURES != 0;
+        // NB: The template of a direct call's function environment is one of the executable whose call it is, and the
+        //     builtin calls its callback, not the executable this site is in. Like methods of prototypes, callbacks
+        //     that need a function environment get no direct call.
+        if let Some(function) = ecmascript_function(Some(target))
+            .filter(|function| function.can_inline_call() && !function.function_environment_needed())
+        {
+            let target = self.direct_call_target_snapshot(function, None, closures);
+            snapshot.direct_call = self.snapshot.add(&[target]);
+        } else if !closures && let Some((function, entry)) = native_function_call_target(self.vm, target, caller.realm)
+        {
+            snapshot.native_call = Some(NativeCallTarget {
+                function: self.cell(function),
+                realm: self.cell(function.realm()),
+                entry,
+                direct_getter: None,
+                host_member: host_member_of(self.vm, entry),
+            });
+        }
+    }
+
+    /// Describes the single constructor of a construct site if JIT code can inline its construct: a base constructor
+    /// (whose construct only creates `this` before running its body), or a derived constructor whose chain of
+    /// [[Prototype]]s up to such a base constructor are derived constructors, with a function object of a shape that has
+    /// its "prototype" as a data property holding an object.
+    fn construct_target(&mut self, target: Option<Gc<CellHeader>>, caller: &Entry) -> Option<ConstructTarget> {
+        let function = ecmascript_function(target)?;
         let inlinable = |constructor: Gc<EcmascriptFunctionObject>| {
             constructor.has_constructor()
-                && (constructor.constructor_kind() == ConstructorKind::Derived
-                    || !constructor.has_class_data()
-                    || constructor.private_methods_count() == 0)
                 && !constructor.allocates_function_environment()
                 && !constructor.contains_direct_call_to_eval()
                 && constructor.realm() == Some(caller.realm)
@@ -1320,6 +1233,12 @@ impl SnapshotBuilder<'_> {
         let limit = MAX_INLINED_CONSTRUCT_INSTRUCTION_COUNT;
         for level in 0..chain.len() {
             let constructor = chain.get(level).expect("the level is in the chain");
+            // NB: An object with more properties gets a dictionary shape, which is its own.
+            if constructor.private_methods_count() + constructor.fields_count()
+                > MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY as usize
+            {
+                return None;
+            }
             if instruction_count(&*constructor.bytecode_executable()?, limit) > limit {
                 return None;
             }
@@ -1335,7 +1254,7 @@ impl SnapshotBuilder<'_> {
         if function_shape.is_dictionary() {
             return None;
         }
-        let metadata = function_shape.lookup(&self.vm.names.prototype)?;
+        let metadata = function_shape.lookup(&NAMES.prototype)?;
         let prototype = function.get_direct(metadata.offset);
         if !prototype.is_object() {
             return None;
@@ -1353,12 +1272,8 @@ impl SnapshotBuilder<'_> {
         let base = chain
             .get(chain.len() - 1)
             .expect("the chain ends with a base constructor");
-        let (this_shape, literal_fields) = if base.has_class_data() {
-            let (shape, fields) = self.literal_instance_fields(base, this_shape)?;
-            (shape, Some(fields))
-        } else {
-            (this_shape, None)
-        };
+        let (private_methods, shape_before_fields) = self.private_methods(base, this_shape);
+        let (field_definitions, body_this_shape) = self.field_definitions(base, shape_before_fields);
         let index = self.inlined_function_index(function, caller)?;
         let mut indices = vec![index];
         for level in 1..chain.len() {
@@ -1366,21 +1281,10 @@ impl SnapshotBuilder<'_> {
             let parent = chain.get(level).expect("the level is in the chain");
             indices.push(self.inlined_function_index(parent, &entry)?);
         }
-        if let Some(fields) = literal_fields {
-            vec_map_insert(
-                &mut self.scratch.literal_instance_fields,
-                *indices.last().expect("the chain ends with a base constructor"),
-                fields,
-            );
-        }
-        for (level, index) in indices.iter().enumerate().take(chain.len() - 1) {
-            let constructor = chain.get(level).expect("the level is in the chain");
-            if let Some(fields) = self.derived_instance_fields(constructor) {
-                vec_map_insert(&mut self.scratch.derived_instance_fields, *index, fields);
-            }
-        }
-        if chain.len() == 1 {
-            vec_map_insert(&mut self.construct_this_shapes, index, this_shape);
+        if chain.len() == 1
+            && let Some(shape) = body_this_shape
+        {
+            self.construct_this_shapes.insert(index, shape);
         }
         let mut super_constructor = None;
         for level in (0..chain.len() - 1).rev() {
@@ -1390,7 +1294,7 @@ impl SnapshotBuilder<'_> {
                 function_shape: self.cell(chain.get(level).expect("the level is in the chain").shape()),
                 derived: level + 2 < chain.len(),
             };
-            vec_map_insert(&mut self.scratch.super_constructors, indices[level], target);
+            self.super_constructors.insert(indices[level], target);
             super_constructor = Some(target);
         }
         Some(ConstructTarget {
@@ -1400,92 +1304,114 @@ impl SnapshotBuilder<'_> {
             prototype: self.cell(prototype),
             this_shape: self.cell(this_shape),
             reserve: base.shared_data().current_construct_reserve(),
+            private_methods: self.snapshot.add(&private_methods),
+            field_definitions: self.snapshot.add(&field_definitions),
             super_constructor,
         })
     }
 
-    /// The values InitializeInstanceElements gives `this` of the base constructor `constructor`, whose construct
-    /// creates it with `shape`, by property offset, if its instance elements are only fields with string or symbol
-    /// names whose initial values are no cells (from literals) or absent, and the shape `this` has after that.
-    fn literal_instance_fields(
+    /// The initializers of the fields of `function`, whose executable is that of `entry`, if it is a class constructor.
+    fn field_initializers(
+        &mut self,
+        function: Gc<EcmascriptFunctionObject>,
+        entry: &Entry,
+    ) -> Option<FieldInitializersSnapshot> {
+        // NB: Other constructors that run the code of the compiled function have other initializers.
+        let is_only_function = entry.function.is_some() || function.shared_data().closure_count() == ClosureCount::One;
+        if !is_only_function {
+            return None;
+        }
+        let mut inline_executables = Vec::with_capacity(function.fields_count());
+        for index in 0..function.fields_count() {
+            inline_executables.push(match function.field(index).initializer {
+                ClassFieldInitializer::Function(initializer) => {
+                    self.inline_executable_index(Some(initializer.upcast::<CellHeader>()), entry)
+                }
+                ClassFieldInitializer::Value(_) | ClassFieldInitializer::Empty => None,
+            });
+        }
+        inline_executables
+            .iter()
+            .any(Option::is_some)
+            .then(|| FieldInitializersSnapshot {
+                constructor: self.cell(function),
+                inline_executables: self.snapshot.add(&inline_executables),
+            })
+    }
+
+    /// What the private methods of the base constructor `constructor`, whose construct creates `this` with `shape`, do to
+    /// it, and the shape it has after that.
+    fn private_methods(
         &mut self,
         constructor: Gc<EcmascriptFunctionObject>,
         shape: Gc<Shape>,
-    ) -> Option<(Gc<Shape>, LiteralFieldValues)> {
-        let (shape, fields) = self.literal_field_definitions(constructor, shape, false)?;
-        let values = self
-            .snapshot
-            .add_exact_iter(fields.into_iter().map(|(offset, value, _)| (offset, value)));
-        Some((shape, values))
-    }
-
-    /// How InitializeInstanceElements of the derived constructor `constructor` defines its fields on objects of the
-    /// shape it always initialized so far (see `ExecutableSnapshot::derived_instance_fields`), if they are literal
-    /// fields (see literal_instance_fields()) whose names objects of that shape do not have yet, and it allows
-    /// extensions.
-    fn derived_instance_fields(&mut self, constructor: Gc<EcmascriptFunctionObject>) -> Option<DerivedInstanceFields> {
-        if constructor.constructor_kind() != ConstructorKind::Derived || !constructor.has_class_data() {
-            return None;
-        }
-        let shape = constructor.instance_elements_shape()?;
-        if shape.is_dictionary() || shape.is_non_extensible() {
-            return None;
-        }
-        let own_property_count = shape.property_count();
-        let (_, fields) = self.literal_field_definitions(constructor, shape, true)?;
-        // NB: Defining a property the object has already may fail or change its attributes.
-        if fields.iter().any(|(offset, _, _)| *offset < own_property_count) {
-            return None;
-        }
-        Some(DerivedInstanceFields {
-            shape: self.cell(shape),
-            fields: self.snapshot.add(&fields),
-        })
-    }
-
-    /// The fields InitializeInstanceElements of `constructor` defines on an ordinary object of `shape`, if its instance
-    /// elements are only fields with string or symbol names whose initial values are no cells (from literals) or
-    /// absent: the shape the object has after that, and in order, each field's property offset, its value, and with
-    /// `with_shapes` the shape the object gets if the field adds the property.
-    fn literal_field_definitions(
-        &mut self,
-        constructor: Gc<EcmascriptFunctionObject>,
-        shape: Gc<Shape>,
-        with_shapes: bool,
-    ) -> Option<(Gc<Shape>, Vec<FieldDefinition>)> {
-        if constructor.private_methods_count() != 0 {
-            return None;
-        }
+    ) -> (Vec<PrivateMethodSnapshot>, Gc<Shape>) {
         let mut shape = shape;
-        let mut values = Vec::new();
+        let mut methods = Vec::new();
+        for index in 0..constructor.private_methods_count() {
+            // 7.3.29 PrivateMethodOrAccessorAdd ( O, method ), https://tc39.es/ecma262/#sec-privatemethodoraccessoradd
+            // 5. Append method to O.[[PrivateElements]].
+            let method = constructor.private_method(index);
+            let attributes = attributes_for(method.value, PropertyAttributes::default());
+            shape = shape.create_put_transition(self.vm, &method.key.property_key(), attributes);
+            methods.push(PrivateMethodSnapshot {
+                offset: shape.property_count() - 1,
+                new_shape: self.cell(shape),
+                value: self.value_bits(method.value),
+                cell: self.cell(method.value.as_cell()),
+            });
+        }
+        (methods, shape)
+    }
+
+    /// What the fields of the base constructor `constructor`, whose `this` has `shape` before them, do to it, up to the
+    /// first field that is not added by its shape, and the shape `this` has when the body of the constructor starts, if
+    /// that is known.
+    fn field_definitions(
+        &mut self,
+        constructor: Gc<EcmascriptFunctionObject>,
+        shape: Gc<Shape>,
+    ) -> (Vec<FieldDefinitionSnapshot>, Option<Gc<Shape>>) {
+        let mut definitions = Vec::new();
+        let mut shape = shape;
         for index in 0..constructor.fields_count() {
             let field = constructor.field(index);
-            let ClassElementName::PropertyKey(key) = &field.name else {
-                return None;
-            };
+            let key = field.name.storage_key();
             // NB: Fields with index names go to the indexed elements.
             if key.is_number() {
-                return None;
+                return (definitions, None);
             }
-            let value = match field.initializer {
-                ClassFieldInitializer::Value(value) if !value.is_cell() => value,
-                ClassFieldInitializer::Empty => Value::UNDEFINED,
-                _ => return None,
-            };
             // 7.3.33 DefineField ( receiver, fieldRecord ), https://tc39.es/ecma262/#sec-definefield
-            // 6.b. Perform ? CreateDataPropertyOrThrow(receiver, fieldName, initValue).
+            // 5. If fieldName is a Private Name, then
+            //    a. Perform ? PrivateFieldAdd(receiver, fieldName, initValue).
+            // 6. Else,
+            //    a. Assert: IsPropertyKey(fieldName) is true.
+            //    b. Perform ? CreateDataPropertyOrThrow(receiver, fieldName, initValue).
             // NB: For a property the object has from an earlier field of the same name, this sets the value like the
             //     interpreter does, and otherwise it adds the property.
-            let (offset, added) = match shape.lookup(key) {
-                Some(metadata) => (metadata.offset, None),
+            let from = self.cell(shape);
+            let definition = match shape.lookup(&key) {
+                Some(metadata) => FieldDefinitionSnapshot {
+                    shape: from,
+                    offset: metadata.offset,
+                    new_shape: None,
+                },
                 None => {
-                    shape = shape.create_put_transition(self.vm, key, DEFAULT_ATTRIBUTES);
-                    (shape.property_count() - 1, with_shapes.then(|| self.cell(shape)))
+                    let attributes = match field.name {
+                        ClassElementName::PropertyKey(_) => DEFAULT_ATTRIBUTES,
+                        ClassElementName::PrivateName(_) => PropertyAttributes::new(Attribute::WRITABLE),
+                    };
+                    shape = shape.create_put_transition(self.vm, &key, attributes);
+                    FieldDefinitionSnapshot {
+                        shape: from,
+                        offset: shape.property_count() - 1,
+                        new_shape: Some(self.cell(shape)),
+                    }
                 }
             };
-            values.push((offset, value.0, added));
+            definitions.push(definition);
         }
-        Some((shape, values))
+        (definitions, Some(shape))
     }
 
     /// The environment of direct calls of `function`: Some(None) if they need none of their own, and Some(index of
@@ -1529,12 +1455,11 @@ impl SnapshotBuilder<'_> {
         }
     }
 
-    /// The target through which JIT code may call `function`, a method a prototype held, directly, if it can and its
-    /// calls need no function environment (whose template would belong to the executable of the call).
-    fn prototype_method_direct_call_ecmascript(
-        &mut self,
-        function: Gc<EcmascriptFunctionObject>,
-    ) -> Option<DirectCallTarget> {
+    /// The target through which JIT code may call `object`, a method a prototype held or the function of an accessor,
+    /// directly, if it can and its calls need no function environment (whose template would belong to the executable
+    /// of the call).
+    fn method_direct_call(&mut self, object: Gc<Object>) -> Option<DirectCallTarget> {
+        let function = as_ecmascript_function_object(object)?;
         if !function.can_inline_call() || function.function_environment_needed() {
             return None;
         }
@@ -1543,127 +1468,87 @@ impl SnapshotBuilder<'_> {
 
     fn call_feedback(
         &mut self,
-        call: &CallFeedback,
+        call: CallSite<'_>,
         entry: &Entry,
         shared_flags: u8,
         shared_value: u16,
     ) -> CallFeedbackSnapshot {
         let target = call.target();
         let flags = call.flags.get() | (shared_flags & SHARED_CALL_FLAGS_MASK);
-        let value = call.value.get() | shared_value;
-        let Some(target) = target else {
-            return CallFeedbackSnapshot {
-                flags,
-                value,
-                ..CallFeedbackSnapshot::default()
-            };
-        };
-        let target_cell = self.cell(target);
         let monomorphic = flags & call_feedback_flags::POLYMORPHIC == 0;
+        // NB: The compiler knows a builtin of another realm only as a native callee (see `intrinsic_in_realm()`): not as
+        //     an intrinsic, and not as a builtin that forwards the site's calls.
+        let foreign_builtin = target
+            .and_then(|target| target.downcast::<RawNativeFunction>())
+            .is_some_and(|function| function.realm() != entry.realm);
         let mut snapshot = CallFeedbackSnapshot {
-            target: Some(target_cell),
+            target: self.optional_cell(target),
             flags,
-            value,
+            value: call.value.get() | shared_value,
+            target_intrinsic: intrinsic_in_realm(self.vm, target, entry.realm),
+            target_builtin: target.and_then(|target| target.downcast::<RawNativeFunction>()?.builtin()),
             ..CallFeedbackSnapshot::default()
         };
-        if let Some(function) = ecmascript_function(Some(target)) {
-            // Closures of one function share code. CheckClosure guards its shared data and
-            // inlined code loads the lexical environment from the callee at the call site.
-            let single_function =
-                monomorphic || flags & (call_feedback_flags::OTHER_FUNCTIONS | call_feedback_flags::SAW_NATIVE) == 0;
-            if single_function {
-                snapshot.inline_executable = self
-                    .inlining_candidate_ecmascript(function, entry.realm)
-                    .and_then(|f| self.inlined_function_index(f, entry));
-            }
-            if monomorphic {
-                if flags & call_feedback_flags::SAW_CONSTRUCT != 0 {
-                    snapshot.construct = self.construct_target_ecmascript(function, entry);
-                }
-                if flags & call_feedback_flags::FORWARDED_POLYMORPHIC == 0 {
-                    snapshot.forwarded = self.forwarded_call(call, entry);
-                }
-            }
-            // NB: The environment of a direct call's function environment is the target's, so closures with their own
-            //     environments are only called directly if they need no function environment.
-            let closures = !monomorphic;
-            if single_function
-                && function.can_inline_call()
-                && let Some(environment) = self.direct_call_environment(function)
-                && !(closures && environment.is_some())
-            {
-                snapshot.direct_call = Some(self.direct_call_target_snapshot(function, environment, closures));
-            }
-            return snapshot;
+        // NB: The call cache keeps the last callee it was linked to, which the snapshot knows as an intrinsic like the
+        //     first one, and only if it is another function.
+        if !monomorphic
+            && let Some(last) = call.last_linked_callee().filter(|last| Some(*last) != target)
+            && let Some(intrinsic) = intrinsic_in_realm(self.vm, Some(last), entry.realm)
+        {
+            snapshot.last_intrinsic = Some((self.cell(last), intrinsic));
         }
-        if let Some(raw_native) = target.downcast::<RawNativeFunction>() {
-            snapshot.target_intrinsic = intrinsic_of_raw_native(self.vm, raw_native);
-            snapshot.target_builtin = raw_native.builtin().map(|builtin| builtin as u8);
-            if monomorphic {
-                if flags & call_feedback_flags::FORWARDED_POLYMORPHIC == 0 {
-                    snapshot.forwarded = self.forwarded_call(call, entry);
-                }
-                if !FunctionPrototype::is_call_function(self.vm, &raw_native)
-                    && !FunctionPrototype::is_apply_function(self.vm, &raw_native)
-                {
-                    let entry = raw_native
-                        .native_function(self.vm)
-                        .filter(|_| RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS)
-                        .and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
-                    snapshot.native_call = Some(NativeCallTarget {
-                        function: target_cell,
-                        realm: self.cell(raw_native.realm()),
-                        entry,
-                        direct_getter: raw_native
-                            .downcast::<DirectGetterFunction>()
-                            .map(|getter| getter.descriptor),
-                    });
-                }
-            }
-            return snapshot;
+        let direct_target = direct_call_target(call, flags);
+        if monomorphic || direct_target.is_some() {
+            snapshot.inline_executable = self.inline_executable_index(target, entry);
         }
-        snapshot.target_intrinsic = intrinsic_of_constructor(target);
         if monomorphic {
-            if let Some(builtin) = builtin_inlining_candidate(Some(target), entry.realm) {
-                snapshot.inline_executable = self.inlined_builtin_index(builtin, entry);
+            if flags & call_feedback_flags::SAW_CONSTRUCT != 0 {
+                snapshot.construct = self.construct_target(target, entry);
             }
-            if flags & call_feedback_flags::FORWARDED_POLYMORPHIC == 0 {
-                snapshot.forwarded = self.forwarded_call(call, entry);
+            if target.is_some() && !foreign_builtin && flags & call_feedback_flags::FORWARDED_POLYMORPHIC == 0 {
+                let forwarded = self.forwarded_call(call, entry);
+                snapshot.forwarded = self.snapshot.add_optional(forwarded);
             }
-            if let Some(native) = target.downcast::<NativeFunction>() {
-                let entry = native
-                    .capturing_call_entry()
-                    .filter(|_| RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS)
-                    .and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
-                snapshot.native_call = Some(NativeCallTarget {
-                    function: target_cell,
-                    realm: self.cell(native.realm()),
-                    entry,
-                    direct_getter: None,
-                });
-            }
+        }
+        // NB: The environment of a direct call's function environment is the target's, so closures with their own
+        //     environments are only called directly if they need no function environment.
+        if let Some((function, closures)) = direct_target
+            && let Some(environment) = self.direct_call_environment(function)
+            && !(closures && environment.is_some())
+        {
+            let target = self.direct_call_target_snapshot(function, environment, closures);
+            snapshot.direct_call = self.snapshot.add(&[target]);
+        } else if monomorphic && let Some((function, entry)) = native_call_target(self.vm, call, entry.realm) {
+            snapshot.native_call = Some(NativeCallTarget {
+                function: self.cell(function),
+                realm: self.cell(function.realm()),
+                entry,
+                direct_getter: function
+                    .downcast::<DirectGetterFunction>()
+                    .map(|getter| getter.descriptor),
+                host_member: host_member_of(self.vm, entry),
+            });
         }
         snapshot
     }
 
-    /// The target through which JIT code may call an accessor's raw native function, whose cell is `function_cell`,
-    /// directly.
-    fn native_accessor_target_raw(
+    /// The target through which JIT code may call an accessor's function, whose cell is `function_cell`, directly,
+    /// if it is a raw native function.
+    fn native_accessor_target(
         &mut self,
-        native_function: Gc<RawNativeFunction>,
+        function: Gc<FunctionObject>,
         function_cell: CellId,
     ) -> Option<NativeCallTarget> {
-        if !RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS {
-            return None;
-        }
+        let native_function = function.downcast::<RawNativeFunction>()?;
         let entry = NonZeroU64::new(native_function.native_function(self.vm)? as usize as u64)?;
         Some(NativeCallTarget {
             function: function_cell,
             realm: self.cell(native_function.realm()),
             entry: Some(entry),
-            direct_getter: native_function
+            direct_getter: function
                 .downcast::<DirectGetterFunction>()
                 .map(|getter| getter.descriptor),
+            host_member: host_member_of(self.vm, Some(entry)),
         })
     }
 
@@ -1677,8 +1562,7 @@ impl SnapshotBuilder<'_> {
         if function.private_environment().is_some() {
             return List::empty();
         }
-        let index = vec_map_get(&self.indices, &InlinedFunction::Ecmascript(function))
-            .expect("an inlined function has an index");
+        let index = self.indices[&InlinedFunction::Ecmascript(function)];
         let defer_gc = self.defer_gc;
         let templates = closure_templates(self.vm, entry.executable, function, defer_gc, &mut self.snapshot);
         for (template_index, template) in templates.iter().enumerate() {
@@ -1756,18 +1640,12 @@ impl SnapshotBuilder<'_> {
                         let arith = self.snapshot.add(&learning.arith);
                         let value = self.snapshot.add(&learning.value);
                         let cache_value = self.snapshot.add(&learning.cache_value);
-                        const _: () = assert!(
-                            size_of::<KeyedFeedbackSnapshot>() == size_of::<u32>()
-                                && align_of::<KeyedFeedbackSnapshot>() == align_of::<u32>()
-                        );
-                        // SAFETY: `KeyedFeedbackSnapshot` is `#[repr(transparent)]` over `u32`.
-                        let keyed_slice = unsafe {
-                            ak::slice_from_raw_parts(
-                                learning.keyed_bits.as_ptr().cast::<KeyedFeedbackSnapshot>(),
-                                learning.keyed_bits.len(),
-                            )
-                        };
-                        let keyed = self.snapshot.add(keyed_slice);
+                        let mut keyed_bits = 0;
+                        let keyed = self.snapshot.add_exact_iter(learning.keyed_bits.iter().map(|&bits| {
+                            keyed_bits |= bits;
+                            KeyedFeedbackSnapshot { bits }
+                        }));
+                        self.iterator_kinds |= keyed_bits & keyed_feedback_bits::ITERATOR_KINDS_MASK;
                         (true, arith, value, cache_value, keyed)
                     } else {
                         (false, List::empty(), List::empty(), List::empty(), List::empty())
@@ -1776,7 +1654,7 @@ impl SnapshotBuilder<'_> {
             if has_feedback {
                 let call = if let Some(local_feedback) = local_feedback {
                     let call = self.snapshot.begin();
-                    for (slot, call) in local_feedback.call().iter().enumerate() {
+                    for (slot, call) in local_feedback.call_sites().enumerate() {
                         let shared_flags = self.scratch.shared_call_flags.get(slot).copied().unwrap_or(0);
                         let shared_value = self.scratch.shared_call_value.get(slot).copied().unwrap_or(0);
                         let row = self.call_feedback(call, entry, shared_flags, shared_value);
@@ -1812,17 +1690,18 @@ impl SnapshotBuilder<'_> {
         } else if let Some(feedback) = executable.feedback() {
             feedback.update_value_feedback();
             let call = self.snapshot.begin();
-            for call in feedback.call() {
+            for call in feedback.call_sites() {
                 let row = self.call_feedback(call, entry, 0, 0);
                 self.snapshot.push(row);
             }
             let call = self.snapshot.end(call);
-            let keyed = self.snapshot.add_exact_iter(
-                feedback
-                    .keyed()
-                    .iter()
-                    .map(|keyed| KeyedFeedbackSnapshot { bits: keyed.bits.get() }),
-            );
+            let mut keyed_bits = 0;
+            let keyed = self.snapshot.add_exact_iter(feedback.keyed_sites().map(|keyed| {
+                let bits = keyed.bits.get();
+                keyed_bits |= bits;
+                KeyedFeedbackSnapshot { bits }
+            }));
+            self.iterator_kinds |= keyed_bits & keyed_feedback_bits::ITERATOR_KINDS_MASK;
             let snapshot = FeedbackSnapshot {
                 arith: self.snapshot.add(cell_slice_as_values(feedback.arith())),
                 value: self.snapshot.add(cell_slice_as_values(feedback.value())),
@@ -1837,46 +1716,37 @@ impl SnapshotBuilder<'_> {
             (true, FeedbackSnapshot::default())
         };
 
-        let index = entry
-            .function
-            .and_then(|function| vec_map_get(&self.indices, &function));
-        let construct_this_shape = index.and_then(|index| vec_map_get(&self.construct_this_shapes, &index));
-        let super_constructor = index.and_then(|index| vec_map_get(&self.scratch.super_constructors, &index));
-        let literal_instance_fields =
-            index.and_then(|index| vec_map_get(&self.scratch.literal_instance_fields, &index));
-        let derived_instance_fields =
-            index.and_then(|index| vec_map_get(&self.scratch.derived_instance_fields, &index));
-        let has_instance_elements =
-            matches!(entry.function, Some(InlinedFunction::Ecmascript(function)) if function.has_class_data());
-        let primitive_prototype_shapes = if realm == self.compiled_realm {
-            self.realm_primitive_prototype_shapes
-        } else {
-            [
-                realm.string_prototype(vm).shape(),
-                realm.number_prototype(vm).shape(),
-                realm.boolean_prototype(vm).shape(),
-            ]
-        };
+        let index = entry.function.and_then(|function| self.indices.get(&function));
+        let construct_this_shape = index.and_then(|index| self.construct_this_shapes.get(index)).copied();
+        let super_constructor = index.and_then(|index| self.super_constructors.get(index)).copied();
+        let primitive_prototypes = PrimitivePrototypes::of_realm(vm, realm);
         let cache_sizes_start =
             u32::try_from(self.property_cache_sizes.len()).expect("property cache sizes count fits in u32");
         self.property_cache_sizes.reserve(caches_slice.len());
-        let mut has_megamorphic_cache = false;
         let property_caches = self.snapshot.begin();
-        for (cache_index, cache) in caches_slice.iter().enumerate() {
-            let shared_max_size = if self.use_shared_learning {
-                self.scratch.shared_max_cache_size(cache_index)
+        for (index, cache) in caches_slice.iter().enumerate() {
+            let local_size = speculated_cache_size(cache);
+            let shared_size = self.scratch.shared_max_cache_size(index);
+            let (mut row, size) = if shared_size == u8::MAX && local_size != u8::MAX {
+                (
+                    PropertyCacheSnapshot {
+                        kind: PropertyCacheKind::Megamorphic,
+                        megamorphic_for_primitives: cache.saw_primitive(),
+                        ..Default::default()
+                    },
+                    u8::MAX,
+                )
+            } else if local_size > 0 && local_size < shared_size {
+                (PropertyCacheSnapshot::default(), 0)
             } else {
-                0
+                (
+                    self.property_cache(entry, index, construct_this_shape, &primitive_prototypes),
+                    local_size,
+                )
             };
-            let (row, cache_size) = self.property_cache(
-                cache,
-                entry,
-                construct_this_shape,
-                &primitive_prototype_shapes,
-                shared_max_size,
-            );
-            has_megamorphic_cache |= row.kind == PropertyCacheKind::Megamorphic;
-            self.property_cache_sizes.push(cache_size);
+            let proxy_get = self.proxy_get(executable, cache);
+            row.proxy_get = self.snapshot.add_optional(proxy_get);
+            self.property_cache_sizes.push(size);
             self.snapshot.push(row);
         }
         let property_caches = self.snapshot.end(property_caches);
@@ -1886,58 +1756,28 @@ impl SnapshotBuilder<'_> {
         ));
         let object_shape_caches = self.snapshot.begin();
         for cache in executable.object_shape_caches() {
-            let row = cache.shape.get().map(|shape| {
-                let offsets = self.snapshot.begin();
-                for index in 0..cache.property_offsets.size() {
-                    self.snapshot.push(cache.property_offsets.get(index));
-                }
-                ObjectShapeCacheSnapshot {
-                    shape: self.shape(shape),
-                    property_offsets: self.snapshot.end(offsets),
-                }
-            });
+            let row = cache.get().map(|shape| self.shape(shape));
             self.snapshot.push(row);
         }
         let object_shape_caches = self.snapshot.end(object_shape_caches);
         let environment_templates = self.snapshot.add(&self.scratch.environment_templates);
         self.scratch.environment_templates.clear();
 
-        // NB: The same rules as ExecutionContext::keeps_private_environment() and keeps_variable_environment().
+        let intrinsics = realm.intrinsics();
+        // NB: The same rule as ExecutionContext::keeps_private_environment().
         let frame_function = match entry.function {
             Some(InlinedFunction::Ecmascript(function)) => Some(function),
             Some(InlinedFunction::Builtin(_)) => None,
             None => self.target.function(),
         };
-        let keeps_own_environments = executable.keeps_own_environments();
-        let (frames_read_private_environment_from_function, frames_read_variable_environment_from_function) =
-            match frame_function {
-                Some(function) => (
-                    !keeps_own_environments,
-                    !keeps_own_environments && !function.function_environment_needed(),
-                ),
-                None => (false, false),
-            };
-        let (new_object_shape, string_prototype, number_prototype, boolean_prototype) = if realm == self.compiled_realm
-        {
-            (
-                self.realm_new_object_shape,
-                self.realm_string_prototype,
-                self.realm_number_prototype,
-                self.realm_boolean_prototype,
-            )
-        } else {
-            let intrinsics = realm.intrinsics();
-            (
-                self.shape(intrinsics.new_object_shape()),
-                self.cell(realm.string_prototype(vm)),
-                self.cell(realm.number_prototype(vm)),
-                self.cell(realm.boolean_prototype(vm)),
-            )
-        };
+        let frames_read_private_environment_from_function =
+            frame_function.is_some() && !executable.keeps_own_environments();
         let (imports, namespace_exports) = self.imports(entry);
+        let (captured_bindings, final_bindings) = arguments_function
+            .map(|function| self.captured_bindings(function, executable, realm))
+            .unwrap_or_default();
         ExecutableSnapshot {
             frames_read_private_environment_from_function,
-            frames_read_variable_environment_from_function,
             rest_parameter_is_only_forwarded: executable.rest_parameter_is_only_forwarded(),
             unprofiled,
             bytecode: bytecode_slice,
@@ -1945,28 +1785,31 @@ impl SnapshotBuilder<'_> {
             layout: FrameLayout {
                 number_of_registers: executable.number_of_registers(),
                 registers_and_locals_count: executable.registers_and_locals_count(),
-                number_of_constants: u32::try_from(executable.constants().len())
-                    .expect("the constant count fits in u32"),
+                number_of_constants: executable.constant_count(),
                 number_of_arguments: executable.number_of_arguments(),
             },
             constants: {
-                let constants = executable.constants();
-                for &constant in constants {
+                for &constant in executable.constants() {
                     self.value_bits(constant);
                 }
-                const _: () =
-                    assert!(size_of::<Value>() == size_of::<u64>() && align_of::<Value>() == align_of::<u64>());
-                // SAFETY: `Value` is `#[repr(transparent)]` over `u64`.
-                let bits = unsafe { ak::slice_from_raw_parts(constants.as_ptr().cast::<u64>(), constants.len()) };
-                self.snapshot.add(bits)
+                self.list(executable.constants().iter().map(|constant| constant.0))
             },
-            exception_handlers: self
-                .snapshot
-                .add_exact_iter(executable.exception_handlers().iter().map(|handler| ExceptionHandler {
-                    start_offset: handler.start_offset,
-                    end_offset: handler.end_offset,
-                    handler_offset: handler.handler_offset,
-                })),
+            string_constants_are_interned: executable
+                .constants()
+                .iter()
+                .all(|constant| !constant.is_string() || constant.as_string().is_interned()),
+            short_string_constants: self.list(executable.constants().iter().map(|constant| {
+                if constant.is_string() {
+                    constant.as_string().short_string_word().unwrap_or(0)
+                } else {
+                    0
+                }
+            })),
+            exception_handlers: self.list(executable.exception_handlers().iter().map(|handler| ExceptionHandler {
+                start_offset: handler.start_offset,
+                end_offset: handler.end_offset,
+                handler_offset: handler.handler_offset,
+            })),
             exit_sites: if matches!(entry.function, Some(InlinedFunction::Builtin(_))) {
                 if self.use_shared_learning {
                     let shared_sites = self.entries[0]
@@ -1986,7 +1829,7 @@ impl SnapshotBuilder<'_> {
             },
             builtin_exit_sites: if entry.function.is_none() {
                 let sites = executable.map_jit_builtin_exit_sites(|builtin, pc, kind| (self.cell(builtin), pc, kind));
-                self.snapshot.add(&sites)
+                self.list(sites)
             } else {
                 List::empty()
             },
@@ -2005,15 +1848,12 @@ impl SnapshotBuilder<'_> {
                 None => Some(self.compiled_function_fields),
                 Some(InlinedFunction::Builtin(_)) => None,
             },
-            environment: match entry.function {
-                Some(InlinedFunction::Ecmascript(function)) => {
-                    function.environment().map(|environment| self.cell(environment))
-                }
+            private_environment: match entry.function {
+                Some(InlinedFunction::Ecmascript(function)) => self.optional_cell(function.private_environment()),
                 _ => None,
             },
-            captured_bindings: arguments_function
-                .map(|function| self.captured_bindings(function, executable, realm))
-                .unwrap_or_default(),
+            captured_bindings,
+            final_bindings,
             imports,
             namespace_exports,
             builtin: match entry.function {
@@ -2024,10 +1864,10 @@ impl SnapshotBuilder<'_> {
                 .is_some_and(|function| !function.shared_data().mapped_argument_names().is_empty()),
             supports_legacy_arguments: arguments_function
                 .is_some_and(|function| function.supports_legacy_caller_or_arguments()),
-            new_object_shape: Some(new_object_shape),
-            string_prototype: Some(string_prototype),
-            number_prototype: Some(number_prototype),
-            boolean_prototype: Some(boolean_prototype),
+            new_object_shape: Some(self.shape(intrinsics.new_object_shape())),
+            string_prototype: Some(self.cell(primitive_prototypes.string)),
+            number_prototype: Some(self.cell(primitive_prototypes.number)),
+            boolean_prototype: primitive_prototypes.boolean.map(|prototype| self.cell(prototype)),
             object_shape_caches,
             closure_templates: match entry.function {
                 None => self.closure_templates,
@@ -2044,72 +1884,57 @@ impl SnapshotBuilder<'_> {
             globals: (!matches!(entry.function, Some(InlinedFunction::Builtin(_))))
                 .then(|| self.globals(executable, entry)),
             super_constructor,
-            has_instance_elements,
-            literal_instance_fields,
-            derived_instance_fields,
-            property_key_names: if has_megamorphic_cache {
-                self.snapshot
-                    .add_exact_iter(executable.property_keys().iter().map(|key| {
-                        if key.is_string() {
-                            key.as_string().raw_identity() as u64
-                        } else {
-                            0
-                        }
-                    }))
-            } else {
-                List::empty()
-            },
+            field_initializers: frame_function.and_then(|constructor| self.field_initializers(constructor, entry)),
+            property_key_names: self.list(executable.property_keys().iter().map(|key| {
+                if key.is_string() {
+                    key.as_string().raw_identity() as u64
+                } else {
+                    0
+                }
+            })),
         }
     }
 
-    /// Object values of captured bindings of functions whose lexical environment is always their closure's
-    /// environment, while the function has no other closure, so that every frame running the code sees these
-    /// bindings. Their loads are guarded, so a reassignment or a closure created later can change the value safely.
-    /// A binding whose guard failed at any of its loads changes, so none of its loads speculates on it again.
+    /// Captured bindings of functions whose lexical environment is always their closure's environment, while the
+    /// function has no other closure, so that every frame running the code sees these bindings.
+    ///
+    /// The first ones are those that hold objects but may be assigned again. Their loads are guarded, so a reassignment
+    /// or a closure created later can change the value safely. A binding whose guard failed at any of its loads
+    /// changes, so none of its loads speculates on it again.
+    ///
+    /// The others keep their values (see `DeclarativeEnvironment::final_binding_value()`), and the code depends on that.
     fn captured_bindings(
         &mut self,
         function: Gc<EcmascriptFunctionObject>,
         executable: Gc<Executable>,
         realm: Gc<Realm>,
-    ) -> List<(EnvironmentCoordinate, GlobalValueSnapshot)> {
-        if function.allocates_function_environment()
-            || function.shared_data().closure_count() != ClosureCount::One
-            || executable.code().captured_bindings_known_empty()
-        {
-            return List::empty();
+    ) -> (
+        List<(EnvironmentCoordinate, GlobalValueSnapshot)>,
+        List<FinalBindingSnapshot>,
+    ) {
+        if function.allocates_function_environment() || function.shared_data().closure_count() != ClosureCount::One {
+            return Default::default();
+        }
+        if executable.code().captured_bindings_known_empty() {
+            return Default::default();
         }
         let loads = get_or_compute_captured_binding_loads(&executable);
-        if loads.is_empty() {
-            return List::empty();
-        }
-        let has_local_exits = executable.jit_exit_site_count() != 0;
-        let has_shared_exits = !self.scratch.shared_exit_sites.is_empty();
-        self.scratch.changed_captured_bindings.clear();
-        if has_local_exits || has_shared_exits {
-            let exit_sites = if has_local_exits {
-                executable.jit_exit_sites()
-            } else {
-                Vec::new()
-            };
-            let shared_exit_sites = &self.scratch.shared_exit_sites;
-            self.scratch.changed_captured_bindings.extend(
-                loads
-                    .iter()
-                    .filter(|&&(_, pc)| {
-                        exit_sites.contains(&(pc, ExitKind::UnexpectedValue))
-                            || shared_exit_sites.contains(&(pc, ExitKind::UnexpectedValue))
-                    })
-                    .map(|&(coordinate, _)| coordinate),
-            );
-        }
+        let exit_sites = executable.jit_exit_sites();
+        let changed: Vec<EnvironmentCoordinate> = loads
+            .iter()
+            .filter(|&&(_, pc)| exit_sites.contains(&(pc, ExitKind::UnexpectedValue)))
+            .map(|&(coordinate, _)| coordinate)
+            .collect();
+        let mut final_bindings: Vec<FinalBindingSnapshot> = Vec::new();
         let bindings = self.snapshot.begin::<(EnvironmentCoordinate, GlobalValueSnapshot)>();
-        for &(coordinate, _) in &*loads {
+        for &(coordinate, _) in loads.iter() {
             let is_captured = self
                 .snapshot
                 .rows_of(&bindings)
                 .iter()
-                .any(|(captured, _)| *captured == coordinate);
-            if self.scratch.changed_captured_bindings.contains(&coordinate) || is_captured {
+                .any(|(captured, _)| *captured == coordinate)
+                || final_bindings.iter().any(|binding| binding.coordinate == coordinate);
+            if is_captured {
                 continue;
             }
             let mut environment = function.environment();
@@ -2128,13 +1953,28 @@ impl SnapshotBuilder<'_> {
             if coordinate.index as usize >= environment.binding_count.get() as usize {
                 continue;
             }
-            let value = environment.get_initialized_binding_value_direct(coordinate.index as usize);
-            if value.is_object() {
+            let index = coordinate.index as usize;
+            let is_immutable = !environment.binding_is_mutable(index);
+            if (is_immutable || self.may_rely_on_unassigned_bindings)
+                && let Some(value) = environment.final_binding_value(self.vm, index)
+            {
+                final_bindings.push(FinalBindingSnapshot {
+                    coordinate,
+                    value: self.global_value(value, realm, None),
+                    shared_data: self.cell(function.shared_data()),
+                    environment: self.cell(Gc::from_ref(environment)),
+                    is_immutable,
+                });
+                continue;
+            }
+            let value = environment.get_initialized_binding_value_direct(index);
+            if value.is_object() && !changed.contains(&coordinate) {
                 let row = (coordinate, self.global_value(value, realm, None));
                 self.snapshot.push(row);
             }
         }
-        self.snapshot.end(bindings)
+        let bindings = self.snapshot.end(bindings);
+        (bindings, self.snapshot.add(&final_bindings))
     }
 
     /// What the imports and the exports of imported namespace objects give that the executable of `entry` reads.
@@ -2220,8 +2060,6 @@ impl SnapshotBuilder<'_> {
     }
 }
 
-/// Returns the cached bytecode scan of captured binding loads for `executable`, sharing the immutable
-/// result across realms linking the same `ExecutableData`.
 fn get_or_compute_captured_binding_loads(executable: &Executable) -> Arc<[(EnvironmentCoordinate, u32)]> {
     Arc::clone(executable.jit_state().captured_binding_loads.get_or_init(|| {
         if let Some(cached) = executable.code().cached_captured_binding_loads() {
@@ -2232,9 +2070,7 @@ fn get_or_compute_captured_binding_loads(executable: &Executable) -> Arc<[(Envir
             executable.code().mark_captured_bindings_empty();
             return Arc::from(loads);
         }
-        executable
-            .code()
-            .set_cached_captured_binding_loads(Arc::from(loads))
+        executable.code().set_cached_captured_binding_loads(Arc::from(loads))
     }))
 }
 
@@ -2372,55 +2208,35 @@ pub(super) fn capture_snapshot<'d>(
                 .iter()
                 .map(|template| template.as_ref().map(|(sample, _)| *sample))
                 .collect::<Vec<_>>();
-            let mut cells = Vec::with_capacity(256);
+            let mut cells = Vec::with_capacity(TYPICAL_CELL_COUNT);
             cells.push(*allocation.array_shape);
-            let realm_new_object_shape_gc = realm.intrinsics().new_object_shape();
-            let realm_new_object_shape = ShapeSnapshot {
-                shape: note_cell(&mut cells, realm_new_object_shape_gc),
-                property_count: realm_new_object_shape_gc.property_count(),
-            };
-            let realm_string_prototype_gc = realm.string_prototype(vm);
-            let realm_number_prototype_gc = realm.number_prototype(vm);
-            let realm_boolean_prototype_gc = realm.boolean_prototype(vm);
-            let realm_string_prototype = note_cell(&mut cells, realm_string_prototype_gc);
-            let realm_number_prototype = note_cell(&mut cells, realm_number_prototype_gc);
-            let realm_boolean_prototype = note_cell(&mut cells, realm_boolean_prototype_gc);
-            let realm_primitive_prototype_shapes = [
-                realm_string_prototype_gc.shape(),
-                realm_number_prototype_gc.shape(),
-                realm_boolean_prototype_gc.shape(),
-            ];
-            let mut entries = Vec::with_capacity(16);
-            entries.push(Entry {
-                executable,
-                function: None,
-                realm,
-                depth: 0,
-            });
             let mut builder = SnapshotBuilder {
                 vm,
                 defer_gc,
                 snapshot,
-                bytecode_owners: spare_bytecode_owners,
-                cells,
-                entries,
-                indices: Vec::with_capacity(16),
-                property_cache_sizes: Vec::new(),
                 scratch,
-                compiled_realm: realm,
-                realm_new_object_shape,
-                realm_string_prototype,
-                realm_number_prototype,
-                realm_boolean_prototype,
-                realm_primitive_prototype_shapes,
+                property_cache_sizes: Vec::new(),
+                bytecode_owners: spare_bytecode_owners,
+                use_shared_learning,
+                cells,
+                entries: vec![Entry {
+                    executable,
+                    function: None,
+                    realm,
+                    depth: 0,
+                }],
+                indices: HashMap::default(),
                 target,
+                may_rely_on_stable_shapes: executable.may_rely_on_stable_shapes(),
+                may_rely_on_unassigned_bindings: executable.may_rely_on_unassigned_bindings(),
                 compiled_function_fields,
                 closure_templates: List::empty(),
                 closure_samples: Vec::new(),
                 sample_slots: Vec::new(),
                 lexical_environment_templates: List::empty(),
-                construct_this_shapes: Vec::new(),
-                use_shared_learning,
+                construct_this_shapes: HashMap::default(),
+                super_constructors: HashMap::default(),
+                iterator_kinds: 0,
             };
             if let Some(function) = function {
                 note_frame_field_cells(&mut builder.cells, function);
@@ -2481,11 +2297,56 @@ pub(super) fn capture_snapshot<'d>(
             builder.cell(realm.array_prototype());
             builder.cell(realm.object_prototype());
             runtime.array_iterator_next = builder.optional_cell(array_iterator_next(vm, realm));
+            // NB: Code only iterates Maps, Sets and strings with their builtin iterators and array iterators as themselves where
+            //     a GetIterator instruction got iterators of that kind before (see `keyed_feedback_bits::ITERATOR_KINDS_MASK`).
+            //     Code without such an instruction needs neither the next method nor the watchpoint set of the kind, and
+            //     getting them makes the functions of the next methods, watchpoint sets and, for Maps and Sets, the
+            //     intrinsics of the kind, which realms create when something first asks for them.
+            let iterator_kinds = builder.iterator_kinds;
+            let seen = |kind: u32| iterator_kinds & kind != 0;
+            let intrinsics = realm.intrinsics();
+            if seen(keyed_feedback_bits::MAP_ITERATOR) {
+                runtime.map_iterator_next = builder.optional_cell(builtin_next(
+                    vm,
+                    realm,
+                    intrinsics.map_iterator_prototype(),
+                    Builtin::MapIteratorPrototypeNext,
+                ));
+                runtime.map_iteration_watchpoint_set =
+                    builder.optional_cell(realm_watchpoints::map_iteration_watchpoint_set(vm, realm));
+            }
+            if seen(keyed_feedback_bits::SET_ITERATOR) {
+                runtime.set_iterator_next = builder.optional_cell(builtin_next(
+                    vm,
+                    realm,
+                    intrinsics.set_iterator_prototype(),
+                    Builtin::SetIteratorPrototypeNext,
+                ));
+                runtime.set_iteration_watchpoint_set =
+                    builder.optional_cell(realm_watchpoints::set_iteration_watchpoint_set(vm, realm));
+            }
+            if seen(keyed_feedback_bits::STRING_ITERATOR) {
+                runtime.string_iterator_next = builder.optional_cell(builtin_next(
+                    vm,
+                    realm,
+                    intrinsics.string_iterator_prototype(),
+                    Builtin::StringIteratorPrototypeNext,
+                ));
+                runtime.string_iteration_watchpoint_set =
+                    builder.optional_cell(realm_watchpoints::string_iteration_watchpoint_set(vm, realm));
+            }
+            if seen(keyed_feedback_bits::ARRAY_ITERATOR) {
+                runtime.array_iterator_iteration_watchpoint_set =
+                    builder.optional_cell(realm_watchpoints::array_iterator_iteration_watchpoint_set(vm, realm));
+            }
             runtime.array_iterator_return_watchpoint_set = builder.optional_cell(
                 realm
                     .array_iterator_return_watchpoint_set
                     .get()
                     .filter(|set| set.is_valid()),
+            );
+            runtime.default_array_prototype_chain_watchpoint_set = builder.optional_cell(
+                realm_watchpoints::default_array_prototype_chain_watchpoint_set(vm, realm),
             );
             // NB: Code that reads the cells of the realm embeds the realm.
             builder.cell(realm);

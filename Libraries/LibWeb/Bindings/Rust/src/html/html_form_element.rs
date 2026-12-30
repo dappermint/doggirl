@@ -16,12 +16,13 @@ use libweb_rust::dom::bindings::{self as dom_bindings, RequestSubmitError};
 pub(crate) use libweb_rust::dom::bindings::SelectionMode;
 
 use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{DomNode, dom_exception, wrap_wrappable};
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, cell_from_abi, interface_cell};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::dom_token_list::DOMTokenList;
 use crate::dom::element::CppElement;
+use crate::html::html_form_controls_collection::HTMLFormControlsCollection;
 
 unsafe extern "C" {
     fn web_html_form_element_submittable_elements(
@@ -80,17 +81,14 @@ pub(crate) fn set_action(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
 pub(crate) fn rel_list(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
-    let list = dom_bindings::form_element_rel_list(cx, this.cell());
-    // SAFETY: The element keeps the DOMTokenList, a cell of an interface implemented in Rust, alive.
-    Ok(unsafe { cell_from_abi(list.as_ptr()) })
+    Ok(interface_cell(&dom_bindings::form_element_rel_list(cx, this.cell())).object())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-pub(crate) fn elements(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn elements(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLFormControlsCollection>> {
     let collection = dom_bindings::form_element_elements(cx, this.cell());
-    // SAFETY: The form keeps the collection alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of an
-    //         HTMLFormControlsCollection.
-    Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, collection)) })
+    // SAFETY: The form keeps the cell of the HTMLFormControlsCollection alive.
+    Ok(unsafe { cell_from_abi(collection.as_ptr()) })
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-length
@@ -113,7 +111,7 @@ pub(crate) fn request_submit(
     match dom_bindings::form_element_request_submit(cx, this.cell(), submitter.as_ref().map(DomNode::cell)) {
         Ok(()) => Ok(()),
         Err(RequestSubmitError::NotASubmitButton) => Err(Exception::type_error("The submitter is not a submit button")),
-        Err(RequestSubmitError::NotOwnedByForm) => Err(dom_exception(
+        Err(RequestSubmitError::NotOwnedByForm) => Err(Exception::dom(
             "NotFoundError",
             "The submitter is not owned by this form element",
         )),

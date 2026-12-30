@@ -1,6 +1,17 @@
+initial toolbar state: false
+default enabled: false, false
+enabled for this tab: false, true
+invalid disable rejected: true
 title: "Action"
+page title: Page, shown: false
+invalid tab: error: A non-finite number cannot be sent
+invalid window: error: A non-finite number cannot be sent
+missing title: error: The title property is required
 title of the tab: "Tab"
 global title: "Global"
+missing background: error: The color property is required
+missing text color: error: The color property is required
+missing popup: error: The popup property is required
 badge: "7"
 badge colors: [255,0,0,255], [1,2,3,255]
 not a color: error: The color is not a color
@@ -8,8 +19,11 @@ user settings: {"isOnToolbar":true}
 enabled: false, true
 state: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":false,"hasOptionsPage":true,"popup":null}
 click while disabled: ""
+without a click: error: permissions.request may only be called from a user input handler
 click: ""
 onClicked: tab true, button 0
+request: true, error: permissions.request may only be called from a user input handler
+other document: error: permissions.request may only be called from a user input handler
 set: undefined
 with image data: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"2x2","iconFirstPixel":[0,255,0,255]}
 set: undefined
@@ -17,6 +31,9 @@ outside: error: The icon's path is not a file of the extension
 with an icon file: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"3x3","iconFirstPixel":[0,0,255,255]}
 set: undefined
 with an SVG icon: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"64x32","iconFirstPixel":[0,255,0,255]}
+data URL: undefined
+non-image data URL: error: The icon's path is not a file of the extension
+with an inline SVG icon: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"64x64","iconFirstPixel":[18,52,86,255]}
 set: undefined
 with a large icon: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[255,0,0,255],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null,"icon":"64x32","iconFirstPixel":[255,255,255,255]}
 null: undefined
@@ -27,27 +44,70 @@ rgba(0, 0, 255, 0.5): undefined, [0,0,255,128]
 transparent: undefined, [0,0,0,0]
 nope: error: The color is not a color, [0,0,0,0]
 with a transparent badge: {"title":"Tab","badgeText":"7","badgeBackgroundColor":[0,0,0,0],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":null}
+window title: "Window"
+tab overrides window: "Tab"
+global unchanged: "Global"
+both IDs: error: Only one of tabId and windowId can be specified.
+window badge in tab: "9"
+window overrides: {"title":"Window","badgeText":"9","badgeBackgroundColor":[0,0,0,0],"badgeTextColor":[1,2,3,255],"enabled":true,"hasOptionsPage":true,"popup":"moz-extension://<uuid>/war/action-page.html?window"}
+tab after clearing window: "Global"
 popup: ""
+relative popup: "<base>/war/action-page.html?relative#test"
 popup of the tab: "<base>/war/action-page.html?popup"
 global popup: ""
 outside popup: error: The popup is not a file of the extension
 missing tab: error: No tab with ID 1000000000
-window: error: windowId is not supported
+missing window: error: Invalid window ID: 1000000000
 click with a popup: ""
 popup opened: ?popup
 popup: ""
 click: ""
 onClicked: tab true, button 0
+request: error: permissions.request may only be called from a user input handler
 other tab: "<base>/war/action-page.html?other"
 after navigation: ""
 after close: error: No tab with ID <id>
 options tabs: 1
+unexpected options argument: TypeError
 options page again in its tab: true
 options tabs: 1
+setTitle rejected typo: true, extra argument: true
+setPopup rejected typo: true, extra argument: true
+setBadgeText rejected typo: true, extra argument: true
+setBadgeBackgroundColor rejected typo: true, extra argument: true
+setBadgeTextColor rejected typo: true, extra argument: true
+setIcon rejected typo: true, extra argument: true
+invalid IDs: tab true, window true, disable true, enabled true
+invalid values: title true, text true, popup true
+unchanged: Keep, 123, popup ""
+invalid component: true, kept color: 10,20,30,255
+invalid icon: true
+extra tab to disable: true
+extra tab to enable: true
+setTitle extra argument before callback: true
+setIcon extra argument before callback: true
+getTitle rejected typo: true, extra argument: true, missing details: true
+getPopup rejected typo: true, extra argument: true, missing details: true
+getBadgeText rejected typo: true, extra argument: true, missing details: true
+getBadgeBackgroundColor rejected typo: true, extra argument: true, missing details: true
+getBadgeTextColor rejected typo: true, extra argument: true, missing details: true
+invalid query IDs: tab true, window true
+invalid target: true
+target for user settings: true
+getTitle extra argument before callback: true
+getUserSettings extra argument before callback: true
+setTitle without an array iterator: undefined
 chrome.action: undefined, chrome.browserAction: undefined
 badge: undefined
 shown: false
+no tab: error: Incorrect argument types for pageAction.show.
+shown after invalid show(): false
+no tab in details: error: Type error for parameter details (Property "tabId" is required) for pageAction.setTitle.
+no tab in getter: error: Type error for parameter details (Property "tabId" is required) for pageAction.getTitle.
+no details: error: Incorrect argument types for pageAction.isShown.
+object instead of tab ID: error: Incorrect argument types for pageAction.hide.
 shown after show(): true
 title: "Page action"
+page action request: true
 page action: true
 page action has an options page: false

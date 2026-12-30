@@ -58,13 +58,12 @@ struct JS_API ExecutionContext {
     u64 frame_id { 0 };
     u32 program_counter { 0 };
 
-    static constexpr u32 no_yield_continuation = NumericLimits<u32>::max();
-    u32 yield_continuation { no_yield_continuation };
-
-    bool yield_is_await { false };
-    bool yield_value_is_iterator_result { false };
     bool caller_is_construct { false };
     bool frame_initialized { false };
+    u8 suspend_kind { 0 }; // libjs_abi::SuspendKind
+
+    static constexpr u32 no_yield_continuation = NumericLimits<u32>::max();
+    u32 yield_continuation { no_yield_continuation };
 
     Optional<Value> this_value;
 
@@ -88,6 +87,10 @@ struct JS_API ExecutionContext {
     // Non-standard: Set on an inline frame of a derived constructor whose frame has its this value, together with
     // caller_is_construct.
     bool caller_is_derived_construct { false };
+
+    // Non-standard: Set on an inline frame of an async function until its call returns the function's promise,
+    // together with caller_is_construct.
+    bool returns_promise_to_caller { false };
 
     // The [[NewTarget]] of the call, or undefined.
     Value new_target;
@@ -136,10 +139,9 @@ JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(private_environment_in_frame, PRIVATE_E
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(frame_id, FRAME_ID)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(program_counter, PROGRAM_COUNTER)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(yield_continuation, YIELD_CONTINUATION)
-JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(yield_is_await, YIELD_IS_AWAIT)
-JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(yield_value_is_iterator_result, YIELD_VALUE_IS_ITERATOR_RESULT)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(caller_is_construct, CALLER_IS_CONSTRUCT)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(frame_initialized, FRAME_INITIALIZED)
+JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(suspend_kind, SUSPEND_KIND)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(this_value, THIS_VALUE)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(executable, EXECUTABLE)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(caller_frame, CALLER_FRAME)
@@ -151,6 +153,7 @@ JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(argument_count, ARGUMENT_COUNT)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(returns_to_native_caller, RETURNS_TO_NATIVE_CALLER)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(runs_jit_code, RUNS_JIT_CODE)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(caller_is_derived_construct, CALLER_IS_DERIVED_CONSTRUCT)
+JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(returns_promise_to_caller, RETURNS_PROMISE_TO_CALLER)
 JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT(new_target, NEW_TARGET)
 #undef JS_ASSERT_EXECUTION_CONTEXT_FIELD_LAYOUT
 static_assert(sizeof(ExecutionContext) == JS_LAYOUT_EXECUTION_CONTEXT_SIZE);

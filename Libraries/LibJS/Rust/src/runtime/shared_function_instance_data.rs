@@ -22,8 +22,9 @@ use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
+use crate::jit::dependencies::{CellId, Dependency};
 use crate::layout::cell::{CellHeaderTail, Gc};
 use crate::layout::environment::Environment;
 use crate::layout::execution_context::{ScriptOrModule, ScriptOrModuleSlot};
@@ -159,6 +160,12 @@ unsafe impl Trace for SharedFunctionInstanceData {
         }
         self.storage.trace(visitor);
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The storage and the other fields record their stores. The rare data is outside the heap, so rare_data()
+        //         dirties the shared data. Only full collections flush code, which trace every cell.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 define_cell!(CallEnvironmentTemplate, Other);
@@ -183,6 +190,11 @@ unsafe impl Trace for CallEnvironmentTemplate {
                 .cast::<NullableMember<EnvironmentShape>>()
         };
         visitor.visit_member(shape);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Nothing writes the words once the template is made.
+        unsafe { EdgeStores::assume_immutable() }
     }
 }
 
@@ -260,7 +272,11 @@ impl SharedFunctionInstanceData {
         }
     }
 
+    /// The rare data, for code that may change it, which must not collect garbage before it does.
     fn rare_data(&self) -> &SharedFunctionInstanceDataRareData {
+        // NB: The rare data is outside the heap, where its own barriers record nothing.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         self.storage.rare_data.get_or_init(Box::default)
     }
 
@@ -272,14 +288,6 @@ impl SharedFunctionInstanceData {
         let mut metadata = self.asm_call_metadata.get() & !bit;
         if value {
             metadata |= bit;
-        }
-        metadata &= !asm_call_metadata::NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION;
-        if metadata
-            & (asm_call_metadata::FUNCTION_ENVIRONMENT_NEEDED
-                | asm_call_metadata::THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION)
-            != 0
-        {
-            metadata |= asm_call_metadata::NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION;
         }
         self.asm_call_metadata.set(metadata);
         if let Some(executable) = self.executable() {
@@ -319,6 +327,7 @@ impl SharedFunctionInstanceData {
         let uses_this_from_environment = flags & function_flag::INSIGHT_THIS_FROM_ENVIRONMENT != 0;
         let source_text_offset = index.start[row];
         let source_text_length = index.end[row] - source_text_offset;
+        let uses_this = flags & function_flag::INSIGHT_USES_THIS != 0 || payload.instance_elements.is_some();
         let shared = vm.heap().allocate(|defer| {
             Self::new(
                 defer,
@@ -335,7 +344,7 @@ impl SharedFunctionInstanceData {
         shared.update_can_inline_call();
 
         // Set parsing insights that must be available before lazy compilation.
-        shared.set_uses_this(flags & function_flag::INSIGHT_USES_THIS != 0);
+        shared.set_uses_this(uses_this);
         shared.set_metadata_bit(
             asm_call_metadata::THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION,
             uses_this_from_environment,
@@ -433,10 +442,33 @@ impl SharedFunctionInstanceData {
         self.metadata_bit(asm_call_metadata::CAN_INLINE_CALL)
     }
 
+    /// The compiled code of an ordinary function that can run with just its enclosing environment
+    /// and no this binding. Test all three requirements together before setting up its frame.
+    pub(crate) fn direct_call_executable(&self) -> Option<Gc<Executable>> {
+        let mask = asm_call_metadata::CAN_INLINE_CALL
+            | asm_call_metadata::FUNCTION_ENVIRONMENT_NEEDED
+            | asm_call_metadata::USES_THIS;
+        if self.asm_call_metadata.get() & mask != asm_call_metadata::CAN_INLINE_CALL {
+            return None;
+        }
+        self.executable()
+    }
+
+    /// Whether a call of the function, an async function, can run its bytecode in an inline frame, which returns the
+    /// function's promise to its caller (see `ExecutionContext::returns_promise_to_caller`).
+    pub fn can_inline_async_call(&self) -> bool {
+        self.metadata_bit(asm_call_metadata::CAN_INLINE_ASYNC_CALL)
+    }
+
     fn update_can_inline_call(&self) {
+        let has_executable = self.executable.get().is_some();
         self.set_metadata_bit(
             asm_call_metadata::CAN_INLINE_CALL,
-            self.executable.get().is_some() && self.kind() == FunctionKind::Normal && !self.is_class_constructor(),
+            has_executable && self.kind() == FunctionKind::Normal && !self.is_class_constructor(),
+        );
+        self.set_metadata_bit(
+            asm_call_metadata::CAN_INLINE_ASYNC_CALL,
+            has_executable && self.kind() == FunctionKind::Async,
         );
     }
 
@@ -697,7 +729,9 @@ impl SharedFunctionInstanceData {
     }
 
     pub fn set_uses_this(&self, uses_this: bool) {
-        self.set_metadata_bit(asm_call_metadata::USES_THIS, uses_this);
+        // NB: ResolveThisBinding in an arrow looks up the enclosing binding when it runs. Leave the frame's
+        //     this value empty even if the caller supplied a receiver.
+        self.set_metadata_bit(asm_call_metadata::USES_THIS, uses_this && !self.is_arrow_function());
     }
 
     pub fn this_value_needs_environment_resolution(&self) -> bool {
@@ -733,8 +767,9 @@ impl SharedFunctionInstanceData {
         }
     }
 
-    /// Counts a new closure of the function.
-    pub fn note_closure_created(&self) {
+    /// Counts a new closure of the function, which invalidates JIT code that depends on there being only one.
+    pub fn note_closure_created(&self, vm: &Vm) {
+        let had_one_closure = self.closure_count() == ClosureCount::One;
         let count = match self.closure_count() {
             ClosureCount::None => ClosureCount::One,
             ClosureCount::One | ClosureCount::Many => ClosureCount::Many,
@@ -743,6 +778,12 @@ impl SharedFunctionInstanceData {
             & !(asm_call_metadata::CLOSURE_COUNT_MASK << asm_call_metadata::CLOSURE_COUNT_SHIFT);
         self.asm_call_metadata
             .set(metadata | (count as u64) << asm_call_metadata::CLOSURE_COUNT_SHIFT);
+        if had_one_closure {
+            crate::jit::dependencies::invalidate_dependents(
+                vm,
+                Dependency::OnlyClosure(CellId::from_address(core::ptr::from_ref(self) as u64)),
+            );
+        }
     }
 
     /// The reserve of the last construct_reserve(), without asking for it.

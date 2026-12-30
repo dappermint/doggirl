@@ -12,15 +12,13 @@ use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::DeferGc;
-use libjs_rust::api::{GcRefCell, ThrowCompletionOr, Trace, Value};
-use libweb_rust::web_audio::control_message::{
-    AddNode, ControlMessage, RemoveNode, ReplaceConnections, SetChannelConfig,
-};
-use libweb_rust::web_audio::rendering::render_node::{NodeHandle, OutgoingNodeConnection, OutgoingParamConnection};
+use libjs_rust::api::{GcRefCell, RecordedCell, ThrowCompletionOr, Trace, TypedArrayBase, Value};
+use libweb_webaudio::control_message::{AddNode, ControlMessage, RemoveNode, ReplaceConnections, SetChannelConfig};
+use libweb_webaudio::rendering::render_node::{NodeHandle, OutgoingNodeConnection, OutgoingParamConnection};
 
 use super::analyser_node::AnalyserNode;
+use super::audio_array::{copy_float32_array, float32_array_length, overwrite_float32_array};
 use super::audio_buffer_source_node::AudioBufferSourceNode;
 use super::audio_destination_node::AudioDestinationNode;
 use super::audio_param::AudioParam;
@@ -45,12 +43,12 @@ use super::script_processor_node::ScriptProcessorNode;
 use super::stereo_panner_node::StereoPannerNode;
 use super::wave_shaper_node::WaveShaperNode;
 use crate::bindings::conversions::ToJs;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable};
+use crate::bindings::world::{BrandedCallContext, with_call_context};
 use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::render_node::{ChannelCountMode, ChannelInterpretation};
+pub(crate) use libweb_webaudio::rendering::render_node::{ChannelCountMode, ChannelInterpretation};
 
 #[derive(Default)]
 pub(crate) struct AudioNodeOptions {
@@ -63,6 +61,17 @@ pub(crate) struct AudioNodeDefaultOptions {
     pub channel_count: u32,
     pub channel_count_mode: ChannelCountMode,
     pub channel_interpretation: ChannelInterpretation,
+}
+
+/// The defaults of most nodes. The others state what they have different.
+impl Default for AudioNodeDefaultOptions {
+    fn default() -> Self {
+        Self {
+            channel_count: 2,
+            channel_count_mode: ChannelCountMode::Max,
+            channel_interpretation: ChannelInterpretation::Speakers,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Trace)]
@@ -95,7 +104,7 @@ pub(crate) struct AudioNode {
     // Connections from this node's outputs into AudioParams.
     param_connections: GcRefCell<Vec<AudioParamConnection>>,
     node_id: u64,
-    this: Cell<Option<AnyAudioNode>>,
+    this: RecordedCell<Option<AnyAudioNode>>,
 }
 
 impl Wrappable for AudioNode {
@@ -110,11 +119,29 @@ impl Wrappable for AudioNode {
     }
 }
 
-impl GetTheParent for AudioNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
+/// Like inherits!, for a kind of AudioNode that keeps its parent in `node` and has nothing to do of its own when it is
+/// finalized.
+macro_rules! inherits_audio_node {
+    ($child:ident, $parent:ident) => {
+        $crate::bindings::interface::inherits!($child, $parent, node);
+
+        impl $crate::bindings::interface::Wrappable for $child {
+            fn cpp_parent(&self) -> Option<core::ptr::NonNull<core::ffi::c_void>> {
+                self.node.cpp_parent()
+            }
+
+            const FINALIZES: bool = <$parent as $crate::bindings::interface::Wrappable>::FINALIZES;
+
+            fn finalize(node: $crate::bindings::interface::Ref<Self>) {
+                <$parent as $crate::bindings::interface::Wrappable>::finalize($crate::bindings::interface::upcast(
+                    node,
+                ));
+            }
+        }
+    };
 }
+
+pub(crate) use inherits_audio_node;
 
 impl AudioNode {
     pub(crate) fn new(_defer_gc: &DeferGc<'_>, context: AnyBaseAudioContext, channel_count: u32) -> Self {
@@ -128,7 +155,7 @@ impl AudioNode {
             output_connections: GcRefCell::new(Vec::new()),
             param_connections: GcRefCell::new(Vec::new()),
             node_id,
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
         }
     }
 
@@ -212,27 +239,39 @@ impl AudioNode {
         given_options: &AudioNodeOptions,
         default_options: &AudioNodeDefaultOptions,
     ) -> WebIdlResult<()> {
-        // Set channel count, fallback to default if not provided
-        if let Some(channel_count) = given_options.channel_count {
-            self.set_channel_count(cx, channel_count)?;
-        } else {
-            self.set_channel_count(cx, default_options.channel_count)?;
-        }
+        self.set_channel_count(cx, given_options.channel_count.unwrap_or(default_options.channel_count))?;
+        self.set_channel_count_mode(
+            cx,
+            given_options
+                .channel_count_mode
+                .unwrap_or(default_options.channel_count_mode),
+        )?;
+        self.set_channel_interpretation(
+            cx,
+            given_options
+                .channel_interpretation
+                .unwrap_or(default_options.channel_interpretation),
+        )
+    }
 
-        // Set channel count mode, fallback to default if not provided
-        if let Some(channel_count_mode) = given_options.channel_count_mode {
-            self.set_channel_count_mode(cx, channel_count_mode)?;
-        } else {
-            self.set_channel_count_mode(cx, default_options.channel_count_mode)?;
+    fn check_output_index(&self, output: u32) -> WebIdlResult<()> {
+        if output < self.number_of_outputs_value() {
+            return Ok(());
         }
+        Err(Exception::dom(
+            "IndexSizeError",
+            &format!("Output index {output} exceeds number of outputs"),
+        ))
+    }
 
-        // Set channel interpretation, fallback to default if not provided
-        if let Some(channel_interpretation) = given_options.channel_interpretation {
-            self.set_channel_interpretation(cx, channel_interpretation)?;
-        } else {
-            self.set_channel_interpretation(cx, default_options.channel_interpretation)?;
+    fn check_input_index(&self, input: u32) -> WebIdlResult<()> {
+        if input < self.number_of_inputs_value() {
+            return Ok(());
         }
-        Ok(())
+        Err(Exception::dom(
+            "IndexSizeError",
+            &format!("Input index '{input}' exceeds number of inputs"),
+        ))
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-audionode-connect
@@ -259,29 +298,19 @@ impl AudioNode {
 
         // If the destination parameter is an AudioNode that has been created using another AudioContext, an InvalidAccessError MUST be thrown.
         if self.context != destination_node.context_value() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_ascii(b"Cannot connect to an AudioNode in a different AudioContext"),
+                "Cannot connect to an AudioNode in a different AudioContext",
             ));
         }
 
         // The output parameter is an index describing which output of the AudioNode from which to connect.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if output >= self.number_of_outputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Output index {output} exceeds number of outputs")),
-            ));
-        }
+        self.check_output_index(output)?;
 
         // The input parameter is an index describing which input of the destination AudioNode to connect to.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if input >= destination_node.number_of_inputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Input index '{input}' exceeds number of inputs")),
-            ));
-        }
+        destination_node.check_input_index(input)?;
 
         // Connect node's output to destination_node input.
         self.output_connections.borrow_mut(cx.vm()).push(output_connection);
@@ -314,20 +343,15 @@ impl AudioNode {
         // If destinationParam belongs to an AudioNode that belongs to a BaseAudioContext that is different from the BaseAudioContext
         // that has created the AudioNode on which this method was called, an InvalidAccessError MUST be thrown.
         if self.context != destination_param.context_value() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_ascii(b"Cannot connect to an AudioParam in a different AudioContext"),
+                "Cannot connect to an AudioParam in a different AudioContext",
             ));
         }
 
         // The output parameter is an index describing which output of the AudioNode from which to connect.
         // If the parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if output >= self.number_of_outputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Output index {output} exceeds number of outputs")),
-            ));
-        }
+        self.check_output_index(output)?;
 
         // Connect node's output to destination_param.
         self.param_connections.borrow_mut(cx.vm()).push(param_connection);
@@ -351,12 +375,7 @@ impl AudioNode {
         // The output parameter is an index describing which output of the AudioNode to disconnect.
         // It disconnects all outgoing connections from the given output.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if output >= self.number_of_outputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Output index {output} exceeds number of outputs")),
-            ));
-        }
+        self.check_output_index(output)?;
 
         self.output_connections
             .borrow_mut(cx.vm())
@@ -386,10 +405,7 @@ impl AudioNode {
 
         // If there is no connection to the destinationNode, an InvalidAccessError exception MUST be thrown.
         if self.output_connections.borrow().len() == before {
-            return Err(Exception::Dom(
-                "InvalidAccessError",
-                Utf16String::from_ascii(b"No connection to given AudioNode"),
-            ));
+            return Err(Exception::dom("InvalidAccessError", "No connection to given AudioNode"));
         }
 
         self.queue_connection_update();
@@ -406,12 +422,7 @@ impl AudioNode {
     ) -> WebIdlResult<()> {
         // The output parameter is an index describing which output of the AudioNode from which to disconnect.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if output >= self.number_of_outputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Output index {output} exceeds number of outputs")),
-            ));
-        }
+        self.check_output_index(output)?;
 
         // The destinationNode parameter is the AudioNode to disconnect.
         let before = self.output_connections.borrow().len();
@@ -421,9 +432,9 @@ impl AudioNode {
 
         //  If there is no connection to the destinationNode from the given output, an InvalidAccessError exception MUST be thrown.
         if self.output_connections.borrow().len() == before {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_utf8(&format!("No connection from output {output} to given AudioNode")),
+                &format!("No connection from output {output} to given AudioNode"),
             ));
         }
 
@@ -442,21 +453,11 @@ impl AudioNode {
     ) -> WebIdlResult<()> {
         // The output parameter is an index describing which output of the AudioNode from which to disconnect.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if output >= self.number_of_outputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Output index {output} exceeds number of outputs")),
-            ));
-        }
+        self.check_output_index(output)?;
 
         // The input parameter is an index describing which input of the destination AudioNode to disconnect.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if input >= destination_node.number_of_inputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Input index '{input}' exceeds number of inputs")),
-            ));
-        }
+        destination_node.check_input_index(input)?;
 
         // The destinationNode parameter is the AudioNode to disconnect.
         let before = self.output_connections.borrow().len();
@@ -468,11 +469,9 @@ impl AudioNode {
 
         // If there is no connection to the destinationNode from the given output to the given input, an InvalidAccessError exception MUST be thrown.
         if self.output_connections.borrow().len() == before {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_utf8(&format!(
-                    "No connection from output {output} to input {input} of given AudioNode"
-                )),
+                &format!("No connection from output {output} to input {input} of given AudioNode"),
             ));
         }
 
@@ -495,9 +494,9 @@ impl AudioNode {
 
         // If there is no connection to the destinationParam, an InvalidAccessError exception MUST be thrown.
         if self.param_connections.borrow().len() == before {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_ascii(b"No connection to given AudioParam"),
+                "No connection to given AudioParam",
             ));
         }
 
@@ -515,12 +514,7 @@ impl AudioNode {
     ) -> WebIdlResult<()> {
         // The output parameter is an index describing which output of the AudioNode from which to disconnect.
         // If this parameter is out-of-bounds, an IndexSizeError exception MUST be thrown.
-        if output >= self.number_of_outputs_value() {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_utf8(&format!("Output index {output} exceeds number of outputs")),
-            ));
-        }
+        self.check_output_index(output)?;
 
         // The destinationParam parameter is the AudioParam to disconnect.
         let before = self.param_connections.borrow().len();
@@ -530,9 +524,9 @@ impl AudioNode {
 
         // If there is no connection to the destinationParam, an InvalidAccessError exception MUST be thrown.
         if self.param_connections.borrow().len() == before {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_utf8(&format!("No connection from output {output} to given AudioParam")),
+                &format!("No connection from output {output} to given AudioParam"),
             ));
         }
 
@@ -598,10 +592,7 @@ impl AudioNode {
         // If this value is set to zero or to a value greater than the implementation’s maximum number
         // of channels the implementation MUST throw a NotSupportedError exception.
         if value == 0 || value > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"Invalid channel count"),
-            ));
+            return Err(Exception::dom("NotSupportedError", "Invalid channel count"));
         }
         self.channel_count.set(value);
         self.queue_channel_config_update();
@@ -630,6 +621,45 @@ impl AudioNode {
     // https://webaudio.github.io/web-audio-api/#dom-audionode-channelinterpretation
     pub(crate) fn channel_interpretation(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ChannelInterpretation> {
         Ok(self.channel_interpretation.get())
+    }
+
+    /// Fills the arrays that getFrequencyResponse() is given with the magnitude and the phase that `response_at`
+    /// returns for each frequency.
+    pub(crate) fn fill_frequency_response(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        frequency_hz: &TypedArrayBase,
+        mag_response: &TypedArrayBase,
+        phase_response: &TypedArrayBase,
+        response_at: impl Fn(f32) -> (f32, f32),
+    ) -> WebIdlResult<()> {
+        // Given the current filter parameter settings, synchronously calculates the frequency response for the specified
+        // frequencies. The three parameters MUST be Float32Arrays of the same length, or an InvalidAccessError MUST be
+        // thrown.
+        let length = float32_array_length(frequency_hz);
+        if float32_array_length(mag_response) != length || float32_array_length(phase_response) != length {
+            return Err(Exception::Thrown(with_call_context(
+                cx.vm(),
+                self.context.realm(),
+                |cx| Exception::dom("InvalidAccessError", "Arrays must have the same length").throw(cx),
+            )));
+        }
+
+        let nyquist_frequency = self.context.nyquist_frequency();
+        let frequencies = copy_float32_array(frequency_hz);
+        let mut magnitudes = vec![f32::NAN; length];
+        let mut phases = vec![f32::NAN; length];
+        for ((&frequency, magnitude), phase) in frequencies.iter().zip(&mut magnitudes).zip(&mut phases) {
+            // If a value in the frequencyHz parameter is not within [0, sampleRate/2], where sampleRate is the value of
+            // the sampleRate property of the AudioContext, the corresponding value at the same index of the magResponse
+            // and phaseResponse arrays MUST be NaN.
+            if (0.0..=nyquist_frequency).contains(&frequency) {
+                (*magnitude, *phase) = response_at(frequency);
+            }
+        }
+        overwrite_float32_array(mag_response, &magnitudes);
+        overwrite_float32_array(phase_response, &phases);
+        Ok(())
     }
 }
 
@@ -667,28 +697,28 @@ impl Deref for AnyAudioNode {
     fn deref(&self) -> &AudioNode {
         match self {
             Self::AudioNode(node) => node,
-            Self::AudioScheduledSourceNode(node) => node.parent(),
-            Self::AnalyserNode(node) => node.parent(),
-            Self::AudioBufferSourceNode(node) => node.parent().parent(),
-            Self::AudioDestinationNode(node) => node.parent(),
-            Self::AudioWorkletNode(node) => node.parent(),
-            Self::BiquadFilterNode(node) => node.parent(),
-            Self::ChannelMergerNode(node) => node.parent(),
-            Self::ChannelSplitterNode(node) => node.parent(),
-            Self::ConstantSourceNode(node) => node.parent().parent(),
-            Self::ConvolverNode(node) => node.parent(),
-            Self::DelayNode(node) => node.parent(),
-            Self::DynamicsCompressorNode(node) => node.parent(),
-            Self::GainNode(node) => node.parent(),
-            Self::IIRFilterNode(node) => node.parent(),
-            Self::MediaElementAudioSourceNode(node) => node.parent(),
-            Self::MediaStreamAudioDestinationNode(node) => node.parent(),
-            Self::MediaStreamAudioSourceNode(node) => node.parent(),
-            Self::OscillatorNode(node) => node.parent().parent(),
-            Self::PannerNode(node) => node.parent(),
-            Self::ScriptProcessorNode(node) => node.parent(),
-            Self::StereoPannerNode(node) => node.parent(),
-            Self::WaveShaperNode(node) => node.parent(),
+            Self::AudioScheduledSourceNode(node) => node,
+            Self::AnalyserNode(node) => node,
+            Self::AudioBufferSourceNode(node) => node,
+            Self::AudioDestinationNode(node) => node,
+            Self::AudioWorkletNode(node) => node,
+            Self::BiquadFilterNode(node) => node,
+            Self::ChannelMergerNode(node) => node,
+            Self::ChannelSplitterNode(node) => node,
+            Self::ConstantSourceNode(node) => node,
+            Self::ConvolverNode(node) => node,
+            Self::DelayNode(node) => node,
+            Self::DynamicsCompressorNode(node) => node,
+            Self::GainNode(node) => node,
+            Self::IIRFilterNode(node) => node,
+            Self::MediaElementAudioSourceNode(node) => node,
+            Self::MediaStreamAudioDestinationNode(node) => node,
+            Self::MediaStreamAudioSourceNode(node) => node,
+            Self::OscillatorNode(node) => node,
+            Self::PannerNode(node) => node,
+            Self::ScriptProcessorNode(node) => node,
+            Self::StereoPannerNode(node) => node,
+            Self::WaveShaperNode(node) => node,
         }
     }
 }
@@ -780,29 +810,56 @@ impl AnyAudioNode {
         }
     }
 
+    /// The name of the interface of a node that handles two channels at most, and none for other nodes.
+    fn name_of_stereo_node(self) -> Option<&'static str> {
+        match self {
+            Self::ConvolverNode(_) => Some("ConvolverNode"),
+            Self::DynamicsCompressorNode(_) => Some("DynamicsCompressorNode"),
+            Self::PannerNode(_) => Some("PannerNode"),
+            Self::StereoPannerNode(_) => Some("StereoPannerNode"),
+            _ => None,
+        }
+    }
+
     fn set_channel_count(self, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+        // https://webaudio.github.io/web-audio-api/#audionode-channelcount-constraints
+        // The channel count cannot be greater than two, and a NotSupportedError exception MUST be thrown for any attempt
+        // to change it to a value greater than two.
+        if value > 2
+            && let Some(name) = self.name_of_stereo_node()
+        {
+            return Err(Exception::dom(
+                "NotSupportedError",
+                &format!("{name} does not support channel count greater than 2"),
+            ));
+        }
+
         match self {
             Self::AudioDestinationNode(node) => node.set_channel_count_override(cx, value),
             Self::ChannelMergerNode(node) => node.set_channel_count_override(cx, value),
             Self::ChannelSplitterNode(node) => node.set_channel_count_override(cx, value),
-            Self::DynamicsCompressorNode(node) => node.set_channel_count_override(cx, value),
-            Self::PannerNode(node) => node.set_channel_count_override(cx, value),
-            Self::StereoPannerNode(node) => node.set_channel_count_override(cx, value),
             Self::ScriptProcessorNode(node) => node.set_channel_count_override(cx, value),
-            Self::ConvolverNode(node) => node.set_channel_count_override(cx, value),
             _ => self.deref().set_channel_count_impl(value),
         }
     }
 
     fn set_channel_count_mode(self, cx: &BrandedCallContext<'_>, value: ChannelCountMode) -> WebIdlResult<()> {
+        // https://webaudio.github.io/web-audio-api/#audionode-channelcountmode-constraints
+        // The channel count mode cannot be set to "max", and a NotSupportedError exception MUST be thrown for any attempt
+        // to set it to "max".
+        if value == ChannelCountMode::Max
+            && let Some(name) = self.name_of_stereo_node()
+        {
+            return Err(Exception::dom(
+                "NotSupportedError",
+                &format!("{name} does not support 'max' as channelCountMode."),
+            ));
+        }
+
         match self {
             Self::ChannelMergerNode(node) => node.set_channel_count_mode_override(cx, value),
             Self::ChannelSplitterNode(node) => node.set_channel_count_mode_override(cx, value),
-            Self::DynamicsCompressorNode(node) => node.set_channel_count_mode_override(cx, value),
-            Self::PannerNode(node) => node.set_channel_count_mode_override(cx, value),
-            Self::StereoPannerNode(node) => node.set_channel_count_mode_override(cx, value),
             Self::ScriptProcessorNode(node) => node.set_channel_count_mode_override(cx, value),
-            Self::ConvolverNode(node) => node.set_channel_count_mode_override(cx, value),
             _ => self.deref().set_channel_count_mode_impl(value),
         }
     }

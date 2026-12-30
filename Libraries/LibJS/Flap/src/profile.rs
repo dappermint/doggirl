@@ -124,7 +124,7 @@ impl Profile {
             ],
             (Self::JavaScript, Architecture::Aarch64) => &[
                 Int32Tag,
-                BooleanTag,
+                ObjectTag,
                 SlowPathContinuationBit,
                 VmRunningExecutionContext,
                 VmBreakpointController,

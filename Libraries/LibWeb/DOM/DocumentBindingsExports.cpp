@@ -5,20 +5,11 @@
  */
 
 #include <AK/Utf16String.h>
-#include <LibURL/RustIntegration.h>
-#include <LibWeb/CSS/FontFaceSet.h>
-#include <LibWeb/DOM/BindingsGlue.h>
-#include <LibWeb/DOM/DOMImplementation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/FragmentDirective.h>
-#include <LibWeb/DOM/NodeList.h>
-#include <LibWeb/DOM/Range.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
-#include <LibWeb/HTML/HTMLAllCollection.h>
-#include <LibWeb/HTML/HTMLHeadElement.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/SVG/SVGSVGElement.h>
+#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/WebIDL/Promise.h>
 
@@ -27,171 +18,71 @@
 
 namespace Web::DOM {
 
-// The strings of a document that web_dom_document_string() reads.
-enum class DocumentString : u8 {
-    URL,
-    CharacterSet,
-    ContentType,
-    Referrer,
-    LastModified,
-    CompatMode,
-    DesignMode,
-    Domain,
-};
-
-// The strings of a document that web_dom_document_set_string() sets.
-enum class DocumentSetString : u8 {
-    Domain,
-    Cookie,
-    DesignMode,
-};
-
-// The booleans of a document that web_dom_document_boolean() reads.
-enum class DocumentBoolean : u8 {
-    Hidden,
-    HasFocus,
-    Fullscreen,
-    FullscreenEnabled,
-    PictureInPictureEnabled,
-};
-
-// The elements of a document that web_dom_document_element() reads.
-enum class DocumentElement : u8 {
-    Head,
-    ScrollingElement,
-    RootElement,
-};
-
 // The objects of a document that web_dom_document_object() reads.
 enum class DocumentObject : u8 {
-    Implementation,
-    FragmentDirective,
-    All,
-    Fonts,
+    FontComputer,
     Selection,
-    Range,
-};
-
-// The steps of a document without arguments that web_dom_document_run() runs.
-enum class DocumentSteps : u8 {
-    WebkitExitFullscreen,
 };
 
 extern "C" {
 
 // Called by Bindings/Rust/src/dom/document.rs.
-FlatPtr web_dom_document_string(Document*, DocumentString);
-bool web_dom_document_cookie(RustFFI::HookException*, Document*, FlatPtr* result);
-bool web_dom_document_set_string(RustFFI::HookException*, Document*, DocumentSetString, FlatPtr value);
-bool web_dom_document_boolean(Document*, DocumentBoolean);
-Element* web_dom_document_element(Document*, DocumentElement);
+FlatPtr web_dom_document_cookie_string(Document*);
+void web_dom_document_receive_set_cookie_string(Document*, FlatPtr set_cookie_string);
+bool web_dom_document_set_design_mode(RustFFI::HookException*, Document*, FlatPtr value);
+bool web_dom_document_picture_in_picture_enabled(Document*);
 void* web_dom_document_object(Document*, DocumentObject);
 HTML::WindowProxy* web_dom_document_default_view(Document*);
-bool web_dom_document_open_window(RustFFI::HookException*, Document*, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result);
-void web_dom_document_run(Document*, DocumentSteps);
-void web_dom_document_exit_fullscreen(Document*, WebIDL::Promise*);
 void web_dom_document_exit_picture_in_picture(Document*, WebIDL::Promise*);
-void web_dom_document_set_content_type(Document*, FlatPtr content_type);
-void web_dom_document_set_origin(Document*, URL::FFI::FfiOrigin const*);
 
-FlatPtr web_dom_document_string(Document* document, DocumentString which)
+// Called by Bindings/Rust/src/css/font_face_set.rs.
+void web_css_record_loading_fonts(Document const&, size_t count);
+bool web_css_fonts_are_pending_on_the_environment(Document const&, bool was_pending);
+
+FlatPtr web_dom_document_cookie_string(Document* document)
 {
-    switch (which) {
-    case DocumentString::URL:
-        return document->url_string_for_bindings().to_raw_leaked();
-    case DocumentString::CharacterSet:
-        return document->character_set().to_raw_leaked();
-    case DocumentString::ContentType:
-        return document->content_type().to_utf16_string().to_raw_leaked();
-    case DocumentString::Referrer:
-        return Utf16String { document->referrer() }.to_raw_leaked();
-    case DocumentString::LastModified:
-        return document->last_modified().to_raw_leaked();
-    case DocumentString::CompatMode:
-        // NB: The Rust bindings take this one as a fly string.
-        return document->compat_mode().to_raw_leaked();
-    case DocumentString::DesignMode:
-        return document->design_mode().to_utf16_string().to_raw_leaked();
-    case DocumentString::Domain:
-        return document->domain().to_raw_leaked();
-    }
-    VERIFY_NOT_REACHED();
+    return document->cookie_string().to_raw_leaked();
 }
 
-bool web_dom_document_cookie(RustFFI::HookException* exception, Document* document, FlatPtr* result)
+void web_dom_document_receive_set_cookie_string(Document* document, FlatPtr set_cookie_string)
 {
-    *result = 0;
-    auto cookie = document->cookie();
-    if (!completed_normally(*exception, cookie))
-        return false;
-    *result = cookie.release_value().to_raw_leaked();
-    return true;
+    document->receive_set_cookie_string(Utf16String::from_raw(set_cookie_string));
 }
 
-bool web_dom_document_set_string(RustFFI::HookException* exception, Document* document, DocumentSetString which, FlatPtr raw_value)
+bool web_dom_document_set_design_mode(RustFFI::HookException* exception, Document* document, FlatPtr value)
 {
-    auto value = Utf16String::from_raw(raw_value);
-    auto result = [&]() -> WebIDL::ExceptionOr<void> {
-        switch (which) {
-        case DocumentSetString::Domain:
-            return document->set_domain(value);
-        case DocumentSetString::Cookie:
-            return document->set_cookie(value);
-        case DocumentSetString::DesignMode:
-            return document->set_design_mode(value);
-        }
-        VERIFY_NOT_REACHED();
-    }();
-    return completed_normally(*exception, result);
+    return completed_normally(*exception, document->set_design_mode(Utf16String::from_raw(value)));
 }
 
-bool web_dom_document_boolean(Document* document, DocumentBoolean which)
+bool web_dom_document_picture_in_picture_enabled(Document* document)
 {
-    switch (which) {
-    case DocumentBoolean::Hidden:
-        return document->hidden();
-    case DocumentBoolean::HasFocus:
-        return document->has_focus_for_bindings();
-    case DocumentBoolean::Fullscreen:
-        return document->fullscreen();
-    case DocumentBoolean::FullscreenEnabled:
-        return document->fullscreen_enabled();
-    case DocumentBoolean::PictureInPictureEnabled:
-        return document->picture_in_picture_enabled();
-    }
-    VERIFY_NOT_REACHED();
-}
-
-Element* web_dom_document_element(Document* document, DocumentElement which)
-{
-    switch (which) {
-    case DocumentElement::Head:
-        return const_cast<HTML::HTMLHeadElement*>(document->head());
-    case DocumentElement::ScrollingElement:
-        return const_cast<Element*>(document->scrolling_element().ptr());
-    case DocumentElement::RootElement:
-        return document->root_element().ptr();
-    }
-    VERIFY_NOT_REACHED();
+    return document->picture_in_picture_enabled();
 }
 
 void* web_dom_document_object(Document* document, DocumentObject which)
 {
     switch (which) {
-    case DocumentObject::Implementation:
-        return document->implementation();
-    case DocumentObject::FragmentDirective:
-        return document->fragment_directive().ptr();
-    case DocumentObject::All:
-        return document->all().ptr();
-    case DocumentObject::Fonts:
-        return document->fonts().ptr();
+    case DocumentObject::FontComputer:
+        return &document->font_computer();
     case DocumentObject::Selection:
         return document->get_selection().ptr();
-    case DocumentObject::Range:
-        return document->create_range().ptr();
     }
     VERIFY_NOT_REACHED();
+}
+
+void web_css_record_loading_fonts(Document const& document, size_t count)
+{
+    set_rendering_pending(document, RenderingPendingReason::FontLoads, count);
+}
+
+bool web_css_fonts_are_pending_on_the_environment(Document const& document, bool was_pending)
+{
+    // NB: A request can have started since the last rendering update, and a hidden document has no rendering updates.
+    if (document.has_pending_style_sheet_requests())
+        return true;
+    if (document.hidden())
+        return document.readiness() == HTML::DocumentReadyState::Loading;
+    return was_pending;
 }
 
 // NB: The bindings convert the WindowProxy to the object that scripts of the realm of the call see for it.
@@ -200,43 +91,9 @@ HTML::WindowProxy* web_dom_document_default_view(Document* document)
     return document->default_view().ptr();
 }
 
-bool web_dom_document_open_window(RustFFI::HookException* exception, Document* document, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result)
-{
-    *result = nullptr;
-    auto window_proxy = document->open(Utf16String::from_raw(url), Utf16String::from_raw(name), Utf16String::from_raw(features));
-    if (!completed_normally(*exception, window_proxy))
-        return false;
-    *result = window_proxy.release_value().ptr();
-    return true;
-}
-
-void web_dom_document_run(Document* document, DocumentSteps steps)
-{
-    switch (steps) {
-    case DocumentSteps::WebkitExitFullscreen:
-        return document->webkit_exit_fullscreen();
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void web_dom_document_exit_fullscreen(Document* document, WebIDL::Promise* promise)
-{
-    document->exit_fullscreen(promise);
-}
-
 void web_dom_document_exit_picture_in_picture(Document* document, WebIDL::Promise* promise)
 {
     document->exit_picture_in_picture(*promise);
-}
-
-void web_dom_document_set_content_type(Document* document, FlatPtr content_type)
-{
-    document->set_content_type(Utf16FlyString { Utf16String::from_raw(content_type) });
-}
-
-void web_dom_document_set_origin(Document* document, URL::FFI::FfiOrigin const* origin)
-{
-    document->set_origin(URL::RustIntegration::origin_from_ffi(*origin));
 }
 }
 

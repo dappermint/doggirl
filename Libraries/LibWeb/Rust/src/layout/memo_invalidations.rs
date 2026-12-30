@@ -19,23 +19,23 @@ use super::node_data::NodeSlotId;
 use super::prepared_inline_content::PreparedInlineContentMemos;
 use super::rendered_text::TextMemos;
 
-mod slot_note_flag {
-    pub(super) const NOTED: u8 = 1 << 0;
-    pub(super) const PREPARED_INLINE_CONTENT_DROPPED: u8 = 1 << 1;
-    pub(super) const RUN_CACHE_ENTRIES_DROPPED: u8 = 1 << 2;
-    pub(super) const IN_FLOW_BLOCK_ENTRIES_DROPPED: u8 = 1 << 3;
-    pub(super) const INTRINSIC_SIZES_DROPPED: u8 = 1 << 4;
-    pub(super) const FRAGMENT_CACHE_EPOCH_BUMPED: u8 = 1 << 5;
-}
-
 #[derive(Clone, Copy, Default)]
 struct SlotNotes {
-    structural_inline_changes: u32,
-    flags: u8,
+    noted: bool,
+    prepared_inline_content_dropped: bool,
+    run_cache_entries_dropped: bool,
+    in_flow_block_entries_dropped: bool,
+    intrinsic_sizes_dropped: bool,
+    fragment_cache_epoch_bumped: bool,
+    /// Whether anything but child lists changed.
+    content_changed: bool,
     generation: u8,
+    /// The fragment cache epochs of the box before the first bump noted and after the last.
+    first_epoch: u32,
+    last_epoch: u32,
 }
 
-const NOTES_PER_PAGE: usize = 64;
+const NOTES_PER_PAGE: usize = 256;
 
 /// The notes of each box the arena wrote since the stage last applied them, in the order the boxes were first noted.
 #[derive(Default)]
@@ -72,8 +72,8 @@ impl MemoInvalidations {
             self.pages.resize_with(page + 1, || None);
         }
         let notes = &mut self.pages[page].get_or_insert_with(|| Box::new([SlotNotes::default(); NOTES_PER_PAGE]))[row];
-        if notes.flags & slot_note_flag::NOTED == 0 {
-            notes.flags |= slot_note_flag::NOTED;
+        if !notes.noted {
+            notes.noted = true;
             self.noted_slots.push(slot);
         }
         notes
@@ -82,48 +82,46 @@ impl MemoInvalidations {
     /// The box in `slot` left its committed subtree or the arena, which drops its run cache entries.
     pub(crate) fn note_run_cache_entries_dropped(&mut self, slot: u32) {
         let notes = self.notes_of(slot);
-        notes.flags =
-            (notes.flags | slot_note_flag::RUN_CACHE_ENTRIES_DROPPED) & !slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED;
-        notes.structural_inline_changes = 0;
+        notes.run_cache_entries_dropped = true;
+        notes.fragment_cache_epoch_bumped = false;
     }
 
     /// The box in `slot` left the arena, which drops all its memo entries.
     pub(crate) fn note_slot_freed(&mut self, slot: u32) {
+        self.note_run_cache_entries_dropped(slot);
         let notes = self.notes_of(slot);
-        notes.flags = (notes.flags
-            | slot_note_flag::RUN_CACHE_ENTRIES_DROPPED
-            | slot_note_flag::PREPARED_INLINE_CONTENT_DROPPED
-            | slot_note_flag::IN_FLOW_BLOCK_ENTRIES_DROPPED
-            | slot_note_flag::INTRINSIC_SIZES_DROPPED)
-            & !slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED;
-        notes.structural_inline_changes = 0;
+        notes.prepared_inline_content_dropped = true;
+        notes.in_flow_block_entries_dropped = true;
+        notes.intrinsic_sizes_dropped = true;
     }
 
-    /// The text state at `text_state` got other rendered text or was let go of, which the chunks and segmenter made of
-    /// the old text no longer describe.
+    /// The text state was freed or its rendered text changed. Drop the shaping decision and grapheme segmenter
+    /// that refer to the old text.
     pub(crate) fn note_text_state_dropped(&mut self, text_state: u32) {
         self.dropped_text_states.push(text_state);
     }
 
-    /// The fragment cache epoch of `node` moved on: its run cache entries need the sweep, and its in-flow block entry
-    /// and prepared inline content, valid for one epoch only, are dropped.
+    /// The fragment cache epoch of `node` moved on to `epoch`: its run cache entries need the sweep, and its in-flow
+    /// block entry and prepared inline content, valid for one epoch only, are dropped.
     pub(super) fn note_fragment_cache_epoch_bumped(
         &mut self,
         node: NodeSlotId,
+        epoch: u32,
         invalidation: AncestorInvalidation,
         reset_intrinsic_sizes: bool,
     ) {
         let notes = self.notes_of(node.slot_index());
-        notes.flags |= slot_note_flag::IN_FLOW_BLOCK_ENTRIES_DROPPED | slot_note_flag::PREPARED_INLINE_CONTENT_DROPPED;
-        if reset_intrinsic_sizes {
-            notes.flags |= slot_note_flag::INTRINSIC_SIZES_DROPPED;
-        }
-        if notes.flags & slot_note_flag::RUN_CACHE_ENTRIES_DROPPED == 0 {
-            notes.flags |= slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED;
-            notes.generation = node.generation();
-            if let AncestorInvalidation::StructuralChanges(count) = invalidation {
-                notes.structural_inline_changes += count;
+        notes.in_flow_block_entries_dropped = true;
+        notes.prepared_inline_content_dropped = true;
+        notes.intrinsic_sizes_dropped |= reset_intrinsic_sizes;
+        if !notes.run_cache_entries_dropped {
+            if !notes.fragment_cache_epoch_bumped {
+                notes.fragment_cache_epoch_bumped = true;
+                notes.first_epoch = epoch.wrapping_sub(1);
             }
+            notes.last_epoch = epoch;
+            notes.generation = node.generation();
+            notes.content_changed |= invalidation == AncestorInvalidation::ContentChange;
         }
     }
 
@@ -145,45 +143,66 @@ impl MemoInvalidations {
                 .as_mut()
                 .expect("a noted slot has its page");
             let notes = std::mem::take(&mut page[slot as usize % NOTES_PER_PAGE]);
-            let flags = notes.flags;
-            if flags & slot_note_flag::RUN_CACHE_ENTRIES_DROPPED != 0 {
+            if notes.run_cache_entries_dropped {
                 run_cache.remove_entry(slot);
                 in_flow_block_cache.remove_slot(slot);
-            } else if flags & slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED != 0 {
+            } else if notes.fragment_cache_epoch_bumped {
                 let node = NodeSlotId::new(slot, notes.generation);
-                if notes.structural_inline_changes != 0 {
-                    run_cache.note_inline_layout_damage(node, notes.structural_inline_changes);
+                if !notes.content_changed {
+                    run_cache.note_child_list_changes(node, notes.first_epoch, notes.last_epoch);
                 }
                 run_cache.note_invalidated_entry(node);
             }
-            if flags & slot_note_flag::IN_FLOW_BLOCK_ENTRIES_DROPPED != 0 {
+            if notes.in_flow_block_entries_dropped {
                 in_flow_block_cache.remove_entry(slot);
             }
-            if flags & slot_note_flag::PREPARED_INLINE_CONTENT_DROPPED != 0 {
+            if notes.prepared_inline_content_dropped {
                 prepared_inline_content.forget(slot);
             }
-            if flags & slot_note_flag::INTRINSIC_SIZES_DROPPED != 0 {
+            if notes.intrinsic_sizes_dropped {
                 intrinsic_size_caches.drop_entries_of_slot(slot);
             }
         }
     }
+}
 
-    /// Applies the notes to the memos, in the order the boxes were first noted.
-    #[cfg(test)]
-    pub(crate) fn apply_to(
-        mut self,
-        run_cache: &mut FcRunCacheStore,
-        in_flow_block_cache: &mut InFlowBlockCacheStore,
-        text_memos: &mut TextMemos,
-        prepared_inline_content: &mut PreparedInlineContentMemos,
-        intrinsic_size_caches: &mut IntrinsicSizeCaches,
-    ) {
-        self.apply_and_clear(
-            run_cache,
-            in_flow_block_cache,
-            text_memos,
-            prepared_inline_content,
-            intrinsic_size_caches,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusing_a_page_resets_every_note_and_leaves_a_fork_unchanged() {
+        let mut notes = MemoInvalidations::default();
+        let node = NodeSlotId::new(1, 1);
+        notes.note_fragment_cache_epoch_bumped(node, 4, AncestorInvalidation::ContentChange, true);
+        let fork = notes.clone();
+        let mut runs = FcRunCacheStore::default();
+        let mut blocks = InFlowBlockCacheStore::default();
+        let mut prepared = PreparedInlineContentMemos::default();
+        let mut sizes = IntrinsicSizeCaches::default();
+        runs.cover_slots(2);
+        blocks.cover_slots(2);
+        prepared.cover_slots(2);
+        sizes.cover_slots(2);
+        notes.apply_and_clear(
+            &mut runs,
+            &mut blocks,
+            &mut TextMemos::default(),
+            &mut prepared,
+            &mut sizes,
         );
+        assert!(notes.noted_slots.is_empty());
+        assert!(notes.clone().pages.is_empty());
+
+        notes.note_fragment_cache_epoch_bumped(node, 5, AncestorInvalidation::ChildListChange, false);
+        assert_eq!(notes.noted_slots, [1]);
+        let current = notes.pages[0].as_ref().unwrap()[1];
+        assert_eq!((current.first_epoch, current.last_epoch), (4, 5));
+        assert!(!current.content_changed);
+        assert!(!current.intrinsic_sizes_dropped);
+        let previous = fork.pages[0].as_ref().unwrap()[1];
+        assert_eq!((previous.first_epoch, previous.last_epoch), (3, 4));
+        assert!(previous.content_changed);
+        assert!(previous.intrinsic_sizes_dropped);
     }
 }

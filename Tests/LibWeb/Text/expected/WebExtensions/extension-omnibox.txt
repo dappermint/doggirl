@@ -1,0 +1,64 @@
+Before Enter: unavailable
+First row: Search the library
+"book" unclaimed: true
+"books" unclaimed: true
+"bookshelf lamp" unclaimed: true
+"my books" unclaimed: true
+"books\ttitle" unclaimed: true
+Events: ["start","a"], tab: unavailable
+Suggestions: alpha
+Events: ["ab"], tab: unavailable
+Suggestions: abc, abcd
+Events: ["ab"], tab: unavailable
+Suggestions: abc, abcd
+Fresh suggestions when reopened: true
+Kept fixed row: true
+Deleted: "Even\nmore"
+Second deletion ignored: true
+Rows left: abc
+Events: [""], tab: unavailable
+Suggestions: none
+After cancellation: 0 rows, tab: unavailable
+Events: ["start","many"], tab: unavailable
+Suggestions: 0, 1, 2, 3, 4, 5, 6
+Events: ["pick"], tab: unavailable
+Suggestions: One two three
+Selected label: Pick this
+Old row ignored: true
+Selected: ["One  two\nthree","currentTab"] in Library tab, 0 rows left
+Updated row: Last search: A Study in Scarlet
+["A Study in Scarlet","currentTab"] in Library tab, same in chrome: true
+[" two spaces","newForegroundTab"] in Library tab, same in chrome: true
+["","newBackgroundTab"] in Library tab, same in chrome: true
+restart: ""
+queued before background start: true
+second queued input: true
+start: ""
+loaded: ""
+background input: [["startup","currentTab"],["next","currentTab"]]
+restart for changed input: ""
+changed before background start: true
+loaded changed input: ""
+background changes: ["start","queued"]
+restart for cancelled input: ""
+input before cancellation: true
+cancel before background start: true
+loaded cancelled input: ""
+cancelled background changes: ["start","stopping","cancelled"]
+restart for accepted input: ""
+input before acceptance: true
+accept before background start: true
+loaded accepted input: ""
+accepted background changes: ["start","accepted","entered:accepted"]
+restart for redirect: ""
+queued before redirect: true
+redirected background: "The background page left the extension origin"
+delivered after redirect: ["fallback","currentTab"]
+second input after redirect: true
+delivered after failed load: ["later","currentTab"]
+restart for unload: ""
+start held background: ""
+queued before unload: true
+unload: ""
+pending input after unload: 0
+Unclaimed after unload: true

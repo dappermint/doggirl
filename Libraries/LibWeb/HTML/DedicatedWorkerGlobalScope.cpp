@@ -4,211 +4,53 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Math.h>
-#include <LibWeb/Bindings/DedicatedWorkerGlobalScope.h>
-#include <LibWeb/Bindings/MessagePort.h>
-#include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
-#include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/MessageEvent.h>
-#include <LibWeb/HTML/MessagePort.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Platform/Timer.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/CallbackType.h>
-#include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::HTML {
 
-// NB: Defined by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/window_or_worker_global_scope.rs.
-extern "C" void web_html_invoke_frame_request_callback(WebIDL::CallbackType&, double now);
+extern "C" {
+// Defined in Bindings/Rust/src/html/dedicated_worker_global_scope.rs.
+GC::ForeignCell* web_html_dedicated_worker_global_scope_create(DedicatedWorkerGlobalScope&, GC::ForeignCell& worker_global_scope);
+bool web_html_dedicated_worker_global_scope_is_supported(GC::ForeignCell&);
+void web_html_dedicated_worker_global_scope_display_ticked(GC::ForeignCell&);
+void web_html_dedicated_worker_global_scope_display_tick_was_refused(GC::ForeignCell&);
+}
 
 GC_DEFINE_ALLOCATOR(DedicatedWorkerGlobalScope);
 
 DedicatedWorkerGlobalScope::DedicatedWorkerGlobalScope(GC::Ref<Web::Page> page)
     : WorkerGlobalScope(page)
 {
-    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE);
+    // NB: Rust reads a DedicatedWorkerGlobalScope as the DedicatedWorkerGlobalScopePrefix it starts with.
+    static_assert(offsetof(DedicatedWorkerGlobalScope, m_core) == offsetof(DOM::RustFFI::DedicatedWorkerGlobalScopePrefix, core));
+    static_assert(offsetof(DedicatedWorkerGlobalScope, m_core) >= sizeof(WorkerGlobalScope));
+
+    set_event_target_core_flag(event_target_core_flag);
+    m_core.state = *web_html_dedicated_worker_global_scope_create(*this, state());
 }
 
 DedicatedWorkerGlobalScope::~DedicatedWorkerGlobalScope() = default;
 
-// https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-close
-void DedicatedWorkerGlobalScope::close()
+void DedicatedWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
 {
-    // The close() method steps are to close a worker given this.
-    close_a_worker();
+    Base::visit_edges(visitor);
+    visitor.visit(m_core.state);
 }
 
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#concept-AnimationFrameProvider-supported
 bool DedicatedWorkerGlobalScope::is_supported() const
 {
-    // An AnimationFrameProvider provider is considered supported if any of the following are true:
-    for (auto const& owner : owner_set()) {
-        // - provider is a Window.
-        // NOTE: provider is this DedicatedWorkerGlobalScope.
-
-        // - provider's owner set contains a Document object.
-        if (owner.has<SerializedDocument>()) {
-            return true;
-        }
-
-        // - Any of the DedicatedWorkerGlobalScope objects in provider's owner set are supported.
-        if (owner.get<SerializedWorkerGlobalScope>().is_supported_animation_frame_provider)
-            return true;
-    }
-    return false;
-}
-
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-animationframeprovider-requestanimationframe
-WebIDL::ExceptionOr<WebIDL::UnsignedLong> DedicatedWorkerGlobalScope::request_animation_frame(GC::Ref<WebIDL::CallbackType> callback)
-{
-    // FIXME: Make this fully spec compliant. Currently implements a mix of 'requestAnimationFrame()' and 'run the animation frame callbacks'.
-
-    // 1. If this is not supported, then throw a "NotSupportedError" DOMException.
-    if (!is_supported())
-        return WebIDL::NotSupportedError::create("requestAnimationFrame() is not supported in a dedicated worker whose owner set does not reach a Document"_utf16);
-
-    // 2. Let target be this's target object.
-    // NOTE: For a DedicatedWorkerGlobalScope, the target object is the DedicatedWorkerGlobalScope itself.
-
-    // 3. Increment target's animation frame callback identifier by one, and let handle be the result.
-    // 4. Let callbacks be target's map of animation frame callbacks.
-    // 5. Set callbacks[handle] to callback.
-    // NB: The callback function is of this realm, to whose console the Rust bindings report what it throws.
-    auto handle = animation_frame_callback_driver().add(GC::create_function(heap(), GC::captures(callback), [](auto& callback, double now) {
-        // Invoke callback with « now » and "report".
-        web_html_invoke_frame_request_callback(*callback, now);
-    }));
-    schedule_rendering_update();
-
-    // 6. Return handle.
-    return handle;
-}
-
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animationframeprovider-cancelanimationframe
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::cancel_animation_frame(WebIDL::UnsignedLong handle)
-{
-    // 1. If this is not supported, then throw a "NotSupportedError" DOMException.
-    if (!is_supported())
-        return WebIDL::NotSupportedError::create("cancelAnimationFrame() is not supported in a dedicated worker whose owner set does not reach a Document"_utf16);
-
-    // 2. Let callbacks be this's target object's map of animation frame callbacks.
-    // 3. Remove callbacks[handle].
-    if (m_animation_frame_callback_driver)
-        (void)m_animation_frame_callback_driver->remove(handle);
-    return {};
-}
-
-AnimationFrameCallbackDriver& DedicatedWorkerGlobalScope::animation_frame_callback_driver()
-{
-    if (!m_animation_frame_callback_driver)
-        m_animation_frame_callback_driver = GC::Heap::the().allocate<AnimationFrameCallbackDriver>();
-    return *m_animation_frame_callback_driver;
-}
-
-bool DedicatedWorkerGlobalScope::has_animation_frame_callbacks() const
-{
-    return m_animation_frame_callback_driver && m_animation_frame_callback_driver->has_callbacks();
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-// The processing model only updates a dedicated worker's rendering when "the user agent
-// believes that it would benefit from having its rendering updated at this time", and notes
-// that "a user agent can determine the rate of rendering in the dedicated worker". That is
-// each tick of the display that shows the worker's owner while animation frame callbacks or
-// uncommitted OffscreenCanvas frames are pending, and a timer where no such tick comes.
-void DedicatedWorkerGlobalScope::schedule_rendering_update()
-{
-    if (m_rendering_update_is_scheduled)
-        return;
-    m_rendering_update_is_scheduled = true;
-    if (page()->client().wait_for_display_tick())
-        return;
-    start_rendering_update_timer();
+    return web_html_dedicated_worker_global_scope_is_supported(dedicated_worker_state());
 }
 
 void DedicatedWorkerGlobalScope::display_ticked()
 {
-    run_scheduled_rendering_update();
+    web_html_dedicated_worker_global_scope_display_ticked(dedicated_worker_state());
 }
 
 void DedicatedWorkerGlobalScope::display_tick_was_refused()
 {
-    start_rendering_update_timer();
-}
-
-void DedicatedWorkerGlobalScope::start_rendering_update_timer()
-{
-    if (!m_rendering_update_timer) {
-        m_rendering_update_timer = Platform::Timer::create_single_shot(heap(), AK::Duration::from_milliseconds(0), GC::create_function(heap(), GC::captures(*this), [](auto& self) {
-            self.run_scheduled_rendering_update();
-        }));
-    }
-    auto interval_ms = static_cast<int>(AK::ceil(1000.0 / max(1.0, page()->client().maximum_frames_per_second())));
-    m_rendering_update_timer->start(AK::Duration::from_milliseconds(interval_ms));
-}
-
-void DedicatedWorkerGlobalScope::run_scheduled_rendering_update()
-{
-    m_rendering_update_is_scheduled = false;
-    if (relevant_settings_object(*this).responsible_event_loop().execution_paused()) {
-        schedule_rendering_update();
-        return;
-    }
-    run_rendering_update();
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-void DedicatedWorkerGlobalScope::run_rendering_update()
-{
-    // If this event loop's agent's single realm's global object is a supported
-    // DedicatedWorkerGlobalScope and the user agent believes that it would benefit from having
-    // its rendering updated at this time:
-
-    // 1. Let now be the current high resolution time given the DedicatedWorkerGlobalScope.
-    auto now = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this));
-
-    // 2. Run the animation frame callbacks for that DedicatedWorkerGlobalScope, passing in now
-    //    as the timestamp.
-    if (m_animation_frame_callback_driver)
-        m_animation_frame_callback_driver->run(now);
-
-    // 3. Update the rendering of that dedicated worker to reflect the current state.
-    // NOTE: This presents the frames of placeholder-linked OffscreenCanvases that were drawn to.
-    //       It runs whether or not animation frame callbacks were used, so canvases driven by
-    //       timers or messages commit too.
-    if (auto* page = this->page())
-        page->prepare_canvas_contexts_for_compositing();
-
-    if (has_animation_frame_callbacks())
-        schedule_rendering_update();
-}
-
-void DedicatedWorkerGlobalScope::finalize()
-{
-    Base::finalize();
-    WindowOrWorkerGlobalScopeMixin::finalize();
-}
-
-void DedicatedWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_animation_frame_callback_driver);
-    visitor.visit(m_rendering_update_timer);
-}
-
-// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/exception_reporting.rs.
-extern "C" void web_html_dedicated_worker_report_exception_to_page(DedicatedWorkerGlobalScope&, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno);
-
-// Reports the exception of the DedicatedWorkerGlobalScope to its page, which tells the Worker object of the worker.
-void web_html_dedicated_worker_report_exception_to_page(DedicatedWorkerGlobalScope& dedicated_worker_global_scope, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno)
-{
-    if (auto* page = dedicated_worker_global_scope.page())
-        page->client().page_did_report_worker_exception(Utf16String::from_raw(message), Utf16String::from_raw(filename), lineno, colno);
+    web_html_dedicated_worker_global_scope_display_tick_was_refused(dedicated_worker_state());
 }
 
 }

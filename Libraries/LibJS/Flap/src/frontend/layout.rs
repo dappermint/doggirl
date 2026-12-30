@@ -55,7 +55,7 @@ macro_rules! define_known_layout_constants {
 define_known_layout_constants! {
     Int32TagShifted => "INT32_TAG_SHIFTED";
     Int32Tag => "INT32_TAG";
-    BooleanTag => "BOOLEAN_TAG";
+    ObjectTag => "OBJECT_TAG";
     NanBaseTag => "NAN_BASE_TAG";
     UndefinedTag => "UNDEFINED_TAG";
     EmptyValue => "EMPTY_VALUE";
@@ -197,6 +197,8 @@ pub(crate) struct Field {
     /// Whether the cell pointer is stored compressed, as the cell's offset into the heap region in units of 8 bytes in
     /// a u32 (0 for null), which loads decode with the heap region base.
     pub(crate) compressed: bool,
+    /// Whether the runtime records every store into the field with a write barrier.
+    pub(crate) recorded: bool,
     pub(crate) pair: Option<String>,
     pub(crate) pinned_base: Option<String>,
     pub(crate) pinned_offset: Option<LayoutValue>,
@@ -213,6 +215,7 @@ struct UnresolvedField {
     embedded: bool,
     cell_pointer: bool,
     compressed: bool,
+    recorded: bool,
     pair: Option<String>,
     pinned_base: Option<String>,
     pinned_offset: Option<String>,
@@ -323,6 +326,7 @@ impl LayoutDatabase {
                 ));
             }
 
+            let mut recorded = false;
             let mut pair = None;
             let mut pinned_base = None;
             let mut pinned_offset = None;
@@ -348,6 +352,10 @@ impl LayoutDatabase {
                         stride = Some(words[cursor + 1].to_string());
                         cursor += 2;
                     }
+                    "recorded" if !recorded => {
+                        recorded = true;
+                        cursor += 1;
+                    }
                     value if pair.is_none() && is_identifier(value) => {
                         pair = Some(value.to_string());
                         cursor += 1;
@@ -371,6 +379,7 @@ impl LayoutDatabase {
                 embedded,
                 cell_pointer,
                 compressed,
+                recorded,
                 pair,
                 pinned_base,
                 pinned_offset,
@@ -390,6 +399,7 @@ impl LayoutDatabase {
                     embedded: field.embedded,
                     cell_pointer: field.cell_pointer,
                     compressed: field.compressed,
+                    recorded: field.recorded,
                     pair: field.pair,
                     pinned_base: field.pinned_base,
                     pinned_offset: field
@@ -412,13 +422,8 @@ impl LayoutDatabase {
         &self.fields
     }
 
-    #[cfg(test)]
     pub(crate) fn constants(&self) -> &LayoutConstants {
         &self.constants
-    }
-
-    pub(crate) fn into_constants(self) -> LayoutConstants {
-        self.constants
     }
 }
 

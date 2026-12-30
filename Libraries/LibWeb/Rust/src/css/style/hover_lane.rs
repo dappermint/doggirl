@@ -13,7 +13,7 @@ use super::bridge::{
     FfiDocumentStyleComputationInputs, FfiStyleDelta, FfiStyleInvalidationField, element_adjustment_fact,
 };
 use super::fast_hash::FastMap as HashMap;
-use super::input_types::STYLE_REACTION_RECOMPUTE_STYLE;
+
 use super::layout_style::DerivedStyleRecord;
 use super::tree::StyleNodeID;
 use crate::css::computed_value_views::ComputedValuesView;
@@ -422,24 +422,7 @@ impl HoverWave {
     /// Each element row of the wave with the rows of its pseudo-elements, but those of elements the engine answered as
     /// hidden, which need no style until a read or a reveal asks.
     pub(crate) fn element_rows(&self) -> impl Iterator<Item = (FfiStyleDelta, &[FfiStyleDelta])> + '_ {
-        let rows = &self.rows;
-        let mut index = 0;
-        std::iter::from_fn(move || {
-            while index < rows.len() {
-                let row = rows[index];
-                let pseudo_elements = rows[index + 1..]
-                    .iter()
-                    .take_while(|pseudo| pseudo.style_node == row.style_node && pseudo.pseudo_kind != u8::MAX)
-                    .count();
-                let pseudo_rows = &rows[index + 1..index + 1 + pseudo_elements];
-                index += 1 + pseudo_elements;
-                if row.pseudo_kind != u8::MAX {
-                    continue;
-                }
-                return Some((row, pseudo_rows));
-            }
-            None
-        })
+        FfiStyleDelta::element_groups(&self.rows).map(|group| (group[0], &group[1..]))
     }
 }
 
@@ -504,9 +487,9 @@ impl StyleEngine {
     /// `composed_beside` holds the elements of the hover's earlier waves whose transitions the render owner composes,
     /// each with the non-inherited style groups they animate, which the wave adds its own to. `scroll_snaps` says whether
     /// a scroll container of the document may snap, `at` is the time of the hover in the document timeline's
-    /// milliseconds, `reference_box` answers the transform reference box of an element's box, which the transitions
-    /// of a transform interpolate against, and `lane_transitions` the transitions a lane's hover started on an element,
-    /// which a step decides over in place of those the host runs on it.
+    /// milliseconds, `reference_box` answers the size of the transform reference box of an element's box, which the
+    /// transitions of a transform interpolate against, and `lane_transitions` the transitions a lane's hover started on
+    /// an element, which a step decides over in place of those the host runs on it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn take_hover_wave<'lane>(
         &mut self,
@@ -515,14 +498,14 @@ impl StyleEngine {
         composed_beside: &mut HashMap<StyleNodeID, u32>,
         scroll_snaps: bool,
         at: f64,
-        reference_box: impl Fn(StyleNodeID) -> Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: impl Fn(StyleNodeID) -> Option<crate::css::css_pixels::CssPixelSize>,
         lane_transitions: impl Fn(StyleNodeID) -> Option<crate::css::transition::LaneTransitions<'lane>>,
     ) -> HoverWave {
         self.defer_atom_sweep(true);
         // SAFETY: Guaranteed by the caller.
         let output = unsafe { super::bridge::run_style_update(self, root, inputs) };
         self.defer_atom_sweep(false);
-        let mut rows = output.answers().to_vec();
+        let mut rows = output.rows;
         self.answer_hover_row_damage(&mut rows);
         // The host runs the transition step of an element that runs transitions as it installs a record that moves it,
         // whatever the row owes: a step toward a style that declares none still ends them. So does the render owner,
@@ -543,7 +526,7 @@ impl StyleEngine {
             }
         }
         let mut installable =
-            output.reclaimed_style_atoms().is_empty() && rows.iter().all(|row| self.hover_row_refusal(row).is_none());
+            output.reclaimed_style_atoms.is_empty() && rows.iter().all(|row| self.hover_row_refusal(row).is_none());
         let mut refusal = None;
         // A scroll container that snaps snaps again as the content the host lays out moves, which the render owner
         // leaves to the host.
@@ -863,27 +846,13 @@ impl StyleEngine {
         let mut installs = Vec::new();
         for (row, pseudo_rows) in wave.element_rows() {
             let node = StyleNodeID::from_raw(row.style_node).expect("an installable row names a style node");
+            // The row answers the element's pending input even when the box keeps its composition.
+            self.consume_element_style_input(node);
             if hover_row_keeps_a_composed_record(&row) && pseudo_rows.is_empty() {
-                // As the host installs such a row: the record answers what the element owes. The composition stands as
-                // the host made it.
-                self.absorb_element_style_input(node, row.reaction, row.inherited_style_groups);
-                self.consume_element_style_input(node);
                 continue;
             }
-            let (mut reaction, mut inherited_style_groups) = (row.reaction, row.inherited_style_groups);
-            // A reaction a row before this one derived for the element joins the element's own, as it covers it.
-            let absorbed = self.absorb_element_style_input(node, reaction, inherited_style_groups);
-            if absorbed != 0 {
-                reaction = absorbed as u8;
-                inherited_style_groups = (absorbed >> 8) as u8;
-            }
-            self.consume_element_style_input(node);
             let install = HoverInstall {
-                element: FfiStyleDelta {
-                    reaction,
-                    inherited_style_groups,
-                    ..row
-                },
+                element: row,
                 pseudo_elements: pseudo_rows.iter().copied().collect(),
             };
             for record in install.records() {
@@ -903,11 +872,7 @@ impl StyleEngine {
         let _ = self.discard_style_update_outputs();
         for (row, _) in wave.element_rows() {
             if let Some(node) = StyleNodeID::from_raw(row.style_node) {
-                self.record_derived_element_style_input(
-                    node,
-                    row.reaction | STYLE_REACTION_RECOMPUTE_STYLE,
-                    row.inherited_style_groups,
-                );
+                self.record_derived_element_style_input(node, row.reaction(), 0);
             }
         }
     }
@@ -926,12 +891,10 @@ impl StyleEngine {
     }
 }
 
-/// Takes the element the style node `target` names, or none for 0, as the element the hover of `host`'s document
+/// Takes the element the style node `target` names, or none, as the element the hover of `host`'s document
 /// targets, as the events of a mouse move hover it, and moves the engine's hover to it behind what the host wrote
 /// before, where it moves. Answers whether it does.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_request_hover(host: &crate::render_state::DocumentHost, target: u32) -> bool {
-    let target = StyleNodeID::from_raw(target);
+pub(crate) fn request_hover(host: &crate::render_state::DocumentHost, target: Option<StyleNodeID>) -> bool {
     let moves = host.request_hover(target);
     if moves {
         // NB: The hover's chain reads the tree as the host wrote it.
@@ -941,46 +904,4 @@ pub extern "C" fn style_engine_request_hover(host: &crate::render_state::Documen
         ));
     }
     moves
-}
-
-/// Hands `adopt` the transitions the hover of the clock lane of `host`'s document that follows the presented frame
-/// leaves each element running that the host has yet to run as the lane does: the element's style node, the host's
-/// transitions the lane's steps ended as they ran, those the steps saw at all, and the transitions.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. `adopt` must not keep the pointers it gets beyond
-/// the call, or the values they point at without retaining them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_adopt_lane_transitions(
-    host: &crate::render_state::DocumentHost,
-    context: *mut std::ffi::c_void,
-    adopt: unsafe extern "C" fn(
-        context: *mut std::ffi::c_void,
-        node: u32,
-        cancelled: *const crate::animations::effect::AnimationEffectId,
-        cancelled_count: usize,
-        seen: *const crate::animations::effect::AnimationEffectId,
-        seen_count: usize,
-        transitions: *const crate::css::transition::FfiLaneTransition,
-        transition_count: usize,
-    ),
-) {
-    host.adopt_lane_transitions(|transitions| {
-        let lane_transitions: Vec<_> = transitions.lane_transitions().collect();
-        let host_seen = &transitions.host_seen;
-        // SAFETY: Guaranteed by the caller; the element's transitions keep the values alive across the call.
-        unsafe {
-            adopt(
-                context,
-                transitions.node.raw(),
-                host_seen.cancelled.as_ptr(),
-                host_seen.cancelled.len(),
-                host_seen.seen.as_ptr(),
-                host_seen.seen.len(),
-                lane_transitions.as_ptr(),
-                lane_transitions.len(),
-            );
-        }
-    });
 }

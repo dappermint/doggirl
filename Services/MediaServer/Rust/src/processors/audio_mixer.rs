@@ -111,6 +111,10 @@ impl AudioMixer {
         Ok(())
     }
 
+    pub fn has_input(&self, input: &Arc<dyn AudioProducer>) -> bool {
+        input_index(&self.state.lock().unwrap().inputs, input).is_some()
+    }
+
     pub fn disconnect_input(&self, input: &Arc<dyn AudioProducer>) {
         {
             let mut state = self.state.lock().unwrap();
@@ -140,19 +144,48 @@ impl AudioMixer {
             if state.sample_specification == sample_specification {
                 return Ok(());
             }
-            state.sample_specification = sample_specification;
 
-            let timestamp = Self::mix_head_timestamp(&state);
             for input in &state.inputs {
-                if let Err(result_error) = input
-                    .producer
-                    .set_output_sample_specification(state.sample_specification)
-                {
+                if let Err(result_error) = input.producer.set_output_sample_specification(sample_specification) {
                     failed_inputs.push(input.producer.clone());
                     error = Some(result_error);
-                    continue;
                 }
-                input.producer.seek(timestamp);
+            }
+
+            if error.is_some() {
+                let previous_sample_specification = state.sample_specification;
+                for input in &state.inputs {
+                    let accepted = !failed_inputs
+                        .iter()
+                        .any(|failed_input| same_object(failed_input, &input.producer));
+                    if !accepted || !previous_sample_specification.is_valid() {
+                        continue;
+                    }
+                    if input
+                        .producer
+                        .set_output_sample_specification(previous_sample_specification)
+                        .is_err()
+                    {
+                        failed_inputs.push(input.producer.clone());
+                        continue;
+                    }
+                    input.producer.seek(Self::mix_head_timestamp(&state));
+                }
+            } else {
+                if !state.output_block.is_empty() {
+                    state.next_frame_to_write = state.output_block.first_frame_index();
+                }
+                let mut timestamp = Duration::zero();
+                if state.sample_specification.is_valid() {
+                    timestamp = Self::mix_head_timestamp(&state);
+                }
+                state.sample_specification = sample_specification;
+                state.next_frame_to_write = timestamp.to_time_units(1, sample_specification.sample_rate());
+                state.output_block.clear();
+
+                for input in &state.inputs {
+                    input.producer.seek(timestamp);
+                }
             }
 
             for failed_input in &failed_inputs {
@@ -198,27 +231,22 @@ impl AudioMixer {
     }
 
     pub fn seek(&self, timestamp: Duration) {
-        let inputs: Vec<Arc<dyn AudioProducer>>;
-        {
-            let mut state = self.state.lock().unwrap();
-            if !state.sample_specification.is_valid() {
-                return;
-            }
-
-            state.next_frame_to_write = timestamp.to_time_units(1, state.sample_specification.sample_rate());
-            state.output_block.clear();
-
-            let next_frame_to_write = state.next_frame_to_write;
-            for input in &mut state.inputs {
-                input.input_data.current_block.clear();
-                input.input_data.next_frame = next_frame_to_write;
-                input.input_data.last_status = PipelineStatus::Pending;
-            }
-
-            inputs = state.inputs.iter().map(|input| input.producer.clone()).collect();
+        let mut state = self.state.lock().unwrap();
+        if !state.sample_specification.is_valid() {
+            return;
         }
 
-        if inputs.is_empty() {
+        state.next_frame_to_write = timestamp.to_time_units(1, state.sample_specification.sample_rate());
+        state.output_block.clear();
+
+        let next_frame_to_write = state.next_frame_to_write;
+        for input in &mut state.inputs {
+            input.input_data.current_block.clear();
+            input.input_data.next_frame = next_frame_to_write;
+            input.input_data.last_status = PipelineStatus::Pending;
+        }
+
+        if state.inputs.is_empty() {
             if let Some(this) = self.weak_self.upgrade() {
                 self.event_loop.deferred_invoke(move || {
                     this.dispatch_wake();
@@ -227,8 +255,8 @@ impl AudioMixer {
             return;
         }
 
-        for input in &inputs {
-            input.seek(timestamp);
+        for input in &state.inputs {
+            input.producer.seek(timestamp);
         }
     }
 

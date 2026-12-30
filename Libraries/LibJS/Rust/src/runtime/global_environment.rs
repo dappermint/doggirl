@@ -4,16 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-use core::ops::Deref;
-
 use ak::Utf16FlyString;
 
 use crate::gc::class::{GcCell, define_cell};
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 pub use crate::layout::environment::GlobalEnvironment;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
@@ -28,23 +25,8 @@ use crate::runtime::property_key::PropertyKey;
 
 define_cell!(GlobalEnvironment, Other, extends: [Environment]);
 
-// SAFETY: Visits the outer environment and the three records a global environment holds.
-unsafe impl Trace for GlobalEnvironment {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.object_record.trace(visitor);
-        self.global_this_value.trace(visitor);
-        self.declarative_record.trace(visitor);
-    }
-}
-
-impl Deref for GlobalEnvironment {
-    type Target = Environment;
-
-    fn deref(&self) -> &Environment {
-        &self.base
-    }
-}
+// SAFETY: The outer environment and the three records are the cells a global environment holds.
+libgc_api::trace_fields!(unsafe GlobalEnvironment { base, object_record, global_this_value, declarative_record });
 
 fn global_environment(environment: &Environment) -> &GlobalEnvironment {
     environment
@@ -85,9 +67,9 @@ impl GlobalEnvironment {
         declarative_record.track_binding_assignments();
         vm.heap().allocate(|_| GlobalEnvironment {
             base: Environment::new(Self::CLASS, None, false),
-            object_record: Cell::new(Some(object_record)),
-            global_this_value: Cell::new(Some(this_value)),
-            declarative_record: Cell::new(Some(declarative_record)),
+            object_record: RecordedCell::new(Some(object_record)),
+            global_this_value: RecordedCell::new(Some(this_value)),
+            declarative_record: RecordedCell::new(Some(declarative_record)),
         })
     }
 

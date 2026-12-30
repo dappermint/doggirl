@@ -7,111 +7,104 @@
 //! The remote values and the script evaluation of WebDriver BiDi, https://w3c.github.io/webdriver-bidi/
 
 use crate::bindings::world::on_main_thread;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
-use ak::Span;
+use ak::{Span, Utf16FlyString, Utf16String};
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
-    Array, ArrayBuffer, AsyncGenerator, BigInt, Console, ConsoleClient, ConsoleClientMethods, ConsoleLogLevel,
-    ConsolePrinterArguments, Date, EmbedderCell, EmbedderClass, EmbedderValue, ErrorData, ErrorKind, Gc,
-    GeneratorObject, Map, MarkedVec, NativeFunction, Object, PrimitiveString, Promise, PropertyKey, PropertyKind,
-    ProxyObject, Realm, RegExpObject, Root, Set, ThrowCompletionOr, Trace, Utf16View, Value, Vm, WeakMap, WeakSet,
-    call, make_date, make_day, make_time, regexp_create, string_to_bigint, time_clip, wrappable_of,
+    Array, ArrayBuffer, AsyncGenerator, BigInt, CellRoot, Console, ConsoleClient, ConsoleClientMethods,
+    ConsoleLogLevel, ConsolePrinterArguments, Date, EmbedderCell, EmbedderClass, EmbedderValue, ErrorData, ErrorKind,
+    Gc, GeneratorObject, Map, MarkedVec, NativeFunction, Object, Promise, PropertyKey, PropertyKind, ProxyObject,
+    Realm, RegExpObject, Root, Set, ThrowCompletionOr, Trace, Utf16View, Value, Vm, WeakMap, WeakSet, call, make_date,
+    make_day, make_time, regexp_create, string_to_bigint, time_clip,
 };
-use libweb_rust::dom::bindings::{self as dom_bindings, TreeLink};
+use liburl_rust::{RustUrl, Url};
+use libweb_rust::crypto::crypto::generate_random_uuid;
+use libweb_rust::dom::bindings::{self as dom_bindings, AttrNamePart, ElementNamePart, TreeLink};
 use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::xpath::{CompileError, EvaluateError, Expression, ORDERED_NODE_SNAPSHOT_TYPE, Outcome};
 
 use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object};
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, wrap_node_in_realm};
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, settings_object_of_realm,
 };
+use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{WebIdlPromise, create_resolved_promise, react_to_promise};
-use crate::crypto::crypto::generate_random_uuid;
+use crate::dom::collection::{is_html_collection, is_node_list};
+use crate::dom::document::document_of;
+use crate::dom::document_or_shadow_root::query_selector_all_nodes;
 use crate::dom::node::node_of;
 use crate::html::environments::{clean_up_after_running_script, prepare_to_run_script};
 use crate::html::exception_reporting::{OmitError, report_an_exception};
+use crate::html::html_element::get_the_text;
+use crate::html::navigable::CppNavigable;
 use crate::html::running_scripts::run_a_classic_script;
+use crate::html::script_fetch_options::ScriptFetchOptions;
+use crate::html::scripts::create_a_classic_script;
 use crate::infra::json::utf16_string_of_utf8;
+use crate::webdriver::element_references::{get_a_node, get_or_create_a_node_reference};
 use crate::webdriver::json::{
-    ErrorCode, ErrorSlot, Json, JsonBuilder, JsonCloneSteps, JsonNode, JsonNodeSteps, JsonObject, json_clone_steps,
-    web_webdriver_set_error,
+    ErrorCode, ErrorSlot, Json, JsonBuilder, JsonCloneSteps, JsonNode, JsonNodeSteps, JsonObject, WebDriverError,
+    json_clone_steps, web_webdriver_set_error,
 };
 
 /// The steps that C++ gives a string to given their context, for the call.
 type StringSteps = unsafe extern "C" fn(*mut c_void, Span<'_, u8>);
 
 unsafe extern "C" {
-    /// Sets the entry of the handle id in the handle object map of the realm of the settings object to the handle
-    /// target cell.
-    fn web_bidi_set_handle(settings: *mut c_void, handle_id: Span<'_, u8>, target: *mut c_void);
-
-    /// The handle target cell of the handle id in the handle object map of the realm of the settings object, or null.
-    fn web_bidi_get_handle(settings: *mut c_void, handle_id: Span<'_, u8>) -> *mut c_void;
-
     /// Gives the realm id of the realm of the settings object to the steps.
     fn web_bidi_realm_id(settings: *mut c_void, context: *mut c_void, steps: StringSteps);
-
-    /// Gives the shared id of the node to the steps, or returns false if it has none.
-    fn web_bidi_get_shared_id_for_a_node(node: *mut c_void, context: *mut c_void, steps: StringSteps) -> bool;
 
     /// Gives the navigable id of the navigable of the window of the WindowProxy to the steps, or returns false if it
     /// has none.
     fn web_bidi_window_proxy_navigable_id(window_proxy: *mut c_void, context: *mut c_void, steps: StringSteps) -> bool;
 
-    /// Whether the wrappable is a NodeList (1), an HTMLCollection (2), or neither (0).
-    fn web_bidi_collection_kind(wrappable: *mut c_void) -> u8;
-
-    /// Lends the properties of the serialized node that are not remote values to the steps, and returns whether the
-    /// node is a shadow root (1), and whether its mode is closed (2).
-    fn web_bidi_node_properties(node: *mut c_void, context: *mut c_void, steps: JsonNodeSteps) -> u8;
-
-    /// The shadow root of the element, or null.
-    fn web_bidi_shadow_root_of(element: *mut c_void) -> *mut c_void;
-
-    /// The node that the shared id names for the realm of the settings object, or null and the error in the slot.
-    fn web_bidi_deserialize_shared_reference(
-        error: &ErrorSlot,
+    /// Gives the navigable id of the node navigable of the associated Document of the Window of the settings object, or
+    /// of its top-level traversable, to the steps, if there is such a navigable.
+    fn web_bidi_window_navigable_id(
         settings: *mut c_void,
-        shared_id: Span<'_, u8>,
-    ) -> *mut c_void;
+        top_level_traversable: bool,
+        context: *mut c_void,
+        steps: StringSteps,
+    );
+
+    /// The settings object of the active document of the navigable, or null, and whether its execution ready flag is
+    /// set.
+    fn web_bidi_active_document_settings(navigable: *mut c_void, execution_ready: &mut bool) -> *mut c_void;
+
+    /// Whether the document and the navigable are of the same browsing context group.
+    fn web_bidi_are_in_the_same_browsing_context_group(document: *mut c_void, navigable: *mut c_void) -> bool;
 
     /// Runs the completion steps of a command with the result of the JSON clone steps.
     fn web_bidi_complete_command(on_complete: *mut c_void, context: *mut c_void, steps: JsonCloneSteps);
 
-    /// Keeps the completion steps of a command whose evaluation awaits a promise, and the state of the evaluation,
-    /// until the evaluation completes or its realm is destroyed, and returns the id of the evaluation.
-    fn web_bidi_add_pending_evaluation(settings: *mut c_void, on_complete: *mut c_void, state: *mut c_void) -> u64;
-
-    /// Completes the evaluation of the id, unless it completed already, with the result of the JSON clone steps.
-    fn web_bidi_complete_pending_evaluation(id: u64, context: *mut c_void, steps: JsonCloneSteps);
-
     /// https://html.spec.whatwg.org/multipage/interaction.html#activation-notification
     fn web_bidi_run_activation_notification_steps(settings: *mut c_void);
 
-    /// Emits a script message with the channel and the data that the JSON clone steps append, if the session enables
-    /// the event for the current realm.
-    fn web_bidi_emit_script_message(channel: Span<'_, u8>, context: *mut c_void, steps: JsonCloneSteps);
+    /// Emits the event with the params that the JSON clone steps append, for the node navigable of the associated
+    /// Document of the Window of the settings object, if there is one.
+    fn web_bidi_emit_event(settings: *mut c_void, name: Span<'_, u8>, context: *mut c_void, steps: JsonCloneSteps);
 
-    /// Whether a BiDi session is active.
-    fn web_bidi_is_active() -> bool;
+    /// Reports a navigation of the navigable, whose id is the raw word of a string or 0, if a BiDi session is active.
+    fn web_bidi_navigation_event(navigable: *mut c_void, event_name: Span<'_, u8>, navigation_id: usize, url: &RustUrl);
 
-    /// The error reporting steps of log.entryAdded given the text of the error, and the JSON clone steps that append
-    /// its stack trace.
-    fn web_bidi_error_reporting_steps(
-        settings: *mut c_void,
-        text: Span<'_, u8>,
-        context: *mut c_void,
-        steps: JsonCloneSteps,
-    );
+    /// Lends the preload scripts of the session to the steps.
+    fn web_bidi_lend_preload_scripts(context: *mut c_void, steps: JsonNodeSteps);
 
-    /// The console steps of log.entryAdded given the method of the console, and the JSON clone steps that give the
-    /// text of the arguments, their serialized args and the stack trace.
-    fn web_bidi_console_steps(settings: *mut c_void, method: Span<'_, u8>, context: *mut c_void, steps: JsonCloneSteps);
+    /// Whether a BiDi session is active, and enables the event if one is named.
+    fn web_bidi_is_active(event_name: Span<'_, u8>) -> bool;
+
+    /// Gives the navigable id of the content navigable of the node to the steps, or returns false if the node is no
+    /// navigable container or has none.
+    fn web_bidi_content_navigable_id(node: *mut c_void, context: *mut c_void, steps: StringSteps) -> bool;
+
 }
 
 /// The string that C++ gives to the steps that it is given, if it gives one.
@@ -125,12 +118,109 @@ fn string_given_by_cpp(give: impl FnOnce(*mut c_void, StringSteps)) -> Option<Ve
     string
 }
 
+fn json_of_utf16(string: Utf16View<'_>) -> Json {
+    Json::String(string.to_wtf8())
+}
+
 fn wtf8_of_string_value(value: Value) -> Vec<u8> {
     value.as_string().utf16_string_view().to_wtf8()
 }
 
+/// The text in uppercase, with any lone surrogate kept as it is.
+fn wtf8_to_uppercase(text: &[u8]) -> Vec<u8> {
+    let mut uppercase = Vec::with_capacity(text.len());
+    for chunk in text.utf8_chunks() {
+        uppercase.extend_from_slice(chunk.valid().to_uppercase().as_bytes());
+        uppercase.extend_from_slice(chunk.invalid());
+    }
+    uppercase
+}
+
+/// Mirrors AK::StringUtils::contains, which finds no needle, not even an empty one, in an empty haystack.
+pub(crate) fn wtf8_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !haystack.is_empty() && (needle.is_empty() || haystack.windows(needle.len()).any(|window| window == needle))
+}
+
 fn random_uuid() -> Vec<u8> {
     Utf16View::of_string(&generate_random_uuid()).to_wtf8()
+}
+
+/// https://w3c.github.io/webdriver-bidi/#get-shared-id-for-a-node
+fn get_shared_id_for_a_node(vm: &Vm, node: DomNode) -> Option<String> {
+    // 1. Let node be unwrapped node.
+    // 2. If node does not implement Node, return null.
+    // 3. Let navigable be node's node navigable.
+    // 4. If navigable is null, return null.
+    let navigable = document_of(vm, node.cell()).navigable()?;
+
+    // 5. Return get or create a node reference with session, navigable and node.
+    get_or_create_a_node_reference(vm, node, || Some(navigable))
+}
+
+/// https://w3c.github.io/webdriver-bidi/#deserialize-shared-reference
+pub(super) fn deserialize_shared_reference(
+    vm: &Vm,
+    settings: &CppEnvironmentSettingsObject,
+    shared_id: &[u8],
+) -> Result<DomNode, WebDriverError> {
+    let no_such_node = |message| WebDriverError::new(ErrorCode::NoSuchNode, message);
+
+    // 1. Assert shared reference matches the script.SharedReference production.
+    // 2. Let navigable be get the navigable with realm.
+    // https://w3c.github.io/webdriver-bidi/#get-the-navigable
+    // SAFETY: LibWeb returns the live associated Document of the realm's Window, or null.
+    let document = unsafe { DomNode::from_ptr(realm_window_associated_document(settings.realm())) };
+    let navigable = document.and_then(|document| document_of(vm, document.cell()).navigable());
+
+    // 3. If navigable is null, return error with error code no such node.
+    let navigable = navigable.ok_or_else(|| no_such_node("Realm is not the realm of a window"))?;
+
+    // 4. Let shared id be the value of the sharedId field of shared reference.
+    // 5. Let node be result of trying to get a node with session, navigable and shared id.
+    // NB: Getting a node looks it up in the node id map of navigable's browsing context group, so a node of another
+    //     browsing context group is not found.
+    let node = get_a_node(vm, shared_id).filter(|node| {
+        let document = document_of(vm, node.cell());
+        // SAFETY: The document and the navigable are live.
+        unsafe { web_bidi_are_in_the_same_browsing_context_group(document.as_ptr(), navigable.as_ptr()) }
+    });
+
+    // 6. If node is null, return error with error code no such node.
+    let node = node.ok_or_else(|| no_such_node("Node not found"))?;
+
+    // 7. Let environment settings be the environment settings object whose realm execution context's Realm component
+    //    is realm.
+    // 8. If node's node document's origin is not same origin domain with environment settings's origin then return
+    //    error with error code no such node.
+    let origin = document_of(vm, node.cell()).origin();
+    if !origin.is_same_origin_domain(&settings.origin()) {
+        return Err(no_such_node("Node is not accessible from the realm"));
+    }
+
+    // 9. Let realm global object be the global object of the realm.
+    // 10. If the realm global object is SandboxWindowProxy object, set node to the SandboxProxy wrapping node in the
+    //     realm.
+    // NB: The callers that need a JS object wrap the node in the realm.
+
+    // 11. Return success with data node.
+    Ok(node)
+}
+
+/// The node that the shared id names for the realm of the settings object, or null and the error in the slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_bidi_deserialize_shared_reference(
+    error: &ErrorSlot,
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    shared_id: Span<'_, u8>,
+) -> *mut c_void {
+    let settings = CppEnvironmentSettingsObject::from_lent(settings);
+    match deserialize_shared_reference(Vm::of_this_thread(), &settings, shared_id.as_slice()) {
+        Ok(node) => node.as_ptr(),
+        Err(failure) => {
+            failure.set_in(error);
+            core::ptr::null_mut()
+        }
+    }
 }
 
 /// https://w3c.github.io/webdriver-bidi/#realm-id
@@ -151,23 +241,11 @@ pub(crate) enum ResultOwnership {
 }
 
 /// https://w3c.github.io/webdriver-bidi/#type-script-SerializationOptions
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IncludeShadowTree {
     None,
     Open,
     All,
-}
-
-/// The serialization options as C++ passes them, WebDriver::BiDi::RemoteValueSerializationOptions in
-/// Libraries/LibWeb/WebDriver/BiDi/RemoteValue.h.
-#[repr(C)]
-pub(crate) struct FfiSerializationOptions {
-    has_max_dom_depth: bool,
-    max_dom_depth: u64,
-    has_max_object_depth: bool,
-    max_object_depth: u64,
-    include_shadow_tree: IncludeShadowTree,
 }
 
 /// https://w3c.github.io/webdriver-bidi/#type-script-SerializationOptions
@@ -185,16 +263,6 @@ impl Default for SerializationOptions {
             max_dom_depth: Some(0),
             max_object_depth: None,
             include_shadow_tree: IncludeShadowTree::None,
-        }
-    }
-}
-
-impl From<&FfiSerializationOptions> for SerializationOptions {
-    fn from(options: &FfiSerializationOptions) -> Self {
-        Self {
-            max_dom_depth: options.has_max_dom_depth.then_some(options.max_dom_depth),
-            max_object_depth: options.has_max_object_depth.then_some(options.max_object_depth),
-            include_shadow_tree: options.include_shadow_tree,
         }
     }
 }
@@ -257,7 +325,7 @@ fn parse_result_ownership(value: &Json) -> Result<ResultOwnership, &'static str>
     }
 }
 
-/// The value that a handle names, which the handle object map of C++ keeps alive.
+/// The value that a handle names, which the handle object map keeps alive.
 #[derive(Trace)]
 struct HandleTarget {
     value: Value,
@@ -267,6 +335,33 @@ static HANDLE_TARGET_CLASS: EmbedderClass<HandleTarget> = EmbedderClass::new("We
 
 impl EmbedderValue for HandleTarget {
     const CLASS: &'static EmbedderClass<Self> = &HANDLE_TARGET_CLASS;
+}
+
+/// https://w3c.github.io/webdriver-bidi/#handle-object-map
+/// Each ECMAScript Realm has a corresponding handle object map. This is a strong map from handle ids to their
+/// corresponding objects.
+type HandleObjectMap = HashMap<Vec<u8>, CellRoot<EmbedderCell<HandleTarget>>>;
+
+thread_local! {
+    // NB: Keyed by realm id. The map of a window realm is cleared when its document is unloaded. The roots are not
+    //     dropped when the thread exits, after its heap.
+    static HANDLE_OBJECT_MAPS: ManuallyDrop<RefCell<HashMap<Vec<u8>, HandleObjectMap>>> =
+        ManuallyDrop::new(RefCell::new(HashMap::new()));
+
+    // NB: The session keeps an awaited promise and its evaluation alive until it settles or its realm is destroyed,
+    //     in the order the evaluations began.
+    static PENDING_EVALUATIONS: ManuallyDrop<RefCell<Vec<CellRoot<EmbedderCell<PendingEvaluation>>>>> =
+        const { ManuallyDrop::new(RefCell::new(Vec::new())) };
+
+    static NEXT_PENDING_EVALUATION_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+fn with_handle_object_maps<R>(steps: impl FnOnce(&mut HashMap<Vec<u8>, HandleObjectMap>) -> R) -> R {
+    HANDLE_OBJECT_MAPS.with(|maps| steps(&mut maps.borrow_mut()))
+}
+
+fn with_pending_evaluations<R>(steps: impl FnOnce(&mut Vec<CellRoot<EmbedderCell<PendingEvaluation>>>) -> R) -> R {
+    PENDING_EVALUATIONS.with(|evaluations| steps(&mut evaluations.borrow_mut()))
 }
 
 /// https://w3c.github.io/webdriver-bidi/#serialize-primitive-protocol-value
@@ -419,8 +514,11 @@ impl<'a> Serializer<'a> {
         // 3. Let handle map be realm's handle object map
         // 4. Set handle map[handle id] to object.
         let target = HANDLE_TARGET_CLASS.allocate(self.vm, |_| HandleTarget { value: object });
-        // SAFETY: The settings object and the target are live.
-        unsafe { web_bidi_set_handle(self.settings.as_ptr(), Span::new(&handle_id), target.as_ptr().cast()) };
+        with_handle_object_maps(|maps| {
+            maps.entry(realm_id(self.settings))
+                .or_default()
+                .insert(handle_id.clone(), CellRoot::new(target));
+        });
 
         // 5. Return handle id as a result.
         Some(handle_id)
@@ -599,7 +697,7 @@ impl<'a> Serializer<'a> {
 
         let vm = self.vm;
         let items = MarkedVec::new(vm);
-        let Ok(length_value) = object.get(vm, &vm.names.length) else {
+        let Ok(length_value) = object.get(vm, &NAMES.length) else {
             return items;
         };
         let Ok(length) = length_value.to_length(vm) else {
@@ -852,23 +950,16 @@ impl<'a> Serializer<'a> {
             return Json::Object(simple("arraybuffer"));
         }
 
-        // SAFETY: The wrapper keeps its live wrappable alive.
-        let collection_kind =
-            wrappable_of(&object).map_or(0, |wrappable| unsafe { web_bidi_collection_kind(wrappable.as_ptr()) });
-
         // -> value is a platform object that implements NodeList
         // -> value is a platform object that implements HTMLCollection
-        if collection_kind != 0 {
+        let is_node_list = is_node_list(object);
+        if is_node_list || is_html_collection(object) {
             // Let remote value be serialize an Array-like with script.NodeListRemoteValue, handle id, known object,
             // value, serialization options, ownership type, serialization internal map, realm, and session.
             // Let remote value be serialize an Array-like with script.HTMLCollectionRemoteValue, handle id, known
             // object, value, serialization options, ownership type, known object, serialization internal map, realm,
             // and session.
-            let production = if collection_kind == 1 {
-                "nodelist"
-            } else {
-                "htmlcollection"
-            };
+            let production = if is_node_list { "nodelist" } else { "htmlcollection" };
             let items = self.array_like_items_if_serialized(known_object, serialization_options, object);
             return self.serialize_an_array_like(
                 production,
@@ -981,16 +1072,13 @@ impl<'a> Serializer<'a> {
         ownership_type: ResultOwnership,
     ) -> Json {
         // 1. Let shared id be get shared id for a node with value and session.
-        let shared_id = string_given_by_cpp(|context, steps| {
-            // SAFETY: The node is live, and the context outlives the call.
-            unsafe { web_bidi_get_shared_id_for_a_node(node.as_ptr(), context, steps) };
-        });
+        let shared_id = get_shared_id_for_a_node(self.vm, node);
 
         // 2. Let remote value be a map matching the script.NodeRemoteValue production in the local end definition,
         //    with the sharedId property set to shared id if it's not null, or omitted otherwise, and the handle
         //    property set to handle id if it's not null, or omitted otherwise.
         if let Some(shared_id) = shared_id {
-            remote_value.set("sharedId", Json::String(shared_id));
+            remote_value.set("sharedId", Json::string(&shared_id));
         }
 
         // 3. Set internal ids if needed with serialization internal map, remote value and value.
@@ -999,66 +1087,122 @@ impl<'a> Serializer<'a> {
         // 4. Let serialized be null.
         // 5. If known object is false, run the following steps:
         if !known_object {
+            let cx = on_main_thread(self.vm);
+            let is_element = is_a(node, NodeClassId::Element);
+
             // 1. Let serialized be a map.
-            // NB: LibWeb gives the members of serialized that are not remote values, in their order.
-            let mut kind = 0;
-            let Json::Object(properties) = Json::lent_by_cpp(|context, steps| {
-                // SAFETY: The node is live, and the context outlives the call.
-                kind = unsafe { web_bidi_node_properties(node.as_ptr(), context, steps) };
-            }) else {
-                unreachable!("the properties of a node are an object");
-            };
-            let is_shadow_root = kind & 1 != 0;
-            let is_closed = kind & 2 != 0;
-
             let mut serialized = JsonObject::default();
-            for (key, value) in properties.0 {
-                let is_child_node_count = key == b"childNodeCount";
-                let is_attributes = key == b"attributes";
-                serialized.0.push((key, value));
 
-                // 8. If serialization options["maxDomDepth"] is equal to 0, or if value implements ShadowRoot and
-                //    serialization options["includeShadowTree"] is "none", or if serialization
-                //    options["includeShadowTree"] is "open" and value's mode is "closed", let children be null.
-                if is_child_node_count {
-                    let children_are_null = serialization_options.max_dom_depth == Some(0)
-                        || (is_shadow_root && serialization_options.include_shadow_tree == IncludeShadowTree::None)
-                        || (is_shadow_root
-                            && serialization_options.include_shadow_tree == IncludeShadowTree::Open
-                            && is_closed);
+            // 2. Set serialized["nodeType"] to Get(value, "nodeType").
+            serialized.set(
+                "nodeType",
+                Json::Integer(i64::from(dom_bindings::node_type(cx, node.cell()))),
+            );
 
-                    // Otherwise, let children be an empty list and, for each node child in the children of value:
-                    if !children_are_null {
-                        let children = self.serialize_children(node, serialization_options, ownership_type);
+            // 3. Set node value to Get(value, "nodeValue").
+            // 4. If node value is not null set serialized["nodeValue"] to node value.
+            if let Some(node_value) = dom_bindings::node_value(cx, node.cell()) {
+                serialized.set("nodeValue", json_of_utf16(Utf16View::of_string(&node_value)));
+            }
 
-                        // 9. If children is not null, set serialized["children"] to children.
-                        serialized.set("children", Json::Array(children));
-                    }
+            // 5. If value implements Element or Attr:
+            let names = if is_element {
+                Some(
+                    [ElementNamePart::LocalName, ElementNamePart::Namespace]
+                        .map(|part| dom_bindings::element_name_part(cx, node.cell(), part)),
+                )
+            } else if is_a(node, NodeClassId::Attr) {
+                Some(
+                    [AttrNamePart::LocalName, AttrNamePart::Namespace]
+                        .map(|part| dom_bindings::attr_name_part(cx, node.cell(), part)),
+                )
+            } else {
+                None
+            };
+            if let Some([local_name, namespace_uri]) = names {
+                // 1. Set serialized["localName"] to Get(value, "localName").
+                // 2. Set serialized["namespaceURI"] to Get(value, "namespaceURI")
+                let json_of_name = |name: Option<Utf16FlyString>| {
+                    name.map_or(Json::Null, |name| json_of_utf16(Utf16View::of_fly_string(&name)))
+                };
+                serialized.set("localName", json_of_name(local_name));
+                serialized.set("namespaceURI", json_of_name(namespace_uri));
+            }
+
+            // 6. Let child node count be the size of value's children.
+            // 7. Set serialized["childNodeCount"] to child node count.
+            let mut child_node_count = 0;
+            let mut child = dom_bindings::tree_link(cx, node.cell(), TreeLink::FirstChild);
+            while let Some(current) = child {
+                child_node_count += 1;
+                child = dom_bindings::tree_link(cx, current.cell(), TreeLink::NextSibling);
+            }
+            serialized.set("childNodeCount", Json::Integer(child_node_count));
+
+            // 10. If value implements Element:
+            //     1. Let attributes be a new map.
+            //     2. For each attribute in value's attribute list:
+            //         1. Let name be attribute's qualified name
+            //         2. Let value be attribute's value.
+            //         3. Set attributes[name] to value
+            // NB: The attributes are read before the children are serialized, as the shadow root is.
+            let attributes = is_element.then(|| {
+                let mut attributes = JsonObject::default();
+                for (name, value) in dom_bindings::attribute_names_and_values(cx, node.cell()) {
+                    attributes.set_key(
+                        Utf16View::of_fly_string(&name).to_wtf8(),
+                        json_of_utf16(Utf16View::of_string(&value)),
+                    );
                 }
+                attributes
+            });
+            let shadow_root = is_element
+                .then(|| dom_bindings::shadow_root(cx, node.cell()).map(node_of))
+                .flatten();
+            let is_shadow_root = is_a(node, NodeClassId::ShadowRoot);
+            let is_closed = is_shadow_root && dom_bindings::shadow_root_mode_is_closed(cx, node.cell());
+            let shadow_root_value = shadow_root.map(|shadow_root| {
+                Root::new(
+                    self.vm,
+                    Value::from_object(wrap_node_in_realm(self.realm, shadow_root.cell())),
+                )
+            });
 
-                // 10. If value implements Element:
-                //     4. Let shadow root be value's shadow root.
-                //     5. If shadow root is null, let serialized shadow be null. Otherwise run the following substeps:
-                if is_attributes {
-                    // SAFETY: The node is a live element.
-                    let shadow_root = unsafe { DomNode::from_ptr(web_bidi_shadow_root_of(node.as_ptr())) };
-                    let serialized_shadow = shadow_root.map_or(Json::Null, |shadow_root| {
-                        // 1. Let serialized shadow be the result of serialize as a remote value with shadow root,
-                        //    serialization options, ownership type, serialization internal map, realm, and session.
-                        let shadow_root_value = Root::new(
-                            self.vm,
-                            Value::from_object(wrap_node_in_realm(self.realm, shadow_root.cell())),
-                        );
-                        self.serialize_as_a_remote_value(
-                            shadow_root_value.value(),
-                            serialization_options,
-                            ownership_type,
-                        )
-                    });
+            // 8. If serialization options["maxDomDepth"] is equal to 0, or if value implements ShadowRoot and
+            //    serialization options["includeShadowTree"] is "none", or if serialization
+            //    options["includeShadowTree"] is "open" and value's mode is "closed", let children be null.
+            let children_are_null = serialization_options.max_dom_depth == Some(0)
+                || (is_shadow_root && serialization_options.include_shadow_tree == IncludeShadowTree::None)
+                || (is_closed && serialization_options.include_shadow_tree == IncludeShadowTree::Open);
 
-                    // 6. Set serialized["shadowRoot"] to serialized shadow.
-                    serialized.set("shadowRoot", serialized_shadow);
-                }
+            // Otherwise, let children be an empty list and, for each node child in the children of value:
+            if !children_are_null {
+                let children = self.serialize_children(node, serialization_options, ownership_type);
+
+                // 9. If children is not null, set serialized["children"] to children.
+                serialized.set("children", Json::Array(children));
+            }
+
+            // 10. If value implements Element:
+            if let Some(attributes) = attributes {
+                // 3. Set serialized["attributes"] to attributes.
+                serialized.set("attributes", Json::Object(attributes));
+
+                // 4. Let shadow root be value's shadow root.
+                // 5. If shadow root is null, let serialized shadow be null. Otherwise run the following substeps:
+                let serialized_shadow = shadow_root_value.map_or(Json::Null, |shadow_root_value| {
+                    // 1. Let serialized shadow be the result of serialize as a remote value with shadow root,
+                    //    serialization options, ownership type, serialization internal map, realm, and session.
+                    self.serialize_as_a_remote_value(shadow_root_value.value(), serialization_options, ownership_type)
+                });
+
+                // 6. Set serialized["shadowRoot"] to serialized shadow.
+                serialized.set("shadowRoot", serialized_shadow);
+            }
+
+            // 11. If value implements ShadowRoot, set serialized["mode"] to value's mode.
+            if is_shadow_root {
+                serialized.set("mode", Json::string(if is_closed { "closed" } else { "open" }));
             }
 
             // 6. If serialized is not null, set field value of remote value to serialized.
@@ -1076,9 +1220,8 @@ impl<'a> Serializer<'a> {
         ownership_type: ResultOwnership,
     ) -> Vec<Json> {
         let mut children = Vec::new();
-        // SAFETY: The node is wrapped before anything calls into C++.
         let mut child =
-            unsafe { dom_bindings::tree_link(on_main_thread(self.vm), node.cell(), TreeLink::FirstChild) }.map(node_of);
+            dom_bindings::tree_link(on_main_thread(self.vm), node.cell(), TreeLink::FirstChild).map(node_of);
         while let Some(current) = child {
             // 1. Let child serialization options be a clone of serialization options.
             let mut child_serialization_options = serialization_options;
@@ -1102,9 +1245,8 @@ impl<'a> Serializer<'a> {
                 ownership_type,
             ));
 
-            // SAFETY: The node is wrapped before anything calls into C++.
-            child = unsafe { dom_bindings::tree_link(on_main_thread(self.vm), current.cell(), TreeLink::NextSibling) }
-                .map(node_of);
+            child =
+                dom_bindings::tree_link(on_main_thread(self.vm), current.cell(), TreeLink::NextSibling).map(node_of);
         }
         children
     }
@@ -1248,8 +1390,8 @@ pub(crate) fn current_stack_trace(vm: &Vm) -> Json {
 fn textual_description_of_an_exception(vm: &Vm, exception: Value) -> Vec<u8> {
     if exception.is_object() && exception.as_object().has_error_data() {
         let object = exception.as_object();
-        let name = object.get_without_side_effects(vm, &vm.names.name);
-        let message = object.get_without_side_effects(vm, &vm.names.message);
+        let name = object.get_without_side_effects(vm, &NAMES.name);
+        let message = object.get_without_side_effects(vm, &NAMES.message);
         let mut text = if name.is_string() {
             wtf8_of_string_value(name)
         } else {
@@ -1364,23 +1506,34 @@ fn evaluation_result_success(
 }
 
 /// Runs the completion steps of a command with the result of the steps, which append it to a builder or fail.
-fn complete_command(on_complete: *mut c_void, mut steps: impl FnMut(&JsonBuilder, &ErrorSlot) -> bool) {
+pub(super) fn complete_command(on_complete: *mut c_void, mut steps: impl FnMut(&JsonBuilder, &ErrorSlot) -> bool) {
     let (context, steps) = json_clone_steps(&mut steps);
     // SAFETY: The caller keeps the completion steps alive, and the context outlives the call.
     unsafe { web_bidi_complete_command(on_complete, context, steps) };
 }
 
-/// The state of an evaluation that awaits a promise, which its reactions share.
+fn complete_command_with_error(on_complete: *mut c_void, code: ErrorCode, message: &str) {
+    complete_command(on_complete, |_, error| {
+        // SAFETY: The slot is live for the call.
+        unsafe { web_webdriver_set_error(error, code, Span::new(message.as_bytes())) };
+        false
+    });
+}
+
+/// The state of an evaluation that awaits a promise, which its reactions name by id.
 #[derive(Trace)]
 struct PendingEvaluation {
     promise: WebIdlPromise,
     settings: CppEnvironmentSettingsObject,
+    on_complete: CppCell,
+    #[gc(untraced)]
+    realm_id: Vec<u8>,
     #[gc(untraced)]
     serialization_options: SerializationOptions,
     #[gc(untraced)]
     result_ownership: ResultOwnership,
     #[gc(untraced)]
-    id: Cell<u64>,
+    id: u64,
 }
 
 static PENDING_EVALUATION_CLASS: EmbedderClass<PendingEvaluation> =
@@ -1390,30 +1543,83 @@ impl EmbedderValue for PendingEvaluation {
     const CLASS: &'static EmbedderClass<Self> = &PENDING_EVALUATION_CLASS;
 }
 
+fn take_pending_evaluation(id: u64) -> Option<CellRoot<EmbedderCell<PendingEvaluation>>> {
+    with_pending_evaluations(|evaluations| {
+        let index = evaluations.iter().position(|evaluation| evaluation.cell().id == id)?;
+        Some(evaluations.remove(index))
+    })
+}
+
 /// Completes the evaluation with the value that its promise settled with, which is the reason it was rejected with
 /// where `rejected`.
-fn complete_pending_evaluation(vm: &Vm, state: Gc<EmbedderCell<PendingEvaluation>>, value: Value, rejected: bool) {
-    let value = Root::new(vm, value);
-    let mut steps = |builder: &JsonBuilder, _: &ErrorSlot| {
-        with_temporary_execution_context_and_callbacks(state.settings.realm(), || {
-            let result = if rejected {
-                evaluation_result_exception(vm, &state.settings, value.value(), state.result_ownership)
-            } else {
-                evaluation_result_success(
-                    vm,
-                    &state.settings,
-                    value.value(),
-                    state.serialization_options,
-                    state.result_ownership,
-                )
-            };
-            result.append_to(builder);
-        });
-        true
+fn complete_pending_evaluation(vm: &Vm, id: u64, value: Value, rejected: bool) {
+    let Some(state) =
+        with_pending_evaluations(|evaluations| evaluations.iter().map(CellRoot::cell).find(|state| state.id == id))
+    else {
+        return;
     };
-    let (context, steps) = json_clone_steps(&mut steps);
-    // SAFETY: The context outlives the call.
-    unsafe { web_bidi_complete_pending_evaluation(state.id.get(), context, steps) };
+    let state_root = Root::new(vm, state);
+    let state = state_root.value();
+    let value = Root::new(vm, value);
+    let result = with_temporary_execution_context_and_callbacks(state.settings.realm(), || {
+        if rejected {
+            evaluation_result_exception(vm, &state.settings, value.value(), state.result_ownership)
+        } else {
+            evaluation_result_success(
+                vm,
+                &state.settings,
+                value.value(),
+                state.serialization_options,
+                state.result_ownership,
+            )
+        }
+    });
+
+    // NB: The serialization may run script, which may complete the evaluation first. Completion may run more script
+    //     or end the session, so the evaluation is removed before calling out.
+    let Some(evaluation) = take_pending_evaluation(id) else {
+        return;
+    };
+    complete_command(evaluation.cell().on_complete.as_ptr(), |builder, _| {
+        result.append_to(builder);
+        true
+    });
+}
+
+/// NB: The evaluations that await a promise for which the predicate holds complete with an error.
+fn fail_pending_evaluations_matching(message: &str, predicate: impl Fn(&PendingEvaluation) -> bool) {
+    let ids: Vec<u64> = with_pending_evaluations(|evaluations| {
+        evaluations
+            .iter()
+            .map(CellRoot::cell)
+            .filter(|evaluation| predicate(evaluation))
+            .map(|evaluation| evaluation.id)
+            .collect()
+    });
+    for id in ids {
+        if let Some(evaluation) = take_pending_evaluation(id) {
+            complete_command_with_error(evaluation.cell().on_complete.as_ptr(), ErrorCode::UnknownError, message);
+        }
+    }
+}
+
+/// NB: The realm of the settings object is destroyed, and the objects its handles name with it. The evaluations that
+///     await a promise of the realm complete with an error.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_bidi_forget_realm(settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>) {
+    let id = realm_id(&CppEnvironmentSettingsObject::from_lent(settings));
+    with_handle_object_maps(|maps| maps.remove(&id));
+    fail_pending_evaluations_matching("The realm was destroyed while awaiting the promise", |evaluation| {
+        evaluation.realm_id == id
+    });
+}
+
+/// NB: The evaluations of a session that ended complete with an error, and the objects its handles name are not kept
+///     alive any longer.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_bidi_end_session() {
+    fail_pending_evaluations_matching("The session ended while awaiting the promise", |_| true);
+    with_handle_object_maps(HashMap::clear);
 }
 
 /// NB: The steps of evaluate and callFunction once their evaluation status is known: they await a promise if asked to,
@@ -1443,30 +1649,30 @@ fn complete_evaluation(
         // Set evaluation status to Await(evaluation status.[[Value]]).
         with_temporary_execution_context_and_callbacks(realm, || {
             let promise = create_resolved_promise(vm, realm, value.value());
-
-            // NB: The session keeps an awaited promise and its evaluation alive until it settles or its environment is
-            //     destroyed.
+            let id = NEXT_PENDING_EVALUATION_ID.get() + 1;
+            NEXT_PENDING_EVALUATION_ID.set(id);
             let state = PENDING_EVALUATION_CLASS.allocate(vm, |_| PendingEvaluation {
                 promise,
                 settings: settings.clone(),
+                // SAFETY: The caller passes the live completion steps.
+                on_complete: unsafe { CppCell::from_raw(on_complete) },
+                realm_id: realm_id(settings),
                 serialization_options,
                 result_ownership,
-                id: Cell::new(0),
+                id,
             });
-            // SAFETY: The settings object, the completion steps and the state are live.
-            let id = unsafe { web_bidi_add_pending_evaluation(settings.as_ptr(), on_complete, state.as_ptr().cast()) };
-            state.id.set(id);
+            with_pending_evaluations(|evaluations| evaluations.push(CellRoot::new(state)));
 
             react_to_promise(
                 vm,
                 promise,
-                state,
-                Some(|cx, state, value| {
-                    complete_pending_evaluation(cx.vm(), state, value, false);
+                id,
+                Some(|cx, id, value| {
+                    complete_pending_evaluation(cx.vm(), id, value, false);
                     Ok(Value::UNDEFINED)
                 }),
-                Some(|cx, state, reason| {
-                    complete_pending_evaluation(cx.vm(), state, reason, true);
+                Some(|cx, id, reason| {
+                    complete_pending_evaluation(cx.vm(), id, reason, true);
                     Ok(Value::UNDEFINED)
                 }),
             );
@@ -1490,238 +1696,1378 @@ fn complete_evaluation(
     });
 }
 
-fn classic_script(script: &LentCppCell<cpp_class::Cell>) -> NonNull<c_void> {
-    NonNull::from(script).cast()
-}
+/// https://w3c.github.io/webdriver-bidi/#default-user-context
+// FIXME: Support user contexts other than the default user context.
+const DEFAULT_USER_CONTEXT_ID: &str = "default";
 
-/// Steps 14 to 20 of script.evaluate, given the script of the expression, which runs it and completes with the
-/// evaluation result, https://w3c.github.io/webdriver-bidi/#command-script-evaluate
-#[unsafe(no_mangle)]
-pub extern "C" fn web_bidi_evaluate(
-    on_complete: &LentCppCell<cpp_class::Cell>,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    script: &LentCppCell<cpp_class::Cell>,
-    await_promise: bool,
-    serialization_options: &FfiSerializationOptions,
-    result_ownership: ResultOwnership,
-) {
-    let vm = settings.vm();
-    let settings = CppEnvironmentSettingsObject::from_lent(settings);
-
-    // 13. Prepare to run script with environment settings.
-    // 14. Set evaluation status to ScriptEvaluation(script's record).
-    // 16. Clean up after running script with environment settings.
-    // NB: Running the script prepares to run it and cleans up after running it.
-    let evaluation_status = run_a_classic_script(vm, classic_script(script), true, None);
-
-    // 15. If evaluation status.[[Type]] is normal, await promise is true, and IsPromise(evaluation status.[[Value]]):
-    //     1. Set evaluation status to Await(evaluation status.[[Value]]).
-    // 17. If evaluation status.[[Type]] is throw:
-    //     1. Let exception details be the result of get exception details with realm, evaluation status, result
-    //        ownership and session.
-    //     2. Return a new map matching the script.EvaluationResultException production, with the realm field set to
-    //        realm id, and the exceptionDetails field set to exception details.
-    // 18. Assert: evaluation status.[[Type]] is normal.
-    // 19. Let result be the result of serialize as a remote value with evaluation status.[[Value]], serialization
-    //     options, result ownership, a new map as serialization internal map, realm and session.
-    // 20. Return a new map matching the script.EvaluationResultSuccess production, with the with the realm field set
-    //     to realm id, and the result field set to result.
-    complete_evaluation(
-        vm,
-        &settings,
-        evaluation_status,
-        await_promise,
-        serialization_options.into(),
-        result_ownership,
-        NonNull::from(on_complete).as_ptr().cast(),
-    );
-}
-
-/// The arguments and the this object of script.callFunction, which deserializing its parameters made.
-#[derive(Trace)]
-struct CallFunctionArguments {
-    this_object: Value,
-    arguments: Box<[Value]>,
-}
-
-static CALL_FUNCTION_ARGUMENTS_CLASS: EmbedderClass<CallFunctionArguments> =
-    EmbedderClass::new("WebDriverBiDiCallFunctionArguments");
-
-impl EmbedderValue for CallFunctionArguments {
-    const CLASS: &'static EmbedderClass<Self> = &CALL_FUNCTION_ARGUMENTS_CLASS;
-}
-
-/// Steps 4 to 9 of script.callFunction, given the command parameters that C++ lends, which return the cell that keeps
-/// the deserialized arguments and the this object, or null and the error in the slot,
-/// https://w3c.github.io/webdriver-bidi/#command-script-callFunction
-#[unsafe(no_mangle)]
-pub extern "C" fn web_bidi_deserialize_call_function_arguments(
-    error: &ErrorSlot,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    nodes: Span<'_, JsonNode<'_>>,
-) -> *mut c_void {
-    let vm = settings.vm();
-    let settings = CppEnvironmentSettingsObject::from_lent(settings);
-    let Json::Object(params) = Json::of_nodes(&mut nodes.as_slice().iter()) else {
-        unreachable!("the command parameters are an object");
-    };
-    let deserializer = Deserializer::new(vm, &settings, error);
-
-    with_temporary_execution_context(deserializer.realm, || {
-        // 4. Let command arguments be the value of the arguments field of command parameters.
-        // 5. Let deserialized arguments be an empty list.
-        let deserialized_arguments = MarkedVec::new(vm);
-
-        // 6. If command arguments is not null, set deserialized arguments to the result of trying to deserialize
-        //    arguments given realm, command arguments and session.
-        // https://w3c.github.io/webdriver-bidi/#deserialize-arguments
-        if let Some(Json::Array(command_arguments)) = params.get("arguments") {
-            for serialized_argument in command_arguments {
-                let Ok(argument) = deserializer.deserialize_local_value(serialized_argument) else {
-                    return core::ptr::null_mut();
-                };
-                deserialized_arguments.push(argument);
-            }
-        }
-
-        // 7. Let this parameter be the value of the this field of command parameters.
-        // 8. Let this object be null.
-        // 9. If this parameter is not null, set this object to the result of trying to deserialize local value given
-        //    this parameter, realm and session.
-        let this_object = match params.get("this") {
-            Some(this_parameter) => match deserializer.deserialize_local_value(this_parameter) {
-                Ok(this_object) => this_object,
-                Err(Failed) => return core::ptr::null_mut(),
-            },
-            None => Value::NULL,
-        };
-
-        CALL_FUNCTION_ARGUMENTS_CLASS
-            .allocate(vm, |_| CallFunctionArguments {
-                this_object,
-                arguments: deserialized_arguments.to_vec().into_boxed_slice(),
-            })
-            .as_ptr()
-            .cast()
+/// The navigable id of the node navigable of the associated Document of the Window of the settings object, or of its
+/// top-level traversable.
+fn window_navigable_id(settings: &CppEnvironmentSettingsObject, top_level_traversable: bool) -> Option<Vec<u8>> {
+    string_given_by_cpp(|context, steps| {
+        // SAFETY: The settings object is live, and the context outlives the call.
+        unsafe { web_bidi_window_navigable_id(settings.as_ptr(), top_level_traversable, context, steps) };
     })
 }
 
-/// Steps 16 to 28 of script.callFunction, given the script of the function declaration and the cell of the
-/// arguments, which run the function and complete with the evaluation result,
-/// https://w3c.github.io/webdriver-bidi/#command-script-callFunction
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn web_bidi_call_function(
-    on_complete: &LentCppCell<cpp_class::Cell>,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    script: &LentCppCell<cpp_class::Cell>,
-    arguments: &LentCppCell<cpp_class::Cell>,
-    await_promise: bool,
-    serialization_options: &FfiSerializationOptions,
-    result_ownership: ResultOwnership,
-    user_activation: bool,
+/// https://w3c.github.io/webdriver-bidi/#get-the-realm-info
+fn get_the_realm_info(environment_settings: &CppEnvironmentSettingsObject) -> Option<JsonObject> {
+    // 1. Let realm be environment settings' realm execution context's Realm component.
+
+    // 2. Let realm id be the realm id for realm.
+    let id = realm_id(environment_settings);
+
+    // 3. Let origin be the serialization of an origin given environment settings's origin.
+    let origin = environment_settings.origin().serialize();
+
+    // 4. Let global object be the global object specified by environment settings
+    // 5. Run the steps under the first matching condition:
+    // -> global object is a Window object
+    //     1. Let document be environment settings' relevant global object's associated Document.
+    //     2. Let navigable be document's node navigable.
+    //     3. If navigable is null, return null.
+    // FIXME: -> global object is SandboxWindowProxy object
+    // FIXME: -> global object is a WorkerGlobalScope or WorkletGlobalScope object
+    // -> Otherwise:
+    //    1. Let realm info be null.
+    let navigable_id = window_navigable_id(environment_settings, false)?;
+
+    //     4. Let navigable id be the navigable id for navigable.
+    //     5. Let user context id be the user context id of navigable's associated user context
+    //     6. Let realm info be a map matching the script.WindowRealmInfo production, with the realm field set to realm
+    //        id, the origin field set to origin, the context field set to navigable id and the userContext field set to
+    //        user context id.
+    let mut realm_info = JsonObject::default();
+    realm_info.set("realm", Json::String(id));
+    realm_info.set("origin", Json::String(origin.into_bytes()));
+    realm_info.set("type", Json::string("window"));
+    realm_info.set("context", Json::String(navigable_id));
+    realm_info.set("userContext", Json::string(DEFAULT_USER_CONTEXT_ID));
+    Some(realm_info)
+}
+
+/// https://w3c.github.io/webdriver-bidi/#get-the-source
+fn get_the_source(environment_settings: &CppEnvironmentSettingsObject) -> Json {
+    // 1. Let realm be the realm id for source realm.
+    // 2. Let environment settings be the environment settings object whose realm execution context's Realm component
+    //    is source realm.
+    // 3. If environment settings has a associated Document:
+    //     1. Let document be environment settings’ associated Document.
+    //     2. Let navigable be document’s node navigable.
+    //     3. Let navigable id be the navigable id for navigable if navigable is not null.
+    //     4. Let user context id be the user context id of navigable's associated user context.
+    //    Otherwise let navigable be null.
+    // 4. Let source be a map matching the script.Source production with the realm field set to realm, the context field
+    //    set to navigable id if navigable is not null, or unset otherwise, and the userContext field set to user context
+    //    id if |navigable is not null, or unset otherwise.
+    let mut source = JsonObject::default();
+    source.set("realm", Json::String(realm_id(environment_settings)));
+    if let Some(navigable_id) = window_navigable_id(environment_settings, false) {
+        source.set("context", Json::String(navigable_id));
+        source.set("userContext", Json::string(DEFAULT_USER_CONTEXT_ID));
+    }
+
+    // 5. Return source.
+    Json::Object(source)
+}
+
+/// Emits the event with the params that the steps give, for the navigable that the settings object relates to.
+fn emit_event(settings: &CppEnvironmentSettingsObject, name: &str, params: impl FnOnce() -> Json) {
+    let mut params = Some(params);
+    let mut steps = |builder: &JsonBuilder, _: &ErrorSlot| {
+        params.take().expect("LibWeb runs the steps once")().append_to(builder);
+        true
+    };
+    let (context, steps) = json_clone_steps(&mut steps);
+    // SAFETY: The settings object is live, and the context outlives the call.
+    unsafe { web_bidi_emit_event(settings.as_ptr(), Span::new(name.as_bytes()), context, steps) };
+}
+
+pub(crate) fn navigation_event(
+    navigable: &CppNavigable,
+    event_name: &str,
+    navigation_id: Option<&Utf16String>,
+    url: &Url,
 ) {
-    let vm = settings.vm();
-    let settings = CppEnvironmentSettingsObject::from_lent(settings);
-    let realm = settings.realm();
-    let on_complete = NonNull::from(on_complete).as_ptr().cast();
-    // SAFETY: C++ passes the cell that web_bidi_deserialize_call_function_arguments() returned.
-    let arguments: Gc<EmbedderCell<CallFunctionArguments>> =
-        unsafe { Gc::from_non_null(NonNull::from(arguments).cast()) };
-    let serialization_options = SerializationOptions::from(serialization_options);
+    // SAFETY: The navigable is live, and the strings and the URL live for the call.
+    unsafe {
+        web_bidi_navigation_event(
+            navigable.as_ptr(),
+            Span::new(event_name.as_bytes()),
+            navigation_id.map_or(0, Utf16String::raw_identity),
+            &RustUrl::from_url(url),
+        );
+    }
+}
 
-    with_temporary_execution_context(realm, || {
-        // 16. Let function body evaluation status be the result of evaluate function body with function declaration,
-        //     environment settings, base URL, and options.
-        // https://w3c.github.io/webdriver-bidi/#evaluate-function-body
-        // NB: Running the script prepares to run it and cleans up after running it.
-        let function_body_evaluation_status = run_a_classic_script(vm, classic_script(script), true, None);
+pub(crate) fn is_active(event_name: &str) -> bool {
+    // SAFETY: This runs on the thread of the VM.
+    unsafe { web_bidi_is_active(Span::new(event_name.as_bytes())) }
+}
 
-        // 17. If function body evaluation status.[[Type]] is throw:
-        let function_object = match function_body_evaluation_status {
-            Ok(function_object) => function_object,
-            Err(throw) => {
-                // 1. Let exception details be the result of get exception details given realm, function body
-                //    evaluation status, result ownership and session.
-                // 2. Return a new map matching the script.EvaluationResultException production, with the
-                //    exceptionDetails field set to exception details.
-                let exception = Root::new(vm, throw.value());
-                complete_command(on_complete, |builder, _| {
-                    evaluation_result_exception(vm, &settings, exception.value(), result_ownership).append_to(builder);
-                    true
-                });
-                return;
-            }
+/// The milliseconds since the epoch of the current date and time in UTC.
+fn current_timestamp() -> Json {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Json::Integer(i64::try_from(now.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// A command that runs in the process hosting the navigable's active document, which completes it, or fails with the
+/// error in the slot.
+struct Command<'a> {
+    vm: &'a Vm,
+    navigable: *mut c_void,
+    error: &'a ErrorSlot,
+    on_complete: *mut c_void,
+}
+
+impl Command<'_> {
+    fn fail(&self, code: ErrorCode, message: &str) -> Failed {
+        // SAFETY: The slot is live for the call.
+        unsafe { web_webdriver_set_error(self.error, code, Span::new(message.as_bytes())) };
+        Failed
+    }
+
+    fn invalid_argument(&self, message: &str) -> Failed {
+        self.fail(ErrorCode::InvalidArgument, message)
+    }
+
+    fn complete(&self, result: &Json) {
+        complete_command(self.on_complete, |builder, _| {
+            result.append_to(builder);
+            true
+        });
+    }
+
+    /// The settings object of the navigable's active document, and whether its execution ready flag is set.
+    fn active_document_settings(&self) -> Option<(CppEnvironmentSettingsObject, bool)> {
+        let mut execution_ready = false;
+        // SAFETY: The navigable is live.
+        let settings = unsafe { web_bidi_active_document_settings(self.navigable, &mut execution_ready) };
+        if settings.is_null() {
+            return None;
+        }
+        // SAFETY: LibWeb returns a live settings object.
+        Some((
+            unsafe { CppEnvironmentSettingsObject::from_raw(settings) },
+            execution_ready,
+        ))
+    }
+
+    fn get_bool(&self, params: &JsonObject, name: &str) -> Result<bool, Failed> {
+        match params.get(name) {
+            Some(Json::Boolean(value)) => Ok(*value),
+            _ => Err(self.invalid_argument(&format!("Parameter '{name}' must be a boolean"))),
+        }
+    }
+
+    fn get_optional_bool(&self, params: &JsonObject, name: &str, default_value: bool) -> Result<bool, Failed> {
+        if params.get(name).is_none() {
+            return Ok(default_value);
+        }
+        self.get_bool(params, name)
+    }
+
+    fn get_string<'p>(&self, params: &'p JsonObject, name: &str) -> Result<&'p [u8], Failed> {
+        params
+            .get_string(name)
+            .ok_or_else(|| self.invalid_argument(&format!("Parameter '{name}' must be a string")))
+    }
+
+    fn get_serialization_options(&self, params: &JsonObject) -> Result<SerializationOptions, Failed> {
+        // Let serialization options be the value of the serializationOptions field of command parameters, if present,
+        // or otherwise a map matching the script.SerializationOptions production with the fields set to their default
+        // values.
+        params
+            .get("serializationOptions")
+            .map_or(Ok(SerializationOptions::default()), |value| {
+                parse_serialization_options(value).map_err(|message| self.invalid_argument(message))
+            })
+    }
+
+    fn get_result_ownership(&self, params: &JsonObject) -> Result<ResultOwnership, Failed> {
+        // Let result ownership be the value of the resultOwnership field of command parameters, if present, or none
+        // otherwise.
+        params
+            .get("resultOwnership")
+            .map_or(Ok(ResultOwnership::None), |value| {
+                parse_result_ownership(value).map_err(|message| self.invalid_argument(message))
+            })
+    }
+
+    /// https://w3c.github.io/webdriver-bidi/#get-a-realm-from-a-target
+    /// NB: The browser process routes the command to the process hosting the navigable of the target, which is the
+    ///     given navigable.
+    fn get_a_realm_from_a_target(&self, params: &JsonObject) -> Result<CppEnvironmentSettingsObject, Failed> {
+        let Some(target) = params.get_object("target") else {
+            return Err(self.invalid_argument("Parameter 'target' must be an object"));
         };
 
-        // 18. Let function object be function body evaluation status.[[Value]].
-        let function_object = Root::new(vm, function_object);
+        // 1. If target matches the script.ContextTarget production:
+        if target.get("context").is_some() {
+            // 1. Let sandbox be null.
+            // 2. If target contains "sandbox", set sandbox to target["sandbox"].
+            let sandbox = match target.get("sandbox") {
+                None => None,
+                Some(Json::String(sandbox)) => Some(sandbox),
+                Some(_) => return Err(self.invalid_argument("Parameter 'sandbox' must be a string")),
+            };
 
-        // 19. If IsCallable(function object) is false:
-        if !function_object.value().is_function() {
-            // 1. Return an error with error code invalid argument
-            complete_command(on_complete, |_, error| {
-                let message = "Function declaration is not a function";
-                // SAFETY: The slot is live for the call.
-                unsafe { web_webdriver_set_error(error, ErrorCode::InvalidArgument, Span::new(message.as_bytes())) };
-                false
-            });
-            return;
+            // 3. Let realm be get a realm from a navigable with target["context"] and sandbox.
+            // https://w3c.github.io/webdriver-bidi/#get-a-realm-from-a-navigable
+            // 1. Let navigable be the result of trying to get a navigable with navigable id.
+            let Some((settings, _)) = self.active_document_settings() else {
+                return Err(self.fail(ErrorCode::NoSuchFrame, "Browsing context not found"));
+            };
+
+            // 2. If sandbox is null or is an empty string:
+            if sandbox.is_none_or(|sandbox| sandbox.is_empty()) {
+                // 1. Let document be navigable's active document.
+                // 2. Let environment settings be the environment settings object whose relevant global object's
+                //    associated Document is document.
+                // 3. Let realm be environment settings' realm execution context's Realm component.
+                return Ok(settings);
+            }
+
+            // 3. Otherwise: let realm be result of trying to get or create a sandbox realm given sandbox and navigable.
+            // FIXME: Implement sandbox realms.
+            return Err(self.fail(ErrorCode::UnsupportedOperation, "Sandbox realms are not supported"));
         }
 
-        // 20. If command parameters["userActivation"] is true, run activation notification steps.
+        // 2. Otherwise:
+        if let Some(id) = target.get_string("realm") {
+            // 1. Assert: target matches the script.RealmTarget production.
+            // 2. Let realm id be the value of the realm field of target.
+            // 3. Let realm be get a realm given realm id.
+            // https://w3c.github.io/webdriver-bidi/#get-a-realm
+            // 2. If there is no realm with id realm id return error with error code no such frame
+            // 3. Let realm be the realm with id realm id.
+            // 4. Return success with data realm
+            // NB: The realm is that of the active document of the navigable, if it has the id.
+            return self
+                .active_document_settings()
+                .map(|(settings, _)| settings)
+                .filter(|settings| realm_id(settings) == id)
+                .ok_or_else(|| self.fail(ErrorCode::NoSuchFrame, "Realm not found"));
+        }
+
+        Err(self.invalid_argument("Parameter 'target' must be a context or realm target"))
+    }
+
+    /// https://w3c.github.io/webdriver-bidi/#command-script-evaluate
+    fn evaluate(&self, params: &JsonObject) -> Result<(), Failed> {
+        let source = self.get_string(params, "expression")?;
+
+        // 1. Let realm be the result of trying to get a realm from a target given the value of the target field of
+        //    command parameters.
+        let settings = self.get_a_realm_from_a_target(params)?;
+
+        // 2. Let realm id be realm's realm id.
+        // 3. Let environment settings be the environment settings object whose realm execution context's Realm
+        //    component is realm.
+        let environment_settings = &settings;
+
+        // 4. Let source be the value of the expression field of command parameters.
+        // 5. Let await promise be the value of the awaitPromise field of command parameters.
+        let await_promise = self.get_bool(params, "awaitPromise")?;
+
+        // 6. Let serialization options be the value of the serializationOptions field of command parameters, if
+        //    present, or otherwise a map matching the script.SerializationOptions production with the fields set to
+        //    their default values.
+        let serialization_options = self.get_serialization_options(params)?;
+
+        // 7. Let result ownership be the value of the resultOwnership field of command parameters, if present, or none
+        //    otherwise.
+        let result_ownership = self.get_result_ownership(params)?;
+
+        let user_activation = self.get_optional_bool(params, "userActivation", false)?;
+
+        // 8. Let options be the default script fetch options.
+        // 9. Let base URL be the API base URL of environment settings.
+        // 10. Let bypassDisabledScripting be true.
+        // 11. Let script be the result of create a classic script with source, environment settings, base URL, options
+        //     and bypassDisabledScripting.
+        let script = create_script(self.vm, utf16_string_of_utf8(Span::new(source)), environment_settings);
+
+        // 12. If command parameters["userActivation"] is true, run activation notification steps.
         if user_activation {
             // SAFETY: The settings object is live.
             unsafe { web_bidi_run_activation_notification_steps(settings.as_ptr()) };
         }
 
-        // 21. Prepare to run script with environment settings.
-        prepare_to_run_script(vm, &settings);
+        // 13. Prepare to run script with environment settings.
+        // 14. Set evaluation status to ScriptEvaluation(script's record).
+        // 16. Clean up after running script with environment settings.
+        // NB: Running the script prepares to run it and cleans up after running it.
+        let evaluation_status = run_a_classic_script(self.vm, script.non_null(), true, None);
 
-        // 22. Set evaluation status to Call(function object, this object, deserialized arguments).
-        let evaluation_status = call(vm, function_object.value(), arguments.this_object, &arguments.arguments);
-
-        // 23. If evaluation status.[[Type]] is normal, and await promise is true, and IsPromise(evaluation
-        //     status.[[Value]]):
+        // 15. If evaluation status.[[Type]] is normal, await promise is true, and IsPromise(evaluation status.[[Value]]):
         //     1. Set evaluation status to Await(evaluation status.[[Value]]).
-        // 24. Clean up after running script with environment settings.
-        clean_up_after_running_script(vm, &settings);
-
-        // 25. If evaluation status.[[Type]] is throw:
-        //     1. Let exception details be the result of get exception details given realm, evaluation status, result
+        // 17. If evaluation status.[[Type]] is throw:
+        //     1. Let exception details be the result of get exception details with realm, evaluation status, result
         //        ownership and session.
-        //     2. Return a new map matching the script.EvaluationResultException production, with the exceptionDetails
-        //        field set to exception details.
-        // 26. Assert: evaluation status.[[Type]] is normal.
-        // 27. Let result be the result of serialize as a remote value with evaluation status.[[Value]], serialization
+        //     2. Return a new map matching the script.EvaluationResultException production, with the realm field set
+        //        to realm id, and the exceptionDetails field set to exception details.
+        // 18. Assert: evaluation status.[[Type]] is normal.
+        // 19. Let result be the result of serialize as a remote value with evaluation status.[[Value]], serialization
         //     options, result ownership, a new map as serialization internal map, realm and session.
-        // 28. Return a new map matching the script.EvaluationResultSuccess production, with the realm field set to
-        //     realm id, and the result field set to result.
+        // 20. Return a new map matching the script.EvaluationResultSuccess production, with the with the realm field
+        //     set to realm id, and the result field set to result.
         complete_evaluation(
-            vm,
+            self.vm,
             &settings,
             evaluation_status,
             await_promise,
             serialization_options,
             result_ownership,
-            on_complete,
+            self.on_complete,
         );
-    });
+        Ok(())
+    }
+
+    /// https://w3c.github.io/webdriver-bidi/#command-script-callFunction
+    fn call_function(&self, params: &JsonObject) -> Result<(), Failed> {
+        let vm = self.vm;
+        let function_declaration = self.get_string(params, "functionDeclaration")?;
+        let await_promise = self.get_bool(params, "awaitPromise")?;
+
+        // 1. Let realm be the result of trying to get a realm from a target given the value of the target field of
+        //    command parameters.
+        let settings = self.get_a_realm_from_a_target(params)?;
+
+        // 2. Let realm id be realm's realm id.
+        // 3. Let environment settings be the environment settings object whose realm execution context's Realm
+        //    component is realm.
+        let environment_settings = &settings;
+        let realm = settings.realm();
+
+        // 4. Let command arguments be the value of the arguments field of command parameters.
+        // 5. Let deserialized arguments be an empty list.
+        // 6. If command arguments is not null, set deserialized arguments to the result of trying to deserialize
+        //    arguments given realm, command arguments and session.
+        if params
+            .get("arguments")
+            .is_some_and(|arguments| !matches!(arguments, Json::Array(_)))
+        {
+            return Err(self.invalid_argument("Parameter 'arguments' must be a list"));
+        }
+        let deserializer = Deserializer::new(vm, &settings, self.error);
+        let deserialized_arguments = MarkedVec::new(vm);
+        let this_object = with_temporary_execution_context(realm, || {
+            // https://w3c.github.io/webdriver-bidi/#deserialize-arguments
+            if let Some(Json::Array(command_arguments)) = params.get("arguments") {
+                for serialized_argument in command_arguments {
+                    deserialized_arguments.push(deserializer.deserialize_local_value(serialized_argument)?);
+                }
+            }
+
+            // 7. Let this parameter be the value of the this field of command parameters.
+            // 8. Let this object be null.
+            // 9. If this parameter is not null, set this object to the result of trying to deserialize local value
+            //    given this parameter, realm and session.
+            params.get("this").map_or(Ok(Value::NULL), |this_parameter| {
+                deserializer.deserialize_local_value(this_parameter)
+            })
+        })?;
+        let this_object = Root::new(vm, this_object);
+
+        // 10. Let function declaration be the value of the functionDeclaration field of command parameters.
+        // 11. Let await promise be the value of the awaitPromise field of command parameters.
+
+        // 12. Let serialization options be the value of the serializationOptions field of command parameters, if
+        //     present, or otherwise a map matching the script.SerializationOptions production with the fields set to
+        //     their default values.
+        let serialization_options = self.get_serialization_options(params)?;
+
+        // 13. Let result ownership be the value of the resultOwnership field of command parameters, if present, or none
+        //     otherwise.
+        let result_ownership = self.get_result_ownership(params)?;
+
+        let user_activation = self.get_optional_bool(params, "userActivation", false)?;
+
+        // 14. Let base URL be the API base URL of environment settings.
+        // 15. Let options be the default script fetch options.
+        // 16. Let function body evaluation status be the result of evaluate function body with function declaration,
+        //     environment settings, base URL, and options.
+        let function_script = create_function_body_script(vm, function_declaration, environment_settings);
+        let on_complete = self.on_complete;
+
+        with_temporary_execution_context(realm, || {
+            // NB: Running the script prepares to run it and cleans up after running it.
+            let function_body_evaluation_status = run_a_classic_script(vm, function_script.non_null(), true, None);
+
+            // 17. If function body evaluation status.[[Type]] is throw:
+            let function_object = match function_body_evaluation_status {
+                Ok(function_object) => function_object,
+                Err(throw) => {
+                    // 1. Let exception details be the result of get exception details given realm, function body
+                    //    evaluation status, result ownership and session.
+                    // 2. Return a new map matching the script.EvaluationResultException production, with the
+                    //    exceptionDetails field set to exception details.
+                    let exception = Root::new(vm, throw.value());
+                    complete_command(on_complete, |builder, _| {
+                        evaluation_result_exception(vm, &settings, exception.value(), result_ownership)
+                            .append_to(builder);
+                        true
+                    });
+                    return;
+                }
+            };
+
+            // 18. Let function object be function body evaluation status.[[Value]].
+            let function_object = Root::new(vm, function_object);
+
+            // 19. If IsCallable(function object) is false:
+            if !function_object.value().is_function() {
+                // 1. Return an error with error code invalid argument
+                complete_command_with_error(
+                    on_complete,
+                    ErrorCode::InvalidArgument,
+                    "Function declaration is not a function",
+                );
+                return;
+            }
+
+            // 20. If command parameters["userActivation"] is true, run activation notification steps.
+            if user_activation {
+                // SAFETY: The settings object is live.
+                unsafe { web_bidi_run_activation_notification_steps(settings.as_ptr()) };
+            }
+
+            // 21. Prepare to run script with environment settings.
+            prepare_to_run_script(vm, &settings);
+
+            // 22. Set evaluation status to Call(function object, this object, deserialized arguments).
+            let evaluation_status = call(
+                vm,
+                function_object.value(),
+                this_object.value(),
+                &deserialized_arguments.values(),
+            );
+
+            // 23. If evaluation status.[[Type]] is normal, and await promise is true, and IsPromise(evaluation
+            //     status.[[Value]]):
+            //     1. Set evaluation status to Await(evaluation status.[[Value]]).
+            // 24. Clean up after running script with environment settings.
+            clean_up_after_running_script(vm, &settings);
+
+            // 25. If evaluation status.[[Type]] is throw:
+            //     1. Let exception details be the result of get exception details given realm, evaluation status,
+            //        result ownership and session.
+            //     2. Return a new map matching the script.EvaluationResultException production, with the
+            //        exceptionDetails field set to exception details.
+            // 26. Assert: evaluation status.[[Type]] is normal.
+            // 27. Let result be the result of serialize as a remote value with evaluation status.[[Value]],
+            //     serialization options, result ownership, a new map as serialization internal map, realm and session.
+            // 28. Return a new map matching the script.EvaluationResultSuccess production, with the realm field set to
+            //     realm id, and the result field set to result.
+            complete_evaluation(
+                vm,
+                &settings,
+                evaluation_status,
+                await_promise,
+                serialization_options,
+                result_ownership,
+                on_complete,
+            );
+        });
+        Ok(())
+    }
+
+    /// https://w3c.github.io/webdriver-bidi/#command-script-disown
+    fn disown(&self, params: &JsonObject) -> Result<(), Failed> {
+        let handles = match params.get("handles") {
+            Some(Json::Array(handles)) if handles.iter().all(|handle| matches!(handle, Json::String(_))) => handles,
+            _ => return Err(self.invalid_argument("Parameter 'handles' must be a list of strings")),
+        };
+
+        // 1. Let realm be the result of trying to get a realm from a target given the value of the target field of
+        //    command parameters.
+        let settings = self.get_a_realm_from_a_target(params)?;
+
+        // 2. Let handles the value of the handles field of command parameters.
+        // 3. For each handle id of handles:
+        //     1. Let handle map be realm's handle object map
+        //     2. If handle map contains handle id, remove handle id from the handle map.
+        let id = realm_id(&settings);
+        with_handle_object_maps(|maps| {
+            if let Some(map) = maps.get_mut(&id) {
+                for handle_id in handles {
+                    if let Json::String(handle_id) = handle_id {
+                        map.remove(handle_id);
+                    }
+                }
+            }
+        });
+
+        // 4. Return success with data null.
+        self.complete(&Json::Null);
+        Ok(())
+    }
+
+    /// https://w3c.github.io/webdriver-bidi/#command-script-getRealms
+    fn get_realms(&self, params: &JsonObject) {
+        let type_ = params.get_string("type");
+
+        // 1. Let environment settings be a list of all the environment settings objects that have their execution ready
+        //    flag set.
+        // 2. If command parameters contains context:
+        //     1. Let navigable be the result of trying to get a navigable with command parameters["context"].
+        //     2. Let document be navigable's active document.
+        //     3. Let navigable environment settings be a list.
+        //     4. For each settings of environment settings:
+        //         1. If any of the following conditions hold:
+        //            - The associated Document of settings' relevant global object is document
+        //            - The global object specified by settings is a WorkerGlobalScope with document in its owner set
+        //            Append settings to navigable environment settings.
+        //     5. Set environment settings to navigable environment settings.
+        // NB: The browser process asks the process hosting each navigable's active document for the realms of that
+        //     document.
+        // FIXME: Include the realms of workers.
+        let environment_settings = self
+            .active_document_settings()
+            .and_then(|(settings, execution_ready)| execution_ready.then_some(settings));
+
+        // 3. Let realms be a list.
+        // 4. For each settings of environment settings:
+        let realms = environment_settings
+            .iter()
+            .filter_map(|settings| {
+                // 1. Let realm info be the result of get the realm info given settings.
+                // 2. If command parameters contains type and realm info["type"] is not equal to command
+                //    parameters["type"] then continue.
+                // 3. If realm info is not null, append realm info to realms.
+                get_the_realm_info(settings)
+                    .filter(|realm_info| type_.is_none_or(|type_| realm_info.get_string("type") == Some(type_)))
+                    .map(Json::Object)
+            })
+            .collect();
+
+        // 5. Let body be a map matching the script.GetRealmsResult production, with the realms field set to realms.
+        let mut body = JsonObject::default();
+        body.set("realms", Json::Array(realms));
+
+        // 6. Return success with data body.
+        self.complete(&Json::Object(body));
+    }
+
+    /// https://w3c.github.io/webdriver-bidi/#command-browsingContext-locateNodes
+    fn locate_nodes(&self, params: &JsonObject) -> Result<(), Failed> {
+        // 1. Let navigable id be command parameters["context"].
+        // 2. Let navigable be the result of trying to get a navigable with navigable id.
+        // 3. Assert: navigable is not null.
+        let Some((settings, _)) = self.active_document_settings() else {
+            return Err(self.fail(ErrorCode::NoSuchFrame, "Browsing context not found"));
+        };
+
+        // 4. Let realm be the result of trying to get a realm from a navigable with navigable id of navigable and null.
+        let result =
+            with_temporary_execution_context(settings.realm(), || self.locate_nodes_in_realm(params, &settings))?;
+        self.complete(&result);
+        Ok(())
+    }
+
+    fn locate_nodes_in_realm(
+        &self,
+        params: &JsonObject,
+        settings: &CppEnvironmentSettingsObject,
+    ) -> Result<Json, Failed> {
+        // 5. Let locator be command parameters["locator"].
+        let Some(locator) = params.get_object("locator") else {
+            return Err(self.invalid_argument("Parameter 'locator' must be an object"));
+        };
+
+        // 6. If command parameters contains "startNodes", let start nodes parameter be command parameters["startNodes"].
+        //    Otherwise let start nodes parameter be null.
+        let invalid_start_nodes =
+            || self.invalid_argument("Parameter 'startNodes' must be a non-empty list of shared references");
+        let start_nodes_parameter = match params.get("startNodes") {
+            None => None,
+            Some(Json::Array(start_nodes)) if !start_nodes.is_empty() => Some(start_nodes),
+            Some(_) => return Err(invalid_start_nodes()),
+        };
+
+        // 7. If command parameters contains "maxNodeCount", let maximum returned node count be
+        //    command parameters["maxNodeCount"]. Otherwise, let maximum returned node count be null.
+        let maximum_returned_node_count = params
+            .get("maxNodeCount")
+            .map(|count| {
+                as_js_uint(count)
+                    .filter(|count| *count >= 1)
+                    .and_then(|count| usize::try_from(count).ok())
+                    .ok_or_else(|| self.invalid_argument("Parameter 'maxNodeCount' must be an integer greater than 0"))
+            })
+            .transpose()?;
+
+        // NB: The serialization options are checked before any node is located.
+        // 14. If command parameters contains "serializationOptions", let serialization options be
+        //     command parameters["serializationOptions"]. Otherwise, let serialization options be a map matching the
+        //     script.SerializationOptions production with the fields set to their default values.
+        let serialization_options = self.get_serialization_options(params)?;
+
+        // 8. Let context nodes be an empty list.
+        let context_nodes = MarkedVec::new(self.vm);
+
+        // 9. If start nodes parameter is null, append the navigable's active document to context nodes. Otherwise, for
+        //    each serialized start node in start nodes parameter:
+        let Some(start_nodes_parameter) = start_nodes_parameter else {
+            // SAFETY: The realm of a document's settings object is a window realm, with a live associated Document.
+            context_nodes
+                .push(unsafe { DomNode::from_ptr(realm_window_associated_document(settings.realm())) }.unwrap());
+            return self.locate_nodes_from(
+                locator,
+                None,
+                &context_nodes,
+                maximum_returned_node_count,
+                settings,
+                serialization_options,
+            );
+        };
+        for serialized_start_node in start_nodes_parameter {
+            // script.SharedReference = { sharedId: script.SharedId, ? handle: script.Handle, Extensible }
+            let Json::Object(serialized_start_node) = serialized_start_node else {
+                return Err(invalid_start_nodes());
+            };
+            let Some(shared_id) = serialized_start_node.get_string("sharedId") else {
+                return Err(invalid_start_nodes());
+            };
+            if serialized_start_node
+                .get("handle")
+                .is_some_and(|handle| !matches!(handle, Json::String(_)))
+            {
+                return Err(invalid_start_nodes());
+            }
+
+            // 1. Let start node be the result of trying to deserialize shared reference given serialized start node,
+            //    realm and session.
+            let start_node = deserialize_shared_reference(self.vm, settings, shared_id).map_err(|error| {
+                error.set_in(self.error);
+                Failed
+            })?;
+
+            // 2. Append start node to context nodes.
+            // INTEROP: A start node is a node that can have element children: an element, a document, or a document
+            //          fragment.
+            if !is_a(start_node, NodeClassId::Element)
+                && !is_a(start_node, NodeClassId::Document)
+                && !is_a(start_node, NodeClassId::DocumentFragment)
+            {
+                return Err(self.invalid_argument("A start node must be an element, a document or a document fragment"));
+            }
+            context_nodes.push(start_node);
+        }
+        self.locate_nodes_from(
+            locator,
+            Some(start_nodes_parameter),
+            &context_nodes,
+            maximum_returned_node_count,
+            settings,
+            serialization_options,
+        )
+    }
+
+    fn locate_nodes_from(
+        &self,
+        locator: &JsonObject,
+        start_nodes_parameter: Option<&Vec<Json>>,
+        context_nodes: &MarkedVec<'_, DomNode>,
+        maximum_returned_node_count: Option<usize>,
+        settings: &CppEnvironmentSettingsObject,
+        serialization_options: SerializationOptions,
+    ) -> Result<Json, Failed> {
+        // 10. Assert size of context nodes is greater than 0.
+        assert!(!context_nodes.is_empty());
+
+        // 11. Let type be locator["type"].
+        let Some(type_) = locator.get_string("type") else {
+            return Err(self.invalid_argument("The type of the locator must be a string"));
+        };
+        let string_value = || {
+            locator
+                .get_string("value")
+                .ok_or_else(|| self.invalid_argument("The value of the locator must be a string"))
+        };
+        let object_value = || {
+            locator
+                .get_object("value")
+                .ok_or_else(|| self.invalid_argument("The value of the locator must be an object"))
+        };
+
+        let result_nodes = MarkedVec::new(self.vm);
+        let invalid_selector = |message| self.fail(ErrorCode::InvalidSelector, message);
+
+        // 12. In the following list of conditions and associated steps, run the first set of steps for which the
+        //     associated condition is true:
+        match type_ {
+            // -> type is the string "css"
+            b"css" => {
+                // 1. Let selector be locator["value"].
+                let selector = utf16_string_of_utf8(Span::new(string_value()?));
+
+                // 2. Let result nodes be a result of trying to locate nodes using css given navigable, context nodes,
+                //    selector and maximum returned nodes.
+                // https://w3c.github.io/webdriver-bidi/#locate-nodes-using-css
+                // 1. Let returned nodes be an empty list.
+                // 2. Let parse result be the result of parse a selector given selector.
+                // 3. If parse result is failure, return error with error code invalid selector.
+                // 4. For each context node of context nodes:
+                'context_nodes: for context_node in marked_values(context_nodes) {
+                    // 1. Let elements be the result of match a selector against a tree with parse result and
+                    //    navigable’s active document root using scoping root context node.
+                    // NB: This is what querySelectorAll() does with context node as this.
+                    let Some(elements) = query_selector_all_nodes(self.vm, context_node, &selector) else {
+                        return Err(invalid_selector("The selector is not a valid CSS selector"));
+                    };
+
+                    // 2. For each element in elements:
+                    for element in marked_values(&elements) {
+                        // 1. Append element to returned nodes.
+                        result_nodes.push(element);
+
+                        // 2. If maximum returned node count is not null and size of returned nodes is equal to
+                        //    maximum returned node count, return success with data returned nodes.
+                        if Some(result_nodes.len()) == maximum_returned_node_count {
+                            break 'context_nodes;
+                        }
+                    }
+                }
+
+                // 5. Return success with data returned nodes.
+            }
+            // -> type is the string "xpath"
+            b"xpath" => {
+                // 1. Let selector be locator["value"].
+                let selector = string_value()?;
+
+                // 2. Let result nodes be a result of trying to locate nodes using xpath given navigable, context nodes,
+                //    selector and maximum returned nodes.
+                // https://w3c.github.io/webdriver-bidi/#locate-nodes-using-xpath
+                // 1. Let returned nodes be an empty list.
+                // 2. For each context node of context nodes:
+                'context_nodes: for context_node in marked_values(context_nodes) {
+                    // 1. Let evaluate result be the result of calling evaluate on navigable's active document, with
+                    //    arguments selector, context node, null, ORDERED_NODE_SNAPSHOT_TYPE, and null. If this throws a
+                    //    "SyntaxError" DOMException, return error with error code invalid selector; otherwise, if this
+                    //    throws any other exception return error with error code unknown error.
+                    // NB: A prefix has no namespace without a resolver, which throws a "NamespaceError" DOMException.
+                    let expression = match Expression::compile_wtf8(selector, |_| Err(())) {
+                        Ok(expression) => expression,
+                        Err(CompileError::Syntax(_)) => {
+                            return Err(invalid_selector("The selector is not a valid XPath expression"));
+                        }
+                        Err(CompileError::Prefix(..)) => {
+                            return Err(self.fail(ErrorCode::UnknownError, "Unable to evaluate the XPath expression"));
+                        }
+                    };
+                    // SAFETY: The context node is live, and its tree keeps the nodes of the outcome alive while they
+                    //         are pushed to the marked list.
+                    let nodes = match unsafe { expression.evaluate(context_node.cell(), ORDERED_NODE_SNAPSHOT_TYPE) } {
+                        Ok(Outcome::Nodes { nodes, .. }) => nodes,
+                        Ok(_) => unreachable!("a node result type selects nodes"),
+                        Err(EvaluateError::NotANodeSet) => {
+                            return Err(invalid_selector("The selector is not a valid XPath expression"));
+                        }
+                        Err(_) => {
+                            return Err(self.fail(ErrorCode::UnknownError, "Unable to evaluate the XPath expression"));
+                        }
+                    };
+
+                    // 2. Let index be 0.
+                    // 3. Let length be the result of getting the snapshotLength property from evaluate result.
+                    // 4. Repeat, while index is less than length:
+                    for node in nodes {
+                        // 1. Let node be the result of calling snapshotItem with evaluate result as this and index as
+                        //    the argument.
+                        // 2. Append node to returned nodes.
+                        // SAFETY: See above.
+                        result_nodes.push(DomNode::from(unsafe { node.as_ref() }));
+
+                        // 3. If maximum returned node count not null and size of returned nodes is equal to maximum
+                        //    returned node count, return success with data returned nodes.
+                        if Some(result_nodes.len()) == maximum_returned_node_count {
+                            break 'context_nodes;
+                        }
+
+                        // 4. Set index to index + 1.
+                    }
+                }
+
+                // 3. Return success with data returned nodes.
+            }
+            // -> type is the string "innerText"
+            b"innerText" => {
+                // 1. Let selector be locator["value"].
+                let selector = string_value()?;
+
+                // 2. If locator contains maxDepth, let max depth be locator["maxDepth"]. Otherwise, let max depth be
+                //    null.
+                let max_depth = locator
+                    .get("maxDepth")
+                    .map(|max_depth| {
+                        as_js_uint(max_depth).ok_or_else(|| {
+                            self.invalid_argument("The maxDepth of the locator must be an unsigned integer")
+                        })
+                    })
+                    .transpose()?;
+
+                // 3. If locator contains ignoreCase, let ignore case be locator["ignoreCase"]. Otherwise, let ignore
+                //    case be false.
+                let ignore_case = match locator.get("ignoreCase") {
+                    None => false,
+                    Some(Json::Boolean(ignore_case)) => *ignore_case,
+                    Some(_) => return Err(self.invalid_argument("The ignoreCase of the locator must be a boolean")),
+                };
+
+                // 4. If locator contains matchType, let match type be locator["matchType"]. Otherwise, let match type
+                //    be "full".
+                let match_type = match locator.get("matchType") {
+                    None => MatchType::Full,
+                    Some(Json::String(match_type)) if match_type == b"full" => MatchType::Full,
+                    Some(Json::String(match_type)) if match_type == b"partial" => MatchType::Partial,
+                    Some(_) => {
+                        return Err(
+                            self.invalid_argument("The matchType of the locator must be \"full\" or \"partial\"")
+                        );
+                    }
+                };
+
+                // 5. Let result nodes be a result of trying to locate nodes using inner text given context nodes,
+                //    selector, max depth, match type, ignore case and maximum returned node count.
+                // https://w3c.github.io/webdriver-bidi/#locate-nodes-using-inner-text
+                // 1. If selector is the empty string, return error with error code invalid selector.
+                if selector.is_empty() {
+                    return Err(invalid_selector("The inner text selector is empty"));
+                }
+
+                // 3. If ignore case is false, let search text be selector. Otherwise, let search text be the result of
+                //    toUppercase with selector according to the Unicode Default Case Conversion algorithm.
+                let search = InnerTextSearch {
+                    vm: self.vm,
+                    text: if ignore_case {
+                        wtf8_to_uppercase(selector)
+                    } else {
+                        selector.to_vec()
+                    },
+                    match_type,
+                    ignore_case,
+                    maximum_returned_node_count,
+                };
+                search.locate_nodes(context_nodes, max_depth, &result_nodes);
+            }
+            // -> type is the string "accessibility"
+            b"accessibility" => {
+                // 1. Let selector be locator["value"].
+                let selector = object_value()?;
+                let string_selector = |name, message| match selector.get(name) {
+                    None => Ok(None),
+                    Some(Json::String(string)) => Ok(Some(string.as_slice())),
+                    Some(_) => Err(self.invalid_argument(message)),
+                };
+                let role_selector = string_selector("role", "The role of the locator must be a string")?;
+                let name_selector = string_selector("name", "The name of the locator must be a string")?;
+
+                // 2. Let result nodes be locate nodes using accessibility attributes given context nodes, selector, and
+                //    maximum returned node count.
+                // https://w3c.github.io/webdriver-bidi/#locate-nodes-using-accessibility-attributes
+                // 1. If selector does not contain "role" and selector does not contain "name", return error with error
+                //    code invalid selector.
+                if role_selector.is_none() && name_selector.is_none() {
+                    return Err(invalid_selector(
+                        "The accessibility locator has neither a role nor a name",
+                    ));
+                }
+
+                // 2. Return the result of collect nodes using accessibility attributes with context nodes, selector,
+                //    maximum returned node count, and null.
+                collect_nodes_using_accessibility_attributes(
+                    self.vm,
+                    context_nodes,
+                    &[role_selector, name_selector]
+                        .map(|selector| selector.map(|selector| utf16_string_of_utf8(Span::new(selector)))),
+                    maximum_returned_node_count,
+                    &result_nodes,
+                );
+            }
+            // -> type is the string "context"
+            b"context" => {
+                // 1. If start nodes parameter is not null, return error with error code "invalid argument".
+                if start_nodes_parameter.is_some() {
+                    return Err(self.invalid_argument("A context locator does not take start nodes"));
+                }
+
+                // 2. Let selector be locator["value"].
+                // 3. Let context id be selector["context"].
+                let Some(context_id) = object_value()?.get_string("context") else {
+                    return Err(self.invalid_argument("The context of the locator must be a string"));
+                };
+
+                // 4. Let child navigable be the result of trying to get a navigable with context id.
+                // 5. If child navigable's parent is not navigable, return error with error code "invalid argument".
+                // 6. Let result nodes be locate the container element given child navigable.
+                // NB: The children of the navigable are the navigables of the navigable containers in its active
+                //     document. The containers of the child navigables can be in shadow trees.
+                let document = context_nodes.get(0).expect("the context nodes are the document");
+                // SAFETY: The container is pushed to the marked list before anything else calls into C++, which only
+                //         reads the live nodes the walk gives it, and the context outlives each call.
+                let container = unsafe {
+                    dom_bindings::find_shadow_including_descendant(on_main_thread(self.vm), document.cell(), |node| {
+                        string_given_by_cpp(|context, steps| {
+                            web_bidi_content_navigable_id(NonNull::from(node.cell()).as_ptr().cast(), context, steps);
+                        })
+                        .is_some_and(|id| id == context_id)
+                    })
+                };
+                let Some(container) = container else {
+                    return Err(
+                        self.invalid_argument("The context of the locator is not a child of the browsing context")
+                    );
+                };
+
+                // https://w3c.github.io/webdriver-bidi/#locate-the-container-element
+                // 1. Let returned nodes be an empty list.
+                // 2. If navigable's container is not null, append navigable's container to returned nodes.
+                // 3. Return returned nodes.
+                result_nodes.push(node_of(container));
+
+                // 7. Assert: For each node in result nodes, node's node navigable is navigable.
+            }
+            _ => return Err(self.invalid_argument("Unknown locator type")),
+        }
+
+        // 13. Assert: maximum returned node count is null or size of result nodes is less than or equal to maximum
+        //     returned node count.
+        assert!(maximum_returned_node_count.is_none_or(|count| result_nodes.len() <= count));
+
+        // 15. Let result ownership be "none".
+        // 16. Let serialized nodes be an empty list.
+        // 17. For each result node in result nodes:
+        let serialized_nodes = marked_values(&result_nodes)
+            .map(|result_node| {
+                // 1. Let serialized node be the result of serialize as a remote value with result node, serialization
+                //    options, result ownership, a new map as serialization internal map, realm and session.
+                // 2. Append serialized node to serialized nodes.
+                let value = Root::new(
+                    self.vm,
+                    Value::from_object(wrap_node_in_realm(settings.realm(), result_node.cell())),
+                );
+                Serializer::serialize(
+                    self.vm,
+                    settings,
+                    value.value(),
+                    serialization_options,
+                    ResultOwnership::None,
+                )
+            })
+            .collect();
+
+        // 18. Let result be a map matching the browsingContext.LocateNodesResult production, with the nodes field set
+        //     serialized nodes.
+        let mut result = JsonObject::default();
+        result.set("nodes", Json::Array(serialized_nodes));
+
+        // 19. Return success with data result.
+        Ok(Json::Object(result))
+    }
 }
 
-/// Steps 4 to 18 of running the WebDriver BiDi preload scripts for one preload script, given the script of its
-/// function declaration and its arguments, which C++ lends,
-/// https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+/// The values of the marked list, which keeps them alive.
+pub(crate) fn marked_values<'a, T: Trace + Clone + 'static>(
+    list: &'a MarkedVec<'_, T>,
+) -> impl Iterator<Item = T> + 'a {
+    (0..list.len()).map_while(|index| list.get(index))
+}
+
+/// Whether the node is of the class, or of one that descends from it.
+pub(crate) fn is_a(node: DomNode, class: NodeClassId) -> bool {
+    // SAFETY: A DomNode holds a live node, which starts with its wrappable prefix.
+    unsafe { dom_bindings::node_class_id_of_wrappable(NonNull::from(node.cell()).cast()) }.is_a(class)
+}
+
+/// The children of the node that are elements, as the children of a node are for locating nodes.
+fn element_children(vm: &Vm, node: DomNode) -> MarkedVec<'_, DomNode> {
+    let children = MarkedVec::new(vm);
+    let mut child = dom_bindings::tree_link(on_main_thread(vm), node.cell(), TreeLink::FirstChild);
+    while let Some(current) = child {
+        if is_a(node_of(current), NodeClassId::Element) {
+            children.push(node_of(current));
+        }
+        child = dom_bindings::tree_link(on_main_thread(vm), current.cell(), TreeLink::NextSibling);
+    }
+    children
+}
+
+/// https://w3c.github.io/webdriver-bidi/#locate-nodes-using-inner-text
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchType {
+    Full,
+    Partial,
+}
+
+/// The parameters of locate nodes using inner text that stay the same for the children of a node.
+struct InnerTextSearch<'a> {
+    vm: &'a Vm,
+    text: Vec<u8>,
+    match_type: MatchType,
+    ignore_case: bool,
+    maximum_returned_node_count: Option<usize>,
+}
+
+impl InnerTextSearch<'_> {
+    /// https://w3c.github.io/webdriver-bidi/#locate-nodes-using-inner-text
+    /// NB: Steps 1 and 3 run once, for the first call, and the returned nodes are appended to the list.
+    fn locate_nodes(
+        &self,
+        context_nodes: &MarkedVec<'_, DomNode>,
+        max_depth: Option<u64>,
+        returned: &MarkedVec<'_, DomNode>,
+    ) {
+        // 2. Let returned nodes be an empty list.
+        let returned_nodes = MarkedVec::new(self.vm);
+
+        // 4. For each context node in context nodes:
+        for context_node in marked_values(context_nodes) {
+            // 1. If context node implements Document or DocumentFragment:
+            if is_a(context_node, NodeClassId::Document) || is_a(context_node, NodeClassId::DocumentFragment) {
+                // 1. Let child nodes be an empty list.
+                // 2. For each node child in the children of context node.
+                //     1. Append child to child nodes.
+                // 3. Extend returned nodes with the result of trying to locate nodes using inner text with child nodes,
+                //    selector, max depth, match type, ignore case, and maximum returned node count.
+                self.locate_nodes(&element_children(self.vm, context_node), max_depth, &returned_nodes);
+            }
+
+            // 2. If context node does not implement HTMLElement then continue.
+            if !is_a(context_node, NodeClassId::HTMLElement) {
+                continue;
+            }
+
+            // 3. Let node inner text be the result of calling the innerText getter steps with context node as the this
+            //    value.
+            let Ok(node_inner_text) = get_the_text(&context_node) else {
+                unreachable!("getting the text of an element does not throw");
+            };
+            let node_inner_text = Utf16View::of_string(&node_inner_text).to_wtf8();
+
+            // 4. If ignore case is false, let node text be node inner text. Otherwise, let node text be the result of
+            //    toUppercase with node inner text according to the Unicode Default Case Conversion algorithm.
+            let node_text = if self.ignore_case {
+                wtf8_to_uppercase(&node_inner_text)
+            } else {
+                node_inner_text
+            };
+
+            // 5. If search text is a code point substring of node text, perform the following steps:
+            if !wtf8_contains(&node_text, &self.text) {
+                continue;
+            }
+
+            // 1. Let child nodes be an empty list and, for each node child in the children of context node:
+            //     1. Append child to child nodes.
+            let child_nodes = element_children(self.vm, context_node);
+
+            // 2. If size of child nodes is equal to 0 or max depth is equal to 0, perform the following steps:
+            if child_nodes.is_empty() || max_depth == Some(0) {
+                // 1. If match type is "full" and node text is search text, append context node to returned nodes.
+                // 2. Otherwise, if match type is "partial", append context node to returned nodes.
+                if self.match_type == MatchType::Partial || node_text == self.text {
+                    returned_nodes.push(context_node);
+                }
+            }
+            // 3. Otherwise, perform the following steps:
+            else {
+                // 1. Let child max depth be null if max depth is null, or max depth - 1 otherwise.
+                // 2. Let child node matches be the result of locate nodes using inner text with child nodes, selector,
+                //    child max depth, match type, ignore case, and maximum returned node count.
+                let child_node_matches = MarkedVec::new(self.vm);
+                self.locate_nodes(
+                    &child_nodes,
+                    max_depth.map(|max_depth| max_depth - 1),
+                    &child_node_matches,
+                );
+
+                // 3. If size of child node matches is equal to 0 and match type is "partial", append context node to
+                //    returned nodes. Otherwise, extend returned nodes with child node matches.
+                if child_node_matches.is_empty() && self.match_type == MatchType::Partial {
+                    returned_nodes.push(context_node);
+                } else {
+                    marked_values(&child_node_matches).for_each(|node| returned_nodes.push(node));
+                }
+            }
+        }
+
+        // 5. If maximum returned node count is not null, remove all entries in returned nodes with an index greater than
+        //    or equal to maximum returned node count.
+        // 6. Return success with data returned nodes.
+        marked_values(&returned_nodes)
+            .take(self.maximum_returned_node_count.unwrap_or(usize::MAX))
+            .for_each(|node| returned.push(node));
+    }
+}
+
+/// https://w3c.github.io/webdriver-bidi/#collect-nodes-using-accessibility-attributes
+/// NB: The selector is the role and the name, where given.
+fn collect_nodes_using_accessibility_attributes(
+    vm: &Vm,
+    context_nodes: &MarkedVec<'_, DomNode>,
+    selector: &[Option<Utf16String>; 2],
+    maximum_returned_node_count: Option<usize>,
+    returned_nodes: &MarkedVec<'_, DomNode>,
+) {
+    // 1. If returned nodes is null:
+    //     1. Set returned nodes to an empty list.
+
+    // 2. For each context node in context nodes:
+    for context_node in marked_values(context_nodes) {
+        // 1. Let match be true.
+        // 2. If context node implements Element:
+        //     1. If selector contains "role":
+        //         1. Let role be the computed role of context node.
+        //         2. If selector["role"] is not role:
+        //             1. Set match to false.
+        //     2. If selector contains "name":
+        //         1. Let name be the accessible name of context node.
+        //         2. If selector["name"] is not name:
+        //             1. Set match to false.
+        // 3. Otherwise, set match to false.
+        let is_match = is_a(context_node, NodeClassId::Element)
+            && selector.iter().zip([false, true]).all(|(selector, name)| {
+                selector.as_ref().is_none_or(|selector| {
+                    let element = context_node.cell();
+                    if name {
+                        dom_bindings::accessible_name(on_main_thread(vm), element) == *selector
+                    } else {
+                        dom_bindings::computed_role(on_main_thread(vm), element)
+                            .is_some_and(|role| Utf16String::from_ascii(role.as_bytes()) == *selector)
+                    }
+                })
+            });
+
+        // 4. If match is true:
+        if is_match {
+            // 1. If maximum returned node count is not null and size of returned nodes is equal to maximum returned
+            //    node count, break.
+            if Some(returned_nodes.len()) == maximum_returned_node_count {
+                break;
+            }
+
+            // 2. Append context node to returned nodes.
+            returned_nodes.push(context_node);
+        }
+
+        // 5. Let child nodes be an empty list and, for each node child in the children of context node:
+        //     1. If child implements Element, append child to child nodes.
+        // 6. Try to collect nodes using accessibility attributes with child nodes, selector, maximum returned node
+        //    count, and returned nodes.
+        let child_nodes = element_children(vm, context_node);
+        collect_nodes_using_accessibility_attributes(
+            vm,
+            &child_nodes,
+            selector,
+            maximum_returned_node_count,
+            returned_nodes,
+        );
+    }
+
+    // 3. Return returned nodes.
+}
+
+/// The classic script of the source, which WebDriver BiDi creates with the default script fetch options and the API
+/// base URL of the environment settings, bypassing disabled scripting.
+fn create_script(vm: &Vm, source: Utf16String, environment_settings: &CppEnvironmentSettingsObject) -> CppCell {
+    create_a_classic_script(
+        vm,
+        Utf16String::default(),
+        source,
+        environment_settings,
+        environment_settings.api_base_url(),
+        ScriptFetchOptions::default(),
+        false,
+        1,
+        false,
+        None,
+    )
+}
+
+/// https://w3c.github.io/webdriver-bidi/#evaluate-function-body
+/// NB: Steps 1 to 3, which create the script that is evaluated.
+fn create_function_body_script(
+    vm: &Vm,
+    function_declaration: &[u8],
+    environment_settings: &CppEnvironmentSettingsObject,
+) -> CppCell {
+    // 1. Let bypassDisabledScripting be true.
+    // 2. Let parenthesized function declaration be concatenate «"(", function declaration, ")"»
+    let mut parenthesized_function_declaration = b"(".to_vec();
+    parenthesized_function_declaration.extend_from_slice(function_declaration);
+    parenthesized_function_declaration.push(b')');
+
+    // 3. Let function script be the result of create a classic script with parenthesized function declaration,
+    //    environment settings, base URL, options and bypassDisabledScripting.
+    create_script(
+        vm,
+        utf16_string_of_utf8(Span::new(&parenthesized_function_declaration)),
+        environment_settings,
+    )
+}
+
+/// Runs the command of the method, given its parameters that C++ lends, which completes it with the completion steps
+/// or returns false with the error in the slot.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_bidi_run_preload_script(
+pub extern "C" fn web_bidi_run_command(
+    error: &ErrorSlot,
+    navigable: &LentCppCell<cpp_class::Cell>,
+    method: Span<'_, u8>,
+    params: Span<'_, JsonNode<'_>>,
+    on_complete: &LentCppCell<cpp_class::Cell>,
+) -> bool {
+    let Json::Object(params) = Json::of_nodes(&mut params.as_slice().iter()) else {
+        unreachable!("the command parameters are an object");
+    };
+    let command = Command {
+        vm: navigable.vm(),
+        navigable: NonNull::from(navigable).as_ptr().cast(),
+        error,
+        on_complete: NonNull::from(on_complete).as_ptr().cast(),
+    };
+    let result = match method.as_slice() {
+        b"script.evaluate" => command.evaluate(&params),
+        b"script.callFunction" => command.call_function(&params),
+        b"script.disown" => command.disown(&params),
+        b"script.getRealms" => {
+            command.get_realms(&params);
+            Ok(())
+        }
+        b"browsingContext.locateNodes" => command.locate_nodes(&params),
+        _ => unreachable!("C++ runs only the commands that this implements"),
+    };
+    result.is_ok()
+}
+
+/// NB: The realm of the settings object, whose document is active in its navigable, is ready for scripts to run.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_bidi_realm_is_ready(
     settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    script: &LentCppCell<cpp_class::Cell>,
-    arguments: Span<'_, JsonNode<'_>>,
+    emit_realm_created: bool,
 ) {
     let vm = settings.vm();
     let environment_settings = CppEnvironmentSettingsObject::from_lent(settings);
+
+    // https://w3c.github.io/webdriver-bidi/#event-script-realmCreated
+    if emit_realm_created {
+        // 1. Let environment settings be the newly created environment settings object.
+        // 2. Let realm info be the result of get the realm info given environment settings.
+        // 3. If realm info is null, return.
+        // 4. Let related navigables be the result of get related navigables given environment settings.
+        // 5. Let body be a map matching the script.RealmCreated production, with the params field set to realm info.
+        // 6. For each session in the set of sessions for which an event is enabled given "script.realmCreated" and
+        //    related navigables:
+        //     1. Emit an event with session and body.
+        if let Some(realm_info) = get_the_realm_info(&environment_settings) {
+            emit_event(&environment_settings, "script.realmCreated", || {
+                Json::Object(realm_info)
+            });
+        }
+    }
+
+    run_webdriver_bidi_preload_scripts(vm, &environment_settings);
+}
+
+/// https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+fn run_webdriver_bidi_preload_scripts(vm: &Vm, environment_settings: &CppEnvironmentSettingsObject) {
+    // NB: The preload scripts may spin the event loop, which may replace the session state, so they are copied.
+    let Json::Array(preload_scripts) = Json::lent_by_cpp(|context, steps| {
+        // SAFETY: The context outlives the call.
+        unsafe { web_bidi_lend_preload_scripts(context, steps) };
+    }) else {
+        unreachable!("the preload scripts are an array");
+    };
+    if preload_scripts.is_empty() {
+        return;
+    }
+
+    // 1. Let document be environment settings' relevant global object's associated Document.
+    // 2. Let navigable be document's navigable.
+    if window_navigable_id(environment_settings, false).is_none() {
+        return;
+    }
+
+    // 3. Let user context be navigable's associated user context.
+    // 4. Let user context id be user context's user context id.
+    let user_context_id = Json::string(DEFAULT_USER_CONTEXT_ID);
+
+    // 5. For each session in active BiDi sessions:
+    //     1. For each preload script in session's preload script map's values:
+    for preload_script in &preload_scripts {
+        let Json::Object(preload_script) = preload_script else {
+            continue;
+        };
+
+        // 1. If preload script's user contexts's size is not zero:
+        //     1. If preload script's user contexts does not contain user context id, continue.
+        if let Some(Json::Array(user_contexts)) = preload_script.get("userContexts")
+            && !user_contexts.is_empty()
+            && !user_contexts
+                .iter()
+                .any(|user_context| json_equals(user_context, &user_context_id))
+        {
+            continue;
+        }
+
+        // 2. If preload script's contexts is not null:
+        if let Some(Json::Array(contexts)) = preload_script.get("contexts") {
+            // 1. Let navigable id be navigable’s top-level traversable's id.
+            let top_level_traversable_id =
+                Json::String(window_navigable_id(environment_settings, true).unwrap_or_default());
+
+            // 2. If preload script's contexts does not contain navigable id, continue.
+            if !contexts
+                .iter()
+                .any(|context| json_equals(context, &top_level_traversable_id))
+            {
+                continue;
+            }
+        }
+
+        // 3. If preload script's sandbox is not null, let realm be get or create a sandbox realm with preload script's
+        //    sandbox and navigable. Otherwise let realm be environment settings' realm execution context's Realm
+        //    component.
+        // FIXME: Implement sandbox realms.
+        if preload_script.get("sandbox").is_some() {
+            continue;
+        }
+
+        run_preload_script(
+            vm,
+            environment_settings,
+            preload_script.get_string("functionDeclaration").unwrap_or_default(),
+            preload_script.get("arguments"),
+        );
+    }
+}
+
+fn json_equals(json: &Json, other: &Json) -> bool {
+    match (json, other) {
+        (Json::String(string), Json::String(other)) => string == other,
+        _ => false,
+    }
+}
+
+/// Steps 4 to 18 of running the WebDriver BiDi preload scripts for one preload script, given its function declaration
+/// and its arguments, https://w3c.github.io/webdriver-bidi/#run-webdriver-bidi-preload-scripts
+fn run_preload_script(
+    vm: &Vm,
+    environment_settings: &CppEnvironmentSettingsObject,
+    function_declaration: &[u8],
+    arguments: Option<&Json>,
+) {
     let realm = environment_settings.realm();
-    let arguments = Json::of_nodes(&mut arguments.as_slice().iter());
+
+    // 8. Let base URL be the API base URL of environment settings.
+    // 9. Let options be the default script fetch options.
+    // 10. Let function declaration be preload script's function declaration.
+    // 11. Let function body evaluation status be the result of evaluate function body with function declaration,
+    //     environment settings, base URL, and options.
+    let function_script = create_function_body_script(vm, function_declaration, environment_settings);
 
     // 4. Let exception reporting global be be environment settings' realm execution context's Realm component's global
     //    object.
@@ -1736,7 +3082,7 @@ pub extern "C" fn web_bidi_run_preload_script(
         let deserialized_arguments = MarkedVec::new(vm);
 
         // 7. For each argument in arguments:
-        if let Json::Array(arguments) = &arguments {
+        if let Some(Json::Array(arguments)) = arguments {
             for argument in arguments {
                 // 1. Let channel be create a channel with session, realm and argument.
                 // 2. Append channel to deserialized arguments.
@@ -1746,12 +3092,7 @@ pub extern "C" fn web_bidi_run_preload_script(
             }
         }
 
-        // 8. Let base URL be the API base URL of environment settings.
-        // 9. Let options be the default script fetch options.
-        // 10. Let function declaration be preload script's function declaration.
-        // 11. Let function body evaluation status be the result of evaluate function body with function declaration,
-        //     environment settings, base URL, and options.
-        let function_body_evaluation_status = run_a_classic_script(vm, classic_script(script), true, None);
+        let function_body_evaluation_status = run_a_classic_script(vm, function_script.non_null(), true, None);
 
         // 12. If function body evaluation status is an abrupt completion, then report an exception given by function
         //     body evaluation status.[[Value]] for exception reporting global.
@@ -1781,7 +3122,7 @@ pub extern "C" fn web_bidi_run_preload_script(
         }
 
         // 15. Prepare to run script with environment settings.
-        prepare_to_run_script(vm, &environment_settings);
+        prepare_to_run_script(vm, environment_settings);
 
         // 16. Set evaluation status to Call(function object, null, deserialized arguments).
         let evaluation_status = call(
@@ -1792,7 +3133,7 @@ pub extern "C" fn web_bidi_run_preload_script(
         );
 
         // 17. Clean up after running script with environment settings.
-        clean_up_after_running_script(vm, &environment_settings);
+        clean_up_after_running_script(vm, environment_settings);
 
         // 18. If evaluation status is an abrupt completion, then report an exception given by evaluation
         //     status.[[Value]] for exception reporting global.
@@ -1854,27 +3195,51 @@ fn create_a_channel(vm: &Vm, realm: Gc<Realm>, protocol_value: &JsonObject) -> V
             // 1. Let current realm be the current Realm Record.
             // 2. Emit a script message with session, current realm, channel properties and message.
             // https://w3c.github.io/webdriver-bidi/#emit-a-script-message
-            let mut steps = |builder: &JsonBuilder, _: &ErrorSlot| {
+            if !is_active("script.message") {
+                return Ok(Value::UNDEFINED);
+            }
+
+            // 1. Let environment settings be the environment settings object whose realm execution context's Realm
+            //    component is realm.
+            // NB: The current realm is the realm of the channel's function.
+            let environment_settings = current_settings_object(vm);
+
+            // 2. Let related navigables be the result of get related navigables given environment settings.
+            // 3. If event is enabled given session, "script.message" and related navigables:
+            // NB: The browser process emits the event if some subscription enables it.
+            emit_event(&environment_settings, "script.message", || {
+                // 1. If channel properties contains "serializationOptions", let serialization options be the value of
+                //    the serializationOptions field of channel properties. Otherwise let serialization options be a map
+                //    matching the script.SerializationOptions production with the fields set to their default values.
+                // 2. Let if channel properties contains "ownership", let ownership type be channel
+                //    properties["ownership"]. Otherwise let ownership type be "none".
                 // 3. Let data be the result of serialize as a remote value given message, serialization options,
                 //    ownership type, a new map as serialization internal map and realm.
-                let current_settings = current_settings_object(vm);
-                Serializer::serialize(
+                let data = Serializer::serialize(
                     vm,
-                    &current_settings,
+                    &environment_settings,
                     message.value(),
                     channel_properties.serialization_options,
                     channel_properties.ownership_type,
-                )
-                .append_to(builder);
-                true
-            };
-            let (context, steps) = json_clone_steps(&mut steps);
-            // SAFETY: The function keeps the channel alive, and the context outlives the call.
-            unsafe { web_bidi_emit_script_message(Span::new(&channel_properties.channel), context, steps) };
+                );
+
+                // 4. Let source be the get the source with realm.
+                let source = get_the_source(&environment_settings);
+
+                // 5. Let params be a map matching the script.MessageParameters production, with the channel field set
+                //    to channel properties["channel"], the data field set to data, and the source field set to source.
+                // 6. Let body be a map matching the script.Message production, with the params field set to params.
+                // 7. Emit an event with session and body.
+                let mut params = JsonObject::default();
+                params.set("channel", Json::String(channel_properties.channel.clone()));
+                params.set("data", data);
+                params.set("source", source);
+                Json::Object(params)
+            });
             Ok(Value::UNDEFINED)
         },
         1,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
         None,
@@ -1914,10 +3279,7 @@ impl<'a> Deserializer<'a> {
     }
 
     fn string(&self, string: &[u8]) -> Value {
-        Value::from_string(PrimitiveString::create(
-            self.vm,
-            utf16_string_of_utf8(Span::new(string)),
-        ))
+        Value::from_utf16_string(self.vm, utf16_string_of_utf8(Span::new(string)))
     }
 
     /// https://w3c.github.io/webdriver-bidi/#deserialize-primitive-protocol-value
@@ -2004,15 +3366,10 @@ impl<'a> Deserializer<'a> {
 
     /// https://w3c.github.io/webdriver-bidi/#deserialize-shared-reference
     fn deserialize_shared_reference(&self, shared_id: &[u8]) -> Result<Value, Failed> {
-        // SAFETY: The slot and the settings object are live, and LibWeb returns null or a live node.
-        let node = unsafe {
-            DomNode::from_ptr(web_bidi_deserialize_shared_reference(
-                self.error,
-                self.settings.as_ptr(),
-                Span::new(shared_id),
-            ))
-        }
-        .ok_or(Failed)?;
+        let node = deserialize_shared_reference(self.vm, self.settings, shared_id).map_err(|error| {
+            error.set_in(self.error);
+            Failed
+        })?;
         Ok(Value::from_object(wrap_node_in_realm(self.realm, node.cell())))
     }
 
@@ -2021,15 +3378,17 @@ impl<'a> Deserializer<'a> {
         // 1. Let handle id be the value of the handle field of remote object reference.
         // 2. Let handle map be realm's handle object map
         // 3. If handle map does not contain handle id, then return error with error code no such handle.
-        // SAFETY: The settings object is live, and LibWeb returns null or a live handle target.
-        let target = unsafe { web_bidi_get_handle(self.settings.as_ptr(), Span::new(handle_id)) };
-        let Some(target) = NonNull::new(target.cast::<EmbedderCell<HandleTarget>>()) else {
+        let realm_id = realm_id(self.settings);
+        let target = with_handle_object_maps(|maps| {
+            maps.get(&realm_id)
+                .and_then(|map| map.get(handle_id))
+                .map(CellRoot::cell)
+        });
+        let Some(target) = target else {
             return Err(self.fail(ErrorCode::NoSuchHandle, "Handle not found"));
         };
 
         // 4. Return success with data handle map[handle id].
-        // SAFETY: The handle object map keeps the target alive.
-        let target: Gc<EmbedderCell<HandleTarget>> = unsafe { Gc::from_non_null(target) };
         Ok(target.value)
     }
 
@@ -2410,41 +3769,15 @@ fn parse_date_time_string(string: &[u8]) -> Option<f64> {
     Some(make_date(date, time) - offset_minutes * 60_000.0)
 }
 
-/// Appends the remote value of the node, which serialize as a remote value gives, to the builder,
-/// https://w3c.github.io/webdriver-bidi/#serialize-as-a-remote-value
-#[unsafe(no_mangle)]
-pub extern "C" fn web_bidi_serialize_node(
-    builder: &JsonBuilder,
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    node: &LentCppCell<cpp_class::Node>,
-    serialization_options: &FfiSerializationOptions,
-    result_ownership: ResultOwnership,
-) {
-    let vm = settings.vm();
-    let settings = CppEnvironmentSettingsObject::from_lent(settings);
-    // SAFETY: The node is live for the call.
-    let node = unsafe { DomNode::from_ptr(NonNull::from(node).as_ptr().cast()) }.expect("C++ passes the node");
-    let value = Root::new(
-        vm,
-        Value::from_object(wrap_node_in_realm(settings.realm(), node.cell())),
-    );
-    Serializer::serialize(
-        vm,
-        &settings,
-        value.value(),
-        serialization_options.into(),
-        result_ownership,
-    )
-    .append_to(builder);
-}
-
 /// The error reporting steps of log.entryAdded, for an exception that is not handled, given the settings object of
 /// its realm, https://w3c.github.io/webdriver-bidi/#event-log-entryAdded
 pub(crate) fn error_reporting_steps(vm: &Vm, settings: &CppEnvironmentSettingsObject, exception: Value) {
-    // SAFETY: This runs on the thread of the VM.
-    if !unsafe { web_bidi_is_active() } {
+    if !is_active("") {
         return;
     }
+
+    // 1. If handled is true return.
+    // NB: The caller only runs these steps for an error that is not handled.
 
     // 4. Let stack be the stack trace for an exception with the exception corresponding to the error being reported.
     let stack = stack_trace_for_an_exception(exception);
@@ -2452,13 +3785,32 @@ pub(crate) fn error_reporting_steps(vm: &Vm, settings: &CppEnvironmentSettingsOb
     // NB: The message of an error is its name and message, as the error's toString() gives them.
     let message = textual_description_of_an_exception(vm, exception);
 
-    let mut steps = |builder: &JsonBuilder, _: &ErrorSlot| {
-        stack.append_to(builder);
-        true
-    };
-    let (context, steps) = json_clone_steps(&mut steps);
-    // SAFETY: The settings object is live, and the context outlives the call.
-    unsafe { web_bidi_error_reporting_steps(settings.as_ptr(), Span::new(&message), context, steps) };
+    // 2. Let settings be script's settings object.
+    emit_event(settings, "log.entryAdded", || {
+        // 3. Let timestamp be a time value representing the current date and time in UTC.
+        let timestamp = current_timestamp();
+
+        // 5. Let source be the result of get the source given current Realm Record.
+        let source = get_the_source(settings);
+
+        // 6. Let entry be a map matching the log.JavascriptLogEntry production, with level set to "error", text set to
+        //    message, source set to source, timestamp set to timestamp, and the stackTrace field set to stack.
+        // 7. Let body be a map matching the log.EntryAdded production, with the params field set to entry.
+        // 8. Let related navigables be the result of get related navigables given settings.
+        // 9. For each session in active BiDi sessions:
+        //     1. If event is enabled with session, "log.entryAdded" and related navigables, emit an event with session
+        //        and body.
+        //        Otherwise, buffer a log event with session, related browsing contexts, and body.
+        // NB: WebDriver emits the event, or buffers it.
+        let mut entry = JsonObject::default();
+        entry.set("type", Json::string("javascript"));
+        entry.set("level", Json::string("error"));
+        entry.set("text", Json::String(message));
+        entry.set("source", source);
+        entry.set("timestamp", timestamp);
+        entry.set("stackTrace", stack);
+        Json::Object(entry)
+    });
 }
 
 fn method_for_log_level(log_level: ConsoleLogLevel) -> &'static str {
@@ -2483,17 +3835,14 @@ fn method_for_log_level(log_level: ConsoleLogLevel) -> &'static str {
 }
 
 /// https://w3c.github.io/webdriver-bidi/#event-log-entryAdded
-/// NB: The console steps, which the VM runs before a client of a console prints what a console method gives it. C++
-///     builds the entry, and the JSON clone steps give it the text of the arguments, their serialized args and the
-///     stack trace.
+/// NB: The console steps, which the VM runs before a client of a console prints what a console method gives it.
 pub(crate) fn console_steps(
     vm: &Vm,
     console: Gc<Console>,
     log_level: ConsoleLogLevel,
     arguments: &ConsolePrinterArguments<'_>,
 ) {
-    // SAFETY: This runs on the thread of the VM.
-    if !unsafe { web_bidi_is_active() } {
+    if !is_active("") {
         return;
     }
 
@@ -2505,11 +3854,11 @@ pub(crate) fn console_steps(
     let mut trace_stack = None;
     match arguments {
         ConsolePrinterArguments::Group(group) => {
-            args.push(Value::from_string(PrimitiveString::create(vm, group.label.clone())));
+            args.push(Value::from_utf16_string(vm, group.label.clone()));
         }
         ConsolePrinterArguments::Trace(trace) => {
             if !trace.label.is_empty() {
-                args.push(Value::from_string(PrimitiveString::create(vm, trace.label.clone())));
+                args.push(Value::from_utf16_string(vm, trace.label.clone()));
             }
 
             let call_frames = trace
@@ -2539,13 +3888,58 @@ pub(crate) fn console_steps(
         }
     }
 
-    let mut steps = |builder: &JsonBuilder, _: &ErrorSlot| {
-        console_arguments(builder, vm, &settings, &args, trace_stack.take());
-        true
-    };
-    let (context, steps) = json_clone_steps(&mut steps);
-    // SAFETY: The settings object is live, and the context outlives the call.
-    unsafe { web_bidi_console_steps(settings.as_ptr(), Span::new(method.as_bytes()), context, steps) };
+    // 1. For each session in active BiDi sessions:
+    emit_event(&settings, "log.entryAdded", || {
+        // 1. If method is "error" or "assert", let level be "error". If method is "debug" or "trace" let level be
+        //    "debug". If method is "warn", let level be "warn". Otherwise let level be "info".
+        let level = match method {
+            "error" | "assert" => "error",
+            "debug" | "trace" => "debug",
+            "warn" => "warn",
+            _ => "info",
+        };
+
+        // 2. Let timestamp be a time value representing the current date and time in UTC.
+        let timestamp = current_timestamp();
+
+        // 3. Let text be an empty string.
+        // 4. If Type(args[0]) is String, and args[0] contains a formatting specifier, let formatted args be
+        //    Formatter(args). Otherwise let formatted args be args.
+        // 5. For each arg in formatted args:
+        // 6. Let realm be the realm id of the current Realm Record.
+        // 7. Let serialized args be a new list.
+        // 8. Let serialization options be a map matching the script.SerializationOptions production with the fields
+        //    set to their default values.
+        // 9. For each arg of args:
+        let (text, serialized_args) = console_arguments(vm, &settings, &args);
+
+        // 10. Let source be the result of get the source given current Realm Record.
+        let source = get_the_source(&settings);
+
+        // 11. Let stack be the current stack trace.
+        // NB: A trace gives its own stack.
+        let stack = trace_stack.unwrap_or_else(|| current_stack_trace(vm));
+
+        // 12. Let entry be a map matching the log.ConsoleLogEntry production, with the the level field set to level,
+        //     the text field set to text, the timestamp field set to timestamp, the stackTrace field set to stack, the
+        //     method field set to method, the source field set to source, and the args field set to serialized args.
+        // 13. Let body be a map matching the log.EntryAdded production, with the params field set to entry.
+        // 14. Let settings be the current settings object
+        // 15. Let related navigables be the result of get related navigables given settings.
+        // 16. If event is enabled with session, "log.entryAdded" and related navigables, emit an event with session and
+        //     body. Otherwise, buffer a log event with session, related browsing contexts, and body.
+        // NB: WebDriver emits the event, or buffers it.
+        let mut entry = JsonObject::default();
+        entry.set("type", Json::string("console"));
+        entry.set("level", Json::string(level));
+        entry.set("text", Json::String(text));
+        entry.set("timestamp", timestamp);
+        entry.set("stackTrace", stack);
+        entry.set("method", Json::string(method));
+        entry.set("source", source);
+        entry.set("args", serialized_args);
+        Json::Object(entry)
+    });
 }
 
 /// The zero-based number of a one-based line or column of a trace frame, which is 0 if the frame has none.
@@ -2556,16 +3950,9 @@ fn zero_based(number: Option<usize>) -> i64 {
     }
 }
 
-/// Appends the text of the arguments of a console method and their serialized args, which the console steps of
-/// log.entryAdded give, to the builder as an array, followed by the stack, which is the current stack trace unless
-/// a trace gives its own, https://w3c.github.io/webdriver-bidi/#event-log-entryAdded
-fn console_arguments(
-    builder: &JsonBuilder,
-    vm: &Vm,
-    settings: &CppEnvironmentSettingsObject,
-    args: &MarkedVec<'_, Value>,
-    trace_stack: Option<Json>,
-) {
+/// The text of the arguments of a console method and their serialized args, which the console steps of
+/// log.entryAdded give, https://w3c.github.io/webdriver-bidi/#event-log-entryAdded
+fn console_arguments(vm: &Vm, settings: &CppEnvironmentSettingsObject, args: &MarkedVec<'_, Value>) -> (Vec<u8>, Json) {
     // 3. Let text be an empty string.
     let mut text = Vec::new();
 
@@ -2611,18 +3998,14 @@ fn console_arguments(
         })
         .collect();
 
-    let mut result = vec![Json::String(text), Json::Array(serialized_args)];
-
-    // 11. Let stack be the current stack trace.
-    result.push(trace_stack.unwrap_or_else(|| current_stack_trace(vm)));
-
-    Json::Array(result).append_to(builder);
+    (text, Json::Array(serialized_args))
 }
 
 /// The console client of a realm whose console has none of its own, which prints nothing: the VM runs the console
 /// steps before any client prints.
 static CONSOLE_STEPS_CLIENT_METHODS: ConsoleClientMethods = ConsoleClientMethods {
     printer: console_steps_client_printer,
+    wants_table: |_| is_active(""),
     add_css_style_to_current_message: |_, _| {},
     report_exception: |_, _, _, _, _| {},
     clear: |_| {},

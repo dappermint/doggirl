@@ -8,17 +8,14 @@
 
 //! ProgressEvent, https://xhr.spec.whatwg.org/#interface-progressevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 // https://xhr.spec.whatwg.org/#dictdef-progresseventinit
 pub(crate) struct ProgressEventInit {
@@ -30,42 +27,28 @@ pub(crate) struct ProgressEventInit {
 
 // https://xhr.spec.whatwg.org/#interface-progressevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ProgressEvent {
-    event: CppEvent,
+    event: Event,
     length_computable: bool,
     loaded: f64,
     total: f64,
 }
 
-impl Wrappable for ProgressEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(ProgressEvent, Event, event);
+
+impl Wrappable for ProgressEvent {}
 
 // https://xhr.spec.whatwg.org/#interface-progressevent
 impl ProgressEvent {
-    pub(crate) fn create(
-        vm: &Vm,
-        realm: Gc<Realm>,
-        event_name: &Utf16String,
-        event_init: ProgressEventInit,
-    ) -> Ref<ProgressEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.parent.bubbles,
-            event_init.parent.cancelable,
-            event_init.parent.composed,
-        );
-        let object = allocate(vm, |_| ProgressEvent {
+    pub(crate) fn create(vm: &Vm, event_name: &Utf16String, event_init: ProgressEventInit) -> Ref<ProgressEvent> {
+        let event = Event::new::<ProgressEvent>(event_name, &event_init.parent);
+        allocate(vm, |_| ProgressEvent {
             event,
             length_computable: event_init.length_computable,
             loaded: event_init.loaded,
             total: event_init.total,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
@@ -73,11 +56,7 @@ impl ProgressEvent {
         r#type: Utf16String,
         event_init_dict: ProgressEventInit,
     ) -> WebIdlResult<Ref<ProgressEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict))
     }
 
     pub(crate) fn length_computable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {

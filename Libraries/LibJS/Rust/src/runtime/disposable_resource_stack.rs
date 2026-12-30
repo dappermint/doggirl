@@ -12,12 +12,15 @@ use crate::gc::class::{Finalize, GcCell, class_of, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::RecordedCell;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     DisposeCapability, add_disposable_resource, call_function_object, dispose_resources, new_dispose_capability,
 };
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Throw, ThrowCompletionOr};
 use crate::runtime::environment::InitializeBindingHint;
+use crate::runtime::function_object::FunctionObject;
 use crate::runtime::suppressed_error::SuppressedError;
 use libjs_abi::value as nan_box;
 
@@ -37,7 +40,7 @@ pub struct DisposableResourceStack {
     has_awaited: Cell<bool>,
     is_awaiting_dispose_result: Cell<bool>,
     // The [[Value]] of outputCompletion while it is a throw completion, and empty while it is a normal completion.
-    output_completion_value: Cell<Value>,
+    output_completion_value: RecordedCell<Value>,
 }
 
 define_cell!(DisposableResourceStack, Other, finalize: finalize);
@@ -65,7 +68,7 @@ impl DisposableResourceStack {
             needs_await: Cell::new(false),
             has_awaited: Cell::new(false),
             is_awaiting_dispose_result: Cell::new(false),
-            output_completion_value: Cell::new(Value::EMPTY),
+            output_completion_value: RecordedCell::new(Value::EMPTY),
         })
     }
 
@@ -86,13 +89,14 @@ impl DisposableResourceStack {
         stack
     }
 
-    /// Takes the resources of the given dispose capability, which is left with an empty stack.
-    pub fn take_dispose_capability(&self, dispose_capability: &GcRefCell<DisposeCapability>) {
-        self.dispose_capability.swap(dispose_capability);
-    }
-
-    pub fn add_disposable_resource(&self, vm: &Vm, value: Value, hint: InitializeBindingHint) -> ThrowCompletionOr<()> {
-        add_disposable_resource(vm, &self.dispose_capability, value, hint, None)
+    pub fn add_disposable_resource(
+        &self,
+        vm: &Vm,
+        value: Value,
+        kind: InitializeBindingHint,
+        method: Option<Gc<FunctionObject>>,
+    ) -> ThrowCompletionOr<()> {
+        add_disposable_resource(vm, &self.dispose_capability, value, kind, method)
     }
 
     pub fn dispose_resources(&self, vm: &Vm, completion: Completion) -> Completion {
@@ -105,7 +109,7 @@ impl DisposableResourceStack {
     ///
     /// The first step receives the completion of the scope, and each later step the completion of the Await that the
     /// previous step asked for. Throws the completion of the DisposeResources if it is a throw completion.
-    // https://tc39.es/ecma262/#sec-disposeresources
+    // 7.5.4 DisposeResources ( disposableResourceStack, completion ), https://tc39.es/ecma262/#sec-disposeresources
     pub fn async_dispose_resources_step(
         &self,
         vm: &Vm,
@@ -219,7 +223,7 @@ impl DisposableResourceStack {
         self.dispose_capability.borrow_mut(vm).disposable_resource_stack = None;
 
         // 7. Return ? outputCompletion.
-        let output_completion_value = self.output_completion_value.get();
+        let output_completion_value = self.output_completion_value.replace(Value::EMPTY);
         if !output_completion_value.is_empty() {
             return Err(Throw::new(output_completion_value));
         }
@@ -240,10 +244,10 @@ impl DisposableResourceStack {
             let error = SuppressedError::create(vm, vm.current_realm().expect("DisposeResources runs in a realm"));
 
             // d. Perform CreateNonEnumerableDataPropertyOrThrow(error, "error", result).
-            error.create_non_enumerable_data_property_or_throw(vm, &vm.names.error, result);
+            error.create_non_enumerable_data_property_or_throw(vm, &NAMES.error, result);
 
             // e. Perform CreateNonEnumerableDataPropertyOrThrow(error, "suppressed", suppressed).
-            error.create_non_enumerable_data_property_or_throw(vm, &vm.names.suppressed, suppressed);
+            error.create_non_enumerable_data_property_or_throw(vm, &NAMES.suppressed, suppressed);
 
             // f. Set outputCompletion to ThrowCompletion(error).
             crate::embedding::completion::log_exception_if_enabled(vm, Value::from_object(error));

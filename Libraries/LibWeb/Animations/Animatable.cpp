@@ -7,10 +7,6 @@
  */
 
 #include "Animatable.h"
-#include <AK/HashMap.h>
-#include <AK/HashTable.h>
-#include <AK/NeverDestroyed.h>
-#include <LibGC/Heap.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/AbstractElement.h>
@@ -25,60 +21,9 @@ Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::Pseud
 {
     if (!pseudo_element.has_value())
         return RustFFI::AnimationOwnerSlot { 0 };
-    if (!CSS::Selector::PseudoElementSelector::is_known_pseudo_element_type(*pseudo_element))
+    if (!CSS::is_known_pseudo_element_type(*pseudo_element))
         return {};
     return RustFFI::AnimationOwnerSlot { static_cast<u8>(to_underlying(*pseudo_element) + 1) };
-}
-
-namespace {
-
-struct AnimatedElementsRegistry {
-    HashMap<GC::Heap*, HashTable<DOM::Element*>> elements_by_heap;
-};
-
-AnimatedElementsRegistry& animated_elements_registry()
-{
-    static thread_local NeverDestroyed<AnimatedElementsRegistry> registry;
-    return *registry;
-}
-
-struct HeapRegistration {
-    GC::Heap* heap { nullptr };
-
-    explicit HeapRegistration(GC::Heap& heap)
-        : heap(&heap)
-    {
-    }
-    HeapRegistration(HeapRegistration&& other)
-        : heap(exchange(other.heap, nullptr))
-    {
-    }
-    HeapRegistration(HeapRegistration const&) = delete;
-    HeapRegistration& operator=(HeapRegistration const&) = delete;
-    HeapRegistration& operator=(HeapRegistration&&) = delete;
-
-    ~HeapRegistration()
-    {
-        if (heap)
-            animated_elements_registry().elements_by_heap.remove(heap);
-    }
-};
-
-}
-
-void Animatable::finalize_dead_animated_elements(GC::Heap& heap)
-{
-    auto& registry = animated_elements_registry();
-    auto it = registry.elements_by_heap.find(&heap);
-    if (it == registry.elements_by_heap.end() || it->value.is_empty())
-        return;
-    Vector<DOM::Element*> dead_elements;
-    for (auto* element : it->value) {
-        if (!element->is_marked())
-            dead_elements.append(element);
-    }
-    for (auto* element : dead_elements)
-        element->finalize_animations_slow();
 }
 
 // NB: The element's own destructor has run by now, so the lists no longer have an element to forget.
@@ -88,41 +33,31 @@ Animatable::~Animatable()
         RustFFI::animations_element_animations_destroy(animations, nullptr);
 }
 
-void Animatable::finalize_animations_slow()
+void Animatable::finalize_animations()
 {
-    auto* element = &static_cast<DOM::Element&>(*this);
-    auto& registry = animated_elements_registry();
-    if (auto it = registry.elements_by_heap.find(&element->heap()); it != registry.elements_by_heap.end())
-        it->value.remove(element);
     if (auto* animations = exchange(m_animations, nullptr))
-        RustFFI::animations_element_animations_destroy(animations, element);
+        RustFFI::animations_element_animations_destroy(animations, &static_cast<DOM::Element&>(*this));
+}
+
+extern "C" {
+
+// Declared in Rust/src/animations/element_animations.rs.
+RustFFI::ElementAnimations* web_dom_element_ensure_animations(DOM::Node*);
+}
+
+RustFFI::ElementAnimations* web_dom_element_ensure_animations(DOM::Node* element)
+{
+    return &as<DOM::Element>(*element).ensure_animations();
 }
 
 RustFFI::ElementAnimations& Animatable::ensure_animations()
 {
     if (!m_animations) {
+        // NB: From here on, the element dirties itself whenever it is traced, see trace_cxx_members() in libweb_rust.
+        GC::remember(&m_animations);
         m_animations = RustFFI::animations_element_animations_create();
-        auto* element = &static_cast<DOM::Element&>(*this);
-        GC::mark_cell_needs_finalization(element);
-        auto& registry = animated_elements_registry();
-        auto& heap = element->heap();
-        auto it = registry.elements_by_heap.find(&heap);
-        if (it == registry.elements_by_heap.end()) {
-            registry.elements_by_heap.set(&heap, {});
-            heap.register_sweep_callback([registration = HeapRegistration { heap }] {
-                Animatable::finalize_dead_animated_elements(*registration.heap);
-            });
-            it = registry.elements_by_heap.find(&heap);
-        }
-        it->value.set(element);
     }
     return *m_animations;
-}
-
-void Animatable::forget_published_effect_descriptions()
-{
-    if (m_animations)
-        RustFFI::animations_element_animations_forget_published_effect_descriptions(m_animations);
 }
 
 ElementAnimationList Animatable::associated_animations_in_composite_order()
@@ -137,26 +72,15 @@ ElementAnimationList Animatable::associated_animations_unordered() const
     return { m_animations, RustFFI::ElementAnimationListKind::Associated, RustFFI::AnimationOwnerSlot { 0 } };
 }
 
-void Animatable::invalidate_associated_animation_composite_order()
-{
-    if (m_animations)
-        RustFFI::animations_element_animations_invalidate_composite_order(m_animations);
-}
-
 bool Animatable::has_associated_animations() const
 {
     return !associated_animations_unordered().is_empty();
 }
 
-size_t Animatable::animation_record_memory_size(bool (*first_counted)(void*, RustFFI::KeyframeSet const*), void* context) const
-{
-    return m_animations ? RustFFI::animations_element_animations_record_memory_size(m_animations, first_counted, context) : 0;
-}
-
 void Animatable::associate_with_animation(AnimationRef const& animation)
 {
     auto& element = static_cast<DOM::Element&>(*this);
-    if (!RustFFI::animations_element_animations_associate(&ensure_animations(), &element.document().document_animations(), &animation.record(), element.document().is_in_style_stabilization_epoch()))
+    if (!RustFFI::animations_element_animations_associate(&ensure_animations(), &element.document().document_animations(), &animation.record(), CSS::StyleEngineFFI::style_engine_is_in_style_stabilization_epoch(&element.document())))
         return;
     // The style engine computes no record for an element whose animations compose its style.
     CSS::StyleEngineFFI::style_engine_record_element_facts(&element, CSS::StyleEngineFFI::ELEMENT_FACTS_ALL);
@@ -178,7 +102,7 @@ void Animatable::disassociate_with_animation(AnimationRef const& animation, Opti
 void Animatable::on_document_changed(DOM::Document& old_document, DOM::Document& new_document)
 {
     if (m_animations)
-        RustFFI::animations_element_animations_move_to_document(m_animations, &old_document.document_animations(), &new_document.document_animations(), new_document.is_in_style_stabilization_epoch());
+        RustFFI::animations_element_animations_move_to_document(m_animations, &old_document.document_animations(), &new_document.document_animations(), CSS::StyleEngineFFI::style_engine_is_in_style_stabilization_epoch(&new_document));
 }
 
 // The computation of an element's animation definitions matches them against the animations the element already has,
@@ -201,7 +125,7 @@ void Animatable::cancel_css_animations_and_transitions()
 
     GC::RootVector<AnimationRef> animations;
     RustFFI::animations_element_animations_cancel_css_animations_and_transitions(
-        m_animations, style_engine_host_of(*this), style_node_of(*this), keep_animation_alive_in, in_execution_context_of_animation, &animations, web_animation_perform_host_effect);
+        m_animations, style_engine_host_of(*this), style_node_of(*this), web_animation_keep_alive_in, web_animation_in_execution_context, &animations, web_animation_perform_host_effect);
 }
 
 void Animatable::cancel_css_animations_and_transitions_of(CSS::PseudoElement pseudo_element)
@@ -212,7 +136,7 @@ void Animatable::cancel_css_animations_and_transitions_of(CSS::PseudoElement pse
 
     GC::RootVector<AnimationRef> animations;
     RustFFI::animations_element_animations_cancel_css_animations_and_transitions_of_owner(
-        m_animations, *slot, style_engine_host_of(*this), style_node_of(*this), keep_animation_alive_in, in_execution_context_of_animation, &animations, web_animation_perform_host_effect);
+        m_animations, *slot, style_engine_host_of(*this), style_node_of(*this), web_animation_keep_alive_in, web_animation_in_execution_context, &animations, web_animation_perform_host_effect);
 }
 
 void Animatable::play_or_pause_css_animations_as_their_play_state_asks()
@@ -227,7 +151,7 @@ void Animatable::play_or_pause_css_animations_as_their_play_state_asks()
     RustFFI::animations_element_animations_play_or_pause_css_animations(
         m_animations,
         [](void* context, RustFFI::AnimationCell const* animation) {
-            keep_animation_alive_in(&static_cast<Context*>(context)->animations, animation);
+            web_animation_keep_alive_in(&static_cast<Context*>(context)->animations, animation);
         },
         [](void* context, RustFFI::AnimationCell const*, void (*run)(void*), void* run_context) {
             HTML::TemporaryExecutionContext execution_context { static_cast<Context*>(context)->element->document().relevant_settings_object() };
@@ -236,37 +160,11 @@ void Animatable::play_or_pause_css_animations_as_their_play_state_asks()
         &context, web_animation_perform_host_effect);
 }
 
-bool Animatable::has_matching_transition_property_entry(Optional<CSS::PseudoElement> pseudo_element) const
-{
-    auto const& style = static_cast<DOM::Element const&>(*this).installed_style(pseudo_element);
-    if (!style)
-        return false;
-    auto view = style.view();
-    return CSS::StyleEngineFFI::style_engine_view_has_matching_transition_entries(&view, has_existing_transitions(pseudo_element));
-}
-
-bool Animatable::has_existing_transitions(Optional<CSS::PseudoElement> pseudo_element) const
-{
-    auto slot = owner_slot(pseudo_element);
-    return m_animations && slot.has_value() && RustFFI::animations_element_animations_count(m_animations, RustFFI::ElementAnimationListKind::Transitions, *slot) != 0;
-}
-
 void Animatable::visit_edges(GC::Cell::Visitor& visitor)
 {
     if (!m_animations)
         return;
     RustFFI::animations_element_animations_for_each_host_cell(m_animations, &visitor, visit_host_cell);
-}
-
-bool Animatable::has_css_animations_or_transitions() const
-{
-    return m_animations && RustFFI::animations_element_animations_has_css_animations_or_transitions(m_animations);
-}
-
-bool Animatable::has_css_defined_animations(Optional<CSS::PseudoElement> pseudo_element) const
-{
-    auto slot = owner_slot(pseudo_element);
-    return m_animations && slot.has_value() && RustFFI::animations_element_animations_count(m_animations, RustFFI::ElementAnimationListKind::CssAnimations, *slot) != 0;
 }
 
 }

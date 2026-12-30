@@ -34,6 +34,103 @@ describe("calls forwarded to inlined functions", () => {
         expect(add.call(3, 1, 1)).toBeNaN();
     });
 
+    test("apply forwards packed values and falls back before observable reads", () => {
+        function forward(target, args) {
+            return target.apply(10, args);
+        }
+        function add(first, last) {
+            "use strict";
+            return [this, arguments.length, first, last];
+        }
+        const values = [1, 2];
+        for (let i = 0; i < iterations; ++i) {
+            values[1] = i;
+            expect(forward(add, values)).toEqual([10, 2, 1, i]);
+        }
+        expect(forward(add, [])).toEqual([10, 0, undefined, undefined]);
+        function collect(...args) {
+            return args;
+        }
+        for (const length of [16, 17]) {
+            const args = Array.from({ length }, (_, i) => i);
+            expect(forward(collect, args)).toEqual(args);
+        }
+        expect(forward(Math.max, [4, 9])).toBe(9);
+        let reads = 0;
+        const holey = [, 1];
+        Object.setPrototypeOf(holey, {
+            get 0() {
+                ++reads;
+                holey[1] = 4;
+                return 3;
+            },
+        });
+        expect(forward(add, holey)).toEqual([10, 2, 3, 4]);
+        expect(reads).toBe(1);
+        const proxy = new Proxy(values, {
+            get(target, key) {
+                if (key === "length") throw new Error("length");
+                return target[key];
+            },
+        });
+        expect(() => forward(add, proxy)).toThrowWithMessage(Error, "length");
+        add.apply = (receiver, args) => receiver + args[0];
+        expect(forward(add, values)).toBe(11);
+    });
+
+    test("forwarding an empty arguments object guards the count", () => {
+        function count() {
+            return arguments.length;
+        }
+        function forward() {
+            return count.apply(null, arguments);
+        }
+        for (let i = 0; i < iterations; ++i) expect(forward()).toBe(0);
+        expect(forward(1, 2)).toBe(2);
+        expect(forward()).toBe(0);
+    });
+
+    test("Function.prototype.apply with a fresh array literal", () => {
+        const receiver = { base: 7 };
+        const target = {
+            sum(a, b) {
+                return this.base + a + b + arguments.length;
+            },
+        };
+        function forward(i) {
+            return target.sum.apply(receiver, [i++, i]);
+        }
+        for (let i = 0; i < iterations; ++i) expect(forward(i)).toBe(2 * i + 10);
+        target.sum = (a, b) => a * b;
+        expect(forward(5)).toBe(30);
+        target.sum.apply = (object, array) => [object.base, array];
+        expect(forward(5)).toEqual([7, [5, 6]]);
+    });
+
+    test("apply reads the array after a store or an accessor definition", () => {
+        function subtract(a, b) {
+            return a - b;
+        }
+        function forward(i, update) {
+            const values = [i, 1];
+            update(values);
+            return subtract.apply(null, values);
+        }
+        function store(values) {
+            values[1] = 3;
+        }
+        for (let i = 0; i < iterations; ++i) expect(forward(i, store)).toBe(i - 3);
+        expect(() =>
+            forward(5, values => {
+                Object.defineProperty(values, 0, {
+                    get() {
+                        throw new Error("argument");
+                    },
+                });
+            })
+        ).toThrowWithMessage(Error, "argument");
+    });
+
     test("Function.prototype.apply with the caller's arguments", () => {
         const target = {
             base: 1,
@@ -220,4 +317,77 @@ test("stack overflow unwinds bound calls", () => {
     const bound = bounce.bind({});
     expect(() => bounce(bound)).toThrowWithMessage(InternalError, "Call stack size limit exceeded");
     expect(bounce(() => 42)).toBe(42);
+});
+
+test("dynamic calls of bound native and bound bound functions", () => {
+    const invoke = new Function("f", "a", "b", "const result = f(a, b); return result;");
+    const strict = new Function("a", "b", '"use strict"; return [this, a, b];');
+    const receiver = { x: 1 };
+    const cases = [
+        [strict.bind(receiver).bind({}), [2, 3], [receiver, 2, 3]],
+        [strict.bind(5).bind(6).bind(7), [2, 3], [5, 2, 3]],
+        [strict.bind(receiver).bind({}, 1), [2, 3], [receiver, 1, 2]],
+        [strict.bind(receiver, 1).bind({}), [2, 3], [receiver, 1, 2]],
+        [Object.prototype.hasOwnProperty.bind(receiver), ["x"], true],
+        [Object.prototype.hasOwnProperty.bind(receiver).bind({}), ["x"], true],
+        [RegExp.prototype.test.bind(/^b+$/), ["bbb"], true],
+        [RegExp.prototype.test.bind(/^b+$/), ["abc"], false],
+        [String.prototype.concat.bind("a"), ["b", "c"], "abc"],
+        [Function.prototype.call.bind(strict), [receiver, 3], [receiver, 3, undefined]],
+        [Function.prototype.apply.bind(strict), [receiver, [3, 4]], [receiver, 3, 4]],
+        [Function.prototype.call.bind(Object.prototype.hasOwnProperty), [receiver, "x"], true],
+    ];
+    const check = () => {
+        for (const [f, args, expected] of cases) expect(invoke(f, ...args)).toEqual(expected);
+    };
+    jit.prepare(invoke);
+    for (let i = 0; i < 5; ++i) check();
+    if (!jit.isCompiled(invoke)) {
+        const isCompiled = jit.compile(invoke);
+        if (!jit.forcesDiscards) expect(isCompiled).toBe(jit.enabled);
+    }
+    check();
+
+    expect(() => invoke(RegExp.prototype.test.bind({}), "a")).toThrow(TypeError);
+    expect(() => invoke(Symbol.prototype.toString.bind(receiver).bind(Symbol()))).toThrow(TypeError);
+    // The realm is the one of the caller again after a native function threw.
+    expect(Object.getPrototypeOf(invoke(Array.prototype.slice.bind([1, 2]), 1))).toBe(Array.prototype);
+});
+
+test("calls of builtins bound to a receiver", () => {
+    const makeCaller = () => new Function("f", "a", "const result = f(a); return result;");
+    const map = new Map([["x", 1]]);
+    const cases = [
+        [RegExp.prototype.test.bind(/^b+$/), "bbb", true],
+        [Array.prototype.slice.bind([1, 2, 3]), 1, [2, 3]],
+        [Map.prototype.has.bind(map), "x", true],
+        [String.prototype.indexOf.bind("hello"), "l", 2],
+        [String.prototype.trim.bind(" a "), undefined, "a"],
+        // Receivers of other kinds than the builtin has a short path for.
+        [String.prototype.trim.bind(5), undefined, "5"],
+        [Array.prototype.slice.bind({ length: 2, 1: "b" }), 1, ["b"]],
+        // Bound arguments come before those of the call.
+        [Array.prototype.slice.bind([1, 2, 3], 1), 2, [2]],
+        [String.prototype.indexOf.bind("hello", "l"), 3, 3],
+    ];
+    for (const [f, argument, expected] of cases) {
+        const invoke = makeCaller();
+        jit.prepare(invoke);
+        for (let i = 0; i < 5; ++i) expect(invoke(f, argument)).toEqual(expected);
+        const isCompiled = jit.compile(invoke);
+        if (!jit.forcesDiscards) expect(isCompiled).toBe(jit.enabled);
+        gc();
+        expect(invoke(f, argument)).toEqual(expected);
+        // The same builtin with another receiver, and another function.
+        expect(invoke(RegExp.prototype.test.bind(/^c+$/), "ccc")).toBeTrue();
+        expect(invoke(x => x, 7)).toBe(7);
+        expect(invoke(f, argument)).toEqual(expected);
+    }
+
+    const invoke = makeCaller();
+    const trimsNull = String.prototype.trim.bind(null);
+    jit.prepare(invoke);
+    for (let i = 0; i < 5; ++i) expect(() => invoke(trimsNull)).toThrow(TypeError);
+    jit.compile(invoke);
+    expect(() => invoke(trimsNull)).toThrow(TypeError);
 });

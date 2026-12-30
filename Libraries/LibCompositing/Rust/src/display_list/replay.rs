@@ -5,14 +5,19 @@
  */
 
 use crate::display_list::builder::{
-    bounding_rect_computed_from_payload, for_each_command, inline_clips_of, inline_transform_of, read_command,
+    HEADER_SIZE, bounding_rect_computed_from_payload, for_each_command, inline_clips_of, inline_transform_of,
+    read_command,
 };
 use crate::display_list::commands::{
-    ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
-    DisplayListPaintStyleType, DrawCompositedContext, DrawGlyphRun, DrawIsolatedGroup, DrawRepeatedTile,
-    EffectNodeIndex, FillPath, FillRect, FillRectWithRoundedCorners, InlineClipKind, LayerColorFilter,
-    OptionalFloatRect, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer,
-    SpatialNodeIndex, StrokePath, command_types_played_as_recorded,
+    Blend, CanvasId, ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
+    DisplayListDataSpan, DisplayListGlyph, DisplayListGradientColorStops, DisplayListGradientSpreadMethod, DrawCanvas,
+    DrawCompositedContext, DrawEllipse, DrawGlyphRun, DrawIsolatedGroup, DrawLine, DrawRect,
+    DrawRepeatedDecodedImageFrame, DrawRepeatedTile, DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame,
+    DrawVideoFrame, EffectNodeIndex, FillPath, FillRect, FillRectWithRoundedCorners, FillRoundedRectRing,
+    ImageFrameResourceId, InlineClipKind, LayerColorFilter, OptionalFloatRect, PaintCaret, PaintConicGradient,
+    PaintInnerBoxShadow, PaintLinearGradient, PaintOuterBoxShadow, PaintPathBoxShadow, PaintRadialGradient,
+    PaintScrollBar, PaintTextShadow, PaintVectorImage, PathGradient, PathPaint, PathPaintStyle, Repeat, ReplayClip,
+    ReplayLayer, SpatialNodeIndex, StrokePath, TextShadowLayer, VideoSinkHandle,
 };
 use crate::display_list::depth_sorted_plan::{
     DepthSortedReplayPlan, DepthSortedReplayStep, build_depth_sorted_replay_plan,
@@ -27,36 +32,142 @@ use crate::display_list::placement::{
 };
 use crate::display_list::raster_caches::{RasterCaches, byte_size_of_raster};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
+use crate::force_dark::ImageVerdict;
 use crate::host::{
-    CanvasAtStart, CompositedContextDraw, RasterDraw, ResolvedFillRect, ResolvedFillRectWithRoundedCorners,
-    ResolvedStrokeRect, SurfaceDraw,
+    CanvasAtStart, GlyphRunDraw, Gradient, GradientKind, ImageDraw, ImageFrameSource, ImagePattern, RasterDraw,
+    RoundedRect, Stroke, SurfaceDraw,
 };
 use crate::visual_context::queries::TreeCullingScratch;
 use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
 use crate::visual_context::{
     ClipNodeData, ContextRef, EffectNodeData, EntriesWorkedOutAsRead, RasterRoot, RectMapping, SpatialNodeTransforms,
-    VisualContextTree, WorldTransformsWorkedOutAsRead, device_offset_for_index,
+    VisualContextTree, WorldTransforms, WorldTransformsWorkedOutAsRead, device_offset_for_index,
     matrix_translates_by_whole_device_pixels, resolve_leaf_to_context_matrices,
 };
+use ak::Span;
+use ak::math;
 use libgfx_rust::filter::Filter;
+use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect,
-    FloatVector3, GlyphRunOrientation, IntPoint, IntRect, IntSize, MaskKind, WindingRule, affine_to_matrix,
-    enclosed_int_rect, enclosing_int_rect,
+    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, CornerRadii, CornerRadius, FloatMatrix4x4,
+    FloatPoint, FloatRect, FloatSize, FloatVector3, GlyphRunOrientation, GradientInterpolationMethod, IntPoint,
+    IntRect, IntSize, InterpolationColorSpace, LineStyle, MaskKind, ScalingMode, ShouldAntiAlias, WindingRule,
+    affine_to_matrix, enclosed_int_rect, enclosing_int_rect, translated_then_multiplied,
 };
+use std::any::Any;
 use std::cell::{OnceCell, RefCell};
+use std::ffi::c_void;
 use std::hash::Hasher;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Paints what a raster holds through the painter of the raster, from the canvas that the raster starts with.
 pub type PaintRaster<'a, Painter> = &'a mut dyn FnMut(&mut Painter, CanvasAtStart);
+pub type UseImage<'a, Painter> = &'a mut dyn FnMut(&mut Painter, &<Painter as ReplayPainter>::Image);
+
+pub enum Shape<'a> {
+    EverythingInsideClip,
+    Rect(FloatRect),
+    Path {
+        bytes: &'a [u8],
+        winding_rule: WindingRule,
+    },
+    Line {
+        from: FloatPoint,
+        to: FloatPoint,
+    },
+    Ellipse(FloatRect),
+    RoundedRect(RoundedRect),
+    /// The outer rounded rect without the inner one, whose rect lies within the outer one's.
+    RoundedRectRing {
+        outer: RoundedRect,
+        inner: RoundedRect,
+    },
+    /// The path grown by `spread` (shrunk where it is negative) by the outline of a miter-joined stroke, or, with
+    /// `cut_out_of`, what is left of that rect without it.
+    SpreadPath {
+        bytes: &'a [u8],
+        spread: f32,
+        cut_out_of: Option<FloatRect>,
+    },
+}
+
+pub enum PaintSource<'a, Raster> {
+    Color(Color),
+    Gradient(Gradient<'a>),
+    ImageFramePattern(ImageFrameResourceId, ImagePattern),
+    RasterPattern(&'a Raster, ImagePattern),
+}
+
+/// A frame of a video, which only the painter looks into, and which lives for as long as a source shares it.
+pub type OpaqueVideoFrame = Arc<dyn Any + Send + Sync>;
+
+/// A surface of a canvas, which only the painter looks into, and which lives for as long as a source shares it.
+pub type OpaqueSurface = Rc<dyn Any>;
+
+pub enum ImageSource {
+    ImageFrame(ImageFrameSource),
+    /// The surface that holds the content of the canvas.
+    Canvas(OpaqueSurface),
+    /// The painter keeps the image it makes of the frame for as long as the frame is the one drawn last of the sink.
+    VideoFrame {
+        sink_handle: VideoSinkHandle,
+        frame: OpaqueVideoFrame,
+    },
+    /// A surface that holds the frame of another context.
+    Surface(*mut c_void),
+}
+
+pub struct Paint<'a, Raster> {
+    pub source: PaintSource<'a, Raster>,
+    pub opacity: f32,
+    pub blend: Blend,
+    pub anti_aliased: bool,
+    /// The sigma of a Gaussian blur of what is drawn, in the coordinates of the shape. 0 for none.
+    pub blur_sigma: f32,
+    /// Whether the sigma is in pixels of the canvas instead, whatever the matrix.
+    pub blur_ignores_matrix: bool,
+    pub color_glyphs_as_silhouettes: bool,
+    /// The serialized filter that what is drawn goes through before it is composited, or none where it is empty.
+    pub filter_bytes: &'a [u8],
+}
+
+impl<Raster> Clone for PaintSource<'_, Raster> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<Raster> Copy for PaintSource<'_, Raster> {}
+
+impl<Raster> Clone for Paint<'_, Raster> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<Raster> Copy for Paint<'_, Raster> {}
+
+impl<'a, Raster> Paint<'a, Raster> {
+    pub fn new(source: PaintSource<'a, Raster>) -> Self {
+        Self {
+            source,
+            opacity: 1.0,
+            blend: Blend::NORMAL,
+            anti_aliased: true,
+            blur_sigma: 0.0,
+            blur_ignores_matrix: false,
+            color_glyphs_as_silhouettes: false,
+            filter_bytes: &[],
+        }
+    }
+}
 
 /// The raster primitives a replay draws through. Everything a painter is handed is resolved for the frame: it never
 /// sees the visual context tree, the scroll offsets or the scrollbars of the frame. The replay asks it nothing of its
 /// canvas, see `ReplayCanvas`.
 pub trait ReplayPainter {
     type Raster;
+    type Image;
 
     fn set_matrix(&mut self, matrix: &FloatMatrix4x4);
     fn push_clip(&mut self, clip: &ReplayClip);
@@ -65,14 +176,15 @@ pub trait ReplayPainter {
     fn pop(&mut self);
     fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]);
     fn push_transform(&mut self, transform: &AffineTransform);
-    fn push_clip_path_bytes(&mut self, path_bytes: &[u8], winding_rule: WindingRule, mode: ClipMode);
-    /// Plays one command as it was recorded. `payload` starts with the command struct, whose spans point into it.
-    fn play_command(&mut self, command_type: DisplayListCommandType, payload: &[u8]);
-    fn draw_glyph_run(&mut self, payload: &[u8], lcd_antialiased: bool);
-    fn fill_rect(&mut self, fill: &ResolvedFillRect);
-    fn fill_rect_with_rounded_corners(&mut self, fill: &ResolvedFillRectWithRoundedCorners);
-    fn stroke_rect(&mut self, stroke: &ResolvedStrokeRect);
-    fn draw_composited_context(&mut self, draw: &CompositedContextDraw);
+    /// Saves the matrix and the clip, which the next `pop` brings back.
+    fn push(&mut self);
+    fn clip_path_bytes(&mut self, path_bytes: &[u8], winding_rule: WindingRule, mode: ClipMode);
+    fn draw_glyph_run(&mut self, draw: &GlyphRunDraw<'_>, paint: &Paint<'_, Self::Raster>);
+    /// The bounds of the glyphs as they are drawn, in the coordinates of the matrix.
+    fn bounds_of_glyph_run(&mut self, draw: &GlyphRunDraw<'_>) -> FloatRect;
+    /// Finds an image once, for all the draws that `use_image` makes of it. Without an image, it is not called.
+    fn with_image(&mut self, source: &ImageSource, use_image: UseImage<'_, Self>);
+    fn draw_image(&mut self, image: &Self::Image, draw: &ImageDraw<'_>);
     fn paints_on_gpu(&self) -> bool;
     fn make_raster(
         &mut self,
@@ -81,12 +193,15 @@ pub trait ReplayPainter {
         paint: PaintRaster<'_, Self>,
     ) -> Option<Self::Raster>;
     fn draw_raster(&mut self, raster: &Self::Raster, draw: &RasterDraw);
-    fn play_command_with_raster(
+    /// Paints an image frame on the CPU, whose pixels can be read.
+    fn paint_image_frame(
         &mut self,
-        command_type: DisplayListCommandType,
-        payload: &[u8],
-        raster: Option<&Self::Raster>,
-    );
+        size: IntSize,
+        start: CanvasAtStart,
+        paint: PaintRaster<'_, Self>,
+    ) -> Option<ImageFrameHandle>;
+    fn fill(&mut self, shape: &Shape<'_>, paint: &Paint<'_, Self::Raster>);
+    fn stroke(&mut self, shape: &Shape<'_>, stroke: &Stroke<'_>, paint: &Paint<'_, Self::Raster>);
     /// Draws pixels of a surface of the compositor under the canvas's matrix and clip.
     fn draw_surface(&mut self, draw: &SurfaceDraw);
 
@@ -109,6 +224,7 @@ struct CanvasLevel {
     /// Pixels of the canvas outside of which the clips leave nothing, or None where nothing bounds them. They can hold
     /// more than the clips leave, never less.
     clip_bounds: Option<FloatRect>,
+    path_clip: Option<(ClipNodeIndex, SpatialNodeIndex)>,
     draws_onto_lcd_text_target: bool,
 }
 
@@ -128,6 +244,7 @@ pub struct ReplayCanvas<'p, Painter: ReplayPainter + ?Sized> {
     rasters: &'p mut RasterCaches<Painter::Raster>,
     level: CanvasLevel,
     saved: Vec<CanvasLevel>,
+    shown_rect: IntRect,
     opaque_text_background: IntRect,
 }
 
@@ -140,9 +257,11 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
                 matrix: start.matrix,
                 draw_space: None,
                 clip_bounds: Some(start.clip_bounds.to_float()),
+                path_clip: None,
                 draws_onto_lcd_text_target: start.allows_lcd_text,
             },
             saved: Vec::new(),
+            shown_rect: start.shown_rect,
             opaque_text_background: IntRect::default(),
         }
     }
@@ -263,11 +382,15 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
         if mode == ClipMode::Intersect {
             self.clip_to(bounds);
         }
-        self.painter.push_clip_path_bytes(path_bytes, winding_rule, mode);
+        self.painter.push();
+        self.painter.clip_path_bytes(path_bytes, winding_rule, mode);
     }
 
     pub fn push_layer(&mut self, layer: &ReplayLayer) {
         self.save();
+        if layer.filter_bytes_size != 0 {
+            self.level.path_clip = None;
+        }
         // SAFETY: The replay hands a painter filter bytes that outlive the call.
         self.grow_by_reach_of(unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) });
         let draws_content_onto_canvas_below = layer_draws_its_content_onto_the_canvas_below(layer);
@@ -293,19 +416,26 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
         self.painter.pop();
     }
 
-    fn fill_rect_remembering_opaque_text_background(&mut self, fill: &ResolvedFillRect) {
-        self.painter.fill_rect(fill);
-        if fill.color.alpha() == 255
-            && fill.opacity >= 1.0
-            && fill.corner_radius == 0.0
-            && fill.compositing_and_blending_operator == CompositingAndBlendingOperator::Normal
+    fn fill_rect_remembering_opaque_text_background(
+        &mut self,
+        rect: IntRect,
+        color: Color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator,
+    ) {
+        let paint = Paint {
+            blend: Blend::with_destination(compositing_and_blending_operator),
+            ..color_paint(color, 1.0, ShouldAntiAlias::Yes)
+        };
+        self.painter.fill(&Shape::Rect(rect.to_float()), &paint);
+        if color.alpha() == 255
+            && compositing_and_blending_operator == CompositingAndBlendingOperator::Normal
             && self.saved.is_empty()
             && self.level.draws_onto_lcd_text_target
             && let Some(translation) = translation_if_only_translates(&self.level.matrix.flattened())
         {
             // This fill passed through only the compositor's damage clip, which also clips the text. Store the fill's
             // bounds independent of that clip so partial repaints use the same edging.
-            let whole_pixels = enclosed_int_rect(fill.rect.translated(translation.x, translation.y));
+            let whole_pixels = enclosed_int_rect(rect.to_float().translated(translation.x, translation.y));
             if self.opaque_text_background.is_empty() || whole_pixels.contains_rect(self.opaque_text_background) {
                 self.opaque_text_background = whole_pixels;
             }
@@ -315,7 +445,7 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
     fn draws_glyph_run_with_lcd_antialiasing(&self, run: &DrawGlyphRun) -> bool {
         if self.opaque_text_background.is_empty()
             || run.stroke_width != 0.0
-            || run.orientation != GlyphRunOrientation::Horizontal
+            || !matches!(run.orientation, GlyphRunOrientation::Horizontal)
             || !self.level.draws_onto_lcd_text_target
         {
             return false;
@@ -326,31 +456,42 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
                 .to_float()
                 .inflated(4.0, 4.0)
                 .translated(translation.x, translation.y);
-            self.opaque_text_background
-                .to_float()
-                .contains_rect(glyphs_and_two_pixels_around)
+            // The bounds of the glyphs have room for the largest glyph of the font, so those of text near an edge of the
+            // page often reach over it, where no pixel is seen. The clip does not matter here, so that partial repaints
+            // use the same edging.
+            let shown_part = glyphs_and_two_pixels_around.intersected(self.shown_rect.to_float());
+            self.opaque_text_background.to_float().contains_rect(shown_part)
         })
     }
 
+    fn bounds_with_plane_clip(&self, vertices: &[FloatVector3]) -> Option<FloatRect> {
+        let Some(first) = vertices.first() else {
+            return self.level.clip_bounds;
+        };
+        let (left, top, right, bottom) = vertices.iter().fold(
+            (first.x, first.y, first.x, first.y),
+            |(left, top, right, bottom), vertex| {
+                (
+                    left.min(vertex.x),
+                    top.min(vertex.y),
+                    right.max(vertex.x),
+                    bottom.max(vertex.y),
+                )
+            },
+        );
+        let bounds = FloatRect::new(left, top, right - left, bottom - top);
+        if !is_finite_rect(bounds) {
+            return self.level.clip_bounds;
+        }
+        Some(self.level.clip_bounds.map_or(bounds, |clip| clip.intersected(bounds)))
+    }
+
     /// The vertices are in pixels of the canvas, which the matrix leaves as they are until the clip is popped.
-    fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]) {
+    fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3], clip_bounds: Option<FloatRect>) {
         self.save();
         self.level.matrix = FloatMatrix4x4::identity();
         self.level.draw_space = None;
-        if let Some(first) = vertices.first() {
-            let (left, top, right, bottom) = vertices.iter().fold(
-                (first.x, first.y, first.x, first.y),
-                |(left, top, right, bottom), vertex| {
-                    (
-                        left.min(vertex.x),
-                        top.min(vertex.y),
-                        right.max(vertex.x),
-                        bottom.max(vertex.y),
-                    )
-                },
-            );
-            self.clip_to(FloatRect::new(left, top, right - left, bottom - top));
-        }
+        self.level.clip_bounds = clip_bounds;
         self.painter.push_device_space_plane_clip(vertices);
     }
 
@@ -380,7 +521,7 @@ pub fn scrollbar_shown_by_frame<'a>(
     command: &PaintScrollBar,
 ) -> Option<&'a ScrollbarShownByFrame> {
     scrollbars.iter().find(|scrollbar| {
-        scrollbar.scroll_node_index == command.scroll_node_index && scrollbar.vertical == command.vertical
+        (scrollbar.scroll_node_index, scrollbar.vertical) == (command.scroll_node_index, command.vertical)
     })
 }
 
@@ -423,23 +564,30 @@ impl CompositedContexts for NoCompositedContexts {
 }
 
 /// The frame state a replay paints a display list with: where the frame presents the scroll containers and the
-/// scrollbars, the time it shows a blinking caret at, and the frames of the contexts it draws.
+/// scrollbars, the time it shows a blinking caret at, and the frames of the contexts and the videos it draws.
 #[derive(Clone, Copy)]
 pub struct ReplayFrame<'a> {
     pub scroll_offsets: &'a [FloatPoint],
     pub scrollbars: &'a [ScrollbarShownByFrame],
     pub time_ns: i64,
     pub composited_contexts: &'a dyn CompositedContexts,
+    /// Answers the frame that a video sink shows now, which is none for a sink that shows none.
+    pub current_video_frame: &'a dyn Fn(VideoSinkHandle) -> Option<OpaqueVideoFrame>,
+    /// Answers the surface that a canvas shows now, which is none for a canvas that shows nothing.
+    pub current_canvas_surface: &'a dyn Fn(CanvasId) -> Option<OpaqueSurface>,
 }
 
 impl ReplayFrame<'_> {
-    /// A frame that scrolls nothing, presents no scrollbar of its own, and draws no other context.
+    /// A frame that scrolls nothing, presents no scrollbar of its own, and draws no other context, no video and no
+    /// canvas.
     pub fn unscrolled(time_ns: i64) -> Self {
         Self {
             scroll_offsets: &[],
             scrollbars: &[],
             time_ns,
             composited_contexts: &NoCompositedContexts,
+            current_video_frame: &|_| None,
+            current_canvas_surface: &|_| None,
         }
     }
 
@@ -561,36 +709,32 @@ fn paint_scrollbar<Painter: ReplayPainter + ?Sized>(painter: &mut Painter, scrol
             .all(|edge| *edge == edge.round())
     };
     if scrollbar.track_color.alpha() != 0 {
-        painter.fill_rect(&ResolvedFillRect {
-            rect: scrollbar.gutter_rect,
-            corner_radius: 0.0,
-            color: scrollbar.track_color,
-            opacity,
-            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        let paint = Paint {
             anti_aliased: !lies_on_whole_pixels(scrollbar.gutter_rect),
-        });
+            ..color_paint(scrollbar.track_color, opacity, ShouldAntiAlias::Yes)
+        };
+        painter.fill(&Shape::Rect(scrollbar.gutter_rect), &paint);
     }
     let thumb = scrollbar.thumb_rect;
     if thumb.is_empty() {
         return;
     }
     let corner_radius = (thumb.right() - thumb.x) / 2.0;
-    painter.fill_rect(&ResolvedFillRect {
+    let thumb_shape = Shape::RoundedRect(RoundedRect {
         rect: thumb,
-        corner_radius,
-        color: scrollbar.thumb_color,
-        opacity,
-        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        corner_radii: [FloatSize {
+            width: corner_radius,
+            height: corner_radius,
+        }; 4],
+    });
+    let paint = Paint {
         // A thumb that is growing or shrinking has edges between pixels.
         anti_aliased: !lies_on_whole_pixels(thumb),
-    });
-    painter.stroke_rect(&ResolvedStrokeRect {
-        rect: scrollbar.thumb_rect,
-        corner_radius,
-        color: scrollbar.thumb_outline_color,
-        opacity,
-        line_width: 1.0,
-    });
+        ..color_paint(scrollbar.thumb_color, opacity, ShouldAntiAlias::Yes)
+    };
+    painter.fill(&thumb_shape, &paint);
+    let paint = color_paint(scrollbar.thumb_outline_color, opacity, ShouldAntiAlias::Yes);
+    painter.stroke(&thumb_shape, &plain_stroke(1.0), &paint);
 }
 
 /// The scrollbar with nothing to paint but `part`.
@@ -778,6 +922,52 @@ fn replay_vector_image_in_place<'t, Painter: ReplayPainter + ?Sized>(
     if command.apply_force_dark {
         canvas.pop();
     }
+}
+
+/// Whether force-dark inverts the image as a whole, going by a sample of its authored pixels as it does for an image
+/// frame. An image that comes out as an icon or line art is inverted as one picture, which keeps the contrast between
+/// its parts.
+fn force_dark_inverts_vector_image<'t, Painter: ReplayPainter + ?Sized>(
+    command: &PaintVectorImage,
+    records: &'t [u8],
+    context: &RecordsContext<'_, 't>,
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) -> bool {
+    let image_id = command.vector_image_id.0;
+    if let Some(inverts) = canvas.rasters.vector_images.force_dark_inverts(image_id) {
+        return inverts;
+    }
+    // The verdict samples at most about a thousand pixels, so a sample this size shows it all it would see.
+    const MAXIMUM_SAMPLE_DIMENSION: f32 = 64.0;
+    let IntSize { width, height } = command.recorded_size;
+    let scale = (MAXIMUM_SAMPLE_DIMENSION / width.max(height) as f32).min(1.0);
+    let sample_dimension = |length: i32| ((length as f32 * scale).round() as i32).max(1);
+    let sample_size = IntSize {
+        width: sample_dimension(width),
+        height: sample_dimension(height),
+    };
+    let sample = canvas.painter.paint_image_frame(
+        sample_size,
+        canvas_at_start_of_raster(sample_size, 1, IntPoint::default()),
+        &mut |painter_of_sample, start| {
+            let command = PaintVectorImage {
+                rect: FloatRect::new(0.0, 0.0, sample_size.width as f32, sample_size.height as f32),
+                apply_force_dark: false,
+                ..*command
+            };
+            // NB: The rasters of the canvas are the GPU's, which a painter on the CPU cannot draw.
+            let mut rasters = RasterCaches::default();
+            replay_vector_image_in_place(
+                &command,
+                records,
+                context,
+                &mut ReplayCanvas::new(start, painter_of_sample, &mut rasters),
+            );
+        },
+    );
+    let inverts = sample.is_some_and(|sample| ImageVerdict::of(&sample).as_image);
+    canvas.rasters.vector_images.keep_force_dark_verdict(image_id, inverts);
+    inverts
 }
 
 struct VectorImageRasterPlacement {
@@ -977,6 +1167,7 @@ fn canvas_at_start_of_raster(raster_size: IntSize, scale: i32, translation: IntP
     CanvasAtStart {
         matrix,
         clip_bounds: IntRect::new(0, 0, raster_size.width, raster_size.height),
+        shown_rect: IntRect::new(0, 0, raster_size.width, raster_size.height),
         allows_lcd_text: false,
     }
 }
@@ -991,16 +1182,13 @@ struct TileRaster {
     raster_scale: i32,
 }
 
-/// Plays a command that draws with a raster of `tile`, whose records are replayed where the replay holds no raster of
-/// the tile.
-fn play_command_with_tile<'t, Painter: ReplayPainter + ?Sized>(
-    header: &DisplayListCommandHeader,
-    payload: &'t [u8],
+/// A raster of `tile`, whose records are replayed where the replay holds no raster of the tile.
+fn raster_of_tile<'t, Painter: ReplayPainter + ?Sized>(
     tile: &TileRaster,
     tile_records: &'t [u8],
     context: &RecordsContext<'_, 't>,
     canvas: &mut ReplayCanvas<'_, Painter>,
-) {
+) -> Option<Rc<Painter::Raster>> {
     let raster_size = IntSize {
         width: tile.size.width * tile.raster_scale,
         height: tile.size.height * tile.raster_scale,
@@ -1008,7 +1196,7 @@ fn play_command_with_tile<'t, Painter: ReplayPainter + ?Sized>(
     let cached_raster = tile
         .cache_key
         .and_then(|key| canvas.rasters.repeated_tiles.raster(key, raster_size));
-    let raster = cached_raster.or_else(|| {
+    cached_raster.or_else(|| {
         let tile_frame = context.frame.without_scroll_offsets();
         let tile_context = RecordsContext {
             tree: context.tree,
@@ -1031,41 +1219,353 @@ fn play_command_with_tile<'t, Painter: ReplayPainter + ?Sized>(
             rasters.repeated_tiles.keep(key, raster_size, raster.clone());
         }
         Some(raster)
-    });
-    canvas
-        .painter
-        .play_command_with_raster(header.command_type, payload, raster.as_deref());
+    })
 }
 
-/// Plays a command that fills or strokes a path, with a raster of the tile of its pattern where it paints with one.
-fn play_path_command<'t, Painter: ReplayPainter + ?Sized>(
-    paint_kind: PathPaintKind,
-    paint_style: &crate::display_list::commands::DisplayListPaintStyle,
-    header: &DisplayListCommandHeader,
+fn color_paint<'a, Raster>(color: Color, opacity: f32, should_anti_alias: ShouldAntiAlias) -> Paint<'a, Raster> {
+    Paint {
+        opacity,
+        anti_aliased: should_anti_alias == ShouldAntiAlias::Yes,
+        ..Paint::new(PaintSource::Color(color))
+    }
+}
+
+fn rounded_rect(rect: IntRect, corner_radii: CornerRadii) -> RoundedRect {
+    let radius = |corner: CornerRadius| FloatSize {
+        width: corner.horizontal_radius as f32,
+        height: corner.vertical_radius as f32,
+    };
+    let CornerRadii {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    } = corner_radii;
+    RoundedRect {
+        rect: rect.to_float(),
+        corner_radii: [top_left, top_right, bottom_right, bottom_left].map(radius),
+    }
+}
+
+fn fill_rounded_rect_ring<Painter: ReplayPainter + ?Sized>(
+    canvas: &mut ReplayCanvas<'_, Painter>,
+    tree: &VisualContextTree,
+    command: &FillRoundedRectRing,
+) {
+    let rect = command.rect;
+    let top = command.top_width.max(0).min(rect.height);
+    let bottom = command.bottom_width.max(0).min(rect.height - top);
+    let left = command.left_width.max(0).min(rect.width);
+    let right = command.right_width.max(0).min(rect.width - left);
+    let inner = IntRect::new(
+        rect.x + left,
+        rect.y + top,
+        rect.width - left - right,
+        rect.height - top - bottom,
+    );
+    let paint = color_paint(command.color, 1.0, ShouldAntiAlias::Yes);
+    let radii = command.corner_radii;
+    // Without curved corners the ring is four bands, which draw as plain rects. Their shared edges only stay invisible
+    // while they land on whole device pixels, so under any other matrix the ring is drawn as one shape, whose coverage
+    // is resolved once for the whole ring.
+    if !radii.has_any_radius() && matrix_translates_by_whole_device_pixels(&canvas.matrix().flattened()) {
+        let bands = [
+            IntRect::new(rect.x, rect.y, rect.width, top),
+            IntRect::new(rect.x, inner.bottom(), rect.width, bottom),
+            IntRect::new(rect.x, inner.y, left, inner.height),
+            IntRect::new(inner.right(), inner.y, right, inner.height),
+        ];
+        for band in bands.into_iter().filter(|band| !band.is_empty()) {
+            canvas.painter.fill(&Shape::Rect(band.to_float()), &paint);
+        }
+        return;
+    }
+    if inner.is_empty() {
+        canvas
+            .painter
+            .fill(&Shape::RoundedRect(rounded_rect(rect, radii)), &paint);
+        return;
+    }
+    // An inner corner keeps its curve only while both radii stay positive after the adjacent edges are taken off, as a
+    // corner with one zero radius is square.
+    let inner_corner = |corner: CornerRadius, horizontal_edge_width: i32, vertical_edge_width: i32| CornerRadius {
+        horizontal_radius: (corner.horizontal_radius - horizontal_edge_width).max(0),
+        vertical_radius: (corner.vertical_radius - vertical_edge_width).max(0),
+    };
+    let inner_radii = CornerRadii {
+        top_left: inner_corner(radii.top_left, left, top),
+        top_right: inner_corner(radii.top_right, right, top),
+        bottom_right: inner_corner(radii.bottom_right, right, bottom),
+        bottom_left: inner_corner(radii.bottom_left, left, bottom),
+    };
+    let inner = rounded_rect(inner, inner_radii);
+    if let Some((clip, space)) = canvas.level.path_clip
+        && canvas.draw_space() == Some(space)
+        && let ClipNodeData::Path(path) = &tree.clip_nodes[clip.0 as usize].data
+        && path.path.matches_rounded_rect(inner.rect, inner.corner_radii)
+    {
+        return;
+    }
+    let ring = Shape::RoundedRectRing {
+        outer: rounded_rect(rect, radii),
+        inner,
+    };
+    canvas.painter.fill(&ring, &paint);
+}
+
+fn shadow_paint<'a, Raster>(color: Color, blur_radius: f32) -> Paint<'a, Raster> {
+    Paint {
+        blur_sigma: blur_radius / 2.0,
+        ..color_paint(color, 1.0, ShouldAntiAlias::Yes)
+    }
+}
+
+/// An outer shadow is drawn outside the shape and an inner one inside it, offset within that clip.
+fn paint_path_box_shadow<Painter: ReplayPainter + ?Sized>(
+    canvas: &mut ReplayCanvas<'_, Painter>,
+    command: &PaintPathBoxShadow,
+    payload: &[u8],
+) {
+    let shape = span_bytes(payload, command.shape_path_data);
+    let bounds = command.shape_path_bounding_rect;
+    let clip_mode = if command.inner {
+        ClipMode::Intersect
+    } else {
+        ClipMode::Difference
+    };
+    canvas.push_clip_path_bytes(shape, WindingRule::Nonzero, clip_mode, bounds);
+    let offset = command.offset;
+    canvas.push_transform(&AffineTransform::identity().translated(offset.x, offset.y));
+    // The spread distance grows the shape of an outer shadow, and shrinks the shape whose outside casts an inner one.
+    let spread_shape = span_bytes(payload, command.spread_shadow_shape_path_data);
+    let (bytes, spread) = match (spread_shape.is_empty(), command.inner) {
+        (false, _) => (spread_shape, 0.0),
+        (true, false) => (shape, command.spread_distance),
+        (true, true) => (shape, -command.spread_distance),
+    };
+    // Everything outside the shape casts an inner shadow, so it is a rect reaching past the blur with the shape cut out.
+    let margin = command.spread_distance.abs() + offset.x.abs() + offset.y.abs() + command.blur_radius * 2.0 + 1.0;
+    let cut_out_of = command.inner.then(|| {
+        bounds
+            .inflated(margin * 2.0, margin * 2.0)
+            .translated(-offset.x, -offset.y)
+    });
+    let shadow = Shape::SpreadPath {
+        bytes,
+        spread,
+        cut_out_of,
+    };
+    let paint = shadow_paint(command.color, command.blur_radius);
+    canvas.painter.fill(&shadow, &paint);
+    canvas.pop();
+    canvas.pop();
+}
+
+fn draw_glyph_run_along_orientation<Painter: ReplayPainter + ?Sized>(
+    canvas: &mut ReplayCanvas<'_, Painter>,
+    draw: &GlyphRunDraw<'_>,
+    paint: &Paint<'_, Painter::Raster>,
+    rect: IntRect,
+    orientation: GlyphRunOrientation,
+) {
+    // The turn sets a run laid out as horizontal text, from the top-left corner of rect, along a vertical line. Turned
+    // counterclockwise, the run starts at the bottom-left corner and runs upwards, with the tops of its glyphs facing
+    // left.
+    let rect = rect.to_float();
+    let (degrees, shift) = match orientation {
+        GlyphRunOrientation::Horizontal => return canvas.painter.draw_glyph_run(draw, paint),
+        GlyphRunOrientation::VerticalCounterclockwise => (-90.0, FloatPoint { x: 0.0, y: rect.height }),
+        GlyphRunOrientation::Vertical => (90.0, FloatPoint { x: rect.width, y: 0.0 }),
+    };
+    canvas.push_transform(&translated_then_multiplied(
+        shift,
+        rotation_about(rect.top_left(), degrees),
+    ));
+    canvas.painter.draw_glyph_run(draw, paint);
+    canvas.pop();
+}
+
+fn plain_stroke<'a>(thickness: f32) -> Stroke<'a> {
+    Stroke {
+        thickness,
+        miter_limit: 4.0,
+        ..Default::default()
+    }
+}
+
+fn draw_line<Painter: ReplayPainter + ?Sized>(painter: &mut Painter, command: &DrawLine) {
+    let to_float = |point: IntPoint| FloatPoint {
+        x: point.x as f32,
+        y: point.y as f32,
+    };
+    let (mut from, mut to) = (to_float(command.from), to_float(command.to));
+    let distance = from.distance_from(to);
+    let direction = if distance == 0.0 {
+        FloatPoint::default()
+    } else {
+        FloatPoint {
+            x: (to.x - from.x) / distance,
+            y: (to.y - from.y) / distance,
+        }
+    };
+    let thickness = command.thickness as f32;
+    let (cap_style, intervals) = match command.style {
+        LineStyle::Solid => (CapStyle::Butt, None),
+        LineStyle::Dotted => {
+            let interval = distance / (distance / (thickness * 2.0)).floor();
+            // A dot at the very end of the line is only drawn once the line reaches a little past it.
+            to = to + direction.scaled(interval / 2.0);
+            (CapStyle::Round, Some([0.0, interval]))
+        }
+        LineStyle::Dashed => {
+            let length = distance + thickness;
+            let interval = length / ((length / thickness / 4.0).floor() * 2.0 + 1.0);
+            from = from - direction.scaled(thickness / 2.0);
+            to = to + direction.scaled(thickness / 2.0);
+            (CapStyle::Butt, Some([interval, interval]))
+        }
+    };
+    let stroke = Stroke {
+        cap_style,
+        dash_array: Span::new(intervals.as_ref().map_or(&[], |intervals| intervals.as_slice())),
+        ..plain_stroke(thickness)
+    };
+    let paint = color_paint(command.color, 1.0, ShouldAntiAlias::Yes);
+    painter.stroke(&Shape::Line { from, to }, &stroke, &paint);
+}
+
+fn fill_or_stroke<Painter: ReplayPainter + ?Sized>(
+    painter: &mut Painter,
+    shape: &Shape<'_>,
+    stroke: Option<&Stroke<'_>>,
+    paint: &Paint<'_, Painter::Raster>,
+) {
+    match stroke {
+        Some(stroke) => painter.stroke(shape, stroke, paint),
+        None => painter.fill(shape, paint),
+    }
+}
+
+fn path_gradient<'t>(kind: GradientKind, gradient: &PathGradient, payload: &'t [u8]) -> Gradient<'t> {
+    Gradient {
+        kind,
+        start_point: gradient.start_point,
+        start_radius: gradient.start_radius,
+        end_point: gradient.end_point,
+        end_radius: gradient.end_radius,
+        transform: gradient.transform,
+        colors: span_of_validated_values(payload, gradient.color_stops.colors),
+        positions: span_of_validated_values(payload, gradient.color_stops.positions),
+        spread_method: gradient.spread_method,
+        converts_linear_rgb_to_srgb: matches!(gradient.color_space, InterpolationColorSpace::LinearRGB),
+        ..Default::default()
+    }
+}
+
+fn paint_path<'t, Painter: ReplayPainter + ?Sized>(
+    shape: &Shape<'t>,
+    stroke: Option<&Stroke<'t>>,
+    path_paint: PathPaint,
+    paint: Paint<'t, Painter::Raster>,
     payload: &'t [u8],
     context: &RecordsContext<'_, 't>,
     canvas: &mut ReplayCanvas<'_, Painter>,
 ) {
-    let paints_with_pattern =
-        paint_kind == PathPaintKind::PaintStyle && paint_style.paint_style_type == DisplayListPaintStyleType::Pattern;
-    let tile_rect = paint_style.pattern_tile_rect;
-    let content_scale = paint_style.pattern_content_scale;
-    let tile_size = IntSize {
-        width: (tile_rect.width * content_scale.width).ceil() as i32,
-        height: (tile_rect.height * content_scale.height).ceil() as i32,
+    let raster;
+    let source = match path_paint.read_style(payload) {
+        PathPaintStyle::Color(color) => PaintSource::Color(color),
+        PathPaintStyle::LinearGradient(gradient) => {
+            PaintSource::Gradient(path_gradient(GradientKind::Linear, &gradient, payload))
+        }
+        PathPaintStyle::RadialGradient(gradient) => {
+            PaintSource::Gradient(path_gradient(GradientKind::TwoCircleRadial, &gradient, payload))
+        }
+        PathPaintStyle::Pattern(pattern) => {
+            let tile_rect = pattern.tile_rect;
+            let tile_size = IntSize {
+                width: (tile_rect.width * pattern.content_scale.width).ceil() as i32,
+                height: (tile_rect.height * pattern.content_scale.height).ceil() as i32,
+            };
+            if tile_size.is_empty() {
+                return;
+            }
+            let tile = TileRaster {
+                cache_key: None,
+                size: tile_size,
+                raster_scale: 1,
+            };
+            raster = raster_of_tile(&tile, span_bytes(payload, pattern.tile), context, canvas);
+            let Some(raster) = raster.as_deref() else {
+                return;
+            };
+            let image_pattern = ImagePattern {
+                tile_rect,
+                tile_step: FloatSize {
+                    width: tile_rect.width,
+                    height: tile_rect.height,
+                },
+                repeat: Repeat { x: true, y: true },
+                transform: pattern.transform,
+                scaling_mode: ScalingMode::Bilinear,
+                ..Default::default()
+            };
+            PaintSource::RasterPattern(raster, image_pattern)
+        }
     };
-    if !paints_with_pattern || tile_size.is_empty() {
-        canvas.painter.play_command(header.command_type, payload);
-        return;
+    fill_or_stroke(canvas.painter, shape, stroke, &Paint { source, ..paint });
+}
+
+pub(crate) trait ValueOfAnyBits {}
+impl ValueOfAnyBits for f32 {}
+impl ValueOfAnyBits for Color {}
+impl ValueOfAnyBits for DisplayListGlyph {}
+impl ValueOfAnyBits for TextShadowLayer {}
+
+fn span_of_validated_values<T: ValueOfAnyBits>(payload: &[u8], span: DisplayListDataSpan) -> Span<'_, T> {
+    // SAFETY: Any bits are a valid `T`, and `align_to` leaves out the bytes that are not aligned for one.
+    let (unaligned_start, values, unaligned_end) = unsafe { span_bytes(payload, span).align_to::<T>() };
+    assert!(unaligned_start.is_empty() && unaligned_end.is_empty());
+    Span::new(values)
+}
+
+fn css_gradient(
+    payload: &[u8],
+    color_stops: DisplayListGradientColorStops,
+    interpolation_method: GradientInterpolationMethod,
+) -> Gradient<'_> {
+    Gradient {
+        colors: span_of_validated_values(payload, color_stops.colors),
+        positions: span_of_validated_values(payload, color_stops.positions),
+        // NB: A gradient that does not repeat extends its first and last colors past its gradient line. Repeating it
+        //     instead puts its first color where the edges of the box sample just past the end of the line.
+        spread_method: if color_stops.repeating {
+            DisplayListGradientSpreadMethod::Repeat
+        } else {
+            DisplayListGradientSpreadMethod::Pad
+        },
+        interpolation_method,
+        interpolates_with_method: true,
+        dithered: true,
+        ..Default::default()
     }
-    // NB: The paint style maps the pattern's raster by its tile size.
-    let tile = TileRaster {
-        cache_key: None,
-        size: tile_size,
-        raster_scale: 1,
-    };
-    let tile_records = span_bytes(payload, paint_style.pattern_tile);
-    play_command_with_tile(header, payload, &tile, tile_records, context, canvas);
+}
+
+fn radial_gradient_transform(center: FloatPoint, size: FloatSize) -> AffineTransform {
+    let horizontal_scale = size.width / size.height;
+    if !horizontal_scale.is_finite() || horizontal_scale <= 0.0 {
+        return AffineTransform::identity();
+    }
+    let x = center.x - horizontal_scale * center.x;
+    AffineTransform::new(horizontal_scale, 0.0, 0.0, 1.0, x, 0.0)
+}
+
+pub(crate) fn rotation_about(center: FloatPoint, degrees: f32) -> AffineTransform {
+    let (sin, cos) = math::sincos(degrees.to_radians());
+    // NB: A right angle given in radians, such as 3.1416rad, is seldom exact.
+    let [sin, cos] = [sin, cos].map(|value| if value.abs() <= 1.0 / 4096.0 { 0.0 } else { value });
+    let x = sin * center.y + (1.0 - cos) * center.x;
+    let y = (1.0 - cos) * center.y - sin * center.x;
+    AffineTransform::new(cos, sin, -sin, cos, x, y)
 }
 
 fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
@@ -1078,52 +1578,74 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
     match header.command_type {
         DisplayListCommandType::FillRect => {
             let command = read_command::<FillRect>(payload);
-            let color = if command.background_color_animation_effect == EffectNodeIndex::NONE {
+            let color = if command.background_color_animation_effect.is_none() {
                 command.color
             } else {
                 tree.sampled_background_color(command.background_color_animation_effect)
                     .unwrap_or(command.color)
             };
-            canvas.fill_rect_remembering_opaque_text_background(&ResolvedFillRect {
-                rect: command.rect.to_float(),
-                corner_radius: 0.0,
+            canvas.fill_rect_remembering_opaque_text_background(
+                command.rect,
                 color,
-                opacity: 1.0,
-                compositing_and_blending_operator: command.compositing_and_blending_operator,
-                anti_aliased: true,
-            });
+                command.compositing_and_blending_operator,
+            );
         }
         DisplayListCommandType::DrawGlyphRun => {
-            let lcd_antialiased = canvas.draws_glyph_run_with_lcd_antialiasing(&read_command::<DrawGlyphRun>(payload));
-            canvas.painter.draw_glyph_run(payload, lcd_antialiased);
+            let command = read_command::<DrawGlyphRun>(payload);
+            let draw = GlyphRunDraw {
+                font_id: command.font_id,
+                glyphs: span_of_validated_values(payload, command.glyphs),
+                baseline_start: command.translation,
+                scale: command.scale,
+                horizontal_scale: command.horizontal_scale,
+                font_smoothing: command.font_smoothing,
+                lcd_antialiased: canvas.draws_glyph_run_with_lcd_antialiasing(&command),
+                stroke_width: command.stroke_width,
+            };
+            let paint = Paint::new(PaintSource::Color(command.color));
+            draw_glyph_run_along_orientation(canvas, &draw, &paint, command.rect, command.orientation);
+        }
+        DisplayListCommandType::PaintTextShadow => {
+            let command = read_command::<PaintTextShadow>(payload);
+            for layer in span_of_validated_values::<TextShadowLayer>(payload, command.layers).as_slice() {
+                // The offset moves the shadow on the page, so it applies outside the turn that sets a vertical run.
+                canvas.push_transform(&AffineTransform::identity().translated(layer.offset.x, layer.offset.y));
+                let draw = GlyphRunDraw {
+                    font_id: command.font_id,
+                    glyphs: span_of_validated_values(payload, command.glyphs),
+                    baseline_start: command.translation,
+                    scale: command.scale,
+                    horizontal_scale: command.horizontal_scale,
+                    font_smoothing: command.font_smoothing,
+                    ..Default::default()
+                };
+                let paint = Paint {
+                    blur_sigma: layer.blur_radius / 2.0,
+                    color_glyphs_as_silhouettes: true,
+                    ..Paint::new(PaintSource::Color(layer.color))
+                };
+                draw_glyph_run_along_orientation(canvas, &draw, &paint, command.rect, command.orientation);
+                canvas.pop();
+            }
         }
         DisplayListCommandType::FillRectWithRoundedCorners => {
             let command = read_command::<FillRectWithRoundedCorners>(payload);
-            let color = if command.background_color_animation_effect == EffectNodeIndex::NONE {
+            let color = if command.background_color_animation_effect.is_none() {
                 command.color
             } else {
                 tree.sampled_background_color(command.background_color_animation_effect)
                     .unwrap_or(command.color)
             };
+            let shape = Shape::RoundedRect(rounded_rect(command.rect, command.corner_radii));
             canvas
                 .painter
-                .fill_rect_with_rounded_corners(&ResolvedFillRectWithRoundedCorners {
-                    rect: command.rect,
-                    color,
-                    corner_radii: command.corner_radii,
-                });
+                .fill(&shape, &color_paint(color, 1.0, ShouldAntiAlias::Yes));
         }
         DisplayListCommandType::PaintCaret => {
             let command = read_command::<PaintCaret>(payload);
             if caret_is_visible_at_time(&command, context.frame.time_ns) {
-                canvas.painter.fill_rect(&ResolvedFillRect {
-                    rect: command.rect.to_float(),
-                    corner_radius: 0.0,
-                    color: command.color,
-                    opacity: 1.0,
-                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                    anti_aliased: true,
-                });
+                let paint = color_paint(command.color, 1.0, ShouldAntiAlias::Yes);
+                canvas.painter.fill(&Shape::Rect(command.rect.to_float()), &paint);
             }
         }
         DisplayListCommandType::PaintScrollBar => {
@@ -1171,12 +1693,65 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 held_rect.width * horizontal_scale,
                 held_rect.height * vertical_scale,
             );
-            canvas.painter.draw_composited_context(&CompositedContextDraw {
-                surface: resolved_context.surface,
-                src_rect: held_rect,
+            let draw = ImageDraw {
+                src_rect: OptionalFloatRect::some(held_rect),
                 dst_rect: held_dst_rect,
                 scaling_mode: command.scaling_mode,
+                ..Default::default()
+            };
+            let source = ImageSource::Surface(resolved_context.surface);
+            canvas
+                .painter
+                .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
+        }
+        DisplayListCommandType::DrawScaledDecodedImageFrame => {
+            let command = read_command::<DrawScaledDecodedImageFrame>(payload);
+            let source = ImageSource::ImageFrame(ImageFrameSource {
+                id: command.frame_id,
+                apply_force_dark: command.apply_force_dark,
+                force_dark_as_fill: command.force_dark_as_fill,
             });
+            let draw = ImageDraw {
+                src_rect: command.src_rect().into(),
+                dst_rect: command.dst_rect,
+                scaling_mode: command.scaling_mode,
+                blend: command.blend,
+                ..Default::default()
+            };
+            canvas
+                .painter
+                .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
+        }
+        DisplayListCommandType::DrawCanvas => {
+            let command = read_command::<DrawCanvas>(payload);
+            let Some(surface) = (context.frame.current_canvas_surface)(command.canvas_id) else {
+                return;
+            };
+            let draw = ImageDraw {
+                dst_rect: command.dst_rect.to_float(),
+                scaling_mode: command.scaling_mode,
+                ..Default::default()
+            };
+            let source = ImageSource::Canvas(surface);
+            canvas
+                .painter
+                .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
+        }
+        DisplayListCommandType::DrawVideoFrame => {
+            let command = read_command::<DrawVideoFrame>(payload);
+            let sink_handle = command.video_sink_handle;
+            let Some(frame) = (context.frame.current_video_frame)(sink_handle) else {
+                return;
+            };
+            let draw = ImageDraw {
+                dst_rect: command.dst_rect.to_float(),
+                scaling_mode: command.scaling_mode,
+                ..Default::default()
+            };
+            let source = ImageSource::VideoFrame { sink_handle, frame };
+            canvas
+                .painter
+                .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
         }
         DisplayListCommandType::DrawIsolatedGroup => {
             let command = read_command::<DrawIsolatedGroup>(payload);
@@ -1189,7 +1764,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 filter_bytes: filter.as_ptr(),
                 filter_bytes_size: filter.len(),
                 is_masked,
-                ..plain_layer_of_bounds(None)
+                ..Default::default()
             });
             replay_records(span_bytes(payload, command.content), context, canvas);
             if is_masked {
@@ -1217,10 +1792,65 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 size: command.tile_size,
                 raster_scale,
             };
-            play_command_with_tile(header, payload, &tile, tile_records, context, canvas);
+            let Some(raster) = raster_of_tile(&tile, tile_records, context, canvas) else {
+                return;
+            };
+            let pattern = ImagePattern {
+                tile_rect: command.dst_rect,
+                tile_step: command.tile_step,
+                repeat: command.repeat,
+                scaling_mode: command.scaling_mode,
+                ..Default::default()
+            };
+            canvas.painter.fill(
+                &Shape::EverythingInsideClip,
+                &Paint {
+                    blend: command.blend,
+                    ..Paint::new(PaintSource::RasterPattern(&raster, pattern))
+                },
+            );
+        }
+        DisplayListCommandType::DrawRepeatedDecodedImageFrame => {
+            let command = read_command::<DrawRepeatedDecodedImageFrame>(payload);
+            let tile_rect = command.dst_rect.to_float();
+            let pattern = ImagePattern {
+                tile_rect,
+                tile_step: FloatSize {
+                    width: tile_rect.width,
+                    height: tile_rect.height,
+                },
+                repeat: command.repeat,
+                scaling_mode: command.scaling_mode,
+                apply_force_dark: command.apply_force_dark,
+                force_dark_as_fill: command.force_dark_as_fill,
+                ..Default::default()
+            };
+            canvas.painter.fill(
+                &Shape::EverythingInsideClip,
+                &Paint {
+                    blend: command.blend,
+                    ..Paint::new(PaintSource::ImageFramePattern(command.frame_id, pattern))
+                },
+            );
+        }
+        DisplayListCommandType::DrawTiledDecodedImageFrame => {
+            let command = read_command::<DrawTiledDecodedImageFrame>(payload);
+            let pattern = ImagePattern {
+                source_rect: OptionalFloatRect::some(command.src_rect),
+                tile_rect: command.tile_rect,
+                tile_step: command.tile_step,
+                repeat: command.repeat,
+                scaling_mode: command.scaling_mode,
+                apply_force_dark: command.apply_force_dark,
+                ..Default::default()
+            };
+            canvas.painter.fill(
+                &Shape::Rect(command.painted_rect),
+                &Paint::new(PaintSource::ImageFramePattern(command.frame_id, pattern)),
+            );
         }
         DisplayListCommandType::PaintVectorImage => {
-            let command = read_command::<PaintVectorImage>(payload);
+            let mut command = read_command::<PaintVectorImage>(payload);
             let records = span_bytes(payload, command.records);
             let vector_image_frame = context.frame.without_scroll_offsets_or_scrollbars();
             let vector_image_context = RecordsContext {
@@ -1228,37 +1858,173 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 frame: &vector_image_frame,
                 scrollbar_part: context.scrollbar_part,
             };
+            command.apply_force_dark = command.apply_force_dark
+                && force_dark_inverts_vector_image(&command, records, &vector_image_context, canvas);
             if !draw_vector_image_from_raster(&command, records, &vector_image_context, canvas) {
                 replay_vector_image_in_place(&command, records, &vector_image_context, canvas);
             }
         }
+        DisplayListCommandType::PaintLinearGradient => {
+            let command = read_command::<PaintLinearGradient>(payload);
+            let rect = command.gradient_rect;
+            let (sin, cos) = math::sincos((90.0 - command.gradient_angle) * std::f32::consts::PI / 180.0);
+            let length = (rect.height * sin).abs() + (rect.width * cos).abs();
+            let center = FloatPoint {
+                x: rect.x + rect.width / 2.0,
+                y: rect.y + rect.height / 2.0,
+            };
+            // Starting and ending points before rotation (0deg / "to top")
+            let start_point = FloatPoint {
+                x: center.x,
+                y: center.y + (0.5 - command.first_stop_position) * length,
+            };
+            let gradient = Gradient {
+                start_point,
+                end_point: FloatPoint {
+                    x: start_point.x,
+                    y: start_point.y + command.repeat_length * -length,
+                },
+                transform: rotation_about(center, command.gradient_angle),
+                ..css_gradient(payload, command.color_stops, command.interpolation_method)
+            };
+            canvas.painter.fill(
+                &Shape::Rect(rect),
+                &Paint {
+                    blend: command.blend,
+                    anti_aliased: false,
+                    ..Paint::new(PaintSource::Gradient(gradient))
+                },
+            );
+        }
+        DisplayListCommandType::PaintRadialGradient => {
+            let command = read_command::<PaintRadialGradient>(payload);
+            let center = FloatPoint {
+                x: command.center.x + command.rect.x as f32,
+                y: command.center.y + command.rect.y as f32,
+            };
+            let gradient = Gradient {
+                kind: GradientKind::TwoCircleRadial,
+                start_point: center,
+                end_point: center,
+                start_radius: command.size.height * command.start_radius,
+                end_radius: command.size.height * command.end_radius,
+                transform: radial_gradient_transform(center, command.size),
+                ..css_gradient(payload, command.color_stops, command.interpolation_method)
+            };
+            canvas.painter.fill(
+                &Shape::Rect(command.rect.to_float()),
+                &Paint {
+                    blend: command.blend,
+                    ..Paint::new(PaintSource::Gradient(gradient))
+                },
+            );
+        }
+        DisplayListCommandType::PaintConicGradient => {
+            let command = read_command::<PaintConicGradient>(payload);
+            let center = FloatPoint {
+                x: command.position.x + command.rect.x as f32,
+                y: command.position.y + command.rect.y as f32,
+            };
+            let gradient = Gradient {
+                kind: GradientKind::Sweep,
+                start_point: center,
+                // The stops run from the first stop's fraction of a turn across as many turns as the gradient's span.
+                start_angle: command.first_stop_position * 360.0,
+                end_angle: (command.first_stop_position + command.repeat_length) * 360.0,
+                transform: rotation_about(center, -90.0 + command.start_angle),
+                spread_method: DisplayListGradientSpreadMethod::Repeat,
+                ..css_gradient(payload, command.color_stops, command.interpolation_method)
+            };
+            canvas.painter.fill(
+                &Shape::Rect(command.rect.to_float()),
+                &Paint {
+                    blend: command.blend,
+                    ..Paint::new(PaintSource::Gradient(gradient))
+                },
+            );
+        }
         // The backdrop filter is applied by the layer of the effect the command records under.
         DisplayListCommandType::BackdropFilterRegion => {}
-        command_type @ command_types_played_as_recorded!() => match command_type {
-            DisplayListCommandType::FillPath => {
-                let command = read_command::<FillPath>(payload);
-                play_path_command(
-                    command.paint_kind,
-                    &command.paint_style,
-                    header,
-                    payload,
-                    context,
-                    canvas,
-                );
-            }
-            DisplayListCommandType::StrokePath => {
-                let command = read_command::<StrokePath>(payload);
-                play_path_command(
-                    command.paint_kind,
-                    &command.paint_style,
-                    header,
-                    payload,
-                    context,
-                    canvas,
-                );
-            }
-            _ => canvas.painter.play_command(command_type, payload),
-        },
+        DisplayListCommandType::FillPath => {
+            let command = read_command::<FillPath>(payload);
+            let shape = Shape::Path {
+                bytes: span_bytes(payload, command.path_data),
+                winding_rule: command.winding_rule,
+            };
+            let paint = color_paint(command.paint.color, command.opacity, command.should_anti_alias);
+            paint_path(&shape, None, command.paint, paint, payload, context, canvas);
+        }
+        DisplayListCommandType::StrokePath => {
+            let command = read_command::<StrokePath>(payload);
+            let stroke = Stroke {
+                thickness: command.thickness,
+                cap_style: command.cap_style,
+                join_style: command.join_style,
+                miter_limit: command.miter_limit,
+                dash_array: span_of_validated_values(payload, command.dash_array),
+                dash_offset: command.dash_offset,
+            };
+            let shape = Shape::Path {
+                bytes: span_bytes(payload, command.path_data),
+                winding_rule: WindingRule::Nonzero,
+            };
+            let paint = color_paint(command.paint.color, command.opacity, command.should_anti_alias);
+            paint_path(&shape, Some(&stroke), command.paint, paint, payload, context, canvas);
+        }
+        DisplayListCommandType::DrawLine => draw_line(canvas.painter, &read_command::<DrawLine>(payload)),
+        DisplayListCommandType::FillRoundedRectRing => {
+            fill_rounded_rect_ring(canvas, tree, &read_command::<FillRoundedRectRing>(payload));
+        }
+        DisplayListCommandType::PaintOuterBoxShadow => {
+            let command = read_command::<PaintOuterBoxShadow>(payload);
+            canvas.push_clip(&ReplayClip {
+                rect: command.device_content_rect.to_float(),
+                corner_radii: command.content_corner_radii,
+                mode: ClipMode::Difference,
+                anti_aliased: true,
+            });
+            let shadow = Shape::RoundedRect(rounded_rect(command.shadow_rect, command.shadow_corner_radii));
+            let paint = shadow_paint(command.color, command.blur_radius);
+            canvas.painter.fill(&shadow, &paint);
+            canvas.pop();
+        }
+        DisplayListCommandType::PaintInnerBoxShadow => {
+            let command = read_command::<PaintInnerBoxShadow>(payload);
+            canvas.push_clip(&ReplayClip {
+                rect: command.device_content_rect.to_float(),
+                corner_radii: command.content_corner_radii,
+                mode: ClipMode::Intersect,
+                anti_aliased: true,
+            });
+            let inner = rounded_rect(command.inner_shadow_rect, command.inner_shadow_corner_radii);
+            let shadow = Shape::RoundedRectRing {
+                outer: RoundedRect {
+                    rect: command.outer_shadow_rect.to_float().united(inner.rect),
+                    corner_radii: Default::default(),
+                },
+                inner,
+            };
+            let paint = shadow_paint(command.color, command.blur_radius);
+            canvas.painter.fill(&shadow, &paint);
+            canvas.pop();
+        }
+        DisplayListCommandType::PaintPathBoxShadow => {
+            paint_path_box_shadow(canvas, &read_command::<PaintPathBoxShadow>(payload), payload);
+        }
+        DisplayListCommandType::DrawEllipse => {
+            let command = read_command::<DrawEllipse>(payload);
+            let stroke = plain_stroke(command.thickness as f32);
+            let shape = Shape::Ellipse(command.rect.to_float());
+            let paint = color_paint(command.color, 1.0, ShouldAntiAlias::Yes);
+            canvas.painter.stroke(&shape, &stroke, &paint);
+        }
+        DisplayListCommandType::DrawRect => {
+            let command = read_command::<DrawRect>(payload);
+            let stroke = plain_stroke(1.0);
+            let shape = Shape::Rect(command.rect.to_float());
+            let paint = color_paint(command.color, 1.0, ShouldAntiAlias::Yes);
+            canvas.painter.stroke(&shape, &stroke, &paint);
+        }
         DisplayListCommandType::DeclareMaskContent
         | DisplayListCommandType::CompositorWheelHitTestTarget
         | DisplayListCommandType::CompositorWheelHitTestTargetWithCornerRadii
@@ -1269,9 +2035,9 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
             unreachable!("the replay skips declarations of mask content and compositor metadata")
         }
         DisplayListCommandType::Canvas2DFillPath
+        | DisplayListCommandType::Canvas2DSolidFillPath
+        | DisplayListCommandType::Canvas2DSolidStrokePath
         | DisplayListCommandType::Canvas2DStrokePath
-        | DisplayListCommandType::Canvas2DFillRect
-        | DisplayListCommandType::Canvas2DStrokeRect
         | DisplayListCommandType::Canvas2DDrawGlyphRuns
         | DisplayListCommandType::Canvas2DClearRect
         | DisplayListCommandType::Canvas2DDrawImageFrame
@@ -1414,17 +2180,17 @@ pub struct ReplaySelection<'a> {
     pub composites_nothing_left_out: bool,
     /// The part of each scrollbar the replay draws, or none for all of it.
     pub scrollbar_part: Option<ScrollbarPart>,
-    /// The effect geometry of the list for the replays of one frame that share the scroll offsets and the raster root
+    /// The geometry of the list for the replays of one frame that share the scroll offsets and the raster root
     /// of this one, which the first of them to need it works out for them all.
-    pub effect_geometry_shared_among_replays: Option<&'a EffectGeometrySharedAmongReplays>,
+    pub geometry_shared_among_replays: Option<&'a GeometrySharedAmongReplays>,
 }
 
-/// The effect geometry of a list as the replay that first needed it worked it out. The geometry of an effect is in
-/// the effect's own space, so the matrix of the canvas a replay starts with, which is all that sets the replays that
-/// share it apart, does not change it but for rounding.
+/// Geometry shared by the tiles of one raster space in a frame. Effect bounds are in the effect's own
+/// space. The depth sort is in raster space, before the translation to a particular tile.
 #[derive(Default)]
-pub struct EffectGeometrySharedAmongReplays {
+pub struct GeometrySharedAmongReplays {
     effect_geometry_by_effect_index: OnceCell<Vec<EffectGeometry>>,
+    depth_sorted_plan: OnceCell<DepthSortedReplayPlan>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1522,33 +2288,16 @@ fn replay_layer_of(
         backdrop_filter_bytes_size,
         backdrop_region,
         backdrop_corner_radii,
-        backdrop_base_color: Color::TRANSPARENT,
-        backdrop_blur_edge: OptionalFloatRect::none(),
         filter_cache_key,
         content_bounds: OptionalFloatRect::from(content_bounds),
-        color_filter: LayerColorFilter::None,
-        is_masked: false,
-        draws_content_onto_canvas_below: false,
+        ..Default::default()
     }
 }
 
 fn plain_layer_of_bounds(content_bounds: Option<FloatRect>) -> ReplayLayer {
     ReplayLayer {
-        opacity: 1.0,
-        blend_mode: libgfx_rust::CompositingAndBlendingOperator::Normal,
-        filter_bytes: std::ptr::null(),
-        filter_bytes_size: 0,
-        backdrop_filter_bytes: std::ptr::null(),
-        backdrop_filter_bytes_size: 0,
-        backdrop_region: IntRect::default(),
-        backdrop_corner_radii: CornerRadii::default(),
-        backdrop_base_color: Color::TRANSPARENT,
-        backdrop_blur_edge: OptionalFloatRect::none(),
-        filter_cache_key: 0,
         content_bounds: OptionalFloatRect::from(content_bounds),
-        color_filter: LayerColorFilter::None,
-        is_masked: false,
-        draws_content_onto_canvas_below: false,
+        ..Default::default()
     }
 }
 
@@ -1561,7 +2310,7 @@ fn layer_masking_the_layer_around_it(kind: MaskKind) -> ReplayLayer {
             MaskKind::Alpha => LayerColorFilter::None,
             MaskKind::Luminance => LayerColorFilter::LuminanceToAlpha,
         },
-        ..plain_layer_of_bounds(None)
+        ..Default::default()
     }
 }
 
@@ -1596,6 +2345,20 @@ fn first_backdrop_drawn_by_masks_by_reading_mask(
 }
 
 impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
+    fn run_can_filter_image_directly(&self, run: ListSpan) -> bool {
+        let (header, payload) = self.display_list.record_at(run.begin);
+        if header.command_type != DisplayListCommandType::DrawScaledDecodedImageFrame
+            || HEADER_SIZE + payload.len() != (run.end.offset - run.begin.offset) as usize
+        {
+            return false;
+        }
+        let image = read_command::<DrawScaledDecodedImageFrame>(payload);
+        // Interpolated samples round to the surface precision before the filter is applied.
+        // Keep the layer for those images so that the filter sees the same colors.
+        matches!(image.scaling_mode, ScalingMode::None | ScalingMode::NearestNeighbor) && { image.blend }
+            == Blend::NORMAL
+    }
+
     fn clip_is_left_to_composite(&self, clip: ClipNodeIndex) -> bool {
         clip_is_left_to_composite(
             self.selection.clips_left_to_composite,
@@ -1677,7 +2440,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
     }
 
     fn effect_geometry(&mut self, effect: EffectNodeIndex) -> EffectGeometry {
-        if let Some(shared) = self.selection.effect_geometry_shared_among_replays {
+        if let Some(shared) = self.selection.geometry_shared_among_replays {
             let effect_geometry_by_effect_index = shared.effect_geometry_by_effect_index.get_or_init(|| {
                 let mut effect_geometry_by_effect_index = Vec::new();
                 compute_effect_geometry(
@@ -1815,22 +2578,6 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                 blur_edge = blur_edge.intersected(target_to_effect.map_rect(frame_in_target));
             }
         }
-        let mut clip = node.output_clip;
-        while !clip.is_none() {
-            let clip_node = &tree.clip_nodes[clip.0 as usize];
-            let clip_rect = match &clip_node.data {
-                ClipNodeData::Rect(data) if data.mode == ClipMode::Intersect => Some(data.rect),
-                ClipNodeData::Path(path) => Some(path.bounding_rect.to_float()),
-                _ => None,
-            };
-            if let Some(clip_rect) = clip_rect.and_then(|rect| {
-                self.world
-                    .map_rect_between_spaces(rect, clip_node.spatial, node.spatial)
-            }) {
-                blur_edge = blur_edge.intersected(clip_rect);
-            }
-            clip = clip_node.parent;
-        }
         OptionalFloatRect::from(Some(blur_edge))
     }
 
@@ -1961,7 +2708,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
 
     // OPTIMIZATION: A layer whose whole output the clips entered so far cull is not pushed, which spares off-screen
     //               elements a saveLayer/restore. Those clips are all outside the layer, so the test is conservative.
-    fn switch_to_context(&mut self, context: ContextRef, may_cull_layers: bool) -> SwitchResult {
+    fn switch_to_context(&mut self, context: ContextRef, run: Option<ListSpan>) -> SwitchResult {
         if self.clip_and_effect_of_canvas_stack == Some((context.clip, context.effect)) {
             return SwitchResult::Switched;
         }
@@ -1996,6 +2743,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                         ClipNodeData::Rect(clip) => self.canvas.push_clip(&replay_clip_of(clip)),
                         ClipNodeData::Path(clip_path) => {
                             self.canvas.push_clip_path(&clip_path.path, clip_path.fill_rule);
+                            self.canvas.level.path_clip = self.canvas.draw_space().map(|space| (clip, space));
                         }
                         ClipNodeData::Dead => unreachable!("a run never records under a tombstoned clip"),
                     }
@@ -2007,7 +2755,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                 }
                 CanvasStackEntry::Effect(effect) => {
                     let node = &tree.effect_nodes[effect.0 as usize];
-                    if node.data.pushes_layer() && may_cull_layers {
+                    if node.data.pushes_layer() && run.is_some() {
                         let layer_output_is_culled = match self.effect_geometry(effect).output {
                             Extent::Nothing => true,
                             Extent::Within(output) => self.canvas.hides(&self.world.draw_matrix(node.spatial), output),
@@ -2037,6 +2785,14 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                                 } else if effects.backdrop_filter.is_some() {
                                     layer.backdrop_base_color = self.backdrop_base_color(effect);
                                     layer.backdrop_blur_edge = self.backdrop_blur_edge(effect);
+                                } else if effects.filter.is_some()
+                                    && effects.opacity == 1.0
+                                    && effects.blend_mode == CompositingAndBlendingOperator::Normal
+                                    && effect == context.effect
+                                    && let Some(run) = run
+                                    && self.effect_geometry(effect).input_count == 1
+                                {
+                                    layer.filters_single_image = self.run_can_filter_image_directly(run);
                                 }
                                 // The canvas fill was recorded before this group. Where it painted opaque pixels,
                                 // the painter can blend text directly into them.
@@ -2110,7 +2866,9 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         if run.ink_bounds.is_empty() {
             return;
         }
-        if self.switch_to_context(run.context, true) == SwitchResult::CulledByEffect {
+        // NB: A tile may replay just part of the run. Only the whole run tells us whether an image is alone.
+        let whole_run = ListSpan::of_run(chunk_index, &run);
+        if self.switch_to_context(run.context, Some(whole_run)) == SwitchResult::CulledByEffect {
             return;
         }
         if self
@@ -2148,16 +2906,16 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         }
     }
 
-    /// The plan that sorts the planes `runs` are drawn in by depth, under the matrices of the replay.
+    /// The plan that sorts the planes `runs` are drawn in by depth, under the matrices of `world`.
     fn depth_sorted_plan_of<'r>(
         &self,
         runs: impl IntoIterator<Item = &'r DisplayListCommandRun>,
+        world: &impl SpatialNodeTransforms,
     ) -> DepthSortedReplayPlan {
         let tree = self.tree;
         let spatial_dependency_order = tree.spatial_dependency_order();
         let sorting_contexts = tree.resolve_sorting_contexts_in_order(&spatial_dependency_order);
         let parent_by_spatial_node: Vec<SpatialNodeIndex> = tree.spatial_nodes.iter().map(|node| node.parent).collect();
-        let world = &self.world;
         let spatial_nodes = || (0..tree.spatial_nodes.len() as u32).map(SpatialNodeIndex);
         let leaf_to_context_palette = resolve_leaf_to_context_matrices(
             &sorting_contexts,
@@ -2196,8 +2954,72 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         })
     }
 
-    fn execute(&mut self) {
+    fn execute_depth_sorted_plan(&mut self, plan: &DepthSortedReplayPlan, translation: FloatVector3) {
         let tree = self.tree;
+        let root_isolation_effect = tree.root_isolation_effect;
+        let canvas_stack_length_below_plane_clips = usize::from(root_isolation_effect.is_some());
+        let mut translated_vertices = Vec::new();
+        // A split plane can itself contain a 3D rendering context. Skip everything within an empty
+        // plane clip, including any nested clips, without building paths on the painter.
+        let mut skipped_plane_clip_depth = 0usize;
+        for &step in &plan.steps {
+            if skipped_plane_clip_depth > 0 {
+                match step {
+                    DepthSortedReplayStep::PushPlaneClip { .. } => skipped_plane_clip_depth += 1,
+                    DepthSortedReplayStep::PopPlaneClip => skipped_plane_clip_depth -= 1,
+                    DepthSortedReplayStep::RunSpan { .. } => {}
+                }
+                continue;
+            }
+            match step {
+                DepthSortedReplayStep::RunSpan { first_run, run_count } => {
+                    let first_run_index = first_run as usize;
+                    for run_index in first_run_index..first_run_index + run_count as usize {
+                        self.execute_selected_records_of_run(run_index);
+                    }
+                }
+                DepthSortedReplayStep::PushPlaneClip {
+                    vertex_offset,
+                    vertex_count,
+                } => {
+                    // The root isolation effect is the root of the effect tree under no clip, so the plane clip
+                    // sits right above it.
+                    if let Some(root_isolation_effect) = root_isolation_effect {
+                        self.switch_to_context(
+                            ContextRef {
+                                spatial: tree.effect_nodes[root_isolation_effect.0 as usize].spatial,
+                                clip: ClipNodeIndex::NONE,
+                                effect: root_isolation_effect,
+                            },
+                            None,
+                        );
+                    }
+                    self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
+                    let vertex_offset = vertex_offset as usize;
+                    let vertices = &plan.vertices[vertex_offset..vertex_offset + vertex_count as usize];
+                    let vertices = if translation == FloatVector3::default() {
+                        vertices
+                    } else {
+                        translated_vertices.clear();
+                        translated_vertices.extend(vertices.iter().map(|vertex| *vertex + translation));
+                        &translated_vertices
+                    };
+                    let clip_bounds = self.canvas.bounds_with_plane_clip(vertices);
+                    if clip_bounds.is_some_and(FloatRect::is_empty) {
+                        skipped_plane_clip_depth = 1;
+                        continue;
+                    }
+                    self.canvas.push_device_space_plane_clip(vertices, clip_bounds);
+                }
+                DepthSortedReplayStep::PopPlaneClip => {
+                    self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
+                    self.canvas.pop();
+                }
+            }
+        }
+    }
+
+    fn execute(&mut self) {
         if let Some(record_spans) = self.selection.record_spans
             && !(self.tree_sorts_planes_by_depth && self.spans_hold_records_sorted_by_depth(record_spans))
         {
@@ -2206,46 +3028,28 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
             }
         } else if !self.tree_sorts_planes_by_depth {
             self.execute_record_span(self.display_list.whole_span());
+        } else if let Some(shared) = self.selection.geometry_shared_among_replays
+            && !self.selection.composites_nothing_left_out
+            && matrix_translates_by_whole_device_pixels(&self.replay_base_matrix)
+        {
+            // The plane order and splits are the same in every tile. Sort once in raster space, then
+            // translate the projected clips to the tile. A replay that omits clips or effects from
+            // culling needs its own plan, since a different set of planes may take part in the sort.
+            let plan = shared.depth_sorted_plan.get_or_init(|| {
+                let world =
+                    WorldTransforms::new(self.tree, self.frame.scroll_offsets, Some(FloatMatrix4x4::identity()));
+                self.depth_sorted_plan_of(self.display_list.runs(), &world)
+            });
+            let translation = self.replay_base_matrix.extract_2d_affine();
+            let offset = FloatVector3 {
+                x: translation.e(),
+                y: translation.f(),
+                z: 0.0,
+            };
+            self.execute_depth_sorted_plan(plan, offset);
         } else {
-            let root_isolation_effect = tree.root_isolation_effect;
-            let canvas_stack_length_below_plane_clips = usize::from(root_isolation_effect.is_some());
-            let depth_sorted_plan = self.depth_sorted_plan_of(self.display_list.runs());
-            for &step in &depth_sorted_plan.steps {
-                match step {
-                    DepthSortedReplayStep::RunSpan { first_run, run_count } => {
-                        let first_run_index = first_run as usize;
-                        for run_index in first_run_index..first_run_index + run_count as usize {
-                            self.execute_selected_records_of_run(run_index);
-                        }
-                    }
-                    DepthSortedReplayStep::PushPlaneClip {
-                        vertex_offset,
-                        vertex_count,
-                    } => {
-                        // The root isolation effect is the root of the effect tree under no clip, so the plane clip
-                        // sits right above it.
-                        if let Some(root_isolation_effect) = root_isolation_effect {
-                            self.switch_to_context(
-                                ContextRef {
-                                    spatial: tree.effect_nodes[root_isolation_effect.0 as usize].spatial,
-                                    clip: ClipNodeIndex::NONE,
-                                    effect: root_isolation_effect,
-                                },
-                                false,
-                            );
-                        }
-                        self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
-                        let vertex_offset = vertex_offset as usize;
-                        self.canvas.push_device_space_plane_clip(
-                            &depth_sorted_plan.vertices[vertex_offset..vertex_offset + vertex_count as usize],
-                        );
-                    }
-                    DepthSortedReplayStep::PopPlaneClip => {
-                        self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
-                        self.canvas.pop();
-                    }
-                }
-            }
+            let plan = self.depth_sorted_plan_of(self.display_list.runs(), &self.world);
+            self.execute_depth_sorted_plan(&plan, FloatVector3::default());
         }
 
         self.restore_canvas_stack_to_length(0);
@@ -2360,7 +3164,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
             clip: node.output_clip,
             effect,
         };
-        self.driver.switch_to_context(context, false);
+        self.driver.switch_to_context(context, None);
         self.canvas_stack_lengths_inside_entered_effects
             .push(self.driver.canvas_stack.len());
     }
@@ -2413,14 +3217,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         rect_to_surface: Option<FloatMatrix4x4>,
     ) {
         self.draw_at_raster_pixels_inside_innermost_effect(clips, rect, rect_to_surface, |canvas| {
-            canvas.fill_rect_remembering_opaque_text_background(&ResolvedFillRect {
-                rect: rect.to_float(),
-                corner_radius: 0.0,
-                color,
-                opacity: 1.0,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                anti_aliased: true,
-            });
+            canvas.fill_rect_remembering_opaque_text_background(rect, color, CompositingAndBlendingOperator::Normal);
         });
     }
 
@@ -2506,7 +3303,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
                 ..Default::default()
             })
             .collect();
-        self.driver.depth_sorted_plan_of(&runs)
+        self.driver.depth_sorted_plan_of(&runs, &self.driver.world)
     }
 
     pub fn bounds_in_node_of_rect_of_raster_pixels(&self, node: SpatialNodeIndex, rect: IntRect) -> Option<FloatRect> {
@@ -2518,7 +3315,8 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
     /// `pop_plane_clip`, inside the innermost effect entered, which is left only after that.
     pub fn push_plane_clip(&mut self, vertices: &[FloatVector3]) {
         self.return_to_innermost_entered_effect();
-        self.driver.canvas.push_device_space_plane_clip(vertices);
+        let clip_bounds = self.driver.canvas.bounds_with_plane_clip(vertices);
+        self.driver.canvas.push_device_space_plane_clip(vertices, clip_bounds);
     }
 
     pub fn pop_plane_clip(&mut self) {
@@ -2600,8 +3398,8 @@ pub fn composite_inside_effects<Painter: ReplayPainter + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display_list::commands::ContextRef;
     use crate::display_list::commands::VISUAL_VIEWPORT_NODE_INDEX;
+    use crate::display_list::commands::{ContextRef, FontResourceId, FontSmoothing};
     use crate::display_list::storage::ListPosition;
     use crate::display_list::test_fixtures::fill;
     use crate::node_slot_id::NodeSlotId;
@@ -2609,13 +3407,26 @@ mod tests {
     use crate::visual_context::test_nodes::effects;
     use crate::visual_context::{
         BackdropFilterData, BackfaceVisibilityData, ClipMode, EffectsData, MaskData, MaskLayerOrigin, SpatialData,
-        TransformData, WorldTransforms,
+        TransformData,
     };
     use ak::math;
     use libgfx_rust::{
         CompositingAndBlendingOperator, CornerRadii, FloatRect, MaskKind, perspective_matrix, scale_matrix,
         translation_matrix,
     };
+
+    #[test]
+    fn radial_gradient_scale_handles_degenerate_radii() {
+        let center = FloatPoint { x: 12.5, y: 25.0 };
+        let transform = |width, height| radial_gradient_transform(center, FloatSize { width, height });
+        for (width, height) in [(0.0, 0.0), (0.0, 20.0), (20.0, 0.0), (f32::NAN, 20.0), (-1.0, 20.0)] {
+            assert_eq!(transform(width, height), AffineTransform::identity());
+        }
+        assert_eq!(
+            transform(20.0, 40.0),
+            AffineTransform::new(0.5, 0.0, 0.0, 1.0, 6.25, 0.0)
+        );
+    }
 
     #[test]
     fn a_child_stored_below_its_parent_gets_the_same_palette_entry() {
@@ -2701,7 +3512,7 @@ mod tests {
         PushClip(FloatRect),
         PushLayer(f32),
         Pop,
-        PushPlaneClip(usize),
+        PushPlaneClip(Vec<FloatVector3>),
         Run(usize),
     }
 
@@ -2710,6 +3521,7 @@ mod tests {
         base_matrix: FloatMatrix4x4,
         clip_bounds: IntRect,
         layer_content_bounds: Vec<Option<FloatRect>>,
+        layers_filtering_one_image: Vec<bool>,
         backdrop_base_colors: Vec<Color>,
         masked_layers_starting_with_backdrop: Vec<bool>,
         run_record_sizes: Vec<usize>,
@@ -2723,6 +3535,7 @@ mod tests {
                 base_matrix: translation_matrix(100.0, 200.0, 0.0),
                 clip_bounds: IntRect::new(i32::MIN / 2, i32::MIN / 2, i32::MAX, i32::MAX),
                 layer_content_bounds: Vec::new(),
+                layers_filtering_one_image: Vec::new(),
                 backdrop_base_colors: Vec::new(),
                 masked_layers_starting_with_backdrop: Vec::new(),
                 run_record_sizes: Vec::new(),
@@ -2734,6 +3547,7 @@ mod tests {
             CanvasAtStart {
                 matrix: self.base_matrix,
                 clip_bounds: self.clip_bounds,
+                shown_rect: self.clip_bounds,
                 allows_lcd_text: false,
             }
         }
@@ -2747,6 +3561,7 @@ mod tests {
 
     impl ReplayPainter for RecordingPainter {
         type Raster = ();
+        type Image = ();
 
         fn set_matrix(&mut self, matrix: &FloatMatrix4x4) {
             self.events.push(PainterEvent::SetMatrix(*matrix));
@@ -2760,6 +3575,7 @@ mod tests {
         fn push_layer(&mut self, layer: &ReplayLayer) {
             self.events.push(PainterEvent::PushLayer(layer.opacity));
             self.layer_content_bounds.push(layer.content_bounds.get());
+            self.layers_filtering_one_image.push(layer.filters_single_image);
             if layer.backdrop_filter_bytes_size != 0 {
                 self.backdrop_base_colors.push(layer.backdrop_base_color);
             }
@@ -2772,20 +3588,19 @@ mod tests {
             self.events.push(PainterEvent::Pop);
         }
         fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]) {
-            self.events.push(PainterEvent::PushPlaneClip(vertices.len()));
+            self.events.push(PainterEvent::PushPlaneClip(vertices.to_vec()));
         }
         fn push_transform(&mut self, _transform: &AffineTransform) {}
 
-        fn push_clip_path_bytes(&mut self, _path_bytes: &[u8], _winding_rule: WindingRule, _mode: ClipMode) {}
+        fn push(&mut self) {}
+        fn clip_path_bytes(&mut self, _path_bytes: &[u8], _winding_rule: WindingRule, _mode: ClipMode) {}
 
-        fn play_command(&mut self, _command_type: DisplayListCommandType, _payload: &[u8]) {}
-        fn draw_glyph_run(&mut self, _payload: &[u8], _lcd_antialiased: bool) {}
-        fn fill_rect(&mut self, fill: &ResolvedFillRect) {
-            self.filled_rects.push(fill.rect);
+        fn draw_glyph_run(&mut self, _draw: &GlyphRunDraw<'_>, _paint: &Paint<'_, ()>) {}
+        fn bounds_of_glyph_run(&mut self, _draw: &GlyphRunDraw<'_>) -> FloatRect {
+            FloatRect::default()
         }
-        fn fill_rect_with_rounded_corners(&mut self, _fill: &ResolvedFillRectWithRoundedCorners) {}
-        fn stroke_rect(&mut self, _stroke: &ResolvedStrokeRect) {}
-        fn draw_composited_context(&mut self, _draw: &CompositedContextDraw) {}
+        fn with_image(&mut self, _source: &ImageSource, _use_image: UseImage<'_, Self>) {}
+        fn draw_image(&mut self, _image: &(), _draw: &ImageDraw<'_>) {}
         fn paints_on_gpu(&self) -> bool {
             false
         }
@@ -2793,13 +3608,20 @@ mod tests {
             None
         }
         fn draw_raster(&mut self, _raster: &(), _draw: &RasterDraw) {}
-        fn play_command_with_raster(
+        fn paint_image_frame(
             &mut self,
-            _command_type: DisplayListCommandType,
-            _payload: &[u8],
-            _raster: Option<&()>,
-        ) {
+            _size: IntSize,
+            _start: CanvasAtStart,
+            _paint: PaintRaster<'_, Self>,
+        ) -> Option<ImageFrameHandle> {
+            None
         }
+        fn fill(&mut self, shape: &Shape<'_>, _paint: &Paint<'_, ()>) {
+            if let Shape::Rect(rect) = shape {
+                self.filled_rects.push(*rect);
+            }
+        }
+        fn stroke(&mut self, _shape: &Shape<'_>, _stroke: &Stroke<'_>, _paint: &Paint<'_, ()>) {}
         fn draw_surface(&mut self, _draw: &SurfaceDraw) {}
 
         fn execute_run<'t>(
@@ -2811,6 +3633,47 @@ mod tests {
             canvas.painter.events.push(PainterEvent::Run(run_index));
             canvas.painter.run_record_sizes.push(records.len());
         }
+    }
+
+    #[test]
+    fn lcd_text_needs_an_opaque_background_only_where_pixels_are_shown() {
+        // As in a tile, whose border holds pixels around the page.
+        let shown_rect = IntRect::new(1, 1, 200, 100);
+        let start = CanvasAtStart {
+            matrix: FloatMatrix4x4::identity(),
+            // A partial repaint decides as a full one does.
+            clip_bounds: IntRect::new(50, 0, 10, 10),
+            shown_rect,
+            allows_lcd_text: true,
+        };
+        let draws_with_lcd = |background: IntRect, glyph_bounding_rect: IntRect| {
+            let mut painter = RecordingPainter::new();
+            let mut rasters = RasterCaches::default();
+            let mut canvas = ReplayCanvas::new(start, &mut painter, &mut rasters);
+            canvas.fill_rect_remembering_opaque_text_background(
+                background,
+                Color::from_rgb(255, 255, 255),
+                CompositingAndBlendingOperator::Normal,
+            );
+            canvas.draws_glyph_run_with_lcd_antialiasing(&DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(1),
+                glyphs: DisplayListDataSpan::default(),
+                rect: glyph_bounding_rect,
+                glyph_bounding_rect,
+                translation: FloatPoint::default(),
+                scale: 1.0,
+                horizontal_scale: 1.0,
+                color: Color::from_rgb(0, 0, 0),
+                orientation: GlyphRunOrientation::Horizontal,
+                font_smoothing: FontSmoothing::Auto,
+            })
+        };
+        assert!(draws_with_lcd(shown_rect, IntRect::new(20, 20, 50, 20)));
+        assert!(draws_with_lcd(shown_rect, IntRect::new(-10, 20, 300, 20)));
+        let left_half = IntRect::new(1, 1, 100, 100);
+        assert!(draws_with_lcd(left_half, IntRect::new(-10, 20, 50, 20)));
+        assert!(!draws_with_lcd(left_half, IntRect::new(80, 20, 50, 20)));
     }
 
     fn transform(matrix: FloatMatrix4x4, sorting_context_root_index: Option<SpatialNodeIndex>) -> SpatialData {
@@ -2829,13 +3692,15 @@ mod tests {
     }
 
     fn blurring(radius: f32) -> EffectNodeData {
+        filtering(Filter::blur(radius, radius, None))
+    }
+
+    fn filtering(filter: Filter) -> EffectNodeData {
         EffectNodeData::Effects(EffectsData {
             isolation: false,
             opacity: 1.0,
             blend_mode: CompositingAndBlendingOperator::Normal,
-            filter: Some(std::sync::Arc::new(
-                libgfx_rust::filter::Filter::blur(radius, radius, None).serialize(),
-            )),
+            filter: Some(std::sync::Arc::new(filter.serialize())),
             backdrop_filter: None,
         })
     }
@@ -2882,7 +3747,7 @@ mod tests {
             size: 0,
             context: ContextRef { spatial, ..context },
             ink_bounds,
-            has_compositor_metadata: false,
+            ..Default::default()
         }
     }
 
@@ -2984,6 +3849,66 @@ mod tests {
             .events
             .retain(|event| !matches!(event, PainterEvent::SetMatrix(_)));
         painter
+    }
+
+    #[test]
+    fn filtering_one_image_depends_on_the_whole_layer_even_when_replaying_a_span() {
+        use crate::display_list::builder::{DisplayListBuilder, PendingInlineClip};
+
+        let mut tree = identity_tree();
+        let brightness = filtering(Filter::color(libgfx_rust::ColorFilterType::Brightness, 0.6, None));
+        let layer = effect_under(&mut tree, brightness, EffectNodeIndex::NONE, ClipNodeIndex::NONE);
+        let context = context_of(ClipNodeIndex::NONE, layer);
+        let image = DrawScaledDecodedImageFrame {
+            dst_rect: visible_bounds().to_float(),
+            src_rect: FloatRect::default(),
+            frame_id: ImageFrameResourceId(1),
+            scaling_mode: ScalingMode::NearestNeighbor,
+            blend: Blend::NORMAL,
+            apply_force_dark: false,
+            force_dark_as_fill: false,
+        };
+        let clip = root_clip(&mut tree, visible_bounds().to_float());
+        let child = effect_under(&mut tree, effects(0.5), layer, ClipNodeIndex::NONE);
+        let replay_image = |image: DrawScaledDecodedImageFrame, other_content: Option<ContextRef>| {
+            let mut builder = DisplayListBuilder::new();
+            builder.append_with_inline_clips(
+                &image,
+                &[],
+                context,
+                &[PendingInlineClip::intersecting_device_rect(visible_bounds())],
+            );
+            let image_span = ListSpan::of_run(ChunkIndexInList(0), &builder.command_runs()[0]);
+            if let Some(other_content) = other_content {
+                builder.append(&fill(visible_bounds(), Color::default()), &[], other_content);
+            }
+            let mut painter = RecordingPainter::new();
+            replay_display_list(
+                &tree,
+                &list_of_one_chunk(builder.bytes(), builder.command_runs()),
+                Color::TRANSPARENT,
+                &ReplayFrame::unscrolled(0),
+                ReplaySelection {
+                    record_spans: Some(&[image_span]),
+                    ..Default::default()
+                },
+                ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
+            );
+            painter.layers_filtering_one_image
+        };
+        assert_eq!(replay_image(image, None), [true]);
+        let interpolated = DrawScaledDecodedImageFrame {
+            scaling_mode: ScalingMode::Bilinear,
+            ..image
+        };
+        assert_eq!(replay_image(interpolated, None), [false]);
+        // A second draw in the same run, a different run, or a child effect all need the group.
+        assert_eq!(replay_image(image, Some(context)), [false]);
+        assert_eq!(replay_image(image, Some(context_of(clip, layer))), [false]);
+        assert_eq!(
+            replay_image(image, Some(context_of(ClipNodeIndex::NONE, child))),
+            [false]
+        );
     }
 
     #[test]
@@ -4046,6 +4971,15 @@ mod tests {
         assert_eq!(pops, plane_clip_pushes);
         assert!(executed_runs >= runs.len());
         assert_eq!(painter.events.last(), Some(&PainterEvent::SetMatrix(base)));
+
+        // A tile to the right of the intersection sees the uncut plane and just one half of the split plane.
+        let mut tile = RecordingPainter::new();
+        tile.clip_bounds = IntRect::new(110, 200, 10, 10);
+        replay(&tree, &runs, &mut tile);
+        let count = |predicate: fn(&PainterEvent) -> bool| tile.events.iter().filter(|event| predicate(event)).count();
+        assert_eq!(count(|event| matches!(event, PainterEvent::PushPlaneClip(_))), 1);
+        assert_eq!(count(|event| matches!(event, PainterEvent::Pop)), 1);
+        assert_eq!(count(|event| matches!(event, PainterEvent::Run(_))), 2);
     }
 
     #[test]
@@ -4105,6 +5039,50 @@ mod tests {
         let (order, plane_clip_count) = order_and_plane_clip_count(&[(near, bounds), (turned, bounds)]);
         assert!(plane_clip_count > 0);
         assert!(order.len() > 2);
+    }
+
+    #[test]
+    fn tiles_share_depth_sorting_but_clip_in_their_own_device_space() {
+        let mut tree = identity_tree();
+        let context_root = tree.append_spatial(transform(FloatMatrix4x4::identity(), None), VISUAL_VIEWPORT_NODE_INDEX);
+        let first = tree.append_spatial(transform(rotate_y(45.0), Some(context_root)), context_root);
+        let second = tree.append_spatial(transform(rotate_y(-45.0), Some(context_root)), context_root);
+        let list = list_of_runs(
+            &[first, second].map(|plane| run(plane, ContextRef::default(), IntRect::new(-50, -50, 100, 100))),
+        );
+        let shared = GeometrySharedAmongReplays::default();
+        // The two tiles see opposite halves of the split plane. A scaled target needs its own plan.
+        for base_matrix in [
+            translation_matrix(-20.0, 0.0, 0.0),
+            translation_matrix(20.0, 0.0, 0.0),
+            scale_matrix(2.0, 2.0, 1.0),
+        ] {
+            let paint = |geometry| {
+                let mut painter = RecordingPainter::new();
+                painter.clip_bounds = visible_bounds();
+                painter.base_matrix = base_matrix;
+                replay_display_list(
+                    &tree,
+                    &list,
+                    Color::TRANSPARENT,
+                    &ReplayFrame::unscrolled(0),
+                    ReplaySelection {
+                        geometry_shared_among_replays: geometry,
+                        ..Default::default()
+                    },
+                    ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
+                );
+                painter.events
+            };
+            let events = paint(Some(&shared));
+            assert!(shared.depth_sorted_plan.get().is_some());
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, PainterEvent::PushPlaneClip(_)))
+            );
+            assert_eq!(events, paint(None));
+        }
     }
 
     #[test]

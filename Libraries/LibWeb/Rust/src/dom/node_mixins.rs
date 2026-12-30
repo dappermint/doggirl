@@ -11,9 +11,13 @@
 
 use hashbrown::HashSet;
 
-use super::insert::push_children;
+use super::adopt::adopt;
 use super::insert::with_nodes_to_insert;
 use super::node::NodeCell;
+use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
+use super::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
+use super::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
+use super::node_core::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS;
 use super::node_core::NodeType;
 use super::node_objects::create_document_fragment;
 use super::node_objects::create_text;
@@ -22,16 +26,15 @@ use super::pre_insert::ChildrenToExclude;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::ensure_pre_insert_validity_of;
 use super::pre_insert::pre_insert;
+use super::remove::DescendantRemoval;
+use super::remove::remove_all_children_with_steps;
 use super::replace::replace;
-use super::replace::replace_all;
 use super::replace::replace_all_collecting;
-use super::rooted_nodes::RootedNodeListCore;
+use super::replace::replace_all_with_nodes;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
 use super::strings::equals_ignoring_ascii_case;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// What an argument of the methods that take nodes and strings is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +64,15 @@ impl NodeOrString {
             NodeOrStringKind::String => None,
         }
     }
+
+    /// The argument as a node, replacing a string with a new Text node.
+    fn to_node(self, main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
+        self.node().unwrap_or_else(|| {
+            // SAFETY: The value of a string argument is the raw word of a live string.
+            let data = unsafe { BorrowedString::from_raw(self.value) }.to_utf16_string();
+            create_text(main_thread, document, data)
+        })
+    }
 }
 
 /// The method of the ParentNode or ChildNode mixin that insert_nodes_or_strings() runs.
@@ -84,12 +96,14 @@ pub(super) fn pre_insert_collecting(
     child: Option<NodeRef>,
     list: &mut RootedNodes<'_>,
 ) -> PreInsertValidity {
-    with_nodes_to_insert(node, list, |nodes| pre_insert(main_thread, node, parent, child, nodes))
+    with_nodes_to_insert(main_thread, node, Some(list), |main_thread, nodes| {
+        pre_insert(main_thread, node, parent, child, nodes)
+    })
 }
 
 /// https://dom.spec.whatwg.org/#convert-nodes-into-a-node
 ///
-/// `list` holds the nodes the strings are replaced with, and the nodes of inserting each node into the fragment. Answers
+/// `list` holds the arguments while appending them to a fragment, and the nodes of each insertion. Answers
 /// which DOMException to throw where appending a node to the fragment throws one.
 fn convert_nodes_into_a_node(
     main_thread: &mut MainThread<'_>,
@@ -100,22 +114,16 @@ fn convert_nodes_into_a_node(
     // To convert nodes into a node, given nodes and document, run these steps:
 
     // 1. Replace each string of nodes with a new Text node whose data is the string and node document is document.
-    let start = list.len();
-    for argument in nodes {
-        let node = match argument.node() {
-            Some(node) => node,
-            None => {
-                // SAFETY: The value of a string argument is the raw word of a live string.
-                let data = unsafe { BorrowedString::from_raw(argument.value) }.to_utf16_string();
-                create_text(main_thread, document, data)
-            }
-        };
-        list.push(node);
+    // 2. If nodes’s size is 1, then return nodes[0].
+    // NB: A single NodeRef stays rooted on the stack.
+    if let [argument] = nodes {
+        return Ok(argument.to_node(main_thread, document));
     }
 
-    // 2. If nodes’s size is 1, then return nodes[0].
-    if nodes.len() == 1 {
-        return Ok(list.get(start));
+    let start = list.len();
+    list.reserve(nodes.len());
+    for argument in nodes {
+        list.push(argument.to_node(main_thread, document));
     }
 
     // 3. Let fragment be a new DocumentFragment node whose node document is document.
@@ -180,12 +188,35 @@ fn append(
     check(pre_insert_collecting(main_thread, node, this, None, list))
 }
 
-/// OPTIMIZATION: Replaces all of the children of `this` with `nodes`, as replaceChildren() does, without making the
-///               DocumentFragment that converting the nodes into a node makes, which no one can observe, where there
-///               are two nodes or more, none a DocumentFragment, each with the node document of `this`, no parent and no
-///               second place in `nodes`, and `this` is no Document. Answers whether it did, or which DOMException to
-///               throw where the pre-insert validity of a node into `this` says to throw one.
-fn replace_children_without_fragment(
+/// Whether to consider transferring all of `source`'s children to `parent` in another document.
+/// Keep both trees in the light DOM and exclude editing, pending style work and listeners
+/// that would need to see the individual changes to the fragment.
+fn can_transfer_children(source: NodeRef, parent: NodeRef) -> bool {
+    if source.document() == parent.document()
+        || source.document_core().has_browsing_context()
+        || source.document_core().style_engine_host().is_some()
+        || !super::steps::children_changed_steps_do_nothing(source)
+    {
+        return false;
+    }
+    [source, parent].into_iter().all(|node| {
+        let document = node.document_core();
+        node.html_element_prefix().is_some()
+            && node.shadow_root().is_none()
+            && node.root() == node.document()
+            && !node.core().is_in_editable_subtree()
+            && !document.may_have_deferred_style_change_event()
+            && !document.may_have_blocking_wheel_event_listener()
+            && document.flags() & (DOCUMENT_HAS_EDITING_HISTORY | DOCUMENT_HAS_MUTATION_LISTENER) == 0
+            && !document.has_style_flag(DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS | DOCUMENT_STYLE_HAS_SPELLING_MARKERS)
+    })
+}
+
+/// Replace the children directly where no one can observe the temporary
+/// DocumentFragment. On failure the caller discards the list and converts
+/// the arguments as usual.
+/// https://dom.spec.whatwg.org/#convert-nodes-into-a-node
+fn try_replace_without_fragment(
     main_thread: &mut MainThread<'_>,
     this: NodeRef,
     nodes: &[NodeOrString],
@@ -194,7 +225,44 @@ fn replace_children_without_fragment(
     if nodes.len() < 2 || this.node_type() == NodeType::DOCUMENT_NODE {
         return Ok(false);
     }
-    let start = list.len();
+    if let Some(source) = nodes[0].node().and_then(|node| node.parent()) {
+        if !can_transfer_children(source, this) {
+            return Ok(false);
+        }
+        // OPTIMIZATION: The children of an element in another document are distinct, valid children
+        //               of this element and cannot be its ancestors.
+        //               Collect all of them in order, as in replaceChildren(...parsed.body.childNodes).
+        let mut children = source.children();
+        list.reserve(nodes.len());
+        for argument in nodes {
+            let Some(child) = children.next() else { return Ok(false) };
+            if argument.node() != Some(child) {
+                return Ok(false);
+            }
+            list.push(child);
+        }
+        if children.next().is_some() {
+            return Ok(false);
+        }
+        // NB: Check the old children too. Removing an iframe can abort a
+        //     navigation and run script that sees the fragment.
+        let Some(incoming_steps) = super::steps::check_for_transfer(source) else {
+            return Ok(false);
+        };
+        let Some(outgoing_steps) = super::steps::check_for_transfer(this) else {
+            return Ok(false);
+        };
+        // NB: No step can see another sibling in the fragment. Remove all the siblings together,
+        //     with a separate mutation record for each removal, before adopting them in order.
+        remove_all_children_with_steps(main_thread, source, false, incoming_steps);
+        for &node in list.as_slice() {
+            adopt(main_thread, node, this.document());
+        }
+        replace_all_with_nodes(main_thread, this, list, outgoing_steps);
+        return Ok(true);
+    }
+
+    // OPTIMIZATION: Distinct parentless nodes in this document need no removal or adoption.
     let mut seen = HashSet::with_capacity(nodes.len());
     for argument in nodes {
         let can_take = argument.node().filter(|&node| {
@@ -204,21 +272,15 @@ fn replace_children_without_fragment(
                 && seen.insert(core::ptr::from_ref(node.cell()))
         });
         let Some(node) = can_take else {
-            list.truncate(start);
             return Ok(false);
         };
         let validity = ensure_pre_insert_validity_of(main_thread, node, this, None, ChildrenToExclude::ParentsChildren);
         if validity != PreInsertValidity::Valid {
-            list.truncate(start);
             return Err(validity);
         }
         list.push(node);
     }
-    let removed_start = list.len();
-    push_children(this, list);
-    let (added_nodes, removed_nodes) = list.as_slice()[start..].split_at(removed_start - start);
-    replace_all(main_thread, None, this, added_nodes, removed_nodes);
-    list.truncate(start);
+    replace_all_with_nodes(main_thread, this, list, DescendantRemoval::RunSteps);
     Ok(true)
 }
 
@@ -229,9 +291,11 @@ fn replace_children(
     nodes: &[NodeOrString],
     list: &mut RootedNodes<'_>,
 ) -> Result<(), PreInsertValidity> {
-    if replace_children_without_fragment(main_thread, this, nodes, list)? {
+    debug_assert!(list.is_empty());
+    if try_replace_without_fragment(main_thread, this, nodes, list)? {
         return Ok(());
     }
+    list.truncate(0);
 
     // 1. Let node be the result of converting nodes into a node given nodes and this’s node document.
     let node = convert_nodes_into_a_node(main_thread, nodes, this.document(), list)?;
@@ -353,9 +417,12 @@ fn replace_with(
     // 5. If this’s parent is parent, replace this with node within parent.
     //    NOTE: This could have been inserted into node.
     if this.parent() == Some(parent) {
-        return check(with_nodes_to_insert(node, list, |nodes| {
-            replace(main_thread, this, node, parent, nodes)
-        }));
+        return check(with_nodes_to_insert(
+            main_thread,
+            node,
+            Some(list),
+            |main_thread, nodes| replace(main_thread, this, node, parent, nodes),
+        ));
     }
 
     // 6. Otherwise, pre-insert node into parent before viableNextSibling.
@@ -392,12 +459,11 @@ pub(super) fn insert_nodes_or_strings(
 ///
 /// Answers the node it returns, or which DOMException to throw, PreInsertValidity::InvalidAdjacentPosition where `where`
 /// matches no position.
-fn insert_adjacent(
+pub(crate) fn insert_adjacent(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     where_: &BorrowedString,
     node: NodeRef,
-    list: &mut RootedNodes<'_>,
 ) -> Result<Option<NodeRef>, PreInsertValidity> {
     // To insert adjacent, given an element element, string where, and a node node, run the steps associated with the
     // first ASCII case-insensitive match for where:
@@ -432,68 +498,25 @@ fn insert_adjacent(
         //     Throw a "SyntaxError" DOMException.
         return Err(PreInsertValidity::InvalidAdjacentPosition);
     };
-    check(pre_insert_collecting(main_thread, node, parent, child, list))?;
+    // Only insertAdjacentElement and insertAdjacentText use these steps.
+    debug_assert!(node.is_element() || node.node_type() == NodeType::TEXT_NODE);
+    check(pre_insert(main_thread, node, parent, child, &[node]))?;
     Ok(Some(node))
 }
 
-/// Runs insert adjacent given `element`, the string whose raw word is `where_`, and `node`, for DOM::Element, and
-/// answers which DOMException to throw if it throws one. Sets `inserted` to whether it returns the node rather than
-/// null. `list` holds the nodes of inserting.
-/// https://dom.spec.whatwg.org/#insert-adjacent
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, `where_` the raw word of a live string, `list` the core of an empty
-/// DOM::RootedNodeList that lives for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_insert_adjacent(
-    element: &NodeCell,
-    where_: usize,
-    node: &NodeCell,
-    list: &RootedNodeListCore,
-    inserted: &mut bool,
-) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (element, node) = (reference(element), reference(node));
-    // SAFETY: The string is live for the call.
-    let where_ = unsafe { BorrowedString::from_raw(where_) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    let result = insert_adjacent(&mut main_thread, element, &where_, node, &mut list);
-    *inserted = matches!(result, Ok(Some(_)));
-    validity_of(result.map(|_| ()))
-}
-
-/// The insertAdjacentText(where, data) method steps on `element`, with the strings whose raw words are `where_` and
-/// `data`, for DOM::Element, which answer which DOMException to throw if they throw one. `list` holds the nodes of
-/// inserting.
+/// The insertAdjacentText(where, data) method steps on `element`, which answer which DOMException to throw if they
+/// throw one.
 /// https://dom.spec.whatwg.org/#dom-element-insertadjacenttext
-///
-/// # Safety
-///
-/// The node must be live, `where_` and `data` the raw words of live strings, `list` the core of an empty
-/// DOM::RootedNodeList that lives for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_insert_adjacent_text(
-    element: &NodeCell,
-    where_: usize,
-    data: usize,
-    list: &RootedNodeListCore,
-) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The strings are live for the call.
-    let (where_, data) = unsafe { (BorrowedString::from_raw(where_), BorrowedString::from_raw(data)) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-
+pub(crate) fn insert_adjacent_text(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    where_: &BorrowedString,
+    data: BorrowedString,
+) -> Result<(), PreInsertValidity> {
     // 1. Let text be a new Text node whose data is data and node document is this’s node document.
-    let text = create_text(&mut main_thread, element, data.to_utf16_string());
+    let text = create_text(main_thread, element, data.to_utf16_string());
 
     // 2. Run insert adjacent, given this, where, and text.
     //    NOTE: This method returns nothing because it existed before we had a chance to design it.
-    validity_of(insert_adjacent(&mut main_thread, element, &where_, text, &mut list).map(|_| ()))
+    insert_adjacent(main_thread, element, where_, text).map(|_| ())
 }

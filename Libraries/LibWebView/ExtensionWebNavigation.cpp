@@ -11,6 +11,8 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/Bindings/NavigationType.h>
+#include <LibWebCommon/WebExtensions/DocumentId.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -153,12 +155,12 @@ void page_did_close(WebContentPage& page)
     release_parser_starts_awaiting_nothing();
 }
 
-void document_did_go_away(Web::HTML::CrossProcessId document_id)
+void document_did_go_away(WebContentPage const& page, Web::HTML::CrossProcessId document_id)
 {
     bool awaited_it = false;
     for (auto& [token, hold] : held_parser_starts())
-        awaited_it |= hold.awaited_recipients.remove(document_id);
-    replies_not_awaited().remove_all_matching([&](auto const& reply) { return reply.document_id == document_id; });
+        awaited_it |= hold.awaited_recipients.remove_all_matching([&](auto id, auto const& recipient) { return id == document_id && recipient.page == &page; });
+    replies_not_awaited().remove_all_matching([&](auto const& reply) { return reply.document_id == document_id && reply.page == &page; });
     // NB: This runs while a navigable changes or goes away, so the releases are sent once it is done.
     if (awaited_it)
         Core::deferred_invoke([] { release_parser_starts_awaiting_nothing(); });
@@ -206,9 +208,12 @@ static Optional<ExtensionNavigation> navigation_of(CanonicalNavigable const& nav
         return {};
     ExtensionNavigation navigation;
     navigation.tab_id = view->view_id();
+    navigation.is_private = view->is_private() == IsPrivate::Yes;
     navigation.frame_id = navigable.extension_frame_id();
     if (auto const* parent = navigable.parent())
         navigation.parent_frame_id = parent->extension_frame_id();
+    if (auto* parent = navigable.container_document())
+        navigation.parent_document_id = Web::WebExtensions::document_id_for_api(parent->id());
     navigation.url = url;
     return navigation;
 }
@@ -219,11 +224,11 @@ static void fire(StringView event_name, ExtensionNavigation const& navigation, O
 {
     auto full_event_name = MUST(String::formatted("webNavigation.{}", event_name));
     for (auto const& extension : Application::extension_registry().extensions()) {
-        if (!extension->uses_web_navigation())
+        if (!extension->uses_web_navigation() || !extension->may_run_in(navigation.is_private ? IsPrivate::Yes : IsPrivate::No))
             continue;
         Vector<Web::HTML::CrossProcessId> documents;
         HashMap<Web::HTML::CrossProcessId, NonnullRefPtr<WebContentPage>> pages;
-        WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
+        WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
             documents.append(document_id);
             pages.set(document_id, page); }, WebContentPage::IncludeDocumentsToCommit::Yes);
         // NB: A listener may inject into an about:blank or about:srcdoc document through the document that it inherits
@@ -236,7 +241,7 @@ static void fire(StringView event_name, ExtensionNavigation const& navigation, O
         // NB: Only an active document is waited for: one that is yet to commit may never run its listeners.
         HashTable<Web::HTML::CrossProcessId> active_documents;
         if (awaits_recipients)
-            WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage&, Web::HTML::CrossProcessId document_id) { active_documents.set(document_id); });
+            WebContentPage::for_each_extension_document(*extension, [&](WebContentPage&, Web::HTML::CrossProcessId document_id) { active_documents.set(document_id); });
         extension->for_each_web_navigation_recipient(event_name, navigation, documents, [&](Web::HTML::CrossProcessId document_id, String arguments_json) {
             auto page = pages.get(document_id);
             if (!page.has_value())
@@ -267,26 +272,29 @@ static void fire(StringView event_name, CanonicalNavigable const& navigable, URL
         return;
     if (complete)
         complete(*navigation);
+    // The previous document is still active before commit, and a failed navigation may never have a document.
+    if (!navigation->source_tab_id.has_value() && event_name != "onBeforeNavigate"sv && event_name != "onErrorOccurred"sv)
+        navigation->document_id = Web::WebExtensions::document_id_for_api(navigable.active_document().id());
     fire(event_name, *navigation, held_parser_start_token);
 }
 
-// NB: Extensions put nothing into the documents of private sessions, into the browser's own pages, or into those of a
-//     process that hosts a frame of an extension, and need not act before their scripts run.
+// NB: Extensions put nothing into the browser's own pages, or into those of a process that hosts a frame of an extension,
+//     and need not act before their scripts run. Only those that run in private sessions put anything into theirs.
 bool hold_parser_start(Web::HTML::CrossProcessId operation_id, CanonicalNavigable const& navigable, WebContentPage& page, CanonicalDocument const& document)
 {
     if (!s_an_extension_uses_web_navigation)
         return false;
-    if (page.client().is_private() == IsPrivate::Yes || page.client().hosted_extension_uuid().has_value() || document.is_the_browsers_own() || document.creation_url() == URL::about_error())
+    if (page.client().hosted_extension_uuid().has_value() || document.is_the_browsers_own() || document.creation_url() == URL::about_error())
         return false;
     auto navigation = navigation_of(navigable, document.creation_url());
     if (!navigation.has_value())
         return false;
     auto principal_url = ExtensionContentScripts::principal_url_of(navigable, document.origin());
     auto holds = any_of(Application::extension_registry().extensions(), [&](auto const& extension) {
-        if (!extension->uses_web_navigation())
+        if (!extension->uses_web_navigation() || !extension->may_run_in(page.client().is_private()))
             return false;
         Vector<Web::HTML::CrossProcessId> documents;
-        WebContentPage::for_each_extension_document(*extension, IsPrivate::No, [&](WebContentPage&, Web::HTML::CrossProcessId document_id) { documents.append(document_id); }, WebContentPage::IncludeDocumentsToCommit::Yes);
+        WebContentPage::for_each_extension_document(*extension, [&](WebContentPage&, Web::HTML::CrossProcessId document_id) { documents.append(document_id); }, WebContentPage::IncludeDocumentsToCommit::Yes);
         return extension->holds_parser_start(document.creation_url(), principal_url, navigation->tab_id, documents);
     });
     if (!holds)
@@ -420,9 +428,9 @@ void navigation_did_fail(CanonicalNavigable const& navigable, URL::URL const& ur
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/onCommitted
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/onReferenceFragmentUpdated
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/onHistoryStateUpdated
-void navigation_did_commit(CanonicalNavigable const& navigable, URL::URL const& previous_url, Commit commit, Optional<URL::URL const&> committed_url)
+void navigation_did_commit(CanonicalNavigable const& navigable, URL::URL const& previous_url, Commit commit, CommitDetails details)
 {
-    auto const& url = committed_url.has_value() ? *committed_url : navigable.active_document_url();
+    auto const& url = details.url.has_value() ? *details.url : navigable.active_document_url();
     StringView event_name;
     switch (commit) {
     case Commit::NewDocument:
@@ -448,10 +456,20 @@ void navigation_did_commit(CanonicalNavigable const& navigable, URL::URL const& 
         event_name = "onHistoryStateUpdated"sv;
         break;
     }
-    fire(event_name, navigable, url, [&](ExtensionNavigation& navigation) {
-        // FIXME: Tell what made the navigation, as a link, the browser's UI, a reload or a form, and whether it went back
-        //        or forward in history.
-        navigation.transition_type = navigable.is_top_level_traversable() ? "link"sv : "auto_subframe"sv; }, commit == Commit::NewDocument ? parser_start_held_for(navigable) : Optional<u64> {});
+    auto describe_transition = [&](ExtensionNavigation& navigation) {
+        navigation.is_forward_back = details.navigation_type == Web::Bindings::NavigationType::Traverse;
+        navigation.is_server_redirect = details.loader && details.loader->was_redirected();
+        // As in Firefox, a subframe keeps its transition type even on reload.
+        if (!navigable.is_top_level_traversable())
+            navigation.transition_type = "auto_subframe"sv;
+        else if (details.navigation_type == Web::Bindings::NavigationType::Reload)
+            navigation.transition_type = "reload"sv;
+        else if (details.loader && details.loader->request().csp_navigation_type == Web::ContentSecurityPolicy::Directives::NavigationType::FormSubmission)
+            navigation.transition_type = "form_submit"sv;
+        else
+            navigation.transition_type = "link"sv;
+    };
+    fire(event_name, navigable, url, move(describe_transition), commit == Commit::NewDocument ? parser_start_held_for(navigable) : Optional<u64> {});
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/onDOMContentLoaded
@@ -482,31 +500,63 @@ void initial_about_blank_did_complete(CanonicalNavigable const& navigable)
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getFrame
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation/getAllFrames
-void handle_frames_request(WebContentPage& page, Extension const& extension, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json)
+void handle_frames_request(Extension const& extension, ExtensionAPIReply reply, StringView function_name, StringView arguments_json)
 {
-    // NB: Only the frames of the tab that the details name are collected. The Hub checks the details, and finds no
-    //     such tab if they name none.
+    // Collect only the requested tab. With only a document ID, stop at the tab containing it. The API
+    // checks the arguments and any extra constraints on the document in either case.
     Optional<u64> tab_id;
+    Optional<String> document_id;
     if (auto arguments = JsonValue::from_string(arguments_json); !arguments.is_error() && arguments.value().is_array()) {
         auto const& array = arguments.value().as_array();
-        if (array.size() == 1 && array[0].is_object())
-            tab_id = array[0].as_object().get_u64("tabId"sv);
+        if (array.size() == 1 && array[0].is_object()) {
+            auto const& details = array[0].as_object();
+            tab_id = details.get_u64("tabId"sv);
+            if (auto id = details.get_string("documentId"sv); function_name == "getFrame"sv && id.has_value())
+                document_id = *id;
+        }
     }
     Vector<ExtensionFrame> frames;
-    if (auto view = tab_id.has_value() ? ViewImplementation::find_view_by_id(*tab_id) : OptionalNone {};
-        view.has_value() && ExtensionTabs::is_tab(*view) && view->has_traversable()) {
-        view->traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-            auto frame = navigation_of(navigable, navigable.active_document_url());
-            if (frame.has_value())
-                frames.append({ frame->tab_id, frame->frame_id, frame->parent_frame_id, frame->url.serialize().to_byte_string(), shows_error_document(navigable) });
+    bool discarded = false;
+    auto collect_frames = [&](ViewImplementation& view) {
+        if (!ExtensionTabs::is_tab_of(extension, view) || !view.has_traversable())
             return IterationDecision::Continue;
+        // An unloaded tab is still a valid tab ID for argument checking, but has no live
+        // documents. Skip it altogether when looking up a document across all tabs.
+        if (view.is_discarded()) {
+            if (!tab_id.has_value())
+                return IterationDecision::Continue;
+            discarded = true;
+        }
+        return view.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+            auto id = Web::WebExtensions::document_id_for_api(navigable.active_document().id());
+            if (document_id.has_value() && !document_id->bytes_as_string_view().equals_ignoring_ascii_case(id))
+                return IterationDecision::Continue;
+            auto frame = navigation_of(navigable, navigable.active_document_url());
+            if (frame.has_value()) {
+                frames.append({
+                    .tab_id = frame->tab_id,
+                    .frame_id = frame->frame_id,
+                    .parent_frame_id = frame->parent_frame_id,
+                    .document_id = move(id),
+                    .parent_document_id = move(frame->parent_document_id),
+                    .url = frame->url.serialize().to_byte_string(),
+                    .error_occurred = shows_error_document(navigable),
+                });
+            }
+            return document_id.has_value() ? IterationDecision::Break : IterationDecision::Continue;
         });
+    };
+    if (tab_id.has_value()) {
+        if (auto view = ViewImplementation::find_view_by_id(*tab_id); view.has_value())
+            collect_frames(*view);
+    } else if (document_id.has_value() && document_id->bytes().size() == 32) {
+        ViewImplementation::for_each_view(move(collect_frames));
     }
     auto answer = extension.handle_web_navigation_frames_request(function_name, arguments_json, frames);
     if (answer.kind == ExtensionAPIAnswer::Kind::Result)
-        page.async_deliver_extension_api_response(document_id, {}, request_id, {}, move(answer.value));
+        reply({}, discarded ? "null"_string : move(answer.value));
     else
-        page.async_deliver_extension_api_response(document_id, {}, request_id, move(answer.value), {});
+        reply(move(answer.value), {});
 }
 
 }

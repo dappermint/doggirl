@@ -18,8 +18,8 @@
 
 use super::description::ArchitectureOpcode;
 use super::description::{
-    BinaryOperation, FloatCondition, FloatingPointOperation, IntegerWidth, MemoryWidth, Operation, OverflowOperation,
-    PairWidth, ShiftOperation, SignCondition, ZeroCondition,
+    BinaryOperation, EqualityCondition, FloatCondition, FloatingPointOperation, IntegerWidth, MemoryWidth, Operation,
+    OverflowOperation, PairWidth, ShiftOperation, SignCondition, ZeroCondition,
 };
 use super::finalize_support::Emit;
 use super::ir::AllocatedOperand;
@@ -191,6 +191,8 @@ pub(crate) trait Backend: Sync {
 
     fn finalize_vm_load(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]);
 
+    fn finalize_cage_offset_mask(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]);
+
     /// Materialize the current program counter as a value. Targets that do not
     /// keep it in a register derive it from their dispatch state here.
     fn finalize_program_counter_load(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]);
@@ -255,6 +257,14 @@ pub(crate) trait Backend: Sync {
         emit: &mut Emit<'_>,
         width: PairWidth,
         indexed: bool,
+        operands: &[AllocatedOperand],
+    ) -> Result<(), CompileError>;
+
+    fn finalize_all_bits_branch(
+        &self,
+        emit: &mut Emit<'_>,
+        width: IntegerWidth,
+        condition: EqualityCondition,
         operands: &[AllocatedOperand],
     ) -> Result<(), CompileError>;
 

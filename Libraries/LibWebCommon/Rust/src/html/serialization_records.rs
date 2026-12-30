@@ -17,6 +17,7 @@
 //! format, and holds integers as LEB128 varints and everything else in little-endian byte order.
 
 use core::cell::Cell;
+use std::borrow::Cow;
 
 use ak::Utf16StringUnits;
 
@@ -35,6 +36,86 @@ const STORAGE_FORMAT_FLAGS: u64 = 0;
 pub enum SerializationType {
     Ipc,
     Storage,
+}
+
+/// HTML::ValueTag, the tags of the values of a record, which are part of the stable storage serialization format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ValueTag {
+    UndefinedPrimitive = 1,
+    NullPrimitive = 2,
+    BooleanPrimitive = 3,
+    NumberPrimitive = 4,
+    StringPrimitive = 5,
+    BigIntPrimitive = 6,
+    BooleanObject = 7,
+    NumberObject = 8,
+    StringObject = 9,
+    BigIntObject = 10,
+    DateObject = 11,
+    RegExpObject = 12,
+    MapObject = 13,
+    SetObject = 14,
+    ArrayObject = 15,
+    ErrorObject = 16,
+    Object = 17,
+    ObjectReference = 18,
+    GrowableSharedArrayBuffer = 19,
+    SharedArrayBuffer = 20,
+    ResizeableArrayBuffer = 21,
+    ArrayBuffer = 22,
+    ArrayBufferView = 23,
+    SerializableObject = 24,
+    Int32Primitive = 25,
+    EndObject = 0xFF,
+}
+
+impl ValueTag {
+    pub fn decodable_from(raw_tag: u8, format: SerializationType) -> Option<Self> {
+        Some(match raw_tag {
+            1 => Self::UndefinedPrimitive,
+            2 => Self::NullPrimitive,
+            3 => Self::BooleanPrimitive,
+            4 => Self::NumberPrimitive,
+            5 => Self::StringPrimitive,
+            6 => Self::BigIntPrimitive,
+            7 => Self::BooleanObject,
+            8 => Self::NumberObject,
+            9 => Self::StringObject,
+            10 => Self::BigIntObject,
+            11 => Self::DateObject,
+            12 => Self::RegExpObject,
+            13 => Self::MapObject,
+            14 => Self::SetObject,
+            15 => Self::ArrayObject,
+            16 => Self::ErrorObject,
+            17 => Self::Object,
+            18 => Self::ObjectReference,
+            19 if format == SerializationType::Ipc => Self::GrowableSharedArrayBuffer,
+            20 if format == SerializationType::Ipc => Self::SharedArrayBuffer,
+            21 => Self::ResizeableArrayBuffer,
+            22 => Self::ArrayBuffer,
+            23 => Self::ArrayBufferView,
+            24 => Self::SerializableObject,
+            25 => Self::Int32Primitive,
+            _ => return None,
+        })
+    }
+}
+
+fn storage_serialization_record_for_primitive(tag: ValueTag) -> Vec<u8> {
+    let mut encoder = RecordEncoder::new(SerializationType::Storage);
+    encoder.encode_u8(tag as u8);
+    encoder.into_bytes()
+}
+
+// NB: StructuredSerializeForStorage(undefined) and StructuredSerializeForStorage(null), without a JS VM.
+pub fn storage_serialization_record_for_undefined() -> Vec<u8> {
+    storage_serialization_record_for_primitive(ValueTag::UndefinedPrimitive)
+}
+
+pub fn storage_serialization_record_for_null() -> Vec<u8> {
+    storage_serialization_record_for_primitive(ValueTag::NullPrimitive)
 }
 
 fn append_unsigned_leb128(data: &mut Vec<u8>, mut value: u64) {
@@ -154,32 +235,28 @@ impl RecordEncoder {
     /// A string, whose Latin-1 storage the record keeps: an IPC record holds whether the string has it and the length of
     /// the string, and a storage record holds both in one varint, the length shifted left by one.
     pub fn encode_utf16_string(&mut self, string: Utf16StringUnits<'_>) {
-        let (has_latin1_storage, length) = match string {
-            Utf16StringUnits::Ascii(characters) | Utf16StringUnits::Latin1(characters) => (true, characters.len()),
-            Utf16StringUnits::Utf16(code_units) => (false, code_units.len()),
-        };
+        let view = ak::Utf16View::from(string);
+        let has_latin1_storage = matches!(view, ak::Utf16View::Latin1(_));
+        let bytes = view.as_storage_bytes();
         match self.serialization_type {
             SerializationType::Ipc => {
+                self.data.reserve(5 + bytes.len());
                 self.encode_bool(has_latin1_storage);
-                self.encode_ipc_size(length);
+                self.encode_ipc_size(view.len());
             }
             SerializationType::Storage => {
-                append_unsigned_leb128(&mut self.data, ((length as u64) << 1) | u64::from(has_latin1_storage));
-            }
-        }
-        match string {
-            Utf16StringUnits::Ascii(characters) | Utf16StringUnits::Latin1(characters) => {
-                self.data.extend_from_slice(characters);
-            }
-            Utf16StringUnits::Utf16(code_units) => {
-                for &code_unit in code_units {
-                    match self.serialization_type {
-                        SerializationType::Ipc => self.data.extend_from_slice(&code_unit.to_ne_bytes()),
-                        SerializationType::Storage => self.data.extend_from_slice(&code_unit.to_le_bytes()),
-                    }
+                let header = ((view.len() as u64) << 1) | u64::from(has_latin1_storage);
+                let header_size = (header | 1).ilog2() as usize / 7 + 1;
+                self.data.reserve(header_size + bytes.len());
+                append_unsigned_leb128(&mut self.data, header);
+                #[cfg(target_endian = "big")]
+                if let ak::Utf16View::Utf16(units) = view {
+                    self.data.extend(units.iter().copied().flat_map(u16::to_le_bytes));
+                    return;
                 }
             }
         }
+        self.data.extend_from_slice(bytes);
     }
 
     pub fn encode_bytes(&mut self, bytes: &[u8]) {
@@ -212,7 +289,18 @@ pub struct DecodeError(pub &'static str);
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodedString<'a> {
     Latin1(&'a [u8]),
-    Utf16(Vec<u16>),
+    /// Unaligned pairs in native byte order, borrowed unless the storage
+    /// record needs its byte order changed.
+    Utf16(Cow<'a, [[u8; 2]]>),
+}
+
+impl From<DecodedString<'_>> for ak::Utf16String {
+    fn from(string: DecodedString<'_>) -> Self {
+        match string {
+            DecodedString::Latin1(bytes) => Self::from_latin1(bytes),
+            DecodedString::Utf16(units) => Self::from_utf16_ne_bytes(&units),
+        }
+    }
 }
 
 /// The bytes of a record, from which the decode functions read what the encode functions of RecordEncoder wrote. They
@@ -397,25 +485,23 @@ impl<'a> RecordDecoder<'a> {
                 (header & 1 != 0, storage_size(header >> 1)?)
             }
         };
+        if length > ak::MAX_LENGTH_IN_CODE_UNITS {
+            return Err(DecodeError("Structured serialization string is too long"));
+        }
         if has_latin1_storage {
             return Ok(DecodedString::Latin1(self.read_bytes(length)?));
         }
         let byte_count = length
             .checked_mul(2)
             .ok_or(DecodeError("Truncated structured serialization record"))?;
-        let bytes = self.read_bytes(byte_count)?;
-        let code_unit_from_bytes = match self.serialization_type {
-            SerializationType::Ipc => u16::from_ne_bytes,
-            SerializationType::Storage => u16::from_le_bytes,
-        };
-        Ok(DecodedString::Utf16(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&bytes| code_unit_from_bytes(bytes))
-                .collect(),
-        ))
+        let pairs = self.read_bytes(byte_count)?.as_chunks::<2>().0;
+        #[cfg(target_endian = "big")]
+        if self.serialization_type == SerializationType::Storage {
+            return Ok(DecodedString::Utf16(Cow::Owned(
+                pairs.iter().map(|&[a, b]| [b, a]).collect(),
+            )));
+        }
+        Ok(DecodedString::Utf16(Cow::Borrowed(pairs)))
     }
 
     pub fn decode_bytes(&self) -> Result<&'a [u8], DecodeError> {
@@ -533,6 +619,26 @@ mod tests {
             storage(|encoder| encoder.encode_utf16_string(Utf16StringUnits::Utf16(&[0x41, 0xd800, 0x42]))),
             [0x06, 0x41, 0x00, 0x00, 0xd8, 0x42, 0x00]
         );
+    }
+
+    #[test]
+    fn the_record_preserves_wide_storage_even_for_latin1_text() {
+        assert_eq!(
+            storage(|encoder| encoder.encode_utf16_string(Utf16StringUnits::Utf16(&[0, 0xe9, 0xff]))),
+            [6, 0, 0, 0xe9, 0, 0xff, 0]
+        );
+        for format in [SerializationType::Ipc, SerializationType::Storage] {
+            for units in [&[0, 0xe9, 0xff], &[0xd800, 0, 0xdc00]] {
+                round_trip(
+                    format,
+                    |encoder| encoder.encode_utf16_string(Utf16StringUnits::Utf16(units)),
+                    |decoder| {
+                        let string = ak::Utf16String::from(decoder.decode_utf16_string().unwrap());
+                        assert_eq!(string.to_utf16().as_ref(), units);
+                    },
+                );
+            }
+        }
     }
 
     #[test]
@@ -664,7 +770,9 @@ mod tests {
                     );
                     assert_eq!(
                         decoder.decode_utf16_string(),
-                        Ok(DecodedString::Utf16(vec![0x68, 0xe9, 0xd83e, 0xdeac]))
+                        Ok(DecodedString::Utf16(Cow::Borrowed(
+                            &[0x68, 0xe9, 0xd83e, 0xdeac].map(u16::to_ne_bytes)
+                        )))
                     );
                     assert_eq!(decoder.decode_utf16_string(), Ok(DecodedString::Latin1(b"")));
                     assert_eq!(decoder.decode_bytes(), Ok(&[0xde, 0xad, 0xbe, 0xef][..]));
@@ -787,5 +895,16 @@ mod tests {
         assert!(storage_decoder(&record).decode_big_int().is_err());
         let record = storage_record(&[0x01, 0x00]);
         assert_eq!(storage_decoder(&record).decode_big_int(), Ok((false, &[][..])));
+    }
+
+    #[test]
+    fn storage_records_cannot_refer_to_shared_buffers() {
+        for tag in [ValueTag::SharedArrayBuffer, ValueTag::GrowableSharedArrayBuffer] {
+            let mut record = RecordEncoder::new(SerializationType::Storage);
+            record.encode_u8(tag as u8);
+            let reader = RecordDecoder::new(SerializationType::Storage, record.bytes()).unwrap();
+            assert!(ValueTag::decodable_from(reader.decode_u8().unwrap(), reader.serialization_type()).is_none());
+            assert!(ValueTag::decodable_from(tag as u8, SerializationType::Ipc) == Some(tag));
+        }
     }
 }

@@ -25,6 +25,7 @@
 #include <sys/types.h>
 
 class QImage;
+class QScreen;
 class QWindow;
 
 struct wl_buffer;
@@ -51,6 +52,8 @@ public:
     static OwnPtr<WaylandPageSurface> create();
     virtual ~WaylandPageSurface() override;
 
+    Optional<QRect> surface_rect(QWindow const&, QPoint logical_position, QRect logical_clip, QRect device_pixel_target);
+
     struct Frame {
         Gfx::SharedImageBuffer const& shared_image_buffer;
         Gfx::LinuxDmaBufHandle const& dmabuf;
@@ -61,11 +64,11 @@ public:
         i32 bitmap_id { -1 };
         // The part of the dma-buf to show, in its pixels.
         QRect source;
-        // Where to show it, in the logical coordinates of the window's surface.
+        // Where to show it, in Wayland surface coordinates.
         QPoint position;
         QSize destination;
-        // Whether the backing store may hold different pixels than when it was last presented.
-        bool has_new_content { true };
+        // What changed since the surface last showed a frame of the page, in the pixels of the dma-buf.
+        QRect damage;
     };
 
     enum class PresentResult {
@@ -99,9 +102,8 @@ public:
     // Whether the compositor may still read the buffer that shows this backing store.
     bool holds_backing_store(u64 page_id, i32 bitmap_id) const;
 
-    // An image over the page, such as the address of a hovered link, at a position in the logical coordinates of the
-    // window's surface. It changes on screen together with the parent's next commit. False if the window has no surface.
-    bool show_overlay(QWindow& parent, QImage const&, QPoint position);
+    // An image over the page, such as the address of a hovered link. It changes on screen with the parent's next commit.
+    bool show_overlay(QWindow& parent, QImage const&, QPoint logical_position);
     void hide_overlay();
 
     struct HeldBackingStore {
@@ -181,12 +183,16 @@ private:
     wl_subsurface* m_subsurface { nullptr };
 
     QPointer<QWindow> m_parent;
+    QPointer<QScreen> m_screen;
+    double m_screen_device_pixel_ratio { 0 };
+    int m_output_scale { 1 };
     wl_surface* m_parent_surface { nullptr };
     u32 m_parent_surface_id { 0 };
 
     Optional<QPoint> m_position;
     bool m_position_needs_parent_commit { false };
     Buffer const* m_presented_buffer { nullptr };
+    u64 m_presented_page_id { 0 };
     QRect m_presented_source;
     QSize m_presented_destination;
     bool m_is_synchronized { false };

@@ -1,3 +1,6 @@
+misspelled target: true
+unknown option: true
+extra argument: true
 func: top "Scripting top"
 args: top "1 two"
 args of a string: error: 'args' must be an array.
@@ -9,10 +12,28 @@ files: top 2
 toJSON of an earlier file: top false
 earlier file throws: top threw true thrown by a file
 all frames: top "top.executescript.localhost", frame "frame.executescript.localhost"
+documents match senders: true
+distinct documents: true
+document on error: failed, true
+frame document twice: frame "frame.executescript.localhost"
+no documents: []
+invalid world without documents: error: BAD is not a value of world
+bad document ID: error: Invalid documentId: xyz
+missing document: error: Invalid documentId: 11111111111111111111111111111111
+title after missing document: top "Scripting top"
+document and frame: error: Cannot specify both 'documentIds' and 'frameIds'.
+document and all frames: error: Cannot specify both 'allFrames' and 'documentIds'.
 frame 0: top "top.executescript.localhost"
 no frames: []
+invalid timing without frames: error: injectImmediately is not a boolean
 no such frame: error: Invalid frame IDs: [9007199254740992].
-undefined: top null
+undefined: top undefined
+bytes: 5,6
+properties: true, true, /abc/i, true
+uncloneable: error: The script result could not be cloned
+uncloneable child: true, true, false, ok
+uncloneable top: true, true, false, ok
+chrome undefined: true
 throws: top threw true thrown
 promise: top "later"
 rejected promise: top threw true rejected
@@ -20,8 +41,15 @@ isolated world: top "undefined"
 main world: top "number"
 main world API: top "undefined"
 injectImmediately: top 3
+invalid origin without documents: error: BAD is not a value of origin
+invalid insert: true, color top "rgb(0, 0, 0)"
 insertCSS: undefined, color top "rgb(1, 2, 3)"
+invalid removal: true, color top "rgb(1, 2, 3)"
 removeCSS: undefined, color top "rgb(0, 0, 0)"
+insertCSS file: undefined, color top "rgb(1, 2, 3)"
+removeCSS file: undefined, color top "rgb(0, 0, 0)"
+insertCSS by document: undefined, top "rgb(0, 0, 0)", frame "rgb(1, 2, 3)"
+removeCSS by document: undefined, top "rgb(0, 0, 0)", frame "rgb(0, 0, 0)"
 insertCSS of the user origin: undefined, color top "rgb(1, 2, 3)"
 removeCSS of the author origin: undefined, color top "rgb(1, 2, 3)"
 removeCSS of the user origin: undefined, color top "rgb(0, 0, 0)"

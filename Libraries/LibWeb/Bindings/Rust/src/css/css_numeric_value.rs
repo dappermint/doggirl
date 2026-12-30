@@ -25,11 +25,12 @@ use super::css_math_negate::CSSMathNegate;
 use super::css_math_product::CSSMathProduct;
 use super::css_math_sum::CSSMathSum;
 use super::css_math_value::CSSMathValue;
+use super::css_numeric_array::CSSNumericArray;
 use super::css_style_value::{AnyCSSStyleValue, CSSStyleValue, PerformTypeCheck};
 use super::css_unit_value::CSSUnitValue;
 use super::typed_om;
 use crate::bindings::conversions::{ToJs, UsvString};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, wrap};
+use crate::bindings::interface::{Ref, Wrappable, inherits, wrap};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
@@ -104,15 +105,15 @@ impl Deref for AnyCSSNumericValue {
     fn deref(&self) -> &CSSNumericValue {
         match self {
             Self::CSSNumericValue(object) => object,
-            Self::CSSMathClamp(object) => object.math_value().parent(),
-            Self::CSSMathInvert(object) => object.math_value().parent(),
-            Self::CSSMathMax(object) => object.math_value().parent(),
-            Self::CSSMathMin(object) => object.math_value().parent(),
-            Self::CSSMathNegate(object) => object.math_value().parent(),
-            Self::CSSMathProduct(object) => object.math_value().parent(),
-            Self::CSSMathSum(object) => object.math_value().parent(),
-            Self::CSSMathValue(object) => <CSSMathValue as Inherits<CSSNumericValue>>::parent(object),
-            Self::CSSUnitValue(object) => <CSSUnitValue as Inherits<CSSNumericValue>>::parent(object),
+            Self::CSSMathClamp(object) => object,
+            Self::CSSMathInvert(object) => object,
+            Self::CSSMathMax(object) => object,
+            Self::CSSMathMin(object) => object,
+            Self::CSSMathNegate(object) => object,
+            Self::CSSMathProduct(object) => object,
+            Self::CSSMathSum(object) => object,
+            Self::CSSMathValue(object) => object,
+            Self::CSSUnitValue(object) => object,
         }
     }
 }
@@ -154,7 +155,7 @@ impl AnyCSSNumericValue {
     }
 
     pub(crate) fn numeric_value_style_value(&self) -> &CSSStyleValue {
-        self.deref().parent()
+        self.deref()
     }
 
     /// Tells the part of the object that all CSSStyleValues have which object it is the part of.
@@ -330,7 +331,7 @@ impl AnyCSSNumericValue {
     fn with_rectified_values<'vm>(
         &self,
         vm: &'vm Vm,
-        own_values: Option<&[Self]>,
+        own_values: Option<Ref<CSSNumericArray>>,
         initial_values: &MarkedVec<'_, CSSNumberish>,
     ) -> MarkedVec<'vm, Self> {
         // 1. Replace each item of values with the result of rectifying a numberish value for the item.
@@ -339,7 +340,7 @@ impl AnyCSSNumericValue {
         // NB: We reorder the steps a little to avoid the awkward prepending.
         let values = MarkedVec::new(vm);
         match own_values {
-            Some(own_values) => values.extend_from_slice(own_values),
+            Some(own_values) => values.extend_from_slice(own_values.values()),
             None => values.push(*self),
         }
         for value in initial_values.values().iter() {
@@ -353,7 +354,6 @@ impl AnyCSSNumericValue {
             Self::CSSMathSum(math_sum) => Some(math_sum.numeric_array()),
             _ => None,
         };
-        let own_values = own_values.as_ref().map(|array| array.values());
         let values = self.with_rectified_values(vm, own_values, initial_values);
 
         // 3. If all of the items in values are CSSUnitValues and have the same unit, return a new CSSUnitValue whose
@@ -375,7 +375,6 @@ impl AnyCSSNumericValue {
             Self::CSSMathProduct(math_product) => Some(math_product.numeric_array()),
             _ => None,
         };
-        let own_values = own_values.as_ref().map(|array| array.values());
         let values = self.with_rectified_values(vm, own_values, initial_values);
 
         // 3. If all of the items in values are CSSUnitValues with unit internal slot set to "number", return a new
@@ -461,6 +460,7 @@ pub(crate) fn rectify_a_numberish_value(vm: &Vm, numberish: &CSSNumberish, unit:
 
 // https://drafts.css-houdini.org/css-typed-om-1/#cssnumericvalue
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSNumericValue {
     style_value: CSSStyleValue,
     // https://drafts.css-houdini.org/css-typed-om-1/#cssnumericvalue-type
@@ -470,11 +470,7 @@ pub(crate) struct CSSNumericValue {
 
 impl Wrappable for CSSNumericValue {}
 
-impl Inherits<CSSStyleValue> for CSSNumericValue {
-    fn parent(&self) -> &CSSStyleValue {
-        &self.style_value
-    }
-}
+inherits!(CSSNumericValue, CSSStyleValue, style_value);
 
 fn to_om_numeric_base_type(base_type: usize) -> CSSNumericBaseType {
     match base_type {
@@ -576,7 +572,6 @@ impl CSSNumericValue {
             AnyCSSNumericValue::CSSMathMin(math_min) => Some(math_min.numeric_array()),
             _ => None,
         };
-        let own_values = own_values.as_ref().map(|array| array.values());
         let values = this.with_rectified_values(vm, own_values, &initial_values);
 
         // 3. If all of the items in values are CSSUnitValues and have the same unit, return a new CSSUnitValue whose
@@ -605,7 +600,6 @@ impl CSSNumericValue {
             AnyCSSNumericValue::CSSMathMax(math_max) => Some(math_max.numeric_array()),
             _ => None,
         };
-        let own_values = own_values.as_ref().map(|array| array.values());
         let values = this.with_rectified_values(vm, own_values, &initial_values);
 
         // 3. If all of the items in values are CSSUnitValues and have the same unit, return a new CSSUnitValue whose
@@ -678,11 +672,10 @@ impl CSSNumericValue {
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssnumericvalue-parse
     pub(crate) fn parse(cx: &BrandedCallContext<'_>, css_text: UsvString) -> WebIdlResult<AnyCSSNumericValue> {
         // The parse(cssText) method, when called, must perform the following steps:
-        let value = parse_a_numeric_value(&css_text.into_utf16_string()).ok_or_else(|| {
-            Exception::syntax_error(Utf16String::from_utf8("Input is not a numeric component value."))
-        })?;
+        let value = parse_a_numeric_value(&css_text.into_utf16_string())
+            .ok_or_else(|| Exception::dom("SyntaxError", "Input is not a numeric component value."))?;
         typed_om::reify_a_numeric_value(cx.vm(), &value)
-            .ok_or_else(|| Exception::syntax_error(Utf16String::from_utf8("Unable to reify this math function.")))
+            .ok_or_else(|| Exception::dom("SyntaxError", "Unable to reify this math function."))
     }
 }
 
@@ -694,9 +687,7 @@ impl AnyCSSNumericValue {
 
         // 1. Let type be the result of creating a type from unit. If type is failure, throw a SyntaxError.
         if create_a_type_from_unit(unit).is_none() {
-            return Err(Exception::syntax_error(Utf16String::from_utf8(&format!(
-                "Unrecognized unit '{unit}'"
-            ))));
+            return Err(Exception::dom("SyntaxError", &format!("Unrecognized unit '{unit}'")));
         }
 
         // 2. Let sum be the result of creating a sum value from this. If sum is failure, throw a TypeError.

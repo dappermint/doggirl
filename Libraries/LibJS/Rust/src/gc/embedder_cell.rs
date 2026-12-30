@@ -13,14 +13,15 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use super::class::{Class, ExternalMemorySize, GcCell, MIN_CELL_SIZE, class_of};
+use libgc_api::layout::MIN_CELL_SIZE;
+
+use super::class::{Class, ExternalMemorySize, GcCell, class_of};
 use super::class_id::ClassId;
 use super::defer_gc::DeferGc;
-use super::visitor::{Trace, Visitor};
+use super::visitor::{EdgeStores, Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, CellKind, Gc};
 
@@ -28,24 +29,14 @@ use crate::layout::cell::{CellHeader, CellKind, Gc};
 #[repr(C, align(8))]
 pub struct EmbedderCell<T> {
     header: CellHeader,
-    value: ValueWithRoomForFreeListLink<T>,
-}
-
-/// LibGC keeps the link to the next free cell in the bytes after the header of a free cell, so a cell has at least
-/// MIN_CELL_SIZE bytes however small its value is. The room starts where a value aligned to 4 bytes does, right after
-/// the padding that follows the header, so that it does not push such a value past MIN_CELL_SIZE: a value aligned to 1
-/// byte starts before that padding, and the cell, which is aligned to 8 bytes, then pads its end to MIN_CELL_SIZE.
-#[repr(C)]
-union ValueWithRoomForFreeListLink<T> {
-    value: ManuallyDrop<T>,
-    _room_for_free_list_link: [MaybeUninit<u8>; MIN_CELL_SIZE - size_of::<CellHeader>().next_multiple_of(4)],
+    value: T,
 }
 
 const _: () = assert!(size_of::<EmbedderCell<()>>() == MIN_CELL_SIZE);
 const _: () = assert!(size_of::<EmbedderCell<u8>>() == MIN_CELL_SIZE);
 const _: () = assert!(size_of::<EmbedderCell<u16>>() == MIN_CELL_SIZE);
-const _: () = assert!(size_of::<EmbedderCell<[u32; 3]>>() == MIN_CELL_SIZE);
-const _: () = assert!(size_of::<EmbedderCell<u64>>() == 32);
+const _: () = assert!(size_of::<EmbedderCell<[u32; 3]>>() == 24);
+const _: () = assert!(size_of::<EmbedderCell<u64>>() == 24);
 const _: () = assert!(size_of::<EmbedderCell<[u64; 2]>>() == 32);
 
 impl<T> EmbedderCell<T> {
@@ -53,19 +44,11 @@ impl<T> EmbedderCell<T> {
     pub const VALUE_OFFSET: usize = core::mem::offset_of!(Self, value);
 }
 
-impl<T> Drop for EmbedderCell<T> {
-    fn drop(&mut self) {
-        // SAFETY: The union holds a value, which nothing has dropped: the cell is dropped once, by LibGC's destroy.
-        unsafe { ManuallyDrop::drop(&mut self.value.value) };
-    }
-}
-
 impl<T> Deref for EmbedderCell<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: The union holds a value for as long as the cell lives.
-        unsafe { &self.value.value }
+        &self.value
     }
 }
 
@@ -73,6 +56,10 @@ impl<T> Deref for EmbedderCell<T> {
 unsafe impl<T: Trace> Trace for EmbedderCell<T> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         (**self).trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores()
     }
 }
 
@@ -89,7 +76,7 @@ unsafe impl<T: Trace> Trace for EmbedderCell<T> {
 ///
 /// LibGC traces the cells of the class, and destroys those whose value has a destructor. It finalizes them only for a
 /// class that with_finalize() gives a finalize entry, and counts memory they own outside the heap only for a class that
-/// new_with_external_memory_size() creates.
+/// new_with_external_memory_size() or new_with_recorded_external_memory_size() creates.
 pub struct EmbedderClass<T: 'static> {
     class: Class,
     _value: PhantomData<fn() -> T>,
@@ -129,15 +116,31 @@ impl<T: Trace + 'static> EmbedderClass<T> {
 
 impl<T: Trace + ExternalMemorySize + 'static> EmbedderClass<T> {
     /// A class whose cells LibGC asks how much memory their values own outside the heap, which it counts towards the
-    /// bytes that make it collect, as it asks a C++ cell that overrides Cell::external_memory_size().
+    /// bytes that make it collect, as it asks a C++ cell that overrides Cell::external_memory_size(). Minor collections
+    /// visit all the cells of the class, as nothing says whether the values dirty them when that amount changes.
     pub const fn new_with_external_memory_size(name: &'static str) -> Self {
+        let mut class = Self::new(name);
+        class.class.type_info.external_memory_size = Some(external_memory_size_of_value::<T>);
+        class.class = class.class.with_unrecorded_stores();
+        class
+    }
+
+    /// A class as new_with_external_memory_size() creates, but whose old cells minor collections can skip, and count
+    /// with the amount they had when last visited, if the types of the fields say that every store of an edge is
+    /// recorded.
+    ///
+    /// # Safety
+    ///
+    /// Every change to the result of ExternalMemorySize::external_memory_size() must dirty a card of the cell.
+    pub const unsafe fn new_with_recorded_external_memory_size(name: &'static str) -> Self {
         let mut class = Self::new(name);
         class.class.type_info.external_memory_size = Some(external_memory_size_of_value::<T>);
         class
     }
 }
 
-/// The external_memory_size entry of a class that new_with_external_memory_size() creates.
+/// The external_memory_size entry of a class that new_with_external_memory_size() or
+/// new_with_recorded_external_memory_size() creates.
 ///
 /// # Safety
 ///
@@ -164,9 +167,7 @@ impl<T: EmbedderValue> EmbedderClass<T> {
         let allocator = vm.heap().embedder_class_allocator(&self.class);
         vm.heap().allocate_in(allocator, |defer_gc| EmbedderCell {
             header: CellHeader::for_class(&self.class),
-            value: ValueWithRoomForFreeListLink {
-                value: ManuallyDrop::new(build(defer_gc)),
-            },
+            value: build(defer_gc),
         })
     }
 

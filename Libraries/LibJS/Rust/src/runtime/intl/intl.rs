@@ -14,6 +14,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -23,7 +24,6 @@ use crate::runtime::intl::abstract_operations::{
 use crate::runtime::intl::single_unit_identifiers::sanctioned_single_unit_identifiers;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -75,15 +75,10 @@ impl Intl {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 8.1.1 Intl[ @@toStringTag ], https://tc39.es/ecma402/#sec-Intl-toStringTag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.Intl.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Intl");
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         object.define_intrinsic_accessor(vm, &names.Collator, attr, |vm, realm| {
@@ -117,23 +112,13 @@ impl Intl {
             Value::from_object(realm.intrinsics().intl_segmenter_constructor(vm))
         });
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.getCanonicalLocales,
-            raw_native!(Intl::get_canonical_locales),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.supportedValuesOf,
-            raw_native!(Intl::supported_values_of),
-            1,
-            attr,
-            None,
+            &[
+                (&names.getCanonicalLocales, raw_native!(Intl::get_canonical_locales), 1),
+                (&names.supportedValuesOf, raw_native!(Intl::supported_values_of), 1),
+            ],
         );
     }
 

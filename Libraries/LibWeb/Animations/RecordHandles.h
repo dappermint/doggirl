@@ -10,12 +10,10 @@
 #include <AK/StdLibExtras.h>
 #include <LibGC/Cell.h>
 #include <LibWeb/Animations/RustFFI.h>
-#include <LibWeb/CSS/EasingFunction.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Animations {
-
-struct AnimationUpdateContext;
 
 namespace Detail {
 
@@ -130,12 +128,7 @@ public:
     bool is_compositor_driven() const { return has_flag(RustFFI::EffectFlag::CompositorDriven); }
     bool is_compositor_replaced() const { return has_flag(RustFFI::EffectFlag::CompositorReplaced); }
 
-    // Invalidates the style the effect produces, forgetting what the host concluded of it.
-    void invalidate() const;
-
     bool can_skip_per_frame_style_update() const { return RustFFI::animations_effect_can_skip_per_frame_style_update(&record()); }
-    // Samples the effect into the style of its target for the update.
-    void update_computed_properties(AnimationUpdateContext&) const;
 };
 
 inline Optional<EffectRef> AnimationRef::effect() const
@@ -157,9 +150,11 @@ void visit_host_cell(void* visitor, void* cell, RustFFI::HostCellKind);
 
 // Keeps an animation a procedure hands the host alive, as an AnimationRef appended to the GC::RootVector<AnimationRef>
 // `root_vector`, for as long as that lives.
-void keep_animation_alive_in(void* root_vector, RustFFI::AnimationCell const*);
+extern "C" void web_animation_keep_alive_in(void* root_vector, RustFFI::AnimationCell const*);
 // Runs `run` with `run_context` in an execution context of the relevant realm of `animation`.
-void in_execution_context_of_animation(void*, RustFFI::AnimationCell const* animation, void (*run)(void*), void* run_context);
+extern "C" void web_animation_in_execution_context(void*, RustFFI::AnimationCell const* animation, void (*run)(void*), void* run_context);
+
+extern "C" void web_animation_with_root_vector(void* context, void (*run)(void* context, void* root_vector));
 
 // The relevant settings object of an animation: that of its object, or, for an animation that has none, that of the
 // node document of the element that owns it or whose animation element it is.
@@ -195,7 +190,6 @@ public:
         auto kind = read().kind;
         return kind == RustFFI::FfiTimelineKind::Scroll || kind == RustFFI::FfiTimelineKind::View;
     }
-    bool is_view_timeline() const { return read().kind == RustFFI::FfiTimelineKind::View; }
 
     bool operator==(TimelineView const& other) const { return m_record == other.m_record; }
 

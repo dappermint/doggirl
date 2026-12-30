@@ -1,5 +1,8 @@
 cookies API: false
 request without a click: {"error":"permissions.request may only be called from a user input handler"}
+unknown permission key: {"error":"Type error for parameter permissions (Unexpected property \"permission\") for permissions.contains."}
+extra getAll argument: {"error":"Incorrect argument types for permissions.getAll."}
+unknown request key: {"error":"Type error for parameter permissions (Unexpected property \"origin\") for permissions.request."}
 request of what is not optional: {"error":"Cannot request permission history since it was not declared in optional_permissions"}
 request of what is required: {"result":true}
 fetch: "Request with 'cors' response tainting failed CORS check"
@@ -10,6 +13,7 @@ allowed: {"result":[true,true,"object"]}
 onAdded: {"permissions":["cookies"],"origins":["*://other.localhost/*"],"data_collection":[]}
 contains: {"result":true}
 getAll: {"result":{"permissions":["storage","webRequest","cookies"],"origins":["*://required.localhost/*","*://other.localhost/*"],"data_collection":[]}}
+getSelf: {"result":[true,true]}
 fetch: "read"
 register: "registered"
 cookies API of a new page: true
@@ -40,13 +44,27 @@ allowed to hide: {"result":true}
 onAdded: {"permissions":["tabHide"],"origins":[],"data_collection":[]}
 onAdded in a frozen page: {"permissions":["tabHide"],"origins":[],"data_collection":[]}
 hide: {"result":["function","function"]}
+hide active tab: {"result":[]}
+hide arguments: {"result":["TypeError","TypeError","TypeError","TypeError","TypeError","TypeError"]}
+hide invalid tab: {"error":"Invalid tab ID: 999999"}
+show invalid tab: {"error":"Invalid tab ID: 999999"}
 hide in a frozen page: {"result":["undefined","function"]}
+unknown removal key: {"error":"Type error for parameter permissions (Unexpected property \"other\") for permissions.remove."}
+extra removal argument: {"error":"Incorrect argument types for permissions.remove."}
+boxed permission: {"error":"permissions must be an array of strings"}
+still granted: {"result":true}
 remove hiding: {"result":true}
 onRemoved: {"permissions":["tabHide"],"origins":[],"data_collection":[]}
 hide after remove: {"result":["undefined","undefined"]}
+grant notifications: {"result":true}
+notification level: {"result":"granted"}
+notification level by callback: {"result":"granted"}
+revoke notifications: {"result":true}
+notification level after revoke: {"result":"denied"}
 remove: {"result":true}
 onRemoved: {"permissions":["cookies"],"origins":["*://other.localhost/*"],"data_collection":[]}
 cookies API after remove: {"result":["undefined","undefined"]}
+getSelf: {"result":[false,false]}
 contains: {"result":false}
 fetch: "Request with 'cors' response tainting failed CORS check"
 register: "refused"

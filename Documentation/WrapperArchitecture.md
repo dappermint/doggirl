@@ -9,9 +9,10 @@ three-layer wrapper model:
    wrappable slot. For each interface, the WebIDL generator emits a host class
    table, whose hooks implement the Web-facing object behavior, and a
    `create_*_wrapper()` function in `Web::Bindings`.
-3. `Web::Bindings::WrapperWorld` owns wrapper identity for one observable world.
-   Wrapping an implementation object means looking up or creating the wrapper in
-   the caller's `WrapperWorld`.
+3. `WrapperWorld`
+   (`Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper_world.rs`) owns wrapper
+   identity for one observable world. Wrapping an implementation object means
+   looking up or creating the wrapper in the caller's `WrapperWorld`.
 
 This gives LibWeb one wrapper identity per `(implementation object,
 WrapperWorld)` pair, while still allowing the same implementation object to be
@@ -28,13 +29,13 @@ process currently share its `SimilarOriginWindowAgent`, so they also share this
 cell; proper agent-cluster separation is future work (including the same-process
 COOP/`noopener` popup case noted in `PageClient.cpp`).
 
-A world other than the main one (the current concrete types are `Internal` and
-`Extension`) has its own wrapper cache and must not share main-world slots. It
-spans Windows as the main world does, as the isolated world of a content script
-does in other browsers: each Window has one realm per such world, which the
-bindings create the first time script of the world needs it, as when the world
-reaches a same-origin child window or wraps an object whose relevant global is
-that Window (`Libraries/LibWeb/Bindings/Rust/src/bindings/world_realms.rs`).
+A world other than the main one, as that of a browser extension, has its own
+wrapper cache and must not share main-world slots. It spans Windows as the main
+world does, as the isolated world of a content script does in other browsers:
+each Window has one realm per such world, which the bindings create the first
+time script of the world needs it, as when the world reaches a same-origin
+child window or wraps an object whose relevant global is that Window
+(`Libraries/LibWeb/Bindings/Rust/src/bindings/world_realms.rs`).
 Creating it runs no script. Its global object is the wrapper of the Window in
 the world, its global this value is the world's WindowProxy for the browsing
 context, and the principal realm of the Window keeps it alive. A new Window
@@ -42,7 +43,7 @@ after a navigation gets new realms on demand; those of the old Window die with
 it, or come back with it from the back/forward cache.
 
 The agent keeps the worlds other than the main one by name
-(`Agent::extension_world()`), so that each Window of the agent, in any frame of
+(`extension_world()`), so that each Window of the agent, in any frame of
 any page, names the same world by the same name, as script of one extension in
 every frame must share its world. The test hook `internals.evaluateInWorld()`
 names its world this way.
@@ -60,8 +61,8 @@ The Rust bindings own the storage of wrappers
 (`Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs`). The wrapper of an
 implementation object in the main world is in an inline weak slot of its
 `Wrappable`, which Rust reads and writes in place. The wrappers of a non-main
-world are in a weak map in the Rust data of the world, which the `WrapperWorld`
-cell and each realm of the world keep alive. A main-world
+world are in a weak map in the `WrapperWorld` cell, which each realm of the world
+keeps alive. A main-world
 wrapper cache hit from a different main-world cell is treated as an invariant
 violation; cross-agent object graphs are not directly shared.
 
@@ -94,10 +95,10 @@ For day-to-day DOM implementation work, realm decisions should fit in this
 contract:
 
 > Implementation code never mentions realms. Bindings choose realms. You think
-> about global ownership in exactly two situations: (1) a non-`Node` wrappable
-> may be observed from several globals before it is wrapped — override
-> `relevant_global_impl()` and return the owning `Window`, `Document`'s window,
-> or worker global-scope implementation; (2) you mint a `Promise` for later
+> about global ownership in exactly two situations: (1) an object of an
+> interface implemented in Rust may be observed from several globals before it
+> is wrapped — implement `Wrappable::relevant_realm()` and return the realm of
+> its relevant global object; (2) you mint a `Promise` for later
 > resolution — use the promise vending helper for the relevant object or
 > settings object. Everything else — exceptions, return values, events,
 > callbacks — is realm-free in ordinary implementation code.
@@ -351,19 +352,21 @@ In each case, keep the value as a `StoredValue` or a `StoredPromise`, and
 
 ## Window and Location cross-origin descriptors
 
-Cross-origin property descriptor maps live on the per-world wrapper, not on the
-implementation object. The Window and Location wrappers both keep theirs in a
-companion cell in the wrapper's host data slot, created on the first
-cross-origin property access and reached through
-`HTML::cross_origin_property_descriptor_map()`. Descriptor cache reachability is
-ordinary wrapper reachability: cached descriptor values and accessors are traced
-through the wrapper, but they are not roots, so a wrapper/realm cycle can still
-be collected when nothing outside the cycle reaches it. This removes the need
-for world serials or detach-time pruning of implementation-owned maps.
+A Location keeps one cross-origin property descriptor map for all of its
+wrappers, as the host data slot of each wrapper holds the Location itself. A
+Window wrapper keeps a map of its own in a companion cell in its host data slot.
+Both are created on the first cross-origin property access and reached through
+`cross_origin_property_descriptor_map()` in the Rust bindings. Cached descriptor
+values and accessors are traced through the holder of the map, but they are not
+roots, so a wrapper/realm cycle can still be collected when nothing outside the
+cycle reaches it. This removes the need for world serials or detach-time pruning
+of the maps.
 
-Each world's wrapper has its own descriptor map. A descriptor cached for one
-world cannot alias another world's descriptor because it is stored in a
-different wrapper object.
+The key of a cached descriptor holds the current realm where the specification
+has the current settings object, which the realms of all worlds share. A
+descriptor cached for one world cannot alias another world's descriptor because
+the worlds have different realms. The map holds the realm weakly, and its
+functions live only while something else keeps the realm alive.
 
 ## Accepted risks
 

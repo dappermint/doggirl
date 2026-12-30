@@ -45,6 +45,7 @@ pub(crate) struct PublishedPaintFacts {
     pub(crate) layer_images: Arc<LayerImagePaintFactsTable>,
     pub(crate) svg_paint_resources: Arc<SvgPaintResourceRows>,
     pub(crate) image_maps: Arc<crate::painting::image_map_areas::ImageMaps>,
+    pub(crate) first_line_styles: crate::layout::first_line::FirstLineStyleTable,
 }
 
 /// One published generation of a document's layout tree shape and paintable rows, and of the
@@ -54,10 +55,13 @@ pub(crate) struct PublishedRows {
     /// The epoch of the geometry the rows were published with, which the absolute rects a
     /// recording computes from them are stamped with.
     pub(super) geometry_epoch: u64,
+    /// The last font fill that the rows were laid out with.
+    pub(super) last_font_fill: u64,
     pub(super) ink_overflow: ColumnSnapshot<crate::painting::ink_overflow::InkOverflow, PAINTABLE_SLOTS_PER_CHUNK>,
     pub(crate) ink_overflow_stamp: u64,
     pub(crate) hit_test_items_stamp: u64,
     pub(super) paint_change_stamps: ColumnSnapshot<PaintChangeStamps, PAINTABLE_SLOTS_PER_CHUNK>,
+    pub(super) reset_sites: ColumnSnapshot<Option<super::paintable_rows::RowReset>, PAINTABLE_SLOTS_PER_CHUNK>,
     pub(super) nodes: ColumnSnapshot<PaintNode, PUBLISHED_ROWS_PER_CHUNK>,
     pub(super) paint_facts: PublishedPaintFacts,
     pub(super) rows: ColumnSnapshot<PaintableData, PAINTABLE_SLOTS_PER_CHUNK>,
@@ -107,12 +111,26 @@ impl PublishedRows {
             .rows
             .get(id.slot_index() as usize)
             .expect("invalid paintable arena slot ID");
-        assert_eq!(
-            data.slot_generation,
-            id.generation(),
-            "paintable arena read a stale or unused slot"
-        );
+        if data.slot_generation != id.generation() {
+            self.panic_on_stale_row(id, data.slot_generation);
+        }
         data
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn panic_on_stale_row(&self, id: NodeSlotId, found_generation: u8) -> ! {
+        let index = id.slot_index() as usize;
+        let reset = self.reset_sites.get(index).copied().flatten();
+        panic!(
+            "paintable arena read a stale or unused slot: slot {index} has generation {found_generation}, not {}; \
+             last reset at {}",
+            id.generation(),
+            reset.map_or_else(
+                || "no recorded site".to_owned(),
+                |reset| format!("{}, ending generation {}", reset.site, reset.generation)
+            )
+        );
     }
 
     pub(crate) fn paintable_row_is_populated(&self, id: NodeSlotId) -> bool {
@@ -426,8 +444,25 @@ mod tests {
     use crate::layout::fragment_tree;
     use crate::layout::node_data::{NodeFlag, NodeKind};
     use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow, PaintSource};
-    use crate::painting::record::recorder_state::AbsoluteRectMemo;
+    use crate::painting::record::recorder_state::PageRectMemo;
     use std::cell::RefCell;
+
+    #[test]
+    fn copied_links_share_placement_data_until_a_parent_changes_the_clip() {
+        let mut arena = LayoutNodeArena::new();
+        let mut link = fragment_tree::FragmentLink::for_test(arena.allocate_for_test().slot);
+        let mut sizer = crate::heap_size::HeapSizer::default();
+        assert_eq!(link.placement.heap_bytes(&mut sizer), 0);
+        link.placement.set_clip_decided_by_parent(Some(Default::default()));
+        let mut copy = link.clone();
+        let bytes = link.placement.heap_bytes(&mut sizer);
+        assert_ne!(bytes, 0);
+        assert_eq!(copy.placement.heap_bytes(&mut sizer), 0);
+        copy.placement.set_clip_decided_by_parent(None);
+        assert_eq!(copy.placement.heap_bytes(&mut sizer), bytes);
+        assert!(copy.placement.clip_decided_by_parent().is_none());
+        assert!(link.placement.clip_decided_by_parent().is_some());
+    }
 
     #[test]
     fn published_rows_keep_their_generation_after_a_later_write() {
@@ -479,6 +514,59 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "last reset at Libraries/LibWeb/Rust/src/painting/published_frame.rs:")]
+    fn a_read_of_a_reset_row_names_where_it_was_reset() {
+        let mut arena = LayoutNodeArena::new();
+        let node = arena.allocate_for_test().slot;
+        arena.populate_paintable_row(node);
+        arena.clear_committed_box(node);
+        let published = arena.publish_rows();
+        published.paintable_data(node);
+    }
+
+    #[test]
+    fn rows_freed_in_one_chunk_keep_where_each_was_freed() {
+        #[track_caller]
+        fn free_row(arena: &mut LayoutNodeArena, node: NodeSlotId) -> u32 {
+            let line = std::panic::Location::caller().line();
+            arena
+                .free_subtree(node)
+                .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+            line
+        }
+
+        fn assert_each_names_where_it_was_freed(published: &PublishedRows, rows: &[(NodeSlotId, u32)]) {
+            for &(node, freed_at) in rows {
+                let reset = published
+                    .reset_sites
+                    .get(node.slot_index() as usize)
+                    .copied()
+                    .flatten()
+                    .expect("a freed row keeps where it was freed");
+                assert_eq!(
+                    (reset.site.file(), reset.site.line(), reset.generation),
+                    (file!(), freed_at, node.generation())
+                );
+            }
+        }
+
+        let mut arena = LayoutNodeArena::new();
+        let first = arena.allocate_for_test().slot;
+        let second = arena.allocate_for_test().slot;
+        arena.populate_paintable_row(first);
+        arena.populate_paintable_row(second);
+        let rows = [
+            (first, free_row(&mut arena, first)),
+            (second, free_row(&mut arena, second)),
+        ];
+        assert_each_names_where_it_was_freed(&arena.publish_rows(), &rows);
+
+        let reused = arena.allocate_for_test().slot;
+        arena.populate_paintable_row(reused);
+        assert_each_names_where_it_was_freed(&arena.publish_rows(), &rows);
+    }
+
+    #[test]
     fn published_rows_answer_every_row_read_as_the_arena_does() {
         let mut engine = crate::css::style::StyleEngine::new();
         let mut arena = LayoutNodeArena::new();
@@ -512,8 +600,8 @@ mod tests {
         arena.write_shape(slots[4]).set_generated_for(1);
 
         let frame = arena.freeze_frame();
-        let absolute_rects = RefCell::new(AbsoluteRectMemo::default());
-        let source = PaintSource::new(&frame, &absolute_rects);
+        let page_rects = RefCell::new(PageRectMemo::default());
+        let source = PaintSource::new(&frame, &page_rects);
         for &node in &slots {
             assert_eq!(source.slot_is_live(node), arena.slot_is_live(node));
             assert_eq!(source.node_kind_if_live(node), arena.node_kind_if_live(node));

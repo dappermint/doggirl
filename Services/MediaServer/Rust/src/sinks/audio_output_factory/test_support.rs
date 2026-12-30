@@ -17,6 +17,7 @@ use libmedia_rust::audio_block::AudioBlock;
 use libmedia_rust::media_pipeline_node::MediaPipelineNode;
 use libmedia_rust::pipeline_status::{PipelineStatus, PipelineWakeHandler};
 use libmedia_rust::producers::audio_producer::{AudioProducer, AudioProducerOutput};
+use libmedia_rust::sinks::audio_output_sink::AudioOutputSink;
 use libmedia_rust::synchronized_wake_handler::SynchronizedWakeHandler;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,6 +97,11 @@ impl FakeDeviceStream {
     // including those that it held. Its owner hears of the loss only from lose_output().
     pub fn answer_requests_as_lost(&self) {
         self.answers_requests_as_lost.store(true, Ordering::SeqCst);
+        self.answer_held_requests();
+    }
+
+    // The requests that the stream held succeed.
+    pub fn answer_held_requests(&self) {
         let held_completions = std::mem::take(&mut *self.held_completions.lock().unwrap());
         for completion in held_completions {
             self.event_loop.deferred_invoke(move || completion(Ok(())));
@@ -189,6 +195,7 @@ impl PlaybackStream for FakeDeviceStream {
 #[derive(Default)]
 pub struct FakeOutputs {
     pub streams: Mutex<Vec<Arc<FakeDeviceStream>>>,
+    pub fail_to_open: AtomicBool,
 }
 
 impl FakeOutputs {
@@ -198,6 +205,10 @@ impl FakeOutputs {
 
     pub fn factory_for(outputs: Arc<FakeOutputs>, event_loop: EventLoopHandle) -> Arc<AudioOutputFactory> {
         AudioOutputFactory::create(Box::new(move |initial_state, _, callback, completion| {
+            if outputs.fail_to_open.load(Ordering::SeqCst) {
+                completion(Err(Error::from_string_literal("The fake output fails to open")));
+                return;
+            }
             let stream = Arc::new(FakeDeviceStream::new(event_loop.clone(), initial_state, callback));
             outputs.streams.lock().unwrap().push(stream.clone());
             completion(Ok(stream));
@@ -211,6 +222,18 @@ impl FakeOutputs {
     pub fn stream(&self) -> Arc<FakeDeviceStream> {
         self.streams.lock().unwrap().last().unwrap().clone()
     }
+}
+
+/// Counts the errors that `sink` reports about its output.
+pub fn count_output_errors(sink: &dyn AudioOutputSink) -> Arc<AtomicUsize> {
+    let error_count = Arc::new(AtomicUsize::new(0));
+    sink.set_on_audio_output_error(Some(Box::new({
+        let error_count = error_count.clone();
+        move |_| {
+            error_count.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    error_count
 }
 
 pub fn first_channel_at(samples: &[f32], frame: usize) -> f32 {
@@ -259,6 +282,7 @@ struct RecordingAudioProducerState {
 pub struct RecordingAudioProducer {
     mutex: Mutex<RecordingAudioProducerState>,
     wake_handler: SynchronizedWakeHandler,
+    pub refuses_sample_specifications: AtomicBool,
 }
 
 impl RecordingAudioProducer {
@@ -274,6 +298,7 @@ impl RecordingAudioProducer {
                 seeks: Vec::new(),
             }),
             wake_handler: SynchronizedWakeHandler::new(),
+            refuses_sample_specifications: AtomicBool::new(false),
         })
     }
 
@@ -314,6 +339,11 @@ impl AudioProducer for RecordingAudioProducer {
     fn start(&self) {}
 
     fn set_output_sample_specification(&self, sample_specification: SampleSpecification) -> ErrorOr<()> {
+        if self.refuses_sample_specifications.load(Ordering::SeqCst) {
+            return Err(Error::from_string_literal(
+                "The recording audio producer refused the sample specification",
+            ));
+        }
         self.mutex.lock().unwrap().sample_specification = sample_specification;
         Ok(())
     }
@@ -460,9 +490,25 @@ impl ScriptedAudioProducer {
         })
     }
 
+    pub fn give_more_blocks(&self, blocks: impl IntoIterator<Item = (i64, usize)>) {
+        self.mutex
+            .lock()
+            .unwrap()
+            .blocks
+            .extend(blocks.into_iter().map(|(first_frame, frame_count)| ScriptedBlock {
+                first_frame,
+                frame_count,
+            }));
+        self.wake_handler.dispatch();
+    }
+
     pub fn all_blocks_taken(&self) -> bool {
         let state = self.mutex.lock().unwrap();
         state.next_block >= state.blocks.len()
+    }
+
+    pub fn taken_block_count(&self) -> usize {
+        self.mutex.lock().unwrap().next_block
     }
 }
 

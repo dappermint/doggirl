@@ -10,14 +10,17 @@ use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::corner_shape::CornerShapes;
+use crate::painting::first_line::{LineStyles, first_line_background_box};
 use crate::painting::fragment_ownership;
-use crate::painting::paint_order_plan::PaintScope;
+use crate::painting::paint_order;
+use crate::painting::paint_order_plan::{PaintScope, PaintScopeKind};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::published_frame::PublishedPaintState;
+use crate::painting::record::paint::text_emphasis::EmphasisMarkRun;
 use crate::painting::record::paint::{
-    border_image, column_rule, gap_decorations, outline, shadow, table_backgrounds, table_borders, text,
-    text_decoration,
+    border_image, column_rule, gap_decorations, outline, shadow, table_borders, text, text_decoration,
 };
+use crate::painting::space::{PageRect, Space};
 use crate::painting::visual_context::node_values::{OverflowClipRanges, overflow_clip_ranges};
 use crate::painting::{border_shape, chrome_geometry, node_painting, paintable_geometry, style_queries, text_fragment};
 
@@ -48,16 +51,60 @@ fn css_rect_is_saturated(rect: CssPixelRect) -> bool {
         .any(|value| value <= minimum || value >= maximum)
 }
 
-fn box_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: CssPixelRect) -> InkOverflow {
+// With a non-negative offset the outline extends equally on every
+// side, by its offset, its width and the two widths of extra reach.
+// The border also expands the same rect on all sides. Their union
+// is the larger expansion, provided none of the arithmetic saturates.
+fn border_and_outline_ink(
+    border_box: CssPixelRect,
+    border_reach: CssPixels,
+    outline_width: CssPixels,
+    outline_offset: CssPixels,
+) -> Option<CssPixelRect> {
+    let zero = CssPixels::default();
+    if border_box.width < zero || border_box.height < zero || outline_offset < zero {
+        return None;
+    }
+    let reach = border_reach.max(outline_offset + outline_width * 3);
+    let bounds = inflated(border_box, reach);
+    (!css_rect_is_saturated(bounds)).then_some(bounds)
+}
+
+fn box_decoration_ink(style: Option<ComputedValuesView<'_>>, border_box: CssPixelRect) -> InkOverflow {
     let mut ink = InkOverflow {
         rect: border_box,
-        unbounded: css_rect_is_saturated(border_box),
         ..Default::default()
     };
-    let Some(style) = source.node_style_if_live(node) else {
+    let Some(style) = style else {
+        ink.unbounded = css_rect_is_saturated(border_box);
         return ink;
     };
-    ink.unbounded |= border_shape::has_border_shape(style);
+    ink.unbounded = border_shape::has_border_shape(style);
+    let border_reach = [
+        (style.border_top_style(), style.border_top_width()),
+        (style.border_right_style(), style.border_right_width()),
+        (style.border_bottom_style(), style.border_bottom_width()),
+        (style.border_left_style(), style.border_left_width()),
+    ]
+    .into_iter()
+    .filter(|(style, _)| matches!(*style, line_style::DASHED | line_style::DOTTED))
+    .map(|(_, width)| width * 2)
+    .max()
+    .unwrap_or_default();
+    let outline_width = style_queries::outline_geometry(style)
+        .map_or(CssPixels::default(), |geometry| geometry.width)
+        .max(style_queries::auto_outline_width());
+    let outline_offset = style.misc_layout().outline_offset;
+    let has_border_image = border_image::paints_border_image(style);
+    if !has_border_image
+        && style.effects().box_shadows.as_slice().is_empty()
+        && let Some(rect) = border_and_outline_ink(border_box, border_reach, outline_width, outline_offset)
+    {
+        ink.rect = rect;
+        return ink;
+    }
+
+    ink.unbounded |= css_rect_is_saturated(border_box);
     for layer in style
         .effects()
         .box_shadows
@@ -77,19 +124,8 @@ fn box_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: Css
         ink.rect
             .unite(inflated(geometry.content_rect, reach).translated(geometry.offset_x, geometry.offset_y));
     }
-    let border_reach = [
-        (style.border_top_style(), style.border_top_width()),
-        (style.border_right_style(), style.border_right_width()),
-        (style.border_bottom_style(), style.border_bottom_width()),
-        (style.border_left_style(), style.border_left_width()),
-    ]
-    .into_iter()
-    .filter(|(style, _)| matches!(*style, line_style::DASHED | line_style::DOTTED))
-    .map(|(_, width)| width * 2)
-    .max()
-    .unwrap_or_default();
     ink.rect.unite(inflated(border_box, border_reach));
-    if border_image::paints_border_image(style) {
+    if has_border_image {
         let [top, right, bottom, left] = border_image::border_image_outsets(
             style,
             [
@@ -102,29 +138,24 @@ fn box_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: Css
         );
         ink.rect.unite(border_box.inflated(top, right, bottom, left));
     }
-    let outline_width = style_queries::outline_geometry(style)
-        .map_or(CssPixels::default(), |geometry| geometry.width)
-        .max(style_queries::auto_outline_width());
-    let (outline_rect, _) = outline::outline_border_geometry(
-        outline_width,
-        style_queries::outline_offset(source, node),
-        border_box,
-        BorderRadii::default(),
-    );
+    let (outline_rect, _) =
+        outline::outline_border_geometry(outline_width, outline_offset, border_box, BorderRadii::default());
     ink.rect.unite(inflated(outline_rect, outline_width * 2));
     ink.unbounded |= css_rect_is_saturated(ink.rect);
     ink
 }
 
-/// Everything the producers owned by this row can paint, before effects, in absolute layout CSS pixels.
+/// Everything the producers owned by this row can paint, before effects, in `space`.
 pub(crate) fn own_ink_overflow(
     source: &impl PaintRead,
     paint_state: &PublishedPaintState,
     owner: NodeSlotId,
+    space: Space,
 ) -> InkOverflow {
     let mut ink = InkOverflow::default();
-    for border_box in paintable_geometry::absolute_border_box_rects_of_fragments(source, owner) {
-        let fragment_ink = box_decoration_ink(source, owner, border_box);
+    let owner_style = source.node_style_if_live(owner);
+    for border_box in paintable_geometry::page_border_box_rects_of_fragments(source, owner) {
+        let fragment_ink = box_decoration_ink(owner_style, border_box.in_space(space));
         ink.rect.unite(fragment_ink.rect);
         ink.unbounded |= fragment_ink.unbounded;
     }
@@ -133,44 +164,37 @@ pub(crate) fn own_ink_overflow(
         paintable_geometry::committed_svg_path(source, owner).is_some_and(|path| !path.marker_placements.is_empty());
     ink.unbounded |= style_queries::node_is_root_element(source, owner);
     if source.node_kind_if_live(owner) == Some(NodeKind::SVGSVGBox) {
-        ink.unbounded |= source
-            .node_style_if_live(owner)
+        ink.unbounded |= owner_style
             .is_some_and(|style| style.overflow_x() == overflow::VISIBLE || style.overflow_y() == overflow::VISIBLE);
         return ink;
     }
-    if table_backgrounds::paints_background_in_cells(style_queries::display(source, owner)) {
-        for cell in table_backgrounds::originating_cells(source, owner) {
-            ink.rect
-                .unite(paintable_geometry::absolute_border_box_rect(source, cell));
-        }
-    }
-    if let Some((bounds, _, _)) = table_borders::collapsed_table_borders_bounds_and_grid_lines(source, owner) {
+    if let Some((bounds, _, _)) = table_borders::collapsed_table_borders_bounds_and_grid_lines(source, owner, space) {
         ink.rect.unite(bounds);
     }
-    if let Some(style) = source.node_style_if_live(owner) {
+    if let Some(style) = owner_style {
         if column_rule::has_visible_column_rule(style) {
-            for rule in column_rule::column_rule_rects(source, owner, style) {
+            for rule in column_rule::column_rule_rects(source, owner, space, style) {
                 ink.rect.unite(inflated(rule, style.column_rule_width() * 2));
             }
         }
         if gap_decorations::has_visible_gap_decorations(style) {
-            for decoration in gap_decorations::gap_decorations(source, owner, style) {
+            for decoration in gap_decorations::gap_decorations(source, owner, space, style) {
                 ink.rect.unite(inflated(decoration.rect, decoration.width * 2));
             }
         }
         if style_queries::is_scroll_container(source, owner) || chrome_geometry::has_resizer(source, owner) {
             ink.rect.unite(inflated(
-                paintable_geometry::absolute_padding_box_rect(source, owner),
+                paintable_geometry::page_padding_box_rect(source, owner).in_space(space),
                 CssPixels::from_integer(32),
             ));
         }
     }
     if let Some(math) = paintable_geometry::committed_math_paint_data(source, owner) {
-        let origin = paintable_geometry::absolute_rect(source, owner).location();
+        let origin = paintable_geometry::page_rect(source, owner).location().in_space(space);
         for rect in &math.rules {
             ink.rect.unite(rect.translated_by(origin));
         }
-        let glyph_stroke_reach = match source.node_style_if_live(owner) {
+        let glyph_stroke_reach = match owner_style {
             Some(style) if math.replaces_text => text_stroke_reach(style),
             _ => CssPixels::default(),
         };
@@ -186,29 +210,35 @@ pub(crate) fn own_ink_overflow(
     };
     if let Some(root) = root {
         let side = source.committed_side_data(root);
-        let positions = paintable_geometry::LineRootPositions::new(source, root);
+        let positions = paintable_geometry::LineRootPagePositions::new(source, root);
+        if owner == root
+            && let Some((rect, _)) = first_line_background_box(source, root, space)
+        {
+            ink.rect.unite(rect);
+        }
         let mut include_piece = |piece: &crate::painting::paintable_data::InlineBoxPieceRecord| {
             // NB: A box leaving the line root resets its row before the root lays out its lines again, and resetting
             //     the row asks for the root's ink overflow, so the pieces can name a box that paints nothing now.
             if !source.paintable_row_is_populated(piece.node) {
                 return;
             }
-            let piece_owner = if fragment_ownership::is_self_painting_inline(source, piece.node) {
-                piece.node
-            } else {
-                fragment_ownership::nearest_self_painting_inline_box(source, piece.node).unwrap_or(root)
-            };
-            if piece.node != owner && piece_owner != owner {
-                return;
+            // Each box includes its own pieces even when an ancestor
+            // paints them. Only look up the owner of other boxes' pieces.
+            if piece.node != owner {
+                if fragment_ownership::is_self_painting_inline(source, piece.node) {
+                    return;
+                }
+                let ancestor = fragment_ownership::nearest_self_painting_inline_box(source, piece.node);
+                if ancestor.unwrap_or(root) != owner {
+                    return;
+                }
             }
-            let border_box = CssPixelRect::from(piece.border_box_rect)
-                .translated_by(positions.of_line(side.lines(), piece.line_index as usize));
-            let piece_ink = box_decoration_ink(source, piece.node, border_box);
+            let border_box = positions
+                .of_line(side.lines(), piece.line_index as usize)
+                .place(piece.border_box_rect.into())
+                .in_space(space);
+            let piece_ink = inline_decoration_ink(source, root, piece, space, border_box);
             ink.rect.unite(piece_ink.rect);
-            if paints_backdrop_filter(source, piece.node) {
-                ink.rect
-                    .unite(paintable_geometry::absolute_border_box_rect(source, piece.node));
-            }
             ink.unbounded |= piece_ink.unbounded;
         };
         if owner == root || fragment_ownership::is_self_painting_inline(source, owner) {
@@ -227,20 +257,51 @@ pub(crate) fn own_ink_overflow(
         if owns_every_fragment {
             for (line_index, line_ink) in side.glyph_ink_of_lines().iter().enumerate() {
                 if !line_ink.is_empty() {
-                    text_ink.unite(line_ink.translated_by(positions.of_line(side.lines(), line_index)));
+                    text_ink.unite(
+                        positions
+                            .of_line(side.lines(), line_index)
+                            .place(*line_ink)
+                            .in_space(space),
+                    );
                 }
             }
+
+            // The line bounds already include the glyphs. Only position a fragment again if its
+            // paint effects can extend those bounds.
+            let no_highlight_effects = paint_state.selection_pseudo_styles.is_empty()
+                && paint_state.search_text_pseudo_styles.is_empty()
+                && paint_state.search_text_current_pseudo_styles.is_empty()
+                && paint_state.spelling_error_pseudo_styles.is_empty()
+                && paint_state.custom_highlight_pseudo_styles.is_empty()
+                && paint_state.spelling_errors.by_node.is_empty();
             for (index, fragment) in side.fragments().iter().enumerate() {
                 if fragment.glyph_run.is_none() {
                     continue;
                 }
-                let rect = text_fragment::rect_in_containing_block(fragment)
-                    .translated_by(positions.of_line(side.lines(), fragment.line_index as usize));
+                if no_highlight_effects
+                    && let Some(style) = LineStyles::of_fragment(source, root, fragment).style(fragment.style_source)
+                    && style.inherited_text().webkit_text_stroke_width == 0.0
+                    && style.inherited_text().text_shadow.as_slice().is_empty()
+                    && !crate::layout::text_emphasis::text_is_marked(style)
+                    && !text_decoration::fragment_may_paint_text_decorations(
+                        source,
+                        root,
+                        fragment,
+                        &mut block_chain_has_text_decoration_lines,
+                    )
+                {
+                    continue;
+                }
+                let rect = positions
+                    .of_line(side.lines(), fragment.line_index as usize)
+                    .place(text_fragment::rect_in_containing_block(fragment))
+                    .in_space(space);
                 include_text_paint_effects(
                     source,
                     paint_state,
                     root,
                     index as u32,
+                    space,
                     rect,
                     &mut block_chain_has_text_decoration_lines,
                     &mut text_ink,
@@ -254,6 +315,7 @@ pub(crate) fn own_ink_overflow(
                         paint_state,
                         root,
                         index as u32,
+                        space,
                         &mut None,
                         &mut text_ink_of_each_fragment,
                     );
@@ -272,6 +334,7 @@ pub(crate) fn own_ink_overflow(
                     paint_state,
                     root,
                     index as u32,
+                    space,
                     &mut block_chain_has_text_decoration_lines,
                     &mut text_ink,
                 );
@@ -307,44 +370,61 @@ fn highlight_style<'a>(
     styles.get(&element).map(|answer| answer.as_ref())
 }
 
-/// What text fragment `index` of the line root `root` draws, in absolute layout CSS pixels, in the space the root
-/// paints its lines in.
+/// What text fragment `index` of the line root `root` draws, in `space`.
 pub(crate) fn text_fragment_ink_rect(
     source: &impl PaintRead,
     state: &PublishedPaintState,
     root: NodeSlotId,
     index: u32,
+    space: Space,
 ) -> CssPixelRect {
     let mut rect = CssPixelRect::default();
-    include_text_fragment(source, state, root, index, &mut None, &mut rect);
+    include_text_fragment(source, state, root, index, space, &mut None, &mut rect);
     rect
 }
 
-/// What inline box piece `index` of the line root `root` draws, where `positions` places the root's lines, in absolute
-/// layout CSS pixels. A piece can record the backdrop filter region of its whole inline.
+/// What inline box piece `index` of the line root `root` draws, where `positions` places the root's lines, in `space`.
+/// A piece can record the backdrop filter region of its whole inline.
 pub(crate) fn inline_piece_ink(
     source: &impl PaintRead,
     root: NodeSlotId,
-    positions: &paintable_geometry::LineRootPositions,
+    positions: &paintable_geometry::LineRootPagePositions,
     index: u32,
+    space: Space,
 ) -> InkOverflow {
     let side = source.committed_side_data(root);
     let piece = &side.inline_box_pieces()[index as usize];
-    let border_box = CssPixelRect::from(piece.border_box_rect)
-        .translated_by(positions.of_line(side.lines(), piece.line_index as usize));
-    let mut ink = box_decoration_ink(source, piece.node, border_box);
-    if paints_backdrop_filter(source, piece.node) {
-        ink.rect
-            .unite(paintable_geometry::absolute_border_box_rect(source, piece.node));
-    }
-    ink
+    let border_box = positions
+        .of_line(side.lines(), piece.line_index as usize)
+        .place(piece.border_box_rect.into())
+        .in_space(space);
+    inline_decoration_ink(source, root, piece, space, border_box)
 }
 
-/// Whether each piece of the inline box `node` records a backdrop filter region covering the whole inline.
-fn paints_backdrop_filter(source: &impl PaintRead, node: NodeSlotId) -> bool {
-    source
-        .node_style_if_live(node)
-        .is_some_and(|style| style.effects().backdrop_filter.operations.length != 0)
+fn inline_decoration_ink(
+    source: &impl PaintRead,
+    root: NodeSlotId,
+    piece: &crate::painting::paintable_data::InlineBoxPieceRecord,
+    space: Space,
+    border_box: CssPixelRect,
+) -> InkOverflow {
+    let node = piece.node;
+    let style = source.node_style_if_live(node);
+    let mut ink = box_decoration_ink(style, border_box);
+    // NB: A first line paints the shadows of its own style, and the outline of the normal one.
+    let line_styles = LineStyles::of_line(source, root, piece.line_index);
+    if line_styles.first_line_pseudo_element().is_some() {
+        let ink_on_line = box_decoration_ink(line_styles.style(node), border_box);
+        ink.rect.unite(ink_on_line.rect);
+        ink.unbounded |= ink_on_line.unbounded;
+    }
+    // Each piece records a backdrop filter region covering the whole inline.
+    if style.is_some_and(|style| style.effects().backdrop_filter.operations.length != 0) {
+        ink.rect
+            .unite(paintable_geometry::page_border_box_rect(source, node).in_space(space));
+        ink.unbounded |= css_rect_is_saturated(ink.rect);
+    }
+    ink
 }
 
 fn include_text_fragment(
@@ -352,6 +432,7 @@ fn include_text_fragment(
     state: &PublishedPaintState,
     root: NodeSlotId,
     index: u32,
+    space: Space,
     block_chain_has_text_decoration_lines: &mut Option<bool>,
     bounds: &mut CssPixelRect,
 ) {
@@ -360,7 +441,7 @@ fn include_text_fragment(
     if fragment.glyph_run.is_none() {
         return;
     }
-    let rect = text_fragment::absolute_rect(source, fragment);
+    let rect = text_fragment::page_rect(source, fragment).in_space(space);
     let rect_in_containing_block = text_fragment::rect_in_containing_block(fragment);
     bounds.unite(
         text_fragment::glyph_ink_rect_in_containing_block(fragment)
@@ -371,17 +452,20 @@ fn include_text_fragment(
         state,
         root,
         index,
+        space,
         rect,
         block_chain_has_text_decoration_lines,
         bounds,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn include_text_paint_effects(
     source: &impl PaintRead,
     state: &PublishedPaintState,
     root: NodeSlotId,
     index: u32,
+    space: Space,
     rect: CssPixelRect,
     block_chain_has_text_decoration_lines: &mut Option<bool>,
     bounds: &mut CssPixelRect,
@@ -391,7 +475,7 @@ fn include_text_paint_effects(
     let Some(run) = &fragment.glyph_run else {
         return;
     };
-    let Some(style) = source.node_style_if_live(fragment.style_source) else {
+    let Some(style) = LineStyles::of_fragment(source, root, fragment).style(fragment.style_source) else {
         return;
     };
     let stroke_reach = text_stroke_reach(style);
@@ -453,6 +537,13 @@ fn include_text_paint_effects(
             });
         }
     }
+    if let Some(marks) = EmphasisMarkRun::of(source, root, index, space, 0..fragment.length_in_code_units(), None) {
+        let ink = marks.ink_rect();
+        bounds.unite(ink);
+        for &(reach, offset_x, offset_y) in &shadows {
+            bounds.unite(inflated(ink, reach).translated(offset_x, offset_y));
+        }
+    }
     if state.spelling_errors.by_node.contains_key(&fragment.layout_node) {
         highlights.push(text::HighlightOverlay {
             highlight: text::HighlightLayer::TextFragmentIndication,
@@ -480,13 +571,13 @@ fn include_text_paint_effects(
     let span = text::RenderSpan {
         fragment_index: index,
         start_code_unit: 0,
-        end_code_unit: fragment.length_in_code_units,
+        end_code_unit: fragment.length_in_code_units(),
         text_color: style.current_color(),
         shadow_layers: Vec::new(),
         highlights,
         decoration_color: None,
     };
-    for set in text_decoration::decoration_sets_for_span(source, root, &span) {
+    for set in text_decoration::decoration_sets_for_span(source, root, space, &span) {
         let decoration_ink = text_decoration::decoration_ink_bounds(fragment, rect, &set);
         bounds.unite(decoration_ink);
         // Each text shadow also shadows the decorations, so their ink moves with it.
@@ -545,7 +636,7 @@ pub(crate) fn hit_test_bounds_of_lines(
     if side.lines().len() < 2 {
         return None;
     }
-    let content_origin = paintable_geometry::absolute_rect(source, line_root).location();
+    let content_origin = paintable_geometry::page_rect(source, line_root).location();
     let mut bounds = vec![HitTestBoundOfLine::RectInContentBoxOfLineRoot(CssPixelRect::default()); side.lines().len()];
     for fragment in side.fragments() {
         let bound = bounds.get_mut(fragment.line_index as usize)?;
@@ -565,12 +656,9 @@ pub(crate) fn hit_test_bounds_of_lines(
             *bound = HitTestBoundOfLine::Unbounded;
             continue;
         }
-        let padding_box_origin = paintable_geometry::first_fragment_padding_box_rect(source, atomic_inline).location();
-        rect.unite(
-            ink.rect
-                .translated_by(padding_box_origin)
-                .translated(-content_origin.x, -content_origin.y),
-        );
+        let padding_box_origin =
+            paintable_geometry::page_first_fragment_padding_box_rect(source, atomic_inline).location();
+        rect.unite(ink.rect.translated_by(padding_box_origin.offset_from(content_origin)));
     }
     Some(bounds.into())
 }
@@ -578,29 +666,66 @@ pub(crate) fn hit_test_bounds_of_lines(
 /// What bounds everything a paint scope paints.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ScopeInkBound {
-    /// In absolute layout CSS pixels, in the space the owner's own box is painted in.
-    Rect(CssPixelRect),
+    /// On the page, before any transform between the owner's own box and the page.
+    Rect(PageRect),
     /// The owner covers the scope, and where the scope paints cannot be told from a rect in the owner's space.
     Unbounded,
     /// The scope paints boxes the owner's ink overflow does not gather: whoever walks it has to descend.
     NotCovering,
 }
 
-pub(crate) fn scope_ink_bound(source: &impl PaintRead, scope: PaintScope) -> ScopeInkBound {
-    if !source.paintable_row_is_populated(scope.owner) || !scope.paints_only_what_its_owner_contains(source) {
-        return ScopeInkBound::NotCovering;
-    }
-    let ink = source.stored_ink_overflow(scope.owner);
+fn bounded_box_ink(source: &impl PaintRead, owner: NodeSlotId) -> Option<PageRect> {
+    let ink = source.stored_ink_overflow(owner);
     // What makes a box's contribution to its containing block unbounded also moves or spreads what the box's own
     // scope paints away from the rect: a sticky or animated offset, a filter, later fragments. The viewport's
     // content is cut to it by the window rather than by a clip of the tree.
-    if ink.unbounded || ink.contribution_unbounded || source.node_kind_if_live(scope.owner) == Some(NodeKind::Viewport)
+    if ink.unbounded || ink.contribution_unbounded || source.node_kind_if_live(owner) == Some(NodeKind::Viewport) {
+        return None;
+    }
+    source.page_ink_overflow_rect(owner)
+}
+
+pub(crate) fn scope_ink_bound(source: &impl PaintRead, scope: PaintScope) -> ScopeInkBound {
+    if !source.paintable_row_is_populated(scope.owner) {
+        return ScopeInkBound::NotCovering;
+    }
+    if scope.paints_only_what_its_owner_contains(source) {
+        return bounded_box_ink(source, scope.owner).map_or(ScopeInkBound::Unbounded, ScopeInkBound::Rect);
+    }
+
+    // A row isn't the containing block of its cells, so its ink can miss what they paint.
+    // Only the descendant phases let us account for that ink by visiting the paint children
+    // alone. A stacking context may also paint boxes hoisted to it.
+    if !matches!(scope.kind, PaintScopeKind::Descendants(_))
+        || !style_queries::display(source, scope.owner).is_table_row()
     {
+        return ScopeInkBound::NotCovering;
+    }
+    let Some(mut bound) = bounded_box_ink(source, scope.owner) else {
+        return ScopeInkBound::Unbounded;
+    };
+    let space = source.paintable_data(scope.owner).accumulated_visual_context.spatial;
+    let children = std::iter::successors(paint_order::first_paint_child(source, scope.owner), |&child| {
+        paint_order::next_paint_sibling_of_paint_child(source, child)
+    });
+    for cell in children {
+        let cell_scope = PaintScope { owner: cell, ..scope };
+        if !style_queries::display(source, cell).is_table_cell()
+            || !cell_scope.paints_only_what_its_owner_contains(source)
+            || source.paintable_data(cell).accumulated_visual_context.spatial != space
+            || source.stored_ink_overflow(cell).holds_what_a_transform_moves
+        {
+            return ScopeInkBound::NotCovering;
+        }
+        let Some(ink) = bounded_box_ink(source, cell) else {
+            return ScopeInkBound::Unbounded;
+        };
+        bound.unite(ink);
+    }
+    if css_rect_is_saturated(bound.on_page()) {
         return ScopeInkBound::Unbounded;
     }
-    source
-        .absolute_ink_overflow_rect(scope.owner)
-        .map_or(ScopeInkBound::Unbounded, ScopeInkBound::Rect)
+    ScopeInkBound::Rect(bound)
 }
 
 fn include_child(ink: &mut InkOverflow, child: InkOverflow) {
@@ -687,60 +812,53 @@ fn recalculated_ink_overflow(
     source: &impl crate::painting::paintable_rows::PaintableRowsRead,
     state: &PublishedPaintState,
     node: NodeSlotId,
-    scratch_met: &mut crate::fast_hash::FastSet<NodeSlotId>,
 ) -> InkOverflow {
     use crate::css::css_enums::positioning;
     use crate::painting::paintable_data::PaintableFlag;
-    let own = own_ink_overflow(source, state, node);
+    let own = own_ink_overflow(source, state, node, Space::PAGE);
     let mut ink = own;
-    let padding = paintable_geometry::first_fragment_padding_box_rect(source, node);
-    source.with_committed_fragment_link(node, |first_link| {
-        let Some(first_link) = first_link else {
-            return;
-        };
+    let padding_box_origin = paintable_geometry::page_first_fragment_padding_box_rect(source, node).location();
+    let padding = padding_box_origin.on_page();
+    source.with_committed_fragment_link(node, |link| {
+        let Some(link) = link else { return };
         let later_fragments = source.committed_side_data(node);
         let fragments =
-            std::iter::once(first_link).chain(later_fragments.box_fragments().iter().map(|fragment| &fragment.link));
+            std::iter::once(link).chain(later_fragments.box_fragments().iter().map(|fragment| &fragment.link));
         for (fragment_index, link) in fragments.enumerate() {
-            source.for_each_child_node_in_containing_block_fragment(
-                node,
-                link,
-                fragment_index as u32,
-                scratch_met,
-                |child| {
-                    let child_ink = source.stored_ink_overflow(child);
-                    let child_padding = paintable_geometry::first_fragment_padding_box_rect(source, child);
-                    let mut contribution_relative_to_padding_box = InkOverflow {
-                        rect: child_ink
+            for child_link in source.links_in_containing_block_fragment(node, link, fragment_index as u32) {
+                let child = child_link.fragment.node;
+                let child_ink = source.stored_ink_overflow(child);
+                let child_padding_box_origin =
+                    paintable_geometry::page_first_fragment_padding_box_rect(source, child).location();
+                let mut contribution_relative_to_padding_box = InkOverflow {
+                    rect: child_ink
+                        .rect
+                        .translated_by(child_padding_box_origin.offset_from(padding_box_origin)),
+                    ..child_ink
+                };
+                if node_may_have_ink_transform(source, child, true)
+                    && let Some((mut transform, _)) =
+                        crate::painting::visual_context::node_values::compute_transform(source, child, Space::PAGE, 1.0)
+                {
+                    // NB: Round out relative to the padding box, as moving the box with its descendants keeps the ink.
+                    transform.origin.x -= padding.x.to_float();
+                    transform.origin.y -= padding.y.to_float();
+                    contribution_relative_to_padding_box = mapped_ink(contribution_relative_to_padding_box, &transform);
+                    contribution_relative_to_padding_box.holds_what_a_transform_moves = true;
+                }
+                include_child(
+                    &mut ink,
+                    InkOverflow {
+                        rect: contribution_relative_to_padding_box
                             .rect
-                            .translated(child_padding.x - padding.x, child_padding.y - padding.y),
-                        ..child_ink
-                    };
-                    if node_may_have_ink_transform(source, child, true)
-                        && let Some((mut transform, _)) =
-                            crate::painting::visual_context::node_values::compute_transform(source, child, 1.0)
-                    {
-                        // NB: Round out relative to the padding box, as moving the box with its descendants keeps the ink.
-                        transform.origin.x -= padding.x.to_float();
-                        transform.origin.y -= padding.y.to_float();
-                        contribution_relative_to_padding_box =
-                            mapped_ink(contribution_relative_to_padding_box, &transform);
-                        contribution_relative_to_padding_box.holds_what_a_transform_moves = true;
-                    }
-                    include_child(
-                        &mut ink,
-                        InkOverflow {
-                            rect: contribution_relative_to_padding_box
-                                .rect
-                                .translated(padding.x, padding.y),
-                            ..contribution_relative_to_padding_box
-                        },
-                    );
-                },
-            );
+                            .translated(padding.x, padding.y),
+                        ..contribution_relative_to_padding_box
+                    },
+                );
+            }
         }
     });
-    if let Some(clip) = overflow_clip_ranges(source, node) {
+    if let Some(clip) = overflow_clip_ranges(source, node, Space::PAGE) {
         clip_content_to_overflow_clip(&mut ink, own, &clip);
     }
     if let Some(style) = source.node_style_if_live(node) {
@@ -754,8 +872,9 @@ fn recalculated_ink_overflow(
         .has_flag(PaintableFlag::HasLaterBoxFragments)
         || !source.default_scroll_shift_anchor(node).is_invalid();
     if !ink.contribution_unbounded && node_may_have_ink_transform(source, node, false) {
-        ink.contribution_unbounded |= crate::painting::visual_context::node_values::compute_transform(source, node, 1.0)
-            .is_some_and(|(transform, _)| !transform.matrix.is_2d_affine());
+        ink.contribution_unbounded |=
+            crate::painting::visual_context::node_values::compute_transform(source, node, Space::PAGE, 1.0)
+                .is_some_and(|(transform, _)| !transform.matrix.is_2d_affine());
     }
     ink.unbounded |= css_rect_is_saturated(ink.rect);
     ink.contribution_unbounded |= ink.unbounded;
@@ -763,6 +882,53 @@ fn recalculated_ink_overflow(
     ink.unbounded |= css_rect_is_saturated(ink.rect);
     ink.contribution_unbounded |= ink.unbounded;
     ink
+}
+
+struct InkOverflowUpdate {
+    ink: InkOverflow,
+    line_bounds: Option<std::sync::Arc<[HitTestBoundOfLine]>>,
+}
+
+impl InkOverflowUpdate {
+    fn calculate(
+        source: &impl crate::painting::paintable_rows::PaintableRowsRead,
+        state: &PublishedPaintState,
+        node: NodeSlotId,
+    ) -> Self {
+        Self {
+            ink: recalculated_ink_overflow(source, state, node),
+            line_bounds: hit_test_bounds_of_lines(source, node),
+        }
+    }
+
+    /// Store the bounds and request their containing block if its contribution changed.
+    fn apply(
+        self,
+        source: &mut crate::painting::paintable_rows::PaintableRowsMut<'_>,
+        node: NodeSlotId,
+    ) -> Option<NodeSlotId> {
+        let index = node.slot_index() as usize;
+        source.paintable_rows.ink_overflow_dirty[index] = false;
+        if self.line_bounds.is_some() || source.committed_side_data(node).hit_test_bounds_of_lines.is_some() {
+            source.committed_side_data_mut(node).hit_test_bounds_of_lines = self.line_bounds;
+        }
+        let store = &mut source.paintable_rows;
+        if store
+            .ink_overflow
+            .get(index)
+            .is_some_and(|previous| *previous == self.ink)
+        {
+            return None;
+        }
+        store.ink_overflow.grow_to(index + 1);
+        store.ink_overflow.set(index, self.ink);
+        store.ink_overflow_stamp = crate::cow_column::new_edit_token();
+        let block = source.paintable_data(node).containing_block;
+        (source.slot_is_live(block)
+            && source.paintable_row_is_populated(block)
+            && source.paintable_rows.mark_ink_overflow_dirty(block))
+        .then_some(block)
+    }
 }
 
 impl crate::painting::paintable_rows::PaintableRowStore {
@@ -876,50 +1042,139 @@ impl crate::layout::LayoutNodeArena {
     /// every changed value up to its containing block. Returns how many rows it recalculated.
     fn recalculate_requested_ink_overflow(&mut self, state: &PublishedPaintState) -> usize {
         let requests = std::mem::take(&mut self.paintable_rows.ink_overflow_requests);
-        let mut ordered: Vec<(u64, u32)> = requests
+        // OPTIMIZATION: Only build the depth table for large updates, and keep it to at most
+        //               32 bytes per request even when the arena is sparse.
+        if requests.len() >= 1024
+            && requests.len() >= self.slot_capacity().div_ceil(32)
+            && self.has_style_engine()
+            && let Some(pool) = self.with_style_store(crate::css::style::RetainedState::started_style_layout_pool)
+            && pool.current_num_threads() > 1
+            && let Some(levels) = self.ink_overflow_levels(&requests)
+        {
+            return self.recalculate_ink_overflow_by_level(state, &pool, levels);
+        }
+
+        let mut requests: Vec<_> = requests
             .into_iter()
-            .filter(|node| self.slot_is_live(*node) && self.paintable_row_is_populated(*node))
+            .filter(|&node| self.slot_is_live(node) && self.paintable_row_is_populated(node))
             .map(|node| (self.node_pre_order_label(node), node.index))
             .collect();
-        ordered.sort_unstable_by_key(|&(label, _)| label);
-        let recalculated = self.with_paintable_rows_mut(|source| {
-            // Warm ancestors before descendants: a first layout requests every row, and resolving
-            // absolute geometry in the reverse order would repeatedly walk their containing blocks.
-            for &(_, index) in &ordered {
-                paintable_geometry::absolute_rect(source, NodeSlotId { index });
+        requests.sort_unstable();
+        let mut source = self.paintable_rows_mut();
+        // Warm ancestors before descendants: a first layout requests every row, and resolving
+        // absolute geometry in the reverse order would repeatedly walk their containing blocks.
+        for &(_, index) in &requests {
+            paintable_geometry::page_rect(&source, NodeSlotId { index });
+        }
+
+        // The requests are already in tree order. Read them backwards, merging
+        // in only the containing blocks that the walk adds to the work.
+        let mut propagated = std::collections::BinaryHeap::new();
+        let mut recalculated = 0;
+        loop {
+            let next = if requests.last() > propagated.peek() {
+                requests.pop()
+            } else {
+                propagated.pop()
+            };
+            let Some((_, index)) = next else { break };
+            let node = NodeSlotId { index };
+            let bounds = InkOverflowUpdate::calculate(&source, state, node);
+            recalculated += 1;
+            if let Some(block) = bounds.apply(&mut source, node) {
+                propagated.push((source.node_pre_order_label(block), block.index));
             }
-            // Reversing ascending pre-order produces a valid descending max-heap in place.
-            ordered.reverse();
-            let mut queue = std::collections::BinaryHeap::from(ordered);
-            let mut scratch_met = crate::fast_hash::FastSet::default();
-            let mut recalculated = 0;
-            while let Some((_, index)) = queue.pop() {
-                let node = NodeSlotId { index };
-                let index = node.slot_index() as usize;
-                source.paintable_rows.ink_overflow_dirty[index] = false;
-                let ink = recalculated_ink_overflow(source, state, node, &mut scratch_met);
-                recalculated += 1;
-                let hit_test_bounds_of_lines = hit_test_bounds_of_lines(source, node);
-                if source.committed_side_data(node).hit_test_bounds_of_lines != hit_test_bounds_of_lines {
-                    source.committed_side_data_mut(node).hit_test_bounds_of_lines = hit_test_bounds_of_lines;
+        }
+        recalculated
+    }
+
+    /// Include the containing blocks a change might propagate to. The links that contribute
+    /// to a row all name it as their containing block, so rows at the same depth are independent.
+    fn ink_overflow_levels(&self, requests: &[NodeSlotId]) -> Option<Vec<Vec<NodeSlotId>>> {
+        // NB: On deep trees, use the serial walk that warms absolute geometry from the root.
+        const MAX_DEPTH: usize = 64;
+        // A depth of zero means we haven't visited the row yet.
+        let mut depths = vec![0u8; self.slot_capacity()];
+        let mut levels: Vec<Vec<NodeSlotId>> = Vec::new();
+        let mut path = Vec::new();
+        for &node in requests {
+            let mut current = node;
+            let mut depth = 0;
+            while self.slot_is_live(current) && self.paintable_row_is_populated(current) {
+                depth = depths[current.slot_index() as usize] as usize;
+                if depth != 0 {
+                    break;
                 }
-                let store = &mut source.paintable_rows;
-                if store.ink_overflow.get(index).is_some_and(|previous| *previous == ink) {
-                    continue;
+                if path.len() == MAX_DEPTH {
+                    return None;
                 }
-                store.ink_overflow.grow_to(index + 1);
-                store.ink_overflow.set(index, ink);
-                store.ink_overflow_stamp = crate::cow_column::new_edit_token();
-                let block = source.paintable_data(node).containing_block;
-                if source.slot_is_live(block)
-                    && source.paintable_row_is_populated(block)
-                    && source.paintable_rows.mark_ink_overflow_dirty(block)
-                {
-                    queue.push((source.node_pre_order_label(block), block.index));
-                }
+                path.push(current);
+                current = self.live_paintable_data(current).containing_block;
             }
-            recalculated
-        });
+            if depth + path.len() > MAX_DEPTH {
+                return None;
+            }
+            while let Some(node) = path.pop() {
+                if depth == levels.len() {
+                    levels.push(Vec::new());
+                }
+                levels[depth].push(node);
+                depth += 1;
+                depths[node.slot_index() as usize] = depth as u8;
+            }
+        }
+        Some(levels)
+    }
+
+    fn recalculate_ink_overflow_by_level(
+        &mut self,
+        state: &PublishedPaintState,
+        pool: &rayon::ThreadPool,
+        levels: Vec<Vec<NodeSlotId>>,
+    ) -> usize {
+        use rayon::prelude::*;
+
+        // A short level can contain line roots with hundreds of text fragments each.
+        // Give several workers a share even when there are only a few dozen rows.
+        const MINIMUM_ROWS_PER_JOB: usize = 8;
+        let mut recalculated = 0;
+        let mut results = Vec::new();
+        for mut level in levels.into_iter().rev() {
+            // A containing block that wasn't requested is dirty only if one of its children changed.
+            level.retain(|node| {
+                self.paintable_rows
+                    .ink_overflow_dirty
+                    .get(node.slot_index() as usize)
+                    .copied()
+                    .unwrap_or(false)
+            });
+            recalculated += level.len();
+            if level.len() < 2 * MINIMUM_ROWS_PER_JOB {
+                let mut source = self.paintable_rows_mut();
+                for node in level {
+                    InkOverflowUpdate::calculate(&source, state, node).apply(&mut source, node);
+                }
+                continue;
+            }
+
+            // Each worker memoizes geometry in its own view. Publish the entire level before
+            // any enclosing block reads the contributions of its children.
+            let arena = &*self;
+            pool.install(|| {
+                level
+                    .par_iter()
+                    .with_min_len(MINIMUM_ROWS_PER_JOB)
+                    .map_init(
+                        || arena.paintable_rows(),
+                        |source, &node| InkOverflowUpdate::calculate(source, state, node),
+                    )
+                    .collect_into_vec(&mut results);
+            });
+            let mut source = self.paintable_rows_mut();
+            for (node, bounds) in level.into_iter().zip(results.drain(..)) {
+                bounds.apply(&mut source, node);
+            }
+        }
         recalculated
     }
 
@@ -939,7 +1194,6 @@ impl crate::layout::LayoutNodeArena {
             unbounded: 0,
             contribution_unbounded: 0,
         };
-        let mut scratch_met = crate::fast_hash::FastSet::default();
         for (index, node) in nodes.iter().copied().enumerate() {
             let stored = source.stored_ink_overflow(node);
             counts.unbounded += usize::from(stored.unbounded);
@@ -947,7 +1201,7 @@ impl crate::layout::LayoutNodeArena {
             if nodes.len() > 4096 && !(index as u64 + audit_sequence).is_multiple_of(64) {
                 continue;
             }
-            let recomputed = recalculated_ink_overflow(&source, state, node, &mut scratch_met);
+            let recomputed = recalculated_ink_overflow(&source, state, node);
             assert!(
                 stored == recomputed,
                 "Stored ink overflow is stale: {:?} {node:?}, stored {stored:?}, recomputed {recomputed:?}",
@@ -979,6 +1233,31 @@ mod tests {
             CssPixels::from_integer(width),
             CssPixels::from_integer(height),
         )
+    }
+
+    #[test]
+    fn combining_border_and_outline_reach_preserves_the_union() {
+        let px = CssPixels::from_integer;
+        let width = px(2);
+        for border_box in [rect(-10, -5, 80, 60), rect(5, 6, 0, 0), rect(32, 0, 0, 10)] {
+            for reach in [px(0), px(6), px(12)] {
+                for offset in [px(0), px(1), px(10)] {
+                    let mut expected = border_box;
+                    expected.unite(inflated(border_box, reach));
+                    let (outline, _) =
+                        outline::outline_border_geometry(width, offset, border_box, BorderRadii::default());
+                    expected.unite(inflated(outline, width * 2));
+                    assert_eq!(border_and_outline_ink(border_box, reach, width, offset), Some(expected));
+                }
+            }
+        }
+        let max = CssPixels::from_raw(i32::MAX);
+        let at_edge = CssPixelRect::new(max - px(8), px(1), px(4), px(4));
+        assert!(border_and_outline_ink(at_edge, px(0), width, px(0)).is_none());
+        assert!(border_and_outline_ink(rect(0, 0, -1, 5), px(0), width, px(0)).is_none());
+        let ordinary = rect(0, 0, 10, 10);
+        assert!(border_and_outline_ink(ordinary, px(0), max, px(0)).is_none());
+        assert!(border_and_outline_ink(ordinary, px(0), width, px(-10)).is_none());
     }
 
     #[test]
@@ -1084,16 +1363,11 @@ mod tests {
 
     #[test]
     fn affine_transforms_enclose_ink_and_non_affine_transforms_are_unbounded() {
-        use crate::painting::visual_context::{TransformData, TransformDataRole};
+        use crate::painting::visual_context::TransformData;
         let mut transform = TransformData {
             matrix: libgfx_rust::affine_to_matrix(libgfx_rust::AffineTransform::new(0.0, 1.0, -1.0, 0.0, 0.0, 0.0)),
-            origin: libgfx_rust::FloatPoint::default(),
-            sorting_context_root_index: None,
             flattens_inherited_transform: true,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: libgfx_rust::FloatRect::default(),
+            ..Default::default()
         };
         let ink = InkOverflow {
             rect: rect(10, 20, 30, 40),
@@ -1131,6 +1405,49 @@ mod tests {
     }
 
     #[test]
+    fn parallel_ink_updates_propagate_only_changed_bounds() {
+        let pool = crate::style_layout_pool::StyleLayoutPool::of_engine()
+            .for_threads(3)
+            .unwrap();
+        let mut arena = LayoutNodeArena::new();
+        let root = arena.allocate_for_test().slot;
+        let mut root_link = box_link(&mut arena, root, NodeSlotId::INVALID, rect(0, 0, 100, 100));
+        let children: Vec<_> = (0..256)
+            .map(|x| {
+                let child = arena.allocate_for_test().slot;
+                arena.insert_child(root, child, NodeSlotId::INVALID);
+                box_link(&mut arena, child, root, rect(x, 0, 10, 10))
+            })
+            .collect();
+        arena
+            .paintable_rows
+            .take_committed_fragment_link(root.slot_index(), root.generation());
+        Arc::get_mut(&mut root_link.fragment).unwrap().children = children.clone().into_boxed_slice();
+        arena.set_committed_fragment_link(root, root_link, None);
+        let update = |arena: &mut LayoutNodeArena| {
+            let requests = std::mem::take(&mut arena.paintable_rows.ink_overflow_requests);
+            let levels = arena.ink_overflow_levels(&requests).unwrap();
+            let state = PublishedPaintState::new(arena.paint_state());
+            let count = arena.recalculate_ink_overflow_by_level(&state, &pool, levels);
+            (count, arena.stored_ink_overflow(root).rect)
+        };
+        assert_eq!(update(&mut arena), (257, rect(0, 0, 265, 100)));
+        for child in &children {
+            arena.request_ink_overflow_recalculation(child.fragment.node);
+        }
+        assert_eq!(update(&mut arena), (256, rect(0, 0, 265, 100)));
+        let last = children.last().unwrap().fragment.node;
+        arena.set_committed_fragment_link(last, childless_link(last, root, rect(255, 0, 100, 10)), None);
+        for child in &children {
+            arena.request_ink_overflow_recalculation(child.fragment.node);
+        }
+        assert_eq!(update(&mut arena), (257, rect(0, 0, 355, 100)));
+        arena
+            .free_subtree(root)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+    }
+
+    #[test]
     fn containing_block_aggregation_survives_moves_and_published_rows_are_frozen() {
         let mut arena = LayoutNodeArena::new();
         let root = arena.allocate_for_test().slot;
@@ -1141,10 +1458,7 @@ mod tests {
         arena
             .paintable_rows
             .take_committed_fragment_link(root.slot_index(), root.generation());
-        Arc::get_mut(&mut root_link.fragment)
-            .unwrap()
-            .children
-            .push(child_link.clone());
+        Arc::get_mut(&mut root_link.fragment).unwrap().children = Box::new([child_link.clone()]);
         arena.set_committed_fragment_link(root, root_link, None);
         arena.settle_ink_overflow();
         assert_eq!(arena.stored_ink_overflow(root).rect, rect(-200, 0, 300, 320));
@@ -1153,7 +1467,7 @@ mod tests {
         let mut moved_child = child_link;
         moved_child.offset.x = CssPixels::from_integer(-400);
         arena.set_committed_fragment_link(child, moved_child, None);
-        arena.clear_absolute_rect_memo();
+        arena.clear_page_rect_memo();
         arena.note_paint_change(child, crate::painting::record::change_ticks::RowPaintChange::PLACE);
         arena.settle_ink_overflow();
         assert_eq!(arena.stored_ink_overflow(root).rect, rect(-400, 0, 500, 320));
@@ -1178,7 +1492,7 @@ mod tests {
         arena.insert_child(middle, child, NodeSlotId::INVALID);
         box_link(&mut arena, root, NodeSlotId::INVALID, rect(0, 0, 100, 100));
         box_link(&mut arena, middle, root, rect(0, 0, 10, 10));
-        box_link(&mut arena, child, root, rect(-500, -600, 20, 20));
+        let mut child_link = box_link(&mut arena, child, root, rect(-500, -600, 20, 20));
         arena.note_whether_link_is_held_apart_from_its_containing_block(child, root, true);
         arena.settle_ink_overflow();
         assert!(
@@ -1193,6 +1507,23 @@ mod tests {
                 .rect
                 .contains_rect(rect(-500, -600, 20, 20))
         );
+
+        // Moving the child changes the ink of its containing block, but stamps both paint ancestors.
+        let as_of = arena.take_paint_generation();
+        child_link.offset.x = CssPixels::from_integer(-700);
+        arena.set_committed_fragment_link(child, child_link, None);
+        arena.clear_page_rect_memo();
+        let hit_test_stamp = arena.paintable_rows().hit_test_items_stamp();
+        arena.note_reused_box_moved(child, root);
+        assert_eq!(arena.paintable_rows().hit_test_items_stamp(), hit_test_stamp);
+        let changes = arena.paint_change_stamps(child).changes_since(as_of);
+        assert!(changes.inputs && changes.scroll_metadata && !changes.order);
+        assert!(arena.paint_change_stamps(middle).changes_since(as_of).below);
+        assert!(arena.paint_change_stamps(root).changes_since(as_of).below);
+        arena.settle_ink_overflow();
+        let moved = rect(-700, -600, 20, 20);
+        assert!(arena.stored_ink_overflow(root).rect.contains_rect(moved));
+        assert!(!arena.stored_ink_overflow(middle).rect.contains_rect(moved));
         arena
             .free_subtree(root)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
@@ -1209,7 +1540,7 @@ mod tests {
         arena
             .paintable_rows
             .take_committed_fragment_link(root.slot_index(), root.generation());
-        Arc::get_mut(&mut root_link.fragment).unwrap().children.push(child_link);
+        Arc::get_mut(&mut root_link.fragment).unwrap().children = Box::new([child_link]);
         arena.set_committed_fragment_link(root, root_link, None);
         arena.settle_ink_overflow();
         assert_eq!(arena.stored_ink_overflow(root).rect, rect(-200, 0, 300, 320));
@@ -1220,7 +1551,7 @@ mod tests {
             childless_link(root, NodeSlotId::INVALID, rect(0, 0, 100, 100)),
             None,
         );
-        arena.clear_absolute_rect_memo();
+        arena.clear_page_rect_memo();
         arena.remove_child(root, child);
         arena
             .free_subtree(child)

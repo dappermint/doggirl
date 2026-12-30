@@ -4,23 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Boundary points and live ranges: the boundary points of a range, which C++ keeps in a core whose layout is defined
-//! here, how boundary points compare, and the steps of tree and data mutation that keep live ranges where they were.
+//! Boundary points and live ranges: the boundary points of a range, which the Rust bindings embed in the objects of
+//! AbstractRange, Range and StaticRange, how boundary points compare, and the steps of tree and data mutation that keep
+//! live ranges where they were.
 //! https://dom.spec.whatwg.org/#ranges
 
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 
-use libgc_api::Trace;
+use libgc_api::{ForeignCellRoot, Trace};
 use smallvec::SmallVec;
 
 use super::character_data::substring_of_data;
-use super::direct_getters::{Field, FieldKind};
+use super::direct_getters::{Field, FieldKind, member};
+use super::document_highlights::highlighted_range_changed;
 use super::hooks;
 use super::node::Node;
 use super::node::NodeCell;
@@ -30,31 +33,25 @@ use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use super::pre_insert::{is_character_data, is_text};
 use super::queries::ConcatenatedUnits;
-use super::queries::flat_tree_parent;
-use super::slots::assigned_node;
-use super::slots::assigned_node_count;
-use super::slots::is_slot;
 use super::strings::units_slice;
-use super::weak_cells::WeakCellRegistryField;
+use super::weak_cells::WeakCoreListField;
+use crate::selection::core::selection_object_of;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// Where DOM::AbstractRange embeds its core, in bytes from the start of the range's cell, which AbstractRange.cpp
-/// asserts.
+/// How many bytes into the cell of a range object of the Rust bindings its core starts, which the bindings assert.
 pub const RANGE_CORE_OFFSET: usize = 24;
 
-/// The embedder type ids that C++ writes into the header of the cell of each range, see DOM::AbstractRange, where the
-/// Rust bindings read them to check that an object is a range of an interface without calling into C++. They are above
-/// the ids of the classes of nodes, which AbstractRange.cpp asserts, so that no range passes for a node.
-pub const RANGE_TYPE_ID: u16 = 0xff00;
-pub const STATIC_RANGE_TYPE_ID: u16 = 0xff01;
+/// A mutation set the start or end, which live_range_boundary_points_set() is yet to handle.
+const RANGE_BOUNDARY_POINT_SET_BY_MUTATION: u8 = 1 << 0;
+/// The core is the start of a LiveRangeCore.
+/// https://dom.spec.whatwg.org/#concept-live-range
+pub const RANGE_IS_LIVE: u8 = 1 << 1;
+/// https://w3c.github.io/selection-api/#dfn-selection
+const RANGE_IS_ASSOCIATED_WITH_SELECTION: u8 = 1 << 2;
 
-/// Whether a mutation set the start or end of the live range, which the C++ side has yet to tell the range's selection
-/// and highlights of, see hooks::live_range_boundary_points_set().
-pub const RANGE_BOUNDARY_POINT_SET_BY_MUTATION: u8 = 1 << 0;
+/// The range holds the anchor and focus of a selection that are in different trees.
+const RANGE_IS_COMPOSED: u8 = 1 << 3;
 
-/// The boundary points of a range, which C++ embeds in DOM::AbstractRange as its only storage of them.
 /// https://dom.spec.whatwg.org/#concept-range
 #[derive(Trace)]
 #[repr(C)]
@@ -71,20 +68,34 @@ pub struct RangeCore {
     flags: Cell<u8>,
 }
 
-impl super::direct_getters::Fields {
-    pub const ABSTRACT_RANGE_START_OFFSET: Field = Field::new(
-        RANGE_CORE_OFFSET + offset_of!(RangeCore, start_offset),
-        FieldKind::Uint32,
-    );
-    pub const ABSTRACT_RANGE_END_OFFSET: Field =
-        Field::new(RANGE_CORE_OFFSET + offset_of!(RangeCore, end_offset), FieldKind::Uint32);
-}
-
 impl RangeCore {
-    /// The offset of the start node in the core.
-    pub(super) const START_CONTAINER_OFFSET: usize = offset_of!(RangeCore, start_container);
-    /// The offset of the end node in the core.
-    pub(super) const END_CONTAINER_OFFSET: usize = offset_of!(RangeCore, end_container);
+    pub const START_CONTAINER_GETTER: Field = member(offset_of!(RangeCore, start_container));
+    pub const START_OFFSET_GETTER: Field = Field::new(offset_of!(RangeCore, start_offset), FieldKind::Uint32);
+    pub const END_CONTAINER_GETTER: Field = member(offset_of!(RangeCore, end_container));
+    pub const END_OFFSET_GETTER: Field = Field::new(offset_of!(RangeCore, end_offset), FieldKind::Uint32);
+
+    fn new(start: (NodePointer, u32), end: (NodePointer, u32), flags: u8) -> Self {
+        Self {
+            start_container: NodeMember::new(start.0),
+            start_offset: Cell::new(start.1),
+            end_container: NodeMember::new(end.0),
+            end_offset: Cell::new(end.1),
+            flags: Cell::new(flags),
+        }
+    }
+
+    #[inline(always)]
+    fn has_flag(&self, flag: u8) -> bool {
+        self.flags.get() & flag != 0
+    }
+
+    #[inline(always)]
+    fn set_flag(&self, flag: u8, value: bool) {
+        self.flags.set(match value {
+            true => self.flags.get() | flag,
+            false => self.flags.get() & !flag,
+        });
+    }
 
     #[inline(always)]
     pub(super) fn start_container(&self) -> NodePointer {
@@ -134,10 +145,9 @@ impl RangeCore {
         self.end_offset.set(offset);
     }
 
-    /// Marks the range for hooks::live_range_boundary_points_set().
     #[inline(always)]
     fn mark_boundary_point_set_by_mutation(&self) {
-        self.flags.set(self.flags.get() | RANGE_BOUNDARY_POINT_SET_BY_MUTATION);
+        self.set_flag(RANGE_BOUNDARY_POINT_SET_BY_MUTATION, true);
     }
 
     /// https://dom.spec.whatwg.org/#concept-range-root
@@ -148,26 +158,111 @@ impl RangeCore {
     }
 }
 
-/// A DOM::AbstractRange as C++ allocates it: the start of the range's cell, with its core RANGE_CORE_OFFSET bytes into
-/// it. FFI entry points take ranges as references to it, which C++ sees as DOM::AbstractRange pointers.
+/// https://dom.spec.whatwg.org/#concept-live-range
+#[derive(Trace)]
+#[repr(C)]
+pub struct LiveRangeCore {
+    range: RangeCore,
+    /// The node document of the start node.
+    owner_document: NodeMember,
+}
+
+impl LiveRangeCore {
+    #[inline(always)]
+    pub fn range(&self) -> &RangeCore {
+        &self.range
+    }
+
+    fn owner_document(&self) -> NodeRef {
+        let document = self.owner_document.get().expect("a live range has an owner document");
+        // SAFETY: The range keeps the document alive.
+        unsafe { NodeRef::from_pointer(document) }
+    }
+
+    fn start_node_document(&self) -> NodeRef {
+        // SAFETY: A range keeps its start node alive.
+        unsafe { NodeRef::from_pointer(self.range.start_container()) }.document()
+    }
+}
+
+/// The cell of a range, which C++ sees as a DOM::AbstractRange.
 #[repr(C)]
 pub struct RangeCell {
     // NB: The cell's state changes behind shared references to it.
     _opaque: UnsafeCell<[u8; 0]>,
-    // NB: C++ owns the cell, which Rust never moves, and which stays on the main thread.
-    _owned_by_cpp: PhantomData<(*mut u8, PhantomPinned)>,
+    // NB: The bindings own the cell, which stays on the main thread.
+    _owned_by_bindings: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 impl RangeCell {
     #[inline(always)]
-    pub(crate) fn core(&self) -> &RangeCore {
-        // SAFETY: Every range embeds its core RANGE_CORE_OFFSET bytes into its cell, which AbstractRange.cpp asserts.
+    pub fn core(&self) -> &RangeCore {
+        // SAFETY: Every range embeds its core RANGE_CORE_OFFSET bytes into its cell, which the bindings assert.
         unsafe { &*(self as *const Self).byte_add(RANGE_CORE_OFFSET).cast::<RangeCore>() }
+    }
+
+    fn live_core(&self) -> &LiveRangeCore {
+        let core = self.core();
+        assert!(core.has_flag(RANGE_IS_LIVE), "the range is a live range");
+        // SAFETY: The core of a live range is the start of a LiveRangeCore, in the same cell.
+        unsafe {
+            &*(self as *const Self)
+                .byte_add(RANGE_CORE_OFFSET)
+                .cast::<LiveRangeCore>()
+        }
+    }
+}
+
+pub fn new_static_range_core(cx: impl OnMainThread, start: (&NodeCell, u32), end: (&NodeCell, u32)) -> RangeCore {
+    let main_thread = MainThread::of(cx);
+    // SAFETY: The nodes are live, and nothing changes the DOM while the token is borrowed.
+    let (start_node, end_node) = unsafe {
+        (
+            Node::from_cell(start.0, &main_thread),
+            Node::from_cell(end.0, &main_thread),
+        )
+    };
+    RangeCore::new((start_node.pointer(), start.1), (end_node.pointer(), end.1), 0)
+}
+
+/// The caller passes the core to register_live_range() once the object that holds it is allocated.
+pub fn new_live_range_core(cx: impl OnMainThread, start: (&NodeCell, u32), end: (&NodeCell, u32)) -> LiveRangeCore {
+    let main_thread = MainThread::of(cx);
+    // SAFETY: The nodes are live, and nothing changes the DOM while the token is borrowed.
+    let (start_node, end_node) = unsafe {
+        (
+            Node::from_cell(start.0, &main_thread),
+            Node::from_cell(end.0, &main_thread),
+        )
+    };
+    assert!(start.1 as usize <= start_node.length());
+    assert!(end.1 as usize <= end_node.length());
+    LiveRangeCore {
+        range: RangeCore::new(
+            (start_node.pointer(), start.1),
+            (end_node.pointer(), end.1),
+            RANGE_IS_LIVE,
+        ),
+        owner_document: NodeMember::new(NodeRef::from(start_node).document().pointer()),
+    }
+}
+
+/// # Safety
+///
+/// `cell` must be the start of a live cell that holds `core`, and the call must be made on the main thread.
+pub unsafe fn register_live_range(cell: NonNull<c_void>, core: &LiveRangeCore) {
+    // SAFETY: Nothing reads the set while the main thread runs this, and the cell holds the core.
+    unsafe {
+        core.owner_document()
+            .document_core()
+            .live_ranges()
+            .add(cell, NonNull::from(core).cast());
     }
 }
 
 /// A field that holds a live range, or null, laid out as C++'s GC::Member<DOM::Range>, which is what C++ sees it as.
 #[repr(transparent)]
+#[derive(Trace)]
 pub struct RangeMember(crate::dom::trace::WrappableMember);
 
 impl RangeMember {
@@ -188,27 +283,20 @@ impl RangeMember {
     }
 }
 
-/// A GC::Ref<DOM::Range> as C++ stores it, which C++ hands over in the traced storage it keeps it in. A Range starts with
-/// its AbstractRange, which Range.cpp asserts, so the range's cell is that of an abstract range.
-#[repr(transparent)]
-pub struct RangeRef(NonNull<RangeCell>);
-
-impl RangeRef {
-    #[inline(always)]
-    pub(crate) fn cell(&self) -> &RangeCell {
-        // SAFETY: The storage C++ hands over keeps the range alive for as long as it lends the reference.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-/// A GC::Ref<DOM::AbstractRange> as C++ stores it, which C++ hands over in the traced storage it keeps it in.
-#[repr(transparent)]
+/// An AbstractRange that whoever lends the reference keeps alive.
 pub struct AbstractRangeRef(NonNull<RangeCell>);
 
 impl AbstractRangeRef {
+    /// # Safety
+    ///
+    /// The range must be live for as long as the reference is.
+    pub unsafe fn new(range: NonNull<RangeCell>) -> Self {
+        Self(range)
+    }
+
     #[inline(always)]
     pub(crate) fn cell(&self) -> &RangeCell {
-        // SAFETY: The storage C++ hands over keeps the range alive for as long as it lends the reference.
+        // SAFETY: The range is live, see new().
         unsafe { self.0.as_ref() }
     }
 }
@@ -222,29 +310,153 @@ pub(crate) fn range_boundary_points<'a>(
     (core.start(main_thread), core.end(main_thread))
 }
 
-/// The core of the range whose cell starts at `cell`.
-///
-/// # Safety
-///
-/// `cell` must be a live range, which must stay alive for `'a`.
-#[inline(always)]
-unsafe fn range_core<'a>(cell: NonNull<u8>) -> &'a RangeCore {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { cell.cast::<RangeCell>().as_ref() }.core()
+/// Whether `range` is a live range, rather than a StaticRange.
+pub(super) fn range_is_live(range: &RangeCell) -> bool {
+    range.core().has_flag(RANGE_IS_LIVE)
 }
 
-/// Calls `callback` with the core of each live range of `live_ranges`, a document's registry of them.
-///
-/// The shared borrow of the main thread token keeps anything from changing the DOM or the registry while it runs.
+/// Whether `range` is a StaticRange that is not valid.
+/// https://dom.spec.whatwg.org/#staticrange-valid
+pub(super) fn is_invalid_static_range(main_thread: &MainThread<'_>, range: &RangeCell) -> bool {
+    !range_is_live(range) && !static_range_is_valid(main_thread, range.core())
+}
+
+/// See [`is_invalid_static_range`], for the Rust bindings.
+pub fn range_is_invalid_static_range(cx: impl OnMainThread, range: &RangeCell) -> bool {
+    is_invalid_static_range(&MainThread::of(cx), range)
+}
+
+/// The text `range` covers.
+/// https://dom.spec.whatwg.org/#dom-range-stringifier
+pub(super) fn range_text(main_thread: &MainThread<'_>, range: &RangeCell) -> ak::Utf16String {
+    stringify(main_thread, range.core())
+}
+
+/// Calls `callback` with the core of each live range of `live_ranges`, the live ranges of a document, which it must not
+/// read itself.
 #[inline(always)]
 fn for_each_live_range(
     _main_thread: &MainThread<'_>,
-    live_ranges: &WeakCellRegistryField,
+    live_ranges: &WeakCoreListField,
     mut callback: impl FnMut(&RangeCore),
 ) {
-    // SAFETY: The registry's entries are as C++ last mirrored them, as nothing can call into C++ while the main thread
-    //         token is borrowed, and each live entry is a live range.
-    unsafe { live_ranges.for_each_cell(|cell| callback(range_core(cell))) };
+    // SAFETY: The core of each object of the set is a LiveRangeCore, and nothing can change the set while the main thread
+    //         token is borrowed.
+    unsafe { live_ranges.for_each_core(|range: &LiveRangeCore| callback(&range.range)) };
+}
+
+pub(super) fn move_live_ranges(main_thread: &MainThread<'_>, old_document: NodeRef, document: NodeRef) {
+    // SAFETY: The core of each object of either set is a LiveRangeCore, and nothing can change the sets or read them
+    //         while the main thread token is borrowed.
+    unsafe {
+        old_document.document_core().live_ranges().move_to(
+            document.document_core().live_ranges(),
+            |range: &LiveRangeCore| {
+                let is_adopted = range.start_node_document() == document;
+                if is_adopted {
+                    range.owner_document.set(Some(document.pointer()));
+                }
+                is_adopted
+            },
+        );
+    }
+    if let Some(selection) = selection_object_of(old_document)
+        && selection
+            .points(main_thread)
+            .is_some_and(|((start_node, _), _)| start_node.document() == document)
+    {
+        selection.forget_composed_range();
+    }
+}
+
+fn update_owner_document(_main_thread: &MainThread<'_>, range: &LiveRangeCore) {
+    let (owner_document, document) = (range.owner_document(), range.start_node_document());
+    if owner_document == document {
+        return;
+    }
+    // SAFETY: As in move_live_ranges().
+    unsafe {
+        owner_document
+            .document_core()
+            .live_ranges()
+            .move_to(document.document_core().live_ranges(), |other: &LiveRangeCore| {
+                core::ptr::eq(other, range)
+            });
+    }
+    range.owner_document.set(Some(document.pointer()));
+}
+
+fn update_associated_selection(main_thread: &mut MainThread<'_>, range: &LiveRangeCore) {
+    if range.range.has_flag(RANGE_IS_ASSOCIATED_WITH_SELECTION) {
+        hooks::selected_range_changed(main_thread, range.start_node_document());
+    }
+}
+
+/// Has the selection of `document` be what `range` holds, if that is its range.
+fn forget_composed_range_of_selection_with(document: NodeRef, range: NonNull<RangeCell>) {
+    if let Some(selection) = selection_object_of(document)
+        && selection.range() == Some(range)
+    {
+        selection.forget_composed_range();
+    }
+}
+
+/// Has `range` hold the anchor and focus of a selection that are in different trees, or stop doing so.
+pub(crate) fn set_is_composed_range_of_selection(range: &RangeCell, is_composed: bool) {
+    range
+        .core()
+        .set_flag(RANGE_IS_COMPOSED | RANGE_IS_ASSOCIATED_WITH_SELECTION, is_composed);
+}
+
+/// Tells the owner document, the selection and the highlights of `range` that its start or end was set.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+pub(crate) fn boundary_points_set(main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
+    // SAFETY: The caller keeps the range alive.
+    let core = unsafe { range.as_ref() }.live_core();
+    let previous_owner_document = core.owner_document();
+    forget_composed_range_of_selection_with(previous_owner_document, range);
+    update_owner_document(main_thread, core);
+    update_associated_selection(main_thread, core);
+    highlighted_range_changed(main_thread, previous_owner_document, range);
+    if core.owner_document() != previous_owner_document {
+        highlighted_range_changed(main_thread, core.owner_document(), range);
+    }
+}
+
+/// As boundary_points_set(), for a boundary point in the owner document of `range`.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+pub(crate) fn boundary_points_set_in_owner_document(main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
+    // SAFETY: The caller keeps the range alive.
+    let core = unsafe { range.as_ref() }.live_core();
+    update_associated_selection(main_thread, core);
+    highlighted_range_changed(main_thread, core.owner_document(), range);
+}
+
+/// Handles the live ranges that are marked with RANGE_BOUNDARY_POINT_SET_BY_MUTATION.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+fn live_range_boundary_points_set(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // NB: Telling a selection or highlight can collect garbage, so the marked ranges are rooted before any is told.
+    let mut ranges = SmallVec::<[ForeignCellRoot; 4]>::new();
+    // SAFETY: As in for_each_live_range().
+    unsafe {
+        document
+            .document_core()
+            .live_ranges()
+            .for_each_core(|range: &LiveRangeCore| {
+                if !range.range.has_flag(RANGE_BOUNDARY_POINT_SET_BY_MUTATION) {
+                    return;
+                }
+                range.range.set_flag(RANGE_BOUNDARY_POINT_SET_BY_MUTATION, false);
+                let cell = NonNull::from(range).byte_sub(RANGE_CORE_OFFSET);
+                ranges.push(ForeignCellRoot::new(cell.cast()));
+            });
+    }
+    for range in ranges {
+        boundary_points_set_in_owner_document(main_thread, range.cell().cast());
+    }
 }
 
 /// The position of one boundary point relative to another, laid out as C++'s DOM::RelativeBoundaryPointPosition, which
@@ -314,7 +526,7 @@ impl RangeComparison {
     }
 }
 
-/// Which boundary point of a range to set, laid out as C++'s DOM::Range::StartOrEnd, which is this type.
+/// Which boundary point of a range to set.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartOrEnd {
@@ -353,6 +565,11 @@ pub fn position_of_boundary_point(
         };
     }
 
+    // NB: The steps below only compare nodes of one tree.
+    if node_a.root() != node_b.root() {
+        return position_of_boundary_point_in_different_trees((node_a, offset_a), (node_b, offset_b));
+    }
+
     // 3. If nodeA is following nodeB, then if the position of (nodeB, offsetB) relative to (nodeA, offsetA) is before,
     //    return after, and if it is after, return before.
     if node_a.is_following(node_b) {
@@ -381,6 +598,44 @@ pub fn position_of_boundary_point(
 
     // 5. Return before.
     Before
+}
+
+/// The position of one boundary point relative to another, whose nodes have the same shadow-including root but not the
+/// same root. A shadow root comes before the children of its host, as in shadow-including tree order.
+/// https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
+fn position_of_boundary_point_in_different_trees(
+    (node_a, offset_a): (Node<'_>, u32),
+    (node_b, offset_b): (Node<'_>, u32),
+) -> RelativeBoundaryPointPosition {
+    // The places that lead from the shadow-including root to a boundary point, which order an offset of 0, the shadow
+    // root, the first child, an offset of 1, the second child, and so on.
+    let places_to = |mut node: Node<'_>, node_offset: u32| {
+        let mut places = SmallVec::<[usize; 32]>::new();
+        places.push(match node_offset {
+            0 => 0,
+            _ => 2 * node_offset as usize + 1,
+        });
+        loop {
+            if let Some(parent) = node.parent() {
+                places.push(2 * node.index() + 2);
+                node = parent;
+            } else if node.is_shadow_root()
+                && let Some(host) = node.host()
+            {
+                places.push(1);
+                node = host;
+            } else {
+                break;
+            }
+        }
+        places.reverse();
+        places
+    };
+    match places_to(node_a, offset_a).cmp(&places_to(node_b, offset_b)) {
+        core::cmp::Ordering::Less => RelativeBoundaryPointPosition::Before,
+        core::cmp::Ordering::Equal => RelativeBoundaryPointPosition::Equal,
+        core::cmp::Ordering::Greater => RelativeBoundaryPointPosition::After,
+    }
 }
 
 /// A node's index, worked out the first time it is asked for.
@@ -442,7 +697,7 @@ pub(crate) fn live_range_pre_remove_steps(main_thread: &mut MainThread<'_>, node
         return;
     }
     if run_live_range_pre_remove_steps(main_thread, node.read(main_thread)) {
-        hooks::live_range_boundary_points_set(main_thread, node.document());
+        live_range_boundary_points_set(main_thread, node.document());
     }
 }
 
@@ -455,8 +710,38 @@ pub(crate) fn live_range_pre_remove_steps_for_all_children(main_thread: &mut Mai
         return;
     }
     if run_live_range_pre_remove_steps_for_all_children(main_thread, parent.read(main_thread)) {
-        hooks::live_range_boundary_points_set(main_thread, parent.document());
+        live_range_boundary_points_set(main_thread, parent.document());
     }
+}
+
+fn shadow_including_inclusive_ancestors(node: Node<'_>) -> impl Iterator<Item = NodeRef> {
+    core::iter::successors(Some(NodeRef::from(node)), |node| node.parent_or_shadow_host())
+}
+
+/// Swaps the start and the end of `range`, whose boundary points the removal of children of `parent` has updated, where
+/// it holds an anchor and focus in different trees whose order that has changed: its end is before the first child of
+/// a host now, which comes before the shadow tree that its start is in. Answers whether it swapped them, and marks the
+/// range if so.
+fn keep_composed_range_in_order(main_thread: &MainThread<'_>, range: &RangeCore, parent: Node<'_>) -> bool {
+    if !range.has_flag(RANGE_IS_COMPOSED) {
+        return false;
+    }
+    let (start_node, start_offset) = range.start(main_thread);
+    let (end_node, end_offset) = range.end(main_thread);
+    if end_node != parent
+        || end_offset != 0
+        || start_node == parent
+        || !shadow_including_inclusive_ancestors(start_node).any(|ancestor| ancestor == NodeRef::from(parent))
+    {
+        return false;
+    }
+    range.set_start(end_node.pointer(), end_offset);
+    range.set_end(start_node.pointer(), start_offset);
+    if let Some(selection) = selection_object_of(NodeRef::from(parent.document())) {
+        selection.reverse_direction();
+    }
+    range.mark_boundary_point_set_by_mutation();
+    true
 }
 
 /// The live range pre-remove steps given `node`, but for telling the selection and highlights of the live ranges whose
@@ -511,12 +796,17 @@ fn run_live_range_pre_remove_steps(main_thread: &MainThread<'_>, node: Node<'_>)
     //    by 1.
     // OPTIMIZATION: These steps are independent between ranges, so the live ranges are walked only once.
     for_each_live_range(main_thread, live_ranges, |range| {
-        if is_inclusive_descendant_of_node(range.start(main_thread).0) {
+        let mut is_removed = |other: Node<'_>| {
+            is_inclusive_descendant_of_node(other)
+                || (range.has_flag(RANGE_IS_COMPOSED)
+                    && shadow_including_inclusive_ancestors(other).any(|ancestor| ancestor == node_ref))
+        };
+        if is_removed(range.start(main_thread).0) {
             range.set_start(parent_pointer, index.get());
             range.mark_boundary_point_set_by_mutation();
             any_boundary_point_set = true;
         }
-        if is_inclusive_descendant_of_node(range.end(main_thread).0) {
+        if is_removed(range.end(main_thread).0) {
             range.set_end(parent_pointer, index.get());
             range.mark_boundary_point_set_by_mutation();
             any_boundary_point_set = true;
@@ -527,6 +817,7 @@ fn run_live_range_pre_remove_steps(main_thread: &MainThread<'_>, node: Node<'_>)
         if range.end_container() == parent_pointer && range.end_offset.get() > index.get() {
             range.end_offset.set(range.end_offset.get() - 1);
         }
+        any_boundary_point_set |= keep_composed_range_in_order(main_thread, range, parent);
     });
     any_boundary_point_set
 }
@@ -555,10 +846,16 @@ fn run_live_range_pre_remove_steps_for_all_children(main_thread: &MainThread<'_>
     };
     let mut any_boundary_point_set = false;
     for_each_live_range(main_thread, live_ranges, |range| {
+        let mut is_removed = |other: Node<'_>| {
+            is_descendant_of_parent(other)
+                || (range.has_flag(RANGE_IS_COMPOSED)
+                    && shadow_including_inclusive_ancestors(other)
+                        .any(|ancestor| ancestor.parent() == Some(parent_ref)))
+        };
         let (start_node, _) = range.start(main_thread);
         if start_node == parent {
             range.start_offset.set(0);
-        } else if is_descendant_of_parent(start_node) {
+        } else if is_removed(start_node) {
             range.set_start(parent_pointer, 0);
             range.mark_boundary_point_set_by_mutation();
             any_boundary_point_set = true;
@@ -566,11 +863,12 @@ fn run_live_range_pre_remove_steps_for_all_children(main_thread: &MainThread<'_>
         let (end_node, _) = range.end(main_thread);
         if end_node == parent {
             range.end_offset.set(0);
-        } else if is_descendant_of_parent(end_node) {
+        } else if is_removed(end_node) {
             range.set_end(parent_pointer, 0);
             range.mark_boundary_point_set_by_mutation();
             any_boundary_point_set = true;
         }
+        any_boundary_point_set |= keep_composed_range_in_order(main_thread, range, parent);
     });
     any_boundary_point_set
 }
@@ -673,13 +971,12 @@ pub(super) fn adjust_live_ranges_for_split_text(
     });
 }
 
-/// Steps 6.1 to 6.4 of normalizing, for `current_node`, an exclusive Text node that follows `node`, whose data the
-/// steps have made `length` code units long up to `current_node`'s.
+/// Steps 6 to 9 of normalizing.
 /// https://dom.spec.whatwg.org/#dom-node-normalize
 pub(super) fn adjust_live_ranges_for_normalize(
     main_thread: &MainThread<'_>,
+    previous_sibling: Node<'_>,
     node: Node<'_>,
-    current_node: Node<'_>,
     length: usize,
 ) {
     let node_ref = NodeRef::from(node);
@@ -687,31 +984,30 @@ pub(super) fn adjust_live_ranges_for_normalize(
     if live_ranges.is_empty() {
         return;
     }
-    let (node_pointer, current_node_pointer) = (node.pointer(), current_node.pointer());
-    let parent_pointer = current_node.parent().map(Node::pointer);
+    let (previous_sibling_pointer, node_pointer) = (previous_sibling.pointer(), node.pointer());
+    let parent_pointer = node.parent().map(Node::pointer);
     let length = offset(length);
-    let mut current_node_index = LazyIndex::new(current_node);
+    let mut node_index = LazyIndex::new(node);
 
-    // 1. For each live range whose start node is currentNode: add length to its start offset and set its start node to
-    //    node.
-    // 2. For each live range whose end node is currentNode: add length to its end offset and set its end node to node.
-    // 3. For each live range whose start node is currentNode’s parent and start offset is currentNode’s index: set its
-    //    start node to node and its start offset to length.
-    // 4. For each live range whose end node is currentNode’s parent and end offset is currentNode’s index: set its end
-    //    node to node and its end offset to length.
+    // 6. For each live range whose start node is node, set its start to (previousSibling, length + its start offset).
+    // 7. For each live range whose end node is node, set its end to (previousSibling, length + its end offset).
+    // 8. For each live range whose start node is node's parent and start offset is node's index, set its start to
+    //    (previousSibling, length).
+    // 9. For each live range whose end node is node's parent and end offset is node's index, set its end to
+    //    (previousSibling, length).
     // OPTIMIZATION: These steps are independent between ranges, so the live ranges are walked only once.
     for_each_live_range(main_thread, live_ranges, |range| {
-        if range.start_container() == current_node_pointer {
-            range.set_start(node_pointer, range.start_offset.get() + length);
+        if range.start_container() == node_pointer {
+            range.set_start(previous_sibling_pointer, length + range.start_offset.get());
         }
-        if range.end_container() == current_node_pointer {
-            range.set_end(node_pointer, range.end_offset.get() + length);
+        if range.end_container() == node_pointer {
+            range.set_end(previous_sibling_pointer, length + range.end_offset.get());
         }
-        if Some(range.start_container()) == parent_pointer && range.start_offset.get() == current_node_index.get() {
-            range.set_start(node_pointer, length);
+        if Some(range.start_container()) == parent_pointer && range.start_offset.get() == node_index.get() {
+            range.set_start(previous_sibling_pointer, length);
         }
-        if Some(range.end_container()) == parent_pointer && range.end_offset.get() == current_node_index.get() {
-            range.set_end(node_pointer, length);
+        if Some(range.end_container()) == parent_pointer && range.end_offset.get() == node_index.get() {
+            range.set_end(previous_sibling_pointer, length);
         }
     });
 }
@@ -870,6 +1166,24 @@ fn compare_boundary_points(
     })
 }
 
+/// The start node of `range`.
+pub fn start_container(cx: impl OnMainThread, range: &RangeCell) -> &NodeCell {
+    let main_thread = MainThread::of(cx);
+    let (start, _) = range.core().start(&main_thread);
+    // SAFETY: The range keeps its start node alive for as long as it is borrowed.
+    unsafe { &*core::ptr::from_ref(start.cell()) }
+}
+
+/// The start node of `range` and its common ancestor.
+pub(crate) fn start_node_and_common_ancestor(main_thread: &MainThread<'_>, range: &RangeCell) -> (NodeRef, NodeRef) {
+    let (start, _) = range.core().start(main_thread);
+    let common_ancestor = get_the_common_ancestor(main_thread, range.core());
+    (
+        NodeRef::from_cell(start.cell(), main_thread),
+        NodeRef::from_cell(common_ancestor.cell(), main_thread),
+    )
+}
+
 /// https://dom.spec.whatwg.org/#get-the-common-ancestor
 fn get_the_common_ancestor<'a>(main_thread: &'a MainThread<'_>, range: &RangeCore) -> Node<'a> {
     // To get the common ancestor of a live range range:
@@ -1002,196 +1316,34 @@ pub(crate) fn boundary_points_intersect_node(start: (Node<'_>, u32), end: (Node<
     false
 }
 
-/// The position of the boundary point (`node_a`, `offset_a`) relative to (`node_b`, `offset_b`), for C++.
+/// https://dom.spec.whatwg.org/#staticrange-valid
+fn static_range_is_valid(main_thread: &MainThread<'_>, range: &RangeCore) -> bool {
+    let (start_node, start_offset) = range.start(main_thread);
+    let (end_node, end_offset) = range.end(main_thread);
+
+    // A StaticRange is valid if all of the following are true:
+    // - Its start and end are in the same node tree.
+    start_node.root() == end_node.root()
+        // - Its start offset is between 0 and its start node’s length, inclusive.
+        && start_offset as usize <= start_node.length()
+        // - Its end offset is between 0 and its end node’s length, inclusive.
+        && end_offset as usize <= end_node.length()
+        // - Its start is before or equal to its end.
+        && position_of_boundary_point((start_node, start_offset), (end_node, end_offset))
+            != RelativeBoundaryPointPosition::After
+}
+
+/// Returns whether the range was associated with a selection before.
 ///
 /// # Safety
 ///
-/// The nodes must be live, and the call must be made on the main thread.
+/// The range must be a live one, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_position_of_boundary_point(
-    node_a: &NodeCell,
-    offset_a: u32,
-    node_b: &NodeCell,
-    offset_b: u32,
-) -> RelativeBoundaryPointPosition {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live, and nothing changes the DOM while the token is borrowed.
-    let (node_a, node_b) = unsafe {
-        (
-            Node::from_cell(node_a, &main_thread),
-            Node::from_cell(node_b, &main_thread),
-        )
-    };
-    position_of_boundary_point((node_a, offset_a), (node_b, offset_b))
-}
-
-/// Whether the children of `node` are not where the flat tree has them: those of a shadow host, and those of a slot that
-/// has assigned nodes.
-fn children_are_outside_flat_tree(node: NodeRef) -> bool {
-    node.shadow_root().is_some() || (is_slot(node) && assigned_node_count(node) != 0)
-}
-
-/// The number of children that `node`, a shadow host or a slot with assigned nodes, has in the flat tree.
-fn flat_tree_child_count_of_host_or_slot(node: NodeRef) -> usize {
-    if is_slot(node) {
-        return assigned_node_count(node);
-    }
-    let shadow_root = node.shadow_root().expect("the node is a shadow host");
-    shadow_root.children().count()
-}
-
-/// The index of `node` among the children of its parent in the flat tree, or none where it is not in the flat tree.
-fn index_in_flat_tree(node: NodeRef) -> Option<usize> {
-    if let Some(slot) = node.assigned_slot() {
-        return (0..assigned_node_count(slot)).position(|index| assigned_node(slot, index) == node);
-    }
-    if node.parent().is_some_and(children_are_outside_flat_tree) {
-        return None;
-    }
-    Some(core::iter::successors(node.previous_sibling(), |sibling| sibling.previous_sibling()).count())
-}
-
-/// The root of the flat tree that the boundary point (`node`, `offset`) is in, and the indices that lead to it from
-/// there, or none where it is not in the flat tree.
-fn flat_tree_position(mut node: NodeRef, offset: u32) -> Option<(NodeRef, SmallVec<[usize; 32]>)> {
-    let mut indices = SmallVec::<[usize; 32]>::new();
-    if !children_are_outside_flat_tree(node) {
-        indices.push(offset as usize);
-    } else if offset == 0 {
-        indices.push(0);
-    } else if let Some(child) = node
-        .children()
-        .nth(offset as usize)
-        .filter(|&child| index_in_flat_tree(child).is_some())
-    {
-        node = child;
-    } else {
-        indices.push(flat_tree_child_count_of_host_or_slot(node));
-    }
-
-    while let Some(parent) = flat_tree_parent(node) {
-        if !node.is_shadow_root() {
-            indices.push(index_in_flat_tree(node)?);
-        }
-        node = parent;
-    }
-    indices.reverse();
-    Some((node, indices))
-}
-
-/// The position of the boundary point (`node_a`, `offset_a`) relative to (`node_b`, `offset_b`) in the flat tree, for
-/// C++, which has brought the assigned nodes of every slot of the document up to date. Answers false where the boundary
-/// points are not in the same flat tree.
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_position_of_boundary_point_in_flat_tree(
-    node_a: &NodeCell,
-    offset_a: u32,
-    node_b: &NodeCell,
-    offset_b: u32,
-    position: &mut RelativeBoundaryPointPosition,
-) -> bool {
-    use RelativeBoundaryPointPosition::*;
-
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (node_a, node_b) = unsafe {
-        (
-            NodeRef::from_cell(node_a, &main_thread),
-            NodeRef::from_cell(node_b, &main_thread),
-        )
-    };
-    let (Some((root_a, a_indices)), Some((root_b, b_indices))) = (
-        flat_tree_position(node_a, offset_a),
-        flat_tree_position(node_b, offset_b),
-    ) else {
-        return false;
-    };
-    if root_a != root_b {
-        return false;
-    }
-
-    *position = match a_indices.iter().zip(&b_indices).find(|(a, b)| a != b) {
-        Some((a, b)) if a < b => Before,
-        Some(_) => After,
-        None => match a_indices.len().cmp(&b_indices.len()) {
-            core::cmp::Ordering::Equal => Equal,
-            core::cmp::Ordering::Less => Before,
-            core::cmp::Ordering::Greater => After,
-        },
-    };
-    true
-}
-
-/// Sets the start or end of `range` to (`node`, `offset`), for DOM::Range, and answers which DOMException to throw, if
-/// one is thrown.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_set_start_or_end(
-    range: &RangeCell,
-    node: &NodeCell,
-    offset: u32,
-    start_or_end: StartOrEnd,
-) -> RangeException {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    set_the_start_or_end(&main_thread, range.core(), node, offset, start_or_end)
-}
-
-/// The common ancestor of `range`, for DOM::Range.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_common_ancestor(range: &RangeCell) -> &NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    let common_ancestor = get_the_common_ancestor(&main_thread, range.core());
-    // SAFETY: The range keeps its start node, and so its ancestors, alive for as long as the range is borrowed.
-    unsafe { &*(common_ancestor.cell() as *const NodeCell) }
-}
-
-/// Whether (`node`, `offset`) is in `range`, as isPointInRange() answers, as a value of 1 or 0, for DOM::Range.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_is_point_in_range(
-    range: &RangeCell,
-    node: &NodeCell,
-    offset: u32,
-) -> RangeComparison {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    is_point_in_range(&main_thread, range.core(), node, offset)
-}
-
-/// Whether `range` intersects `node`, as intersectsNode() answers, for DOM::Range.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_intersects_node(range: &RangeCell, node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    intersects_node(&main_thread, range.core(), node)
+pub unsafe extern "C" fn rust_dom_range_set_associated_with_selection(range: &RangeCell, is_associated: bool) -> bool {
+    let core = range.live_core().range();
+    let was_associated = core.has_flag(RANGE_IS_ASSOCIATED_WITH_SELECTION);
+    core.set_flag(RANGE_IS_ASSOCIATED_WITH_SELECTION, is_associated);
+    was_associated
 }
 
 /// Which boundary point setStartBefore(), setStartAfter(), setEndBefore() and setEndAfter() set, and to which side of
@@ -1293,9 +1445,15 @@ fn next_after_subtree(node: Node<'_>) -> Option<Node<'_>> {
 
 /// https://dom.spec.whatwg.org/#dom-range-stringifier
 fn stringify(main_thread: &MainThread<'_>, range: &RangeCore) -> ak::Utf16String {
-    let (start_node, start_offset) = range.start(main_thread);
-    let (end_node, end_offset) = range.end(main_thread);
+    text_between(range.start(main_thread), range.end(main_thread))
+}
 
+/// The stringifier of a range given its ordered, in-bounds boundary points.
+/// https://dom.spec.whatwg.org/#dom-range-stringifier
+pub(crate) fn text_between(
+    (start_node, start_offset): (Node<'_>, u32),
+    (end_node, end_offset): (Node<'_>, u32),
+) -> ak::Utf16String {
     // 1. Let s be the empty string.
     let mut s = ConcatenatedUnits::new();
 
@@ -1375,69 +1533,12 @@ fn contains_node(main_thread: &MainThread<'_>, range: &RangeCore, node: Node<'_>
             == RelativeBoundaryPointPosition::Before
 }
 
-/// Collapses `range` as collapse() does, for DOM::Range.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_collapse(range: &RangeCell, to_start: bool) {
-    collapse(range.core(), to_start);
-}
-
-/// The string `range` stringifies to, as a reference that passes to the caller, for DOM::Range.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_stringify(range: &RangeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    stringify(&main_thread, range.core()).into_raw()
-}
-
-/// Whether `node` is contained in `range`, for DOM::Range.
-///
-/// # Safety
-///
-/// The range and node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_contains_node(range: &RangeCell, node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live, and nothing changes the DOM while the token is borrowed.
-    let node = unsafe { Node::from_cell(node, &main_thread) };
-    contains_node(&main_thread, range.core(), node)
-}
-
 // The entry points of the Rust bindings of the members of AbstractRange and Range, which libweb_bindings_rust calls as
-// Rust functions through dom::bindings, and which mint the main thread token for their call. They take the ranges that
-// the bindings found behind their wrappers as the starts of their cells.
-
-/// Which interface a range must implement, as the Rust bindings check it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RangeInterface {
-    AbstractRange,
-    Range,
-    StaticRange,
-}
-
-impl RangeInterface {
-    /// Whether a cell with the embedder type id `type_id` is a range that implements the interface.
-    #[inline(always)]
-    pub fn is_implemented_by(self, type_id: u16) -> bool {
-        match self {
-            Self::AbstractRange => type_id == RANGE_TYPE_ID || type_id == STATIC_RANGE_TYPE_ID,
-            Self::Range => type_id == RANGE_TYPE_ID,
-            Self::StaticRange => type_id == STATIC_RANGE_TYPE_ID,
-        }
-    }
-}
+// Rust functions through dom::bindings, and which mint the main thread token for their call.
 
 /// The node that a range keeps alive for as long as the caller holds the range.
 #[inline(always)]
-fn cell_kept_by_range<'a>(_range: &'a RangeCell, node: Node<'_>) -> &'a NodeCell {
+fn cell_kept_by_range<'a>(_range: &'a RangeCore, node: Node<'_>) -> &'a NodeCell {
     // SAFETY: The node lives as long as the range keeps it, which is for as long as the caller makes no call into C++.
     unsafe { &*core::ptr::from_ref(node.cell()) }
 }
@@ -1449,10 +1550,10 @@ fn cell_kept_by_range<'a>(_range: &'a RangeCell, node: Node<'_>) -> &'a NodeCell
 /// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
 /// takes a call context may do, so the caller must root it, as wrapping it does, before then.
 #[inline(always)]
-pub unsafe fn range_start_container(cx: impl OnMainThread, this: &RangeCell) -> &NodeCell {
+pub unsafe fn range_start_container(cx: impl OnMainThread, this: &RangeCore) -> &NodeCell {
     let main_thread = MainThread::of(cx);
     // The startContainer getter steps are to return this’s start node.
-    cell_kept_by_range(this, this.core().start(&main_thread).0)
+    cell_kept_by_range(this, this.start(&main_thread).0)
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-endcontainer
@@ -1462,45 +1563,32 @@ pub unsafe fn range_start_container(cx: impl OnMainThread, this: &RangeCell) -> 
 /// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
 /// takes a call context may do, so the caller must root it, as wrapping it does, before then.
 #[inline(always)]
-pub unsafe fn range_end_container(cx: impl OnMainThread, this: &RangeCell) -> &NodeCell {
+pub unsafe fn range_end_container(cx: impl OnMainThread, this: &RangeCore) -> &NodeCell {
     let main_thread = MainThread::of(cx);
     // The endContainer getter steps are to return this’s end node.
-    cell_kept_by_range(this, this.core().end(&main_thread).0)
+    cell_kept_by_range(this, this.end(&main_thread).0)
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-startoffset
-///
-/// # Safety
-///
-/// The range must be live.
 #[inline(always)]
-pub unsafe fn range_start_offset(this: &RangeCell) -> u32 {
+pub fn range_start_offset(this: &RangeCore) -> u32 {
     // The startOffset getter steps are to return this’s start offset.
-    this.core().start_offset()
+    this.start_offset()
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-endoffset
-///
-/// # Safety
-///
-/// The range must be live.
 #[inline(always)]
-pub unsafe fn range_end_offset(this: &RangeCell) -> u32 {
+pub fn range_end_offset(this: &RangeCore) -> u32 {
     // The endOffset getter steps are to return this’s end offset.
-    this.core().end_offset()
+    this.end_offset()
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-collapsed
-///
-/// # Safety
-///
-/// The range must be live.
 #[inline(always)]
-pub unsafe fn range_collapsed(this: &RangeCell) -> bool {
+pub fn range_collapsed(this: &RangeCore) -> bool {
     // The collapsed getter steps are to return true if this is collapsed; otherwise false.
     // A range is collapsed if its start node is its end node and its start offset is its end offset.
-    let core = this.core();
-    core.start_container() == core.end_container() && core.start_offset() == core.end_offset()
+    this.start_container() == this.end_container() && this.start_offset() == this.end_offset()
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-commonancestorcontainer
@@ -1513,7 +1601,7 @@ pub unsafe fn range_collapsed(this: &RangeCell) -> bool {
 pub unsafe fn range_common_ancestor_container(cx: impl OnMainThread, this: &RangeCell) -> &NodeCell {
     let main_thread = MainThread::of(cx);
     // The commonAncestorContainer getter steps are to return the result of getting the common ancestor of this.
-    cell_kept_by_range(this, get_the_common_ancestor(&main_thread, this.core()))
+    cell_kept_by_range(this.core(), get_the_common_ancestor(&main_thread, this.core()))
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-compareboundarypoints
@@ -1595,8 +1683,7 @@ pub enum SetBoundaryPoints {
 }
 
 /// Runs `method` on `this` with `node`, and tells the range's owner document, selection and highlights that its start
-/// or end was set, as DOM::Range does. Answers which DOMException to throw, if one is thrown, in which case the range
-/// is as it was.
+/// or end was set. Answers which DOMException to throw, if one is thrown, in which case the range is as it was.
 ///
 /// # Safety
 ///
@@ -1629,19 +1716,20 @@ pub unsafe fn range_set_boundary_points(
         }
     };
     if exception == RangeException::None {
-        hooks::range_boundary_points_set(&mut main_thread, NonNull::from(this));
+        boundary_points_set(&mut main_thread, NonNull::from(this));
     }
     exception
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-collapse
 ///
-/// Tells the range's selection and highlights of the change, as DOM::Range does.
+/// Tells the range's selection and highlights of the change.
 #[inline(always)]
 pub fn range_collapse(cx: impl OnMainThread, this: &RangeCell, to_start: bool) {
     let mut main_thread = MainThread::of(cx);
     collapse(this.core(), to_start);
-    hooks::range_collapsed(&mut main_thread, NonNull::from(this));
+    forget_composed_range_of_selection_with(this.live_core().owner_document(), NonNull::from(this));
+    boundary_points_set_in_owner_document(&mut main_thread, NonNull::from(this));
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-stringifier
@@ -1659,54 +1747,27 @@ mod tests {
     use super::super::test_tree::node;
     use super::super::test_tree::set_document;
     use super::*;
-    use crate::gc_test_stubs::leaked_weak_impl;
     use RelativeBoundaryPointPosition::*;
-    use core::ffi::c_void;
-
-    /// A DOM::AbstractRange for tests: its core, RANGE_CORE_OFFSET bytes into the cell.
-    #[repr(C)]
-    struct TestRangeCell {
-        header: [u8; RANGE_CORE_OFFSET],
-        core: RangeCore,
-    }
 
     fn range_core(start: (Node<'_>, u32), end: (Node<'_>, u32)) -> RangeCore {
-        let member = |node: Node<'_>| {
-            let member = NodeMember::null_for_test();
-            member.set(Some(node.pointer()));
-            member
-        };
-        RangeCore {
-            start_container: member(start.0),
-            start_offset: Cell::new(start.1),
-            end_container: member(end.0),
-            end_offset: Cell::new(end.1),
-            flags: Cell::new(0),
-        }
+        RangeCore::new((start.0.pointer(), start.1), (end.0.pointer(), end.1), 0)
     }
 
-    /// Makes each of `ranges` a live range of `document`, in order, with a cleared weak pointer before each, as the
-    /// registry holds one until it drops it after a collection. The ranges live for the rest of the process.
+    /// Makes each of `ranges` a live range of `document`, in order. The ranges live for the rest of the process.
     fn live_ranges<'a>(document: Node<'_>, ranges: &[((Node<'_>, u32), (Node<'_>, u32))]) -> Vec<&'a RangeCore> {
-        let mut entries = Vec::new();
-        let mut cores = Vec::new();
-        for &(start, end) in ranges {
-            entries.push(leaked_weak_impl(core::ptr::null_mut()).cast_const().cast::<c_void>());
-            let cell = Box::leak(Box::new(TestRangeCell {
-                header: [0; RANGE_CORE_OFFSET],
-                core: range_core(start, end),
-            }));
-            entries.push(
-                leaked_weak_impl((cell as *mut TestRangeCell).cast())
-                    .cast_const()
-                    .cast::<c_void>(),
-            );
-            cores.push(&cell.core);
-        }
-        document_core(document)
-            .live_ranges()
-            .set_for_test(Box::leak(entries.into_boxed_slice()));
-        cores
+        ranges
+            .iter()
+            .map(|&(start, end)| {
+                let range: &LiveRangeCore = Box::leak(Box::new(LiveRangeCore {
+                    range: range_core(start, end),
+                    owner_document: NodeMember::new(document.pointer()),
+                }));
+                let cell = NonNull::from(range);
+                // SAFETY: The range lives for the rest of the process, and nothing reads the set.
+                unsafe { document_core(document).live_ranges().add(cell.cast(), cell.cast()) };
+                &range.range
+            })
+            .collect()
     }
 
     fn start_of<'a>(main_thread: &'a MainThread<'_>, range: &RangeCore) -> (Node<'a>, u32) {
@@ -2058,6 +2119,9 @@ mod tests {
         ));
     }
 }
+
+// NB: The bindings keep a live range as a LiveRangeCore, whose start they read as a RangeCore.
+const _: () = assert!(offset_of!(LiveRangeCore, range) == 0);
 
 // NB: AbstractRange.cpp asserts the same layout of the struct it includes.
 const _: () = assert!(size_of::<RangeCore>() == 20 && align_of::<RangeCore>() == 4);

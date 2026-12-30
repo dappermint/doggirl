@@ -5,45 +5,53 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/CSSRule.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/MediaList.h>
-#include <LibWeb/CSS/StyleComputeFFI.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Dump.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Page/Page.h>
 
 namespace Web::CSS {
 
-extern "C" {
-
-// Defined in Bindings/Rust/src/css/exports.rs.
-void* web_media_list_create(Parser::ValueParserFFI::MediaList const*);
-void web_media_list_set_associated_style_sheet(void* list, void* sheet);
-void web_media_list_set_associated_rule(void* list, void* rule);
-Parser::ValueParserFFI::MediaList* web_media_list_share_native_list(void* list);
-}
-
-GC::Ref<MediaList> MediaList::create(RustMediaList const& media)
+// https://www.w3.org/TR/mediaqueries-5/#media-descriptor-table
+// NB: libweb_rust answers each media feature, see Rust/src/css/media_features.rs.
+static Parser::ValueParserFFI::MediaFeatureEnvironment media_feature_environment(HTML::Window const& window)
 {
-    return GC::Ref { *static_cast<MediaList*>(web_media_list_create(media.handle())) };
-}
+    auto const& document = window.associated_document();
+    auto const& page = document.page();
+    auto screen_area = page.client().screen_rect();
+    auto web_exposed_screen_area = page.web_exposed_screen_area();
+    auto viewport_rect = document.viewport_rect();
 
-RustMediaList MediaList::share_native_list() const
-{
-    return RustMediaList { web_media_list_share_native_list(const_cast<MediaList*>(this)) };
-}
+    // https://github.com/w3c/csswg-drafts/issues/7213
+    // An SVG used as an image answers with the used `color-scheme` of the element referencing
+    // it rather than with the page's preference, and the same image can be referenced twice on
+    // one page with different answers.
+    auto color_scheme = document.svg_image_color_scheme().value_or(page.preferred_color_scheme());
+    VERIFY(color_scheme == PreferredColorScheme::Light || color_scheme == PreferredColorScheme::Dark);
 
-void MediaList::set_associated_style_sheet(NonnullRefPtr<StyleSheetState> sheet)
-{
-    web_media_list_set_associated_style_sheet(this, &sheet->cssom_sheet());
-}
+    // NB: The browser resolves Auto from the platform's settings before a page sees it, so Auto only remains where
+    //     nothing reads them, and answers as no preference.
+    u8 preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_NO_PREFERENCE;
+    if (page.preferred_contrast() == PreferredContrast::Less)
+        preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_LESS;
+    else if (page.preferred_contrast() == PreferredContrast::More)
+        preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_MORE;
 
-void MediaList::set_associated_rule(GC::Ref<CSSRule> rule)
-{
-    web_media_list_set_associated_rule(this, rule.ptr());
+    return {
+        .inner_width = window.inner_width(),
+        .inner_height = window.inner_height(),
+        .viewport = { .width = viewport_rect.width().to_double(), .height = viewport_rect.height().to_double() },
+        .screen_width = screen_area.width().value(),
+        .screen_height = screen_area.height().value(),
+        .web_exposed_screen_width = web_exposed_screen_area.width().to_double(),
+        .web_exposed_screen_height = web_exposed_screen_area.height().to_double(),
+        .screen_shows_high_dynamic_range = page.client().screen_shows_high_dynamic_range(),
+        .prefers_dark_color_scheme = color_scheme == PreferredColorScheme::Dark,
+        .preferred_contrast = preferred_contrast,
+        .prefers_reduced_motion = page.preferred_motion() == PreferredMotion::Reduce,
+        .device_pixel_ratio = window.device_pixel_ratio(),
+        .scripting_is_enabled = document.is_scripting_enabled(),
+    };
 }
 
 MediaEnvironmentSnapshot::MediaEnvironmentSnapshot(DOM::Document const& document)
@@ -52,26 +60,34 @@ MediaEnvironmentSnapshot::MediaEnvironmentSnapshot(DOM::Document const& document
     if (!window)
         return;
 
-    m_length_resolution_context = to_ffi_length_resolution_context_with_container_bases(
-        Length::ResolutionContext::for_document(document), all_container_relative_length_units_mask);
+    m_features = media_feature_environment(*window);
+}
 
-    window->query_media_features(m_values.span());
+MediaEnvironmentSnapshot MediaEnvironmentSnapshot::of_a_page_with_scripting()
+{
+    MediaEnvironmentSnapshot snapshot;
+    snapshot.m_features = Parser::ValueParserFFI::MediaFeatureEnvironment {
+        .inner_width = 800,
+        .inner_height = 600,
+        .viewport = { .width = 800, .height = 600 },
+        .screen_width = 800,
+        .screen_height = 600,
+        .web_exposed_screen_width = 800,
+        .web_exposed_screen_height = 600,
+        .screen_shows_high_dynamic_range = false,
+        .prefers_dark_color_scheme = false,
+        .preferred_contrast = Parser::ValueParserFFI::PREFERRED_CONTRAST_NO_PREFERENCE,
+        .prefers_reduced_motion = false,
+        .device_pixel_ratio = 1,
+        .scripting_is_enabled = true,
+    };
+    return snapshot;
 }
 
 bool RustMediaList::evaluate(DOM::Document const& document) const
 {
     MediaEnvironmentSnapshot environment { document };
     return Parser::ValueParserFFI::rust_media_list_evaluate(m_list, environment.ffi_environment(&document.steady_viewport_for_media_query_lists()));
-}
-
-void RustMediaList::dump(StringBuilder& builder, int indent_levels) const
-{
-    dump_indent(builder, indent_levels);
-    builder.appendff("Media list ({}):\n", length());
-    for (size_t index = 0; index < length(); ++index) {
-        dump_indent(builder, indent_levels + 1);
-        builder.appendff("Media query: `{}` (matches = {})\n", *item(index), Parser::ValueParserFFI::rust_media_list_item_matches(m_list, index));
-    }
 }
 
 }

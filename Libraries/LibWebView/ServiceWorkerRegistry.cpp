@@ -9,7 +9,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
 #include <LibHTTP/Header.h>
-#include <LibIPC/TransportHandle.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
@@ -96,22 +96,6 @@ void const* ServiceWorkerClientConnection::identity() const
     return m_connection.visit([](auto const& connection) -> void const* { return connection.ptr(); });
 }
 
-void ServiceWorkerClientConnection::service_worker_job_settled(ServiceWorkerRequestId request_id, ServiceWorkerJobResult const& result) const
-{
-    m_connection.visit([&](auto const& connection) {
-        if (connection && connection->is_open())
-            connection->async_service_worker_job_settled(request_id, result);
-    });
-}
-
-void ServiceWorkerClientConnection::service_worker_registration_lookup_finished(ServiceWorkerRequestId request_id, Vector<ServiceWorkerRegistrationSnapshot> const& registrations) const
-{
-    m_connection.visit([&](auto const& connection) {
-        if (connection && connection->is_open())
-            connection->async_service_worker_registration_lookup_finished(request_id, registrations);
-    });
-}
-
 void ServiceWorkerClientConnection::report_violation_of_environment(Web::HTML::EnvironmentId const& environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL const& resource) const
 {
     m_connection.visit(
@@ -167,16 +151,14 @@ void ServiceWorkerRegistry::environment_was_discarded(Web::HTML::EnvironmentId c
         });
         registry->m_cache_storage.client_was_discarded(environment_id);
 
-        Vector<u64> clients_requests_to_check;
-        registry->m_clients_queries.remove_all_matching([&](auto& query) {
-            query.clients.remove_all_matching([&](auto const& client) { return client == environment_id; });
-            if (!query.clients.is_empty())
-                return false;
-            clients_requests_to_check.append(query.request_id);
-            return true;
-        });
-        for (auto clients_request_id : clients_requests_to_check)
-            registry->finish_clients_request_if_described(clients_request_id);
+        for (size_t i = registry->m_clients_requests.size(); i-- > 0;) {
+            auto& request = *registry->m_clients_requests[i];
+            for (auto& client : request.clients) {
+                if (client.id == environment_id)
+                    client.awaiting_snapshot = false;
+            }
+            registry->finish_clients_request_if_described(request);
+        }
 
         registry->handle_service_worker_client_unload(environment_id);
         registry->finish_clients_gets_waiting_for(environment_id);
@@ -246,11 +228,10 @@ void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(Ho
         if (&client.session() != &m_session)
             return IterationDecision::Continue;
         client.for_each_page([&](WebContentPage& page) {
-            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor) {
+            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
                 decision = callback(HostedClient {
                     .connection = ServiceWorkerClientConnection { client },
                     .settings = settings,
-                    .has_cross_site_ancestor = has_cross_site_ancestor,
                     .is_window = true,
                     .agent_type = {},
                     .outside_settings_id = {},
@@ -270,7 +251,6 @@ void ServiceWorkerRegistry::for_each_hosted_client(Function<IterationDecision(Ho
         decision = callback(HostedClient {
             .connection = ServiceWorkerClientConnection { client },
             .settings = settings,
-            .has_cross_site_ancestor = settings.has_cross_site_ancestor(),
             .is_window = false,
             .agent_type = agent_type,
             .outside_settings_id = settings.outside_settings_id(),
@@ -329,7 +309,19 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of_r
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
-Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+{
+    return handle_fetch(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request, move(frame), move(on_complete));
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch_of_worker_script(CanonicalWorkerEnvironmentSettingsObject const& reserved_client, Web::Fetch::Infrastructure::Request const& request, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
+{
+    return handle_fetch(partition_of(reserved_client), reserved_client.id(), request, {}, move(on_complete));
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+Optional<ServiceWorkerRegistry::HubFetchEventId> ServiceWorkerRegistry::handle_fetch(Optional<Partition> const& partition, Web::HTML::EnvironmentId const& reserved_client, Web::Fetch::Infrastructure::Request const& request, NavigationFrame frame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete)
 {
     // 9.5. Let storage key be the result of running obtain a storage key given reservedClient.
     // 9.6. Set registration to the result of running Match Service Worker Registration given storage key and request's
@@ -338,7 +330,7 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 9.8. If request's destination is not "report", set reservedClient's active service worker to registration's
     //      active worker.
     // AD-HOC: This is the request's current URL, so that a registration can match the URL a redirect leads to.
-    auto match = match_reserved_client(partition_of_reserved_client_of_navigation(reserved_client), reserved_client.id, request.current_url());
+    auto match = match_reserved_client(partition, reserved_client, request.current_url());
     if (!match.has_value()) {
         on_complete(Web::ServiceWorker::FetchEventFallback {});
         return {};
@@ -349,7 +341,7 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 12. Let shouldSoftUpdate be true if any of the following are true, and false otherwise:
     //     - request is a non-subresource request.
     //     - request is a subresource request and registration is stale.
-    // NB: A navigation request is a non-subresource request, for which the match scheduled Soft Update.
+    // NB: A request with a reserved client is a non-subresource request, for which the match scheduled Soft Update.
     // FIXME: 13. If activeWorker's list of router rules is not empty:
     // 14. Let responseForAutoPreload be null.
     // 15. If request is a navigation request, request's method is `GET`, registration's active worker's set of event
@@ -395,13 +387,16 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     // 17.4.8. If client is not null, initialize e's clientId attribute to client's id.
     // AD-HOC: A navigation request's fetch event has an empty clientId, even when the navigation has an initiating
     //         client.
+    auto descriptor = Web::ServiceWorker::describe_request(request);
+    if (!request.is_navigation_request() && request.client_snapshot())
+        descriptor.client_id = request.client_snapshot()->id.to_string();
+
     // 17.4.9. If request is a non-subresource request, request's destination is not "report", and reservedClient is not
     //         null, initialize e's resultingClientId attribute to reservedClient's id.
     // FIXME: A navigation that reuses the window of an initial about:blank document discards reservedClient, whose id
     //        then names no client.
     //        https://github.com/w3c/ServiceWorker/issues/1245
-    auto descriptor = Web::ServiceWorker::describe_request(request);
-    descriptor.resulting_client_id = reserved_client.id.to_string();
+    descriptor.resulting_client_id = reserved_client.to_string();
 
     // AD-HOC: A navigation from the browser's UI has no client, and its request's origin is a new opaque origin. A
     //         request that the service worker makes from it would be cross-site if it kept that origin, so its origin
@@ -414,33 +409,29 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     //     types to handle contains fetch, and registration's active worker's all fetch listeners are empty flag is not
     //     set then:
     //     1. If registration's navigation preload enabled flag is set then:
-    // NB: A request that reaches these steps is a navigation request whose registration's active worker handles
-    //     fetch.
+    // NB: A request that reaches these steps has a registration whose active worker handles fetch.
     auto const* registration = registration_by_id(active_worker.registration_id);
-    auto navigation_is_preloaded = registration && registration->navigation_preload_enabled && request.method() == "GET"sv;
+    auto navigation_is_preloaded = request.is_navigation_request() && registration && registration->navigation_preload_enabled && request.method() == "GET"sv;
     descriptor.navigation_is_preloaded = navigation_is_preloaded;
 
     // 17.4. Queue a task task to run the following substeps:
     // NB: The worker's process queues the task, and runs the steps that follow it.
-    auto navigation_fetch_event_id = ++m_next_navigation_fetch_event_id;
-    m_navigation_fetch_events.set(navigation_fetch_event_id, NavigationFetchEvent { .service_worker = active_worker.id, .fetch_id = 0, .reserved_client = reserved_client.id, .on_complete = move(on_complete) });
-    auto fetch_id = channel->dispatch_fetch_event(
-        move(descriptor),
-        [weak_this = make_weak_ptr(), navigation_fetch_event_id](Web::ServiceWorker::FetchEventResult result) {
-            auto* registry = weak_this.ptr();
-            if (!registry)
-                return;
-            if (auto fetch_event = registry->m_navigation_fetch_events.take(navigation_fetch_event_id); fetch_event.has_value())
-                fetch_event->on_complete(move(result));
-        },
-        [weak_this = make_weak_ptr(), navigation_fetch_event_id](Web::ServiceWorker::FetchEventRequest) {
-            // NB: The channel closes as the worker is terminated, so the steps run once that is done.
-            Core::deferred_invoke([weak_this, navigation_fetch_event_id] {
-                if (auto* registry = weak_this.ptr())
-                    registry->service_worker_stopped_before_navigation_fetch_event_settled(navigation_fetch_event_id);
-            });
+    auto hub_fetch_event_id = ++m_next_hub_fetch_event_id;
+    auto on_settled = [weak_this = make_weak_ptr(), hub_fetch_event_id](FetchEventResult result) {
+        if (auto* registry = weak_this.ptr()) {
+            if (auto event = registry->m_hub_fetch_events.take(hub_fetch_event_id); event.has_value())
+                event->on_complete(move(result));
+        }
+    };
+    auto on_closed = [weak_this = make_weak_ptr(), hub_fetch_event_id, on_settled](FetchEventRequest request) {
+        // NB: The channel closes as the worker is terminated, so the steps run once that is done.
+        Core::deferred_invoke([weak_this, hub_fetch_event_id, on_settled, request = move(request)]() mutable {
+            if (auto* registry = weak_this.ptr())
+                registry->service_worker_stopped_before_hub_fetch_event_settled(hub_fetch_event_id, move(request), move(on_settled));
         });
-    m_navigation_fetch_events.get(navigation_fetch_event_id)->fetch_id = fetch_id;
+    };
+    auto fetch_id = channel->dispatch_fetch_event(move(descriptor), move(on_settled), move(on_closed));
+    m_hub_fetch_events.set(hub_fetch_event_id, HubFetchEvent { .service_worker = active_worker.id, .channel = channel->make_weak_ptr(), .fetch_id = fetch_id, .reserved_client = reserved_client, .on_complete = move(on_complete) });
 
     // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
     // 15.1.1. Let preloadRequest be the result of cloning the request request.
@@ -451,55 +442,67 @@ Optional<ServiceWorkerRegistry::NavigationFetchEventId> ServiceWorkerRegistry::h
     if (navigation_is_preloaded) {
         auto preload = ServiceWorkerNavigationPreload::start(
             m_session, request, frame, registration->navigation_preload_header_value,
-            [weak_channel = channel->make_weak_ptr(), fetch_id](Optional<Web::ServiceWorker::FetchEventResponse> response, Optional<IPC::TransportHandle> body) {
+            [weak_channel = channel->make_weak_ptr(), fetch_id](Optional<Web::ServiceWorker::FetchEventResponse> response, Optional<IPC::ChannelEnd<ServiceWorkerResponseBodySinkEndpoint>> body) {
                 if (auto channel = weak_channel.strong_ref())
                     channel->settle_navigation_preload(fetch_id, move(response), move(body));
             },
-            [weak_this = make_weak_ptr(), navigation_fetch_event_id] {
+            [weak_this = make_weak_ptr(), hub_fetch_event_id] {
                 if (auto* registry = weak_this.ptr())
-                    registry->m_navigation_preloads.remove(navigation_fetch_event_id);
+                    registry->m_navigation_preloads.remove(hub_fetch_event_id);
             });
-        m_navigation_preloads.set(navigation_fetch_event_id, NavigationPreload { .preload = move(preload), .service_worker = active_worker.id, .fetch_id = fetch_id });
+        m_navigation_preloads.set(hub_fetch_event_id, NavigationPreload { .preload = move(preload), .service_worker = active_worker.id, .fetch_id = fetch_id });
     }
-    return navigation_fetch_event_id;
+    return hub_fetch_event_id;
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::service_worker_stopped_before_navigation_fetch_event_settled(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::service_worker_stopped_before_hub_fetch_event_settled(HubFetchEventId hub_fetch_event_id, FetchEventRequest request, Function<void(FetchEventResult)> on_settled)
 {
-    auto fetch_event = m_navigation_fetch_events.take(navigation_fetch_event_id);
+    auto fetch_event = m_hub_fetch_events.take(hub_fetch_event_id);
     if (!fetch_event.has_value())
         return;
 
     // 22.2. Return networkError.
-    // AD-HOC: A navigation whose service worker stopped with the fetch event unsettled is fetched as if there were no
-    //         service worker, as in other engines. Its reserved client stops using the registration.
-    cancel_navigation_preload(navigation_fetch_event_id);
+    // AD-HOC: As for subresources, retry a worker script's fetch event once if the service worker stopped.
+    if (request.mode != Web::Fetch::Infrastructure::Request::Mode::Navigate) {
+        auto worker = m_service_workers.get(fetch_event->service_worker);
+        auto channel = worker.has_value() && run_service_worker(**worker) ? fetch_channel_of_hub(**worker) : nullptr;
+        if (!channel) {
+            fetch_event->on_complete(FetchEventNetworkError {});
+            return;
+        }
+        fetch_event->channel = channel->make_weak_ptr();
+        fetch_event->fetch_id = channel->dispatch_fetch_event(move(request), move(on_settled));
+        m_hub_fetch_events.set(hub_fetch_event_id, fetch_event.release_value());
+        return;
+    }
+
+    // AD-HOC: A navigation falls back to the network without its controller.
+    cancel_navigation_preload(hub_fetch_event_id);
     handle_service_worker_client_unload(fetch_event->reserved_client);
     fetch_event->on_complete(Web::ServiceWorker::FetchEventFallback {});
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
-void ServiceWorkerRegistry::cancel_navigation_preload(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::cancel_navigation_preload(HubFetchEventId hub_fetch_event_id)
 {
     // 15.1.8. If aborted, then:
     //         2. Abort preloadFetchController with deserializedError.
-    if (auto preload = m_navigation_preloads.take(navigation_fetch_event_id); preload.has_value())
+    if (auto preload = m_navigation_preloads.take(hub_fetch_event_id); preload.has_value())
         preload->preload->cancel();
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::cancel_fetch_event_of_navigation(NavigationFetchEventId navigation_fetch_event_id)
+void ServiceWorkerRegistry::cancel_hub_fetch_event(HubFetchEventId hub_fetch_event_id)
 {
-    auto fetch_event = m_navigation_fetch_events.take(navigation_fetch_event_id);
+    auto fetch_event = m_hub_fetch_events.take(hub_fetch_event_id);
     if (!fetch_event.has_value())
         return;
 
     // 17.4.20. If fetchController state is "terminated" or "aborted", then:
     // NB: The worker's process signals abort on abortController once it is told.
-    auto worker = m_service_workers.get(fetch_event->service_worker);
-    if (worker.has_value() && (*worker)->fetch_channel_of_hub)
-        (*worker)->fetch_channel_of_hub->cancel_fetch(fetch_event->fetch_id, {});
+    if (auto channel = fetch_event->channel.strong_ref())
+        channel->cancel_fetch(fetch_event->fetch_id, {});
 }
 
 RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_channel_of_hub(ServiceWorkerRecord& worker)
@@ -509,7 +512,7 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
     if (!worker.process || !worker.process->is_open())
         return nullptr;
 
-    auto pair = IPC::TransportHandle::create_pair();
+    auto pair = IPC::create_channel<ServiceWorkerFetchServerEndpoint, ServiceWorkerFetchClientEndpoint>();
     if (pair.is_error()) {
         dbgln("Unable to create a service worker fetch channel: {}", pair.error());
         return nullptr;
@@ -526,10 +529,10 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
         auto* registry = weak_this.ptr();
         if (!registry)
             return;
-        Optional<NavigationFetchEventId> unused_preload;
-        for (auto const& [navigation_fetch_event_id, preload] : registry->m_navigation_preloads) {
+        Optional<HubFetchEventId> unused_preload;
+        for (auto const& [hub_fetch_event_id, preload] : registry->m_navigation_preloads) {
             if (preload.service_worker == worker_id && preload.fetch_id == fetch_id)
-                unused_preload = navigation_fetch_event_id;
+                unused_preload = hub_fetch_event_id;
         }
         if (unused_preload.has_value())
             registry->cancel_navigation_preload(*unused_preload);
@@ -540,7 +543,7 @@ RefPtr<Web::ServiceWorker::FetchEventChannel> ServiceWorkerRegistry::fetch_chann
 Optional<ServiceWorkerControllerMatch> ServiceWorkerRegistry::match_reserved_client_of_worker(ServiceWorkerClientEnvironment const& client, URL::URL const& url)
 {
     // A worker's reserved client is the worker's own environment settings object.
-    return match_reserved_client(partition_of(client.settings, client.has_cross_site_ancestor), client.settings.id(), url);
+    return match_reserved_client(partition_of(client.settings), client.settings.id(), url);
 }
 
 // https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
@@ -603,17 +606,17 @@ void ServiceWorkerRegistry::environment_became_execution_ready(Web::HTML::Enviro
     for (auto* registry : live_registries()) {
         auto client_id = environment_id.to_string();
         Vector<WaitingClientsGet> waiting_gets;
-        registry->m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet const& waiting_get) {
+        registry->m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet& waiting_get) {
             if (waiting_get.client_id != client_id)
                 return false;
-            waiting_gets.append(waiting_get);
+            waiting_gets.append(move(waiting_get));
             return true;
         });
 
         // 2.1.3. If client's execution ready flag is set, queue a task on promise's relevant settings object's
         //        responsible event loop, using the DOM manipulation task source, to run the following steps:
-        for (auto const& waiting_get : waiting_gets)
-            registry->request_clients(waiting_get.agent_id, waiting_get.request_id, waiting_get.client_id, true, true, Web::Bindings::ClientType::All, waiting_get.is_client_navigation);
+        for (auto& waiting_get : waiting_gets)
+            registry->request_clients(waiting_get.agent_id, waiting_get.client_id, true, true, Web::Bindings::ClientType::All, move(waiting_get.on_clients));
     }
 }
 
@@ -621,26 +624,13 @@ void ServiceWorkerRegistry::environment_became_execution_ready(Web::HTML::Enviro
 void ServiceWorkerRegistry::finish_clients_gets_waiting_for(Web::HTML::EnvironmentId const& environment_id)
 {
     auto client_id = environment_id.to_string();
-    Vector<WaitingClientsGet> waiting_gets;
-    m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet const& waiting_get) {
+    m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet& waiting_get) {
         if (waiting_get.client_id != client_id)
             return false;
-        waiting_gets.append(waiting_get);
+        // A discarded client resolves get() with undefined and navigate() with null.
+        waiting_get.on_clients({});
         return true;
     });
-    for (auto const& waiting_get : waiting_gets) {
-        auto* worker = service_worker_of_agent(waiting_get.agent_id);
-        if (!worker || !worker->process)
-            continue;
-
-        // 2.2. Queue a task on promise's relevant settings object's responsible event loop, using the DOM manipulation
-        //      task source, to resolve promise with undefined.
-        // NB: A WindowClient.navigate() whose new document went away before it could be described resolves with null.
-        if (waiting_get.is_client_navigation)
-            worker->process->async_service_worker_client_navigated(waiting_get.request_id, {}, {});
-        else
-            worker->process->async_service_worker_clients_matched(waiting_get.request_id, {});
-    }
 }
 
 Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::client_inherits_active_service_worker(Web::HTML::EnvironmentId const& client_id, Web::HTML::EnvironmentId const& creator_id)
@@ -666,6 +656,17 @@ void ServiceWorkerRegistry::client_has_no_active_service_worker(Web::HTML::Envir
 {
     for (auto* registry : live_registries())
         registry->handle_service_worker_client_unload(client_id);
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::active_service_worker_of_client(Web::HTML::EnvironmentId const& client_id)
+{
+    for (auto* registry : live_registries()) {
+        auto client = registry->m_controlled_clients.find_if([&](ControlledClient const& client) { return client.id == client_id; });
+        if (client != registry->m_controlled_clients.end())
+            return registry->descriptor_of(client->active_service_worker);
+    }
+    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
@@ -701,7 +702,7 @@ Optional<ServiceWorkerDescriptor> ServiceWorkerRegistry::reserved_client_became_
     return active_service_worker;
 }
 
-Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor)
+Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(CanonicalEnvironmentSettingsObject const& settings)
 {
     auto storage_key = obtain_a_storage_key(settings);
     if (!storage_key.has_value())
@@ -709,7 +710,7 @@ Optional<ServiceWorkerRegistry::Partition> ServiceWorkerRegistry::partition_of(C
     return Partition {
         .storage_key = storage_key.release_value(),
         .top_level_site = network_isolation_top_level_site(settings),
-        .has_cross_site_ancestor = has_cross_site_ancestor,
+        .has_cross_site_ancestor = settings.has_cross_site_ancestor(),
     };
 }
 
@@ -760,13 +761,13 @@ static bool start_register_accepts(URL::URL const& url)
 }
 
 // https://w3c.github.io/ServiceWorker/#schedule-job-algorithm
-void ServiceWorkerRegistry::schedule_job(ServiceWorkerClientEnvironment const& client, ServiceWorkerJobRequest request)
+void ServiceWorkerRegistry::schedule_job(ServiceWorkerClientEnvironment const& client, ServiceWorkerJobRequest request, IPC::Reply<Web::ServiceWorker::ServiceWorkerJobResult> reply)
 {
     // NB: The client's process runs the steps up to the creation of its job.
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
     if (!partition.has_value()) {
         // AD-HOC: Obtaining a storage key can fail, which the job algorithms do not expect.
-        client.connection.service_worker_job_settled(request.request_id, ServiceWorkerJobError::TypeError);
+        reply(ServiceWorkerJobError::TypeError);
         return;
     }
 
@@ -776,13 +777,9 @@ void ServiceWorkerRegistry::schedule_job(ServiceWorkerClientEnvironment const& c
     bool is_register_job = request.job_type == ServiceWorkerJobType::Register;
     if ((job_has_a_script && !request.script_url.has_value())
         || (is_register_job && (!start_register_accepts(*request.script_url) || !start_register_accepts(request.scope_url)))) {
-        client.connection.service_worker_job_settled(request.request_id, ServiceWorkerJobError::TypeError);
+        reply(ServiceWorkerJobError::TypeError);
         return;
     }
-
-    request.client.origin = client.settings.origin();
-    request.client.environment.top_level_origin = client.settings.top_level_origin();
-    request.client.has_cross_site_ancestor = client.has_cross_site_ancestor;
 
     // https://w3c.github.io/ServiceWorker/#create-job-algorithm
     // 1. Let job be a new job.
@@ -808,8 +805,8 @@ void ServiceWorkerRegistry::schedule_job(ServiceWorkerClientEnvironment const& c
         .client = JobClient {
             .connection = client.connection,
             .environment_id = client.settings.id(),
-            .request_id = request.request_id,
-            .settings = move(request.client),
+            .reply = move(reply),
+            .settings = client.settings.serialize(request.client),
             .navigable_id = client.navigable_id,
             .top_level_traversable_id = client.top_level_traversable_id,
             .has_dispatched_dom_content_loaded = request.client_has_dispatched_dom_content_loaded,
@@ -968,7 +965,7 @@ void ServiceWorkerRegistry::settle_job_promise(Job& job, ServiceWorkerJobResult 
         return;
     job.job_promise_has_settled = true;
     if (job.client.has_value())
-        job.client->connection.service_worker_job_settled(job.client->request_id, result);
+        job.client->reply(result);
 }
 
 // https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm
@@ -1488,7 +1485,6 @@ void ServiceWorkerRegistry::finish_update(OngoingUpdate ongoing_update)
                 .job_queue_key = ongoing_update.job_queue_key,
                 .newest_worker = ongoing_update.newest_worker,
             },
-            .deadline_timer = {},
             .top_level_origin = move(top_level_origin),
             .script_resources = {},
             .script_resources_are_stored = false,
@@ -1497,7 +1493,7 @@ void ServiceWorkerRegistry::finish_update(OngoingUpdate ongoing_update)
             .messages_waiting_for_run = {},
             .activate_event_waits_for_run = false,
             .heartbeat_timer = {},
-            .unanswered_heartbeat = {},
+            .unanswered_heartbeat = false,
             .fetch_channel_of_hub = {},
         });
     });
@@ -1635,7 +1631,7 @@ bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
     // NB: A process of the worker's own sets its global object up, and runs the worker from its scripts.
     auto const& origin = worker.partition.storage_key.origin;
     auto has_cross_site_ancestor = worker.partition.has_cross_site_ancestor;
-    auto agent = WorkerAgentManager::the().start_service_worker_agent(m_session, origin, worker.top_level_origin, has_cross_site_ancestor);
+    auto agent = WorkerAgentManager::the().start_service_worker_agent(m_session, origin, worker.script_url, worker.top_level_origin, has_cross_site_ancestor);
     if (agent.is_error()) {
         dbgln("Unable to start a service worker process: {}", agent.error());
         return false;
@@ -1645,32 +1641,29 @@ bool ServiceWorkerRegistry::run_service_worker(ServiceWorkerRecord& worker)
 
     auto is_first_run = worker.state == ServiceWorkerState::Parsed;
     worker.awaited_step = is_first_run ? AwaitedStep::Start : AwaitedStep::Restart;
-    worker.process->async_start_service_worker(ServiceWorkerStartRequest {
-        .worker = ServiceWorkerDescriptor { .id = worker.id, .script_url = worker.script_url, .state = worker.state },
-        .worker_type = worker.type,
-        .registration = snapshot_of(*registration),
-        .environment_id = agent.value().environment_id,
-        .origin = origin,
-        .has_cross_site_ancestor = has_cross_site_ancestor,
-        .top_level_origin = worker.top_level_origin,
-        .script_resources = script_resources.release_value(),
-        .extendable_event_timeout_ms = static_cast<u64>(lifecycle_event_deadline().to_milliseconds()),
-        .force_bypass_cache_for_import_scripts = worker.force_bypass_cache_for_import_scripts,
-        .registration_is_stale = is_stale(*registration),
-    });
-
     // 10. Wait for serviceWorker to be running, or for startFailed to be true.
-    // NB: The worker's process reports whether the worker runs, to service_worker_did_run().
-    auto worker_id = worker.id;
-    auto start_deadline = is_first_run ? new_service_worker_start_deadline : installed_service_worker_start_deadline;
-    worker.deadline_timer = Core::Timer::create_single_shot(start_deadline, [weak_this = make_weak_ptr(), worker_id] {
-        auto* registry = weak_this.ptr();
-        if (!registry)
+    // NB: The worker's process reports whether the worker runs. One that does not in time failed to start.
+    auto did_run = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](IPC::ReplyOr<Messages::WebWorkerServer::StartServiceWorkerResponse> reply) {
+        if (!weak_this)
             return;
-        if (auto worker = registry->m_service_workers.get(worker_id); worker.has_value())
-            registry->terminate_service_worker(**worker);
-    });
-    worker.deadline_timer->start();
+        if (reply.is_error())
+            return weak_this->service_worker_did_run(agent_id, RunServiceWorkerResult::Failure, {});
+        weak_this->service_worker_did_run(agent_id, reply.value().result(), reply.value().take_event_types_to_handle());
+    };
+    worker.process->async_start_service_worker(ServiceWorkerStartRequest {
+                                                   .worker = ServiceWorkerDescriptor { .id = worker.id, .script_url = worker.script_url, .state = worker.state },
+                                                   .worker_type = worker.type,
+                                                   .registration = snapshot_of(*registration),
+                                                   .environment_id = agent.value().environment_id,
+                                                   .origin = origin,
+                                                   .has_cross_site_ancestor = has_cross_site_ancestor,
+                                                   .top_level_origin = worker.top_level_origin,
+                                                   .script_resources = script_resources.release_value(),
+                                                   .extendable_event_timeout_ms = static_cast<u64>(lifecycle_event_deadline().to_milliseconds()),
+                                                   .force_bypass_cache_for_import_scripts = worker.force_bypass_cache_for_import_scripts,
+                                                   .registration_is_stale = is_stale(*registration),
+                                               },
+        { move(did_run), { .time_limit = is_first_run ? new_service_worker_start_deadline : installed_service_worker_start_deadline } });
     start_heartbeat(worker);
     return true;
 }
@@ -1781,8 +1774,6 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
 {
     auto* worker = service_worker_of_agent(agent_id);
     if (worker && worker->awaited_step == AwaitedStep::Restart) {
-        worker->deadline_timer->stop();
-
         // https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm
         // 11. If startFailed is true, then return failure.
         if (result == Web::ServiceWorker::RunServiceWorkerResult::Failure) {
@@ -1801,7 +1792,6 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
     }
     if (!worker || worker->awaited_step != AwaitedStep::Start)
         return;
-    worker->deadline_timer->stop();
 
     if (!registration_by_id(worker->registration_id)) {
         fail_update(*worker, ServiceWorkerJobError::TypeError);
@@ -2050,9 +2040,7 @@ void ServiceWorkerRegistry::activate(Registration& registration)
     m_ready_requests.remove_all_matching([&](ReadyRequest const& ready_request) {
         if (match_service_worker_registration(ready_request.partition, ready_request.creation_url) != &registration)
             return false;
-        ready_request.connection.visit_open_connection([&](auto& client) {
-            client.async_service_worker_ready(ready_request.request_id, snapshot_of(registration));
-        });
+        ready_request.reply(snapshot_of(registration));
         return true;
     });
 
@@ -2113,19 +2101,20 @@ void ServiceWorkerRegistry::finish_activate(ServiceWorkerRecord& worker)
 void ServiceWorkerRegistry::dispatch_lifecycle_event(ServiceWorkerRecord& worker, ServiceWorkerLifecycleEvent event)
 {
     worker.awaited_step = event == ServiceWorkerLifecycleEvent::Install ? AwaitedStep::InstallEvent : AwaitedStep::ActivateEvent;
-    worker.process->async_dispatch_service_worker_lifecycle_event(event, lifecycle_event_deadline().to_milliseconds());
-
-    // The worker's process ends the event at its deadline. One that does not report the event's end soon after is
-    // terminated.
-    auto worker_id = worker.id;
-    worker.deadline_timer = Core::Timer::create_single_shot(lifecycle_event_deadline() + lifecycle_event_deadline_grace_period, [weak_this = make_weak_ptr(), worker_id] {
-        auto* registry = weak_this.ptr();
-        if (!registry)
+    auto did_finish = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id, event](IPC::ReplyOr<bool> reply) {
+        if (!weak_this)
             return;
-        if (auto worker = registry->m_service_workers.get(worker_id); worker.has_value())
-            registry->terminate_service_worker(**worker);
-    });
-    worker.deadline_timer->start();
+        // The worker's process ends the event at its deadline. One that does not report the event's end soon after is
+        // terminated.
+        if (reply.is_error() && reply.error() == IPC::ReplyError::TimedOut) {
+            if (auto* worker = weak_this->service_worker_of_agent(agent_id))
+                weak_this->terminate_service_worker(*worker);
+            return;
+        }
+        weak_this->service_worker_did_finish_lifecycle_event(agent_id, event, !reply.is_error() && reply.value());
+    };
+    auto time_limit = lifecycle_event_deadline() + lifecycle_event_deadline_grace_period;
+    worker.process->async_dispatch_service_worker_lifecycle_event(event, lifecycle_event_deadline().to_milliseconds(), { move(did_finish), { .time_limit = time_limit } });
 }
 
 void ServiceWorkerRegistry::service_worker_did_finish_lifecycle_event(Web::HTML::WorkerAgentId agent_id, ServiceWorkerLifecycleEvent event, bool succeeded)
@@ -2133,17 +2122,14 @@ void ServiceWorkerRegistry::service_worker_did_finish_lifecycle_event(Web::HTML:
     auto* worker = service_worker_of_agent(agent_id);
     if (!worker)
         return;
-    if (event == ServiceWorkerLifecycleEvent::Install && worker->awaited_step == AwaitedStep::InstallEvent) {
-        worker->deadline_timer->stop();
+    if (event == ServiceWorkerLifecycleEvent::Install && worker->awaited_step == AwaitedStep::InstallEvent)
         finish_install(*worker, !succeeded);
-    } else if (event == ServiceWorkerLifecycleEvent::Activate && worker->awaited_step == AwaitedStep::ActivateEvent) {
-        worker->deadline_timer->stop();
+    else if (event == ServiceWorkerLifecycleEvent::Activate && worker->awaited_step == AwaitedStep::ActivateEvent)
         finish_activate(*worker);
-    }
 }
 
 // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting
-void ServiceWorkerRegistry::service_worker_did_call_skip_waiting(Web::HTML::WorkerAgentId agent_id, ServiceWorkerRequestId request_id)
+void ServiceWorkerRegistry::service_worker_did_call_skip_waiting(Web::HTML::WorkerAgentId agent_id, IPC::Reply<> reply)
 {
     auto* worker = service_worker_of_agent(agent_id);
     if (!worker)
@@ -2160,8 +2146,7 @@ void ServiceWorkerRegistry::service_worker_did_call_skip_waiting(Web::HTML::Work
 
     // 3. Queue a task on service worker's responsible event loop, to resolve promise with undefined.
     // NB: The worker's process queues the task.
-    if (auto* running_worker = service_worker_of_agent(agent_id))
-        running_worker->process->async_service_worker_skip_waiting_finished(request_id);
+    reply();
 }
 
 void ServiceWorkerRegistry::service_worker_did_change_pending_events(Web::HTML::WorkerAgentId agent_id, bool has_pending_events)
@@ -2199,12 +2184,18 @@ void ServiceWorkerRegistry::pending_events_of_service_worker_ended(ServiceWorker
 // https://w3c.github.io/ServiceWorker/#service-worker-postmessage-options
 void ServiceWorkerRegistry::post_message_to_service_worker(ServiceWorkerClientEnvironment const& client, ServiceWorkerClientSnapshot source, ServiceWorkerId service_worker_id, Web::HTML::SerializedTransferRecord message)
 {
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
     if (!partition.has_value())
         return;
 
-    // NB: The source's id is that of the canonical record of the environment that sent the message.
+    // NB: The source's id and URL are those of the canonical record of the environment that sent the message.
+    // https://w3c.github.io/ServiceWorker/#client-url
+    // The url getter steps are to return this's service worker client's serialized creation URL.
+    auto creation_url = client.settings.creation_url();
+    if (!creation_url.has_value())
+        return;
     source.id = client.settings.id();
+    source.url = creation_url.release_value();
 
     // 2. Let incumbentSettings be the incumbent settings object.
     // 6.2.2. Let origin be incumbentSettings's origin.
@@ -2284,8 +2275,8 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
         if (&client.session() != &m_session)
             return IterationDecision::Continue;
         client.for_each_page([&](WebContentPage& page) {
-            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor) {
-                if (settings.id().to_string() != client_id || partition_of(settings, has_cross_site_ancestor) != service_worker->partition)
+            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
+                if (settings.id().to_string() != client_id || partition_of(settings) != service_worker->partition)
                     return IterationDecision::Continue;
                 target_connection = ServiceWorkerClientConnection { client };
                 target_client = settings.id();
@@ -2299,7 +2290,7 @@ void ServiceWorkerRegistry::service_worker_did_post_message_to_client(Web::HTML:
         WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType agent_type) {
             if (target_client.has_value() || agent_type == Web::HTML::AgentType::ServiceWorker || session != &m_session)
                 return;
-            if (settings.id().to_string() != client_id || partition_of(settings, settings.has_cross_site_ancestor()) != service_worker->partition)
+            if (settings.id().to_string() != client_id || partition_of(settings) != service_worker->partition)
                 return;
             target_connection = ServiceWorkerClientConnection { client };
             target_client = settings.id();
@@ -2339,20 +2330,18 @@ void ServiceWorkerRegistry::send_heartbeat(ServiceWorkerRecord& worker)
         return;
 
     // The event loop of a worker that did not respond to the last heartbeat is stuck.
-    if (worker.unanswered_heartbeat.has_value()) {
+    if (worker.unanswered_heartbeat) {
         dbgln("Service worker {} did not respond to a heartbeat, stopping it", worker.script_url);
         terminate_service_worker(worker);
         return;
     }
-    worker.unanswered_heartbeat = ++m_next_heartbeat_id;
-    worker.process->async_service_worker_heartbeat(*worker.unanswered_heartbeat);
-}
-
-void ServiceWorkerRegistry::service_worker_did_respond_to_heartbeat(Web::HTML::WorkerAgentId agent_id, u64 heartbeat_id)
-{
-    auto* worker = service_worker_of_agent(agent_id);
-    if (worker && worker->unanswered_heartbeat == heartbeat_id)
-        worker->unanswered_heartbeat = {};
+    worker.unanswered_heartbeat = true;
+    worker.process->async_service_worker_heartbeat([weak_this = make_weak_ptr(), agent_id = *worker.agent_id](auto reply) {
+        if (weak_this && !reply.is_error()) {
+            if (auto* worker = weak_this->service_worker_of_agent(agent_id))
+                worker->unanswered_heartbeat = false;
+        }
+    });
 }
 
 void ServiceWorkerRegistry::terminate_service_worker_for_testing(ServiceWorkerId service_worker_id, bool kill_process)
@@ -2388,8 +2377,8 @@ bool ServiceWorkerRegistry::has_client_in_partition(Partition const& partition) 
         if (&client.session() != &m_session)
             return IterationDecision::Continue;
         client.for_each_page([&](WebContentPage& page) {
-            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor) {
-                has_client = partition_of(settings, has_cross_site_ancestor) == partition;
+            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
+                has_client = partition_of(settings) == partition;
                 return has_client ? IterationDecision::Break : IterationDecision::Continue;
             });
             return has_client ? IterationDecision::Break : IterationDecision::Continue;
@@ -2399,7 +2388,7 @@ bool ServiceWorkerRegistry::has_client_in_partition(Partition const& partition) 
     if (has_client)
         return true;
     WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient&, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType agent_type) {
-        if (agent_type != Web::HTML::AgentType::ServiceWorker && session == &m_session && partition_of(settings, settings.has_cross_site_ancestor()) == partition)
+        if (agent_type != Web::HTML::AgentType::ServiceWorker && session == &m_session && partition_of(settings) == partition)
             has_client = true;
     });
     return has_client;
@@ -2465,13 +2454,13 @@ void ServiceWorkerRegistry::stop_idle_workers_of_partition(Partition const& part
 }
 
 // https://w3c.github.io/ServiceWorker/#navigation-preload-manager
-void ServiceWorkerRegistry::navigation_preload(ServiceWorkerClientEnvironment const& client, ServiceWorkerRequestId request_id, ServiceWorkerRegistrationId registration_id, ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+void ServiceWorkerRegistry::navigation_preload(ServiceWorkerClientEnvironment const& client, ServiceWorkerRegistrationId registration_id, ServiceWorkerNavigationPreloadOperation operation, ByteString header_value, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState>> reply)
 {
     // 1. Let registration be this's associated service worker registration.
     // AD-HOC: Only an environment in the partition of the registration can have an object for it. The methods reject
     //         for a registration that was cleared, getState() too.
     auto* registration = registration_by_id(registration_id);
-    if (registration && partition_of(client.settings, client.has_cross_site_ancestor) != registration->key.partition)
+    if (registration && partition_of(client.settings) != registration->key.partition)
         registration = nullptr;
 
     // https://w3c.github.io/ServiceWorker/#navigation-preload-manager-setheadervalue
@@ -2516,18 +2505,12 @@ void ServiceWorkerRegistry::navigation_preload(ServiceWorkerClientEnvironment co
     }
 
     // NB: The client's process resolves the promise with the state, or rejects it when there is none.
-    client.connection.visit_open_connection([&](auto& connection) {
-        connection.async_navigation_preload_settled(request_id, state);
-    });
+    reply(state);
 }
 
 // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
-void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection const& requester, ServiceWorkerRequestId request_id, Web::HTML::EnvironmentId const& client_id, ServiceWorkerId worker_id)
+void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection const& requester, Web::HTML::EnvironmentId const& client_id, ServiceWorkerId worker_id, IPC::Reply<bool, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>>> reply)
 {
-    auto reply = [&](bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle) {
-        requester.visit_open_connection([&](auto& client) { client.async_service_worker_fetch_channel_ready(request_id, should_skip_fetch_events, move(handle)); });
-    };
-
     // NB: A client's controller may have changed since its process asked.
     auto worker = m_service_workers.get(worker_id);
     if (!is_active_service_worker_of_hosted_client(requester, client_id, worker_id) || !worker.has_value()) {
@@ -2550,7 +2533,7 @@ void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection 
         return;
     }
 
-    auto channel = IPC::TransportHandle::create_pair();
+    auto channel = IPC::create_channel<ServiceWorkerFetchServerEndpoint, ServiceWorkerFetchClientEndpoint>();
     if (channel.is_error()) {
         dbgln("Unable to create a service worker fetch channel: {}", channel.error());
         reply(false, {});
@@ -2573,7 +2556,7 @@ void ServiceWorkerRegistry::connect_fetch_channel(ServiceWorkerClientConnection 
 
 u64 ServiceWorkerRegistry::storage_usage(ServiceWorkerClientEnvironment const& client)
 {
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
     if (!partition.has_value())
         return 0;
 
@@ -2601,19 +2584,15 @@ void ServiceWorkerRegistry::cache_objects_were_released(Web::HTML::EnvironmentId
 }
 
 // https://w3c.github.io/ServiceWorker/#cachestorage-interface
-void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironment const& client, u64 request_id, Web::ServiceWorker::CacheStorageRequest const& request)
+void ServiceWorkerRegistry::cache_storage_operation(ServiceWorkerClientEnvironment const& client, Web::ServiceWorker::CacheStorageRequest const& request, IPC::Reply<Web::ServiceWorker::CacheStorageResult> reply)
 {
-    auto reply = [&](Web::ServiceWorker::CacheStorageResult const& result) {
-        client.connection.visit_open_connection([&](auto& connection) { connection.async_cache_storage_operation_finished(request_id, result); });
-    };
-
     // https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map
     // The relevant name to cache map for a CacheStorage object is the name to cache map associated with the result of
     // running obtain a local storage bottle map with the object's relevant settings object and "caches".
     // AD-HOC: The caches are keyed by the partition of the client, as its registrations are.
     // NB: The client's process runs the other steps of the method, and settles its promise with the result.
     // AD-HOC: A client for which obtaining a storage key fails is denied access with a "SecurityError" DOMException.
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
     if (!partition.has_value()) {
         reply(Web::ServiceWorker::CacheStorageError::SecurityError);
         return;
@@ -2656,7 +2635,7 @@ void ServiceWorkerRegistry::client_did_fetch_subresource(ServiceWorkerClientConn
 }
 
 // https://w3c.github.io/ServiceWorker/#clients-claim
-void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAgentId agent_id, ServiceWorkerRequestId request_id)
+void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAgentId agent_id, IPC::Reply<bool> reply)
 {
     auto* worker = service_worker_of_agent(agent_id);
     if (!worker)
@@ -2668,7 +2647,7 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
     //    DOMException.
     // NB: The worker's process checks this before it asks, and the worker may have stopped being one since.
     if (!registration || registration->active_worker != worker_id) {
-        worker->process->async_service_worker_claim_finished(request_id, false);
+        reply(false);
         return;
     }
 
@@ -2701,7 +2680,7 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
 
     Vector<Web::HTML::EnvironmentId> clients_to_claim;
     for_each_hosted_client([&](HostedClient const& client) {
-        if (partition_of(client.settings, client.has_cross_site_ancestor) != worker->partition)
+        if (partition_of(client.settings) != worker->partition)
             return IterationDecision::Continue;
 
         // 1. If client's execution ready flag is unset or client's discarded flag is set, continue.
@@ -2710,9 +2689,7 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
             return IterationDecision::Continue;
 
         // 2. If client is not a secure context, continue.
-        // FIXME: Check whether the client is a secure context, rather than whether its origin is potentially
-        //        trustworthy.
-        if (Web::SecureContexts::is_origin_potentially_trustworthy(client.settings.origin()) != Web::SecureContexts::Trustworthiness::PotentiallyTrustworthy)
+        if (!client.settings.is_secure_context())
             return IterationDecision::Continue;
 
         // 3. Let storage key be the result of running obtain a storage key given client.
@@ -2756,16 +2733,15 @@ void ServiceWorkerRegistry::service_worker_did_request_claim(Web::HTML::WorkerAg
     //    2. Queue a task on promise's relevant settings object's responsible event loop using the DOM manipulation task
     //       source to resolve promise with undefined.
     // NB: The worker's process queues the task.
-    if (auto worker_record = m_service_workers.get(worker_id); worker_record.has_value() && (*worker_record)->process)
-        (*worker_record)->process->async_service_worker_claim_finished(request_id, true);
+    reply(true);
 }
 
-void ServiceWorkerRegistry::service_worker_did_request_clients(Web::HTML::WorkerAgentId agent_id, ServiceWorkerRequestId request_id, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type)
+void ServiceWorkerRegistry::service_worker_did_request_clients(Web::HTML::WorkerAgentId agent_id, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)
 {
-    request_clients(agent_id, request_id, client_id, is_get, include_uncontrolled, type, false);
+    request_clients(agent_id, client_id, is_get, include_uncontrolled, type, move(reply));
 }
 
-void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, ServiceWorkerRequestId request_id, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type, bool is_client_navigation)
+void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, String const& client_id, bool is_get, bool include_uncontrolled, Web::Bindings::ClientType type, OnClients on_clients)
 {
     auto* worker = service_worker_of_agent(agent_id);
     if (!worker)
@@ -2787,25 +2763,20 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
         for_each_hosted_client([&](HostedClient const& client) {
             if (client.settings.id().to_string() != client_id)
                 return IterationDecision::Continue;
-            if (!client.settings.execution_ready_flag() && partition_of(client.settings, client.has_cross_site_ancestor) == worker->partition)
+            if (!client.settings.execution_ready_flag() && partition_of(client.settings) == worker->partition)
                 names_a_client_that_is_not_execution_ready = true;
             return IterationDecision::Break;
         });
         if (names_a_client_that_is_not_execution_ready) {
-            m_clients_gets_waiting_for_execution_ready.append({ .agent_id = agent_id, .request_id = request_id, .client_id = client_id, .is_client_navigation = is_client_navigation });
+            m_clients_gets_waiting_for_execution_ready.append({ .agent_id = agent_id, .client_id = client_id, .on_clients = move(on_clients) });
             return;
         }
     }
 
-    ClientsRequest request {
-        .id = ++m_next_clients_request_id,
-        .worker_id = worker->id,
-        .request_id = request_id,
-        .is_get = is_get,
-        .is_client_navigation = is_client_navigation,
-        .clients = {},
-        .timeout = {},
-    };
+    m_clients_requests.append(make<ClientsRequest>());
+    auto& request = *m_clients_requests.last();
+    request.worker_id = worker->id;
+    request.on_clients = move(on_clients);
 
     // 2.2. For each service worker client client where the result of running obtain a storage key given client equals
     //      the associated service worker's containing service worker registration's storage key:
@@ -2826,18 +2797,34 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
     };
 
     // NB: The process that hosts a client describes what only it knows of the client.
-    auto ask = [&](ServiceWorkerClientConnection const& connection, Vector<Web::HTML::EnvironmentId> clients, auto send) {
-        auto query_id = ++m_next_clients_query_id;
-        send(query_id, clients);
-        m_clients_queries.append({ .id = query_id, .request_id = request.id, .process = connection.identity(), .clients = move(clients) });
+    auto on_snapshots = [&]<typename Provider>(Provider& provider, Vector<Web::HTML::EnvironmentId> ids) {
+        return request.queries.track([this, &request, provider = WeakPtr<Provider> { provider }, ids = move(ids)](IPC::ReplyOr<Vector<ServiceWorkerClientSnapshot>> snapshots) {
+            for (auto& client : request.clients) {
+                if (!client.awaiting_snapshot || !ids.contains_slow(client.id))
+                    continue;
+                client.awaiting_snapshot = false;
+                if (snapshots.is_error() || !provider)
+                    continue;
+                auto settings = provider->hosted_environment(client.id);
+                auto url = settings.has_value() ? settings->creation_url() : OptionalNone {};
+                auto snapshot = snapshots.value().find_if([&](auto const& entry) { return entry.id == client.id; });
+                if (url.has_value() && !snapshot.is_end()) {
+                    // The Hub knows the final URL after redirects.
+                    snapshot->url = url.release_value();
+                    client.snapshot = move(*snapshot);
+                }
+            }
+            finish_clients_request_if_described(request);
+        },
+            AK::Duration::from_seconds(5));
     };
     WebContentClient::for_each_client([&](WebContentClient& client) {
         if (&client.session() != &m_session)
             return IterationDecision::Continue;
         client.for_each_page([&](WebContentPage& page) {
             Vector<Web::HTML::EnvironmentId> ids;
-            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor) {
-                if (partition_of(settings, has_cross_site_ancestor) != worker->partition || !matches(settings.id(), ClientType::Window))
+            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
+                if (partition_of(settings) != worker->partition || !matches(settings.id(), ClientType::Window))
                     return IterationDecision::Continue;
                 auto navigable = page.navigable_of_hosted_environment(settings.id());
                 request.clients.append({
@@ -2852,9 +2839,7 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
             });
             if (ids.is_empty())
                 return IterationDecision::Continue;
-            ask(ServiceWorkerClientConnection { client }, move(ids), [&](u64 query_id, auto const& clients) {
-                client.async_request_service_worker_client_snapshots(page.id(), query_id, clients);
-            });
+            client.async_request_service_worker_client_snapshots(ids, on_snapshots(client, ids));
             return IterationDecision::Continue;
         });
         return IterationDecision::Continue;
@@ -2863,7 +2848,7 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
         if (agent_type == Web::HTML::AgentType::ServiceWorker || session != &m_session)
             return;
         auto client_type = agent_type == Web::HTML::AgentType::SharedWorker ? ClientType::Sharedworker : ClientType::Worker;
-        if (partition_of(settings, settings.has_cross_site_ancestor()) != worker->partition || !matches(settings.id(), client_type))
+        if (partition_of(settings) != worker->partition || !matches(settings.id(), client_type))
             return;
         request.clients.append({
             .id = settings.id(),
@@ -2872,61 +2857,23 @@ void ServiceWorkerRegistry::request_clients(Web::HTML::WorkerAgentId agent_id, S
             .last_focus_order = 0,
             .snapshot = {},
         });
-        ask(ServiceWorkerClientConnection { client }, Vector { settings.id() }, [&](u64 query_id, auto const& clients) {
-            client.async_request_service_worker_client_snapshots(query_id, clients);
-        });
+        Vector ids { settings.id() };
+        client.async_request_service_worker_client_snapshots(ids, on_snapshots(client, ids));
     });
 
-    // NB: A process whose event loop is stuck does not keep the worker waiting.
-    auto clients_request_id = request.id;
-    request.timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [weak_this = make_weak_ptr(), clients_request_id] {
-        if (auto* registry = weak_this.ptr())
-            registry->finish_clients_request(clients_request_id);
-    });
-    request.timeout->start();
-    m_clients_requests.append(move(request));
-    finish_clients_request_if_described(clients_request_id);
+    finish_clients_request_if_described(request);
 }
 
-void ServiceWorkerRegistry::client_did_provide_service_worker_client_snapshots(u64 query_id, ServiceWorkerClientConnection const& provider, Vector<ServiceWorkerClientSnapshot> snapshots)
+void ServiceWorkerRegistry::finish_clients_request_if_described(ClientsRequest& request)
 {
-    auto query_index = m_clients_queries.find_first_index_if([&](auto const& query) { return query.id == query_id && query.process == provider.identity(); });
-    if (!query_index.has_value())
-        return;
-    auto query = m_clients_queries.take(*query_index);
-    auto request = m_clients_requests.find_if([&](auto const& request) { return request.id == query.request_id; });
-    if (request == m_clients_requests.end())
-        return;
-
-    for (auto& snapshot : snapshots) {
-        if (!query.clients.contains_slow(snapshot.id))
-            continue;
-        for (auto& client : request->clients) {
-            if (client.id == snapshot.id)
-                client.snapshot = move(snapshot);
-        }
-    }
-    finish_clients_request_if_described(query.request_id);
+    if (!any_of(request.clients, [](auto const& client) { return client.awaiting_snapshot; }))
+        finish_clients_request(request);
 }
 
-void ServiceWorkerRegistry::finish_clients_request_if_described(u64 clients_request_id)
+void ServiceWorkerRegistry::finish_clients_request(ClientsRequest& request)
 {
-    auto waits_for_a_process = any_of(m_clients_queries, [&](auto const& query) { return query.request_id == clients_request_id; });
-    if (!waits_for_a_process)
-        finish_clients_request(clients_request_id);
-}
-
-void ServiceWorkerRegistry::finish_clients_request(u64 clients_request_id)
-{
-    auto index = m_clients_requests.find_first_index_if([&](auto const& request) { return request.id == clients_request_id; });
-    if (!index.has_value())
-        return;
-    auto request = m_clients_requests.take(*index);
-    m_clients_queries.remove_all_matching([&](auto const& query) { return query.request_id == clients_request_id; });
-    if (request.timeout) {
-        request.timeout->stop();
-        Core::deferred_invoke([timer = move(request.timeout)] { });
-    }
+    auto index = m_clients_requests.find_first_index_if([&](auto const& entry) { return entry.ptr() == &request; });
+    auto keep_alive = m_clients_requests.take(index.value());
 
     // NB: A client that its process did not describe is not one that the request matches.
     request.clients.remove_all_matching([](auto const& client) { return !client.snapshot.has_value(); });
@@ -2959,21 +2906,11 @@ void ServiceWorkerRegistry::finish_clients_request(u64 clients_request_id)
         clients.append(client.snapshot.release_value());
     }
 
-    auto worker = m_service_workers.get(request.worker_id);
-    if (!worker.has_value() || !(*worker)->process)
-        return;
-    if (request.is_client_navigation) {
-        Optional<ServiceWorkerClientSnapshot> window_client;
-        if (!clients.is_empty())
-            window_client = move(clients.first());
-        (*worker)->process->async_service_worker_client_navigated(request.request_id, {}, window_client);
-        return;
-    }
-    (*worker)->process->async_service_worker_clients_matched(request.request_id, clients);
+    request.on_clients(move(clients));
 }
 
 // https://w3c.github.io/ServiceWorker/#client-navigate
-void ServiceWorkerRegistry::service_worker_did_request_client_navigation(Web::HTML::WorkerAgentId agent_id, ServiceWorkerRequestId request_id, String const& client_id, URL::URL const& url)
+void ServiceWorkerRegistry::service_worker_did_request_client_navigation(Web::HTML::WorkerAgentId agent_id, String const& client_id, URL::URL const& url, IPC::Reply<Optional<Web::ServiceWorker::ServiceWorkerJobError>, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)
 {
     auto* worker = service_worker_of_agent(agent_id);
     if (!worker || !worker->process)
@@ -2986,62 +2923,50 @@ void ServiceWorkerRegistry::service_worker_did_request_client_navigation(Web::HT
     auto is_controlled_by_worker = any_of(m_controlled_clients, [&](ControlledClient const& client) {
         return !ReservedClientLifetime::is_reserved(client.id) && client.id.to_string() == client_id && client.active_service_worker == worker->id;
     });
-    Optional<ClientNavigation> navigation;
+    bool sent = false;
     if (is_controlled_by_worker) {
         WebContentClient::for_each_client([&](WebContentClient& client) {
             if (&client.session() != &m_session)
                 return IterationDecision::Continue;
             client.for_each_page([&](WebContentPage& page) {
-                page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor) {
-                    if (settings.id().to_string() != client_id || partition_of(settings, has_cross_site_ancestor) != worker->partition)
+                page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
+                    if (settings.id().to_string() != client_id || partition_of(settings) != worker->partition)
                         return IterationDecision::Continue;
                     auto navigable = page.navigable_of_hosted_environment(settings.id());
                     if (!navigable.has_value())
                         return IterationDecision::Break;
-                    navigation = ClientNavigation {
-                        .id = ++m_next_client_navigation_id,
-                        .worker_id = worker->id,
-                        .request_id = request_id,
+                    ClientNavigation navigation {
+                        .agent_id = agent_id,
+                        .reply = move(reply),
                         .navigable = navigable->make_weak_ptr(),
-                        .client_process = ServiceWorkerClientConnection { client }.identity(),
                         .worker_origin = worker->script_url.origin(),
                         .started_navigation_id = {},
                     };
-                    client.async_navigate_service_worker_client(page.id(), navigation->id, settings.id(), url);
+                    client.async_navigate_service_worker_client(settings.id(), url, [weak_this = make_weak_ptr(), navigation = move(navigation)](auto result) mutable {
+                        if (!weak_this || !weak_this->service_worker_of_agent(navigation.agent_id))
+                            return;
+                        if (result.is_error() || !navigation.navigable)
+                            return navigation.reply(ServiceWorkerJobError::TypeError, {});
+                        if (result.value().error().has_value())
+                            return navigation.reply(result.value().error(), {});
+
+                        // A fragment navigation finishes immediately. Other navigations wait for activation.
+                        navigation.started_navigation_id = result.value().take_started_navigation_id();
+                        if (navigation.started_navigation_id.has_value())
+                            weak_this->m_client_navigations.append(move(navigation));
+                        else
+                            weak_this->resolve_client_navigation(move(navigation));
+                    });
+                    sent = true;
                     return IterationDecision::Break;
                 });
-                return navigation.has_value() ? IterationDecision::Break : IterationDecision::Continue;
+                return sent ? IterationDecision::Break : IterationDecision::Continue;
             });
-            return navigation.has_value() ? IterationDecision::Break : IterationDecision::Continue;
+            return sent ? IterationDecision::Break : IterationDecision::Continue;
         });
     }
-    if (!navigation.has_value()) {
-        worker->process->async_service_worker_client_navigated(request_id, ServiceWorkerJobError::TypeError, {});
-        return;
-    }
-    m_client_navigations.append(navigation.release_value());
-}
-
-void ServiceWorkerRegistry::client_did_navigate_service_worker_client(u64 navigation_id, ServiceWorkerClientConnection const& provider, Optional<ServiceWorkerJobError> error, Optional<ServiceWorkerClientSnapshot> client, Optional<Utf16String> started_navigation_id)
-{
-    auto navigation = m_client_navigations.find_if([&](auto const& navigation) { return navigation.id == navigation_id; });
-    if (navigation == m_client_navigations.end() || navigation->client_process != provider.identity())
-        return;
-
-    // A navigation that started settles once a new document is the navigable's active document.
-    if (!error.has_value() && !client.has_value()) {
-        navigation->started_navigation_id = move(started_navigation_id);
-        return;
-    }
-    if (error.has_value()) {
-        finish_client_navigation(navigation_id, error, {});
-        return;
-    }
-
-    // A navigation to a fragment is done, and leaves the navigable's active document as it is. This process describes
-    // that document's window client, rather than take the description of the process that hosts it.
-    auto finished_navigation = m_client_navigations.take(navigation.index());
-    resolve_client_navigation(finished_navigation);
+    if (!sent)
+        reply(ServiceWorkerJobError::TypeError, {});
 }
 
 void ServiceWorkerRegistry::navigable_did_activate_document(CanonicalNavigable const& navigable, Optional<Utf16String const&> navigation_id)
@@ -3052,36 +2977,24 @@ void ServiceWorkerRegistry::navigable_did_activate_document(CanonicalNavigable c
             if (navigation.navigable && navigation.navigable.ptr() != &navigable)
                 return false;
 
-            // The document is that of another navigation if the client's process has yet to report that this one
-            // started.
-            if (navigation.navigable && !navigation.started_navigation_id.has_value())
-                return false;
             navigations.append(move(navigation));
             return true;
         });
-        for (auto const& navigation : navigations) {
-            // AD-HOC: A navigation that another one superseded is rejected with a TypeError, as in other engines.
-            auto was_superseded = navigation.started_navigation_id.has_value()
-                && (!navigation_id.has_value() || *navigation.started_navigation_id != *navigation_id);
-            auto worker = registry->m_service_workers.get(navigation.worker_id);
-            if (was_superseded && worker.has_value() && (*worker)->process) {
-                (*worker)->process->async_service_worker_client_navigated(navigation.request_id, ServiceWorkerJobError::TypeError, {});
+        for (auto& navigation : navigations) {
+            if (!navigation_id.has_value() || *navigation.started_navigation_id != *navigation_id) {
+                navigation.reply(ServiceWorkerJobError::TypeError, {});
                 continue;
             }
-            registry->resolve_client_navigation(navigation);
+            registry->resolve_client_navigation(move(navigation));
         }
     }
 }
 
 // https://w3c.github.io/ServiceWorker/#client-navigate
-void ServiceWorkerRegistry::resolve_client_navigation(ClientNavigation const& navigation)
+void ServiceWorkerRegistry::resolve_client_navigation(ClientNavigation navigation)
 {
-    auto worker = m_service_workers.get(navigation.worker_id);
-    if (!worker.has_value() || !(*worker)->process || !(*worker)->agent_id.has_value())
-        return;
-
     if (!navigation.navigable) {
-        (*worker)->process->async_service_worker_client_navigated(navigation.request_id, ServiceWorkerJobError::TypeError, {});
+        navigation.reply(ServiceWorkerJobError::TypeError, {});
         return;
     }
     auto const& document = navigation.navigable->active_document();
@@ -3089,7 +3002,7 @@ void ServiceWorkerRegistry::resolve_client_navigation(ClientNavigation const& na
     // 7.9.1. If browsingContext's Window object's environment settings object's creation URL's origin is not the same
     //        as the service worker's origin, resolve promise with null and abort these steps.
     if (!document.creation_url().origin().is_same_origin(navigation.worker_origin)) {
-        (*worker)->process->async_service_worker_client_navigated(navigation.request_id, {}, {});
+        navigation.reply({}, {});
         return;
     }
 
@@ -3098,19 +3011,11 @@ void ServiceWorkerRegistry::resolve_client_navigation(ClientNavigation const& na
     // 7.9.3. Resolve promise with windowClient.
     // NB: The window client is found as Clients.get() finds the client of an id.
     auto window_id = document.relevant_global_object().relevant_settings_object().id();
-    request_clients(*(*worker)->agent_id, navigation.request_id, window_id.to_string(), true, true, Web::Bindings::ClientType::Window, true);
-}
-
-void ServiceWorkerRegistry::finish_client_navigation(u64 navigation_id, Optional<ServiceWorkerJobError> error, Optional<ServiceWorkerClientSnapshot> const& client)
-{
-    auto index = m_client_navigations.find_first_index_if([&](auto const& navigation) { return navigation.id == navigation_id; });
-    if (!index.has_value())
-        return;
-    auto navigation = m_client_navigations.take(*index);
-    auto worker = m_service_workers.get(navigation.worker_id);
-    if (!worker.has_value() || !(*worker)->process)
-        return;
-    (*worker)->process->async_service_worker_client_navigated(navigation.request_id, error, client);
+    request_clients(navigation.agent_id, window_id.to_string(), true, true, Web::Bindings::ClientType::Window, [reply = move(navigation.reply)](auto clients) {
+        if (clients.is_empty())
+            return reply({}, {});
+        reply({}, clients.first());
+    });
 }
 
 // https://w3c.github.io/ServiceWorker/#terminate-service-worker
@@ -3131,49 +3036,38 @@ void ServiceWorkerRegistry::service_worker_process_did_exit(Web::HTML::WorkerAge
 
 void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
 {
-    m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet const& waiting_get) { return waiting_get.agent_id == worker.agent_id; });
+    m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet& waiting_get) { return waiting_get.agent_id == worker.agent_id; });
+    m_client_navigations.remove_all_matching([&](ClientNavigation const& navigation) { return navigation.agent_id == worker.agent_id; });
     worker.agent_id = {};
     worker.process = nullptr;
-    worker.unanswered_heartbeat = {};
+    worker.unanswered_heartbeat = false;
     worker.messages_waiting_for_run.clear();
 
-    // A process that runs the worker again numbers its requests from the start, so a reply to a request of the process
-    // that stopped must not reach it.
-    m_clients_requests.remove_all_matching([&](ClientsRequest& request) {
-        if (request.worker_id != worker.id)
-            return false;
-        m_clients_queries.remove_all_matching([&](auto const& query) { return query.request_id == request.id; });
-        if (request.timeout)
-            request.timeout->stop();
-        return true;
-    });
-    m_client_navigations.remove_all_matching([&](ClientNavigation const& navigation) { return navigation.worker_id == worker.id; });
+    m_clients_requests.remove_all_matching([&](auto const& request) { return request->worker_id == worker.id; });
 
     // https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
     // 17.4. If task is discarded, set handleFetchFailed to true.
-    // NB: service_worker_stopped_before_navigation_fetch_event_settled() runs for each fetch event that the Hub
+    // NB: service_worker_stopped_before_hub_fetch_event_settled() runs for each fetch event that the Hub
     //     sent the worker.
     if (auto channel = move(worker.fetch_channel_of_hub))
         channel->close();
 
-    Vector<NavigationFetchEventId> preloads_of_worker;
-    for (auto const& [navigation_fetch_event_id, preload] : m_navigation_preloads) {
+    Vector<HubFetchEventId> preloads_of_worker;
+    for (auto const& [hub_fetch_event_id, preload] : m_navigation_preloads) {
         if (preload.service_worker == worker.id)
-            preloads_of_worker.append(navigation_fetch_event_id);
+            preloads_of_worker.append(hub_fetch_event_id);
     }
-    for (auto navigation_fetch_event_id : preloads_of_worker)
-        cancel_navigation_preload(navigation_fetch_event_id);
+    for (auto hub_fetch_event_id : preloads_of_worker)
+        cancel_navigation_preload(hub_fetch_event_id);
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker
     // 1.3. Remove all the items from serviceWorker's set of extended events.
     auto had_pending_events = exchange(worker.has_pending_events, false);
     auto registration_id = worker.registration_id;
 
-    for (auto* timer : { &worker.deadline_timer, &worker.heartbeat_timer }) {
-        if (!*timer)
-            continue;
-        (*timer)->stop();
-        Core::deferred_invoke([timer = move(*timer)] { });
+    if (auto timer = move(worker.heartbeat_timer)) {
+        timer->stop();
+        Core::deferred_invoke([timer = move(timer)] { });
     }
 
     switch (worker.awaited_step) {
@@ -3410,8 +3304,8 @@ void ServiceWorkerRegistry::for_each_process_in_partition(Partition const& parti
             return IterationDecision::Continue;
         bool hosts_an_environment_in_partition = false;
         client.for_each_page([&](WebContentPage& page) {
-            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings, bool has_cross_site_ancestor) {
-                hosts_an_environment_in_partition = partition_of(settings, has_cross_site_ancestor) == partition;
+            page.for_each_hosted_environment([&](CanonicalEnvironmentSettingsObject const& settings) {
+                hosts_an_environment_in_partition = partition_of(settings) == partition;
                 return hosts_an_environment_in_partition ? IterationDecision::Break : IterationDecision::Continue;
             });
             return hosts_an_environment_in_partition ? IterationDecision::Break : IterationDecision::Continue;
@@ -3422,7 +3316,7 @@ void ServiceWorkerRegistry::for_each_process_in_partition(Partition const& parti
     });
 
     WorkerAgentManager::the().for_each_agent_environment([&](WebWorkerClient& client, CanonicalWorkerEnvironmentSettingsObject const& settings, BrowsingSession const* session, Web::HTML::AgentType) {
-        if (session == &m_session && partition_of(settings, settings.has_cross_site_ancestor()) == partition)
+        if (session == &m_session && partition_of(settings) == partition)
             callback(ServiceWorkerClientConnection { client });
     });
 }
@@ -3593,11 +3487,11 @@ ServiceWorkerRegistrationSnapshot ServiceWorkerRegistry::snapshot_of(Registratio
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistration
-void ServiceWorkerRegistry::get_registration(ServiceWorkerClientEnvironment const& client, ServiceWorkerRequestId request_id, URL::URL client_url)
+void ServiceWorkerRegistry::get_registration(ServiceWorkerClientEnvironment const& client, URL::URL client_url, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply)
 {
     // NB: The client's process runs the other steps, and settles its promise with what step 8.1 finds here.
     // 2. Let storage key be the result of running obtain a storage key given client.
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
 
     // 8. Run the following substeps in parallel:
     // 1. Let registration be the result of running Match Service Worker Registration given storage key and clientURL.
@@ -3609,15 +3503,15 @@ void ServiceWorkerRegistry::get_registration(ServiceWorkerClientEnvironment cons
 
     // 2. Queue a task on promise's relevant settings object's responsible event loop, using the DOM manipulation task
     //    source, to run the following steps:
-    client.connection.service_worker_registration_lookup_finished(request_id, registrations);
+    reply(registrations);
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations
-void ServiceWorkerRegistry::get_registrations(ServiceWorkerClientEnvironment const& client, ServiceWorkerRequestId request_id)
+void ServiceWorkerRegistry::get_registrations(ServiceWorkerClientEnvironment const& client, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot>> reply)
 {
     // NB: The client's process runs the other steps, and settles its promise with what step 4 finds here.
     // 2. Let client storage key be the result of running obtain a storage key given client.
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
 
     // 4. Run the following steps in parallel:
     // 1. Let registrations be a new list.
@@ -3642,17 +3536,17 @@ void ServiceWorkerRegistry::get_registrations(ServiceWorkerClientEnvironment con
 
     // 3. Queue a task on promise's relevant settings object's responsible event loop, using the DOM manipulation task
     //    source, to run the following steps:
-    client.connection.service_worker_registration_lookup_finished(request_id, snapshots);
+    reply(snapshots);
 }
 
 // https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready
-void ServiceWorkerRegistry::get_ready_registration(ServiceWorkerClientEnvironment const& client, ServiceWorkerRequestId request_id, URL::URL creation_url)
+void ServiceWorkerRegistry::get_ready_registration(ServiceWorkerClientEnvironment const& client, URL::URL creation_url, IPC::Reply<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> reply)
 {
     // NB: The client's process runs the other steps, and resolves its ready promise with what step 3.3 finds here.
     // 3. If readyPromise is pending, run the following substeps in parallel:
     // 1. Let client by this's service worker client.
     // 2. Let storage key be the result of running obtain a storage key given client.
-    auto partition = partition_of(client.settings, client.has_cross_site_ancestor);
+    auto partition = partition_of(client.settings);
     if (!partition.has_value())
         return;
 
@@ -3665,9 +3559,7 @@ void ServiceWorkerRegistry::get_ready_registration(ServiceWorkerClientEnvironmen
     //    readyPromise with the result of getting the service worker registration object that represents registration
     //    in readyPromise's relevant settings object.
     if (registration && registration->active_worker.has_value()) {
-        client.connection.visit_open_connection([&](auto& connection) {
-            connection.async_service_worker_ready(request_id, snapshot_of(*registration));
-        });
+        reply(snapshot_of(*registration));
         return;
     }
 
@@ -3675,9 +3567,8 @@ void ServiceWorkerRegistry::get_ready_registration(ServiceWorkerClientEnvironmen
     //       resolve when a matching service worker registration is registered and its active worker is set. (See the
     //       relevant Activate algorithm step.)
     m_ready_requests.append(ReadyRequest {
-        .connection = client.connection,
         .environment_id = client.settings.id(),
-        .request_id = request_id,
+        .reply = move(reply),
         .partition = partition.release_value(),
         .creation_url = move(creation_url),
     });
@@ -3688,6 +3579,18 @@ static auto is_partition_of_test(URL::Origin const& top_level_origin)
     return [top_level_origin, top_level_site = URL::Site::serialize_for_partitioning(top_level_origin)](auto const& partition) {
         return partition.top_level_site == top_level_site || partition.storage_key.origin.is_same_origin(top_level_origin);
     };
+}
+
+Vector<Web::HTML::SerializedEnvironmentSettingsObject> ServiceWorkerRegistry::settings_of_job_clients_for_testing() const
+{
+    Vector<Web::HTML::SerializedEnvironmentSettingsObject> settings;
+    for (auto const& [job_queue_key, job_queue] : m_scope_to_job_queue_map) {
+        for (auto const& job : job_queue) {
+            if (job->client.has_value())
+                settings.append(job->client->settings);
+        }
+    }
+    return settings;
 }
 
 void ServiceWorkerRegistry::clear_registrations_for_testing(URL::Origin const& top_level_origin)
@@ -3935,7 +3838,6 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
                                                  .process = {},
                                                  .awaited_step = AwaitedStep::None,
                                                  .job_in_progress = {},
-                                                 .deadline_timer = {},
                                                  .top_level_origin = move(stored_worker->top_level_origin),
                                                  .script_resources = {},
                                                  .script_resources_are_stored = true,
@@ -3944,7 +3846,7 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
                                                  .messages_waiting_for_run = {},
                                                  .activate_event_waits_for_run = false,
                                                  .heartbeat_timer = {},
-                                                 .unanswered_heartbeat = {},
+                                                 .unanswered_heartbeat = false,
                                                  .fetch_channel_of_hub = {},
                                              }));
             return worker_id;
@@ -4012,11 +3914,9 @@ void ServiceWorkerRegistry::discard_service_worker(ServiceWorkerId worker_id)
     auto worker = m_service_workers.get(worker_id);
     if (!worker.has_value())
         return;
-    for (auto* timer : { &(*worker)->deadline_timer, &(*worker)->heartbeat_timer }) {
-        if (!*timer)
-            continue;
-        (*timer)->stop();
-        Core::deferred_invoke([timer = move(*timer)] { });
+    if (auto timer = move((*worker)->heartbeat_timer)) {
+        timer->stop();
+        Core::deferred_invoke([timer = move(timer)] { });
     }
     if ((*worker)->agent_id.has_value())
         WorkerAgentManager::the().close_service_worker_agent(*(*worker)->agent_id);

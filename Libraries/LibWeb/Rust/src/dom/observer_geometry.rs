@@ -8,8 +8,7 @@
 //! https://drafts.csswg.org/resize-observer-1/
 
 use crate::css::css_enums::writing_mode;
-use crate::dom::cssom_view::{effective_zoom, forced_read, host_of, layout_node};
-use crate::dom::hooks::{self, GeometryRead};
+use crate::dom::cssom_view::{effective_zoom, forced_read, host_of, layout_node, viewport_and_page_facts};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::node_data::NodeKind;
@@ -17,8 +16,6 @@ use crate::painting::paint_read::{GeometryRead as _, PaintRead};
 use crate::painting::paintable_geometry;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The box of a target that ResizeObserver observes.
 /// https://drafts.csswg.org/resize-observer-1/#enumdef-resizeobserverboxoptions
@@ -106,12 +103,7 @@ fn unscaled(value: f64, effective_zoom: f64) -> f64 {
 }
 
 /// https://drafts.csswg.org/resize-observer-1/#calculate-box-size
-fn calculate_box_size_of(
-    main_thread: &mut MainThread<'_>,
-    target: NodeRef,
-    target_box: Option<&TargetBox>,
-    observed_box: ObservedBox,
-) -> BoxSize {
+fn calculate_box_size_of(target: NodeRef, target_box: Option<&TargetBox>, observed_box: ObservedBox) -> BoxSize {
     // FIXME: If target is an SVGGraphicsElement that does not have an associated CSS layout box:
     // Otherwise:
     let Some(target_box) = target_box else {
@@ -142,8 +134,7 @@ fn calculate_box_size_of(
         //    pixels.
         // 2. Set computedSize's blockSize attribute to target's content area block length, in integral device pixels.
         ObservedBox::DevicePixelContentBox => {
-            let device_pixel_ratio = hooks::prepare_geometry_read(main_thread, target, GeometryRead::DocumentState)
-                .device_pixels_per_css_pixel;
+            let device_pixel_ratio = viewport_and_page_facts(target.document()).device_pixels_per_css_pixel;
             (
                 (target_box.content_width * device_pixel_ratio).round(),
                 (target_box.content_height * device_pixel_ratio).round(),
@@ -168,18 +159,48 @@ fn calculate_box_size_of(
 /// The size of the box `observed_box` of `target`.
 /// https://drafts.csswg.org/resize-observer-1/#calculate-box-size
 pub fn calculate_box_size(cx: impl OnMainThread, target: &NodeCell, observed_box: ObservedBox) -> BoxSize {
-    let (mut main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
+    let (main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
     let (target_box, _) = target_box(&main_thread, target);
-    calculate_box_size_of(&mut main_thread, target, target_box.as_ref(), observed_box)
+    calculate_box_size_of(target, target_box.as_ref(), observed_box)
+}
+
+/// Whether `target` is among the skipped contents of a flat-tree ancestor.
+/// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+pub fn is_in_skipped_contents(cx: impl OnMainThread, target: &NodeCell) -> bool {
+    let (main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
+    let Some(host) = host_of(&main_thread, target) else {
+        return false;
+    };
+    let mut ancestor_rows = Vec::new();
+    let mut ancestor = crate::dom::queries::flat_tree_parent(target);
+    while let Some(node) = ancestor {
+        if let Some(slot) = layout_node(&main_thread, host, node) {
+            ancestor_rows.push(slot);
+        }
+        ancestor = crate::dom::queries::flat_tree_parent(node);
+    }
+    if ancestor_rows.is_empty() {
+        return false;
+    }
+    if layout_node(&main_thread, host, target).is_some_and(|slot| {
+        crate::layout::is_in_skipped_contents(host, host.begun_read_of_script_call(forced_read()), slot)
+    }) {
+        return true;
+    }
+    host.read_rows(forced_read(), false, |rows| {
+        ancestor_rows
+            .into_iter()
+            .any(|slot| rows.node(slot).is_some_and(|row| row.skips_contents))
+    })
 }
 
 /// What creating and populating a ResizeObserverEntry for `target` reads from its boxes.
 /// https://drafts.csswg.org/resize-observer-1/#create-and-populate-resizeobserverentry-h
 pub fn resize_observer_entry_geometry(cx: impl OnMainThread, target: &NodeCell) -> EntryGeometry {
-    let (mut main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
+    let (main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
     let (target_box, is_horizontal) = target_box(&main_thread, target);
     let target_box = target_box.as_ref();
-    let mut size_of = |observed_box| calculate_box_size_of(&mut main_thread, target, target_box, observed_box);
+    let size_of = |observed_box| calculate_box_size_of(target, target_box, observed_box);
 
     // 3. Set this.borderBoxSize slot to result of calculating box size given target and observedBox of "border-box".
     let border_box_size = size_of(ObservedBox::BorderBox);

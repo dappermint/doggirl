@@ -58,20 +58,13 @@ fn assert_text(actual: &str, expected: &str) {
 
 #[test]
 fn straight_line_code() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mov { dst: r(5), src: c(1) },
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: r(5),
-                rhs: r(6),
-            },
-            Instruction::Return { value: r(7) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mov { dst: r(5), src: c(1) },
+        Instruction::Mov { dst: r(6), src: a(0) },
+        exp(r(7), r(5), r(6)),
+        Instruction::Return { value: r(7) },
+    ]);
     let graph = build(&program);
     let allocation = allocate_and_verify(&graph);
     assert_text(
@@ -93,16 +86,14 @@ fn straight_line_code() {
 
 #[test]
 fn helpers_save_only_values_live_across_the_call() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::NewArray {
-                dst: r(7),
-                element_count: 1,
-                elements: crate::test_zone().alloc_slice_copy(&[a(0)]),
-            },
-            Instruction::Return { value: r(7) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::NewArray {
+            dst: r(7),
+            element_count: 1,
+            elements: crate::test_zone().alloc_slice_copy(&[a(0)]),
+        },
+        Instruction::Return { value: r(7) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime.array_allocation.slow_path = 1;
     let graph = crate::builder::tests::optimized_graph(&snapshot);
@@ -124,21 +115,19 @@ fn helpers_save_only_values_live_across_the_call() {
 #[test]
 fn values_live_across_calls_are_spilled_at_their_definition() {
     // NB: The argument is written later, so its frame slot is no home for the value loaded from it.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Mov { dst: a(0), src: r(7) },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(6), src: a(0) },
+        Instruction::Call {
+            call_feedback: 0,
+            dst: r(7),
+            callee: r(5),
+            this_value: r(5),
+            argument_count: 1,
+            arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
+        },
+        Instruction::Mov { dst: a(0), src: r(7) },
+        Instruction::Return { value: r(6) },
+    ]);
     let graph = build(&program);
     let allocation = allocate_and_verify(&graph);
     let argument = find_node(&graph, |node| node.op == Op::LoadSlot { slot: a(0).raw() });
@@ -162,20 +151,18 @@ fn values_live_across_calls_are_spilled_at_their_definition() {
 
 #[test]
 fn values_loaded_from_unwritten_slots_are_reloaded_from_the_frame() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(6), src: a(0) },
+        Instruction::Call {
+            call_feedback: 0,
+            dst: r(7),
+            callee: r(5),
+            this_value: r(5),
+            argument_count: 1,
+            arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let graph = build(&program);
     let allocation = allocate_and_verify(&graph);
     let argument = find_node(&graph, |node| node.op == Op::LoadSlot { slot: a(0).raw() });
@@ -255,38 +242,15 @@ fn nested_loops_with_generic_nodes() {
             Instruction::Enter,
             Instruction::Mov { dst: r(5), src: c(0) },
             Instruction::Mov { dst: l(1), src: a(0) },
-            Instruction::JumpLessThan {
-                arith_feedback: 0,
-                lhs: r(5),
-                rhs: l(1),
-                true_target: label(4),
-                false_target: label(11),
-            },
+            jump_less_than(r(5), l(1), label(4), label(11)),
             Instruction::Mov { dst: r(6), src: c(0) },
-            Instruction::JumpLessThan {
-                arith_feedback: 0,
-                lhs: r(6),
-                rhs: l(1),
-                true_target: label(6),
-                false_target: label(9),
-            },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: r(6),
-            },
+            jump_less_than(r(6), l(1), label(6), label(9)),
+            increment(r(6)),
             Instruction::Mov { dst: l(0), src: r(6) },
             Instruction::Jump { target: label(5) },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: r(5),
-            },
+            increment(r(5)),
             Instruction::Jump { target: label(3) },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: r(5),
-                rhs: l(1),
-            },
+            add(r(7), r(5), l(1)),
             Instruction::Return { value: r(7) },
         ]
     });
@@ -354,7 +318,7 @@ fn swapping_loop_phis_go_through_a_temp_slot() {
           v21 Jump
         b9:
           moves r1 -> r0
-          v22 Return (r0)
+          v23 Return (r0)
         spill slots: 3
         ",
     );
@@ -369,49 +333,21 @@ fn loop_phis_share_spill_slots_with_their_inputs() {
         vec![
             Instruction::Enter,
             Instruction::Mov { dst: l(0), src: a(0) },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: l(0),
-            },
+            increment(l(0)),
             Instruction::Mov { dst: l(1), src: l(0) },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: l(1),
-            },
+            increment(l(1)),
             Instruction::Mov { dst: r(6), src: l(1) },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: r(6),
-            },
+            increment(r(6)),
             Instruction::JumpFalse {
                 condition: l(0),
                 target: label(12),
             },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: l(0),
-            },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: l(1),
-            },
-            Instruction::Increment {
-                arith_feedback: 0,
-                dst: r(6),
-            },
+            increment(l(0)),
+            increment(l(1)),
+            increment(r(6)),
             Instruction::Jump { target: label(7) },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: l(0),
-                rhs: l(1),
-            },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: r(5),
-                rhs: r(6),
-            },
+            add(r(5), l(0), l(1)),
+            add(r(5), r(5), r(6)),
             Instruction::Return { value: r(5) },
         ]
     });
@@ -545,27 +481,58 @@ fn loops_leave_the_values_they_only_carry_through_in_their_stack_slots() {
 }
 
 #[test]
-fn int32_operations_write_over_their_first_input_where_it_dies() {
-    // The first XOR's value dies at the second, whose output then takes its
-    // register: two-address instructions need no copy of it.
+fn checked_additions_can_overwrite_inputs_the_exit_does_not_need() {
+    let double = |arith_feedback, dst, value| Instruction::Add {
+        arith_feedback,
+        dst,
+        lhs: value,
+        rhs: value,
+    };
     let program = assemble(|_| {
         vec![
             Instruction::Enter,
-            Instruction::BitwiseXor {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: a(0),
-            },
-            Instruction::BitwiseXor {
-                arith_feedback: 1,
-                dst: r(6),
-                lhs: r(5),
-                rhs: a(0),
-            },
+            double(0, r(5), a(0)),
+            double(1, r(6), r(5)),
             Instruction::Return { value: r(6) },
         ]
     });
+    let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
+    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32; 2]);
+    let graph = crate::builder::tests::optimized_graph(&snapshot);
+    let allocation = allocate_and_verify(&graph);
+    let additions = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.body)
+        .filter(|&&id| matches!(graph.node(id).op, Op::Int32Binary { .. }))
+        .map(|&id| allocation.node(id))
+        .collect::<Vec<_>>();
+    // The first exit finds the argument in the frame. The second needs the sum in its register.
+    assert_eq!(additions.len(), 2);
+    assert_eq!(additions[0].output, Some(additions[0].inputs[0]));
+    assert_ne!(additions[1].output, Some(additions[1].inputs[0]));
+}
+
+#[test]
+fn int32_operations_write_over_their_first_input_where_it_dies() {
+    // The first XOR's value dies at the second, whose output then takes its
+    // register: two-address instructions need no copy of it.
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::BitwiseXor {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: a(0),
+        },
+        Instruction::BitwiseXor {
+            arith_feedback: 1,
+            dst: r(6),
+            lhs: r(5),
+            rhs: a(0),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, crate::bytecode::test_support::test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32; 2]);
     let graph = crate::builder::tests::optimized_graph(&snapshot);
@@ -645,17 +612,11 @@ fn check_that_constant_reprs_are_verified(graph: &Graph) -> [usize; 3] {
 
 #[test]
 fn the_verifier_checks_the_representation_of_constants() {
-    let direct_input = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::RightShiftRhsInt32 {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: 3,
-            },
-            Instruction::Return { value: r(5) },
-        ]
+    let direct_input = assemble_returning_r5(Instruction::RightShiftRhsInt32 {
+        arith_feedback: 0,
+        dst: r(5),
+        lhs: a(0),
+        rhs: 3,
     });
     let mut snapshot = crate::builder::tests::snapshot_for(&direct_input, crate::bytecode::test_support::test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32]);
@@ -678,19 +639,12 @@ fn the_verifier_checks_the_representation_of_constants() {
     let [_, moves, _] = check_that_constant_reprs_are_verified(&build(&move_source));
     assert!(moves > 0);
 
-    let exit_value = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(5), src: c(1) },
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: r(5),
-                rhs: r(6),
-            },
-            Instruction::Return { value: r(7) },
-        ]
-    });
+    let exit_value = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(5), src: c(1) },
+        Instruction::Mov { dst: r(6), src: a(0) },
+        add(r(7), r(5), r(6)),
+        Instruction::Return { value: r(7) },
+    ]);
     let [_, _, exit_values] =
         check_that_constant_reprs_are_verified(&build_with_layout(&exit_value, test_layout(), &[2]));
     assert!(exit_values > 0);
@@ -698,30 +652,28 @@ fn the_verifier_checks_the_representation_of_constants() {
 
 #[test]
 fn shift_amounts_are_in_the_targets_shift_register_or_immediates() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::BitwiseXorRhsInt32 {
-                arith_feedback: 2,
-                dst: r(4),
-                lhs: a(0),
-                rhs: 5,
-            },
-            Instruction::LeftShift {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: r(4),
-            },
-            Instruction::RightShiftRhsInt32 {
-                arith_feedback: 1,
-                dst: r(6),
-                lhs: r(5),
-                rhs: 3,
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::BitwiseXorRhsInt32 {
+            arith_feedback: 2,
+            dst: r(4),
+            lhs: a(0),
+            rhs: 5,
+        },
+        Instruction::LeftShift {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: r(4),
+        },
+        Instruction::RightShiftRhsInt32 {
+            arith_feedback: 1,
+            dst: r(6),
+            lhs: r(5),
+            rhs: 3,
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, crate::bytecode::test_support::test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32; 3]);
     let graph = crate::builder::tests::optimized_graph(&snapshot);
@@ -756,24 +708,22 @@ fn shift_amounts_are_in_the_targets_shift_register_or_immediates() {
 fn float64_operations_write_over_their_first_input_where_it_dies() {
     // The first product dies at the second, whose output then takes its register, also for non-commutative
     // operations; the argument stays live, so the first product does not take its register.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mul {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: a(0),
-            },
-            Instruction::Sub {
-                arith_feedback: 1,
-                dst: r(6),
-                lhs: r(5),
-                rhs: a(0),
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mul {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: a(0),
+        },
+        Instruction::Sub {
+            arith_feedback: 1,
+            dst: r(6),
+            lhs: r(5),
+            rhs: a(0),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, crate::bytecode::test_support::test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::DOUBLE; 2]);
     let graph = crate::builder::tests::optimized_graph(&snapshot);
@@ -820,11 +770,11 @@ fn exit_artifact(graph: &Graph, allocation: &Allocation, exit: NodeId) -> crate:
         kind: SiteKind::Exit(ExitKind::NoFeedback),
         stack_slot_offset: &|slot| -8 * (i32::try_from(slot).unwrap() + 1),
         saves: &[],
+        float_saves: &[],
         work,
-        embedded: &crate::relocation::EmbeddedCells::new_in(
+        embedded: &crate::relocation::EmbeddedCells::new(
             &[],
             crate::codegen::cell_encoding(&crate::snapshot::RuntimeInfo::default()),
-            work,
         ),
     }
     .write(&mut sites, &mut artifact)
@@ -834,19 +784,12 @@ fn exit_artifact(graph: &Graph, allocation: &Allocation, exit: NodeId) -> crate:
 
 #[test]
 fn exits_find_constants_registers_and_spilled_values() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(5), src: c(1) },
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: r(5),
-                rhs: r(6),
-            },
-            Instruction::Return { value: r(7) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(5), src: c(1) },
+        Instruction::Mov { dst: r(6), src: a(0) },
+        add(r(7), r(5), r(6)),
+        Instruction::Return { value: r(7) },
+    ]);
     let graph = build_with_layout(&program, test_layout(), &[2]);
     let allocation = allocate_and_verify(&graph);
     let exit = find_node(&graph, |node| matches!(node.op, Op::Exit { .. }));
@@ -939,21 +882,19 @@ fn exit_locations_are_sorted_separately_for_each_frame() {
 
 #[test]
 fn the_verifier_finds_values_in_the_wrong_place() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Mov { dst: a(0), src: r(7) },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(6), src: a(0) },
+        Instruction::Call {
+            call_feedback: 0,
+            dst: r(7),
+            callee: r(5),
+            this_value: r(5),
+            argument_count: 1,
+            arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
+        },
+        Instruction::Mov { dst: a(0), src: r(7) },
+        Instruction::Return { value: r(6) },
+    ]);
     let graph = build(&program);
     let registers = RegisterSet::test_configuration();
     let allocation = allocate_with(&graph, &registers);
@@ -977,20 +918,18 @@ fn the_verifier_finds_values_in_the_wrong_place() {
 
 #[test]
 fn the_verifier_finds_values_reloaded_from_frame_slots_that_do_not_hold_them() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(6), src: a(0) },
+        Instruction::Call {
+            call_feedback: 0,
+            dst: r(7),
+            callee: r(5),
+            this_value: r(5),
+            argument_count: 1,
+            arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let graph = build(&program);
     let registers = RegisterSet::test_configuration();
     let allocation = allocate_with(&graph, &registers);
@@ -1131,21 +1070,12 @@ impl ProgramGenerator {
             };
         }
         match self.random.below(13) {
-            0..=2 => Instruction::Mov {
+            0..=4 => Instruction::Mov {
                 dst: self.writable(),
                 src: self.readable(),
             },
-            3 | 4 => Instruction::MovSrcUndefined { dst: self.writable() },
-            5 => Instruction::Add {
-                arith_feedback: 0,
-                dst: self.writable(),
-                lhs: self.readable(),
-                rhs: self.readable(),
-            },
-            6 => Instruction::Increment {
-                arith_feedback: 0,
-                dst: self.writable(),
-            },
+            5 => add(self.writable(), self.readable(), self.readable()),
+            6 => increment(self.writable()),
             7 => Instruction::Not {
                 dst: self.writable(),
                 src: self.readable(),
@@ -1261,13 +1191,9 @@ impl ProgramGenerator {
                         true_target: label(if_true),
                         false_target: label(if_false),
                     },
-                    Item::JumpLessThan(lhs, rhs, if_true, if_false) => Instruction::JumpLessThan {
-                        arith_feedback: 0,
-                        lhs,
-                        rhs,
-                        true_target: label(if_true),
-                        false_target: label(if_false),
-                    },
+                    Item::JumpLessThan(lhs, rhs, if_true, if_false) => {
+                        jump_less_than(lhs, rhs, label(if_true), label(if_false))
+                    }
                 })
                 .collect()
         })
@@ -1300,12 +1226,7 @@ fn cold_blocks_cost_the_code_around_them_no_spills() {
             Instruction::Mov { dst: l(0), src: c(0) },
             Instruction::Jump { target: label(5) },
             Instruction::Mov { dst: l(0), src: r(5) },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(6),
-                lhs: l(0),
-                rhs: l(1),
-            },
+            add(r(6), l(0), l(1)),
             Instruction::Return { value: r(6) },
         ]
     });
@@ -1417,24 +1338,17 @@ fn random_structured_programs_allocate_correctly() {
 
 #[test]
 fn float64_values_get_floating_point_registers() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(5),
-                callee: r(6),
-                this_value: r(7),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[a(0)]),
-            },
-            Instruction::Return { value: r(5) },
-        ]
+    let program = assemble_returning_r5(Instruction::Call {
+        call_feedback: 0,
+        dst: r(5),
+        callee: r(6),
+        this_value: r(7),
+        argument_count: 1,
+        arguments: crate::test_zone().alloc_slice_copy(&[a(0)]),
     });
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
-    snapshot.runtime.layout.builtin_math_sqrt = 13;
     snapshot.executables[0].feedback.call = snapshot.add(&[crate::snapshot::CallFeedbackSnapshot {
-        target_builtin: Some(13),
+        target_builtin: Some(crate::ir::Builtin::MathSqrt),
         ..Default::default()
     }]);
     let mut graph = crate::builder::build_graph_with_feedback(&snapshot, Some(&|_| true), crate::test_zone()).unwrap();
@@ -1465,135 +1379,4 @@ fn float64_values_get_floating_point_registers() {
         }
     }
     assert!(floats >= 2, "{}", dump_allocation(&graph, &allocation));
-}
-
-#[test]
-fn callee_saved_gprs_avoid_spilling_across_hot_calls() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Mov { dst: a(0), src: r(7) },
-            Instruction::Return { value: r(6) },
-        ]
-    });
-    let graph = build(&program);
-    let mut registers = RegisterSet::test_configuration();
-    // Mark r4 and r5 as callee-saved (allocatable but not in caller_saved_gprs).
-    registers.caller_saved_gprs = RegisterMask(0b0000_1111);
-    let allocation = allocate_with(&graph, &registers);
-    if let Err(errors) = verify(&graph, &registers, &allocation, crate::test_zone()) {
-        panic!("{errors}\n{}", dump_allocation(&graph, &allocation));
-    }
-    let argument = find_node(&graph, |node| node.op == Op::LoadSlot { slot: a(0).raw() });
-    let node_alloc = allocation.node(argument);
-    assert_eq!(node_alloc.spill_slot, None, "{}", dump_allocation(&graph, &allocation));
-    match node_alloc.output {
-        Some(Location::Register(reg)) => {
-            assert!(
-                !registers.caller_saved_gprs.contains(reg),
-                "expected callee-saved register, got r{reg}\n{}",
-                dump_allocation(&graph, &allocation)
-            );
-        }
-        other => panic!("expected callee-saved register output, got {other:?}"),
-    }
-}
-
-#[test]
-fn cold_block_calls_do_not_claim_callee_saved_registers() {
-    let program = assemble(|labels| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::JumpNullish {
-                condition: r(5),
-                true_target: labels(2),
-                false_target: labels(4),
-            },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Mov { dst: a(0), src: r(7) },
-            Instruction::Return { value: r(6) },
-        ]
-    });
-    let mut graph = build(&program);
-    let cold_block = (0..graph.blocks.len())
-        .map(|index| BlockId(u32::try_from(index).unwrap()))
-        .find(|block| graph.block(*block).bytecode_start == Some(program.offsets[2]))
-        .expect("the false branch has a block");
-    make_cold(&mut graph, &[cold_block]);
-    let mut registers = RegisterSet::test_configuration();
-    registers.caller_saved_gprs = RegisterMask(0b0000_1111);
-    let allocation = allocate_with(&graph, &registers);
-    if let Err(errors) = verify(&graph, &registers, &allocation, crate::test_zone()) {
-        panic!("{errors}\n{}", dump_allocation(&graph, &allocation));
-    }
-    let argument = find_node(&graph, |node| node.op == Op::LoadSlot { slot: a(0).raw() });
-    match allocation.node(argument).output {
-        Some(Location::Register(reg)) => {
-            assert!(
-                registers.caller_saved_gprs.contains(reg),
-                "expected caller-saved register when only cold block calls, got r{reg}\n{}",
-                dump_allocation(&graph, &allocation)
-            );
-        }
-        other => panic!("expected caller-saved register output, got {other:?}"),
-    }
-}
-
-#[test]
-fn loop_carried_value_evicted_inside_loop_reloads_on_back_edge() {
-    // A computed value carried through a loop (never used inside the loop body) starts in a register without an
-    // initial spill slot, then gets evicted inside the loop body under register pressure. The back edge must still
-    // reload it to match the loop header's entry register map.
-    let program = assemble(|label| {
-        vec![
-            Instruction::Enter,
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: c(1),
-            },
-            Instruction::Mov { dst: l(0), src: c(0) },
-            Instruction::JumpLessThan {
-                arith_feedback: 1,
-                lhs: l(0),
-                rhs: a(0),
-                true_target: label(4),
-                false_target: label(11),
-            },
-            // High register pressure inside the loop body to evict `r(5)`.
-            Instruction::Add { arith_feedback: 2, dst: r(6), lhs: l(0), rhs: c(1) },
-            Instruction::Add { arith_feedback: 3, dst: r(7), lhs: r(6), rhs: c(1) },
-            Instruction::Add { arith_feedback: 4, dst: l(1), lhs: r(7), rhs: c(1) },
-            Instruction::Add { arith_feedback: 5, dst: r(6), lhs: r(6), rhs: r(7) },
-            Instruction::Add { arith_feedback: 6, dst: r(7), lhs: r(6), rhs: l(1) },
-            Instruction::Add { arith_feedback: 7, dst: l(0), lhs: l(0), rhs: r(7) },
-            Instruction::Jump { target: label(3) },
-            Instruction::Return { value: r(5) },
-        ]
-    });
-    let mut snapshot = crate::builder::tests::snapshot_for(&program, crate::bytecode::test_support::test_layout());
-    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32; 8]);
-    let graph = crate::builder::tests::optimized_graph(&snapshot);
-    let mut registers = RegisterSet::test_configuration();
-    registers.allocatable_gprs = RegisterMask(0b0000_1111);
-    let allocation = allocate_with(&graph, &registers);
-    if let Err(errors) = verify(&graph, &registers, &allocation, crate::test_zone()) {
-        panic!("{errors}\n{}", dump_allocation(&graph, &allocation));
-    }
 }

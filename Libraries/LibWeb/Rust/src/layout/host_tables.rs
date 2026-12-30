@@ -15,10 +15,10 @@ use super::generated_image::GeneratedImage;
 use super::layout_node_arena::{FfiStyleRecordHostCallbacks, ShellFactory};
 use super::node_data::{NodeKind, NodeSlotId};
 use super::style_images::StyleImages;
-use super::trace::DescribeNode;
 use super::update_layout::FfiLayoutUpdateHostCallbacks;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::painting::host::{FfiGeometryHostCallbacks, FfiPaintPreparationHostCallbacks};
+use libgc_api::WeakImpl;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -42,8 +42,8 @@ pub(crate) struct HostTables {
     pub(crate) geometry_host: Cell<Option<FfiGeometryHostCallbacks>>,
     /// What preparing the paint and hit testing properties asks of the document, and tells it.
     pub(crate) paint_preparation_host: Cell<Option<FfiPaintPreparationHostCallbacks>>,
-    /// How the host names a node a layout trace mentions, set when tracing begins.
-    pub(super) layout_trace_describe_node: Cell<Option<DescribeNode>>,
+    /// The document, once a trace of its layout began, for naming the boxes the trace mentions.
+    pub(super) layout_traced_document: RefCell<Option<WeakImpl>>,
     /// The image of generated content each row whose image comes from its style owns, made for the
     /// row and destroyed when the row is freed.
     pub(super) owned_image_providers: RefCell<HashMap<NodeSlotId, Box<GeneratedImage>>>,
@@ -107,11 +107,6 @@ impl HostTables {
         self.paint_preparation_host.set(None);
     }
 
-    /// The layout node already made for the row `id`, if any, without invoking the shell factory.
-    pub(crate) fn existing_shell(&self, id: NodeSlotId) -> Option<*mut c_void> {
-        self.shells.borrow().get(&id).map(|shell| shell.as_ptr())
-    }
-
     /// The layout node of the row `facts` describes, made by the shell factory the first time
     /// something asks for it.
     pub(crate) fn shell_of(&self, facts: ShellFacts) -> *mut c_void {
@@ -172,6 +167,10 @@ impl HostTables {
 
     /// Drops the images the style of `slot` asks for, if any.
     pub(crate) fn drop_style_images(&self, slot: NodeSlotId) {
+        // OPTIMIZATION: Every row that is freed comes here, and most documents have no such images.
+        if self.style_images.borrow().is_empty() {
+            return;
+        }
         // NB: The images drop their client set as they go, which never re-enters the arena.
         let images = self.style_images.borrow_mut().remove(&slot);
         drop(images);
@@ -204,9 +203,33 @@ impl ArenaHandle {
         }
     }
 
+    /// A fork of this fork that shares no row with it or with the arena it was made from, linked to `engine`, the detached
+    /// fork of its style engine. A fork of a fork takes rows of its own, but for the memos of the layout passes, which it
+    /// starts without.
+    pub(crate) fn detached_fork(&self, engine: crate::css::style::StyleEngineHandle) -> Self {
+        let mut fork = Self {
+            arena: self.arena.fork(engine),
+            layout_scratch: Default::default(),
+        };
+        fork.layout_scratch.apply_memo_invalidations(&mut fork.arena);
+        fork
+    }
+
     /// Lets go of what the layout passes work in, for a document that has not laid out in a while.
     pub(crate) fn trim_scratch(&mut self) {
         self.layout_scratch.trim();
+    }
+
+    /// Lets go of every memo the layout passes kept for the passes after them, for a document whose layout tree was torn
+    /// down: the memos are those of boxes that are gone, which no later pass reuses, and a document that is destroyed
+    /// lays out no more passes to drop them.
+    pub(crate) fn drop_layout_memos(&mut self) {
+        let layout_trace = std::mem::take(&mut self.layout_scratch.layout_trace);
+        self.layout_scratch = Default::default();
+        self.layout_scratch.layout_trace = layout_trace;
+        // NB: This covers the slots of the arena again, as a pass leaves them covered, and lets go of the notes the
+        //     arena kept for the memos.
+        self.layout_scratch.apply_memo_invalidations(&mut self.arena);
     }
 
     /// The layout stage's own scratch.

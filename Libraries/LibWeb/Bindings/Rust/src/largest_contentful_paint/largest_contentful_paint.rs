@@ -15,7 +15,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::global_object::CppWindow;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::document::CppDocument;
@@ -30,6 +30,7 @@ use crate::resize_observer::resize_observation::element_node_cell;
 
 /// https://w3c.github.io/largest-contentful-paint/#sec-largest-contentful-paint-interface
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct LargestContentfulPaint {
     entry: PerformanceEntry,
     #[gc(untraced)]
@@ -49,11 +50,7 @@ pub(crate) struct LargestContentfulPaint {
 
 impl Wrappable for LargestContentfulPaint {}
 
-impl Inherits<PerformanceEntry> for LargestContentfulPaint {
-    fn parent(&self) -> &PerformanceEntry {
-        &self.entry
-    }
-}
+inherits!(LargestContentfulPaint, PerformanceEntry, entry);
 
 impl LargestContentfulPaint {
     // https://w3c.github.io/largest-contentful-paint/#create-a-largestcontentfulpaint-entry
@@ -193,7 +190,7 @@ fn effective_visual_size(
     // NB: The top-level browsing context may be in another process, so this uses the active document of the local
     //     root of document's navigable.
     viewport_size(cx, element_node_cell(document.as_cell()))?;
-    let root = crate::intersection_observer::intersection_observer::implicit_root_document(document);
+    let root = crate::intersection_observer::intersection_observer::implicit_root_document(cx, document);
 
     // 5. Let rootWidth be root's visual viewport's width, excluding any scrollbars.
     // 6. Let rootHeight be root's visual viewport's height, excluding any scrollbars.

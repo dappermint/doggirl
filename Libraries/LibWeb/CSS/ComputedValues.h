@@ -9,29 +9,24 @@
 
 #include <AK/EnumBits.h>
 #include <AK/FixedBitmap.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/Span.h>
 #include <AK/Utf16FlyString.h>
-#include <LibGfx/FontCascadeList.h>
 #include <LibGfx/InterpolationColorSpace.h>
 #include <LibGfx/ScalingMode.h>
-#include <LibWeb/CSS/Angle.h>
-#include <LibWeb/CSS/CountersSet.h>
 #include <LibWeb/CSS/Display.h>
-#include <LibWeb/CSS/EasingFunction.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/PercentageOr.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/CSS/StyleRecordID.h>
 #include <LibWeb/CSS/StyleStructRef.h>
-#include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/CSS/TransformFunctions.h>
 #include <LibWeb/CSS/URL.h>
@@ -52,25 +47,6 @@ class AnimatedProperties;
 class ComputedStyleRecordView;
 class StyleComputer;
 class StyleScope;
-
-// https://drafts.csswg.org/css-contain-2/#containment-types
-struct Containment {
-    bool size_containment : 1 { false };
-    bool inline_size_containment : 1 { false };
-    bool layout_containment : 1 { false };
-    bool style_containment : 1 { false };
-    bool paint_containment : 1 { false };
-
-    bool operator==(Containment const&) const = default;
-};
-
-struct ContainerType {
-    bool is_size_container : 1 { false };
-    bool is_inline_size_container : 1 { false };
-    bool is_scroll_state_container : 1 { false };
-
-    bool operator==(ContainerType const&) const = default;
-};
 
 class InitialValues {
 public:
@@ -118,30 +94,30 @@ inline Gfx::ScalingMode to_gfx_scaling_mode(ImageRendering css_value, Gfx::IntSi
 }
 
 // Every ComputedValues style value group, in vtable registration order:
-// G(enumerator, member path, sharing-info name).
-#define LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(G)                          \
-    G(InheritedListTableValues, m_inherited.list_table, "inheritedListTable")    \
-    G(InheritedUIValues, m_inherited.ui, "inheritedUI")                          \
-    G(InheritedSVGValues, m_inherited.svg, "inheritedSVG")                       \
-    G(InheritedTextValues, m_inherited.text, "inheritedText")                    \
-    G(FontValues, m_inherited.font, "font")                                      \
-    G(AnimationValues, m_noninherited.animation, "animation")                    \
-    G(SVGResetValues, m_noninherited.svg_reset, "svgReset")                      \
-    G(GridValues, m_noninherited.grid, "grid")                                   \
-    G(AnchorValues, m_noninherited.anchor, "anchor")                             \
-    G(ContentValues, m_noninherited.content_data, "content")                     \
-    G(AlignmentValues, m_noninherited.alignment, "alignment")                    \
-    G(MiscLayoutValues, m_noninherited.misc_layout, "miscLayout")                \
-    G(MiscInteractionValues, m_noninherited.misc_interaction, "miscInteraction") \
-    G(EffectsValues, m_noninherited.effects, "effects")                          \
-    G(MaskValues, m_noninherited.mask_data, "mask")                              \
-    G(TextResetValues, m_noninherited.text_reset, "textReset")                   \
-    G(TransformValues, m_noninherited.transform, "transform")                    \
-    G(BackgroundValues, m_noninherited.background, "background")                 \
-    G(BorderValues, m_noninherited.border, "border")                             \
-    G(SizingValues, m_noninherited.sizing, "sizing")                             \
-    G(SurroundValues, m_noninherited.surround, "surround")                       \
-    G(BoxValues, m_noninherited.box, "box")
+// G(enumerator, member path).
+#define LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(G)       \
+    G(InheritedListTableValues, m_inherited.list_table)       \
+    G(InheritedUIValues, m_inherited.ui)                      \
+    G(InheritedSVGValues, m_inherited.svg)                    \
+    G(InheritedTextValues, m_inherited.text)                  \
+    G(FontValues, m_inherited.font)                           \
+    G(AnimationValues, m_noninherited.animation)              \
+    G(SVGResetValues, m_noninherited.svg_reset)               \
+    G(GridValues, m_noninherited.grid)                        \
+    G(AnchorValues, m_noninherited.anchor)                    \
+    G(ContentValues, m_noninherited.content_data)             \
+    G(AlignmentValues, m_noninherited.alignment)              \
+    G(MiscLayoutValues, m_noninherited.misc_layout)           \
+    G(MiscInteractionValues, m_noninherited.misc_interaction) \
+    G(EffectsValues, m_noninherited.effects)                  \
+    G(MaskValues, m_noninherited.mask_data)                   \
+    G(TextResetValues, m_noninherited.text_reset)             \
+    G(TransformValues, m_noninherited.transform)              \
+    G(BackgroundValues, m_noninherited.background)            \
+    G(BorderValues, m_noninherited.border)                    \
+    G(SizingValues, m_noninherited.sizing)                    \
+    G(SurroundValues, m_noninherited.surround)                \
+    G(BoxValues, m_noninherited.box)
 
 class StyleEngine;
 
@@ -167,23 +143,6 @@ enum class StyleRecordDependencyFlag : u8 {
     HighlightColorIsCurrentColor = 1 << 6,
 };
 AK_ENUM_BITWISE_OPERATORS(StyleRecordDependencyFlag);
-
-inline Display display_from_ffi_display(ComputedValuesFFI::FfiDisplay const& display)
-{
-    switch (static_cast<Display::Type>(display.tag)) {
-    case Display::Type::OutsideAndInside:
-        return Display {
-            static_cast<DisplayOutside>(display.outside),
-            static_cast<DisplayInside>(display.inside),
-            display.list_item ? Display::ListItem::Yes : Display::ListItem::No,
-        };
-    case Display::Type::Internal:
-        return Display { static_cast<DisplayInternal>(display.internal) };
-    case Display::Type::Box:
-        return Display { static_cast<DisplayBox>(display.box_value) };
-    }
-    VERIFY_NOT_REACHED();
-}
 
 // The inherited longhands a style holds as bits beside its inherited groups, each read at its
 // field's shift and width.
@@ -230,7 +189,6 @@ inline u8 reset_bits_field(ComputedValuesFFI::ResetBits bits, u32 shift, u32 wid
     return static_cast<u8>((bits >> shift) & ((1u << width) - 1));
 }
 
-inline Float float_from_reset_bits(ComputedValuesFFI::ResetBits bits) { return static_cast<Float>(reset_bits_field(bits, ComputedValuesFFI::RESET_BITS_FLOAT_SHIFT, ComputedValuesFFI::RESET_BITS_FLOAT_WIDTH)); }
 inline Positioning position_from_reset_bits(ComputedValuesFFI::ResetBits bits) { return static_cast<Positioning>(reset_bits_field(bits, ComputedValuesFFI::RESET_BITS_POSITION_SHIFT, ComputedValuesFFI::RESET_BITS_POSITION_WIDTH)); }
 inline Overflow overflow_x_from_reset_bits(ComputedValuesFFI::ResetBits bits) { return static_cast<Overflow>(reset_bits_field(bits, ComputedValuesFFI::RESET_BITS_OVERFLOW_X_SHIFT, ComputedValuesFFI::RESET_BITS_OVERFLOW_X_WIDTH)); }
 inline Overflow overflow_y_from_reset_bits(ComputedValuesFFI::ResetBits bits) { return static_cast<Overflow>(reset_bits_field(bits, ComputedValuesFFI::RESET_BITS_OVERFLOW_Y_SHIFT, ComputedValuesFFI::RESET_BITS_OVERFLOW_Y_WIDTH)); }
@@ -287,12 +245,8 @@ public:
         Yes,
     };
 
-    RefPtr<StyleValue const> computed_style_value(PropertyID, WithAnimationsApplied = WithAnimationsApplied::Yes) const;
-
-    // The stored Rust style value that IS the property's computed value, for the properties that
-    // keep one; null for every other property, and for a stored value that is currently absent.
-    // Callers can serialize straight from the returned handle without minting a wrapper.
-    RustStyleValueHandle const* stored_style_value_handle(PropertyID) const;
+    // A null handle if there is no value.
+    RustStyleValueHandle computed_style_value(PropertyID, WithAnimationsApplied = WithAnimationsApplied::Yes) const;
 
     // The style record this style is a view of, or is copied from, where it has one.
     StyleRecordRef const& record() const { return m_record; }
@@ -308,17 +262,6 @@ public:
 
     static constexpr size_t inherited_style_group_count = 7;
 
-    // Calls back with (name, shared_with_parent, is_default) for every style value group,
-    // for introspecting how well group sharing is working (see internals.styleGroupSharingInfo()).
-    template<typename Callback>
-    void for_each_style_group_sharing_state(ComputedValues const* parent, Callback callback) const
-    {
-#define LIBWEB_VISIT_STYLE_GROUP(name, path, sharing_name) \
-    callback(sharing_name##sv, parent ? path.ptr_equals(parent->path) : false, path.is_default());
-        LIBWEB_ENUMERATE_COMPUTED_VALUE_STYLE_GROUPS(LIBWEB_VISIT_STYLE_GROUP)
-#undef LIBWEB_VISIT_STYLE_GROUP
-    }
-
     bool is_property_important(PropertyID) const;
 
     bool depends_on_viewport_metrics() const { return m_depends_on_viewport_metrics; }
@@ -330,16 +273,11 @@ public:
     // A copy of this style that owns references to its groups, so that it outlives the record view it was read from.
     NonnullRefPtr<ComputedValues const> clone() const;
 
-    ReadonlySpan<Utf16FlyString> anchor_names() const { return m_noninherited.anchor->anchor_names_span(); }
     // The animation-name entries other than none.
 
-    Float float_() const { return float_from_reset_bits(m_noninherited.reset_bits); }
     ContentVisibility content_visibility() const { return static_cast<ContentVisibility>(m_noninherited.misc_layout->content_visibility); }
     ReadonlySpan<ComputedValuesFFI::ComputedCursor> cursor() const { return m_inherited.ui->cursor_span(); }
-    NonnullRefPtr<StyleValue const> computed_content() const { return m_noninherited.content_data->computed_content_value(); }
-    bool content_is_normal() const { return m_noninherited.content_data->content_is_normal(); }
-    Display display() const { return display_from_ffi_display(m_noninherited.box->display); }
-    Display display_before_box_type_transformation() const { return display_from_ffi_display(m_noninherited.box->display_before_box_type_transformation); }
+    Display display() const { return Display { m_noninherited.box->display }; }
     Positioning position() const { return position_from_reset_bits(m_noninherited.reset_bits); }
     Appearance appearance() const { return static_cast<Appearance>(m_noninherited.misc_layout->appearance); }
     bool native_appearance_disabled() const { return m_noninherited.misc_layout->native_appearance_disabled; }
@@ -350,41 +288,15 @@ public:
     double effective_zoom() const { return effective_zoom_of(m_inherited.values); }
     ComputedValuesFFI::InheritedSetValues const& inherited_set_values() const { return m_inherited.values; }
 
-    ContainerType container_type() const
-    {
-        auto const& box = *m_noninherited.box;
-        return ContainerType {
-            .is_size_container = box.is_size_container,
-            .is_inline_size_container = box.is_inline_size_container,
-            .is_scroll_state_container = box.is_scroll_state_container,
-        };
-    }
-
-    RefPtr<StyleValue const> anchor_inset(PropertyID property_id) const
-    {
-        auto const* handle = anchor_inset_handle(property_id);
-        if (!handle)
-            return {};
-        static_assert(sizeof(RustStyleValueHandle) == sizeof(*handle));
-        return style_value_from_handle(property_id, reinterpret_cast<RustStyleValueHandle const&>(*handle));
-    }
     ComputedValuesFFI::ComputedLengthBox const& scroll_margin() const { return m_noninherited.misc_interaction->scroll_margin; }
 
     ComputedValuesFFI::ResetBits reset_bits() const { return m_noninherited.reset_bits; }
 
     Color color() const { return m_inherited.text->color_value(); }
-    RefPtr<StyleValue const> background_color_style_value() const;
 
-    StyleValueFFI::StyleValueData const* list_style_type_data() const { return static_cast<StyleValueFFI::StyleValueData const*>(m_inherited.list_table->list_style_type.pointer); }
-    // Whether this style reads its tree scope's counter-style registry, which a pseudo-element's does for any named
-    // counter style.
-    bool reads_counter_style_environment(bool is_pseudo) const { return ComputedValuesFFI::rust_style_reads_counter_style_environment(static_cast<StyleValueFFI::StyleValueData const*>(m_noninherited.content_data->content.pointer), list_style_type_data(), is_pseudo); }
-
-    Gfx::FontCascadeList const& font_list() const { return m_inherited.font->font_list_value(); }
+    void for_each_font(Function<void(ComputedValuesFFI::FfiFontOfStyle const&)> const& callback) const { m_inherited.font->for_each_font(callback); }
     CSSPixels font_size() const { return m_inherited.font->font_size; }
-    double font_size_for_lengths() const { return m_inherited.font->font_size_for_lengths(); }
     double font_weight() const { return m_inherited.font->font_weight; }
-    CSSPixels line_height() const { return m_inherited.font->line_height_used_value(); }
 
     int math_depth() const { return m_inherited.font->math_depth; }
 
@@ -398,8 +310,6 @@ public:
 
 private:
     void borrow_style_record_groups(ComputedValuesFFI::StyleRecordGroups const* groups);
-
-    RefPtr<StyleValue const> style_value_from_handle(PropertyID, RustStyleValueHandle const&) const;
 
     ComputedValuesFFI::ComputedStyleValueHandle const* anchor_inset_handle(PropertyID property_id) const
     {
@@ -417,13 +327,6 @@ private:
         }
     }
 
-    static LengthPercentageOrAuto length_percentage_or_auto(ComputedValuesFFI::ComputedLengthPercentageOrAuto const& value)
-    {
-        if (value.is_auto)
-            return LengthPercentageOrAuto::make_auto();
-        return LengthPercentage::view(value.value);
-    }
-
     static size_t property_bitmap_index(PropertyID property_id)
     {
         VERIFY(property_id >= first_longhand_property_id && property_id <= last_longhand_property_id);
@@ -433,8 +336,6 @@ private:
 public:
     struct InheritedListTableValues : ComputedValuesFFI::InheritedListTableValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::InheritedListTableValues);
-
-        bool has_list_style_image() const;
     };
 
     struct InheritedUIValues : ComputedValuesFFI::InheritedUIValues {
@@ -447,9 +348,7 @@ public:
         {
             if (!value.is_cursor_value)
                 return nullptr;
-            auto style_value = StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(
-                static_cast<StyleValueFFI::StyleValueData const*>(value.cursor.pointer)));
-            return style_value->as_cursor();
+            return adopt_ref(*new CursorStyleValue(RustStyleValueHandle::retained(static_cast<StyleValueFFI::StyleValueData const*>(value.cursor.pointer))));
         }
         PreferredColorScheme color_scheme_value() const { return static_cast<PreferredColorScheme>(color_scheme); }
         ReadonlySpan<Utf16FlyString> color_schemes_span() const
@@ -467,7 +366,6 @@ public:
     struct InheritedTextValues : ComputedValuesFFI::InheritedTextValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::InheritedTextValues);
 
-        CSSPixels letter_spacing_value() const { return letter_spacing; }
         Color color_value() const { return Color::from_bgra(color); }
     };
 
@@ -476,10 +374,9 @@ public:
     struct FontValues : ComputedValuesFFI::FontValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::FontValues);
 
-        WEB_API Gfx::FontCascadeList const& font_list_value() const;
-        FontStyleKeyword font_style_keyword() const;
-        CSSPixels line_height_used_value() const { return CSSPixels::from_raw(ComputedValuesFFI::rust_font_values_line_height_used_raw(this)); }
-        double font_size_for_lengths() const { return ComputedValuesFFI::rust_font_values_font_size_for_lengths(this); }
+        ComputedValuesFFI::FfiFontOfStyle first_available_font() const;
+        // Leaves out the faces that wait on their loads.
+        WEB_API void for_each_font(Function<void(ComputedValuesFFI::FfiFontOfStyle const&)> const&) const;
     };
 
 private:
@@ -513,16 +410,6 @@ public:
 
     struct AnchorValues : ComputedValuesFFI::AnchorValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::AnchorValues);
-
-        ReadonlySpan<Utf16FlyString> anchor_names_span() const { return fly_strings(anchor_names); }
-
-    private:
-        static ReadonlySpan<Utf16FlyString> fly_strings(ComputedValuesFFI::RetainedUtf16FlyStringList const& values)
-        {
-            static_assert(sizeof(Utf16FlyString) == sizeof(size_t));
-            static_assert(alignof(Utf16FlyString) == alignof(size_t));
-            return { reinterpret_cast<Utf16FlyString const*>(values.pointer), values.length };
-        }
     };
 
     struct EffectsValues : ComputedValuesFFI::EffectsValues {
@@ -533,28 +420,14 @@ public:
 
     struct MaskValues : ComputedValuesFFI::MaskValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MaskValues);
-
-        // The mask layer the first mask-image names by URL, if it does.
-        // https://drafts.fxtf.org/css-masking/#the-clip-path
-        // TODO: Support basic shapes and geometry boxes.
-        Optional<URL> clip_path_value() const;
     };
 
     struct TextResetValues : ComputedValuesFFI::TextResetValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::TextResetValues);
-
-        ReadonlySpan<TextDecorationLine> decoration_lines() const
-        {
-            static_assert(sizeof(TextDecorationLine) == sizeof(u8));
-            return { reinterpret_cast<TextDecorationLine const*>(text_decoration_lines.pointer), text_decoration_lines.length };
-        }
     };
 
     struct ContentValues : ComputedValuesFFI::ContentValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::ContentValues);
-
-        NonnullRefPtr<StyleValue const> computed_content_value() const;
-        bool content_is_normal() const;
     };
 
     struct TransformValues : public ComputedValuesFFI::TransformValues {
@@ -593,6 +466,7 @@ public:
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MiscInteractionValues);
 
         Optional<Utf16FlyString> view_transition_name_value() const;
+        bool view_transition_name_is_match_element() const;
         ScrollSnapStrictness scroll_snap_strictness_value() const { return static_cast<ScrollSnapStrictness>(scroll_snap_strictness); }
     };
 
@@ -634,7 +508,6 @@ private:
     };
 
     NonInheritedValues m_noninherited;
-    mutable OwnPtr<HashMap<PropertyID, NonnullRefPtr<StyleValue const>>> m_style_value_cache;
     // The style record the values are a view of, or a copy of a view of, which they keep alive
     // and read their longhands from.
     StyleRecordRef m_record;

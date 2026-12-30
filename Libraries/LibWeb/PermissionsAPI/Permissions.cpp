@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
@@ -61,8 +60,8 @@ static PermissionState permission_state_from(Web::Permissions::EffectiveState st
 static void store_permission_decision(Web::Permissions::PermissionName name, HTML::EnvironmentSettingsObject& settings, PermissionState current_state)
 {
     // 6. Let key be the result of generating a permission key for descriptor with settings's top-level origin and settings's origin.
-    VERIFY(settings.top_level_origin.has_value());
-    auto key = permission_key_generation_algorithm(settings.top_level_origin.value(), settings.origin());
+    VERIFY(settings.top_level_origin().has_value());
+    auto key = permission_key_generation_algorithm(settings.top_level_origin().value(), settings.origin());
 
     // AD-HOC: Our permission state is backed by PermissionStore, so update it before returning to make the new current
     //         state observable to callers that continue synchronously.
@@ -108,14 +107,14 @@ void request_permission_with_user_prompt(Web::Permissions::PermissionName name, 
         // NB: The UI process stores the user's answer, and sends the snapshot that reflects it ahead of the answer itself.
         //     It can't key an answer for an opaque top-level origin (a file: page's), so that answer is kept here, for
         //     as long as the origin lives.
-        if (settings->top_level_origin->is_opaque() && answer != Web::Permissions::EffectiveState::Prompt)
+        if (settings->top_level_origin()->is_opaque() && answer != Web::Permissions::EffectiveState::Prompt)
             store_permission_decision(name, settings, current_state);
 
         // 8. Return current state.
         on_decided->function()(current_state);
     });
 
-    window->page().request_permission(window->associated_document().id(), Utf16String::from_utf8(Web::Permissions::to_string(name)), device_is_named == DeviceIsNamed::Yes, settle);
+    window->page().client().page_did_request_permission(window->associated_document().id(), Utf16String::from_utf8(Web::Permissions::to_string(name)), device_is_named == DeviceIsNamed::Yes, settle);
 }
 
 // https://w3c.github.io/permissions/#dfn-permission-state
@@ -143,8 +142,8 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
     }
 
     // 5. Let key be the result of generating a permission key for descriptor with settings's top-level origin and settings's origin.
-    VERIFY(settings_object.top_level_origin.has_value());
-    auto key = permission_key_generation_algorithm(settings_object.top_level_origin.value(), settings_object.origin());
+    VERIFY(settings_object.top_level_origin().has_value());
+    auto key = permission_key_generation_algorithm(settings_object.top_level_origin().value(), settings_object.origin());
 
     // 6. Let entry be the result of getting a permission store entry with descriptor and key.
     auto entry = PermissionStore::the().get_permission_store_entry(feature, key);
@@ -154,14 +153,12 @@ PermissionState permission_state(Web::Permissions::PermissionName name, Optional
         return entry.release_value().state;
 
     // 8. Return the PermissionState enum value that represents the permission state of feature, taking into account any permission state constraints for descriptor's name.
-    auto& page = settings_object.page();
-    return permission_state_from(PermissionStore::the().state_for(feature, key, page));
+    return permission_state_from(PermissionStore::the().state_for(feature, key, settings_object));
 }
 
 extern "C" {
-Permissions* web_rust_permissions_api_create_permissions();
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject*, u8 name);
-void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, GC::Cell* cell, void (*steps)(void*, u8));
+void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject*, u8 name, DeviceIsNamed, GC::Cell* cell, void (*steps)(void*, u8));
 }
 
 static_assert(to_underlying(Web::Permissions::PermissionName::Camera) == 0);
@@ -172,21 +169,17 @@ static_assert(to_underlying(PermissionState::Granted) == 0);
 static_assert(to_underlying(PermissionState::Denied) == 1);
 static_assert(to_underlying(PermissionState::Prompt) == 2);
 
-GC::Ref<Permissions> Permissions::create()
-{
-    return *web_rust_permissions_api_create_permissions();
-}
-
 u8 web_permissions_api_permission_state(HTML::EnvironmentSettingsObject* settings, u8 name)
 {
     return to_underlying(permission_state(static_cast<Web::Permissions::PermissionName>(name), *settings));
 }
 
-void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject* settings, u8 name, GC::Cell* cell, void (*steps)(void*, u8))
+void web_permissions_api_request_permission_to_use(HTML::EnvironmentSettingsObject* settings, u8 name, DeviceIsNamed device_is_named, GC::Cell* cell, void (*steps)(void*, u8))
 {
     request_permission_with_user_prompt(static_cast<Web::Permissions::PermissionName>(name), *settings, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps, PermissionState state) {
         steps(cell.ptr(), to_underlying(state));
-    }));
+    }),
+        device_is_named);
 }
 
 }

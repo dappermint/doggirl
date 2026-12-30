@@ -64,6 +64,17 @@ declare function NewTypeError(message: string): TypeError;
 declare function NewArrayWithLength(length: number): Array<any>;
 
 /**
+ * Creates a new array with the elements of the given array, which only builtins can reach and which has no holes.
+ */
+declare function CopyPackedArray(array: Array<any>): Array<any>;
+
+/**
+ * Closes the builtin iterator of the values of the given array-like after the given number of steps, and throws the
+ * given error.
+ */
+declare function CloseArrayIteratorAndThrow(arrayLike: object, steps: number, error: any): never;
+
+/**
  * Creates an AsyncFromSyncIterator object.
  */
 declare function CreateAsyncFromSyncIterator(iterator: object, nextMethod: any, done: boolean): object;
@@ -113,3 +124,15 @@ declare function ArgumentCount(): number;
  * Creates a new array like the given one with the given length, using its species constructor.
  */
 declare function ArraySpeciesCreate(originalArray: object, length: number): object;
+
+/**
+ * Validates the given value like ValidateTypedArray does and returns the length of the typed array, all that the
+ * record is good for.
+ * @throws {TypeError} If {@link value} is not a typed array or is out of bounds
+ */
+declare function ValidateTypedArray(value: any): number;
+
+/**
+ * Creates a new typed array like the given one with the given length, using its species constructor.
+ */
+declare function TypedArraySpeciesCreate(exemplar: object, length: number): object;

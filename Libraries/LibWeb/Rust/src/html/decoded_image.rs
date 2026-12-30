@@ -15,9 +15,16 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libgc_api::WeakImpl;
 use std::rc::Rc;
 
 use hashbrown::HashMap;
+
+use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::custom_properties::Utf16SliceExt;
+use crate::css::retained_fly_string::RetainedUtf16FlyString;
+use crate::dom::element::as_element;
+use crate::dom::entry_node::EntryNode;
 
 unsafe extern "C" {
     /// Tells each client among the `count` slots at `slots` that is not null that its image data changed. Rereads each
@@ -35,7 +42,7 @@ unsafe extern "C" {
 pub enum DecodedImageKind {
     /// A raster image whose frame the main thread keeps, see html::bitmap_image.
     Bitmap = 0,
-    /// A multi-frame raster image, which the compositor moves through by itself under the id of its first frame.
+    /// A multi-frame raster image, which the compositor moves through by itself, see html::animated_image.
     AnimatedBitmap = 1,
     /// An SVG image, whose document renders it at the sizes it is drawn at.
     Vector = 2,
@@ -51,38 +58,18 @@ pub struct DecodedImageDataFacts {
     /// The natural size of a raster image.
     pub natural_width: i32,
     pub natural_height: i32,
-    /// For a Bitmap, its BitmapImage; for an AnimatedBitmap, the Gfx::DecodedImageFrame that the compositor animates;
-    /// for a Vector, the SVG::SVGSVGElement at the root of its document, which the cell keeps alive.
+    /// For a Bitmap, its BitmapImage; for an AnimatedBitmap, its AnimatedImage; for a Vector, the SVG::SVGSVGElement at the root of its document, which the cell keeps alive.
     pub content: *const c_void,
-    /// For a Vector, what tells its renderings apart: it changes whenever the image draws itself differently.
-    pub vector_content_identity: Cell<u64>,
 }
 
-/// The sizing of an SVG image, from the style of its root element and its viewBox, in raw CSS pixels.
+/// The sizing of an SVG image, from the style of its root element, in raw CSS pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VectorSizing {
     pub has_width: bool,
     pub has_height: bool,
-    pub has_view_box: bool,
     pub width: i32,
     pub height: i32,
-    pub view_box_width: f64,
-    pub view_box_height: f64,
-}
-
-/// The natural size of an SVG image, in raw CSS pixels.
-/// https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct VectorNaturalSize {
-    pub has_width: bool,
-    pub has_height: bool,
-    pub has_aspect_ratio: bool,
-    pub width: i32,
-    pub height: i32,
-    pub aspect_ratio_numerator: i32,
-    pub aspect_ratio_denominator: i32,
 }
 
 /// How to paint an SVG image: the host of its document, which keeps it rendered for the key, the key in raw CSS pixels,
@@ -112,11 +99,9 @@ pub enum DocumentStateChange {
 /// What tests read of an animated image.
 #[repr(C)]
 pub struct AnimatedImageFactsForTesting {
-    /// The WeakPtr<CompositorHost> that animates the image, or null.
-    pub compositor_host: *mut c_void,
-    pub frame_id: u64,
-    pub session_id: i64,
-    pub frame_count: u32,
+    /// What the connection to the compositor takes as an encoded image.
+    pub image: *const c_void,
+    pub frame_count: usize,
     pub loop_count: u32,
     pub client_count: usize,
 }
@@ -137,14 +122,82 @@ pub const SHARED_RESOURCE_REQUEST_STATE_NEW: u8 = 0;
 /// HTML::SharedResourceRequest::State::Fetching, which C++ asserts.
 pub const SHARED_RESOURCE_REQUEST_STATE_FETCHING: u8 = 1;
 
-/// The facts of the cell of decoded image data at `cell`.
-///
-/// # Safety
-///
-/// `cell` must be a live cell of decoded image data, which stays live for `'a`.
-pub unsafe fn facts_of<'a>(cell: NonNull<c_void>) -> &'a DecodedImageDataFacts {
-    // SAFETY: Guaranteed by the caller; the facts are at that offset in the cell.
-    unsafe { &*cell.as_ptr().cast::<u8>().add(DECODED_IMAGE_DATA_FACTS_OFFSET).cast() }
+/// Live HTML::DecodedImageData. The stack keeps it alive, and so does what traces the reference. Image data belongs to
+/// the main thread, and the reference is neither Send nor Sync, so whoever has one is on the main thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct DecodedImageDataRef(NonNull<c_void>);
+
+impl DecodedImageDataRef {
+    /// # Safety
+    ///
+    /// `cell` must be the start of the cell of live decoded image data, and the call must be made on the main thread.
+    pub unsafe fn from_cell(cell: NonNull<c_void>) -> Self {
+        Self(cell)
+    }
+
+    /// The start of the cell of the live image data.
+    pub fn cell(self) -> NonNull<c_void> {
+        self.0
+    }
+
+    pub fn facts(&self) -> &DecodedImageDataFacts {
+        // SAFETY: The facts are at that offset in the live cell.
+        unsafe { self.0.cast::<u8>().add(DECODED_IMAGE_DATA_FACTS_OFFSET).cast().as_ref() }
+    }
+}
+
+/// Decoded image data that something else keeps alive, or that is gone.
+pub(crate) struct WeakDecodedImageData(WeakImpl);
+
+impl WeakDecodedImageData {
+    pub(crate) fn new(image_data: DecodedImageDataRef) -> Self {
+        // SAFETY: The image data is live, on the main thread.
+        Self(unsafe { WeakImpl::for_cell(image_data.cell()) })
+    }
+
+    pub(crate) fn get(&self) -> Option<DecodedImageDataRef> {
+        self.0.cell().map(DecodedImageDataRef)
+    }
+}
+
+/// The color scheme an SVG image drawn with `style` renders in: that of the style where it or its document opts into
+/// `light` or `dark`, and otherwise `fallback`, the preferred one.
+pub(crate) fn vector_image_color_scheme(
+    style: Option<ComputedValuesView<'_>>,
+    document_supports_light_or_dark: bool,
+    fallback: u8,
+) -> u8 {
+    let names_light_or_dark = |schemes: &[RetainedUtf16FlyString]| {
+        schemes.iter().any(|scheme| {
+            let scheme = scheme.to_utf16();
+            scheme.eq_ignore_ascii_case("light") || scheme.eq_ignore_ascii_case("dark")
+        })
+    };
+    // INTEROP: Images use the preferred scheme when neither the element nor its document opts into a supported scheme.
+    //          Controls still default to light.
+    style
+        .and_then(|style| {
+            let ui = style.inherited_ui();
+            (document_supports_light_or_dark || names_light_or_dark(ui.color_schemes.as_slice()))
+                .then_some(ui.color_scheme)
+        })
+        .unwrap_or(fallback)
+}
+
+/// The color scheme an SVG image that `element` draws other than in its box renders in, as [`vector_image_color_scheme`]
+/// answers it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_element_vector_image_color_scheme(
+    element: EntryNode<'_>,
+    document_supports_light_or_dark: bool,
+    fallback: u8,
+) -> u8 {
+    let (main_thread, element) = element.enter();
+    let style = as_element(&main_thread, element)
+        .installed_style()
+        .map(|style| style.computed_values());
+    vector_image_color_scheme(style, document_supports_light_or_dark, fallback)
 }
 
 /// The index that marks a client registered while the clients were being told of a change, which waits to join them.

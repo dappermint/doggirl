@@ -9,15 +9,15 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{ConsoleLogLevel, Gc, GcRefCell, Realm, Trace, Utf16View, Vm};
+use libjs_rust::api::{ConsoleLogLevel, Gc, GcRefCell, Realm, RecordedCell, Trace, Utf16View, Vm};
+use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::html::fragment_scrolling::process_scroll_behavior_for_the_fragment;
 
 use crate::bindings::callback::PromiseCallbackFunction;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
@@ -25,7 +25,8 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::abort_controller::AbortController;
 use crate::dom::abort_signal::AbortSignal;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 use crate::html::navigation::navigation_of_window;
 use crate::html::navigation_destination::NavigationDestination;
 use crate::html::navigation_type::NavigationType;
@@ -33,7 +34,6 @@ use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
     fn web_html_navigation_restore_scroll_position_data(window: *mut c_void);
-    fn web_html_navigation_scroll_to_the_fragment(window: *mut c_void);
     fn web_html_navigation_reset_the_focus(window: *mut c_void);
 }
 
@@ -119,12 +119,14 @@ pub(crate) struct NavigateEventFields {
     pub(crate) has_ua_visual_transition: bool,
     pub(crate) source_element: Option<CppCell>,
     pub(crate) classic_history_api_state: Option<Vec<u8>>,
+    pub(crate) paused_traversal_check_id: Option<(u64, u64)>,
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigateevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct NavigateEvent {
-    event: CppEvent,
+    event: Event,
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-global
     window: CppWindow,
@@ -140,6 +142,9 @@ pub(crate) struct NavigateEvent {
     // namespace and the local ID of an HTML::CrossProcessId.
     #[gc(untraced)]
     resume_traversal_operation_id: Cell<Option<(u64, u64)>>,
+
+    #[gc(untraced)]
+    paused_traversal_check_id: Option<(u64, u64)>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-navigateevent-navigation-precommit-handler-list
     navigation_precommit_handler_list: GcRefCell<Vec<PromiseCallbackFunction>>,
@@ -192,7 +197,7 @@ pub(crate) struct NavigateEvent {
     download_request: Option<Utf16String>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigateevent-info
-    info: Cell<StoredValue>,
+    info: RecordedCell<StoredValue>,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigateevent-hasuavisualtransition
     #[gc(untraced)]
@@ -202,26 +207,32 @@ pub(crate) struct NavigateEvent {
     source_element: Option<CppCell>,
 }
 
+inherits_event!(NavigateEvent, Event, event);
+
 impl Wrappable for NavigateEvent {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         Some(self.window.realm())
-    }
-
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
     }
 }
 
 impl NavigateEvent {
     /// A new NavigateEvent named "navigate" whose relevant global object is the Window.
     pub(crate) fn create(vm: &Vm, window: &CppWindow, r#type: &Utf16String, fields: NavigateEventFields) -> Ref<Self> {
-        let event = CppEvent::create_for_owner(window.realm(), r#type, false, fields.cancelable, false);
-        let object = allocate(vm, |_| Self {
+        let event = Event::new::<NavigateEvent>(
+            r#type,
+            &EventInit {
+                bubbles: false,
+                cancelable: fields.cancelable,
+                composed: false,
+            },
+        );
+        allocate(vm, |_| Self {
             event,
             window: window.clone(),
             interception_state: Cell::new(InterceptionState::None),
             has_started_navigate_event_intercept_commit_handler_steps: Cell::new(false),
             resume_traversal_operation_id: Cell::new(None),
+            paused_traversal_check_id: fields.paused_traversal_check_id,
             navigation_precommit_handler_list: GcRefCell::new(Vec::new()),
             navigation_handler_list: GcRefCell::new(Vec::new()),
             focus_reset_behavior: Cell::new(None),
@@ -236,12 +247,10 @@ impl NavigateEvent {
             signal: fields.signal,
             form_data: fields.form_data,
             download_request: fields.download_request,
-            info: Cell::new(fields.info),
+            info: RecordedCell::new(fields.info),
             has_ua_visual_transition: fields.has_ua_visual_transition,
             source_element: fields.source_element,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
@@ -252,13 +261,14 @@ impl NavigateEvent {
         let window =
             window_from_global_object(cx.realm().global_object()).expect("NavigateEvent is exposed only to windows");
         let parent = &event_init_dict.parent;
-        let event = CppEvent::create_for_owner(cx.realm(), &r#type, parent.bubbles, parent.cancelable, parent.composed);
+        let event = Event::new::<NavigateEvent>(&r#type, parent);
         let object = allocate(cx.vm(), |_| Self {
             event,
             window,
             interception_state: Cell::new(InterceptionState::None),
             has_started_navigate_event_intercept_commit_handler_steps: Cell::new(false),
             resume_traversal_operation_id: Cell::new(None),
+            paused_traversal_check_id: None,
             navigation_precommit_handler_list: GcRefCell::new(Vec::new()),
             navigation_handler_list: GcRefCell::new(Vec::new()),
             focus_reset_behavior: Cell::new(None),
@@ -273,16 +283,11 @@ impl NavigateEvent {
             signal: event_init_dict.signal,
             form_data: event_init_dict.form_data,
             download_request: event_init_dict.download_request,
-            info: Cell::new(event_init_dict.info.unwrap_or(StoredValue::UNDEFINED)),
+            info: RecordedCell::new(event_init_dict.info.unwrap_or(StoredValue::UNDEFINED)),
             has_ua_visual_transition: event_init_dict.has_ua_visual_transition,
             source_element: event_init_dict.source_element.map(CppInterface::cell),
         });
-        object.event.set_owner(object);
         Ok(object)
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
     }
 
     pub(crate) fn window(&self) -> &CppWindow {
@@ -340,6 +345,10 @@ impl NavigateEvent {
         self.resume_traversal_operation_id.get()
     }
 
+    pub(crate) fn paused_traversal_check_id(&self) -> Option<(u64, u64)> {
+        self.paused_traversal_check_id
+    }
+
     pub(crate) fn set_resume_traversal_operation_id(&self, id: (u64, u64)) {
         self.resume_traversal_operation_id.set(Some(id));
     }
@@ -354,10 +363,6 @@ impl NavigateEvent {
 
     pub(crate) fn destination_object(&self) -> Ref<NavigationDestination> {
         self.destination
-    }
-
-    pub(crate) fn is_user_initiated(&self) -> bool {
-        self.user_initiated
     }
 
     pub(crate) fn set_info(&self, info: StoredValue) {
@@ -435,12 +440,12 @@ impl NavigateEvent {
 
         // 2. If this's canIntercept attribute was initialized to false, then throw a "SecurityError" DOMException.
         if !self.can_intercept {
-            return Err(dom_exception("SecurityError", "NavigateEvent cannot be intercepted"));
+            return Err(Exception::dom("SecurityError", "NavigateEvent cannot be intercepted"));
         }
 
         // 3. If this's dispatch flag is unset, then throw an "InvalidStateError" DOMException.
-        if !self.event.dispatched() {
-            return Err(dom_exception(
+        if !self.event.core().dispatch() {
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "NavigationEvent is not dispatched yet",
             ));
@@ -449,14 +454,14 @@ impl NavigateEvent {
         // AD-HOC: Throw an "InvalidStateError" DOMException if this's abort controller's signal is aborted.
         //         See https://github.com/whatwg/html/pull/13321
         if self.abort_controller_signal_is_aborted() {
-            return Err(dom_exception("InvalidStateError", "NavigateEvent has been aborted"));
+            return Err(Exception::dom("InvalidStateError", "NavigateEvent has been aborted"));
         }
 
         // 4. If options["precommitHandler"] exists:
         if let Some(precommit_handler) = options.precommit_handler {
             // 1. If this's cancelable attribute is initialized to false, then throw an "InvalidStateError" DOMException.
-            if !self.event.cancelable() {
-                return Err(dom_exception(
+            if !self.event.core().cancelable() {
+                return Err(Exception::dom(
                     "InvalidStateError",
                     "Cannot use a precommit handler with a NavigateEvent that is not cancelable",
                 ));
@@ -537,7 +542,7 @@ impl NavigateEvent {
 
         // 2. If this's interception state is not "committed", then throw an "InvalidStateError" DOMException.
         if self.interception_state.get() != InterceptionState::Committed {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "Cannot scroll NavigationEvent that is not committed",
             ));
@@ -556,17 +561,17 @@ impl NavigateEvent {
         // 1. If event's relevant global object's associated Document is not fully active,
         //    then throw an "InvalidStateError" DOMException.
         if !self.window.associated_document().is_fully_active() {
-            return Err(dom_exception("InvalidStateError", "Document is not fully active"));
+            return Err(Exception::dom("InvalidStateError", "Document is not fully active"));
         }
 
         // 2. If event's isTrusted attribute was initialized to false, then throw a "SecurityError" DOMException.
-        if !self.event.is_trusted() {
-            return Err(dom_exception("SecurityError", "NavigateEvent is not trusted"));
+        if !self.event.core().is_trusted() {
+            return Err(Exception::dom("SecurityError", "NavigateEvent is not trusted"));
         }
 
         // 3. If event's canceled flag is set, then throw an "InvalidStateError" DOMException.
-        if self.event.canceled() {
-            return Err(dom_exception("InvalidStateError", "NavigateEvent already cancelled"));
+        if self.event.core().canceled() {
+            return Err(Exception::dom("InvalidStateError", "NavigateEvent already cancelled"));
         }
 
         Ok(())
@@ -590,8 +595,9 @@ impl NavigateEvent {
         }
         // 4. Otherwise:
         else {
-            // SAFETY: The Window is live.
-            unsafe { web_html_navigation_scroll_to_the_fragment(self.window.as_ptr()) };
+            // SAFETY: The bindings run on the main thread.
+            let cx = unsafe { OnMainThreadByContract::new() };
+            process_scroll_behavior_for_the_fragment(cx, self.window.associated_document().cell());
         }
     }
 
@@ -674,10 +680,6 @@ impl NavigateEvent {
         // 5. Set event's interception state to "finished".
         self.interception_state.set(InterceptionState::Finished);
     }
-}
-
-pub(crate) fn dom_exception(name: &'static str, message: &str) -> Exception {
-    Exception::Dom(name, Utf16String::from_utf8(message))
 }
 
 // NB: Each console writes its warnings to the same debug output.

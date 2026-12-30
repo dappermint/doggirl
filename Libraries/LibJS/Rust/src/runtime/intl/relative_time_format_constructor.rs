@@ -4,96 +4,51 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, ordinary_create_from_constructor_of};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::error::ErrorKind;
-use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intl::abstract_operations::{
     LocaleKey, ResolvedOptions, SpecialBehaviors, canonicalize_locale_list, filter_locales, resolve_options,
 };
 use crate::runtime::intl::relative_time_format::RelativeTimeFormat;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::realm::Realm;
 use crate::unicode::relative_time_format as unicode_relative_time_format;
 use crate::utf16::Utf16View;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct RelativeTimeFormatConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    RelativeTimeFormatConstructor,
-    initialize: RelativeTimeFormatConstructor::initialize,
-    call: RelativeTimeFormatConstructor::call,
-    construct: RelativeTimeFormatConstructor::construct
-);
+define_constructor!(RelativeTimeFormatConstructor, RelativeTimeFormat, requires_new: "Intl.RelativeTimeFormat");
 
 impl RelativeTimeFormatConstructor {
     // 18.1 The Intl.RelativeTimeFormat Constructor, https://tc39.es/ecma402/#sec-intl-relativetimeformat-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<RelativeTimeFormatConstructor> {
-        realm.create_object(vm, |_| RelativeTimeFormatConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.RelativeTimeFormat.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 18.2.1 Intl.RelativeTimeFormat.prototype, https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().intl_relative_time_format_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_relative_time_format_prototype(vm));
+        object.define_function_length(vm, 0);
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.supportedLocalesOf,
-            raw_native!(RelativeTimeFormatConstructor::supported_locales_of),
-            1,
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
-            None,
+            &[(
+                &NAMES.supportedLocalesOf,
+                raw_native!(RelativeTimeFormatConstructor::supported_locales_of),
+                1,
+            )],
         );
-    }
-
-    // 18.1.1 Intl.RelativeTimeFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Intl.RelativeTimeFormat"],
-        )
     }
 
     // 18.1.1 Intl.RelativeTimeFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-Intl.RelativeTimeFormat
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let realm = vm.current_realm().expect("a constructor runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         let locales_value = vm.argument(0);
         let options_value = vm.argument(1);

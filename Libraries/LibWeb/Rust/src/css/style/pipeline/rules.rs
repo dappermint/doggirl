@@ -23,7 +23,7 @@ use super::super::index::{dispatch_bloom_bit, dispatch_key_kind_bit};
 use super::super::selector_analysis::{EntryFacts, collect_tested_names, state_dispatch_key, subject_dispatch_keys};
 use super::super::weak_pool::WeakPool;
 use super::super::*;
-use super::bloom::AncestorHashes;
+use super::bloom::{AncestorHashes, SiblingKey};
 use super::extent_map::{Extent, ExtentMap, FrozenExtentMap, KeyHash, PagedExtentMap};
 use super::invalidation::{MAX_SEGMENT_PARTS, Trigger, name_key_of};
 use super::rule_changes::{Regrouped, RuleIndexChanges, StayedEntry};
@@ -458,9 +458,9 @@ pub(super) struct BucketEntry {
     entry: u32,
     /// The entry's selector, in the space of the buckets' part.
     selector: SelectorRef,
-    /// The key every earlier sibling of a subject right of `~` carries one of, where
-    /// [`Self::HAS_SIBLING_KEY`] says the entry has one.
-    sibling_key: u32,
+    /// The packed sibling requirement where [`Self::HAS_SIBLING_KEY`] says the entry has one.
+    /// A type selector alone never needs a sibling key, so can keep its namespace here.
+    sibling_key_or_namespace: u32,
     /// The Bloom bits an element has to carry to match the subject compound.
     subject_bloom: u64,
 }
@@ -474,7 +474,7 @@ impl BucketEntry {
     const SCOPED: u32 = 1 << 30;
     /// The bucket's key alone proves the selector: an element reaching the entry by its key matches.
     const COVERED: u32 = 1 << 29;
-    /// The entry has a [`Self::sibling_key`].
+    /// The entry has a sibling key.
     const HAS_SIBLING_KEY: u32 = 1 << 28;
     /// The bucket's key alone proves the subject compound of the selector, which an element reaching
     /// the entry by its key is matched left of, as it is the only thing the compound tests.
@@ -482,7 +482,7 @@ impl BucketEntry {
     /// [`Self::SUBJECT_COVERED`], where the element's tag is its own ASCII-lowercase form.
     const SUBJECT_COVERED_FOR_A_LOWERCASE_TAG: u32 = 1 << 25;
     /// The bucket's key proves the selector for an element whose tag is its own ASCII-lowercase
-    /// form: the selector is a type selector alone, written in ASCII lowercase.
+    /// form in the required namespace. The selector is a type selector alone, written in ASCII lowercase.
     const COVERED_FOR_A_LOWERCASE_TAG: u32 = 1 << 27;
     const FLAGS: u32 = Self::IN_OTHER_BUCKETS
         | Self::SCOPED
@@ -495,34 +495,41 @@ impl BucketEntry {
     /// The slot of the entry `entry` of `selector`, inside `@scope` where `scoped`.
     fn new(selector: crate::css::selector::Selector<'_>, entry: u32, selector_ref: SelectorRef, scoped: bool) -> Self {
         assert!(entry & Self::FLAGS == 0, "rule entry space exhausted");
-        let sibling_key = super::bloom::earlier_sibling_key(selector);
         let mut flags = 0;
         if scoped {
             flags |= Self::SCOPED;
         }
+        let mut namespace = StyleAtomID::NONE;
         match is_covered_by_its_key(selector) {
             _ if scoped => {}
             Covered::No => {}
             Covered::Always => flags |= Self::COVERED,
-            Covered::ForALowercaseTag => flags |= Self::COVERED_FOR_A_LOWERCASE_TAG,
+            Covered::ForALowercaseTag(required) => {
+                flags |= Self::COVERED_FOR_A_LOWERCASE_TAG;
+                namespace = required;
+            }
         }
         match subject_is_covered_by_its_key(selector) {
             _ if scoped => {}
-            Covered::No => {}
             Covered::Always => flags |= Self::SUBJECT_COVERED,
-            Covered::ForALowercaseTag => flags |= Self::SUBJECT_COVERED_FOR_A_LOWERCASE_TAG,
-        }
-        if sibling_key.is_some() {
-            flags |= Self::HAS_SIBLING_KEY;
+            Covered::ForALowercaseTag(required) if required.is_none() => {
+                flags |= Self::SUBJECT_COVERED_FOR_A_LOWERCASE_TAG;
+            }
+            _ => {}
         }
         // A transparent pseudo-element's originating element carries the keys we dispatch on.
-        // Use the same compound for its own required keys and those of its ancestors.
+        // Use the same compound for its own required keys and those of its ancestors and siblings.
         let subject = super::super::selector_analysis::subject_compound(selector);
+        let sibling_key = SiblingKey::required_left_of(subject);
+        if sibling_key.is_some() {
+            debug_assert!(namespace.is_none());
+            flags |= Self::HAS_SIBLING_KEY;
+        }
         Self {
             ancestor_hashes: AncestorHashes::required_left_of(subject),
             entry: entry | flags,
             selector: selector_ref,
-            sibling_key: sibling_key.unwrap_or(0),
+            sibling_key_or_namespace: sibling_key.map_or(namespace.0, SiblingKey::packed),
             subject_bloom: subject.required_dispatch_bloom()
                 | super::super::component_matching::subject_namespace(selector).map_or(0, super::bloom::namespace_bit),
         }
@@ -533,6 +540,9 @@ impl BucketEntry {
 ///
 /// A slot is one word for an entry its key proves, its number and flags, which no element reaching
 /// it is rejected from. Any other is [`BUCKET_SLOT_WORDS`] words at fixed places, so a scan rejecting
+/// candidates reads what it rejects on with nothing to decode.
+///
+/// NB: The buckets of a sheet segment never change once it is built, and take the smaller shape.
 #[derive(Clone)]
 enum BucketsStorage {
     Growing(ExtentMap<DispatchKey, u32>),
@@ -545,9 +555,6 @@ impl Default for BucketsStorage {
     }
 }
 
-/// candidates reads what it rejects on with nothing to decode.
-///
-/// NB: The buckets of a sheet segment never change once it is built, and take the smaller shape.
 #[derive(Clone, Default)]
 pub(super) struct Buckets {
     storage: BucketsStorage,
@@ -689,7 +696,7 @@ impl Buckets {
             first_hash,
             second_hash,
             third_hash,
-            slot.sibling_key,
+            slot.sibling_key_or_namespace,
         ] {
             words.push(key, word);
         }
@@ -729,7 +736,7 @@ const BUCKET_SLOT_SELECTOR: usize = 1;
 const BUCKET_SLOT_BLOOM_LOW: usize = 2;
 const BUCKET_SLOT_BLOOM_HIGH: usize = 3;
 const BUCKET_SLOT_HASHES: usize = 4;
-const BUCKET_SLOT_SIBLING_KEY: usize = 7;
+const BUCKET_SLOT_SIBLING_KEY_OR_NAMESPACE: usize = 7;
 
 /// The slots of one bucket, as [`Buckets`] holds them.
 #[derive(Clone)]
@@ -808,12 +815,16 @@ impl BucketSlot<'_> {
         self.entry & BucketEntry::SCOPED != 0
     }
 
-    /// Whether the bucket's key proves the selector for an element reaching the entry by it, whose
-    /// tag is its own ASCII-lowercase form where `tag_is_lowercase`.
+    /// Whether reaching this bucket proves a match. Pass None when the element also
+    /// dispatches on a folded tag or when only the bucket is known.
     #[inline(always)]
-    pub(super) fn covered(&self, tag_is_lowercase: bool) -> bool {
+    pub(super) fn covered(&self, lowercase_tag_namespace: Option<StyleAtomID>) -> bool {
         self.entry & BucketEntry::COVERED != 0
-            || (tag_is_lowercase && self.entry & BucketEntry::COVERED_FOR_A_LOWERCASE_TAG != 0)
+            || (self.entry & BucketEntry::COVERED_FOR_A_LOWERCASE_TAG != 0
+                && lowercase_tag_namespace.is_some_and(|namespace| {
+                    let required = StyleAtomID(self.words[BUCKET_SLOT_SIBLING_KEY_OR_NAMESPACE]);
+                    required.is_none() || required == namespace
+                }))
     }
 
     /// Whether the bucket's key proves the subject compound for an element reaching the entry by it,
@@ -824,10 +835,11 @@ impl BucketSlot<'_> {
             || (tag_is_lowercase && self.entry & BucketEntry::SUBJECT_COVERED_FOR_A_LOWERCASE_TAG != 0)
     }
 
-    /// The key an earlier sibling of a matching subject carries, where the entry has one.
+    /// The sibling requirement of this entry, if any.
     #[inline(always)]
-    pub(super) fn sibling_key(&self) -> Option<u32> {
-        (self.entry & BucketEntry::HAS_SIBLING_KEY != 0).then_some(self.words[BUCKET_SLOT_SIBLING_KEY])
+    pub(super) fn sibling_key(&self) -> Option<SiblingKey> {
+        (self.entry & BucketEntry::HAS_SIBLING_KEY != 0)
+            .then(|| SiblingKey::from_packed(self.words[BUCKET_SLOT_SIBLING_KEY_OR_NAMESPACE]))
     }
 
     /// The entry as [`Buckets`] takes it.
@@ -836,7 +848,7 @@ impl BucketSlot<'_> {
             ancestor_hashes: self.ancestor_hashes(),
             entry: self.entry,
             selector: self.selector(),
-            sibling_key: self.words[BUCKET_SLOT_SIBLING_KEY],
+            sibling_key_or_namespace: self.words[BUCKET_SLOT_SIBLING_KEY_OR_NAMESPACE],
             subject_bloom: self.subject_bloom(),
         }
     }
@@ -848,14 +860,16 @@ enum Covered {
     Always,
     /// Where the element's tag is its own ASCII-lowercase form: the bucket of a type selector is
     /// reached by an element's tag and by its folding.
-    ForALowercaseTag,
+    /// A nonzero atom requires that namespace. Keep testing selectors for nodes in no
+    /// namespace in the matcher, as zero stands for any namespace here.
+    ForALowercaseTag(StyleAtomID),
 }
 
 /// Whether an element reaching `selector`'s entry by the key of its bucket matches it: the selector
 /// is one simple selector alone, which the bucket is the key of, or styles a pseudo-element of the
 /// element it describes and nothing more, and is of a sheet declaring no default namespace, which
 /// would constrain the type it implies. That simple selector is an id or a class written in ASCII
-/// lowercase, `*` or a type selector in any namespace, `:root`, or a state.
+/// lowercase, `*`, a type selector, `:root`, or a state.
 fn is_covered_by_its_key(selector: crate::css::selector::Selector<'_>) -> Covered {
     use crate::css::selector::Combinator;
     if selector.names_the_scope() || selector.namespaces().default.is_some() {
@@ -919,8 +933,12 @@ fn compound_is_covered_by_its_key(subject: crate::css::selector::Selector<'_>) -
     match simple {
         SimpleSelector::Id(name) | SimpleSelector::Class(name) if name.is_ascii_lowercase => Covered::Always,
         SimpleSelector::Universal(name) if any_namespace(name.namespace_type) => Covered::Always,
-        SimpleSelector::TagName(name) if name.name_is_ascii_lowercase && any_namespace(name.namespace_type) => {
-            Covered::ForALowercaseTag
+        SimpleSelector::TagName(name) if name.name_is_ascii_lowercase => {
+            match subject.namespaces().test_for(name.namespace_type, Some(name.namespace)) {
+                Ok(None) => Covered::ForALowercaseTag(StyleAtomID::NONE),
+                Ok(Some(namespace)) if !namespace.is_none() => Covered::ForALowercaseTag(namespace),
+                _ => Covered::No,
+            }
         }
         SimpleSelector::PseudoClass(pseudo_class)
             if pseudo_class.pseudo_class == PseudoClassType::Root
@@ -1312,7 +1330,7 @@ impl IndexEntries {
 
     fn own_mut(&mut self, id: u32) -> &mut IndexedEntry {
         debug_assert!(self.segment_holding(id).is_none(), "a bound segment holds its entries");
-        self.own.get_mut((id - self.first) as usize)
+        &mut self.own[(id - self.first) as usize]
     }
 }
 
@@ -1352,7 +1370,7 @@ impl UserAgentIndex {
                     index.bucket(id);
                 }
                 for number in first..index.entries.own.len() {
-                    index.entries.own.get_mut(number).rule = EntryRule::user_agent(rule);
+                    index.entries.own[number].rule = EntryRule::user_agent(rule);
                 }
             }
         }
@@ -1544,7 +1562,7 @@ impl SheetSegment {
             .get(&key)
             .into_iter()
             .flatten()
-            .filter(|slot| slot.covered(false))
+            .filter(|slot| slot.covered(None))
             .map(|slot| slot.entry())
     }
 
@@ -1735,8 +1753,8 @@ pub(in crate::css::style) struct ProcessRuleIndexes {
     sheet_rule_orders: std::sync::Mutex<WeakPool<crate::css::style::order::OrderMaintenance>>,
     /// The pages of the documents' rule records, rule versions and native rule targets, which
     /// documents holding their rules alike share.
-    pub(super) rule_record_pages: super::rule_store::RuleRecordPages,
-    pub(super) rule_version_pages: super::rule_store::RuleVersionPages,
+    pub(super) rule_record_pages: PagePool<super::rule_store::Rule>,
+    pub(super) rule_version_pages: PagePool<RuleVersion>,
     pub(super) target_pages: super::rule_store::TargetPages,
 }
 
@@ -1859,10 +1877,11 @@ fn indexed_selectors(program: &RuleStore, rule: RuleID) -> Option<crate::css::se
     program.rule_selectors(rule)
 }
 
-/// Whether the rules of `sheet` decide through the user agent index: those of a user agent sheet of
-/// the document.
+/// Whether the rules of `sheet` decide through the user agent index: those of a sheet of the process's
+/// user agent rules. A sheet of the user agent origin that is the document's own, as its dynamic view
+/// transition sheet is, decides through the document's index.
 fn is_user_agent_sheet(program: &RuleStore, sheet: SheetID) -> bool {
-    program.sheet_origin(sheet) == CascadeOrigin::UserAgent
+    program.stands_for_user_agent_sheet(sheet)
 }
 
 /// What a rule index indexed, by the identities of the rules and sheets in the rule store, which a
@@ -2236,9 +2255,9 @@ impl RuleIndex {
                 self.indexed.sheets.remove(&sheet);
             }
             self.entries.placements_of_sheet.remove(&(sheet, group));
-            for rule in program.all_rules_in_sheet(sheet) {
-                self.kill_rule(rule, Some(group), died);
-            }
+            let mut rules = program.all_rules_in_sheet(sheet);
+            rules.sort_unstable();
+            self.kill_rules(&rules, Some(group), died);
         }
         Some(group)
     }
@@ -2457,6 +2476,10 @@ impl RuleIndex {
         self.selector_of_entry(entry).targets_custom_highlight(name)
     }
 
+    pub(super) fn entry_styles_view_transition(&self, entry: u32, name: StyleAtomID, classes: &[StyleAtomID]) -> bool {
+        self.selector_of_entry(entry).targets_view_transition(name, classes)
+    }
+
     /// The arena holding the selector of entry `entry`.
     pub(super) fn arena_of_entry(&self, entry: u32) -> &crate::css::selector::SelectorListRef {
         let space = self.space_of_entry(entry);
@@ -2636,6 +2659,12 @@ impl RuleIndex {
     ) {
         let placement = self.placement(program, sheet, group);
         let groups = self.indexed.sheets.entry(sheet).or_default();
+        // NB: The conditions of the rules of a sheet that decided nowhere may have moved without the index hearing of it.
+        if groups.is_empty() {
+            for rule in program.all_rules_in_sheet(sheet) {
+                self.indexed.gate_of_rule.remove(&rule);
+            }
+        }
         debug_assert!(groups.iter().all(|&(indexed, _)| indexed != group));
         groups.push((group, placement.sheet_rank));
         self.indexed
@@ -2948,21 +2977,28 @@ impl RuleIndex {
         }
     }
 
-    /// Kill the live entries of `rule`, or those deciding in `group` where it is some, noting the
-    /// number of each in `died`.
-    fn kill_rule(&mut self, rule: RuleID, group: Option<ScopeGroupID>, died: &mut Vec<u32>) {
+    /// Kill the live entries of `rules`, which are sorted, or those deciding in `group` where it is
+    /// some, noting the number of each in `died`.
+    fn kill_rules(&mut self, rules: &[RuleID], group: Option<ScopeGroupID>, died: &mut Vec<u32>) {
+        debug_assert!(rules.is_sorted());
+        if rules.is_empty() {
+            return;
+        }
         // https://drafts.csswg.org/css-conditional-3/#conditional-group-rules
         // NB: A rule of a sheet the process keeps in a segment leaves this document alone, so its
         //     entries stay in the segment's shared buckets and invalidation map, marked dead here.
+        // OPTIMIZATION: A segment does not list the entries of each rule. Go through its entries once for all rules,
+        //               as a media query can turn many of them on or off.
         for bound in &mut self.entries.segments {
             if !group.is_none_or(|group| bound.group == group) {
                 continue;
             }
-            let Some(offset) = rule.0.checked_sub(bound.first_rule.0) else {
-                continue;
-            };
-            let dying: SmallVec<[u32; 4]> = (bound.first..bound.first + bound.segment.len())
-                .filter(|&id| bound.segment.entries[(id - bound.first) as usize].rule == offset && !bound.is_dead(id))
+            let dying: SmallVec<[u32; 4]> = (bound.first..)
+                .zip(&bound.segment.entries)
+                .filter(|&(id, entry)| {
+                    rules.binary_search(&RuleID(bound.first_rule.0 + entry.rule)).is_ok() && !bound.is_dead(id)
+                })
+                .map(|(id, _)| id)
                 .collect();
             for id in dying {
                 bound.note_dead(id);
@@ -2970,21 +3006,23 @@ impl RuleIndex {
                 died.push(id);
             }
         }
-        let mut dying: SmallVec<[u32; 4]> = SmallVec::new();
-        let entries = &self.entries;
-        let left = self.indexed.entries_of_rule.retain(rule.0 as usize, |&id| {
-            let dies = group.is_none_or(|group| entries.placement(id as usize).group == group);
-            if dies {
-                dying.push(id);
+        for &rule in rules {
+            let mut dying: SmallVec<[u32; 4]> = SmallVec::new();
+            let entries = &self.entries;
+            let left = self.indexed.entries_of_rule.retain(rule.0 as usize, |&id| {
+                let dies = group.is_none_or(|group| entries.placement(id as usize).group == group);
+                if dies {
+                    dying.push(id);
+                }
+                !dies
+            });
+            if left == 0 {
+                self.indexed.entries_of_rule.remove(rule.0 as usize);
             }
-            !dies
-        });
-        if left == 0 {
-            self.indexed.entries_of_rule.remove(rule.0 as usize);
-        }
-        for id in dying {
-            self.kill(id);
-            died.push(id);
+            for id in dying {
+                self.kill(id);
+                died.push(id);
+            }
         }
     }
 
@@ -3079,8 +3117,13 @@ impl RuleIndex {
             if changes.sheets.contains(sheet) || !self.indexed.sheets.contains_key(sheet) {
                 return false;
             }
-            let live = program.rules_in_sheet(*sheet);
-            !live.is_empty() && live.iter().all(|rule| rules.binary_search(rule).is_ok())
+            // NB: A rule that moved brought the rules inside it, so the outermost ones tell for all.
+            let mut live = program
+                .all_top_level_rules_in_sheet(*sheet)
+                .iter()
+                .filter(|&&rule| program.rule_is_live(rule))
+                .peekable();
+            live.peek().is_some() && live.all(|rule| rules.binary_search(rule).is_ok())
         });
         let mut let_go: Vec<BoundSegment> = Vec::new();
         for &sheet in &replaced {
@@ -3090,8 +3133,8 @@ impl RuleIndex {
                 let_go.extend(self.drop_segments(Some(sheet), group, &mut died));
             }
         }
+        self.kill_rules(&rules, None, &mut died);
         for &rule in &rules {
-            self.kill_rule(rule, None, &mut died);
             self.indexed.gate_of_rule.remove(&rule);
         }
 
@@ -3198,10 +3241,10 @@ impl RuleIndex {
                     // NB: Where it decides next it stands where it stands then.
                     self.entries.placements_of_sheet.remove(&(sheet, group));
                 }
-                for rule in program.all_rules_in_sheet(sheet) {
-                    for &group in &leaving {
-                        self.kill_rule(rule, Some(group), &mut died);
-                    }
+                let mut rules_in_sheet = program.all_rules_in_sheet(sheet);
+                rules_in_sheet.sort_unstable();
+                for &group in &leaving {
+                    self.kill_rules(&rules_in_sheet, Some(group), &mut died);
                 }
             }
             let kept: SmallVec<[(ScopeGroupID, u64); 1]> = indexed
@@ -3878,7 +3921,7 @@ mod tests {
         // and buckets nothing itself.
         let rule = first_program.rules_in_sheet(sheet).into_iter().next().unwrap();
         let mut died = Vec::new();
-        first.kill_rule(rule, None, &mut died);
+        first.kill_rules(&[rule], None, &mut died);
         assert!(!died.is_empty());
         assert_eq!(first.entries.segments.len(), 1);
         assert_eq!(count(&first.document.own), 0);

@@ -13,8 +13,8 @@ use core::cell::Cell;
 
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType,
-    FunctionObject, Gc, GcRefCell, MarkedVec, Must, Throw, Trace, TypedArrayBase, Value, Vm, clone_array_buffer,
-    construct,
+    FunctionObject, Gc, GcRefCell, MarkedVec, Must, RecordedCell, Throw, Trace, TypedArrayBase, Value, Vm,
+    clone_array_buffer, construct,
 };
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
@@ -35,6 +35,7 @@ use crate::streams::readable_stream::{
     readable_stream_get_num_read_requests, readable_stream_has_byob_reader, readable_stream_has_default_reader,
 };
 use crate::streams::readable_stream_byob_request::ReadableStreamBYOBRequest;
+use crate::streams::readable_stream_default_reader::readable_stream_default_reader_read;
 use crate::streams::underlying_source::{ReadableStreamController, UnderlyingSource};
 
 // https://streams.spec.whatwg.org/#pull-into-descriptor-reader-type
@@ -50,7 +51,7 @@ pub(crate) enum ReaderType {
 #[derive(Trace)]
 pub(crate) struct PullIntoDescriptor {
     // https://streams.spec.whatwg.org/#pull-into-descriptor-buffer
-    pub(crate) buffer: Cell<Gc<ArrayBuffer>>,
+    pub(crate) buffer: RecordedCell<Gc<ArrayBuffer>>,
     // https://streams.spec.whatwg.org/#pull-into-descriptor-buffer-byte-length
     #[gc(untraced)]
     pub(crate) buffer_byte_length: Cell<u64>,
@@ -104,7 +105,7 @@ pub(crate) struct ReadableByteStreamController {
     #[gc(untraced)]
     auto_allocate_chunk_size: Cell<Option<u64>>,
     // https://streams.spec.whatwg.org/#readablebytestreamcontroller-byobrequest
-    byob_request: Cell<Option<Ref<ReadableStreamBYOBRequest>>>,
+    byob_request: RecordedCell<Option<Ref<ReadableStreamBYOBRequest>>>,
     // https://streams.spec.whatwg.org/#readablebytestreamcontroller-cancelalgorithm
     cancel_algorithm: GcRefCell<Option<CancelAlgorithm>>,
     // https://streams.spec.whatwg.org/#readablebytestreamcontroller-closerequested
@@ -128,7 +129,7 @@ pub(crate) struct ReadableByteStreamController {
     #[gc(untraced)]
     strategy_hwm: Cell<f64>,
     // https://streams.spec.whatwg.org/#readablebytestreamcontroller-stream
-    stream: Cell<Option<Ref<ReadableStream>>>,
+    stream: RecordedCell<Option<Ref<ReadableStream>>>,
 }
 
 impl Wrappable for ReadableByteStreamController {}
@@ -137,7 +138,7 @@ impl ReadableByteStreamController {
     pub(crate) fn new(_: &DeferGc<'_>) -> Self {
         Self {
             auto_allocate_chunk_size: Cell::new(None),
-            byob_request: Cell::new(None),
+            byob_request: RecordedCell::new(None),
             cancel_algorithm: GcRefCell::new(None),
             close_requested: Cell::new(false),
             pull_again: Cell::new(false),
@@ -148,7 +149,7 @@ impl ReadableByteStreamController {
             queue_total_size: Cell::new(0.0),
             started: Cell::new(false),
             strategy_hwm: Cell::new(0.0),
-            stream: Cell::new(None),
+            stream: RecordedCell::new(None),
         }
     }
 
@@ -280,7 +281,12 @@ impl ReadableByteStreamController {
     }
 
     // https://streams.spec.whatwg.org/#rbs-controller-private-pull
-    pub(crate) fn pull_steps(this: Ref<Self>, cx: &BrandedCallContext<'_>, read_request: ReadRequest) {
+    #[must_use]
+    pub(crate) fn pull_steps(
+        this: Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        read_request: ReadRequest,
+    ) -> Option<ReadRequest> {
         let vm = cx.vm();
 
         // 1. Let stream be this.[[stream]].
@@ -295,10 +301,8 @@ impl ReadableByteStreamController {
             assert!(readable_stream_get_num_read_requests(stream) == 0);
 
             // 2. Perform ! ReadableByteStreamControllerFillReadRequestFromQueue(this, readRequest).
-            readable_byte_stream_controller_fill_read_request_from_queue(cx, this, read_request);
-
             // 3. Return.
-            return;
+            return readable_byte_stream_controller_fill_read_request_from_queue(cx, this, read_request);
         }
 
         // 4. Let autoAllocateChunkSize be this.[[autoAllocateChunkSize]].
@@ -317,7 +321,7 @@ impl ReadableByteStreamController {
                     read_request.error_steps(vm, throw.value());
 
                     // 2. Return.
-                    return;
+                    return None;
                 }
             };
 
@@ -333,7 +337,7 @@ impl ReadableByteStreamController {
             //    view constructor         %Uint8Array%
             //    reader type              "default"
             let pull_into_descriptor = PULL_INTO_DESCRIPTOR_CLASS.allocate(vm, |_| PullIntoDescriptor {
-                buffer: Cell::new(buffer),
+                buffer: RecordedCell::new(buffer),
                 buffer_byte_length: Cell::new(auto_allocate_chunk_size),
                 byte_offset: Cell::new(0),
                 byte_length: Cell::new(auto_allocate_chunk_size),
@@ -353,6 +357,7 @@ impl ReadableByteStreamController {
 
         // 7. Perform ! ReadableByteStreamControllerCallPullIfNeeded(this).
         readable_byte_stream_controller_call_pull_if_needed(cx, this);
+        None
     }
 
     // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontroller-releasesteps
@@ -1068,11 +1073,12 @@ pub(crate) fn readable_byte_stream_controller_fill_pull_into_descriptor_from_que
 }
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerfillreadrequestfromqueue
+#[must_use]
 pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
     cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     read_request: ReadRequest,
-) {
+) -> Option<ReadRequest> {
     let vm = cx.vm();
 
     // 1. Assert: controller.[[queueTotalSize]] > 0.
@@ -1108,7 +1114,7 @@ pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
     .must();
 
     // 7. Perform readRequest’s chunk steps, given view.
-    read_request.chunk_steps(vm, Value::from_object(view));
+    read_request.chunk_steps(vm, Value::from_object(view))
 }
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollergetbyobrequest
@@ -1280,7 +1286,11 @@ pub(crate) fn readable_byte_stream_controller_process_read_requests_using_queue(
             .expect("the list of read requests is not empty");
 
         // 4. Perform ! ReadableByteStreamControllerFillReadRequestFromQueue(controller, readRequest).
-        readable_byte_stream_controller_fill_read_request_from_queue(cx, controller, read_request);
+        if let Some(next_request) =
+            readable_byte_stream_controller_fill_read_request_from_queue(cx, controller, read_request)
+        {
+            readable_stream_default_reader_read(cx.vm(), reader, next_request);
+        }
     }
 }
 
@@ -1358,7 +1368,7 @@ pub(crate) fn readable_byte_stream_controller_pull_into(
     //     view constructor         ctor
     //     reader type              "byob"
     let pull_into_descriptor = PULL_INTO_DESCRIPTOR_CLASS.allocate(vm, |_| PullIntoDescriptor {
-        buffer: Cell::new(buffer),
+        buffer: RecordedCell::new(buffer),
         buffer_byte_length: Cell::new(buffer.byte_length() as u64),
         byte_offset: Cell::new(byte_offset),
         byte_length: Cell::new(byte_length),

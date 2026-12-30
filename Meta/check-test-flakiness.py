@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
+import itertools
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import threading
 import time
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -20,9 +23,19 @@ from typing import Optional
 
 TEST_ROOT_RELATIVE = Path("Tests")
 WEB_TEST_ROOT_RELATIVE = TEST_ROOT_RELATIVE / "LibWeb"
+# CI uploads the test-dumps directory of test-web as an artifact.
+FAILED_RUNS_RELATIVE = WEB_TEST_ROOT_RELATIVE / "test-web" / "test-dumps" / "flakiness-failures"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 HARNESS_STATUS_POLL_INTERVAL_SECONDS = 0.1
+MAXIMUM_REPORTED_DIFFS = 5
+MAXIMUM_REPORTED_DIFF_LINES = 10
+MAXIMUM_REPORTED_LINE_LENGTH = 200
+UNREADABLE_RESULTS = "No results.js that can be read"
+MEMORY_POLL_INTERVAL_SECONDS = 0.25
 PROCESS_TERMINATION_TIMEOUT_SECONDS = 5
 SUITE_LIST_TIMEOUT_SECONDS = 60
+# The rest leaves room for runs that use more memory than the ones measured.
+SUITE_MEMORY_SHARE = 0.75
 WEB_DRY_RUN_TIMEOUT_SECONDS = 300
 
 
@@ -40,6 +53,7 @@ class LevelResult:
 class CandidateReport:
     name: str
     levels: list = field(default_factory=list)
+    lowered: bool = False
 
     def status(self):
         if any(level.error for level in self.levels):
@@ -181,8 +195,15 @@ def parse_dry_run_output(output):
 
 
 def dry_run_web_tests(args, test_root, results_dir, deadline):
+    tests = list_web_tests(args, test_root, results_dir, deadline)
+    extensions = results_dir.with_name(results_dir.name + "-extensions")
+    return tests | list_web_tests(args, test_root, extensions, deadline, "--run-extension-tests")
+
+
+def list_web_tests(args, test_root, results_dir, deadline, *options):
     command = [
         str(args.test_web_binary),
+        *options,
         "--dry-run",
         "--test-path",
         str(test_root),
@@ -310,7 +331,7 @@ def discover_requested_web_tests(args, requested_paths, scratch_dir, deadline):
 
 def load_results(results_js_path):
     try:
-        text = results_js_path.read_text()
+        text = results_js_path.read_text(encoding="utf-8")
         # FIXME: Having a results json file would be preferable to this approach.
         text = re.sub(r"^\s*const\s+RESULTS_DATA\s*=\s*", "", text).strip().rstrip(";").strip()
         results = json.loads(text)
@@ -326,7 +347,7 @@ def load_results(results_js_path):
 
 def harness_status_count(harness_status_path, name):
     try:
-        status = harness_status_path.read_text(errors="replace")
+        status = harness_status_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -336,7 +357,7 @@ def harness_status_count(harness_status_path, name):
 
 def harness_status_completed_runs(harness_status_path, repeat):
     try:
-        status = harness_status_path.read_text(errors="replace")
+        status = harness_status_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -354,6 +375,50 @@ def harness_status_has_timeout(harness_status_path):
     return (harness_status_count(harness_status_path, "timeout") or 0) > 0
 
 
+def read_harness_status(harness_status_path):
+    try:
+        return harness_status_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def first_differing_lines(diff_path):
+    differing_lines = []
+    try:
+        with diff_path.open(encoding="utf-8", errors="replace") as diff:
+            # The first two lines name the files.
+            for line in itertools.islice(diff, 2, None):
+                if line.startswith(("-", "+")):
+                    differing_lines.append(line.rstrip("\n")[:MAXIMUM_REPORTED_LINE_LENGTH])
+                    if len(differing_lines) == MAXIMUM_REPORTED_DIFF_LINES:
+                        break
+    except OSError:
+        pass
+    return tuple(differing_lines)
+
+
+# Returns lines that say how each run failed, with the runs that failed alike taken together.
+def describe_failed_runs(results_dir, failed_entries):
+    runs_by_failure = {}
+    for entry in failed_entries:
+        name = entry.get("name", "")
+        result = str(entry.get("result"))
+        if "pixelErrors" in entry:
+            result += f" with {entry['pixelErrors']} wrong pixels, off by up to {entry.get('maxChannelDiff')}"
+        run = re.match(r"run-(\d+)/", name)
+        failure = (result, first_differing_lines(results_dir / f"{name}.diff.txt"))
+        runs_by_failure.setdefault(failure, []).append(int(run.group(1)) if run else 1)
+
+    description = []
+    reported_diffs = 0
+    for (result, differing_lines), runs in sorted(runs_by_failure.items(), key=lambda item: min(item[1])):
+        description.append(f"{result} in run {', '.join(map(str, sorted(runs)))}")
+        if differing_lines and reported_diffs < MAXIMUM_REPORTED_DIFFS:
+            description += [f"  {line}" for line in differing_lines]
+            reported_diffs += 1
+    return description
+
+
 @dataclass
 class WebTest:
     name: str
@@ -363,6 +428,43 @@ class WebTest:
     @property
     def repeat(self):
         return self.args.repeat
+
+    def keep_results(self, level, results_dir, description, stdout, stderr):
+        directory_name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.name)[:150]
+        digest = hashlib.sha256(self.name.encode()).hexdigest()[:8]
+        kept_dir = self.args.build_dir / FAILED_RUNS_RELATIVE / f"{directory_name}-{digest}-j{level}"
+        try:
+            shutil.rmtree(kept_dir, ignore_errors=True)
+            kept_dir.mkdir(parents=True)
+            (kept_dir / "test-web.stdout.txt").write_text(stdout or "", encoding="utf-8")
+            (kept_dir / "test-web.stderr.txt").write_text(stderr or "", encoding="utf-8")
+            if results_dir.exists():
+                shutil.copytree(results_dir, kept_dir, dirs_exist_ok=True)
+        except OSError as error:
+            log(f"  {self.name} at -j{level}: results could not be kept: {error}")
+        else:
+            log(f"  {self.name} at -j{level}: results kept in {kept_dir}")
+        for line in description:
+            log(f"    {line}")
+
+    def keep_interrupted_run(self, level, results_dir, reason, stdout, stderr):
+        results = load_results(results_dir / "results.js")
+        description = [reason, *(read_harness_status(results_dir / "harness-status.txt") or "").splitlines()]
+        if results is None:
+            description.append(UNREADABLE_RESULTS)
+        else:
+            description += describe_failed_runs(results_dir, list(self.failed_entries(results)))
+        self.keep_results(level, results_dir, description, stdout, stderr)
+
+    def failed_entries(self, results):
+        # The results name a variant with an @ where the test name has a ?.
+        result_name = self.name.replace("?", "@", 1)
+        for entry in results.get("tests", []):
+            if entry.get("result") == "Skipped":
+                continue
+            name = re.sub(r"^run-\d+/", "", entry.get("name", ""))
+            if name == result_name or ("?" not in self.name and name.startswith(result_name + "@")):
+                yield entry
 
     def run(self, level, deadline):
         results_dir = self.results_root / f"j{level}"
@@ -383,6 +485,8 @@ class WebTest:
             "--results-dir",
             str(results_dir),
         ]
+        if self.name.startswith("Text/input/WebExtensions/"):
+            command.append("--run-extension-tests")
 
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
@@ -392,18 +496,20 @@ class WebTest:
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
             errors="replace",
             start_new_session=True,
         )
         detected_timeout = False
+        status_at_timeout = None
+        stopped_by_deadline = False
         try:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
-                    terminate_process(process)
-                    log(f"  {self.name} at -j{level}: deadline reached, skipped.")
-                    return None
+                    stdout, stderr = terminate_process(process)
+                    stopped_by_deadline = True
+                    break
 
                 poll_timeout = HARNESS_STATUS_POLL_INTERVAL_SECONDS
                 if remaining is not None:
@@ -415,14 +521,21 @@ class WebTest:
                 except subprocess.TimeoutExpired:
                     if harness_status_has_timeout(results_dir / "harness-status.txt"):
                         detected_timeout = True
+                        status_at_timeout = read_harness_status(results_dir / "harness-status.txt")
                         stdout, stderr = terminate_process(process)
                         break
         except BaseException:
             if process.returncode is None:
-                terminate_process(process)
+                stdout, stderr = terminate_process(process)
+                self.keep_interrupted_run(level, results_dir, "Stopped along with the check", stdout, stderr)
             else:
                 stop_process_group(process, force=True)
             raise
+
+        if stopped_by_deadline:
+            log(f"  {self.name} at -j{level}: deadline reached, skipped.")
+            self.keep_interrupted_run(level, results_dir, "Stopped by the deadline", stdout, stderr)
+            return None
 
         runs = harness_status_completed_runs(results_dir / "harness-status.txt", self.repeat)
 
@@ -430,23 +543,103 @@ class WebTest:
         results = load_results(results_path)
         if results is None:
             if detected_timeout:
+                description = ["Timeout", *(status_at_timeout or "").splitlines()]
+                self.keep_results(level, results_dir, description, stdout, stderr)
                 return LevelResult(level=level, repeat=self.repeat, runs=None, failures=1, timed_out=True)
             log(stdout)
             log(stderr)
+            self.keep_results(level, results_dir, [UNREADABLE_RESULTS], stdout, stderr)
             raise RuntimeError(f"Could not parse {results_path} for {self.name} at -j{level}")
 
-        # The results name a variant with an @ where the test name has a ?.
-        result_name = self.name.replace("?", "@", 1)
-        failures = 0
-        timed_out = detected_timeout
-        for entry in results.get("tests", []):
-            if entry.get("result") == "Skipped":
-                continue
-            name = re.sub(r"^run-\d+/", "", entry.get("name", ""))
-            if name == result_name or ("?" not in self.name and name.startswith(result_name + "@")):
-                failures += 1
-                timed_out = timed_out or entry.get("result") == "Timeout"
-        return LevelResult(level=level, repeat=self.repeat, runs=runs, failures=failures, timed_out=timed_out)
+        failed_entries = list(self.failed_entries(results))
+        timed_out = detected_timeout or any(entry.get("result") == "Timeout" for entry in failed_entries)
+        if failed_entries or timed_out:
+            description = describe_failed_runs(results_dir, failed_entries)
+            if timed_out:
+                status = status_at_timeout or read_harness_status(results_dir / "harness-status.txt")
+                description += (status or "").splitlines()
+            self.keep_results(level, results_dir, description, stdout, stderr)
+        elif process.returncode != 0 and all(entry.get("result") == "Skipped" for entry in results.get("tests", [])):
+            description = [f"test-web exited with status {process.returncode}, although no run failed"]
+            self.keep_results(level, results_dir, description, stdout, stderr)
+        return LevelResult(
+            level=level, repeat=self.repeat, runs=runs, failures=len(failed_entries), timed_out=timed_out
+        )
+
+
+# Returns the directories of this process's cgroup and its ancestors, since a limit on any of them applies.
+def own_cgroups():
+    try:
+        lines = Path("/proc/self/cgroup").read_text().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        if line.startswith("0::/"):
+            path = Path(line.removeprefix("0::/"))
+            return [CGROUP_ROOT / ancestor for ancestor in (path, *path.parents)]
+    return []
+
+
+# Returns how many bytes macOS can hand out without compressing or swapping anything: its free, file-backed, and purgeable
+# pages. Its inactive pages don't count, since they include memory that processes still hold.
+def macos_available_memory():
+    names = ("vm.pagesize", "vm.page_free_count", "vm.page_pageable_external_count", "vm.page_purgeable_count")
+    try:
+        output = subprocess.run(["/usr/sbin/sysctl", "-n", *names], capture_output=True, check=True, text=True).stdout
+        page_size, free, file_backed, purgeable = map(int, output.split())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return page_size * (free + file_backed + purgeable)
+
+
+# Returns how many bytes of memory processes can still use before the machine swaps, or None where that isn't known.
+def available_memory():
+    if sys.platform == "darwin":
+        return macos_available_memory()
+    try:
+        meminfo = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+        available = int(meminfo["MemAvailable"].split()[0]) * 1024
+    except (OSError, KeyError, ValueError):
+        return None
+    for cgroup in own_cgroups():
+        try:
+            limit = int((cgroup / "memory.max").read_text())
+            used = int((cgroup / "memory.current").read_text())
+            statistics = dict(line.split() for line in (cgroup / "memory.stat").read_text().splitlines())
+            file_cache = int(statistics["active_file"]) + int(statistics["inactive_file"])
+        except (OSError, KeyError, ValueError):
+            # A cgroup without a limit has "max" in its memory.max.
+            continue
+        available = min(available, limit - used + file_cache)
+    return max(available, 0)
+
+
+# Yields a function that returns the largest drop in available memory since the start, or None where that isn't known.
+@contextmanager
+def measure_memory_use():
+    initial = available_memory()
+    if initial is None:
+        yield lambda: None
+        return
+    highest = initial
+    largest_drop = 0
+    stopped = threading.Event()
+
+    def poll():
+        nonlocal highest, largest_drop
+        while not stopped.wait(MEMORY_POLL_INTERVAL_SECONDS):
+            available = available_memory()
+            if available is not None:
+                highest = max(highest, available)
+                largest_drop = max(largest_drop, highest - available)
+
+    poller = threading.Thread(target=poll)
+    poller.start()
+    try:
+        yield lambda: largest_drop
+    finally:
+        stopped.set()
+        poller.join()
 
 
 @dataclass
@@ -456,6 +649,7 @@ class Suite:
     working_directory: str
     environment: dict
     args: argparse.Namespace
+    memory_per_run: Optional[int] = None
 
     @property
     def name(self):
@@ -465,7 +659,28 @@ class Suite:
     def repeat(self):
         return self.args.suite_repeat
 
+    def level_that_fits_in_memory(self, level):
+        available = available_memory()
+        if available is None or not self.memory_per_run:
+            return level
+        # A single run at a time wouldn't find the failures that only happen in parallel.
+        fitting_level = min(max(int(available * SUITE_MEMORY_SHARE / self.memory_per_run), 2), level)
+        log(
+            f"  {self.name}: a run at -j1 used up to {self.memory_per_run // 1024**2} MiB, and "
+            f"{available // 1024**2} MiB is available, so "
+            + (f"-j{level} fits." if fitting_level == level else f"lowering -j{level} to -j{fitting_level}.")
+        )
+        return fitting_level
+
     def run(self, level, deadline):
+        if level == 1:
+            with measure_memory_use() as memory_used:
+                result = self.run_at_level(level, deadline)
+                self.memory_per_run = memory_used()
+            return result
+        return self.run_at_level(level, deadline)
+
+    def run_at_level(self, level, deadline):
         if deadline is not None and time.monotonic() >= deadline:
             return None
 
@@ -559,6 +774,11 @@ def ctest_executables(build_dir, deadline):
         for assignment in properties.get("ENVIRONMENT", []):
             name, _, value = assignment.partition("=")
             environment[name] = value
+        for modification in properties.get("ENVIRONMENT_MODIFICATION", []):
+            name, _, action = modification.partition("=")
+            operation, _, value = action.partition(":")
+            if operation == "string_append":
+                environment[name] = environment.get(name, "") + value
         working_directory = properties.get("WORKING_DIRECTORY", str(build_dir))
         yield test.get("name"), None if command is None else command[0], working_directory, environment
 
@@ -670,7 +890,15 @@ def check_candidates(candidates, levels, deadline):
         report = CandidateReport(name=candidate.name)
         saw_pass = False
         saw_fail = False
-        for level in levels:
+        ran_all_levels = False
+        for requested_level in levels:
+            level = requested_level
+            if isinstance(candidate, Suite):
+                level = candidate.level_that_fits_in_memory(requested_level)
+            if level < requested_level:
+                report.lowered = True
+                if any(result.level == level for result in report.levels):
+                    continue
             try:
                 level_result = candidate.run(level, deadline)
             except (RuntimeError, OSError) as error:
@@ -686,9 +914,11 @@ def check_candidates(candidates, levels, deadline):
             saw_fail = saw_fail or level_result.failures > 0
             if level_result.timed_out or (saw_pass and saw_fail):
                 break
+        else:
+            ran_all_levels = True
         status = report.status()
         # Without failures, a candidate whose runs did not all finish has not been checked.
-        cut_short = len(report.levels) < len(levels) or any(
+        cut_short = not ran_all_levels or any(
             result.runs is None or result.runs < result.repeat for result in report.levels
         )
         if not report.levels or (status == "reliable" and cut_short):
@@ -764,6 +994,14 @@ def write_summary(reports, skipped, levels):
         lines.append("Tests that could not run")
         lines.append("")
         for report in errors:
+            lines.append(f"- {report.name} at {format_levels(report)}")
+        lines.append("")
+
+    lowered = [report for report in reports if report.lowered]
+    if lowered:
+        lines.append("Run at lower levels, to fit in memory")
+        lines.append("")
+        for report in lowered:
             lines.append(f"- {report.name} at {format_levels(report)}")
         lines.append("")
 

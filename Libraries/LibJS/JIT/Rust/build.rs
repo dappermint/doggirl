@@ -20,7 +20,6 @@ use flapc::metadata::field_type_info;
 use flapc::rust_bytecode::InstructionSet;
 use flapc::rust_bytecode::count_field_name;
 use flapc::rust_bytecode::generate_encode_method;
-use flapc::rust_bytecode::generate_encoded_size_method;
 use flapc::rust_bytecode::generate_field_reads;
 use flapc::rust_bytecode::generate_instruction_enum;
 use flapc::rust_bytecode::generate_instruction_length_from_bytes;
@@ -102,6 +101,19 @@ fn generate_opcode_impl(mut w: impl Write, ops: &[InstructionDefinition]) -> Gen
     writeln!(w, "        !matches!(self, {})", enders.join(" | "))?;
     writeln!(w, "    }}")?;
     writeln!(w)?;
+    writeln!(
+        w,
+        "    /// This instruction counts a loop iteration in the interpreter."
+    )?;
+    writeln!(w, "    pub fn is_loop_back_edge(self) -> bool {{")?;
+    let back_edges = ops
+        .iter()
+        .filter(|op| op.loop_variant_of.is_some())
+        .map(|op| format!("OpCode::{}", op.name))
+        .collect::<Vec<_>>();
+    writeln!(w, "        matches!(self, {})", back_edges.join(" | "))?;
+    writeln!(w, "    }}")?;
+    writeln!(w)?;
     writeln!(w, "    pub fn name(self) -> &'static str {{")?;
     writeln!(w, "        match self {{")?;
     for op in ops {
@@ -136,7 +148,7 @@ fn generate_decode_function(mut w: impl Write, ops: &[InstructionDefinition]) ->
         for field in fields.iter().filter(|field| field.is_array) {
             let name = rust_field_name(&field.name);
             let count_name = rust_field_name(count_field_name(op, field));
-            let offset = op.layout.field_offsets[&field.name];
+            let offset = field.offset;
             let element_size = field_type_info(&field.ty).size;
             writeln!(w, "            let {name}_len = {count_name} as usize;")?;
             writeln!(
@@ -409,6 +421,47 @@ fn generate_value_operand_methods(mut w: impl Write, ops: &[InstructionDefinitio
     Ok(())
 }
 
+/// The field types that name a property lookup cache.
+const PROPERTY_LOOKUP_CACHE_TYPES: [&str; 2] = ["PropertyLookupCacheIndex", "ProfiledPropertyLookupCacheIndex"];
+
+fn generate_property_lookup_cache_method(mut w: impl Write, ops: &[InstructionDefinition]) -> GeneratorResult {
+    writeln!(
+        w,
+        "    /// The property lookup cache this instruction looks its property up in, whose entries compiled code may"
+    )?;
+    writeln!(
+        w,
+        "    /// speculate on as shape checks that exit with `ExitKind::BadShape`."
+    )?;
+    writeln!(w, "    pub fn property_lookup_cache(&self) -> Option<u32> {{")?;
+    writeln!(w, "        match self {{")?;
+    let mut arms = 0;
+    for op in ops {
+        let caches = op
+            .fields
+            .iter()
+            .filter(|field| PROPERTY_LOOKUP_CACHE_TYPES.contains(&field.ty.as_str()))
+            .map(|field| rust_field_name(&field.name))
+            .collect::<Vec<_>>();
+        match caches.as_slice() {
+            [] => continue,
+            [cache] => writeln!(
+                w,
+                "            Instruction::{} {{ {cache}, .. }} => Some(*{cache}),",
+                op.name
+            )?,
+            _ => panic!("{} has more than one property lookup cache", op.name),
+        }
+        arms += 1;
+    }
+    assert!(arms > 0, "no instruction has a property lookup cache");
+    writeln!(w, "            _ => None,")?;
+    writeln!(w, "        }}")?;
+    writeln!(w, "    }}")?;
+    writeln!(w)?;
+    Ok(())
+}
+
 /// The field types that name a feedback slot, with the field of `FeedbackSlots` for each.
 const FEEDBACK_KINDS: [(&str, &str); 5] = [
     ("ArithFeedbackIndex", "arith"),
@@ -492,7 +545,7 @@ fn generate_feedback_slots_from_bytes_function(mut w: impl Write, ops: &[Instruc
                         2,
                         "feedback slot indices take two bytes"
                     );
-                    let offset = op.layout.field_offsets[&field.name];
+                    let offset = field.offset;
                     format!("{kind}: Some({READER}read_u16(bytes, at + {offset}))")
                 })
             })
@@ -534,6 +587,7 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
     generate_for_each_operand_method(&mut w, ops)?;
     generate_for_each_jump_target_method(&mut w, ops)?;
     generate_feedback_slots_method(&mut w, ops)?;
+    generate_property_lookup_cache_method(&mut w, ops)?;
     generate_value_operand_methods(&mut w, ops)?;
     writeln!(w, "}}")?;
     writeln!(w)?;
@@ -543,7 +597,6 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
     writeln!(w, "#[allow(dead_code)]")?;
     writeln!(w, "impl Instruction<'_> {{")?;
     generate_encode_method(&mut w, ops, "encode_with", "TestEncoder<'_>")?;
-    generate_encoded_size_method(&mut w, ops)?;
     writeln!(
         w,
         "    pub fn encode(&self, bytes: &mut Vec<u8>) {{ self.encode_with(&mut TestEncoder {{ bytes }}); }}"

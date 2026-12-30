@@ -10,14 +10,16 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
-    Array, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, Trace, Value, Vm, call, get_iterator,
-    iterator_complete, iterator_next, iterator_value,
+    Array, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, call,
+    get_iterator, iterator_complete, iterator_next, iterator_value,
 };
 
 use crate::bindings::async_iterable::{AsyncIterable, END_OF_ITERATION};
 use crate::bindings::conversions::{ArrayBufferView, BufferSource, FromJs};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
+use crate::bindings::promise::exception_value;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
@@ -119,20 +121,20 @@ impl ReadableStreamReader {
 #[derive(Trace)]
 pub(crate) struct ReadableStream {
     /// The realm of the stream, which its promises and the results of its operations are created in.
-    realm: Cell<Gc<Realm>>,
+    realm: RecordedCell<Gc<Realm>>,
     // https://streams.spec.whatwg.org/#readablestream-controller
-    controller: Cell<Option<ReadableStreamController>>,
+    controller: RecordedCell<Option<ReadableStreamController>>,
     // https://streams.spec.whatwg.org/#readablestream-detached
     detached: Cell<bool>,
     // https://streams.spec.whatwg.org/#readablestream-disturbed
     disturbed: Cell<bool>,
     // https://streams.spec.whatwg.org/#readablestream-reader
-    reader: Cell<Option<ReadableStreamReader>>,
+    reader: RecordedCell<Option<ReadableStreamReader>>,
     // https://streams.spec.whatwg.org/#readablestream-state
     #[gc(untraced)]
     state: Cell<ReadableStreamState>,
     // https://streams.spec.whatwg.org/#readablestream-storederror
-    stored_error: Cell<StoredValue>,
+    stored_error: RecordedCell<StoredValue>,
 }
 
 impl Wrappable for ReadableStream {
@@ -147,13 +149,13 @@ impl ReadableStream {
     /// A new ReadableStream in the realm, which InitializeReadableStream has initialized.
     pub(crate) fn new(realm: Gc<Realm>) -> Self {
         Self {
-            realm: Cell::new(realm),
-            controller: Cell::new(None),
+            realm: RecordedCell::new(realm),
+            controller: RecordedCell::new(None),
             detached: Cell::new(false),
             disturbed: Cell::new(false),
-            reader: Cell::new(None),
+            reader: RecordedCell::new(None),
             state: Cell::new(ReadableStreamState::Readable),
-            stored_error: Cell::new(StoredValue::UNDEFINED),
+            stored_error: RecordedCell::new(StoredValue::UNDEFINED),
         }
     }
 
@@ -576,9 +578,9 @@ impl Transferable for ReadableStream {
         with_temporary_execution_context_and_callbacks(cx.realm(), || {
             // 1. If ! IsReadableStreamLocked(value) is true, throw a "DataCloneError" DOMException.
             if is_readable_stream_locked(this) {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "DataCloneError",
-                    ak::Utf16String::from_ascii(b"Cannot transfer locked ReadableStream"),
+                    "Cannot transfer locked ReadableStream",
                 ));
             }
 
@@ -588,7 +590,7 @@ impl Transferable for ReadableStream {
             let (port1, port2) = create_entangled_ports(cx);
 
             // 5. Let writable be a new WritableStream in the current Realm.
-            let writable = WritableStream::allocate(cx.vm(), cx.realm());
+            let writable = allocate(cx.vm(), |defer_gc| WritableStream::new(defer_gc, cx.realm()));
 
             // 6. Perform ! SetUpCrossRealmTransformWritable(writable, port1).
             set_up_cross_realm_transform_writable(cx, writable, port1);
@@ -739,6 +741,22 @@ impl ReadableStream {
                 .current_view()
                 .expect("a BYOB request of a controller has a view"),
         ))
+    }
+
+    /// ReadableByteStreamControllerEnqueue on the controller of the stream, a ReadableByteStreamController, with a
+    /// chunk of the bytes, and if that throws, errors the stream with the exception and returns false.
+    pub(crate) fn enqueue_native_bytes_or_error(this: Ref<Self>, vm: &Vm, bytes: &[u8]) -> bool {
+        this.with_context(vm, |cx| {
+            let Some(ReadableStreamController::ReadableByteStreamController(controller)) = this.controller() else {
+                panic!("bytes are enqueued into a stream with a ReadableByteStreamController");
+            };
+            let Err(exception) = readable_byte_stream_controller_enqueue_native_bytes(cx, controller, bytes) else {
+                return true;
+            };
+            let error = exception_value(vm, this.realm(), exception);
+            Self::error(this, vm, error);
+            false
+        })
     }
 
     // https://streams.spec.whatwg.org/#readablestream-enqueue
@@ -1145,7 +1163,7 @@ pub(crate) fn readable_stream_from_iterable_cancel_algorithm(
     let iterator = iterator_record.iterator();
 
     // 2. Let returnMethod be GetMethod(iterator, "return").
-    let return_method = Value::from_object(iterator).get_method(vm, &vm.names.return_);
+    let return_method = Value::from_object(iterator).get_method(vm, &NAMES.return_);
 
     // 3. If returnMethod is an abrupt completion, return a promise rejected with returnMethod.[[Value]].
     let return_method = match return_method {
@@ -1416,8 +1434,8 @@ pub(crate) fn readable_stream_fulfill_read_request(vm: &Vm, stream: Ref<Readable
         read_request.close_steps(vm);
     }
     // 7. Otherwise, perform readRequest’s chunk steps, given chunk.
-    else {
-        read_request.chunk_steps(vm, chunk);
+    else if let Some(next_request) = read_request.chunk_steps(vm, chunk) {
+        readable_stream_default_reader_read(vm, reader, next_request);
     }
 }
 

@@ -25,14 +25,16 @@ use super::invalidation::{
 };
 use super::projection::ProjectionEvaluator;
 use super::projection::{ElementChange, FactListsIdentity, Projection, ProjectionRow, StructuralFlags};
-use super::records::{BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords};
-use super::rule_changes::Restyled;
+use super::records::{
+    BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords, are_displayed,
+};
+use super::rule_changes::{EntrySet, Restyled};
 use super::rule_store::RuleChanges;
 use super::rules::{IndexChanges, RuleIndex};
 use super::traversal::{
     self, CONTAINERS_MOVED, DIRTY_DESCENDANTS, HintBits, InitialStyle, MATCH_DESCENDANTS, MATCH_SELF, PARENT_CHANGED,
-    PassContext, RECOMPUTE_SELF, RESTYLE_DESCENDANTS, RESTYLE_PSEUDO_ELEMENTS, RESTYLE_SELF, RESTYLES_SELF,
-    STYLES_SOMETHING,
+    PassContext, RECOMPUTE_SELF, REMATCH_SUBTREE, RESTYLE_DESCENDANTS, RESTYLE_PSEUDO_ELEMENTS, RESTYLE_SELF,
+    RESTYLES_SELF, STYLES_SOMETHING,
 };
 use crate::cow_column::CowColumn;
 use crate::css::style::custom_property_cascade::{
@@ -41,7 +43,7 @@ use crate::css::style::custom_property_cascade::{
 use crate::css::style::memory_report::{MemoryOwner, MemoryReport};
 use crate::fork::ForkReset;
 use smallvec::SmallVec;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -77,7 +79,7 @@ pub(in super::super) struct Live {
     /// Entries that died from `index` since `invalidation` was last updated.
     pending_invalidation_died: Vec<u32>,
     /// First entry index in `index` not yet added to `invalidation`.
-    pending_invalidation_arrived_from: Option<u32>,
+    pending_invalidation_arrived_from: Option<usize>,
     pub(super) initial: Arc<InitialStyle>,
     /// What `initial` was computed from, which it is computed again for where it moves.
     initial_inputs: InitialStyleInputs,
@@ -134,6 +136,9 @@ pub(in super::super) struct Live {
     /// what its composition moved from that view, not from the uncomposed record installed
     /// between.
     released_compositions: ForkReset<Vec<(StyleNodeID, HeldComposition)>>,
+    /// The elements whose record is not displayed, and which the composition of their animations displays no more: the
+    /// next installation clears the styles of their descendants.
+    pub(super) hidden_by_composition: Vec<StyleNodeID>,
     /// How many passes in a row left children for the next, to inherit the composition of the
     /// animations of their parents: one per level of elements composing below one another.
     deferring_passes: u32,
@@ -141,6 +146,9 @@ pub(in super::super) struct Live {
     /// composition the children inherit. The records computed on demand are those of one
     /// generation.
     pub(super) generation: u64,
+    /// What moves whenever the rules do, or what every computation may read of the document besides the size of its
+    /// viewport, which the records reading it name.
+    pub(super) rules_generation: u64,
     /// The records computed on demand in the current generation.
     pub(super) demanded: ForkReset<super::demand::DemandOverlay>,
     /// The elements whose installed record a read demanded below an element that is not displayed, which says so. A
@@ -154,6 +162,9 @@ pub(in super::super) struct Live {
     /// Which records computed for `kept_hidden` still stand, so that an installation computes
     /// only those something could have moved.
     pub(super) kept_hidden_records: ForkReset<super::demand::KeptHiddenRecords>,
+    /// The facts found to be tested by rules none of which may move layout geometry, while those
+    /// rules stand.
+    pub(super) facts_keeping_geometry: ForkReset<crate::fast_hash::FastSet<super::invalidation::Trigger>>,
 }
 
 /// What passes and the invalidation of transactions work in, which holds nothing between them.
@@ -170,8 +181,8 @@ struct LiveScratch {
     /// The inputs of the document the entries of the matched declarations cache read, as they
     /// were when the last pass started.
     matched_declarations_inputs: Option<MatchedDeclarationsInputs>,
-    /// Substituted values shared across threads and kept between passes.
-    substitutions: super::custom_properties::SharedSubstitutionCache,
+    /// Which base URLs a `url()` resolved against when the last pass started.
+    base_urls_version: u64,
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
@@ -179,8 +190,6 @@ struct LiveScratch {
     invalidate: InvalidateScratch,
     /// The records the last pass replaced.
     replaced: Replaced,
-    /// The elements whose records the last pass kept.
-    kept: Vec<StyleNodeID>,
     /// What the last installation worked in.
     install: super::install_scratch::InstallScratch,
 }
@@ -266,7 +275,10 @@ struct InvalidateScratch {
     new_previous_siblings: Vec<(StyleNodeID, [Option<StyleNodeID>; 2])>,
     /// The children of one parent, on one side.
     children: Vec<StyleNodeID>,
-    /// Where each child of one parent stood before, sorted by child.
+    /// The type of each of `children`, where the selectors read positions among those of one type.
+    child_types: Vec<Option<ElementType>>,
+    /// Where each child of one parent stood before, in their order, but for those that may have moved
+    /// among the others, which are sorted by child.
     positions_before: Vec<(StyleNodeID, SiblingPosition)>,
     /// Where each child of one parent stands now, in their order.
     positions: Vec<(StyleNodeID, SiblingPosition)>,
@@ -286,6 +298,7 @@ impl InvalidateScratch {
             + vec_bytes(&self.moves)
             + vec_bytes(&self.new_previous_siblings)
             + vec_bytes(&self.children)
+            + vec_bytes(&self.child_types)
             + vec_bytes(&self.positions_before)
             + vec_bytes(&self.positions)
             + vec_bytes(&self.types)
@@ -299,6 +312,7 @@ impl InvalidateScratch {
         recycle(&mut self.moves);
         recycle(&mut self.new_previous_siblings);
         recycle(&mut self.children);
+        recycle(&mut self.child_types);
         recycle(&mut self.positions_before);
         recycle(&mut self.positions);
         recycle(&mut self.types);
@@ -308,10 +322,10 @@ impl InvalidateScratch {
 }
 
 /// Measure where each of `children` stands among them into `positions`, and among those of its
-/// type where `type_of` tells it, which `types` is room for.
+/// type where `child_types` tells it, which `types` is room for.
 fn measure_sibling_positions(
     children: &[StyleNodeID],
-    type_of: Option<&dyn Fn(StyleNodeID) -> Option<ElementType>>,
+    child_types: Option<&[Option<ElementType>]>,
     types: &mut Vec<(ElementType, usize)>,
     positions: &mut Vec<(StyleNodeID, SiblingPosition)>,
 ) {
@@ -324,15 +338,15 @@ fn measure_sibling_positions(
         };
         (child, position)
     }));
-    let Some(type_of) = type_of else {
+    let Some(child_types) = child_types else {
         return;
     };
     types.clear();
     types.extend(
-        children
+        child_types
             .iter()
             .enumerate()
-            .filter_map(|(index, &child)| Some((type_of(child)?, index))),
+            .filter_map(|(index, &child_type)| Some((child_type?, index))),
     );
     types.sort_unstable();
     for run in types.chunk_by(|a, b| a.0 == b.0) {
@@ -397,7 +411,6 @@ fn record_animation_names(record: &Record) -> impl Iterator<Item = &crate::css::
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InitialStyleInputs {
     device_pixels_per_css_pixel: u64,
-    initial_font_metrics: [u64; 5],
     initial_font_size_raw: i32,
     default_font_size_raw: i32,
     font_environment_generation: u64,
@@ -407,14 +420,6 @@ impl InitialStyleInputs {
     fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs) -> Self {
         Self {
             device_pixels_per_css_pixel: inputs.device_pixels_per_css_pixel.to_bits(),
-            initial_font_metrics: [
-                inputs.initial_font_size,
-                inputs.initial_font_x_height,
-                inputs.initial_font_cap_height,
-                inputs.initial_font_zero_advance,
-                inputs.initial_line_height,
-            ]
-            .map(f64::to_bits),
             initial_font_size_raw: inputs.initial_font_size_raw,
             default_font_size_raw: inputs.default_font_size_raw,
             font_environment_generation: inputs.font_environment_generation,
@@ -424,8 +429,8 @@ impl InitialStyleInputs {
 
 /// What every computation may read of the document, which the elements reading it are restyled for
 /// as it moves, and the entries of the matched declarations cache do not hold on to: what the
-/// initial style computes from, the viewport, the color schemes, the custom property registrations
-/// and what a `url()` resolves against.
+/// initial style computes from, the viewport, the color schemes and the custom property
+/// registrations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MatchedDeclarationsInputs {
     initial_style: InitialStyleInputs,
@@ -434,7 +439,6 @@ struct MatchedDeclarationsInputs {
     preferred_color_scheme: u8,
     supported_color_schemes: Option<(u8, [u8; 4])>,
     custom_property_registration_generation: u64,
-    resource_contexts_generation: u64,
 }
 
 impl MatchedDeclarationsInputs {
@@ -447,7 +451,7 @@ impl MatchedDeclarationsInputs {
         } == *other
     }
 
-    fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs, resource_contexts_generation: u64) -> Self {
+    fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs) -> Self {
         Self {
             initial_style: InitialStyleInputs::of(inputs),
             in_quirks_mode: inputs.in_quirks_mode,
@@ -458,9 +462,40 @@ impl MatchedDeclarationsInputs {
                 inputs.document_supported_scheme_codes,
             )),
             custom_property_registration_generation: inputs.custom_property_registration_generation,
-            resource_contexts_generation,
         }
     }
+}
+
+/// Follows `items` in tasks of `task_size`, each of which returns how many elements it visited and tested, and returns
+/// the sums of those.
+// OPTIMIZATION: Waking the threads of the pool and waiting for them takes longer than following hundreds of items that
+//               reach nothing, but a single one can also reach many elements. So this thread starts on its own, and the
+//               pool only gets the rest of the items once those before them were enough work.
+fn follow_in_tasks<T: Sync>(
+    pool: Option<&rayon::ThreadPool>,
+    items: &[T],
+    task_size: usize,
+    follow: impl Fn(&[T]) -> (u64, u64) + Sync,
+) -> (u64, u64) {
+    use rayon::prelude::*;
+    const VISITS_AND_TESTS_WORTH_THE_POOL: u64 = 128;
+
+    let add = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
+    let mut followed = (0, 0);
+    let mut rest = items;
+    while !rest.is_empty() {
+        if let Some(pool) = pool
+            && followed.0 + followed.1 >= VISITS_AND_TESTS_WORTH_THE_POOL
+            && rest.len() > task_size
+        {
+            let followed_by_pool = pool.install(|| rest.par_chunks(task_size).map(&follow).reduce(|| (0, 0), add));
+            return add(followed, followed_by_pool);
+        }
+        let (task, later) = rest.split_at(task_size.min(rest.len()));
+        followed = add(followed, follow(task));
+        rest = later;
+    }
+    followed
 }
 
 impl Live {
@@ -478,11 +513,9 @@ impl Live {
                 .expect("no pass holds a cache while the scratch is trimmed")
                 .trim();
         }
-        self.scratch.substitutions.trim();
         self.scratch.invalidate = InvalidateScratch::default();
         self.scratch.install = Default::default();
         self.scratch.replaced = Default::default();
-        self.scratch.kept = Vec::new();
     }
 
     /// The matched declarations cache the passes keep for the next.
@@ -532,11 +565,10 @@ impl Live {
             vec_bytes(&self.uninstalled)
                 + vec_bytes(&self.plans_owed)
                 + vec_bytes(&self.compositions_owed)
-                + vec_bytes(&self.kept_hidden)
-                + vec_bytes(&self.scratch.kept),
+                + vec_bytes(&self.hidden_by_composition)
+                + vec_bytes(&self.kept_hidden),
         );
         self.scratch.matched_declarations.report_memory(report);
-        self.scratch.substitutions.report_memory(report);
         for cache in self.scratch.groups.made() {
             cache
                 .lock()
@@ -568,10 +600,7 @@ impl Live {
         }
         let invalidation = Arc::make_mut(&mut self.invalidation);
         let entries = self.index.entries.len();
-        let first_arrived = self
-            .pending_invalidation_arrived_from
-            .take()
-            .map_or(entries, |entry| entry as usize);
+        let first_arrived = self.pending_invalidation_arrived_from.take().unwrap_or(entries);
         let died = std::mem::take(&mut self.pending_invalidation_died);
         invalidation.update(&self.index, &died, first_arrived..entries);
     }
@@ -603,20 +632,14 @@ impl Live {
     /// they were.
     pub(in super::super) fn note_transaction(&mut self, state: &RetainedState, transaction: &StyleUpdate) {
         #[cfg(test)]
-        let _section = super::allocation_count::StyleSection::enter();
+        let _section = libweb_test_allocations::StyleSection::enter();
         self.generation += 1;
         // NB: An environment change or a restart can move how any element computes.
         if transaction.restyles_everything {
             self.pending_everything = true;
         }
-        if transaction.restyles_everything
-            || !transaction.environment.is_empty()
-            || !transaction.rule_changes.is_empty()
-        {
-            self.scratch.matched_declarations.forget();
-        }
         if transaction.restyles_everything || !transaction.environment.is_empty() {
-            self.scratch.substitutions.clear();
+            self.scratch.matched_declarations.forget();
         }
         let changes = state.projection.changes();
         if transaction.restyles_everything {
@@ -628,7 +651,7 @@ impl Live {
             .note_moved(transaction.style_inputs.iter().map(|&(node, _)| node));
         self.kept_hidden_records
             .note_left(changes.iter().filter_map(|&(node, change)| match change {
-                ElementChange::Relations(_, None) => Some(node),
+                ElementChange::Relations { new: None, .. } => Some(node),
                 _ => None,
             }));
         if transaction.has_no_element_inputs() && changes.is_empty() && transaction.rule_changes.is_empty() {
@@ -638,7 +661,10 @@ impl Live {
             .extend(transaction.style_inputs.iter().map(|&(node, _)| node));
         self.kept_hidden
             .extend(changes.iter().filter_map(|&(node, change)| match change {
-                ElementChange::ArrivingFacts | ElementChange::Id(..) => Some(node),
+                ElementChange::Relations {
+                    arriving_facts: true, ..
+                }
+                | ElementChange::Id(..) => Some(node),
                 _ => None,
             }));
         self.note_rule_changes(state, &transaction.rule_changes);
@@ -821,8 +847,15 @@ impl Live {
             ChildImpact::ResetReaders => BoxlessPseudoReads::PARENT_RESET_VALUES,
             _ => BoxlessPseudoReads::PARENT_RESET_VALUES | BoxlessPseudoReads::CUSTOM_PROPERTIES,
         };
+        // NB: A list item whose marker shows nothing holds no record for it, and the composition may show one.
+        let may_show_marker = impact == ChildImpact::All
+            && self
+                .records
+                .get(node)
+                .is_some_and(|record| record.facts().display().is_list_item());
         if !self.records.pseudo_element_records(node).is_empty()
             || self.records.boxless_pseudo_reads(node, boxless_reads)
+            || may_show_marker
         {
             self.hints.mark(node, RESTYLE_PSEUDO_ELEMENTS);
         }
@@ -946,7 +979,6 @@ impl Live {
             return;
         }
         self.scratch.matched_declarations.forget();
-        self.scratch.substitutions.trim();
         let raw: HashSet<usize> = names.iter().map(ak::Utf16FlyString::raw_identity).collect();
         self.kept_hidden_records.forget();
         let texts: Vec<std::borrow::Cow<'_, [u16]>> = names.iter().map(ak::Utf16FlyString::to_utf16).collect();
@@ -1194,6 +1226,7 @@ impl Live {
             moves,
             new_previous_siblings,
             children: children_scratch,
+            child_types,
             positions_before,
             positions,
             types,
@@ -1201,13 +1234,14 @@ impl Live {
             changes,
         } = scratch;
         // NB: A fact only a `:has()` argument tests is kept until the anchors it reaches are found.
-        let add_trigger = |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger| match self
-            .invalidation
-            .reach_of(&trigger)
-        {
-            TriggerReach::None => {}
-            TriggerReach::Indirect => by_element.push((node, trigger, false)),
-            TriggerReach::Direct => by_element.push((node, trigger, true)),
+        let add_reaching =
+            |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger, reach: TriggerReach| match reach {
+                TriggerReach::None => {}
+                TriggerReach::Indirect => by_element.push((node, trigger, false)),
+                TriggerReach::Direct => by_element.push((node, trigger, true)),
+            };
+        let add_trigger = |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger| {
+            add_reaching(by_element, node, trigger, self.invalidation.reach_of(&trigger));
         };
         // NB: A fact of an element that does not arrive or leave only moves where the host makes
         //     it anew, which restyles the element and what its old and new values reach.
@@ -1216,7 +1250,7 @@ impl Live {
         };
         for &(node, change) in element_changes {
             match change {
-                ElementChange::Relations(old, new) => {
+                ElementChange::Relations { old, new, .. } => {
                     let old_parent = old.and_then(|relations| relations.parent);
                     let new_parent = new.and_then(|relations| relations.parent);
                     match (old, new) {
@@ -1230,9 +1264,30 @@ impl Live {
                         }
                         (None, None) => self.records.forget(node),
                         (old, Some(new)) if old.is_none_or(|old| old.parent != new.parent) => {
-                            self.hints.add(node, RESTYLE_SELF | RESTYLE_DESCENDANTS);
+                            // A parent arriving in the same transaction already rematches its
+                            // entire subtree. Slotted children can inherit from a different tree,
+                            // and a shadow root holds no relations of its own.
+                            let arrives_with_parent = old.is_none()
+                                && new.assigned_slot.is_none()
+                                && new_parent.is_some_and(|parent| {
+                                    !projection.is_connected_on(TransactionFactSide::Before, parent)
+                                        && projection.is_connected_on(TransactionFactSide::After, parent)
+                                });
+                            if !arrives_with_parent {
+                                self.hints.add(node, RESTYLE_SELF | RESTYLE_DESCENDANTS);
+                            }
                             // NB: The element and its children are matched again, which notes anew what they read.
                             projection.forget_structural_flags(node);
+                            // An arrival is restyled in full. If no style read the parent's emptiness
+                            // or the positions or siblings of its children, it has no sibling work
+                            // to queue either. Relative selectors still see every change of relations.
+                            if old.is_none()
+                                && new_parent.is_some_and(|parent| {
+                                    projection.structural_flags(parent) == StructuralFlags::default()
+                                })
+                            {
+                                continue;
+                            }
                             moves.push((node, false, new.next_element_sibling));
                             new_previous_siblings.extend(
                                 new.next_element_sibling
@@ -1274,7 +1329,7 @@ impl Live {
                     }
                 }
                 // An element arriving is restyled with its descendants.
-                ElementChange::ArrivingFacts => self.hints.add(node, RESTYLE_SELF | RESTYLE_DESCENDANTS),
+                ElementChange::Text(argument) => add_trigger(by_element, node, Trigger::Text(argument)),
                 ElementChange::State(fact) => add_trigger(by_element, node, Trigger::State(fact)),
                 ElementChange::Feature(feature) => {
                     match feature {
@@ -1302,7 +1357,7 @@ impl Live {
                         }
                         LocalFeatureKey::Emptiness => add_trigger(by_element, node, Trigger::Emptiness),
                         LocalFeatureKey::Language => {
-                            if cfg!(target_os = "macos") {
+                            if bridge::GenericFontLanguage::CHOOSES_FONTS {
                                 self.hints.add(node, RESTYLE_SELF);
                             }
                             add_trigger(by_element, node, Trigger::Language);
@@ -1408,6 +1463,8 @@ impl Live {
         let type_before =
             |node| type_on(TransactionFactSide::Before, node).or_else(|| type_on(TransactionFactSide::After, node));
         let type_now = |node| type_on(TransactionFactSide::After, node);
+        // OPTIMIZATION: Siblings carry much the same names, so what each position reaches is looked up once.
+        let mut position_reaches: HashMap<Trigger, TriggerReach> = HashMap::default();
         for &parent in sibling_parents.iter().filter(|_| reads_positions.any()) {
             let flags = projection.structural_flags(parent);
             if !tree.is_live(parent) || !flags.contains(StructuralFlags::CHILDREN_READ_POSITIONS) {
@@ -1428,47 +1485,56 @@ impl Live {
             let before_count = children_scratch.len();
             children_scratch.extend(projection.children(parent));
             let (before, now) = children_scratch.split_at(before_count);
+            child_types.clear();
+            if reads_type_positions {
+                child_types.extend(before.iter().map(|&child| type_before(child)));
+                child_types.extend(now.iter().map(|&child| type_now(child)));
+            }
+            let types_of_children = reads_type_positions.then(|| child_types.split_at(before_count));
             // NB: A child among those both sides start with alike stands where it stood counted
             //     from the start, and one among those they end with alike counted from the end,
             //     among those of its type too where the types are alike. Where every child of one
             //     side is among those, the others arrived, which are restyled whole, or left.
-            let alike = |(&before, &now): (&StyleNodeID, &StyleNodeID)| {
-                before == now && (!reads_type_positions || type_before(before) == type_now(now))
+            let alike = |before_index: usize, now_index: usize| {
+                before[before_index] == now[now_index]
+                    && types_of_children
+                        .is_none_or(|(types_before, types_now)| types_before[before_index] == types_now[now_index])
             };
-            let common_start = before.iter().zip(now).take_while(|&pair| alike(pair)).count();
-            let common_end = before
-                .iter()
-                .rev()
-                .zip(now.iter().rev())
-                .take(before.len().min(now.len()) - common_start)
-                .take_while(|&pair| alike(pair))
+            let shorter = before.len().min(now.len());
+            let common_start = (0..shorter).take_while(|&index| alike(index, index)).count();
+            let common_end = (1..=shorter - common_start)
+                .take_while(|&from_end| alike(before.len() - from_end, now.len() - from_end))
                 .count();
             let may_move = |from_end: bool, index: usize| match from_end {
                 false => index >= common_start,
                 true => index < now.len() - common_end,
             };
             let reads_from = |from_end: bool| reads_position(from_end, false) || reads_position(from_end, true);
-            if !(reads_from(false) && common_start < before.len().min(now.len())
-                || reads_from(true) && common_end < before.len().min(now.len()))
-            {
+            if !(reads_from(false) && common_start < shorter || reads_from(true) && common_end < shorter) {
                 continue;
             }
-            positions_before.clear();
-            if !before.is_empty() {
-                measure_sibling_positions(
-                    before,
-                    reads_type_positions.then_some(&type_before as &dyn Fn(_) -> _),
-                    types,
-                    positions_before,
-                );
-                positions_before.sort_unstable_by_key(|&(child, _)| child);
-            }
             measure_sibling_positions(
-                now,
-                reads_type_positions.then_some(&type_now as &dyn Fn(_) -> _),
+                before,
+                types_of_children.map(|(types_before, _)| types_before),
                 types,
-                positions,
+                positions_before,
             );
+            measure_sibling_positions(now, types_of_children.map(|(_, types_now)| types_now), types, positions);
+            // OPTIMIZATION: The children both sides start or end with alike are found by their index. Only those
+            //               between them, few where a child arrived or left, are searched for.
+            let between = &mut positions_before[common_start..before.len() - common_end];
+            between.sort_unstable_by_key(|&(child, _)| child);
+            let index_before = |child, index| {
+                if index < common_start {
+                    Some(index)
+                } else if index >= now.len() - common_end {
+                    Some(before.len() - (now.len() - index))
+                } else {
+                    let found = positions_before[common_start..before.len() - common_end]
+                        .binary_search_by_key(&child, |&(child, _)| child);
+                    Some(common_start + found.ok()?)
+                }
+            };
             for (index, &(child, position)) in positions.iter().enumerate() {
                 if ![false, true]
                     .into_iter()
@@ -1477,7 +1543,7 @@ impl Live {
                     continue;
                 }
                 // An element that arrived is restyled with its descendants.
-                let Ok(before_index) = positions_before.binary_search_by_key(&child, |&(child, _)| child) else {
+                let Some(before_index) = index_before(child, index) else {
                     continue;
                 };
                 let before_position = positions_before[before_index].1;
@@ -1506,7 +1572,13 @@ impl Live {
                     if !moved {
                         continue;
                     }
-                    let mut add = |key| add_trigger(by_element, child, Trigger::Position { from_end, of_type, key });
+                    let mut add = |key| {
+                        let trigger = Trigger::Position { from_end, of_type, key };
+                        let reach = *position_reaches
+                            .entry(trigger)
+                            .or_insert_with(|| self.invalidation.reach_of(&trigger));
+                        add_reaching(by_element, child, trigger, reach);
+                    };
                     add(PositionKey::Any);
                     for &class in row.classes() {
                         add(PositionKey::Class(class));
@@ -1707,7 +1779,8 @@ impl Live {
 
         // What each element's own changes reach is followed apart from the others'.
         by_element.retain(|&(_, _, has_effects)| has_effects);
-        by_element.sort_unstable_by_key(|&(node, ..)| node);
+        // OPTIMIZATION: The changes were noted in runs of ascending elements, which a stable sort merges.
+        by_element.sort_by_key(|&(node, ..)| node);
         let mut start = 0;
         for run in by_element.chunk_by(|a, b| a.0 == b.0) {
             changes.push(start..start + run.len());
@@ -1716,10 +1789,8 @@ impl Live {
         let by_element = &*by_element;
         let moves = &*moves;
         let new_previous_siblings = &*new_previous_siblings;
-        const MOVES_PER_TASK: usize = 16;
-        const PARALLEL_MOVES_THRESHOLD: usize = 64;
-        const CHANGES_PER_TASK: usize = 8;
-        const PARALLEL_CHANGES_THRESHOLD: usize = 32;
+        const MOVES_PER_TASK: usize = 4;
+        const CHANGES_PER_TASK: usize = 2;
         let pool = state.style_layout_pool.as_ref().and_then(|pool| pool.started());
 
         let follow_moves = |chunk: &[(StyleNodeID, bool, Option<StyleNodeID>)]| {
@@ -1934,92 +2005,15 @@ impl Live {
             (follower.visits, follower.tests)
         };
 
-        let moves_work: Vec<(StyleNodeID, bool, Option<StyleNodeID>)>;
-        let moves_for_follow: &[(StyleNodeID, bool, Option<StyleNodeID>)] = if moves.len() >= PARALLEL_MOVES_THRESHOLD {
-            moves_work = moves
-                .iter()
-                .copied()
-                .filter(|&(node, left, _)| {
-                    let side = if left {
-                        TransactionFactSide::Before
-                    } else {
-                        TransactionFactSide::After
-                    };
-                    let parent = projection.parent_on(side, node);
-                    !parent.is_some_and(|parent| {
-                        !projection
-                            .structural_flags(parent)
-                            .contains(StructuralFlags::CHILDREN_READ_SIBLINGS)
-                    })
-                })
-                .collect();
-            &moves_work
-        } else {
-            moves
-        };
-        let new_previous_work: Vec<(StyleNodeID, [Option<StyleNodeID>; 2])>;
-        let new_previous_for_follow: &[(StyleNodeID, [Option<StyleNodeID>; 2])] =
-            if new_previous_siblings.len() >= PARALLEL_MOVES_THRESHOLD {
-                new_previous_work = new_previous_siblings
-                    .iter()
-                    .copied()
-                    .filter(|&(node, _)| {
-                        !tree.is_live(node)
-                            || !projection.parent(node).is_some_and(|parent| {
-                                !projection
-                                    .structural_flags(parent)
-                                    .contains(StructuralFlags::CHILDREN_READ_PREVIOUS_SIBLING)
-                            })
-                    })
-                    .collect();
-                &new_previous_work
-            } else {
-                new_previous_siblings
-            };
-
-        let needs_pool = moves_for_follow.len() >= PARALLEL_MOVES_THRESHOLD
-            || new_previous_for_follow.len() >= PARALLEL_MOVES_THRESHOLD
-            || changes.len() >= PARALLEL_CHANGES_THRESHOLD;
-        let (followed_visits, followed_tests) = match pool.as_deref() {
-            Some(pool) if needs_pool => {
-                use rayon::prelude::*;
-                pool.install(|| {
-                    let m = if moves_for_follow.len() >= PARALLEL_MOVES_THRESHOLD {
-                        moves_for_follow
-                            .par_chunks(MOVES_PER_TASK)
-                            .map(follow_moves)
-                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-                    } else {
-                        follow_moves(moves_for_follow)
-                    };
-                    let n = if new_previous_for_follow.len() >= PARALLEL_MOVES_THRESHOLD {
-                        new_previous_for_follow
-                            .par_chunks(MOVES_PER_TASK)
-                            .map(follow_new_previous)
-                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-                    } else {
-                        follow_new_previous(new_previous_for_follow)
-                    };
-                    let c = if changes.len() >= PARALLEL_CHANGES_THRESHOLD {
-                        changes
-                            .par_chunks(CHANGES_PER_TASK)
-                            .map(follow_all)
-                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-                    } else {
-                        follow_all(changes)
-                    };
-                    (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
-                })
-            }
-            _ => {
-                let m = follow_moves(moves_for_follow);
-                let n = follow_new_previous(new_previous_for_follow);
-                let c = follow_all(changes);
-                (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
-            }
-        };
-        visits += followed_visits;
-        tests += followed_tests;
+        let pool = pool.as_deref();
+        for (followed_visits, followed_tests) in [
+            follow_in_tasks(pool, moves, MOVES_PER_TASK, follow_moves),
+            follow_in_tasks(pool, new_previous_siblings, MOVES_PER_TASK, follow_new_previous),
+            follow_in_tasks(pool, changes, CHANGES_PER_TASK, follow_all),
+        ] {
+            visits += followed_visits;
+            tests += followed_tests;
+        }
         // NB: Each thread's followers add to the memo of the thread.
         for memo in self.scratch.memos.made() {
             let mut memo = memo.lock().expect("no invalidation panicked");
@@ -2027,7 +2021,8 @@ impl Live {
                 self.hints.add_for(node, bits, entry);
             }
             recycle(&mut memo.added);
-            // The path and its keys are valid only for this transaction.
+            // The filters and the path are valid only for this transaction.
+            memo.levels.clear();
             if let Some(path) = &mut memo.ancestors {
                 path.recycle();
             }
@@ -2057,8 +2052,9 @@ impl Live {
             ElementChange::Id(old, new) => [old, new]
                 .into_iter()
                 .all(|id| id.is_none() || untested(Trigger::Id(id))),
+            ElementChange::Text(argument) => untested(Trigger::Text(argument)),
             ElementChange::State(fact) => untested(Trigger::State(fact)),
-            ElementChange::Relations(..) | ElementChange::ArrivingFacts => false,
+            ElementChange::Relations { .. } => false,
             ElementChange::Feature(feature) => match feature {
                 LocalFeatureKey::Class(class) => untested(Trigger::Class(class)),
                 LocalFeatureKey::Attribute(name) => {
@@ -2072,7 +2068,7 @@ impl Live {
                 }
                 LocalFeatureKey::CustomState(custom_state) => untested(Trigger::CustomState(custom_state)),
                 LocalFeatureKey::Emptiness => untested(Trigger::Emptiness),
-                LocalFeatureKey::Language => !cfg!(target_os = "macos") && untested(Trigger::Language),
+                LocalFeatureKey::Language => !bridge::GenericFontLanguage::CHOOSES_FONTS && untested(Trigger::Language),
                 LocalFeatureKey::Directionality => untested(Trigger::Directionality),
                 LocalFeatureKey::HeadingLevel => untested(Trigger::Heading),
                 LocalFeatureKey::Part(part) => untested(Trigger::Part(part)),
@@ -2282,6 +2278,7 @@ impl Live {
         let index = RuleIndex::build(&state.rules, state.process_rule_indexes());
         self.counts.note_index_build(&index);
         self.kept_hidden_records.forget();
+        self.scratch.matched_declarations.forget();
         let renumbering = index.renumbering_from(&self.index);
         self.records.renumber_matches(&renumbering);
         self.hints.renumber_reasons(&renumbering);
@@ -2327,33 +2324,35 @@ impl Live {
         let changed_sheets = std::mem::take(&mut self.changed_sheets);
         let reordered_scopes = std::mem::take(&mut self.reordered_scopes);
         let layered_scopes = std::mem::take(&mut self.layered_scopes);
-        let matched_declarations_inputs = MatchedDeclarationsInputs::of(
-            &state.document_style_computation_inputs,
-            state.document_resource_contexts.invalidation_generation(),
-        );
-        if keyframes_moved.is_some()
-            || self
-                .scratch
-                .matched_declarations_inputs
-                .is_none_or(|inputs| !inputs.same_besides_viewport(&matched_declarations_inputs))
-        {
+        let matched_declarations_inputs = MatchedDeclarationsInputs::of(&state.document_style_computation_inputs);
+        let base_urls_version = state
+            .document_style_computation_inputs
+            .style_sheet_resource_contexts_version;
+        let base_urls_moved =
+            std::mem::replace(&mut self.scratch.base_urls_version, base_urls_version) != base_urls_version;
+        let inputs_besides_viewport_moved = self
+            .scratch
+            .matched_declarations_inputs
+            .is_none_or(|inputs| !inputs.same_besides_viewport(&matched_declarations_inputs));
+        if keyframes_moved.is_some() || base_urls_moved || inputs_besides_viewport_moved {
             self.kept_hidden_records.forget();
         }
-        // Both caches are populated by the same pass. Substitutions depend on only two of its inputs.
-        if self.scratch.matched_declarations_inputs.is_none_or(|previous| {
-            previous.in_quirks_mode != matched_declarations_inputs.in_quirks_mode
-                || previous.custom_property_registration_generation
-                    != matched_declarations_inputs.custom_property_registration_generation
-        }) {
-            self.scratch.substitutions.clear();
+        if rebuilds_index || updates_index {
+            self.facts_keeping_geometry.clear();
         }
-        if rebuilds_index
-            || !changed_rule_contents.is_empty()
-            || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
-        {
+        if rebuilds_index || updates_index || base_urls_moved || inputs_besides_viewport_moved {
+            self.rules_generation += 1;
+        }
+        if self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs) {
             self.scratch.matched_declarations.forget();
             self.scratch.matched_declarations_inputs = Some(matched_declarations_inputs);
+        } else if base_urls_moved {
+            // NB: Every history.pushState() moves them in a document without a <base>.
+            self.scratch
+                .matched_declarations
+                .forget_reading(StyleEnvironment::BASE_URLS);
         }
+        self.scratch.matched_declarations.prepare(slot_count);
         if rebuilds_index {
             self.rebuild_index(state);
         } else if updates_index {
@@ -2371,14 +2370,12 @@ impl Live {
                     layered_scopes: &layered_scopes,
                 },
             );
-            if changes.invalidates_matched_declarations() || self.index.wants_compaction() {
-                self.scratch.matched_declarations.forget();
-            }
             self.counts.note_index_update(&self.index, changes.arrived_entries);
             self.kept_hidden_records
                 .note_rule_index_update(state, &self.index, &self.records, &changes);
+            self.scratch.matched_declarations.note_rule_index_update(&changes);
             if hinted && !changes.is_empty() {
-                let roots = rule_change_roots(state, root, &changes.scopes);
+                let roots = rule_change_roots(state, root, &changes.scopes, &self.records, &self.hints);
                 let hints = &mut self.hints;
                 // NB: Entries numbered anew leave no entry to rematch an element for alone.
                 let renumbers_entries = self.index.wants_compaction() || changes.user_agent_moved;
@@ -2408,15 +2405,9 @@ impl Live {
                     self.records.renumber_matches(&numbering);
                     self.hints.renumber_reasons(&numbering);
                 } else {
-                    let died = changes.died();
-                    if let Some(&max_dead) = died.iter().max() {
-                        let mut is_dead = vec![false; max_dead as usize + 1];
-                        for &entry in died {
-                            is_dead[entry as usize] = true;
-                        }
-                        self.records.drop_dead_matches(&is_dead);
-                        self.hints.drop_dead_reasons(&is_dead);
-                    }
+                    let dead = EntrySet::of(changes.died().iter().copied());
+                    self.records.drop_dead_matches(&dead);
+                    self.hints.drop_dead_reasons(&dead);
                 }
             }
             // The entries that died leave the invalidation map, and those that arrived are added
@@ -2431,21 +2422,23 @@ impl Live {
                 self.pending_invalidation_died.clear();
                 self.pending_invalidation_arrived_from = None;
             } else if !self.invalidation_needs_rebuild && (changes.any_died() || changes.arrived_entries > 0) {
-                let pending_arrived = self.pending_invalidation_arrived_from;
+                let pending_arrived = self.pending_invalidation_arrived_from.unwrap_or(usize::MAX);
                 self.pending_invalidation_died.extend(
                     changes
                         .died()
                         .iter()
                         .copied()
-                        .filter(|&entry| pending_arrived.is_none_or(|first| entry < first)),
+                        .filter(|&entry| (entry as usize) < pending_arrived),
                 );
-                if let Some(first) = changes.first_arrived_entry {
-                    self.pending_invalidation_arrived_from =
-                        Some(pending_arrived.map_or(first, |prev| prev.min(first)));
+                if let Some(first_arrived) = changes.first_arrived_entry {
+                    let first = first_arrived as usize;
+                    self.pending_invalidation_arrived_from = Some(
+                        self.pending_invalidation_arrived_from
+                            .map_or(first, |prev| prev.min(first)),
+                    );
                 }
             }
         }
-        self.scratch.matched_declarations.prepare(slot_count);
         if hinted {
             self.mark_dirty_ancestors(&state.projection);
         }
@@ -2477,7 +2470,11 @@ impl Live {
                 let styled = parent.is_none_or(|parent| self.records.get(parent).is_some())
                     && (state.held_style_records.contains(root)
                         || std::iter::successors(parent, |&ancestor| state.projection.inheritance_parent(ancestor))
-                            .all(|ancestor| self.records.get(ancestor).is_some_and(|record| record.is_displayed())));
+                            .all(|ancestor| {
+                                self.records
+                                    .get(ancestor)
+                                    .is_some_and(|record| state.displays_descendants(ancestor, record))
+                            }));
                 if !styled {
                     for node in state.projection.style_preorder(root) {
                         self.records.forget(node);
@@ -2521,7 +2518,6 @@ impl Live {
                 suspends: true,
                 group_caches: Some(&self.scratch.groups),
                 kept_matched_declarations: Some(&self.scratch.matched_declarations),
-                shared_substitutions: Some(&self.scratch.substitutions),
                 waits_once: round + 1 < MAX_SUSPENDING_ROUNDS,
                 cache_audit: self.cache_audit,
                 traces: state.live_counters.is_tracing(),
@@ -2563,13 +2559,12 @@ impl Live {
         if let Some(roots) = roots {
             self.hints.topmost = roots;
         }
-        let mut kept = std::mem::take(&mut self.scratch.kept);
-        kept.extend(statistics.styled.iter().chain(&statistics.moved_custom_properties));
+        let kept = statistics.styled.iter().chain(&statistics.moved_custom_properties);
         let changed_start = self.uninstalled.len();
         let scratch = &mut *self.scratch;
         self.records.absorb(
             &mut scratch.cells,
-            &kept,
+            kept.clone(),
             Some(&mut self.uninstalled),
             &mut scratch.replaced,
         );
@@ -2579,15 +2574,46 @@ impl Live {
             &self.uninstalled[changed_start..],
             state.live_counters.is_tracing(),
         );
-        // NB: A record holding what the one it replaces does gives way to it where that one is
-        //     installed, which it is not for an element that arrived in the place of another. Nor
-        //     is it for one whose style the host cleared below an undisplayed element, and which a
-        //     move in the flat tree, such as to another slot, displays again with that record.
-        self.uninstalled
-            .extend(statistics.styled.iter().copied().filter(|&node| {
-                state.computed_group_sets.assigned_style_record(node).is_none()
-                    || !state.held_style_records.contains(node)
-            }));
+        // absorb queued changed records in the order it saw them, starting with the styled
+        // elements. Only check for a missing installation where it did not queue the element.
+        let changed_end = self.uninstalled.len();
+        if changed_end - changed_start != statistics.styled.len() + statistics.moved_custom_properties.len() {
+            let mut next_changed = changed_start;
+            for (index, &node) in kept.enumerate() {
+                if next_changed < changed_end && self.uninstalled[next_changed] == node {
+                    next_changed += 1;
+                    continue;
+                }
+                // NB: A record holding what the one it replaces does gives way to it where that one is
+                //     installed, which it is not for an element that arrived in the place of another. Nor
+                //     is it for one whose style the host cleared below an undisplayed element, and which a
+                //     move in the flat tree, such as to another slot, displays again with that record.
+                if index < statistics.styled.len()
+                    && (state.computed_group_sets.assigned_style_record(node).is_none()
+                        || !state.held_style_records.contains(node))
+                {
+                    self.uninstalled.push(node);
+                    continue;
+                }
+                // A read may have had the host install the record of a pseudo-element that generates no box,
+                // which no pass keeps: it goes once its element is restyled, for the next read to demand
+                // anew.
+                let holds_demanded = state.held_pseudo_style_records.get(&node).is_some_and(|held| {
+                    held.iter().any(|&(target, record)| {
+                        record != 0
+                            && super::PSEUDO_ELEMENT_KINDS.contains(&target.kind)
+                            && !self
+                                .records
+                                .pseudo_element_records(node)
+                                .iter()
+                                .any(|(generated, _)| *generated == target)
+                    })
+                });
+                if holds_demanded {
+                    self.uninstalled.push(node);
+                }
+            }
+        }
         // NB: An element moved out from below an undisplayed one may hold what it held before it moved there.
         if !self.installed_as_undisplayed.is_empty() {
             for node in &statistics.styled {
@@ -2596,27 +2622,6 @@ impl Live {
                 }
             }
         }
-        // A read may have had the host install the record of a pseudo-element that generates no box,
-        // which no pass keeps: it goes once its element is restyled, for the next read to demand
-        // anew.
-        for &node in &kept {
-            let holds_demanded = state.held_pseudo_style_records.get(&node).is_some_and(|held| {
-                held.iter().any(|&(target, record)| {
-                    record != 0
-                        && super::PSEUDO_ELEMENT_KINDS.contains(&target.kind)
-                        && !self
-                            .records
-                            .pseudo_element_records(node)
-                            .iter()
-                            .any(|(generated, _)| *generated == target)
-                })
-            });
-            if holds_demanded {
-                self.uninstalled.push(node);
-            }
-        }
-        recycle(&mut kept);
-        self.scratch.kept = kept;
         // The host clears the styles of the descendants of an element that is not displayed, but
         // for those SVG resources read: the descendants of one displayed again install the
         // records they hold anew, which the host takes as first records, whether or not the pass
@@ -2637,17 +2642,17 @@ impl Live {
         // The computed keyframes of an element's animations resolve against its context, which
         // the inputs that restyled it may have moved however its record did: the host composes
         // the animations of every element with animations the pass styled again.
-        let pseudo_element_restyles: HashSet<StyleNodeID> =
-            statistics.restyled_for_pseudo_elements.iter().copied().collect();
-        for &node in &statistics.styled {
-            if state.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0
-                && self.records.get(node).is_some()
-                && !pseudo_element_restyles.contains(&node)
-            {
-                self.compositions_owed.push(node);
-                self.uninstalled.push(node);
+        if !statistics.styled_with_animations.is_empty() {
+            let pseudo_element_restyles: HashSet<StyleNodeID> =
+                statistics.restyled_for_pseudo_elements.iter().copied().collect();
+            for &node in &statistics.styled_with_animations {
+                if self.records.get(node).is_some() && !pseudo_element_restyles.contains(&node) {
+                    self.compositions_owed.push(node);
+                    self.uninstalled.push(node);
+                }
             }
         }
+
         // Dropping what a pass replaced need not hold up the next, where it is enough to be
         // worth a task of the pool. The scratch keeps no room for that much.
         let replaced = &mut self.scratch.replaced;
@@ -2674,13 +2679,12 @@ impl Live {
             .note_moved(statistics.children_moved.iter().copied());
         // NB: A pass tells nothing of the children of an element that is not displayed, as it walks none of them.
         let records = &self.records;
-        self.kept_hidden_records.note_moved(
-            statistics
-                .styled
-                .iter()
-                .copied()
-                .filter(|&node| records.get(node).is_none_or(|record| !record.is_displayed())),
-        );
+        self.kept_hidden_records
+            .note_moved(statistics.styled.iter().copied().filter(|&node| {
+                records
+                    .get(node)
+                    .is_none_or(|record| !state.displays_descendants(node, record))
+            }));
         self.kept_hidden_records
             .note_moved(statistics.moved_custom_properties.iter().copied());
         self.bump(LiveField::Passes, 1);
@@ -2706,10 +2710,16 @@ enum RestyleScope {
     Everything,
 }
 
-/// The roots of the flat subtrees holding every element the rules of `scopes` can match: the
+/// The roots of the flat subtrees to check for changed matches of the rules of `scopes`: the
 /// document under `root`, or the hosts of the shadow trees. A shadow tree's rules reach out of it
 /// only through `:host`, `::slotted()` and `::part()`, to the host and the elements slotted into it.
-fn rule_change_roots(state: &RetainedState, root: StyleNodeID, scopes: &[TreeScopeID]) -> Vec<StyleNodeID> {
+fn rule_change_roots(
+    state: &RetainedState,
+    root: StyleNodeID,
+    scopes: &[TreeScopeID],
+    records: &RetainedRecords,
+    hints: &Hints,
+) -> Vec<StyleNodeID> {
     if scopes.contains(&TreeScopeID::DOCUMENT) {
         return vec![root];
     }
@@ -2720,7 +2730,22 @@ fn rule_change_roots(state: &RetainedState, root: StyleNodeID, scopes: &[TreeSco
         .iter()
         .filter_map(|&scope| state.scope_root(scope).and_then(|scope_root| tree.host_of(scope_root)))
         .filter(|&host| tree.is_live(host))
+        // A full rematch covers even a newly slotted element that retained its old style.
+        .filter(|&host| hints.get(host) & REMATCH_SUBTREE != REMATCH_SUBTREE)
+        // A newly connected shadow tree can adopt sheets with many others.
+        // Only retained styles can need a rematch. Check descendants too, as
+        // a new host can have an already styled node slotted into it.
+        .filter(|&host| {
+            records.get(host).is_some()
+                || tree
+                    .style_preorder(host)
+                    .skip(1)
+                    .any(|node| records.get(node).is_some())
+        })
         .collect();
+    if hosts.len() < 2 {
+        return hosts;
+    }
     hosts
         .iter()
         .copied()
@@ -2822,6 +2847,7 @@ fn trigger_order(trigger: Trigger) -> (u8, u32) {
             (12 + kind * 4 + u8::from(of_type) * 2 + u8::from(from_end), atom)
         }
         Trigger::Relative(query) => (28, query),
+        Trigger::Text(argument) => (29, argument.0),
     }
 }
 
@@ -2869,6 +2895,8 @@ struct RelativeAnchors {
 /// What a thread following changes keeps between the changes it follows in a transaction.
 #[derive(Default)]
 struct FollowScratch {
+    /// The filters this thread has used most recently in this transaction.
+    levels: SmallVec<[Box<Level>; 4]>,
     memo: CompoundMemo,
     /// Where siblings stand, now and before the transaction.
     after: MatchScratch,
@@ -2938,6 +2966,7 @@ impl FollowScratch {
         self.memo.heap_size()
             + self.after.heap_size()
             + self.before.heap_size()
+            + crate::heap_size::small_vec_bytes(&self.levels)
             + crate::heap_size::vec_bytes(&self.added)
             + self.ancestors.as_ref().map_or(0, AncestorPath::heap_size)
             + crate::heap_size::map_bytes(&self.past_arrived)
@@ -3062,10 +3091,10 @@ impl Hints {
         self.topmost.clear();
     }
 
-    /// Drop any hint reasons referencing an entry flagged in `is_dead`.
-    fn drop_dead_reasons(&mut self, is_dead: &[bool]) {
+    /// Drop any hint reasons referencing an entry of `dead`.
+    fn drop_dead_reasons(&mut self, dead: &EntrySet) {
         for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
-            reasons.retain(|&(_, entry)| !is_dead.get(entry as usize).copied().unwrap_or(false));
+            reasons.retain(|&(_, entry)| !dead.contains(entry));
         }
     }
 
@@ -3087,7 +3116,8 @@ impl Hints {
     /// Sort the entries elements are restyled for by element, for `reasons`.
     fn sort_reasons(&mut self) {
         for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
-            reasons.sort_unstable();
+            // OPTIMIZATION: What each change reaches was noted in order, in runs that a stable sort merges.
+            reasons.sort();
             reasons.dedup();
         }
     }
@@ -3154,14 +3184,7 @@ impl Hints {
     /// Note `bits` in the hint of `node`, rematching it, and its descendants where they are
     /// restyled, against the whole rule index.
     fn add(&mut self, node: StyleNodeID, bits: HintBits) {
-        let mut bits = bits;
-        if bits & RESTYLE_SELF != 0 {
-            bits |= MATCH_SELF;
-        }
-        if bits & RESTYLE_DESCENDANTS != 0 {
-            bits |= MATCH_DESCENDANTS;
-        }
-        self.mark(node, bits);
+        self.mark(node, traversal::rematched_in_full(bits));
     }
 
     fn mark(&mut self, node: StyleNodeID, bits: HintBits) {
@@ -3336,6 +3359,7 @@ struct Follower<'a> {
     subtrees_left: bool,
     /// Whether every entry decides in the document's tree, which is the group answers are shared in.
     all_in_the_document: bool,
+    levels: &'a mut SmallVec<[Box<Level>; 4]>,
     memo: &'a mut CompoundMemo,
     /// The hints the elements followed to get, with the rule index entry each is for, or
     /// `u32::MAX` for every entry.
@@ -3352,6 +3376,8 @@ type Links = SmallVec<[Dependency; 8]>;
 struct Level {
     links: Links,
     filter: LinkFilter,
+    /// This level without its child combinators, where it has any.
+    descendants: OnceCell<Box<Level>>,
     /// Whether every link is a descendant combinator's, which reaches the children's descendants
     /// too.
     all_descendant: bool,
@@ -3376,6 +3402,7 @@ impl Level {
         subtree_keys.sort_unstable();
         subtree_keys.dedup();
         Self {
+            descendants: OnceCell::new(),
             filter: LinkFilter::of(map, &links),
             all_descendant: links
                 .iter()
@@ -3384,6 +3411,23 @@ impl Level {
             subtree_keys,
             reaches_every_subtree,
         }
+    }
+
+    /// The links that reach below every child, which are the level's own
+    /// when all its links are descendant combinators.
+    fn continuing(&self, map: &InvalidationMap) -> &Level {
+        if self.all_descendant {
+            return self;
+        }
+        self.descendants.get_or_init(|| {
+            let links = self
+                .links
+                .iter()
+                .copied()
+                .filter(|&link| map.step(link).combinator == ReachCombinator::Descendant)
+                .collect();
+            Box::new(Level::of(map, links))
+        })
     }
 
     /// Whether a link may reach an element of a subtree whose keys `summary` summarizes: an element is tested only
@@ -3403,6 +3447,7 @@ impl<'a> Follower<'a> {
         let projection = &state.projection;
         let FollowScratch {
             memo,
+            levels,
             after: after_workspace,
             before: before_workspace,
             added,
@@ -3427,6 +3472,7 @@ impl<'a> Follower<'a> {
             subtrees_left: false,
             all_in_the_document: index.decides_only_in_the_document(),
             memo,
+            levels,
             added,
             ancestors,
             visits: 0,
@@ -3657,7 +3703,8 @@ impl<'a> Follower<'a> {
                         anchors
                             .chain_keys_carried
                             .entry(reached)
-                            .or_insert_with(|| self.chain_keys_carried(row))[word]
+                            .or_insert_with(|| self.map.queries_with_chain_keys_among(&unordered_triggers_of(row)))
+                            [word]
                             & bit
                             != 0
                     }
@@ -3668,25 +3715,6 @@ impl<'a> Follower<'a> {
                 }
             }
         }
-    }
-
-    /// The queries an element with the facts `row` carries a key of the argument chain of, or that
-    /// name no keys, as bits by query.
-    fn chain_keys_carried(&self, row: ProjectionRow<'_>) -> SmallVec<[u64; 1]> {
-        let triggers = unordered_triggers_of(row);
-        let mut carried: SmallVec<[u64; 1]> = smallvec::smallvec![0; self.map.query_count().div_ceil(64)];
-        for query in self.map.queries() {
-            let entry = self.map.relative(query);
-            let query = self.map.query_slot(query);
-            if entry
-                .chain_keys
-                .as_ref()
-                .is_none_or(|keys| keys.iter().any(|key| triggers.contains(key)))
-            {
-                carried[query / 64] |= 1 << (query % 64);
-            }
-        }
-        carried
     }
 
     /// Test the anchors of the relative query `query` that `element`, on `side`, stands to as the
@@ -3869,7 +3897,10 @@ impl<'a> Follower<'a> {
         let entry = self.map.relative(query);
         let entry_number = self.map.relative_entry(query);
         let in_shadow_tree = entry.in_shadow_tree;
-        let shadow_root = self.scope_shadow_root(entry_number, anchor)?;
+        let shadow_root = match entry.in_host_context_argument {
+            true => self.shadow_root_around(anchor),
+            false => self.scope_shadow_root(entry_number, anchor)?,
+        };
         let selector = self.index.entry_selector(entry_number);
         let argument = entry.argument(selector);
         let document = self.document;
@@ -3890,6 +3921,12 @@ impl<'a> Follower<'a> {
         evaluator
             .matches_relative_query(selector, argument, in_shadow_tree, anchor, document)
             .ok()
+    }
+
+    fn shadow_root_around(&self, element: StyleNodeID) -> Option<StyleNodeID> {
+        self.projection
+            .shadow_host_of(element)
+            .and_then(|host| self.projection.shadow_root_of(host))
     }
 
     /// The shadow root of the tree the sheet of the rule index entry `entry` is attached to,
@@ -3950,11 +3987,12 @@ impl<'a> Follower<'a> {
             links.dedup();
         }
         if !down.is_empty() {
-            self.descend(node, &down);
+            self.descend(node, down);
         }
-        if !across.is_empty() {
-            let first = self.projection.next_element_sibling(node);
-            self.walk_siblings(first, &Level::of(self.map, Links::new()), across);
+        if !across.is_empty()
+            && let Some(first) = self.projection.next_element_sibling(node)
+        {
+            self.with_level(Links::new(), |this, level| this.walk_siblings(first, level, across));
         }
     }
 
@@ -3962,7 +4000,7 @@ impl<'a> Follower<'a> {
     /// the sibling before it.
     fn follow_across(&mut self, first: StyleNodeID, links: &[Dependency]) {
         let across: Links = links.iter().copied().collect();
-        self.walk_siblings(Some(first), &Level::of(self.map, Links::new()), across);
+        self.with_level(Links::new(), |this, level| this.walk_siblings(first, level, across));
     }
 
     /// File a link followed from `node` with the ones reaching its children and descendants or
@@ -4085,13 +4123,12 @@ impl<'a> Follower<'a> {
         }
     }
 
-    /// Test the children of `parent` against the links in `down`, and their descendants against
+    /// Test the children of `parent` against `links`, and their descendants against
     /// the descendant combinators' among them.
-    fn descend(&mut self, parent: StyleNodeID, down: &[Dependency]) {
+    fn descend(&mut self, parent: StyleNodeID, mut links: Links) {
         // NB: A link whose key no element below the parent carries is tested against none of them.
         let summary = self.projection.subtree_keys(parent);
         let (map, mut dropped) = (self.map, Links::new());
-        let mut links: Links = down.iter().copied().collect();
         links.retain(|link| {
             let reaches = map
                 .step(*link)
@@ -4107,28 +4144,42 @@ impl<'a> Follower<'a> {
             dropped.is_empty() || self.no_element_below_carries_a_key(parent, &Level::of(map, dropped)),
             "the summary of the keys below an element lacks a key one of them carries"
         );
-        if links.is_empty() {
-            return;
+        if !links.is_empty()
+            && let Some(first) = self.projection.first_element_child(parent)
+        {
+            self.with_level(links, |this, level| this.walk_siblings(first, level, Links::new()));
         }
-        let level = Level::of(map, links);
-        let first = self.projection.first_element_child(parent);
-        self.walk_siblings(first, &level, Links::new());
+    }
+
+    /// Siblings and cousins often carry the same links to their children.
+    /// The invalidation map and the projection stay fixed for this transaction,
+    /// so equal link lists can share a filter even across separate descents.
+    fn with_level(&mut self, links: Links, walk: impl FnOnce(&mut Self, &Level)) {
+        const CAPACITY: usize = 16;
+        // Take the filter out while walking. Descending can reuse any other
+        // filter, including ones left by earlier walks on this thread.
+        let level = match self.levels.iter().rposition(|level| level.links == links) {
+            Some(slot) => self.levels.remove(slot),
+            None => Box::new(Level::of(self.map, links)),
+        };
+        walk(self, &level);
+        if self.levels.len() == CAPACITY {
+            self.levels.remove(0);
+        }
+        self.levels.push(level);
     }
 
     /// Test `first` and its later siblings against the links of `level`, which reach every child
     /// of their parent, and those in `across`, which reach the siblings after the one they were
     /// followed from.
-    fn walk_siblings(&mut self, first: Option<StyleNodeID>, level: &Level, across: Links) {
+    fn walk_siblings(&mut self, first: StyleNodeID, level: &Level, across: Links) {
         let (tree, map) = (self.projection, self.map);
-        // The links the descendants of every sibling are tested against: the level's own, where
-        // they all are a descendant combinator's.
-        let mut built: Option<Level> = None;
         let mut candidates: SmallVec<[Dependency; 8]> = SmallVec::new();
         // NB: The links reaching later siblings are tested against each sibling of the run, so
         //     their steps are looked up once, as they join it.
         let mut across: SmallVec<[(Dependency, Step); 4]> =
             across.into_iter().map(|link| (link, map.step(link))).collect();
-        let mut sibling = first;
+        let mut sibling = Some(first);
         while let Some(current) = sibling {
             // NB: With no link left to test or to descend with, no later sibling can be reached.
             if level.links.is_empty() && across.is_empty() {
@@ -4141,24 +4192,11 @@ impl<'a> Follower<'a> {
             self.visits += 1;
             candidates.clear();
             level.filter.candidates(row, &mut candidates);
-            let continuing = match level.all_descendant {
-                true => level,
-                false => &*built.get_or_insert_with(|| {
-                    Level::of(
-                        map,
-                        level
-                            .links
-                            .iter()
-                            .copied()
-                            .filter(|&link| map.step(link).combinator == ReachCombinator::Descendant)
-                            .collect(),
-                    )
-                }),
-            };
+            let continuing = level.continuing(map);
             // NB: Most elements of a walk are tested against no link, and only pass the level's on to their children.
             if candidates.is_empty() && across.is_empty() {
                 if !continuing.links.is_empty()
-                    && let first_child @ Some(_) = tree.first_element_child(current)
+                    && let Some(first_child) = tree.first_element_child(current)
                     && self.reaches_below(current, continuing)
                 {
                     self.walk_siblings(first_child, continuing, Links::new());
@@ -4196,10 +4234,9 @@ impl<'a> Follower<'a> {
                     across.push((link, map.step(link)));
                 }
             }
-            let first_child = tree.first_element_child(current);
-            if first_child.is_none() {
+            let Some(first_child) = tree.first_element_child(current) else {
                 continue;
-            }
+            };
             if added.is_empty() {
                 if !continuing.links.is_empty() && self.reaches_below(current, continuing) {
                     self.walk_siblings(first_child, continuing, Links::new());
@@ -4209,10 +4246,11 @@ impl<'a> Follower<'a> {
                 links.extend(added);
                 links.sort_unstable();
                 links.dedup();
-                let level = Level::of(map, links);
-                if self.reaches_below(current, &level) {
-                    self.walk_siblings(first_child, &level, Links::new());
-                }
+                self.with_level(links, |this, level| {
+                    if this.reaches_below(current, level) {
+                        this.walk_siblings(first_child, level, Links::new());
+                    }
+                });
             }
         }
     }
@@ -4462,7 +4500,10 @@ impl<'a> Follower<'a> {
         if before && !self.projection.is_connected_on(TransactionFactSide::Before, element) {
             return Some(false);
         }
-        let shadow_root = self.scope_shadow_root(compound.entry, element)?;
+        let shadow_root = match self.map.is_in_host_context_argument(compound) {
+            true => self.shadow_root_around(element),
+            false => self.scope_shadow_root(compound.entry, element)?,
+        };
         // NB: A compound testing names alone is answered by the element's facts, but on the host of
         //     the shadow tree its rule decides in, which is featureless there.
         let names = self.map.operand_names(compound);
@@ -4589,8 +4630,10 @@ impl StyleEngine {
             compositions_owed: Vec::new(),
             installation: Default::default(),
             released_compositions: Default::default(),
+            hidden_by_composition: Vec::new(),
             deferring_passes: 0,
             generation: 0,
+            rules_generation: 0,
             demanded: Default::default(),
             kept_hidden: self
                 .retained
@@ -4599,6 +4642,7 @@ impl StyleEngine {
                 .filter(|&node| self.retained.keeps_style_in_display_none_subtree(node))
                 .collect(),
             kept_hidden_records: Default::default(),
+            facts_keeping_geometry: Default::default(),
         }));
         let started = Instant::now();
         self.live_pass(root, true);
@@ -4667,6 +4711,15 @@ impl StyleEngine {
         }
     }
 
+    /// Note that the host kept `record` as the style of `node`, which the installation told it to clear: `node` is
+    /// below an element whose record is not displayed, and which the animations composed over that record display.
+    pub(in super::super) fn keep_descendant_style(&mut self, node: StyleNodeID, record: Option<Arc<Record>>) {
+        // NB: One the host has yet to swap in is noted already.
+        if !self.retained.held_style_records.contains(node) {
+            self.retained.set_held_style_record(node, record);
+        }
+    }
+
     /// Restyle the children of `node` that compute from what the composition of its animations
     /// moved since `held`, in the next pass of the engine.
     pub(in super::super) fn note_composition_moved(&mut self, node: StyleNodeID, held: HeldComposition) {
@@ -4692,6 +4745,9 @@ impl StyleEngine {
         let display = |payloads: &crate::css::computed_values::StyleGroups| {
             crate::css::computed_value_views::ComputedValuesView::of(payloads).display()
         };
+        // An element whose record is not displayed has styled descendants just while a composition displays it.
+        let is_displayed = are_displayed(view.payloads);
+        let display_flips = !are_displayed(view.base_payloads) && is_displayed != are_displayed(&held.payloads);
         let font_size_animated = HeldComposition::animates_font_size(&view);
         let impact =
             match custom_properties == held.custom_properties && display(view.payloads) == display(&held.payloads) {
@@ -4710,7 +4766,19 @@ impl StyleEngine {
                 .is_some_and(|kept| kept != root_font);
         if let Some(mut live) = self.retained.live_style.take() {
             live.generation += 1;
-            live.note_composition_moved(&self.retained, node, impact);
+            match display_flips && !is_displayed {
+                true => {
+                    live.hints.reserve(self.retained.projection.element_slot_count());
+                    live.hints.mark(node, RESTYLE_SELF);
+                    live.hidden_by_composition.push(node);
+                    live.uninstalled.push(node);
+                }
+                false => live.note_composition_moved(&self.retained, node, impact),
+            }
+            if display_flips && is_displayed {
+                live.hints
+                    .mark(node, RESTYLE_PSEUDO_ELEMENTS | RESTYLE_DESCENDANTS | MATCH_DESCENDANTS);
+            }
             if font_size_animated != held.font_size_animated {
                 live.note_animated_font_size_came_or_went(&self.retained, node);
             }
@@ -4755,7 +4823,7 @@ impl StyleEngine {
     /// document, and answer the rows installing the records that replaced the ones the host has.
     pub(in super::super) fn install_restyled(&mut self, root: StyleNodeID) -> Vec<PublishedStyleDeltaRecord> {
         #[cfg(test)]
-        let _section = super::allocation_count::StyleSection::enter();
+        let _section = libweb_test_allocations::StyleSection::enter();
         self.live_restyle(root);
         let kept_hidden = self.demand_kept_hidden();
         let Some(mut live) = self.retained.live_style.take() else {
@@ -4780,6 +4848,7 @@ impl StyleEngine {
         recycle(&mut live.uninstalled);
         recycle(&mut live.plans_owed);
         recycle(&mut live.compositions_owed);
+        recycle(&mut live.hidden_by_composition);
         // NB: An installation no one took, such as one a hover on a fork of the render state made,
         //     lets go of the records it pinned as the next takes its place.
         for record in std::mem::replace(&mut *live.installation, installation).pinned_records {

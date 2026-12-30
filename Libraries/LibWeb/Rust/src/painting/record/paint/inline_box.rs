@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::painting::first_line::LineStyles;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::paint::background::BackgroundBox;
 use crate::painting::record::trace::Observer;
@@ -17,6 +18,7 @@ use crate::painting::record::paint::border::{
 };
 use crate::painting::record::paint::{background, outline, text};
 use crate::painting::record::{PaintPhase, PaintRecorder};
+use crate::painting::space::Space;
 use crate::painting::style_queries;
 
 pub(crate) fn paint<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId, phase: PaintPhase) {
@@ -63,8 +65,11 @@ fn paint_pieces<O: Observer>(
     let root_positions = recorder.line_root_positions(root);
     let layout_arena = recorder.source;
     let side = layout_arena.committed_side_data(root);
+    let space = recorder.space_inside(paintable);
     let root_position_of = |piece: &crate::layout::inline_content::InlineBoxPieceRecord| {
-        root_positions.of_line(side.lines(), piece.line_index as usize)
+        root_positions
+            .of_line(side.lines(), piece.line_index as usize)
+            .in_space(space)
     };
     let root_pieces = &side.inline_box_pieces();
     let piece_indices = only_piece_indices.unwrap_or_else(|| side.inline_box_piece_indices(paintable));
@@ -132,10 +137,15 @@ fn paint_pieces<O: Observer>(
             if piece.is_geometry_only_placeholder {
                 continue;
             }
+            let line_styles = LineStyles::of_line(recorder.source, root, piece.line_index);
+            if line_styles.first_line_opacity() == 0.0 {
+                continue;
+            }
             let border_box_rect = CssPixelRect::from(piece.border_box_rect).translated_by(root_position_of(piece));
             let padding_box_rect = piece.shrunken_by_present_edges(border_box_rect, border);
             let border_radii = recorder.piece_border_radii(paintable, piece);
-            if !background_is_propagated_to_root {
+            let style_on_line = line_styles.style(paintable);
+            if !background_is_propagated_to_root && let Some(style_on_line) = style_on_line {
                 let (area, slice) = background_boxes_of_piece(
                     *piece_index,
                     BackgroundBox {
@@ -144,15 +154,21 @@ fn paint_pieces<O: Observer>(
                     },
                     background_strip.as_deref(),
                 );
+                // FIXME: Padding and borders in font-relative lengths are others on a line with a ::first-line, which
+                //        background-origin, background-clip and the painted borders should follow.
                 background::paint_background_within(
                     recorder,
                     paintable,
+                    style_on_line,
                     BackgroundPart::InlinePiece(*piece_index),
                     area,
                     None,
                     slice,
                 );
             }
+            let Some(shadow_style) = style_on_line.or(style) else {
+                continue;
+            };
             if let (Some(strip), Some(style)) = (&shadow_strip, style) {
                 let strip_rect = strip.rect_of_piece_at(*piece_index, border_box_rect);
                 let strip_radii = crate::painting::visual_context::node_values::piece_border_radii_data(
@@ -163,7 +179,10 @@ fn paint_pieces<O: Observer>(
                 );
                 // NB: A slice ends only where the box breaks: On every other side, the shadow reaches out as far as
                 //     it does from the whole box.
-                let reach = shadow_layers
+                let reach = shadow_style
+                    .effects()
+                    .box_shadows
+                    .as_slice()
                     .iter()
                     .map(|layer| {
                         CssPixels::from_raw(layer.offset_x.saturating_abs())
@@ -200,6 +219,7 @@ fn paint_pieces<O: Observer>(
                     crate::painting::record::paint::shadow::paint_box_shadow(
                         recorder,
                         paintable,
+                        shadow_style,
                         strip_rect,
                         strip_rect.shrunken(border.top, border.right, border.bottom, border.left),
                         strip_radii,
@@ -209,6 +229,7 @@ fn paint_pieces<O: Observer>(
                 crate::painting::record::paint::shadow::paint_box_shadow(
                     recorder,
                     paintable,
+                    shadow_style,
                     border_box_rect,
                     padding_box_rect,
                     border_radii,
@@ -228,7 +249,12 @@ fn paint_pieces<O: Observer>(
             if piece.is_geometry_only_placeholder {
                 continue;
             }
-            let borders_data = style_borders_data(style, border, piece.present_edges, &converter);
+            let line_styles = LineStyles::of_line(recorder.source, root, piece.line_index);
+            if line_styles.first_line_opacity() == 0.0 {
+                continue;
+            }
+            let style_on_line = line_styles.style(paintable).unwrap_or(style);
+            let borders_data = style_borders_data(style_on_line, border, piece.present_edges, &converter);
             let border_radii = recorder.piece_border_radii(paintable, piece);
             paint_box_borders(
                 recorder,
@@ -250,16 +276,19 @@ fn paint_pieces<O: Observer>(
             node,
             recorder.inputs.accessibility_focus_target,
             || recorder.window_is_focused(),
-            recorder.inputs.outline_auto_color.0,
         );
         for piece_index in piece_indices {
             let piece = &root_pieces[*piece_index as usize];
             if piece.is_geometry_only_placeholder {
                 continue;
             }
+            if LineStyles::of_line(recorder.source, root, piece.line_index).first_line_opacity() == 0.0 {
+                continue;
+            }
             let border_radii = recorder.piece_border_radii(paintable, piece);
             outline::paint_outline(
                 recorder,
+                paintable,
                 outline,
                 outline_offset,
                 CssPixelRect::from(piece.border_box_rect).translated_by(root_position_of(piece)),
@@ -282,7 +311,7 @@ fn paint_pieces<O: Observer>(
         {
             let color = caret.color;
             if color.alpha() != 0 {
-                let rect = recorder.converter.rounded_device_rect(caret.rect);
+                let rect = recorder.converter.rounded_device_rect(caret.rect.in_space(space));
                 recorder
                     .recorder
                     .paint_caret(rect, color, caret.blink_cycle_start_time_ns, caret.should_blink);
@@ -319,9 +348,11 @@ fn background_boxes_of_piece(
     }
 }
 
+/// Calls `visit` with the boxes that each piece of the inline box in `slot` draws its background in, in `space`.
 pub(crate) fn for_each_background_piece(
     arena: &impl PaintRead,
     slot: NodeSlotId,
+    space: Space,
     mut visit: impl FnMut(BackgroundPart, BackgroundBox, Option<BackgroundBox>),
 ) {
     use crate::painting::paintable_geometry as geometry;
@@ -336,13 +367,15 @@ pub(crate) fn for_each_background_piece(
         return;
     };
     let side = arena.committed_side_data(root);
-    let positions = geometry::LineRootPositions::new(arena, root);
+    let positions = geometry::LineRootPagePositions::new(arena, root);
     let border = geometry::committed_border(arena, slot);
     let has_borders = style_queries::has_css_borders(style);
     let pieces = || {
         side.inline_box_piece_indices(slot).iter().filter_map(|&index| {
             let piece = &side.inline_box_pieces()[index as usize];
-            let position = positions.of_line(side.lines(), piece.line_index as usize);
+            let position = positions
+                .of_line(side.lines(), piece.line_index as usize)
+                .in_space(space);
             (!piece.is_geometry_only_placeholder).then(|| {
                 (
                     index,

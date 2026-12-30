@@ -22,6 +22,32 @@ pub struct StyleNodeIdAllocator {
     texts: IdentitySpace,
 }
 
+/// An arrival takes the most recently released identities, followed by consecutive new ones.
+/// The host and the engine need the same identities in the same order.
+#[derive(Clone)]
+pub(crate) struct MintedElements {
+    pub(super) reused: smallvec::SmallVec<[StyleNodeID; 1]>,
+    pub(super) fresh: std::ops::Range<u32>,
+}
+
+impl MintedElements {
+    pub(super) fn len(&self) -> usize {
+        self.reused.len() + self.fresh.len()
+    }
+
+    pub(super) fn only(&self) -> StyleNodeID {
+        assert_eq!(self.len(), 1);
+        self.iter().next().unwrap()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = StyleNodeID> + Clone {
+        self.reused
+            .iter()
+            .copied()
+            .chain(self.fresh.clone().map(StyleNodeID::element))
+    }
+}
+
 /// One space: the index past every identity minted so far, and the indexes released for reuse.
 #[derive(Clone)]
 struct IdentitySpace {
@@ -57,9 +83,16 @@ impl Default for StyleNodeIdAllocator {
 }
 
 impl StyleNodeIdAllocator {
+    /// How many text identities the next batch can reuse before allocating new ones.
+    /// The rest have never been handed out, so there is no state to clear for them.
+    pub(super) fn reusable_text_count(&self) -> usize {
+        self.texts.released.len()
+    }
+
     /// Mints an identity for an element, a shadow root or the document.
-    pub fn mint_element(&mut self) -> StyleNodeID {
-        StyleNodeID::element(self.elements.mint())
+    #[cfg(test)]
+    fn mint_element(&mut self) -> StyleNodeID {
+        self.mint_elements(1).only()
     }
 
     /// Mints an identity for a text node.
@@ -67,10 +100,25 @@ impl StyleNodeIdAllocator {
         StyleNodeID::text(self.texts.mint())
     }
 
-    /// Mints an identity into each slot of `out`: text identities where `text`, otherwise element ones.
-    pub fn mint(&mut self, text: bool, out: &mut [u32]) {
-        for slot in out {
-            *slot = if text { self.mint_text() } else { self.mint_element() }.raw();
+    /// Mint the identities of the elements and shadow roots in an arrival.
+    pub(super) fn mint_elements(&mut self, count: usize) -> MintedElements {
+        let reused = self.elements.released.len().min(count);
+        let first = self.elements.next;
+        let new_count = u32::try_from(count - reused).expect("element index space exhausted");
+        self.elements.next = first
+            .checked_add(new_count)
+            .filter(|&end| end <= super::tree::TEXT_STYLE_NODE_BIT)
+            .expect("element index space exhausted");
+        let start = self.elements.released.len() - reused;
+        MintedElements {
+            reused: self
+                .elements
+                .released
+                .drain(start..)
+                .rev()
+                .map(StyleNodeID::element)
+                .collect(),
+            fresh: first..self.elements.next,
         }
     }
 
@@ -96,10 +144,45 @@ mod tests {
         assert_eq!(allocator.mint_element(), StyleNodeID::element(2));
         assert_eq!(allocator.mint_text(), StyleNodeID::text(1));
         allocator.release(&[StyleNodeID::element(1).raw(), StyleNodeID::text(1).raw()]);
+        assert_eq!(allocator.reusable_text_count(), 1);
         assert_eq!(allocator.mint_text(), StyleNodeID::text(1));
+        assert_eq!(allocator.reusable_text_count(), 0);
         assert_eq!(allocator.mint_text(), StyleNodeID::text(2));
         assert_eq!(allocator.mint_element(), StyleNodeID::element(1));
         assert_eq!(allocator.mint_element(), StyleNodeID::element(3));
+    }
+
+    #[test]
+    fn reused_identities_are_a_prefix_of_the_batch() {
+        let mut allocator = StyleNodeIdAllocator::default();
+        let nodes = allocator.mint_elements(3);
+        assert!(nodes.reused.is_empty());
+        assert_eq!(nodes.fresh, 1..4);
+        allocator.release(&nodes.iter().map(|node| node.raw()).collect::<Vec<_>>());
+        assert_eq!(allocator.mint_elements(1).reused.len(), 1);
+        let nodes = allocator.mint_elements(3);
+        assert_eq!(nodes.reused.len(), 2);
+        assert_eq!(nodes.fresh, 4..5);
+        assert_eq!(nodes.iter().collect::<Vec<_>>(), [2, 1, 4].map(StyleNodeID::element));
+        assert_eq!(allocator.mint_element(), StyleNodeID::element(5));
+    }
+
+    #[test]
+    fn only_a_new_slot_needs_room_in_the_element_identity_space() {
+        let mut allocator = StyleNodeIdAllocator::default();
+        allocator.elements.next = super::super::tree::TEXT_STYLE_NODE_BIT - 1;
+        let last = allocator.mint_element();
+        allocator.release(&[last.raw()]);
+        assert_eq!(allocator.mint_elements(0).len(), 0);
+        assert_eq!(allocator.mint_element(), last);
+    }
+
+    #[test]
+    #[should_panic(expected = "element index space exhausted")]
+    fn a_batch_cannot_issue_a_text_identity_for_an_element() {
+        let mut allocator = StyleNodeIdAllocator::default();
+        allocator.elements.next = super::super::tree::TEXT_STYLE_NODE_BIT - 1;
+        allocator.mint_elements(2);
     }
 
     #[test]

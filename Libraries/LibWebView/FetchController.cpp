@@ -16,6 +16,7 @@
 #include <LibFetch/Fetch/Engine/NetworkActivityObservers.h>
 #include <LibFetch/Fetch/Engine/NetworkLoadRequest.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibFetch/Fetch/Engine/WholeBodyRead.h>
 #include <LibFetch/Fetch/Fetching/EngineFetching.h>
 #include <LibFetch/Fetch/Fetching/FetchEngine.h>
 #include <LibFetch/Fetch/Fetching/NetworkObserverHooks.h>
@@ -28,7 +29,6 @@
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibHTTP/Cache/Utilities.h>
-#include <LibHTTP/HSTSPreloadData.h>
 #include <LibHTTP/Header.h>
 #include <LibRequests/Request.h>
 #include <LibThreading/ThreadPool.h>
@@ -42,8 +42,8 @@
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FetchController.h>
-#include <LibWebView/HSTSStore.h>
 #include <LibWebView/Utilities.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebDriverBiDi.h>
 
 namespace WebView {
@@ -60,10 +60,8 @@ public:
 
     virtual Optional<bool> known_answer(String const& host) const override
     {
-        if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase()))
-            return true;
         auto session = m_session.strong_ref();
-        return session && session->hsts_store && session->hsts_store->is_known_hsts_host(host);
+        return session && session->is_known_hsts_host(host);
     }
 
     virtual void look_up(Web::Fetch::Infrastructure::FetchParams const&, String const& host, Function<void(bool is_known)> on_answer) override
@@ -75,6 +73,46 @@ private:
     WeakPtr<BrowsingSession> m_session;
 };
 
+class SessionAuthenticationEntries final : public Web::Fetch::Engine::AuthenticationEntries {
+public:
+    explicit SessionAuthenticationEntries(BrowsingSession& session)
+        : m_session(session)
+    {
+    }
+
+    virtual void look_up(Web::Fetch::Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer) override
+    {
+        Optional<u64> entry_id;
+        auto site = top_level_site(fetch_params);
+        if (auto session = m_session.strong_ref(); session && site.has_value())
+            entry_id = session->authentication_store.entry_for_realm(*site, url, realm);
+        on_answer(entry_id);
+    }
+
+    // Navigating prompts for a navigation request, and no other fetch of this process has a user to prompt.
+    virtual Function<void()> prompt(Web::Fetch::Infrastructure::FetchParams const&, URL::URL const&, ByteString const&, Function<void(Optional<u64> entry_id)> on_complete) override
+    {
+        on_complete({});
+        return [] { };
+    }
+
+    virtual void store_url_credentials(Web::Fetch::Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm) override
+    {
+        auto site = top_level_site(fetch_params);
+        if (auto session = m_session.strong_ref(); session && site.has_value())
+            session->authentication_store.set_credentials(*site, url, realm, AuthenticationStore::credentials_of(url));
+    }
+
+private:
+    static Optional<Utf16String> top_level_site(Web::Fetch::Infrastructure::FetchParams const& fetch_params)
+    {
+        auto network_isolation_key = Web::Fetch::Infrastructure::determine_the_network_partition_key(fetch_params.request());
+        return network_isolation_key.map([](auto const& key) { return key.top_level_site; });
+    }
+
+    WeakPtr<BrowsingSession> m_session;
+};
+
 }
 
 Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
@@ -83,6 +121,7 @@ Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = make_ref_counted<SessionKnownHSTSHostProvider>(session),
+            .authentication_entries = make_ref_counted<SessionAuthenticationEntries>(session),
             .preflight_cache = make_ref_counted<Web::Fetch::Infrastructure::PreflightCache>(),
         };
         auto engine = make<Web::Fetch::Fetching::FetchEngine>(ui_process_network_activity_observers(), make<Web::Fetch::Engine::FetchEngineRecords::Agent>());
@@ -94,6 +133,19 @@ Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
 NonnullRefPtr<NetworkLoader> NetworkLoader::create(ClientProvider client_provider, ContentBlocking content_blocking, MayReadLocalFile may_read_local_file)
 {
     return adopt_ref(*new NetworkLoader(move(client_provider), content_blocking, may_read_local_file));
+}
+
+NonnullRefPtr<NetworkLoader> NetworkLoader::create(BrowsingSession& session, ViewImplementation const* view, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame, RefPtr<PartitionedRequestServerClient> previous_client)
+{
+    auto content_blocking = Application::the().content_blocking_enabled() ? ContentBlocking::Enabled : ContentBlocking::Disabled;
+    auto performance_owner = view ? view->owner_view_id().value_or(view->view_id()) : Optional<u64> {};
+    auto network_loader = create(client_provider_for(session, performance_owner, move(frame), move(previous_client)), content_blocking, may_read_local_file);
+    if (Application::web_content_options().proxy_autoconfig_url.has_value())
+        network_loader->set_uses_proxy_autoconfig();
+    if (view && view->disk_cache_enabled_for_navigations_for_testing())
+        network_loader->set_disk_cache_enabled_for_testing();
+    network_loader->set_sites_without_content_blocking(Application::the().sites_without_content_blocking());
+    return network_loader;
 }
 
 NonnullRefPtr<Web::LoaderConfigSnapshot const> NetworkLoader::loader_config() const
@@ -122,7 +174,7 @@ NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession
         if (previous_client && sites.has_value() && previous_client->sites() == sites && previous_client->client().is_open()) {
             auto id = previous_client->client_id();
             auto instance = RequestServerManager::the().instance_for_client(id);
-            if (instance && &instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
+            if (instance && instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
                 return NonnullRefPtr { *previous_client };
         }
         return PartitionedRequestServerClient::connect(*session, sites, performance_owner, frame);
@@ -210,7 +262,13 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
         headers_for_testing->set({ HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv });
         headers = headers_for_testing;
     }
-    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication());
+    if (m_silent_auth_cookie_status.has_value()) {
+        request.set_web_request_type({});
+        if (auto const& previous = request.url_that_redirected(); previous.has_value() && !previous->origin().is_same_site(request.url()->origin()))
+            m_silent_auth_cookie_status = HTTP::Cookie::SameSiteStatus::CrossSite;
+        request.set_same_site_context({ .status = *m_silent_auth_cookie_status, .is_top_level_navigation = false, .is_safe_method = request.same_site_context().is_safe_method });
+    }
+    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id());
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
@@ -273,7 +331,7 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
 
     auto extension = Application::extension_registry().extension_for_url(url);
     Optional<ExtensionResourceAccess> access;
-    if (extension) {
+    if (extension && extension->may_run_in(m_extension_access.is_private)) {
         switch (m_extension_access.scope) {
         case ExtensionNavigationAccess::Scope::None:
             break;
@@ -299,9 +357,12 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
         return;
     }
 
+    // NB: An extension's own pages must load while its background page starts, so those navigations wait for no listener.
+    auto waits_for_listeners = access != ExtensionResourceAccess::All || !request.is_navigation_request();
+
     // NB: A fetch that was stopped before this load started has closed its requester already, and nothing would retire
     //     the event of the load. A load that waits for no listener has no event, so it goes on.
-    if (access != ExtensionResourceAccess::All && m_requester_closed) {
+    if (waits_for_listeners && m_requester_closed) {
         Core::deferred_invoke([on_complete = move(on_complete)] {
             on_complete(false, {}, "The load was stopped"sv, {});
         });
@@ -326,15 +387,13 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
             on_complete(true, {}, {}, {});
         });
     };
-    // NB: The extension's blocking listeners may cancel a navigation to its web-accessible files, as they may cancel a
-    //     page's request for one. A navigation that may load every file comes from the extension or the browser's UI:
-    //     the extension's own pages must load while its background page starts, so they wait for no listener.
-    if (access == ExtensionResourceAccess::All) {
+    if (!waits_for_listeners) {
         load(true);
         return;
     }
     auto const& frame = m_extension_access.frame;
-    ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = request.web_request_document_url(), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = frame.inherited_url.has_value() ? frame.inherited_url : request.web_request_document_url(), .document_origin = frame.document_origin, .parent_document_url = frame.parent_document_url, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
+    web_request.is_private = m_extension_access.is_private == IsPrivate::Yes;
     ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, move(load));
 }
 
@@ -347,7 +406,8 @@ void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& requ
 
     // NB: The UI process reads the file off its main thread, and answers on the loop the fetch runs on.
     auto path = request.url()->file_path();
-    Threading::ThreadPool::the().submit([path = move(path), event_loop = Core::EventLoop::current_weak(), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
+    auto is_shared_worker = request.destination() == Web::Fetch::Infrastructure::Request::Destination::SharedWorker;
+    Threading::ThreadPool::the().submit([path = move(path), is_shared_worker, event_loop = Core::EventLoop::current_weak(), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
         struct LocalFile {
             ByteBuffer contents;
             time_t modified_time { 0 };
@@ -357,7 +417,23 @@ void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& requ
             if (TRY(Core::Directory::is_valid_directory(file->handle())))
                 return Error::from_errno(EISDIR);
             auto stat = TRY(file->stat());
-            return LocalFile { TRY(file->read_until_eof()), stat.st_mtime };
+            if (!is_shared_worker)
+                return LocalFile { TRY(file->read_until_eof()), stat.st_mtime };
+
+            if (static_cast<u64>(stat.st_size) > maximum_worker_script_size)
+                return Error::from_errno(EFBIG);
+
+            // NB: The file may grow while we read it.
+            ByteBuffer contents;
+            TRY(contents.try_ensure_capacity(stat.st_size));
+            Array<u8, 16 * KiB> buffer;
+            while (!file->is_eof()) {
+                auto bytes = TRY(file->read_some(buffer));
+                if (bytes.size() > maximum_worker_script_size - contents.size())
+                    return Error::from_errno(EFBIG);
+                TRY(contents.try_append(bytes));
+            }
+            return LocalFile { move(contents), stat.st_mtime };
         };
         auto local_file = read_local_file();
         event_loop->deferred_invoke([path = move(path), local_file = move(local_file), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
@@ -366,7 +442,7 @@ void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& requ
                 on_complete(false, {}, error, {});
                 return;
             }
-            auto headers = Web::response_headers_for_file(path, local_file.value().contents.size(), local_file.value().modified_time);
+            auto headers = Web::response_headers_for_file(path, local_file.value().contents.bytes(), local_file.value().modified_time);
             on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
             on_data_received(nullptr, Requests::ResponseData::from_bytes(local_file.value().contents));
             on_complete(true, {}, {}, {});
@@ -441,7 +517,8 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     // NB: The UI process keeps no registry of controllers, so the fetch has no controller token.
     auto fetch_params = Web::Fetch::Infrastructure::FetchParams::create({}, Web::Fetch::Infrastructure::FetchControlBlock::create(), request, move(timing_info), network_loader->loader_config());
     fetch_params->set_cross_origin_isolated_capability(cross_origin_isolated_capability);
-    fetch_params->set_has_response_body_transfer_lease(response_body == FetchController::ResponseBody::LeftInRequestServer);
+    fetch_params->set_has_response_body_transfer_lease(response_body != FetchController::ResponseBody::Delivered);
+    fetch_params->set_caller_takes_body_from_blob_url_entry(response_body == FetchController::ResponseBody::LeftAtSource);
     fetch_params->set_caller_processes_manual_redirects(manual_redirects == FetchController::ManualRedirects::Processed);
     auto controller = adopt_ref(*new FetchController(session, fetch_params, move(algorithms)));
     controller->m_network_loader = network_loader;
@@ -489,15 +566,12 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     //     2. Append record to request's client's fetch group's fetch records.
     // AD-HOC: A client another process hosts has its fetch group there.
 
-    // AD-HOC: The blob URL entry of request's URL is resolved when the fetch starts, from the session's store.
-    if (auto const& url = request->url(); url.scheme() == "blob"sv && session.blob_url_store) {
-        Optional<URL::BlobURLEntry::Token> token;
-        if (auto const& entry = url.blob_url_entry(); entry.has_value()) {
-            if (auto const* blob = entry->object.get_pointer<URL::BlobURLEntry::Blob>())
-                token = blob->token;
-        }
-        auto url_string = Utf16String::from_utf8(url.serialize(URL::ExcludeFragment::Yes));
-        fetch_params->set_blob_url_entry(session.blob_url_store->resolve(url_string, token));
+    auto& url_list = request->url_list();
+    for (size_t i = 0; i < url_list.size(); ++i) {
+        if (i == 0)
+            fetch_params->set_blob_url_entry(rebind_blob_url_entry(session.blob_url_store.ptr(), url_list[i], &controller->m_blob_content_script_precursor));
+        else
+            (void)rebind_blob_url_entry(session.blob_url_store.ptr(), url_list[i]);
     }
 
     // 17. Run main fetch given fetchParams.
@@ -544,6 +618,24 @@ JsonValue FetchController::webdriver_bidi_network_response(Web::Fetch::Infrastru
     if (!result.has_value())
         return {};
     return result.release_value();
+}
+
+void read_delivered_body(Web::Fetch::Infrastructure::Response const& response, Web::Fetch::Engine::LocalBodyPresentation const& body, size_t maximum_size, Function<void(Optional<ByteBuffer>)> steps)
+{
+    auto const* delivered_body = body.get_pointer<Web::Fetch::Engine::Delivered<Web::Fetch::Engine::NonNullLocalBodyHandle>>();
+    if (!delivered_body) {
+        steps({});
+        return;
+    }
+    auto length = response.body().has_value() ? response.body()->length() : Optional<u64> {};
+    auto response_body = delivered_body->handle().visit([&](auto const& bytes_or_channel) { return Web::Fetch::Infrastructure::ResponseBody { bytes_or_channel, length }; });
+    auto process_result = [steps = move(steps)](Web::Fetch::Engine::WholeBodyReadResult result) mutable {
+        if (auto* bytes = result.get_pointer<ByteBuffer>())
+            steps(move(*bytes));
+        else
+            steps({});
+    };
+    Web::Fetch::Engine::read_whole_body(response_body, move(process_result), maximum_size);
 }
 
 void FetchController::did_read_response_body(Web::Fetch::Infrastructure::Response const& response)

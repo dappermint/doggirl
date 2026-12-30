@@ -5,7 +5,6 @@
  */
 
 #include <LibWeb/HTML/SharedWorkerGlobalScope.h>
-#include <LibWeb/Page/Page.h>
 
 namespace Web::HTML {
 
@@ -14,26 +13,9 @@ GC_DEFINE_ALLOCATOR(SharedWorkerGlobalScope);
 SharedWorkerGlobalScope::SharedWorkerGlobalScope(GC::Ref<Web::Page> page)
     : WorkerGlobalScope(page)
 {
-    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE);
+    set_event_target_core_flag(event_target_core_flag);
 }
 
 SharedWorkerGlobalScope::~SharedWorkerGlobalScope() = default;
-
-void SharedWorkerGlobalScope::finalize()
-{
-    Base::finalize();
-    WindowOrWorkerGlobalScopeMixin::finalize();
-}
-
-// https://html.spec.whatwg.org/multipage/workers.html#dom-sharedworkerglobalscope-close
-void SharedWorkerGlobalScope::close()
-{
-    // The close() method steps are to close a worker given this.
-    close_a_worker();
-
-    // NB: This script can run on for as long as it wants to. The UI process has to know by the time it returns, as a
-    //     constructor that runs after that may not pick a global whose closing flag is true.
-    page()->client().page_did_close_shared_worker();
-}
 
 }

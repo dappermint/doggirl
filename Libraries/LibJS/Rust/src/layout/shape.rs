@@ -12,6 +12,11 @@ use super::object::Object;
 use super::realm::Realm;
 use crate::layout_forward::{DescriptorArray, ShapeStorage, WatchpointSetStorage};
 
+/// How many named properties an object gets one by one before its shape becomes a dictionary shape, which no other
+/// object has. Property lookup caches and compiled code know objects by their shapes, so the objects that a large
+/// constructor makes should stay below this.
+pub(crate) const MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY: u32 = 128;
+
 /// A shape starts with the realm and the prototype in the first word of its cell header, which LibGC leaves to the
 /// cell, followed by the rest of the header.
 #[repr(C)]
@@ -21,10 +26,6 @@ pub struct Shape {
     pub header: CellHeaderTail,
     pub flags: Cell<u8>,
     pub property_count: Cell<u32>,
-    /// 64-bit 2-bit bloom filter over PropertyKey::raw_bits() of properties in this shape (superset after deletes).
-    pub key_bloom: Cell<u64>,
-    /// The descriptor array, or the DictionaryPropertyTable of a dictionary shape.
-    pub property_storage: NullableMember<DescriptorArray>,
     pub prototype_chain_validity: NullableMember<WatchpointSet>,
     /// The shape this one transitioned from, unless it changed the prototype. Transition caches only hold their
     /// targets weakly, so every shape keeps its parent alive: as long as any object has a shape, the whole chain that
@@ -32,6 +33,7 @@ pub struct Shape {
     /// collection.
     pub previous: NullableMember<Shape>,
     pub dictionary_generation: Cell<u32>,
+    pub descriptors: NullableMember<DescriptorArray>,
     pub storage: ShapeStorage,
 }
 

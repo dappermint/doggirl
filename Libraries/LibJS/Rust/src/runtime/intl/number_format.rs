@@ -5,7 +5,6 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -13,19 +12,19 @@ use libgc_api::Trace;
 use crate::gc::class::{Class, ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
-use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::intl::abstract_operations::StringOrBoolean;
+use crate::runtime::intl::abstract_operations::{StringOrBoolean, create_array_of_parts};
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::intl::mathematical_value::{MathematicalValue, MathematicalValueSymbol, bigint_to_base_10};
 use crate::runtime::intl::number_format_function::NumberFormatFunction;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::PreferredType;
 use crate::runtime::value_conversions::{
@@ -91,14 +90,6 @@ define_cell!(
     finalize: finalize,
     external_memory_size: external_memory_size
 );
-
-impl Deref for NumberFormatBase {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Finalize for NumberFormatBase {
     fn finalize(&self) {
@@ -342,6 +333,9 @@ impl NumberFormatBase {
     pub fn with_range_formatter<R>(&self, vm: &Vm, callback: impl FnOnce(&unicode::NumberFormat) -> R) -> R {
         let old_size = self.external_memory_size();
         let result = self.with_formatter(callback);
+        // NB: LibGC keeps the external memory sizes of old cells until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         vm.heap()
             .account_external_memory_change(old_size, self.external_memory_size());
         result
@@ -349,6 +343,9 @@ impl NumberFormatBase {
 
     pub fn set_formatter(&self, vm: &Vm, formatter: unicode::NumberFormat) {
         vm.heap().did_allocate_external_memory(formatter.memory_size());
+        // NB: LibGC keeps the external memory sizes of old cells until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         self.formatter.replace(Some(formatter));
     }
 }
@@ -376,18 +373,10 @@ pub struct NumberFormat {
     use_grouping: Cell<Grouping>, // [[UseGrouping]]
     #[gc(untraced)]
     sign_display: Cell<SignDisplay>, // [[SignDisplay]]
-    bound_format: Cell<Option<Gc<NumberFormatFunction>>>, // [[BoundFormat]]
+    bound_format: RecordedCell<Option<Gc<NumberFormatFunction>>>, // [[BoundFormat]]
 }
 
 define_cell!(NumberFormat, Object, extends: [NumberFormatBase, Object]);
-
-impl Deref for NumberFormat {
-    type Target = NumberFormatBase;
-
-    fn deref(&self) -> &NumberFormatBase {
-        &self.base
-    }
-}
 
 impl NumberFormat {
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> NumberFormat {
@@ -402,7 +391,7 @@ impl NumberFormat {
             unit_display: Cell::new(None),
             use_grouping: Cell::new(Grouping::False),
             sign_display: Cell::new(SignDisplay::Auto),
-            bound_format: Cell::new(None),
+            bound_format: RecordedCell::new(None),
         }
     }
 
@@ -507,9 +496,9 @@ impl NumberFormat {
 
     pub fn use_grouping_to_value(&self, vm: &Vm) -> Value {
         match self.use_grouping.get() {
-            Grouping::Always | Grouping::Auto | Grouping::Min2 => Value::from_string(
-                PrimitiveString::create_from_utf8(vm, unicode::grouping_to_string(self.use_grouping.get())),
-            ),
+            Grouping::Always | Grouping::Auto | Grouping::Min2 => {
+                Value::from_utf8(vm, unicode::grouping_to_string(self.use_grouping.get()))
+            }
             Grouping::False => Value::from_bool(false),
         }
     }
@@ -569,9 +558,9 @@ impl IntlObject for NumberFormat {
     }
 
     // 16.2.3 Internal slots, https://tc39.es/ecma402/#sec-intl.numberformat-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, vm: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « { [[Key]]: "nu", [[Property]]: "numberingSystem" } ».
-        vec![ResolutionOptionDescriptor::string("nu", &vm.names.numberingSystem)]
+        vec![ResolutionOptionDescriptor::string("nu", &NAMES.numberingSystem)]
     }
 }
 
@@ -613,39 +602,19 @@ pub fn format_numeric_to_parts(vm: &Vm, number_format: Gc<NumberFormat>, number:
     let parts = partition_number_pattern(&number_format, number);
 
     // 2. Let result be ! ArrayCreate(0).
-    let result = Array::create(vm, realm, 0, None).must();
-
     // 3. Let n be 0.
     // 4. For each Record { [[Type]], [[Value]] } part in parts, do
-    for (n, part) in parts.into_iter().enumerate() {
+    let result = create_array_of_parts(vm, realm, parts, |part, create| {
         // a. Let O be OrdinaryObjectCreate(%Object.prototype%).
-        let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
         // b. Perform ! CreateDataPropertyOrThrow(O, "type", part.[[Type]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &vm.names.type_,
-                Value::from_string(PrimitiveString::create(vm, part.type_)),
-            )
-            .must();
+        create(&NAMES.type_, part.type_);
 
         // c. Perform ! CreateDataPropertyOrThrow(O, "value", part.[[Value]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &vm.names.value,
-                Value::from_string(PrimitiveString::create(vm, part.value)),
-            )
-            .must();
+        create(&NAMES.value, part.value);
 
         // d. Perform ! CreateDataPropertyOrThrow(result, ! ToString(n), O).
-        result
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
-            .must();
-
         // e. Increment n by 1.
-    }
+    });
 
     // 5. Return result.
     result
@@ -793,48 +762,22 @@ pub fn format_numeric_range_to_parts(
     let parts = partition_number_range_pattern(vm, &number_format, start, end)?;
 
     // 2. Let result be ! ArrayCreate(0).
-    let result = Array::create(vm, realm, 0, None).must();
-
     // 3. Let n be 0.
     // 4. For each Record { [[Type]], [[Value]] } part in parts, do
-    for (n, part) in parts.into_iter().enumerate() {
+    let result = create_array_of_parts(vm, realm, parts, |part, create| {
         // a. Let O be OrdinaryObjectCreate(%Object.prototype%).
-        let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
         // b. Perform ! CreateDataPropertyOrThrow(O, "type", part.[[Type]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &vm.names.type_,
-                Value::from_string(PrimitiveString::create(vm, part.type_)),
-            )
-            .must();
+        create(&NAMES.type_, part.type_);
 
         // c. Perform ! CreateDataPropertyOrThrow(O, "value", part.[[Value]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &vm.names.value,
-                Value::from_string(PrimitiveString::create(vm, part.value)),
-            )
-            .must();
+        create(&NAMES.value, part.value);
 
         // d. Perform ! CreateDataPropertyOrThrow(O, "source", part.[[Source]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &vm.names.source,
-                Value::from_string(PrimitiveString::create(vm, part.source)),
-            )
-            .must();
+        create(&NAMES.source, part.source);
 
         // e. Perform ! CreateDataPropertyOrThrow(result, ! ToString(n), O).
-        result
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
-            .must();
-
         // f. Increment n by 1.
-    }
+    });
 
     // 5. Return result.
     Ok(result)

@@ -7,35 +7,75 @@
 //! The global functions the runtime tests call besides the harness, and the hook that runs the test262 parser tests
 //! instead of the runtime tests.
 
+use core::cell::Cell;
 use core::ops::ControlFlow;
+use core::ptr::NonNull;
 use std::ffi::{CStr, CString};
 
-use ak::Utf16FlyString;
+use ak::{Utf16FlyString, Utf16String};
 
+use libjs_rust::api::{
+    HostObject, JS_HOST_CLASS_OBJECT, JSCompletion, JSGetCacheMetadata, JSHostClass, JSHostObjectHooks, JSObject,
+    JSPropertyKey, JSValue, completion_into_abi, host_data_of, object_from_abi,
+};
+use libjs_rust::ast::ProgramType;
+use libjs_rust::bytecode::executable::Executable;
 use libjs_rust::bytecode::flushing::{ALL_FLUSH_LAYERS, FlushLayer};
 use libjs_rust::bytecode::property_access::Strict;
+use libjs_rust::embedding::compile::EmbedderProgram;
 use libjs_rust::gc::class::{Extends, ExternalMemorySize, GcCell};
+use libjs_rust::gc::embedder_cell::EmbedderClass;
+use libjs_rust::gc::foreign::ForeignCellSlot;
+use libjs_rust::gc::gc_ref_cell::GcRefCell;
+use libjs_rust::gc::owned::{Owned, OwnedRefCell, OwnedSlot};
+use libjs_rust::gc::visitor::{EdgeStores, Trace, Visitor};
 use libjs_rust::interpreter::vm::Vm;
+use libjs_rust::layout::accessor::Accessor;
 use libjs_rust::layout::cell::Gc;
+use libjs_rust::layout::environment::DeclarativeEnvironment;
+use libjs_rust::layout::environment::EnvironmentShape;
+use libjs_rust::layout::environment::GlobalEnvironment;
+use libjs_rust::layout::function_object::NativeFunction;
+use libjs_rust::layout::member::{NullableMember, RecordedCell};
 use libjs_rust::layout::object::Object;
+use libjs_rust::layout::object::TypedArrayBase;
+use libjs_rust::layout::primitive_string::InlineString;
 use libjs_rust::layout::realm::Realm;
+use libjs_rust::layout::shape::Shape;
+use libjs_rust::layout::shape::WatchpointSet;
 use libjs_rust::layout::value::Value;
 use libjs_rust::layout_forward::RawNativeFunctionPointer;
 use libjs_rust::raw_native;
 use libjs_rust::runtime::abstract_operations::{call, can_be_held_weakly};
+use libjs_rust::runtime::accessor::NativeAccessor;
+use libjs_rust::runtime::arguments_object::ArgumentsObject;
+use libjs_rust::runtime::array::Array;
 use libjs_rust::runtime::array_buffer::{ArrayBuffer, Order, detach_array_buffer};
+use libjs_rust::runtime::big_int::BigInt;
+use libjs_rust::runtime::bound_function::BoundFunction;
 use libjs_rust::runtime::completion::ThrowCompletionOr;
 use libjs_rust::runtime::date::clear_system_time_zone_cache;
+use libjs_rust::runtime::descriptor_array::DescriptorArray;
 use libjs_rust::runtime::ecmascript_function_object::EcmascriptFunctionObject;
 use libjs_rust::runtime::error::ErrorKind;
 use libjs_rust::runtime::error_types::ErrorType;
 use libjs_rust::runtime::finalization_registry::FinalizationRegistry;
+use libjs_rust::runtime::function_environment::FunctionEnvironment;
+use libjs_rust::runtime::indexed_properties::IndexedDictionary;
+use libjs_rust::runtime::map::Map;
 use libjs_rust::runtime::primitive_string::PrimitiveString;
-use libjs_rust::runtime::symbol::Symbol;
+use libjs_rust::runtime::primitive_string::RopeString;
+use libjs_rust::runtime::primitive_string::Substring;
+use libjs_rust::runtime::private_environment::PrivateEnvironment;
+use libjs_rust::runtime::set::Set;
+use libjs_rust::runtime::special_property_cache::SpecialPropertyCache;
+use libjs_rust::runtime::symbol::{GlobalSymbolRegistry, Symbol};
 use libjs_rust::runtime::typed_array::{Uint8Array, typed_array_from};
+use libjs_rust::runtime::value_storage::ValueStorage;
 use libjs_rust::runtime::weak_map::WeakMap;
 use libjs_rust::runtime::weak_set::WeakSet;
 use libjs_rust::script::Script;
+use libjs_rust::source_code::SourceCode;
 use libjs_rust::unicode::time_zone as unicode_time_zone;
 use libjs_rust::utf16::Utf16View;
 use libtest_rust::javascript_test_host::{RunFileContext, RunFileHookResult};
@@ -53,6 +93,9 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
     ("getExternalMemorySize", raw_native!(get_external_memory_size)),
     ("setDictionaryGeneration", raw_native!(set_dictionary_generation)),
     ("gc", raw_native!(collect_garbage)),
+    ("gcYoung", raw_native!(collect_young_garbage)),
+    ("classesThatMissStores", raw_native!(classes_that_miss_stores)),
+    ("typesWithWrongEdgeStores", raw_native!(types_with_wrong_edge_stores)),
     ("flushCode", raw_native!(flush_code)),
     ("isCodeFlushed", raw_native!(is_code_flushed)),
     ("parkSourceTexts", raw_native!(park_source_texts)),
@@ -60,8 +103,10 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
         "collectGarbageOnEveryAllocation",
         raw_native!(collect_garbage_on_every_allocation),
     ),
+    ("createRealm", raw_native!(create_realm)),
     ("addEnginePrivateProperty", raw_native!(add_engine_private_property)),
     ("evaluateSource", raw_native!(evaluate_source)),
+    ("evaluateSourceTwice", raw_native!(evaluate_source_twice)),
     ("evaluateModule", raw_native!(evaluate_module)),
     ("runQueuedPromiseJobs", raw_native!(run_queued_promise_jobs)),
     ("runAsyncWaitJobs", raw_native!(run_async_wait_jobs)),
@@ -81,6 +126,7 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
     ("setTimeZone", raw_native!(set_time_zone)),
     ("toUTF8Bytes", raw_native!(to_utf8_bytes)),
     ("createDefaultTypedArray", raw_native!(create_default_typed_array)),
+    ("createObjectWithGetHook", raw_native!(create_object_with_get_hook)),
     ("runAfterMovingCollection", raw_native!(run_after_moving_collection)),
     ("addressOf", raw_native!(address_of)),
     ("identityHashOf", raw_native!(identity_hash_of)),
@@ -117,12 +163,83 @@ fn identity_hash_of(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(Value::from_f64(f64::from(hash)))
 }
 
+static GET_HOOK: JSHostObjectHooks = JSHostObjectHooks {
+    get_prototype_of: None,
+    set_prototype_of: None,
+    is_extensible: None,
+    prevent_extensions: None,
+    get_own_property: None,
+    define_own_property: None,
+    has_property: None,
+    get: Some(get_host_data),
+    set: None,
+    delete_property: None,
+    own_property_keys: None,
+    is_cacheable_for_inherited_property: None,
+    error_data: None,
+    get_indexed_value: None,
+    has_own_index: None,
+    index_of_object: None,
+    preserve_identity: None,
+};
+
+static OBJECT_WITH_GET_HOOK_CLASS: JSHostClass = JSHostClass::new(
+    JS_HOST_CLASS_OBJECT,
+    "ObjectWithGetHook",
+    None,
+    (&raw const GET_HOOK).cast(),
+    0,
+);
+
+unsafe extern "C" fn get_host_data(
+    object: *mut JSObject,
+    _: JSPropertyKey,
+    _: JSValue,
+    _: *mut JSGetCacheMetadata,
+    _: u8,
+) -> JSCompletion {
+    // SAFETY: The runtime lends the hook a live object of its class, whose host data is an object.
+    let value = unsafe {
+        let host_data = host_data_of(&object_from_abi(object)).expect("the object has host data");
+        object_from_abi(host_data.as_ptr().cast())
+    };
+    completion_into_abi(Ok(Value::from_object(value)))
+}
+
+/// An object without a prototype that is ordinary except for its [[Get]], a hook that gives the object in the argument
+/// for every property.
+fn create_object_with_get_hook(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let realm = vm.current_realm().expect("createObjectWithGetHook runs in a realm");
+    let value = vm.argument(0).to_object(vm)?;
+    // SAFETY: The class is of kind JS_HOST_CLASS_OBJECT, and the host data is a live cell of the heap.
+    let object = unsafe {
+        HostObject::create(
+            vm,
+            realm,
+            &OBJECT_WITH_GET_HOOK_CLASS,
+            None,
+            None,
+            NonNull::new(value.as_ptr().cast()),
+        )
+    };
+    Ok(Value::from_object(object))
+}
+
 /// Value::as_if<T>(): the object `value` is, if it is a T.
 fn as_if<T: GcCell + Extends<Object>>(value: Value) -> Option<Gc<T>> {
     if !value.is_object() {
         return None;
     }
     value.as_object().downcast::<T>()
+}
+
+/// The global object of a new realm.
+fn create_realm(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let root_execution_context = Realm::initialize_host_defined_realm(vm, None, None)?;
+    let realm = vm.current_realm().expect("the context of the new realm is running");
+    vm.pop_execution_context();
+    drop(root_execution_context);
+    Ok(Value::from_object(realm.global_object()))
 }
 
 fn have_same_shape(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -169,6 +286,136 @@ fn can_parse_source(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(Value::from_bool(script.is_ok()))
 }
 
+/// The names of the classes, of some whose fields should all record their stores, that a minor collection visits every
+/// cell of. That is safe but slow, so nothing else notices when one gets a field that does not.
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn classes_that_miss_stores(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let names: Vec<&str> = [
+        Accessor::CLASS,
+        ArgumentsObject::CLASS,
+        Array::CLASS,
+        BigInt::CLASS,
+        BoundFunction::CLASS,
+        DeclarativeEnvironment::CLASS,
+        DescriptorArray::CLASS,
+        EcmascriptFunctionObject::CLASS,
+        EnvironmentShape::CLASS,
+        Executable::CLASS,
+        FunctionEnvironment::CLASS,
+        GlobalEnvironment::CLASS,
+        GlobalSymbolRegistry::CLASS,
+        HostObject::CLASS,
+        IndexedDictionary::CLASS,
+        InlineString::CLASS,
+        Map::CLASS,
+        NativeAccessor::CLASS,
+        NativeFunction::CLASS,
+        Object::CLASS,
+        PrimitiveString::CLASS,
+        PrivateEnvironment::CLASS,
+        Realm::CLASS,
+        RopeString::CLASS,
+        Set::CLASS,
+        Shape::CLASS,
+        SpecialPropertyCache::CLASS,
+        Substring::CLASS,
+        TypedArrayBase::CLASS,
+        ValueStorage::CLASS,
+        WatchpointSet::CLASS,
+    ]
+    .iter()
+    .filter(|class| !class.has_write_barriers())
+    .map(|class| class.name)
+    .collect();
+    Ok(Value::from_string(PrimitiveString::create(
+        vm,
+        Utf16String::from_utf8(&names.join(" ")),
+    )))
+}
+
+/// A value of an embedder that has external memory, and no cells.
+struct WithExternalMemory;
+
+// SAFETY: The value holds no cells.
+unsafe impl Trace for WithExternalMemory {
+    fn trace<'c>(&'c self, _: &mut Visitor<'c>) {}
+
+    fn edge_stores() -> EdgeStores {
+        <()>::edge_stores()
+    }
+}
+
+impl ExternalMemorySize for WithExternalMemory {
+    fn external_memory_size(&self) -> usize {
+        0
+    }
+}
+
+/// The types that are wrong about whether they record every store, of some that hold references in memory that a cell
+/// owns outside the heap, and of some classes of an embedder. The unit tests of LibJS do not build these types.
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn types_with_wrong_edge_stores(vm: &Vm) -> ThrowCompletionOr<Value> {
+    type Pointer = Option<Gc<Object>>;
+    type Pointers = Vec<Gc<Object>>;
+
+    static RECORDED: EmbedderClass<RecordedCell<Pointer>> = EmbedderClass::new("Recorded");
+    static UNRECORDED: EmbedderClass<Cell<Pointer>> = EmbedderClass::new("Unrecorded");
+    static WITHOUT_SIZE: EmbedderClass<WithExternalMemory> = EmbedderClass::new("WithoutSize");
+    static WITH_SIZE: EmbedderClass<WithExternalMemory> = EmbedderClass::new_with_external_memory_size("WithSize");
+
+    let mut wrong = Vec::new();
+    let mut expect = |name: &str, are_recorded: bool, expected: bool| {
+        if are_recorded != expected {
+            wrong.push(name.to_owned());
+        }
+    };
+    macro_rules! expect_types {
+        ($expected:literal: $($type:ty),+ $(,)?) => {
+            $(expect(stringify!($type), <$type>::edge_stores().are_recorded(), $expected);)+
+        };
+    }
+    expect_types!(true:
+        Owned<Pointer>,
+        Owned<OwnedSlot<Pointer>>,
+        Owned<OwnedRefCell<Pointers>>,
+        Owned<(Vec<OwnedSlot<Pointer>>, u32)>,
+        (Owned<OwnedSlot<Pointer>>, NullableMember<Object>),
+        OwnedSlot<u32>,
+    );
+    // Slots that dirty the card they are in, or none, record nothing in memory outside the heap.
+    expect_types!(false:
+        Owned<NullableMember<Object>>,
+        Owned<GcRefCell<Pointers>>,
+        Owned<Cell<Pointer>>,
+        Owned<(OwnedSlot<Pointer>, NullableMember<Object>)>,
+        Owned<Owned<OwnedSlot<Pointer>>>,
+        Owned<OwnedRefCell<Vec<NullableMember<Object>>>>,
+        Owned<GcRefCell<OwnedSlot<Pointer>>>,
+    );
+    // Slots of owned state record nothing without the Owned.
+    expect_types!(false:
+        OwnedSlot<Pointer>,
+        OwnedRefCell<Pointers>,
+        (OwnedSlot<Pointer>, NullableMember<Object>),
+        GcRefCell<OwnedSlot<Pointer>>,
+        Vec<OwnedSlot<Pointer>>,
+    );
+    expect("class Recorded", RECORDED.class().has_write_barriers(), true);
+    expect("class Unrecorded", UNRECORDED.class().has_write_barriers(), false);
+    expect("class WithoutSize", WITHOUT_SIZE.class().has_write_barriers(), true);
+    expect("class WithSize", WITH_SIZE.class().has_write_barriers(), false);
+    Ok(Value::from_string(PrimitiveString::create(
+        vm,
+        Utf16String::from_utf8(&wrong.join(", ")),
+    )))
+}
+
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn collect_young_garbage(vm: &Vm) -> ThrowCompletionOr<Value> {
+    vm.heap().collect_young_garbage();
+    Ok(Value::UNDEFINED)
+}
+
 #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
 fn collect_garbage(vm: &Vm) -> ThrowCompletionOr<Value> {
     vm.heap().collect_garbage();
@@ -176,14 +423,17 @@ fn collect_garbage(vm: &Vm) -> ThrowCompletionOr<Value> {
 }
 
 /// Runs collections that flush the code of every function that nothing but the function holds, whatever its age:
-/// only the JIT code if the argument is "jit", and the whole executable otherwise.
+/// only the JIT code if the argument is "jit", only the executables without JIT code that needs them if it is
+/// "bytecode", and all of both otherwise.
 fn flush_code(vm: &Vm) -> ThrowCompletionOr<Value> {
     let layers = if vm.argument(0).is_undefined() {
         ALL_FLUSH_LAYERS
-    } else if vm.argument(0).to_primitive_string(vm)?.to_utf8() == "jit" {
-        1 << FlushLayer::Jit as u8
     } else {
-        ALL_FLUSH_LAYERS
+        match vm.argument(0).to_primitive_string(vm)?.to_utf8().as_str() {
+            "jit" => 1 << FlushLayer::Jit as u8,
+            "bytecode" => 1 << FlushLayer::Bytecode as u8,
+            _ => ALL_FLUSH_LAYERS,
+        }
     };
     // NB: A compile job holds its executable, which would keep the code from being flushed.
     libjs_rust::jit::tier_up::wait_for_compile_jobs(vm);
@@ -247,6 +497,34 @@ fn evaluate_source(vm: &Vm) -> ThrowCompletionOr<Value> {
     vm.run_script(script, None)
 }
 
+/// Runs two scripts that share the code they compile to, like those that a browser gets from its cache of compiled
+/// scripts, and returns the completion value of the second one.
+fn evaluate_source_twice(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let realm = vm.current_realm().expect("evaluateSourceTwice runs in a realm");
+
+    let source = vm.argument(0).to_utf16_string(vm)?;
+    let program = EmbedderProgram::parse_and_compile(&source, ProgramType::Script, 1, None);
+    let Some(compiled) = program.compiled() else {
+        return vm.throw_completion_with_message(ErrorKind::SyntaxError, "the source has syntax errors".to_owned());
+    };
+    compiled.set_retains_compiled_functions(true);
+
+    let run = || {
+        let script = EmbedderProgram::from_compiled(compiled.clone())
+            .create_script(
+                vm,
+                realm,
+                SourceCode::create(Utf16String::default(), source.clone()),
+                "",
+                ForeignCellSlot::empty(),
+            )
+            .unwrap_or_else(|_| unreachable!("the source has no syntax errors"));
+        vm.run_script(script, None)
+    };
+    run()?;
+    run()
+}
+
 fn evaluate_module(vm: &Vm) -> ThrowCompletionOr<Value> {
     let realm = vm.current_realm().expect("evaluateModule runs in a realm");
 
@@ -278,8 +556,8 @@ fn run_async_wait_jobs(vm: &Vm) -> ThrowCompletionOr<Value> {
 
 #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
 fn clear_kept_objects(vm: &Vm) -> ThrowCompletionOr<Value> {
-    // VM::finish_execution_generation()
-    vm.head.finish_execution_generation();
+    // NB: Testing that a target dies needs this in the middle of a job.
+    vm.clear_kept_objects();
     Ok(Value::UNDEFINED)
 }
 

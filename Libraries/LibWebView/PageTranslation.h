@@ -43,6 +43,12 @@ public:
     explicit PageTranslation(ViewImplementation&);
     ~PageTranslation();
 
+    // Detect the language of a sample of text, using a declared language as a fallback if available.
+    static void detect_language(Web::TranslationLanguageSample, Function<void(Optional<String>)> on_complete);
+
+    // Detect the language without changing translation state or prompting the user.
+    void request_language(Function<void(Optional<String>)> on_complete);
+
     // The language the page is shown in, if it's translated.
     Optional<String> const& target_language() const { return m_target_language; }
     bool is_translated() const { return m_target_language.has_value(); }
@@ -71,8 +77,7 @@ public:
     // A page that hosts a document of the tab starts translating it if the tab is translated.
     void did_create_page(WebContentPage&);
 
-    void did_get_language_sample(Badge<WebContentPage>, u64 request_id, Web::TranslationLanguageSample);
-    void did_request_translation(Badge<WebContentPage>, WebContentPage&, Web::TranslationUnit);
+    void did_request_translation(Badge<WebContentPage>, WebContentPage&, Web::TranslationUnit, IPC::Reply<Optional<Vector<Web::TranslationRun>>>);
     // For tests: Works out which language the page is in, then translates it into the target language.
     void translate_for_testing(Badge<WebContentPage>, String target_language);
 
@@ -116,8 +121,6 @@ private:
     u64 m_generation { 0 };
     u64 m_target_languages_request { 0 };
     u64 m_applied_target_languages_request { 0 };
-    u64 m_next_sample_request_id { 0 };
-    HashMap<u64, Function<void(Web::TranslationLanguageSample)>> m_pending_samples;
 };
 
 }

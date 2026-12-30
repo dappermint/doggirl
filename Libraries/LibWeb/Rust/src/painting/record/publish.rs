@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::dom::node_ref::NodeRef;
 use crate::layout::LayoutNodeArena;
 use crate::painting::display_list::chunks::Chunk;
 use crate::painting::display_list::commands::{DisplayListCommandType, DisplayListResourceId, PaintVectorImage};
 use crate::painting::display_list_resources::DisplayListResources;
-use crate::painting::host::FfiRecordingPublishCallbacks;
+use crate::painting::drawn_image::DrawnImage;
 use crate::painting::paint_state::PendingRecording;
 use crate::painting::record::recorder_state::RecorderState;
 use crate::painting::record::resources::RecordingResourceManifest;
@@ -18,8 +19,8 @@ use crate::painting::record::vector_images::{
 use crate::painting::record::{RecordingOutput, RecordingResult};
 use crate::painting::recording_slot::Publication;
 use crate::painting::svg_paint_resources::published_filter_image_frames_in;
-use crate::painting::vector_image_cache::VectorImageKey;
 use crate::painting::vector_image_records::VectorImageRecords;
+use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,31 +28,33 @@ use std::sync::Arc;
 fn resolve_vector_image_placeholders(
     output: &mut RecordingOutput,
     requests: &[VectorImageRenderRequest],
-    main_thread: &MainThread,
-    publish: &FfiRecordingPublishCallbacks,
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
 ) -> Vec<Arc<VectorImageRecords>> {
     if requests.is_empty() {
         return Vec::new();
     }
-    let vector_images = render_vector_images(requests, main_thread, publish);
+    let vector_images = render_vector_images(requests, main_thread, document, host, read);
     patch_vector_image_placeholders(output, &vector_images);
     vector_images
 }
 
-/// Has the host render the SVG images of `requests`, and answers their records, one for each request: those the
-/// image's document keeps for the request, or none where the image has nothing to show.
+/// Renders the SVG images of `requests`, which a recording of `document` draws, and answers their records, one for each
+/// request: those the image's document keeps for the request, or none where the image has nothing to show.
 pub(crate) fn render_vector_images(
     requests: &[VectorImageRenderRequest],
-    main_thread: &MainThread,
-    publish: &FfiRecordingPublishCallbacks,
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
 ) -> Vec<Arc<VectorImageRecords>> {
     requests
         .iter()
         .map(|request| {
-            let request = request.to_ffi(main_thread.host_tables());
-            publish
-                .render_vector_image(main_thread, &request)
-                .and_then(|image_host| image_host.vector_image(&VectorImageKey::of_request(&request)))
+            request
+                .render(main_thread, document, host, read)
                 .unwrap_or_else(VectorImageRecords::empty)
         })
         .collect()
@@ -94,15 +97,19 @@ fn patch_vector_image_placeholders(output: &mut RecordingOutput, vector_images: 
         }
         chunk.finish(Chunk::named(bytes, recorded.runs.clone()));
     }
+    // A recording that patched placeholders draws a display list of its own, never the one published last, even where
+    // it copied every chunk of that one.
+    output.chunks = output.chunks.iter().cloned().collect();
 }
 
 /// Publishes a pending recording from the document: hands its resources to the host and takes
 /// its output in.
 pub(crate) fn publish_recording(
-    host: &crate::render_state::DocumentHost,
     publication: Publication<'_>,
-    main_thread: &MainThread,
-    publish: &FfiRecordingPublishCallbacks,
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
 ) {
     let Publication {
         pending,
@@ -111,7 +118,7 @@ pub(crate) fn publish_recording(
         hit_test_items_on_screen,
     } = publication;
     let publishes_recording = pending.publishes_recording;
-    let output = publish_to_host(pending, recorder, main_thread, publish);
+    let output = publish_to_host(pending, recorder, main_thread, document, host, read);
     take_in_presented_output(
         recorder,
         hit_test_items_on_screen,
@@ -130,22 +137,24 @@ pub(crate) fn publish_recording(
 pub(crate) fn publish_to_host(
     pending: PendingRecording,
     recorder: &RecorderState,
-    main_thread: &MainThread,
-    publish: &FfiRecordingPublishCallbacks,
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
 ) -> RecordingOutput {
     publish_resources(pending, recorder, |output, requests| {
-        resolve_vector_image_placeholders(output, requests, main_thread, publish)
+        resolve_vector_image_placeholders(output, requests, main_thread, document, host, read)
     })
 }
 
-/// Whether a recording renders an SVG image, which only the host renders, so that only the host publishes it.
+/// Whether a recording renders an SVG image.
 pub(crate) fn renders_vector_images(pending: &PendingRecording) -> bool {
     !pending.recording.resources.vector_image_render_requests.is_empty()
 }
 
 /// Makes the output of a recording that renders no SVG image, beside the event loop.
 pub(crate) fn publish_to_presenter(pending: PendingRecording, recorder: &RecorderState) -> RecordingOutput {
-    debug_assert!(!renders_vector_images(&pending), "only the host renders an SVG image");
+    debug_assert!(!renders_vector_images(&pending), "the recording renders no SVG image");
     publish_resources(pending, recorder, |_, _| Vec::new())
 }
 
@@ -162,24 +171,37 @@ pub(crate) fn publish_with_vector_images(
     })
 }
 
-/// The records the host rendered the SVG images of `pending` as for the recording published last with `recorder`, those
-/// of each of the images, or none where one of the images is new to that recording.
-pub(crate) fn published_vector_image_records(
+/// What a thread beside the host does for an SVG image that has no rendering at the size a recording draws it at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VectorImagesAtNewSizes {
+    Render,
+    LeaveToHost,
+}
+
+/// The records of the SVG images of `pending`, those of each of the images, or none where one of them is left to the
+/// host: those the recording published last with `recorder` drew, or those the image has or, where `at_new_sizes` says
+/// so, is rendered as now.
+pub(crate) fn vector_image_records_beside_host(
     pending: &PendingRecording,
     recorder: &RecorderState,
+    at_new_sizes: VectorImagesAtNewSizes,
 ) -> Option<Vec<Arc<VectorImageRecords>>> {
-    let published = recorder.published_recording.as_ref()?;
+    let published = recorder.published_recording.as_ref();
     pending
         .recording
         .resources
         .vector_image_render_requests
         .iter()
         .map(|request| {
-            let id = published
-                .vector_image_ids_by_request
-                .iter()
-                .find_map(|(published_request, id)| (published_request == request).then_some(*id))?;
-            published.resources.vector_images.get(&id).cloned()
+            published
+                .and_then(|published| {
+                    let id = published
+                        .vector_image_ids_by_request
+                        .iter()
+                        .find_map(|(published_request, id)| (published_request == request).then_some(*id))?;
+                    published.resources.vector_images.get(&id).cloned()
+                })
+                .or_else(|| request.rendering_beside_host(at_new_sizes))
         })
         .collect()
 }
@@ -193,18 +215,18 @@ fn drawn_vector_image_ids(
     published: Option<&RecordingOutput>,
 ) -> Vec<(VectorImageRenderRequest, u64)> {
     let mut drawn: Vec<(VectorImageRenderRequest, u64)> =
-        requests.iter().copied().zip(resolved_ids.iter().copied()).collect();
+        requests.iter().cloned().zip(resolved_ids.iter().copied()).collect();
     let carried = published.map_or(&[][..], |published| &published.vector_image_ids_by_request[..]);
     if carried.is_empty() {
         return drawn;
     }
-    for &(request, id) in carried {
+    for (request, id) in carried {
         let still_drawn = output
             .chunks
             .iter()
-            .any(|chunk| chunk.latest().summary().vector_image_ids.binary_search(&id).is_ok());
-        if still_drawn && !drawn.iter().any(|(drawn_request, _)| *drawn_request == request) {
-            drawn.push((request, id));
+            .any(|chunk| chunk.latest().summary().vector_image_ids.binary_search(id).is_ok());
+        if still_drawn && !drawn.iter().any(|(drawn_request, _)| drawn_request == request) {
+            drawn.push((request.clone(), *id));
         }
     }
     drawn
@@ -224,18 +246,21 @@ fn publish_resources(
     } = pending;
     let RecordingResourceManifest {
         fonts,
-        image_frames,
+        images,
         vector_image_render_requests,
         ..
     } = resources;
     let mut display_list_resources = DisplayListResources {
         fonts: fonts.into_iter().map(|(id, font)| (id.0, font)).collect(),
-        image_frames,
+        images,
         vector_images: HashMap::new(),
     };
     // The filters of the visual context tree's effects draw these.
     for frame in published_filter_image_frames_in(&svg_paint_resources) {
-        display_list_resources.image_frames.entry(frame.id()).or_insert(frame);
+        display_list_resources
+            .images
+            .entry(frame.id())
+            .or_insert(DrawnImage::Frame(frame));
     }
     let resolved = resolve_vector_images(&mut output, &vector_image_render_requests);
     let resolved_ids: Vec<u64> = resolved.iter().map(|vector_image| vector_image.id()).collect();
@@ -251,7 +276,7 @@ fn publish_resources(
     // What the recording copied from the one it read paint commands from draws what that one drew.
     if let Some(source) = recorder.published_recording.as_deref() {
         if same_chunks {
-            display_list_resources.include_fonts_and_image_frames(&source.resources);
+            display_list_resources.include_fonts_and_images(&source.resources);
             for (id, vector_image) in &source.resources.vector_images {
                 display_list_resources
                     .vector_images
@@ -259,7 +284,7 @@ fn publish_resources(
                     .or_insert_with(|| vector_image.clone());
             }
         } else if !source.resources.fonts.is_empty()
-            || !source.resources.image_frames.is_empty()
+            || !source.resources.images.is_empty()
             || !source.resources.vector_images.is_empty()
         {
             for chunk in output.chunks.iter() {
@@ -268,22 +293,6 @@ fn publish_resources(
         }
     }
     output.resources = display_list_resources;
-    // A recording whose chunks and spaces are those of the one published last draws the images at the scales that one
-    // did.
-    output.image_draw_scales = match recorder.published_recording.as_deref() {
-        Some(source)
-            if Arc::ptr_eq(&output.chunks, &source.chunks)
-                && Option::zip(output.visual_context_tree.as_ref(), source.visual_context_tree.as_ref())
-                    .is_some_and(|(tree, source_tree)| Arc::ptr_eq(tree, source_tree)) =>
-        {
-            Arc::clone(&source.image_draw_scales)
-        }
-        _ => crate::painting::record::image_draw_scales::largest_draw_scale_of_each_image(
-            output.chunks.iter().flat_map(|chunk| chunk.image_draws().iter()),
-            output.visual_context_tree.as_deref(),
-        )
-        .into(),
-    };
     // Only a recording that publishes becomes the one the next recording copies from, so only it keeps the SVG images
     // it carried over from the one published last.
     let published = recorder.published_recording.as_deref().filter(|_| publishes_recording);

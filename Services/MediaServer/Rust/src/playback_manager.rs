@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::decoders::registry::decoder_capabilities;
 use crate::live_demuxer::LiveDemuxer;
+use crate::live_playback_delay::LivePlaybackDelay;
 use crate::playback_states::playback_state_handler::{PlaybackStateHandler, Transition};
 use crate::playback_states::starting_state_handler::StartingStateHandler;
 use crate::processors::audio_mixer::AudioMixer;
@@ -216,6 +218,7 @@ pub(crate) struct PlaybackManagerCore {
     debug_info_timer: Option<Timer>,
     clock: Arc<dyn MediaClock>,
     pub(crate) time_reader: MediaTimeReader,
+    live_playback_delay: Arc<LivePlaybackDelay>,
     host_hooks: HostHooks,
     pub(crate) playback_rate: f32,
     volume: f64,
@@ -258,14 +261,10 @@ pub(crate) struct PlaybackManagerCore {
     on_playback_state_settled_change: Option<PlaybackStateChangeHandler>,
     on_duration_change: Option<Box<dyn FnMut(Duration)>>,
     on_buffered_ranges_change: Option<Box<dyn FnMut()>>,
-    on_seek_decided: Option<Box<dyn FnMut(SeekDecision)>>,
     on_error: Option<Box<dyn FnMut(DecoderError)>>,
 }
 
 impl PlaybackManager {
-    pub const EXPECTED_VIDEO_TRACK_COUNT: usize = 1;
-    pub const EXPECTED_AUDIO_TRACK_COUNT: usize = 1;
-
     pub fn create(
         event_loop: EventLoopHandle,
         audio_output_factory: Arc<AudioOutputFactory>,
@@ -284,6 +283,7 @@ impl PlaybackManager {
                     debug_info_timer: None,
                     clock,
                     time_reader,
+                    live_playback_delay: Arc::default(),
                     host_hooks: HostHooks::default(),
                     playback_rate: 1.0,
                     volume: 1.0,
@@ -315,7 +315,6 @@ impl PlaybackManager {
                     on_playback_state_settled_change: None,
                     on_duration_change: None,
                     on_buffered_ranges_change: None,
-                    on_seek_decided: None,
                     on_error: None,
                 },
                 handler: Box::new(StartingStateHandler::new()),
@@ -377,6 +376,10 @@ impl PlaybackManager {
         self.inner().disable_video_sink_by_handle(handle);
     }
 
+    pub fn video_sink_handle_is_registered(handle: VideoSinkHandle) -> bool {
+        VIDEO_SINK_REGISTRATIONS.with_borrow(|registrations| registrations.contains_key(&handle))
+    }
+
     pub fn set_video_sink_ticking(handle: VideoSinkHandle, ticking: bool) {
         let Some(manager) = registered_video_sink_manager(handle) else {
             return;
@@ -412,8 +415,9 @@ impl PlaybackManager {
         self.inner().pause();
     }
 
-    pub fn seek(&self, timestamp: Duration, mode: SeekMode) {
-        self.inner().seek(timestamp, mode);
+    // Give the decision before any state change the seek causes.
+    pub fn seek(&self, timestamp: Duration, mode: SeekMode, on_decision: impl FnOnce(SeekDecision)) {
+        self.inner().seek(timestamp, mode, on_decision);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -481,11 +485,6 @@ impl PlaybackManager {
         self.inner().core.on_buffered_ranges_change = handler;
     }
 
-    // Called for each seek, before any state change the seek causes.
-    pub fn set_on_seek_decided(&self, handler: Option<Box<dyn FnMut(SeekDecision)>>) {
-        self.inner().core.on_seek_decided = handler;
-    }
-
     pub fn set_on_error(&self, handler: Option<Box<dyn FnMut(DecoderError)>>) {
         self.inner().core.on_error = handler;
     }
@@ -495,7 +494,9 @@ impl PlaybackManager {
     }
 
     pub fn add_media_source_from_demuxer(&self, demuxer: &Arc<dyn Demuxer>, promise: AddMediaSourcePromise) {
-        self.inner().core.add_media_source_from_demuxer(demuxer, promise);
+        self.inner()
+            .core
+            .add_media_source_from_demuxer(demuxer, promise, CodecSupportCheck::Checked);
     }
 
     // A source removed while it is still being added is abandoned, and its promise never settles.
@@ -539,7 +540,7 @@ pub struct PlaybackManagerVideoEdgeRegistry;
 
 impl PlaybackManagerVideoEdges for PlaybackManagerVideoEdgeRegistry {
     fn has_video_sink_handle(&self, handle: VideoSinkHandle) -> bool {
-        VIDEO_SINK_REGISTRATIONS.with_borrow(|registrations| registrations.contains_key(&handle))
+        PlaybackManager::video_sink_handle_is_registered(handle)
     }
 
     fn create_video_edge(&self, handle: VideoSinkHandle, delegates: Delegates) -> ErrorOr<RemoteVideoEdge> {
@@ -646,6 +647,7 @@ impl PlaybackManagerInner {
         }
         let track_data = &mut self.core.video_track_datas[index];
         track_data.handle = Some(handle);
+        track_data.sink_status = PipelineStatus::Pending;
         track_data.ticking = VideoSinkTicking::Undecided;
         register_video_sink_handle(handle, self.core.weak());
         self.apply_track_change_to_ended_state(resume_ended_playback);
@@ -754,9 +756,9 @@ impl PlaybackManagerInner {
     }
 
     fn set_clock(&mut self, clock: &Arc<dyn MediaClock>) {
-        let is_playing = self.handler.is_playing();
+        let clock_is_running = self.handler.state() == PlaybackState::Playing;
         self.core
-            .set_clock(clock, &current_time_of_handler(&*self.handler), is_playing);
+            .set_clock(clock, &current_time_of_handler(&*self.handler), clock_is_running);
     }
 
     fn handle_audio_output_error(&mut self, error: Error) {
@@ -819,10 +821,10 @@ impl PlaybackManagerInner {
     }
 
     fn disable_video_sink_by_handle(&mut self, handle: VideoSinkHandle) {
-        unregister_video_sink_handle(handle);
         let Some(index) = self.core.find_video_data_for_handle(handle) else {
             return;
         };
+        unregister_video_sink_handle(handle);
         let track_data = &mut self.core.video_track_datas[index];
         if track_data.video_sink.is_some() {
             PlaybackManagerCore::disconnect_video_sink(track_data);
@@ -895,13 +897,16 @@ impl PlaybackManagerInner {
         } else {
             PipelineStatus::HaveData
         };
-        let track_data = &self.core.audio_track_datas[index];
-        track_data
-            .producer
-            .set_checkpoint(self.core.latest_checkpoint.load(Ordering::Relaxed));
-        if let Some(audio_mixer) = &self.core.audio_mixer {
-            let input: Arc<dyn AudioProducer> = track_data.producer.clone();
-            audio_mixer.connect_input(&input).unwrap();
+        let producer = self.core.audio_track_datas[index].producer.clone();
+        producer.set_checkpoint(self.core.latest_checkpoint.load(Ordering::Relaxed));
+        if let Some(audio_mixer) = self.core.audio_mixer.clone() {
+            let input: Arc<dyn AudioProducer> = producer;
+            if let Err(error) = audio_mixer.connect_input(&input) {
+                self.core.dispatch_error(DecoderError::format(
+                    DecoderErrorCategory::NotImplemented,
+                    format_args!("Sample specification conversion failed: {}", error.string_literal()),
+                ));
+            }
             self.core.reseek_audio_sink_input();
         }
         self.core.audio_track_datas[index].enabled = true;
@@ -920,7 +925,9 @@ impl PlaybackManagerInner {
         };
         if let Some(audio_mixer) = &self.core.audio_mixer {
             let input: Arc<dyn AudioProducer> = self.core.audio_track_datas[index].producer.clone();
-            audio_mixer.disconnect_input(&input);
+            if audio_mixer.has_input(&input) {
+                audio_mixer.disconnect_input(&input);
+            }
             self.core.reseek_audio_sink_input();
         }
         self.core.audio_track_datas[index].enabled = false;
@@ -1004,8 +1011,10 @@ impl PlaybackManagerInner {
         if self.core.started {
             self.start_audio_sink();
         }
-        if self.handler.is_playing() {
-            self.core.audio_sink.as_ref().unwrap().clock_resumed();
+        if self.handler.state() == PlaybackState::Playing
+            && let Some(audio_sink) = &self.core.audio_sink
+        {
+            audio_sink.clock_resumed();
         }
     }
 
@@ -1046,7 +1055,7 @@ impl PlaybackManagerInner {
         self.apply_transition(transition);
     }
 
-    fn seek(&mut self, timestamp: Duration, mode: SeekMode) {
+    fn seek(&mut self, timestamp: Duration, mode: SeekMode, on_decision: impl FnOnce(SeekDecision)) {
         let target = self
             .core
             .decide_seek_target(timestamp, mode, &current_time_of_handler(&*self.handler));
@@ -1054,14 +1063,9 @@ impl PlaybackManagerInner {
             if PLAYBACK_MANAGER_DEBUG {
                 ak::dbgln!("PlaybackManager({:p}): Seek was skipped", std::ptr::from_ref(self));
             }
-            if let Some(on_seek_decided) = &mut self.core.on_seek_decided {
-                on_seek_decided(SeekDecision::Skip);
-            }
-            return;
+            return on_decision(SeekDecision::Skip);
         };
-        if let Some(on_seek_decided) = &mut self.core.on_seek_decided {
-            on_seek_decided(SeekDecision::Seek);
-        }
+        on_decision(SeekDecision::Seek);
         let timestamp = target.timestamp;
         let mode = target.mode;
 
@@ -1095,7 +1099,7 @@ impl PlaybackManagerInner {
         let clock_was_stopped_by_the_rate = self.core.playback_rate == 0.0;
         self.core.playback_rate = rate;
         self.core.clock.set_playback_rate(rate);
-        if clock_was_stopped_by_the_rate && rate != 0.0 && self.handler.is_playing() {
+        if clock_was_stopped_by_the_rate && rate != 0.0 && self.handler.state() == PlaybackState::Playing {
             self.core.notify_video_sinks_of_clock_resumption();
         }
         self.update_pipeline_state();
@@ -1216,6 +1220,12 @@ impl Drop for PlaybackManagerInner {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodecSupportCheck {
+    Checked,
+    Skipped,
+}
+
 struct PreparedVideoTrack {
     track: Track,
     producer: Arc<DecodedVideoProducer>,
@@ -1285,13 +1295,22 @@ impl PlaybackManagerCore {
         demuxer: &Arc<dyn Demuxer>,
         main_thread_event_loop: &EventLoopHandle,
         promise_id: u64,
+        codec_support: CodecSupportCheck,
     ) -> DecoderErrorOr<()> {
+        // A track that no installed decoder supports is left out, so that the rest can play.
+        let codec_is_supported = |track: &Track| {
+            codec_support == CodecSupportCheck::Skipped || decoder_capabilities(track.parsed_codec()).is_some()
+        };
+
         // Create the video tracks and their producers.
         let all_video_tracks = demuxer.get_tracks_for_type(TrackType::Video)?;
 
         let mut supported_video_tracks = Vec::with_capacity(all_video_tracks.len());
         let mut supported_video_track_datas = Vec::with_capacity(all_video_tracks.len());
         for track in &all_video_tracks {
+            if !codec_is_supported(track) {
+                continue;
+            }
             let video_producer_result = DecodedVideoProducer::try_create(
                 main_thread_event_loop.clone(),
                 demuxer,
@@ -1316,6 +1335,9 @@ impl PlaybackManagerCore {
         let mut supported_audio_tracks = Vec::with_capacity(all_audio_tracks.len());
         let mut supported_audio_track_datas = Vec::with_capacity(all_audio_tracks.len());
         for track in &all_audio_tracks {
+            if !codec_is_supported(track) {
+                continue;
+            }
             let audio_producer_result = DecodedAudioProducer::try_create(
                 main_thread_event_loop.clone(),
                 demuxer,
@@ -1435,7 +1457,9 @@ impl PlaybackManagerCore {
                 this.core.preferred_audio_track = preferred_audio_track;
             }
 
-            this.core.start_time_realtime = start_time_realtime;
+            if this.core.start_time_realtime.is_none() {
+                this.core.start_time_realtime = start_time_realtime;
+            }
 
             if this.core.demuxers.is_empty() {
                 this.core.timeline.earliest_possible_position = earliest_possible_position;
@@ -1576,8 +1600,13 @@ impl PlaybackManagerCore {
                     }
                 };
 
-                let maybe_error =
-                    Self::prepare_playback_from_demuxer(&manager, &demuxer, &main_thread_event_loop, promise_id);
+                let maybe_error = Self::prepare_playback_from_demuxer(
+                    &manager,
+                    &demuxer,
+                    &main_thread_event_loop,
+                    promise_id,
+                    CodecSupportCheck::Checked,
+                );
                 if let Err(error) = maybe_error {
                     Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
                 }
@@ -1585,7 +1614,12 @@ impl PlaybackManagerCore {
             .unwrap();
     }
 
-    fn add_media_source_from_demuxer(&mut self, demuxer: &Arc<dyn Demuxer>, promise: AddMediaSourcePromise) {
+    fn add_media_source_from_demuxer(
+        &mut self,
+        demuxer: &Arc<dyn Demuxer>,
+        promise: AddMediaSourcePromise,
+        codec_support: CodecSupportCheck,
+    ) {
         let manager = self.weak();
         let main_thread_event_loop = self.event_loop.clone();
         let promise_id = self.begin_media_source_addition(promise, Some(demuxer.clone()));
@@ -1594,8 +1628,13 @@ impl PlaybackManagerCore {
         std::thread::Builder::new()
             .name("InitMediaSource".into())
             .spawn(move || {
-                let maybe_error =
-                    Self::prepare_playback_from_demuxer(&manager, &demuxer, &main_thread_event_loop, promise_id);
+                let maybe_error = Self::prepare_playback_from_demuxer(
+                    &manager,
+                    &demuxer,
+                    &main_thread_event_loop,
+                    promise_id,
+                    codec_support,
+                );
                 if let Err(error) = maybe_error {
                     Self::reject_media_source(manager, promise_id, &main_thread_event_loop, error);
                 }
@@ -1636,6 +1675,9 @@ impl PlaybackManagerCore {
         };
 
         for video_track_data in &self.video_track_datas {
+            video_track_data
+                .producer
+                .set_keeps_decoding_past_corrupted_frames(self.mode == PlaybackMode::Live);
             video_track_data
                 .producer
                 .set_error_handler(Some(create_error_handler(video_track_data.track.clone())));
@@ -1710,7 +1752,7 @@ impl PlaybackManagerCore {
         if ranges.is_empty() {
             return Some(Duration::zero());
         }
-        Some(ranges.highest_end_time())
+        Some(min(ranges.highest_end_time(), self.duration()))
     }
 
     pub(crate) fn combined_pipeline_status(&self, current_time: ReadCurrentTimeFromStateHandler<'_>) -> PipelineStatus {
@@ -1880,7 +1922,7 @@ impl PlaybackManagerCore {
         &mut self,
         clock: &Arc<dyn MediaClock>,
         current_time: ReadCurrentTimeFromStateHandler<'_>,
-        is_playing: bool,
+        clock_is_running: bool,
     ) {
         let time = current_time(self);
         clock.seek(time);
@@ -1896,7 +1938,7 @@ impl PlaybackManagerCore {
             video_sink.set_time_reader(self.time_reader.clone());
         }
         clock.set_playback_rate(self.playback_rate);
-        if is_playing {
+        if clock_is_running {
             clock.resume();
         }
     }
@@ -1986,9 +2028,9 @@ impl PlaybackManagerCore {
     fn add_live_source(&mut self, live_source: &Arc<LiveDemuxer>, promise: AddMediaSourcePromise) {
         // Live playback keeps its monotonic clock, so the source is given the only clock it will have.
         assert!(self.mode == PlaybackMode::Live);
-        live_source.set_time_reader(self.time_reader.clone());
+        live_source.set_playback_timing(self.time_reader.clone(), self.live_playback_delay.clone());
         let demuxer: Arc<dyn Demuxer> = live_source.clone();
-        self.add_media_source_from_demuxer(&demuxer, promise);
+        self.add_media_source_from_demuxer(&demuxer, promise, CodecSupportCheck::Skipped);
     }
 
     fn set_video_resize_handler(&mut self, handle: VideoSinkHandle, handler: Option<VideoResizeHandler>) {

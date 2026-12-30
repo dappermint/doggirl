@@ -15,7 +15,6 @@
 use ak::Zone;
 use ak::ZoneVec;
 
-use super::dominators::CachedDominators;
 use super::dominators::Dominators;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
@@ -60,12 +59,9 @@ fn is_movable(graph: &Graph, node: NodeId) -> bool {
     data.frame_state.is_none()
         && data.op.exit_kind().is_none()
         && !data.op.is_control()
-        && !properties.can_lazy_exit
         && !properties.is_call
-        && !properties.runs_code
-        && !properties.allocates
         && properties.reads.is_empty()
-        && properties.writes.is_empty()
+        && properties.has_no_effects()
 }
 
 /// Which side's target dominates `block`, if one does.
@@ -242,38 +238,11 @@ fn renamed(renames: &[(NodeId, NodeId)], value: NodeId) -> NodeId {
         .map_or(value, |(_, to)| *to)
 }
 
-/// Fast check for whether any block could possibly match `find_split`, before computing dominators.
-fn has_split_candidate(graph: &Graph) -> bool {
-    graph.blocks.iter().enumerate().any(|(index, data)| {
-        if data.phis.is_empty() || data.is_loop_header || data.predecessors.len() != 2 {
-            return false;
-        }
-        let block = BlockId::from_index(index);
-        let branch_block = match graph.control(block).op {
-            Op::Jump { target } if target.index() > index => {
-                let target_data = graph.block(target);
-                if target_data.predecessors != [block] || !target_data.phis.is_empty() || target_data.is_loop_header {
-                    return false;
-                }
-                target
-            }
-            Op::Branch { .. } => block,
-            _ => return false,
-        };
-        matches!(
-            graph.control(branch_block).op,
-            Op::Branch {
-                condition: BranchCondition::Bool,
-                ..
-            }
-        )
-    })
-}
-
 /// Splits one block, if any has the shape of `Split` and all uses of its
 /// phis are on one side of its branch. Returns whether it split one. The
 /// data of the split that `lists` does not keep goes in `step`.
-fn split_one(graph: &mut Graph, dominators: &mut CachedDominators, lists: &mut Lists, step: &Zone) -> bool {
+fn split_one(graph: &mut Graph, dominators: &mut Dominators, lists: &mut Lists, step: &Zone) -> bool {
+    let mut dominators_computed = false;
     // NB: Splits add nodes, so the set grows ahead of them.
     if lists.phis.capacity() < graph.nodes.len() {
         lists.phis = ZoneBitSet::new_in(graph.nodes.len().max(lists.phis.capacity() * 2), lists.zone);
@@ -282,7 +251,11 @@ fn split_one(graph: &mut Graph, dominators: &mut CachedDominators, lists: &mut L
         let Some(split) = find_split(graph, BlockId::from_index(index), &mut lists.moved) else {
             continue;
         };
-        let dominators = dominators.get_or_compute(graph);
+        if !dominators_computed {
+            dominators.compute(graph);
+            dominators_computed = true;
+        }
+        let dominators = &*dominators;
         if !dominators.is_reachable(split.block) {
             continue;
         }
@@ -418,16 +391,13 @@ fn split_one(graph: &mut Graph, dominators: &mut CachedDominators, lists: &mut L
         for phi in block_phis.iter() {
             graph.nodes[phi.index()].inputs.clear();
         }
-        super::edit::clean_up_control_flow(graph, step);
         return true;
     }
     false
 }
 
-pub fn run_with_dominators(graph: &mut Graph, work: &Zone, step: &mut Zone, dominators: &mut CachedDominators) {
-    if !has_split_candidate(graph) {
-        return;
-    }
+pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
+    let [step, _] = steps;
     let mut lists = Lists {
         zone: work,
         moved: ZoneVec::new_in(work),
@@ -438,15 +408,17 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, step: &mut Zone, domi
         renames: [ZoneVec::new_in(work), ZoneVec::new_in(work)],
         copies: ZoneVec::new_in(work),
     };
+    let mut dominators = Dominators::new_in(work);
+    let mut changed = false;
     for _ in 0..graph.blocks.len() {
-        // NB: Each split cleans up the control flow, with data as large as the graph, which goes when the split ends.
-        let did_split = step.scope(|step| split_one(graph, dominators, &mut lists, step));
-        if !did_split {
+        if !step.scope(|step| split_one(graph, &mut dominators, &mut lists, step)) {
             break;
         }
-        dominators.invalidate();
-        if !has_split_candidate(graph) {
-            break;
-        }
+        changed = true;
+    }
+    // Each split updates the predecessors of both targets. Subsequent
+    // splits ignore unreachable blocks, so drop them and renumber once.
+    if changed {
+        step.scope(|step| super::edit::clean_up_control_flow(graph, step));
     }
 }

@@ -49,6 +49,24 @@ pub(crate) fn element_declared_properties<'a>(
     entries
 }
 
+/// Presentation hints have already been put in specified order, including shorthand expansion.
+/// Transfer their owned values to the engine without retaining and releasing them again.
+pub(super) fn take_presentational_hints(
+    properties: Vec<declaration_block::DeclaredProperty>,
+) -> Vec<(DeclarationEntry, RetainedStyleValueData)> {
+    properties
+        .into_iter()
+        .map(|property| {
+            let entry = DeclarationEntry::new(
+                property.property_id,
+                property.important,
+                declaration_block::declaration_operator(&property.value),
+            );
+            (entry, RetainedStyleValueData::from_arc(property.value))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +86,8 @@ mod tests {
             }),
         });
         let declared = element_declared_properties(hints.properties.iter().map(DeclaredProperty::borrowed));
+        let transferred = take_presentational_hints(hints.properties);
+        assert!(transferred.iter().eq(declared.iter()));
         // The longhands comprise four widths, four styles, four colors, and five border-image properties.
         assert_eq!(declared.len(), 17);
         assert!(

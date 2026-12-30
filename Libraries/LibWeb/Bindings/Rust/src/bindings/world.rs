@@ -44,13 +44,14 @@ use libjs_rust::api::{
     create_iterator_result_object,
 };
 use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::dom::promise::PromiseRef;
 
 use crate::bindings::conversions::{ByteString, CppInterface, ToJs, UsvString};
 use crate::bindings::dom_node::{DomNode, wrap_node};
 use crate::bindings::interface::{Interface, Ref, wrap};
 use crate::bindings::promise::{
-    self as raw_promise, WebIdlPromise, create_promise, mark_promise_as_handled, promise_object, promise_realm,
-    react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
+    self as raw_promise, WebIdlPromise, create_promise, mark_promise_as_handled, promise_from_abi, promise_object,
+    promise_realm, react_to_promise, reject_promise, reject_promise_with_exception, resolve_promise,
 };
 use crate::bindings::realm_data::is_of_another_world;
 use crate::bindings::world_value::{
@@ -176,6 +177,8 @@ unsafe impl libweb_rust::dom::bindings::OnMainThread for &BrandedCallContext<'_>
 
 impl CallContext<'_> {
     /// Runs the steps with a context of the same realm whose values carry a brand that no other call has.
+    /// NB: Each caller passes a closure of its own, so inlining this does not copy the steps.
+    #[inline(always)]
     pub(crate) fn with_brand<R>(&self, steps: impl for<'w> FnOnce(&mut BrandedCallContext<'w>) -> R) -> R {
         steps(&mut BrandedCallContext {
             call_context: CallContext::new(self.vm(), self.realm()),
@@ -214,10 +217,10 @@ impl<'w> BrandedCallContext<'w> {
         Object::new(argument)
     }
 
-    /// The promise that the C++ steps of an operation return, which is for the call alone, as script of the world of
+    /// The promise that the steps of an operation return, which is for the call alone, as script of the world of
     /// the call sees it: the promise itself if it is of that world, and else the promise of the realm of the call that
-    /// mirrors it, which reports its rejection in place of the promise. Only the bindings call this.
-    pub(in crate::bindings) fn operation_promise(&self, promise: Gc<raw::Promise>) -> Promise<'w> {
+    /// mirrors it, which reports its rejection in place of the promise.
+    pub(crate) fn operation_promise(&self, promise: Gc<raw::Promise>) -> Promise<'w> {
         Object::new(operation_promise_object_for_world_of_call(self.call_context(), promise))
     }
 
@@ -403,6 +406,12 @@ impl StoredPromise {
         ))
     }
 
+    /// The promise as load() returns it, for an operation that returns it for the call alone: the promise that mirrors
+    /// it in another world reports its rejection in its place.
+    pub(crate) fn load_as_operation_result<'w>(self, cx: &BrandedCallContext<'w>) -> Promise<'w> {
+        cx.operation_promise(promise_object(self.0))
+    }
+
     /// The realm of the promise, which its reactions run in.
     pub(crate) fn realm(self) -> Gc<raw::Realm> {
         promise_realm(self.0)
@@ -521,6 +530,20 @@ impl StoredPromise {
 impl From<WebIdlPromise> for StoredPromise {
     fn from(promise: WebIdlPromise) -> Self {
         Self(promise)
+    }
+}
+
+impl From<PromiseRef> for StoredPromise {
+    fn from(promise: PromiseRef) -> Self {
+        // SAFETY: A PromiseRef is a live promise of the bindings.
+        Self(unsafe { promise_from_abi(promise.cell().as_ptr()) })
+    }
+}
+
+impl From<StoredPromise> for PromiseRef {
+    fn from(promise: StoredPromise) -> Self {
+        // SAFETY: The caller holds the promise on the stack, which keeps it alive.
+        unsafe { Self::from_cell(promise.0.as_non_null().cast()) }
     }
 }
 

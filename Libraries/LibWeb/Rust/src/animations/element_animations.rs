@@ -13,15 +13,19 @@ use super::animation::{
     AnimationCell, AnimationHandle, AnimationRecord, HostCellKind, SmilHolder, WeakAnimationHandle,
 };
 use super::composite_order::{TreeOrder, composite_order};
+use super::keyframes::KeyframeSet;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
+use crate::css::selector::PseudoElementType;
 use crate::css::style::animations::CssDefinedAnimation;
 use crate::css::style::effect_descriptions::EffectDescription;
 use crate::css::style::engine_calls::EngineWrite;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::heap_size::small_vec_bytes;
 use crate::render_state::{ArenaChange, DocumentHost};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -31,6 +35,30 @@ use std::sync::Arc;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnimationOwnerSlot(pub u8);
+
+impl AnimationOwnerSlot {
+    pub(crate) fn of(pseudo_element: Option<u8>) -> Option<Self> {
+        match pseudo_element {
+            None => Some(Self(0)),
+            Some(pseudo_element) => {
+                (pseudo_element < PseudoElementType::UnknownWebKit as u8).then(|| Self(pseudo_element + 1))
+            }
+        }
+    }
+}
+
+unsafe extern "C" {
+    #[expect(improper_ctypes, reason = "C++ holds the lists opaque, by pointer")]
+    fn web_dom_element_ensure_animations(element: RawNodeRef) -> NonNull<ElementAnimations>;
+}
+
+pub(crate) fn ensure_element_animations(element: NodeRef) -> NonNull<ElementAnimations> {
+    if let Some(animations) = element.element_animations_pointer() {
+        return animations;
+    }
+    // SAFETY: The element is live.
+    unsafe { web_dom_element_ensure_animations(element) }
+}
 
 /// The style engine that reads an element's lists, by the document host the host names it by and the element's identity
 /// in it, as the host passes them each time it changes the lists, since the element's identity there changes over its
@@ -299,7 +327,9 @@ impl ElementAnimations {
             .expect("the owner has a transition of the property");
         let transition = owner.transitions.remove(index);
         self.remove_empty_owners();
-        transition.borrow_mut().disassociation_from_target_pending = true;
+        let mut transition = transition.borrow_mut();
+        transition.disassociation_from_target_pending = true;
+        transition.note_dropped_by_style();
     }
 
     /// Takes the CSS animations and transitions of the owner at `slot`, or of every owner where it names none, answering
@@ -391,6 +421,29 @@ impl ElementAnimations {
                 })
                 .sum::<usize>()
     }
+}
+
+/// The bytes that `animations`, the lists of an element's animations, hold, with the records of the animations associated
+/// with the element and of their effects, and the keyframe sets those run that are not in `counted_keyframe_sets` yet.
+pub(crate) fn record_memory_size(
+    animations: &ElementAnimations,
+    counted_keyframe_sets: &mut HashSet<*const KeyframeSet>,
+) -> usize {
+    let mut bytes = animations.memory_size();
+    for animation in animations.associated() {
+        bytes += animation.memory_size();
+        let Some(effect) = animation.borrow().effect().cloned() else {
+            continue;
+        };
+        bytes += effect.memory_size();
+        let keyframes = effect.borrow().keyframes().cloned();
+        if let Some(keyframes) = keyframes
+            && counted_keyframe_sets.insert(Arc::as_ptr(&keyframes))
+        {
+            bytes += crate::heap_size::ARC_HEADER_BYTES + size_of::<KeyframeSet>() + keyframes.heap_size();
+        }
+    }
+    bytes
 }
 
 /// Publishes `animations` to `engine` as the CSS animations the owner at `slot` holds, in its order: the name of each and

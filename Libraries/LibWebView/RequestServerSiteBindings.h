@@ -16,6 +16,12 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
+namespace RequestServer {
+
+struct SiteGrant;
+
+}
+
 namespace WebView {
 
 struct RequestServerClientConnection;
@@ -57,7 +63,7 @@ public:
     // Binds the process to every site that another process is bound to, as for a worker that process starts.
     void bind_sites_of(RequestServerSiteBindings const&);
 
-    // Whether the client may use the cookies of top_level_site's partition.
+    // Whether the client may use the cookies of top_level_site's partition, which only that site's client may.
     bool may_use_cookies_under(int client_id, Utf16String const& top_level_site) const;
 
     ErrorOr<void> reconnect_lost_clients(RequestServerInstance&, HashTable<int> const& lost_client_ids);
@@ -80,6 +86,7 @@ private:
         bool may_be_same_site { false };
 
         bool operator==(Site const&) const = default;
+        RequestServer::SiteGrant grant() const;
     };
     struct SiteTraits : public DefaultTraits<Site> {
         static unsigned hash(Site const&);

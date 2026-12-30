@@ -8,10 +8,19 @@ const settle = async promise => {
 };
 const { network, websites } = browser.privacy;
 const changes = [];
+network.networkPredictionEnabled.onChange.addListener(details => (details.value = "edited"));
 network.networkPredictionEnabled.onChange.addListener(details => changes.push(JSON.stringify(details)));
 
 const steps = {
     get: () => settle(network.networkPredictionEnabled.get({})),
+    "get incognito": () => settle(network.networkPredictionEnabled.get({ incognito: true })),
+    "get without details": () => settle(network.networkPredictionEnabled.get()),
+    "get bad incognito": () => settle(network.networkPredictionEnabled.get({ incognito: "yes" })),
+    "set misspelled scope": () => settle(network.networkPredictionEnabled.set({ value: true, scopes: "private" })),
+    "set without value": () => settle(network.networkPredictionEnabled.set({})),
+    "clear bad scope": () => settle(network.networkPredictionEnabled.clear({ scope: 1 })),
+    "clear extra argument": () => settle(network.networkPredictionEnabled.clear({}, {})),
+    "clear without details": () => settle(network.networkPredictionEnabled.clear()),
     "set false": () => settle(network.networkPredictionEnabled.set({ value: false })),
     "set true": () => settle(network.networkPredictionEnabled.set({ value: true })),
     clear: () => settle(network.networkPredictionEnabled.clear({})),
@@ -30,6 +39,13 @@ const steps = {
 };
 
 addEventListener("message", async event => {
-    opener.postMessage({ step: event.data, value: await steps[event.data]() }, "*");
+    const step = event.data;
+    let value;
+    try {
+        value = await steps[step]();
+    } catch (error) {
+        value = `throws ${error.message}`;
+    }
+    opener.postMessage({ step, value }, "*");
 });
 opener.postMessage({ step: "ready" }, "*");

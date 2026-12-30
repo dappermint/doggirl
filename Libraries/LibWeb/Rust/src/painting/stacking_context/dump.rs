@@ -5,66 +5,34 @@
  */
 
 use crate::css::css_pixels::CssPixelRect;
+use crate::dom::entry_node::EntryHost;
+use crate::dom::node_ref::NodeRef;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::dump::push_css_pixel_rect;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_geometry;
 use crate::painting::style_queries;
+use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
-use std::ffi::c_void;
 use std::fmt::Write;
 
-/// What a stacking context dump asks the document. The fields are private: the callbacks are
-/// reached only through the methods below, which take the main thread token.
-///
-/// NB: The callbacks are typed as safe functions because the table only comes from the host through an export
-///     whose safety contract keeps them callable, and the private fields let nothing else call them.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiStackingContextDumpCallbacks {
-    context: *mut c_void,
-    append_text: extern "C" fn(context: *mut c_void, bytes: *const u8, byte_count: usize),
-}
-
-crate::stage::main_thread_ffi_entries!();
-
-impl FfiStackingContextDumpCallbacks {
-    fn append_text(&self, _: &MainThread, text: &str) {
-        // The C++ sink copies the completed dump synchronously.
-        (self.append_text)(self.context, text.as_ptr(), text.len());
-    }
-}
-
-/// # Safety
-///
-/// `host` must be the live document host of the live document `document`, on its document's thread, and `append_text`
-/// copies the completed dump synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_dump_stacking_context_tree(
-    document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    viewport: NodeSlotId,
-    callbacks: FfiStackingContextDumpCallbacks,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
-    crate::painting::paint_passes::prepare_paint_properties(&mut main_thread, host, read);
-    let lines = {
-        crate::painting::ffi::read_arena(host, read, viewport, |arena, viewport| {
-            let mut lines = Vec::new();
-            if arena.stacking_context_entries(viewport).is_some() {
-                visit(&mut lines, arena, viewport, 0);
-            }
-            lines
-        })
-    };
-    if lines.is_empty() {
-        return;
-    }
+/// The stacking contexts below the viewport of `host`'s document `document`, or nothing where it has none.
+pub(crate) fn dump_stacking_context_tree(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    host: &DocumentHost,
+    read: &BegunRead,
+) -> String {
+    crate::painting::paint_passes::prepare_paint_properties(main_thread, host, read);
+    let lines = crate::painting::ffi::read_arena(host, read, (), |arena, ()| {
+        let viewport = arena.bound_viewport_row();
+        let mut lines = Vec::new();
+        if arena.stacking_context_entries(viewport).is_some() {
+            visit(&mut lines, arena, viewport, 0);
+        }
+        lines
+    });
     let mut output = String::new();
     for line in lines {
         output.extend(std::iter::repeat_n(' ', line.depth));
@@ -72,14 +40,27 @@ pub unsafe extern "C" fn render_state_dump_stacking_context_tree(
             None => output.push_str("SC for (gone)\n"),
             Some(context) => push_line(
                 &mut output,
-                &crate::dom::box_description::describe_box(&mut main_thread, document, host, read, context.slot),
+                &crate::dom::box_description::describe_box(main_thread, document, host, read, context.slot),
                 context.rect,
                 context.effective_z_index,
                 context.has_transform,
             ),
         }
     }
-    callbacks.append_text(&main_thread, &output);
+    output
+}
+
+/// The dump of [`dump_stacking_context_tree`], as the raw word of a string that the caller takes.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_dump_stacking_context_tree(
+    document: &crate::dom::node::NodeCell,
+    host: EntryHost<'_>,
+    read: &BegunRead,
+) -> usize {
+    let (mut main_thread, host) = host.enter();
+    let document = NodeRef::from_cell(document, &main_thread);
+    let output = dump_stacking_context_tree(&mut main_thread, document, host, read);
+    ak::Utf16String::from_utf8(&output).into_raw()
 }
 
 /// One line of a stacking context dump: how deep the context is, and what its row says of it, or none for a row that
@@ -101,7 +82,7 @@ fn visit(lines: &mut Vec<DumpLine>, arena: &LayoutNodeArena, root: NodeSlotId, d
         depth,
         context: arena.slot_is_live(root).then(|| DumpedContext {
             slot: root,
-            rect: paintable_geometry::absolute_rect_or_default(&arena.paintable_rows(), root),
+            rect: paintable_geometry::page_rect_or_default(&arena.paintable_rows(), root).on_page(),
             effective_z_index: effective_z_index(arena, root),
             has_transform: has_css_transform(arena, root),
         }),
@@ -118,7 +99,7 @@ fn visit(lines: &mut Vec<DumpLine>, arena: &LayoutNodeArena, root: NodeSlotId, d
             && arena
                 .paintable_rows()
                 .paintable_data(descendant)
-                .establishes_stacking_context
+                .establishes_stacking_context()
         {
             visit(lines, arena, descendant, depth + 1);
         }

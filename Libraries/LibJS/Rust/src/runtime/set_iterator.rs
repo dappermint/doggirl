@@ -16,13 +16,15 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
-use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::iterator::{BuiltinIteratorNext, BuiltinIteratorStep};
+use crate::runtime::iterator::BuiltinIteratorNext;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
+use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints::{inherits_without_own_properties, sets_are_iterated_with_builtin_iterators};
 use crate::runtime::set::{ConstIterator, Set};
 use crate::runtime::set_prototype::SetPrototype;
 
@@ -43,7 +45,7 @@ pub fn set_iteration_is_unobservable(vm: &Vm, realm: Gc<Realm>, iterator_method:
     //     is observable, so it makes the caller take the generic path.
     let next_method = get_own_property_without_side_effects(
         &realm.intrinsics().set_iterator_prototype(),
-        &vm.names.next,
+        &NAMES.next,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SetIterationIsUnobservableNextMethod),
     );
     next_method.is_function() && {
@@ -69,6 +71,30 @@ define_object_class!(SetIterator, extends: [Object], methods: {
 });
 
 impl SetIterator {
+    /// The Set iterator that GetIterator gets for `value` without running any code, whose next method is the builtin
+    /// %SetIteratorPrototype%.next of `realm`: a new iterator of the values of a Set that inherits from %Set.prototype%
+    /// of the realm without an own @@iterator, as %Set.prototype.values% makes it, or a Set iterator that inherits from
+    /// %SetIteratorPrototype% without an own @@iterator or `next`, which %IteratorPrototype%[@@iterator] returns (see
+    /// `realm_watchpoints::sets_are_iterated_with_builtin_iterators()`). None for other values.
+    pub fn get_iterator_without_running_code(vm: &Vm, realm: Gc<Realm>, value: Value) -> Option<Gc<SetIterator>> {
+        if !value.is_object() {
+            return None;
+        }
+        let object = value.as_object();
+        let iterator_key = PropertyKey::from(vm.well_known_symbols().iterator);
+        if let Some(set) = object.downcast::<Set>() {
+            let set_prototype = realm.intrinsics().set_prototype(vm);
+            return (inherits_without_own_properties(object, set_prototype, &[&iterator_key])
+                && sets_are_iterated_with_builtin_iterators(vm, realm))
+            .then(|| SetIterator::create(vm, realm, set, PropertyKind::Value));
+        }
+        let iterator = object.downcast::<SetIterator>()?;
+        let iterator_prototype = realm.intrinsics().set_iterator_prototype();
+        (inherits_without_own_properties(object, iterator_prototype, &[&iterator_key, &NAMES.next])
+            && sets_are_iterated_with_builtin_iterators(vm, realm))
+        .then_some(iterator)
+    }
+
     pub fn create(vm: &Vm, realm: Gc<Realm>, set: Gc<Set>, iteration_kind: PropertyKind) -> Gc<SetIterator> {
         realm.create_object(vm, |_| SetIterator {
             base: Object::new_with_prototype(
@@ -89,51 +115,39 @@ impl SetIterator {
         if next_method.is_function() {
             let next_function = next_method.as_function();
             if next_function.as_native_function().is_some() && next_function.is_set_prototype_next_builtin() {
-                return Some(SetIterator::builtin_next);
+                return Some(|object, vm| {
+                    let iterator = object
+                        .as_gc()
+                        .downcast::<SetIterator>()
+                        .expect("the builtin step of a SetIterator steps a SetIterator");
+                    Ok(iterator.step(vm).into())
+                });
             }
         }
         None
     }
 
-    fn builtin_next(object: &Object, vm: &Vm) -> ThrowCompletionOr<BuiltinIteratorStep> {
-        let mut done = false;
-        let mut value = Value::UNDEFINED;
-        object
-            .as_gc()
-            .downcast::<SetIterator>()
-            .expect("the builtin step of a SetIterator steps a SetIterator")
-            .next(vm, &mut done, &mut value)?;
-        Ok(BuiltinIteratorStep::from_done_and_value(done, value))
-    }
-
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "the step of a builtin iterator can throw for other iterators"
-    )]
-    pub fn next(&self, vm: &Vm, done: &mut bool, value: &mut Value) -> ThrowCompletionOr<()> {
+    /// The value of the next step, or None where the iterator is done or has no value left, which makes it done. JIT
+    /// code steps iterators with this too.
+    #[inline]
+    pub fn step(&self, vm: &Vm) -> Option<Value> {
         if self.done.get() {
-            *done = true;
-            *value = Value::UNDEFINED;
-            return Ok(());
+            return None;
         }
-
         if self.iterator.is_end() {
             self.done.set(true);
-            *done = true;
-            *value = Value::UNDEFINED;
-            return Ok(());
+            return None;
         }
 
         assert!(self.iteration_kind != PropertyKind::Key);
 
-        *value = self.iterator.current();
+        let value = self.iterator.current();
         self.iterator.advance();
         if self.iteration_kind == PropertyKind::Value {
-            return Ok(());
+            return Some(value);
         }
 
         let realm = vm.current_realm().expect("an iterator steps in a realm");
-        *value = Value::from_object(Array::create_from(vm, realm, &[*value, *value]));
-        Ok(())
+        Some(Value::from_object(Array::create_from(vm, realm, &[value, value])))
     }
 }

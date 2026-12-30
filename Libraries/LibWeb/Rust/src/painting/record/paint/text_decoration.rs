@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::painting::paint_read::{GeometryRead, PaintRead};
+use crate::css::computed_value_types::text_decoration_thickness_kind;
+use crate::css::computed_value_views::ComputedValuesView;
+use crate::painting::first_line::LineStyles;
+use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow};
 use crate::painting::record::trace::Observer;
 
 use crate::css::css_enums::{
@@ -12,16 +15,19 @@ use crate::css::css_enums::{
 };
 use crate::css::css_pixels::CssPixelRect;
 use crate::css::css_pixels::CssPixels;
-use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_data::{NodeFlag, NodeSlotId};
+use crate::layout::node_facts;
+use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::recorder::{PaintStyleOrColor, StrokePathParams};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::record::PaintRecorder;
+use crate::painting::space::{PageRect, Space};
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, CapStyle, Color, FloatPoint, FloatRect, IntPoint, IntRect, JoinStyle, LineStyle, ShouldAntiAlias,
 };
 
-fn decoration_color(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> u32 {
+fn decoration_color(style: ComputedValuesView<'_>) -> u32 {
     let text = style.inherited_text();
     // https://drafts.csswg.org/css-text-decor-3/#text-decoration-color-property
     // AD-HOC: currentColor normally resolves to color. For compatibility with stroked text, use a visible explicit
@@ -57,6 +63,9 @@ pub(crate) struct TextDecorationSet {
     pub skip_ink: u8,
     /// Whether text-orientation: sideways sets the decorating box's text in horizontal typographic mode.
     pub text_is_sideways: bool,
+    /// The box the lines go along where the decorated text is a horizontal-in-vertical composition, see
+    /// [`composition_decoration_box`].
+    pub composition_box: Option<CssPixelRect>,
 }
 
 impl TextDecorationSet {
@@ -82,7 +91,7 @@ impl TextDecorationSet {
     }
 }
 
-fn text_decoration_lines(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> &[u8] {
+fn text_decoration_lines(style: ComputedValuesView<'_>) -> &[u8] {
     let list = &style.text_reset().text_decoration_lines;
     if list.pointer.is_null() {
         return &[];
@@ -91,42 +100,62 @@ fn text_decoration_lines(style: crate::css::computed_value_views::ComputedValues
     unsafe { ak::slice_from_raw_parts(list.pointer, list.length) }
 }
 
-fn first_available_font(
+// https://drafts.csswg.org/css-text-decor-4/#text-decoration-thickness
+fn automatic_text_decoration_thickness(
     arena: &impl PaintRead,
-    node: crate::layout::node_data::NodeSlotId,
-) -> Option<libgfx_rust::font::FontHandle> {
-    Some(arena.node_style_if_live(node)?.first_available_font())
+    basis_style: Option<ComputedValuesView<'_>>,
+    glyph_height: CssPixels,
+) -> CssPixels {
+    let one = CssPixels::from_integer(1);
+    // Some font formats (such as OpenType) can offer information about the appropriate thickness of a line
+    // decoration. The UA should use such font-based information when choosing auto line thicknesses wherever
+    // appropriate.
+    if let Some(thickness) = basis_style.and_then(|style| {
+        style
+            .first_available_font_as_of(arena.last_font_fill())
+            .math_data()
+            .underline_thickness()
+    }) {
+        return CssPixels::nearest_value_for_f32(thickness).max(one);
+    }
+    glyph_height.scaled(0.1).max(one)
 }
 
 fn resolve_text_decoration_thickness(
     arena: &impl PaintRead,
-    value_node: crate::layout::node_data::NodeSlotId,
-    basis_node: crate::layout::node_data::NodeSlotId,
+    style: ComputedValuesView<'_>,
+    basis_style: Option<ComputedValuesView<'_>>,
     glyph_height: CssPixels,
 ) -> CssPixels {
     let one = CssPixels::from_integer(1);
-    let Some(style) = arena.node_style_if_live(value_node) else {
-        return one;
-    };
     let text_reset = style.text_reset();
     // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-auto
     // The UA chooses an appropriate thickness for text decoration lines; see below.
     // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-from-font
     // If the first available font has metrics indicating a preferred underline width, use that width,
     // otherwise behaves as auto.
-    // FIXME: Implement this properly.
-    if text_reset.text_decoration_thickness_kind != 2 {
-        return glyph_height.scaled(0.1).max(one);
+    if text_reset.text_decoration_thickness_kind != text_decoration_thickness_kind::LENGTH_PERCENTAGE {
+        return automatic_text_decoration_thickness(arena, basis_style, glyph_height);
     }
     // https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-thickness-length-percentage
-    let em = arena
-        .node_style_if_live(basis_node)
-        .map_or(CssPixels::from_raw(0), |basis_style| basis_style.font_size());
+    let em = basis_style.map_or(CssPixels::from_raw(0), |basis_style| basis_style.font_size());
     text_reset
         .text_decoration_thickness
         .length_percentage()
         .map_or(one, |value| value.to_px(em))
         .max(one)
+}
+
+/// The height of the glyphs of the font of `style`.
+fn glyph_height_of(arena: &impl PaintRead, style: Option<ComputedValuesView<'_>>) -> CssPixels {
+    style.map_or(CssPixels::from_raw(0), |style| {
+        CssPixels::nearest_value_for_f32(
+            style
+                .first_available_font_as_of(arena.last_font_fill())
+                .facts()
+                .pixel_size,
+        )
+    })
 }
 
 // https://drafts.csswg.org/css-text-decor-4/#text-line-constancy
@@ -183,6 +212,10 @@ pub(crate) fn fragment_may_paint_text_decorations(
             .node_style_if_live(node)
             .is_some_and(|style| !text_decoration_lines(style).is_empty())
     };
+    let first_line = LineStyles::of_fragment(arena, block, fragment).first_line_pseudo_element();
+    if first_line.is_some_and(|style| !text_decoration_lines(style).is_empty()) {
+        return true;
+    }
     let mut ancestor = Some(fragment.style_source);
     while let Some(current) = ancestor {
         if current == block {
@@ -211,9 +244,37 @@ pub(crate) fn fragment_may_paint_text_decorations(
     })
 }
 
+/// The box that the decorations of the text of a horizontal-in-vertical composition go along, if `block` is the box of
+/// one: the box an upright glyph would have in its place in the vertical line.
+// https://drafts.csswg.org/css-writing-modes-4/#text-combine-layout
+// "For other text layout purposes, e.g. emphasis marks, text-decoration, spacing, etc. the resulting composition is
+//  treated as a single glyph representing the Object Replacement Character U+FFFC."
+pub(crate) fn composition_decoration_box(
+    arena: &impl PaintRead,
+    block: NodeSlotId,
+    fragment: &crate::painting::paintable_data::FragmentRecord,
+) -> Option<PageRect> {
+    let row = arena.node(block)?;
+    if !node_facts::has_flag(&row, NodeFlag::Anonymous)
+        || !node_facts::anonymous_box_holds_composition(
+            arena.node_style_if_live(block)?,
+            arena.node_style_if_live(row.parent())?,
+        )
+    {
+        return None;
+    }
+    let width = fragment.block_length;
+    Some(
+        crate::painting::paintable_geometry::page_rect(arena, block)
+            .map(|cell| CssPixelRect::new(cell.x + (cell.width - width) / 2, cell.y, width, cell.height)),
+    )
+}
+
+/// The decorations of the text of `span`, in a fragment of `block` that is painted in `space`.
 pub(crate) fn decoration_sets_for_span(
     arena: &impl PaintRead,
     block: NodeSlotId,
+    space: Space,
     span: &crate::painting::record::paint::text::RenderSpan,
 ) -> Vec<TextDecorationSet> {
     let mut sets: Vec<TextDecorationSet> = Vec::new();
@@ -223,6 +284,10 @@ pub(crate) fn decoration_sets_for_span(
     let side = arena.committed_side_data(block);
     let fragment = &side.fragments()[span.fragment_index as usize];
     let text_parent = fragment.style_source;
+    let line_styles = LineStyles::of_fragment(arena, block, fragment);
+    let composition_box = composition_decoration_box(arena, block, fragment).map(|rect| rect.in_space(space));
+    // NB: The text's own decorations of a composition are painted once, with the start of its text.
+    let paints_own_decorations = composition_box.is_none() || (span.fragment_index == 0 && span.start_code_unit == 0);
 
     let make_set =
         |decorating_node: crate::layout::node_data::NodeSlotId,
@@ -231,11 +296,12 @@ pub(crate) fn decoration_sets_for_span(
          color: u32,
          thickness: CssPixels,
          highlight_metrics: Option<&crate::painting::record::paint::text::HighlightDecorationMetrics>| {
-            let decorating_style = arena.node_style_if_live(decorating_node)?;
+            let decorating_style = line_styles.style(decorating_node)?;
             let mut set = TextDecorationSet {
                 style: style_code,
                 color,
                 thickness,
+                composition_box,
                 ..TextDecorationSet::default()
             };
             set.line_count = lines.len().min(set.lines.len()) as u32;
@@ -246,19 +312,22 @@ pub(crate) fn decoration_sets_for_span(
             // https://drafts.csswg.org/css-text-decor-4/#text-line-constancy
             // However, for underlines and overlines the UA must use a single thickness and position on each line for the
             // decorations deriving from a single decorating box.
-            let decorating_font = first_available_font(arena, decorating_node)?;
+            let decorating_font = decorating_style.first_available_font_as_of(arena.last_font_fill());
             let text_font = if decorating_node == text_parent {
                 decorating_font.clone()
             } else {
                 let source = crate::painting::text_fragment::style_source(arena, fragment);
-                first_available_font(arena, source).unwrap_or_else(|| decorating_font.clone())
+                line_styles.style(source).map_or_else(
+                    || decorating_font.clone(),
+                    |style| style.first_available_font_as_of(arena.last_font_fill()),
+                )
             };
             // NB: Like the position of the lines, the typographic mode they follow is that of the decorating box.
             set.text_is_sideways =
                 decorating_style.text_orientation() == crate::css::css_enums::text_orientation::SIDEWAYS;
             set.decorating_font_pixel_size = decorating_font.facts().pixel_size;
-            set.decorating_font_descent = decorating_font.facts().descent;
-            set.decorating_font_point_size = decorating_font.facts().point_size as i32;
+            set.decorating_font_descent = decorating_font.facts().metrics.descent;
+            set.decorating_font_point_size = decorating_font.facts().request.point_size as i32;
             set.text_font_pixel_size = text_font.facts().pixel_size;
             match highlight_metrics {
                 Some(metrics) => {
@@ -272,8 +341,8 @@ pub(crate) fn decoration_sets_for_span(
                     set.text_underline_offset = inherited_text.text_underline_offset.used_value;
                     set.text_underline_position_horizontal = inherited_text.text_underline_position.horizontal;
                     set.text_underline_position_vertical = inherited_text.text_underline_position.vertical;
-                    set.skip_ink = arena
-                        .node_style_if_live(text_parent)
+                    set.skip_ink = line_styles
+                        .style(text_parent)
                         .map_or(0, |style| style.inherited_text().text_decoration_skip_ink);
                 }
             }
@@ -285,18 +354,16 @@ pub(crate) fn decoration_sets_for_span(
     // When specified on or propagated to an inline box, that box becomes a decorating box for that decoration,
     // applying the decoration to all its box fragments.
     let mut stopped_at_boundary = false;
-    let mut ancestor = Some(text_parent);
+    let mut ancestor = paints_own_decorations.then_some(text_parent);
     while let Some(current) = ancestor {
         if current == block_node {
             break;
         }
-        if let Some(style) = arena.node_style_if_live(current) {
+        if let Some(style) = line_styles.style(current) {
             let lines = text_decoration_lines(style);
             if !lines.is_empty() {
-                let glyph_height = first_available_font(arena, current).map_or(CssPixels::from_raw(0), |font| {
-                    CssPixels::nearest_value_for_f32(font.facts().pixel_size)
-                });
-                let thickness = resolve_text_decoration_thickness(arena, current, current, glyph_height);
+                let thickness =
+                    resolve_text_decoration_thickness(arena, style, Some(style), glyph_height_of(arena, Some(style)));
                 let text_reset = style.text_reset();
                 sets.extend(make_set(
                     current,
@@ -315,25 +382,37 @@ pub(crate) fn decoration_sets_for_span(
         ancestor = arena.node_parent_if_live(current);
     }
 
-    if !stopped_at_boundary {
+    if paints_own_decorations && !stopped_at_boundary {
         // https://drafts.csswg.org/css-text-decor-4/#line-decoration
         // When specified on or propagated to a block container that establishes an inline formatting context,
         // the decorations are propagated to an anonymous inline box that wraps all the in-flow inline-level
         // children of the block container.
         // NB: The anonymous inline box inherits from the containing block, so these decorations derive their
         //     geometry from it.
+        let block_style = line_styles.style(block_node);
         let mut block_glyph_height: Option<CssPixels> = None;
+        // https://drafts.csswg.org/css-pseudo-4/#first-line-styling
+        // NB: The ::first-line is nested in the block, so its decorations go over those of the block.
+        if let Some(style) = line_styles.first_line_pseudo_element() {
+            let lines = text_decoration_lines(style);
+            if !lines.is_empty() {
+                sets.extend(make_set(
+                    block_node,
+                    lines,
+                    style.text_reset().text_decoration_style,
+                    span.decoration_color.unwrap_or_else(|| decoration_color(style)),
+                    resolve_text_decoration_thickness(arena, style, block_style, glyph_height_of(arena, block_style)),
+                    None,
+                ));
+            }
+        }
         let mut propagated = Some(block_node);
         while let Some(current) = propagated {
             if let Some(style) = arena.node_style_if_live(current) {
                 let lines = text_decoration_lines(style);
                 if !lines.is_empty() {
-                    let glyph_height = *block_glyph_height.get_or_insert_with(|| {
-                        first_available_font(arena, block_node).map_or(CssPixels::from_raw(0), |font| {
-                            CssPixels::nearest_value_for_f32(font.facts().pixel_size)
-                        })
-                    });
-                    let thickness = resolve_text_decoration_thickness(arena, current, block_node, glyph_height);
+                    let glyph_height = *block_glyph_height.get_or_insert_with(|| glyph_height_of(arena, block_style));
+                    let thickness = resolve_text_decoration_thickness(arena, style, block_style, glyph_height);
                     let text_reset = style.text_reset();
                     sets.extend(make_set(
                         block_node,
@@ -364,14 +443,15 @@ pub(crate) fn decoration_sets_for_span(
         .iter()
         .filter_map(|overlay| overlay.text_decoration.as_ref())
     {
-        let glyph_height = first_available_font(arena, text_parent).map_or(CssPixels::from_raw(0), |font| {
-            CssPixels::nearest_value_for_f32(font.facts().pixel_size)
-        });
+        let text_style = line_styles.style(text_parent);
+        let glyph_height = glyph_height_of(arena, text_style);
         let thickness = match text_decoration.metrics {
             Some(metrics) => metrics
                 .thickness
-                .unwrap_or_else(|| glyph_height.scaled(0.1).max(CssPixels::from_integer(1))),
-            None => resolve_text_decoration_thickness(arena, text_parent, text_parent, glyph_height),
+                .unwrap_or_else(|| automatic_text_decoration_thickness(arena, text_style, glyph_height)),
+            None => text_style.map_or(CssPixels::from_integer(1), |style| {
+                resolve_text_decoration_thickness(arena, style, text_style, glyph_height)
+            }),
         };
         sets.extend(make_set(
             text_parent,
@@ -397,6 +477,7 @@ fn compute_skip_ink_segments<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     block: NodeSlotId,
     fragment_index: u32,
+    space: Space,
     span_start_x: i32,
     span_end_x: i32,
     band_top: i32,
@@ -415,7 +496,7 @@ fn compute_skip_ink_segments<O: Observer>(
     // The text blob is drawn at baseline_start on the canvas. Compute that same origin so we can convert between
     // device-pixel coordinates and blob-local coordinates.
     let scale = recorder.inputs.device_pixels_per_css_pixel;
-    let fragment_absolute_rect = crate::painting::text_fragment::absolute_rect(recorder.source, fragment);
+    let fragment_absolute_rect = crate::painting::text_fragment::page_rect(recorder.source, fragment).in_space(space);
     let blob_origin_x = fragment_absolute_rect.x.to_float() * scale as f32;
     let blob_origin_y = (fragment_absolute_rect.y.to_float() + fragment.baseline.to_float()) * scale as f32;
 
@@ -430,8 +511,8 @@ fn compute_skip_ink_segments<O: Observer>(
             .source
             .rendered_text(fragment.layout_node)
             .map(|rendered_text| {
-                let end = (fragment.start + fragment.length_in_code_units).min(rendered_text.text.len());
-                crate::layout::text_chunker::cjk_script_runs(&rendered_text.text[fragment.start.min(end)..end])
+                let end = (fragment.start() + fragment.length_in_code_units()).min(rendered_text.text.len());
+                crate::layout::text_chunker::cjk_script_runs(&rendered_text.text[fragment.start().min(end)..end])
             })
             .unwrap_or_default()
     } else {
@@ -675,6 +756,7 @@ pub(crate) fn decoration_ink_bounds(
     fragment_rect: CssPixelRect,
     set: &TextDecorationSet,
 ) -> CssPixelRect {
+    let fragment_rect = set.composition_box.unwrap_or(fragment_rect);
     DecorationLayout::for_fragment(fragment, fragment_rect, fragment_rect, set).ink_bounds(fragment_rect)
 }
 
@@ -701,7 +783,10 @@ pub(crate) fn decoration_line_geometry(
             (text_decoration_line::OVERLINE, true) => text_decoration_line::UNDERLINE,
             _ => line,
         };
-        let device_line_thickness = converter.rounded_device_pixels(line_thickness);
+        // https://drafts.csswg.org/css-text-decor-4/#text-decoration-thickness-property
+        // The UA should round the actual value to the nearest integer device pixel, and ensure it is at least one
+        // device pixel.
+        let device_line_thickness = converter.rounded_device_pixels(line_thickness).max(1);
         let top = converter
             .rounded_device_point(fragment_box.location().translated(
                 CssPixels::from_raw(0),
@@ -733,7 +818,7 @@ pub(crate) fn decoration_line_geometry(
             text_decoration_style::DOTTED => DecorationStrokeGeometry::Single(LineStyle::Dotted),
             text_decoration_style::DOUBLE => {
                 // Two parallel lines with a 1px gap, expanding away from the text.
-                let step = device_line_thickness.max(1) + 1;
+                let step = device_line_thickness + 1;
                 let (first_top, second_top) = match effective_line {
                     text_decoration_line::UNDERLINE => (top, top + step),
                     text_decoration_line::OVERLINE => (top - step, top),
@@ -847,7 +932,7 @@ impl DecorationLayout {
         set: &TextDecorationSet,
     ) -> Self {
         Self::new(
-            fragment.glyph_run.as_ref().is_some_and(|run| run.is_upright),
+            set.composition_box.is_some() || fragment.glyph_run.as_ref().is_some_and(|run| run.is_upright),
             fragment.writing_mode,
             fragment_rect,
             fragment_box,
@@ -1014,12 +1099,14 @@ impl DecorationLayout {
     }
 }
 
-/// Paints the lines of `set` over the part of a fragment in `fragment_box`, moved by `shift` device pixels, as a text
+/// Paints the lines of `set` in `space`, over the part of a fragment in `fragment_box`, moved by `shift` device pixels, as a text
 /// shadow moves them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_decoration_lines<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     block: NodeSlotId,
     fragment_index: u32,
+    space: Space,
     fragment_box: CssPixelRect,
     set: &TextDecorationSet,
     shift: IntPoint,
@@ -1027,7 +1114,11 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
 ) {
     let side = recorder.source.committed_side_data(block);
     let fragment = &side.fragments()[fragment_index as usize];
-    let fragment_rect = crate::painting::text_fragment::absolute_rect(recorder.source, fragment);
+    let fragment_rect = crate::painting::text_fragment::page_rect(recorder.source, fragment).in_space(space);
+    let (fragment_rect, fragment_box) = match set.composition_box {
+        Some(composition_box) => (composition_box, composition_box),
+        None => (fragment_rect, fragment_box),
+    };
     let layout = DecorationLayout::for_fragment(fragment, fragment_rect, fragment_box, set);
     let anchor = recorder.converter.enclosing_device_rect(fragment_rect);
     let frame = layout.device_frame(anchor);
@@ -1047,7 +1138,7 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
         let line_end_point = geometry.end;
         let device_line_thickness = geometry.thickness;
         let top_y = geometry.top;
-        let thickness = device_line_thickness.max(1);
+        let thickness = device_line_thickness;
         let line_color = geometry.color;
         let should_skip_ink = geometry.should_skip_ink;
         let segments = if !should_skip_ink {
@@ -1060,6 +1151,7 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 recorder,
                 block,
                 fragment_index,
+                space,
                 line_start_point.x,
                 line_end_point.x,
                 top_y,
@@ -1068,17 +1160,18 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 set.skip_ink,
             )
         };
+        let line_rect = |segment: DecorationSegment, top: i32| {
+            shift_rect(frame.map_rect(IntRect::new(
+                segment.start_x,
+                top,
+                segment.end_x - segment.start_x,
+                thickness,
+            )))
+        };
         let fill_line = |recorder: &mut PaintRecorder<'_, O>, segment: DecorationSegment, top: i32| {
-            recorder.recorder.fill_rect(
-                shift_rect(frame.map_rect(IntRect {
-                    x: segment.start_x,
-                    y: top,
-                    width: segment.end_x - segment.start_x,
-                    height: thickness,
-                })),
-                line_color,
-                force_dark_role,
-            );
+            recorder
+                .recorder
+                .fill_rect(line_rect(segment, top), line_color, force_dark_role);
         };
         let stroke_line = |recorder: &mut PaintRecorder<'_, O>,
                            segment: DecorationSegment,
@@ -1090,12 +1183,18 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 x: segment.start_x as f32,
                 y: center_y,
             });
+            // A round dot can reach into the segment even when its center lies past the end.
+            let overhang = if cap_style == CapStyle::Round {
+                thickness as f32 / 2.0
+            } else {
+                0.0
+            };
             path.line_to(FloatPoint {
-                x: segment.end_x as f32,
+                x: segment.end_x as f32 + overhang,
                 y: center_y,
             });
             let path = shift_path(frame.map_path(path));
-            recorder.recorder.stroke_path(StrokePathParams {
+            let stroke = StrokePathParams {
                 force_dark_role,
                 cap_style,
                 join_style: JoinStyle::Miter,
@@ -1107,7 +1206,19 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                 paint_style_or_color: PaintStyleOrColor::Color(line_color),
                 thickness: thickness as f32,
                 should_anti_alias: ShouldAntiAlias::Yes,
-            });
+            };
+            if cap_style == CapStyle::Round {
+                let rect = line_rect(segment, top_y);
+                let clip = match recorder.recorder.ambient_inline_transform() {
+                    Some(transform) => PendingInlineClip::intersecting_float_rect(transform.map_rect(rect.to_float())),
+                    None => PendingInlineClip::intersecting_device_rect(rect),
+                };
+                recorder
+                    .recorder
+                    .record_with_inline_clips(&[clip], |recorder| recorder.stroke_path(stroke));
+            } else {
+                recorder.recorder.stroke_path(stroke);
+            }
         };
 
         match geometry.stroke {
@@ -1298,7 +1409,7 @@ mod decoration_layout_tests {
                         geometry.start.x,
                         geometry.top,
                         geometry.end.x - geometry.start.x,
-                        geometry.thickness.max(1),
+                        geometry.thickness,
                     ));
                     (painted.x, painted.width)
                 };

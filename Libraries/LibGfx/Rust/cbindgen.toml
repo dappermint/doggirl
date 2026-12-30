@@ -11,11 +11,15 @@ tab_width = 4
 no_includes = true
 sys_includes = ["stdint.h", "stddef.h"]
 usize_is_size_t = true
+includes = ["AK/Span.h", "AK/Utf16FlyString.h", "LibCore/Handle.h", "LibGfx/Forward.h"]
+# NB: See LibIPC/TransportHandleFFI.h and LibIPC/RawAttachment.h, which only the users of these functions need.
+after_includes = "\nstruct LadybirdIPCTransportHandle;\nnamespace IPC { struct RawAttachment; }"
 namespaces = ["Gfx", "FFI"]
 
 # The byte layout the filter codec writes is defined by these enums, and the C++ reader that
 # builds Skia filters from it decodes them from the same definitions. The HarfBuzz structs are
-# the crate's copies of HarfBuzz's own, which LibGfx checks against the HarfBuzz headers.
+# the crate's copies of HarfBuzz's own, which LibGfx checks against the HarfBuzz headers. The types
+# at the end are its copies of LibGfx's own, which RustFFIAssertions.cpp checks.
 [export]
 include = [
     "FilterOperationType",
@@ -29,7 +33,45 @@ include = [
     "HbDrawState",
     "HbOtMathGlyphVariant",
     "HbOtMathGlyphPart",
+    "HbAatLayoutFeatureSelectorInfo",
+    "HbOtNameEntry",
+    "HbOtVarAxisInfo",
+    "HbVariation",
+    "FontFacts",
+    "TypefaceFacts",
+    "FrozenFontListRef",
+    "AffineTransform",
+    "CapStyle",
+    "Color",
+    "ColorFilterType",
+    "CompositingAndBlendingOperator",
+    "CornerRadii",
+    "CornerRadius",
+    "FloatMatrix4x4",
+    "FloatPoint",
+    "FloatRect",
+    "FloatSize",
+    "GradientInterpolationMethod",
+    "GradientInterpolationType",
+    "HueInterpolationMethod",
+    "IntPoint",
+    "IntRect",
+    "IntSize",
+    "InterpolationColorSpace",
+    "JoinStyle",
+    "PolarColorSpace",
+    "RectangularColorSpace",
+    "ScalingMode",
+    "WindingRule",
 ]
+
+# NB: The spans and strings that Rust lends or borrows have the layout of AK's.
+[export.rename]
+"Span" = "AK::ReadonlySpan"
+"Utf16FlyString" = "AK::Utf16FlyString"
+"FfiTransportHandle" = "LadybirdIPCTransportHandle"
+"RawAttachment" = "IPC::RawAttachment"
+"RawSharedMemoryHandle" = "Core::Handle::NativeType"
 
 [parse]
 parse_deps = false

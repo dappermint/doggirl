@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -16,10 +16,11 @@ use crate::cache::{
     is_header_exempted_from_storage, path_for_cache_entry,
 };
 use crate::header::Header;
-use crate::header_list::HeaderList;
+use crate::header_list::{HeaderList, HeaderListView};
 use ak::time::{Duration, UnixDateTime};
 
 const INDEX_SCHEMA_BASELINE_VERSION: u32 = 5;
+const INDEX_SCHEMA_SENT_AUTHORIZATION_VERSION: u32 = 6;
 
 // The index schema version is independent of the cache version: index-only schema changes append a migration here
 // without invalidating the cache entries on disk. Entry files embed the cache version in their headers and are
@@ -158,6 +159,9 @@ pub struct Entry {
     pub request_time: UnixDateTime,
     pub response_time: UnixDateTime,
     pub last_access_time: UnixDateTime,
+
+    pub sent_authorization: bool,
+    pub is_of_an_earlier_session: bool,
 }
 
 struct Statements {
@@ -180,6 +184,15 @@ struct Limits {
     maximum_disk_cache_entry_size: i64,
 }
 
+/// How many cache keys the index holds the entries of in memory. It reads those of any other from the database.
+pub(super) const MAXIMUM_LOADED_CACHE_KEY_COUNT: usize = 512;
+
+/// The entries of a cache key, as the database has them.
+struct LoadedEntries {
+    entries: Vec<Entry>,
+    last_use: u64,
+}
+
 /// Called with the cache key and the vary key of each entry that the index removes.
 pub type OnEntryRemoved<'a> = &'a mut dyn FnMut(&CacheDigest, &CacheDigest);
 
@@ -188,7 +201,13 @@ pub type OnEntryRemoved<'a> = &'a mut dyn FnMut(&CacheDigest, &CacheDigest);
 pub struct CacheIndex {
     statements: Statements,
 
-    entries: HashMap<CacheDigest, Vec<Entry>>,
+    /// The entries of the cache keys used last.
+    loaded_entries: HashMap<CacheDigest, LoadedEntries>,
+    last_use: u64,
+
+    /// The cache key and the vary key of each entry that this session stored with credentials and that was unloaded
+    /// since, which the database does not tell from one of an earlier session.
+    unloaded_entries_with_credentials_of_this_session: HashSet<(CacheDigest, CacheDigest)>,
 
     limits: Limits,
     total_estimated_size: i64,
@@ -198,9 +217,10 @@ pub struct CacheIndex {
 
 impl CacheIndex {
     pub fn migrate_schema(database: &Database, mode: MigrationMode) -> Result<MigrationOutcome, Error> {
-        let migrations = [Migration {
-            version: INDEX_SCHEMA_BASELINE_VERSION,
-            sql: r"
+        let migrations = [
+            Migration {
+                version: INDEX_SCHEMA_BASELINE_VERSION,
+                sql: r"
                 CREATE TABLE IF NOT EXISTS CacheIndex (
                     cache_key BLOB,
                     vary_key BLOB,
@@ -214,7 +234,12 @@ impl CacheIndex {
                     PRIMARY KEY(cache_key, vary_key)
                 );
             ",
-        }];
+            },
+            Migration {
+                version: INDEX_SCHEMA_SENT_AUTHORIZATION_VERSION,
+                sql: "ALTER TABLE CacheIndex ADD COLUMN sent_authorization INTEGER NOT NULL DEFAULT 0;",
+            },
+        ];
 
         database.migrate("CacheIndex", &migrations, mode)
     }
@@ -224,7 +249,7 @@ impl CacheIndex {
 
         let statements = Statements {
             insert_entry: prepare_statement(
-                "INSERT OR REPLACE INTO CacheIndex (cache_key, vary_key, url, request_headers, response_headers, data_size, request_time, response_time, last_access_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                "INSERT OR REPLACE INTO CacheIndex (cache_key, vary_key, url, request_headers, response_headers, data_size, request_time, response_time, last_access_time, sent_authorization) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
             )?,
             remove_entry: prepare_statement(
                 r"
@@ -254,10 +279,10 @@ impl CacheIndex {
                 ",
             )?,
             select_entries: prepare_statement(
-                "SELECT vary_key, url, request_headers, response_headers, data_size, request_time, response_time, last_access_time FROM CacheIndex WHERE cache_key = ?;",
+                "SELECT vary_key, url, request_headers, response_headers, data_size, request_time, response_time, last_access_time, sent_authorization FROM CacheIndex WHERE cache_key = ?;",
             )?,
             update_response_headers: prepare_statement(
-                "UPDATE CacheIndex SET response_headers = ?, request_time = ?, response_time = ?, last_access_time = ? WHERE cache_key = ? AND vary_key = ?;",
+                "UPDATE CacheIndex SET response_headers = ?, request_time = ?, response_time = ?, last_access_time = ?, sent_authorization = ? WHERE cache_key = ? AND vary_key = ?;",
             )?,
             update_last_access_time: prepare_statement(
                 "UPDATE CacheIndex SET last_access_time = ? WHERE cache_key = ? AND vary_key = ?;",
@@ -345,6 +370,25 @@ impl CacheIndex {
             },
         );
 
+        // Older versions stored the `Authorization` header of a request, and the credentials of its URL.
+        let remove_entries_with_request_credentials = prepare_statement(
+            r"
+            DELETE FROM CacheIndex
+            WHERE instr(lower(CAST(x'0A' || request_headers AS TEXT)), char(10) || 'authorization:') > 0
+                OR instr(substr(url, instr(url, '://') + 3), '@')
+                    BETWEEN 1 AND instr(substr(url, instr(url, '://') + 3) || '/', '/')
+            RETURNING cache_key, vary_key;
+            ",
+        )?;
+
+        let _ = remove_entries_with_request_credentials.execute(&[], |row| {
+            let (Some(cache_key), Some(vary_key)) = removed_keys(row) else {
+                return;
+            };
+
+            remove_cache_entry_files(cache_directory, &cache_key, &vary_key);
+        });
+
         // NB: SQLite's signed sum can overflow; treat failure as a full cache to trigger eviction.
         let mut total_estimated_size = 0;
         if select_total_estimated_size
@@ -356,7 +400,9 @@ impl CacheIndex {
 
         Ok(Self {
             statements,
-            entries: HashMap::new(),
+            loaded_entries: HashMap::new(),
+            last_use: 0,
+            unloaded_entries_with_credentials_of_this_session: HashSet::new(),
             limits,
             total_estimated_size,
             on_total_estimated_size_change: None,
@@ -374,10 +420,14 @@ impl CacheIndex {
         data_size: u64,
         request_time: UnixDateTime,
         response_time: UnixDateTime,
+        sent_stored_authorization: bool,
     ) -> Result<(), Error> {
         let now = UnixDateTime::now();
 
-        let request_headers = without_headers_exempted_from_storage(request_headers);
+        let sent_authorization = sent_stored_authorization || request_headers.contains(b"Authorization");
+        let mut request_headers = without_headers_exempted_from_storage(request_headers);
+        // The credentials that a request sent are not kept on disk.
+        request_headers.delete_all_matching(|header| header.name.eq_ignore_ascii_case(b"Authorization"));
         let response_headers = without_headers_exempted_from_storage(response_headers);
 
         let serialized_request_headers = serialize_headers(&request_headers);
@@ -394,6 +444,8 @@ impl CacheIndex {
             request_time,
             response_time,
             last_access_time: now,
+            sent_authorization,
+            is_of_an_earlier_session: false,
         };
         let entry_size = entry
             .data_size
@@ -422,6 +474,7 @@ impl CacheIndex {
                 Value::Integer(entry.request_time.milliseconds_since_epoch()),
                 Value::Integer(entry.response_time.milliseconds_since_epoch()),
                 Value::Integer(entry.last_access_time.milliseconds_since_epoch()),
+                Value::Integer(i64::from(entry.sent_authorization)),
             ],
             |_| {},
         ) {
@@ -507,7 +560,8 @@ impl CacheIndex {
                 return;
             }
 
-            self.entries.clear();
+            self.loaded_entries.clear();
+            self.unloaded_entries_with_credentials_of_this_session.clear();
             self.total_estimated_size = 0;
             if let Some(on_total_estimated_size_change) = &mut self.on_total_estimated_size_change {
                 on_total_estimated_size_change();
@@ -558,6 +612,26 @@ impl CacheIndex {
         }
     }
 
+    pub fn remove_entries_selected_by(
+        &mut self,
+        cache_key: &CacheDigest,
+        request_headers: &HeaderList,
+        on_entry_removed: OnEntryRemoved<'_>,
+    ) {
+        let vary_keys: Vec<CacheDigest> = self
+            .entries_for_cache_key(cache_key)
+            .iter()
+            .filter(|entry| create_vary_key(request_headers, &entry.response_headers) == Some(entry.vary_key))
+            .map(|entry| entry.vary_key)
+            .collect();
+
+        for vary_key in &vary_keys {
+            self.remove_entry(cache_key, vary_key);
+
+            on_entry_removed(cache_key, vary_key);
+        }
+    }
+
     pub fn update_response_headers(
         &mut self,
         cache_key: &CacheDigest,
@@ -565,6 +639,7 @@ impl CacheIndex {
         response_headers: &HeaderList,
         request_time: UnixDateTime,
         response_time: UnixDateTime,
+        request_sent_authorization: bool,
     ) -> Result<(), Error> {
         let maximum_disk_cache_entry_size = self.maximum_disk_cache_entry_size();
 
@@ -584,6 +659,7 @@ impl CacheIndex {
 
         let now = UnixDateTime::now();
         let previous_serialized_response_headers_size = entry.serialized_response_headers_size;
+        let sent_authorization = entry.sent_authorization || request_sent_authorization;
 
         self.statements.update_response_headers.execute(
             &[
@@ -591,6 +667,7 @@ impl CacheIndex {
                 Value::Integer(request_time.milliseconds_since_epoch()),
                 Value::Integer(response_time.milliseconds_since_epoch()),
                 Value::Integer(now.milliseconds_since_epoch()),
+                Value::Integer(i64::from(sent_authorization)),
                 Value::Blob(&cache_key.bytes),
                 Value::Blob(&vary_key.bytes),
             ],
@@ -606,6 +683,8 @@ impl CacheIndex {
             entry.request_time = request_time;
             entry.response_time = response_time;
             entry.last_access_time = now;
+            entry.sent_authorization = sent_authorization;
+            entry.is_of_an_earlier_session = false;
         }
         Ok(())
     }
@@ -666,9 +745,15 @@ impl CacheIndex {
     }
 
     fn entries_for_cache_key(&mut self, cache_key: &CacheDigest) -> &mut Vec<Entry> {
-        let select_entries = &self.statements.select_entries;
+        self.last_use += 1;
+        if !self.loaded_entries.contains_key(cache_key) && self.loaded_entries.len() >= MAXIMUM_LOADED_CACHE_KEY_COUNT {
+            self.unload_least_recently_used_entries();
+        }
 
-        self.entries.entry(*cache_key).or_insert_with(|| {
+        let select_entries = &self.statements.select_entries;
+        let entries_of_this_session = &self.unloaded_entries_with_credentials_of_this_session;
+
+        let loaded = self.loaded_entries.entry(*cache_key).or_insert_with(|| {
             let mut entries = Vec::new();
 
             let result = select_entries.execute(&[Value::Blob(&cache_key.bytes)], |row| {
@@ -680,15 +765,24 @@ impl CacheIndex {
                 let request_time = UnixDateTime::from_milliseconds_since_epoch(row.integer(5));
                 let response_time = UnixDateTime::from_milliseconds_since_epoch(row.integer(6));
                 let last_access_time = UnixDateTime::from_milliseconds_since_epoch(row.integer(7));
+                let sent_authorization = row.integer(8) != 0;
 
                 let (Some(vary_key), Ok(data_size)) = (vary_key, u64::try_from(data_size)) else {
                     return;
                 };
 
+                // An entry of an older version that could not be removed is not used.
+                let deserialized_request_headers = deserialize_headers(&request_headers);
+                if deserialized_request_headers.contains(b"Authorization") {
+                    return;
+                }
+
+                let is_of_an_earlier_session = !entries_of_this_session.contains(&(*cache_key, vary_key));
+
                 entries.push(Entry {
                     vary_key,
                     url,
-                    request_headers: deserialize_headers(&request_headers),
+                    request_headers: deserialized_request_headers,
                     response_headers: deserialize_headers(&response_headers),
                     data_size,
                     serialized_request_headers_size: request_headers.len() as u64,
@@ -696,6 +790,8 @@ impl CacheIndex {
                     request_time,
                     response_time,
                     last_access_time,
+                    sent_authorization,
+                    is_of_an_earlier_session,
                 });
             });
             // Entries that can't be read are missed, rather than served partly read.
@@ -703,8 +799,35 @@ impl CacheIndex {
                 entries.clear();
             }
 
-            entries
-        })
+            LoadedEntries { entries, last_use: 0 }
+        });
+        loaded.last_use = self.last_use;
+        &mut loaded.entries
+    }
+
+    /// Unloads the half of the loaded cache keys that were not used for the longest time.
+    fn unload_least_recently_used_entries(&mut self) {
+        let mut uses: Vec<u64> = self.loaded_entries.values().map(|loaded| loaded.last_use).collect();
+        let middle = uses.len() / 2;
+        let (_, &mut first_use_to_keep, _) = uses.select_nth_unstable(middle);
+
+        let entries_of_this_session = &mut self.unloaded_entries_with_credentials_of_this_session;
+        self.loaded_entries.retain(|cache_key, loaded| {
+            if loaded.last_use >= first_use_to_keep {
+                return true;
+            }
+            for entry in &loaded.entries {
+                if entry.sent_authorization && !entry.is_of_an_earlier_session {
+                    entries_of_this_session.insert((*cache_key, entry.vary_key));
+                }
+            }
+            false
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_cache_key_count(&self) -> usize {
+        self.loaded_entries.len()
     }
 
     fn get_entry(&mut self, cache_key: &CacheDigest, vary_key: &CacheDigest) -> Option<&mut Entry> {
@@ -726,7 +849,10 @@ impl CacheIndex {
     }
 
     fn delete_entry(&mut self, cache_key: &CacheDigest, vary_key: &CacheDigest) {
-        let Some(entries) = self.entries.get_mut(cache_key) else {
+        self.unloaded_entries_with_credentials_of_this_session
+            .remove(&(*cache_key, *vary_key));
+
+        let Some(LoadedEntries { entries, .. }) = self.loaded_entries.get_mut(cache_key) else {
             return;
         };
 
@@ -735,7 +861,7 @@ impl CacheIndex {
         }
 
         if entries.is_empty() {
-            self.entries.remove(cache_key);
+            self.loaded_entries.remove(cache_key);
         }
     }
 

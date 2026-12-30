@@ -43,9 +43,9 @@
 //! These are the registers an `is_call=true` instruction kills (in addition
 //! to any explicitly listed clobbers). Pinned registers survive calls
 //! because they live in callee-saved slots. AArch64 pins its values base,
-//! x21 (ip cache), and x22-x23 (tag constants), plus x24 for the heap region
-//! base; x86-64 pins values and the heap region base, and derives exec_ctx
-//! from values.
+//! x21 (ip cache), x22 (int32 tag), x23 (primitive storage cage mask) and
+//! x24 (heap region base). x86-64 pins values and the heap region base, and
+//! derives exec_ctx from values.
 //!
 //! - x86_64: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, xmm0-xmm5
 //! - aarch64: x0-x17, d0-d7
@@ -145,6 +145,7 @@ pub(crate) enum Operation {
     Control(ControlOperation),
     Call(CallKind),
     LoadVm,
+    AndCageOffsetMask,
     LoadProgramCounter,
     StoreOperand,
     LoadLabel,
@@ -166,6 +167,11 @@ pub(crate) enum Operation {
         width: IntegerWidth,
     },
     Or32Branch(SignCondition),
+    /// Branches if the bits of a mask are all set in a register, or if they are not.
+    AllBitsBranch {
+        width: IntegerWidth,
+        condition: EqualityCondition,
+    },
     Negate,
     Not(IntegerWidth),
     Modulo(IntegerWidth),
@@ -758,7 +764,7 @@ const fn scalar_ordered_branch() -> InstructionDescription {
 
 use OperandKind::*;
 use aarch64::{D16, X0, X1, X9, X10};
-use x86_64::{R11, RAX, RCX, RDX, XMM3};
+use x86_64::{R11, RAX, RCX, RDI, RDX, RSI, XMM3};
 
 const X86_64_LARGE_IMMEDIATE_STORE_DESCRIPTION: InstructionDescription =
     plain(&[Memory, GprInOrImm]).scratches(&[R11], &[]);
@@ -836,7 +842,7 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
         }
         Operation::Call(CallKind::BinarySlowPath) => {
             &const {
-                plain(&[FuncSymbol, GprIn, GprIn, GprIn])
+                plain(&[FuncSymbol, Imm, GprIn, GprIn])
                     .terminal()
                     .call()
                     .x86_64(spec().scratches(&[RAX, R11]))
@@ -856,7 +862,7 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
             &const {
                 plain(&[FuncSymbol, GprIn, GprOut])
                     .call()
-                    .x86_64(spec().inputs(&[RCX]).outputs(&[RAX]).fixed(&[(1, RCX), (2, RAX)]))
+                    .x86_64(spec().inputs(&[RDI]).outputs(&[RAX]).fixed(&[(1, RDI), (2, RAX)]))
                     .aarch64(spec().inputs(&[X0]).outputs(&[X0]).fixed(&[(1, X0), (2, X0)]))
             }
         }
@@ -874,9 +880,9 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
                     .call()
                     .x86_64(
                         spec()
-                            .inputs(&[RCX, RDX])
+                            .inputs(&[RDI, RSI])
                             .outputs(&[RAX])
-                            .fixed(&[(1, RCX), (2, RDX), (3, RAX)]),
+                            .fixed(&[(1, RDI), (2, RSI), (3, RAX)]),
                     )
                     .aarch64(
                         spec()
@@ -892,14 +898,15 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
                     .call()
                     .x86_64(
                         spec()
-                            .outputs(&[RAX, RCX])
-                            .fixed(&[(1, RAX), (2, RCX)])
+                            .outputs(&[RAX, RDX])
+                            .fixed(&[(1, RAX), (2, RDX)])
                             .scratches(&[R11]),
                     )
                     .aarch64(spec().outputs(&[X0, X1]).fixed(&[(1, X0), (2, X1)]).scratches(&[X9]))
             }
         }
         Operation::LoadVm => &const { plain(&[GprOut]) },
+        Operation::AndCageOffsetMask => &const { plain(&[GprInOut]) },
         Operation::LoadProgramCounter => &const { plain(&[GprOut]) },
         Operation::StoreOperand => {
             &const {
@@ -1015,6 +1022,7 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
                     .coalesces(&[(0, 1)])
             }
         }
+        Operation::AllBitsBranch { .. } => &const { plain(&[GprIn, Imm]).trailing(&[Label]).pre_scratches(&[], &[X9]) },
         Operation::Or32Branch(_) => {
             &const {
                 plain(&[GprOut, GprIn, GprInOrImm])
@@ -1120,14 +1128,7 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
             width: U16 | U32 | U64, ..
         }) => &const { scalar_equality_branch() },
         Operation::Branch(BranchOperation::Ordered { width: U32 | U64, .. }) => &const { scalar_ordered_branch() },
-        Operation::Branch(BranchOperation::Tag(_)) => {
-            &const {
-                plain(&[GprIn, Imm])
-                    .trailing(&[Label])
-                    .pre_scratches(&[R11], &[X9, X10])
-            }
-        }
-        Operation::Branch(BranchOperation::Singleton(_)) => {
+        Operation::Branch(BranchOperation::Tag(_) | BranchOperation::Singleton(_)) => {
             &const { plain(&[GprIn, Imm]).trailing(&[Label]).pre_scratches(&[R11], &[X9]) }
         }
         Operation::Branch(BranchOperation::Memory { .. }) => {

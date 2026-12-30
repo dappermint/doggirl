@@ -58,7 +58,7 @@ struct MainFetchPreparation {
 };
 [[nodiscard]] FETCH_API MainFetchPreparation prepare_main_fetch(Infrastructure::FetchParams const&, ContentSecurityPolicy::ViolationReporter const&, Engine::KnownHSTSHostProvider&);
 NonnullRefPtr<PendingResponse> recursive_main_fetch(Infrastructure::FetchParams const&, ContentSecurityPolicy::ViolationReporter const&, Engine::KnownHSTSHostProvider&);
-[[nodiscard]] FETCH_API Optional<String> host_to_match_against_known_hsts_hosts(Infrastructure::Request const&);
+[[nodiscard]] FETCH_API Optional<String> host_to_match_against_known_hsts_hosts(URL::URL const&);
 FETCH_API void upgrade_request_to_https(Infrastructure::Request&);
 void run_main_fetch_parallel_steps(Engine::MainFetchInput, NonnullRefPtr<Engine::FetchEngineRecord>);
 void fetch_response_handover(Infrastructure::FetchParams const&, Infrastructure::Response&);
@@ -77,7 +77,7 @@ void set_sec_fetch_dest_header(Infrastructure::Request&);
 void set_sec_fetch_mode_header(Infrastructure::Request&);
 void set_sec_fetch_site_header(Infrastructure::Request&);
 void set_sec_fetch_user_header(Infrastructure::Request&);
-void append_fetch_metadata_headers_for_request(Infrastructure::Request&);
+FETCH_API void append_fetch_metadata_headers_for_request(Infrastructure::Request&);
 void append_user_agent_client_hints_for_request(Infrastructure::Request&);
 
 FETCH_API Utf16String network_request_failed_error_message(Optional<StringView> error_message);

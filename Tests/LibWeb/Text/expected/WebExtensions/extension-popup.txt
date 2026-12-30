@@ -6,6 +6,8 @@ URL: moz-extension://c0ffee00-0000-4000-8000-000000000001/popup/popup.html?from=
 Size: 25x25
 Part of this tab: true
 Takes input: true
+Current tab of the popup: undefined
+Current tab in the callback: undefined
 In the process of the extension's other pages: true
 Not in this page's process: true
 The background page answered the popup: pong
@@ -15,4 +17,14 @@ Still answers: pong
 Requests for the web page: 0
 Shows: /popup/popup.html
 Entries in the session history of the popup: 2
+Closed by its script: null
+Rejected unknown window option: true
+Rejected tab ID: true
+Rejected extra options: true
+Rejected Date: true
+Popup after invalid calls: closed
+browserAction.openPopup(): opened
+Shows: /popup/popup.html
+browserAction.openPopup() again: opened
+Still the same popup: true
 Closed by its script: null

@@ -17,21 +17,25 @@ use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::function_object::FunctionObject;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, call_function_object};
 use crate::runtime::array::Array;
 use crate::runtime::array_iterator::{ArrayIterator, iterated_array_like_element, iterated_array_like_length};
 use crate::runtime::async_from_sync_iterator_prototype::create_async_from_sync_iterator;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::generator_object::GeneratorObject;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, PropertyKind, ShouldThrowExceptions, allocate_object,
 };
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::utf16::utf16_formatted;
 
 pub use libjs_abi::IteratorHint;
 
@@ -40,17 +44,17 @@ pub use libjs_abi::IteratorHint;
 #[repr(C)]
 #[derive(Trace)]
 pub struct IteratorRecordImpl {
-    done: Cell<bool>,                   // [[Done]]
-    iterator: Cell<Option<Gc<Object>>>, // [[Iterator]]
-    next_method: Cell<Value>,           // [[NextMethod]]
+    done: Cell<bool>,                           // [[Done]]
+    iterator: RecordedCell<Option<Gc<Object>>>, // [[Iterator]]
+    next_method: RecordedCell<Value>,           // [[NextMethod]]
 }
 
 impl IteratorRecordImpl {
     pub fn new(iterator: Option<Gc<Object>>, next_method: Value, done: bool) -> Self {
         Self {
             done: Cell::new(done),
-            iterator: Cell::new(iterator),
-            next_method: Cell::new(next_method),
+            iterator: RecordedCell::new(iterator),
+            next_method: RecordedCell::new(next_method),
         }
     }
 
@@ -111,18 +115,10 @@ impl IteratorRecord {
 #[derive(Trace)]
 pub struct Iterator {
     base: Object,
-    iterated: Cell<Gc<IteratorRecord>>, // [[Iterated]]
+    iterated: RecordedCell<Gc<IteratorRecord>>, // [[Iterated]]
 }
 
 define_cell!(Iterator, Object, extends: [Object]);
-
-impl Deref for Iterator {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Iterator {
     pub fn create(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>, iterated: Gc<IteratorRecord>) -> Gc<Iterator> {
@@ -134,7 +130,7 @@ impl Iterator {
                 Some(prototype),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            iterated: Cell::new(iterated),
+            iterated: RecordedCell::new(iterated),
         })
     }
 
@@ -158,9 +154,9 @@ pub enum BuiltinIteratorStep {
     IteratorResult(Gc<Object>),
 }
 
-impl BuiltinIteratorStep {
-    pub fn from_done_and_value(done: bool, value: Value) -> Self {
-        if done { Self::Done } else { Self::Value(value) }
+impl From<Option<Value>> for BuiltinIteratorStep {
+    fn from(step: Option<Value>) -> Self {
+        step.map_or(Self::Done, Self::Value)
     }
 }
 
@@ -215,7 +211,7 @@ pub fn get_iterator_direct(vm: &Vm, object: Gc<Object>) -> ThrowCompletionOr<Gc<
     // 1. Let nextMethod be ? Get(obj, "next").
     let next_method = object.get_with_cache(
         vm,
-        &vm.names.next,
+        &NAMES.next,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::GetIteratorDirectNext),
     )?;
 
@@ -241,7 +237,7 @@ pub fn get_iterator_from_method_impl(
     // 3. Let nextMethod be ? Get(iterator, "next").
     let next_method = iterator.get_with_cache(
         vm,
-        &vm.names.next,
+        &NAMES.next,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::GetIteratorFromMethodNext),
     )?;
 
@@ -444,7 +440,7 @@ pub fn iterator_complete(vm: &Vm, iterator_result: Gc<Object>) -> ThrowCompletio
     Ok(iterator_result
         .get_with_cache(
             vm,
-            &vm.names.done,
+            &NAMES.done,
             vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::IteratorCompleteDone),
         )?
         .to_boolean())
@@ -455,13 +451,13 @@ pub fn iterator_value(vm: &Vm, iterator_result: Gc<Object>) -> ThrowCompletionOr
     // 1. Return ? Get(iterResult, "value").
     iterator_result.get_with_cache(
         vm,
-        &vm.names.value,
+        &NAMES.value,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::IteratorValueValue),
     )
 }
 
 // NB: We must not retrieve the iterated value in an observable manner when IteratorStep is invoked. In the slow path,
-//     we have to access the value via get(vm.names.value), so we must take care to avoid this.
+//     we have to access the value via get(NAMES.value), so we must take care to avoid this.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WithValue {
     No,
@@ -473,35 +469,46 @@ fn iterator_step_impl(
     iterator_record: &IteratorRecordImpl,
     with_value: WithValue,
 ) -> ThrowCompletionOr<IterationResult> {
-    // OPTIMIZATION: Calling next can be skipped only if it would enter the current realm.
+    // OPTIMIZATION: Calling next can be skipped only if it would enter the current realm. Generators are checked
+    //               first, as loops step them most often.
     let next_method = iterator_record.next_method();
-    if next_method.is_function() && next_method.as_function().realm() == vm.current_realm() {
-        let iterator = iterator_record.iterator();
-        if let Some(builtin_iterator_next) = iterator.as_builtin_iterator_if_next_is_not_redefined(next_method) {
-            let step = match builtin_iterator_next(&iterator, vm) {
-                // 7.4.6 IteratorNext ( iteratorRecord [ , value ] ), https://tc39.es/ecma262/#sec-iteratornext
-                // 3. If result is a throw completion, then
-                Err(throw) => {
-                    // a. Set iteratorRecord.[[Done]] to true.
-                    iterator_record.set_done(true);
+    let iterator = iterator_record.iterator();
+    let builtin_step =
+        if let Some(generator) = GeneratorObject::with_builtin_next_of_current_realm(vm, iterator, next_method) {
+            Some(generator.builtin_step(vm))
+        } else if next_method.is_function()
+            && next_method.as_function().realm() == vm.current_realm()
+            && let Some(builtin_iterator_next) = iterator.as_builtin_iterator_if_next_is_not_redefined(next_method)
+        {
+            Some(builtin_iterator_next(&iterator, vm))
+        } else {
+            None
+        };
 
-                    // b. Return ? result.
-                    return Err(throw);
-                }
-                Ok(step) => step,
-            };
+    if let Some(step) = builtin_step {
+        let step = match step {
+            // 7.4.6 IteratorNext ( iteratorRecord [ , value ] ), https://tc39.es/ecma262/#sec-iteratornext
+            // 3. If result is a throw completion, then
+            Err(throw) => {
+                // a. Set iteratorRecord.[[Done]] to true.
+                iterator_record.set_done(true);
 
-            return match step {
-                BuiltinIteratorStep::Done => {
-                    iterator_record.set_done(true);
-                    Ok(IterationResult::Done)
-                }
-                BuiltinIteratorStep::Value(value) => Ok(IterationResult::Value(value)),
-                BuiltinIteratorStep::IteratorResult(result) => {
-                    complete_iterator_step(vm, iterator_record, result, with_value)
-                }
-            };
-        }
+                // b. Return ? result.
+                return Err(throw);
+            }
+            Ok(step) => step,
+        };
+
+        return match step {
+            BuiltinIteratorStep::Done => {
+                iterator_record.set_done(true);
+                Ok(IterationResult::Done)
+            }
+            BuiltinIteratorStep::Value(value) => Ok(IterationResult::Value(value)),
+            BuiltinIteratorStep::IteratorResult(result) => {
+                complete_iterator_step(vm, iterator_record, result, with_value)
+            }
+        };
     }
 
     // 7.4.9 IteratorStep ( iteratorRecord ), https://tc39.es/ecma262/#sec-iteratorstep
@@ -598,7 +605,7 @@ fn iterator_close_impl(
 
     // 3. Let innerResult be Completion(GetMethod(iterator, "return")).
     let mut inner_result: ThrowCompletionOr<Value> = Ok(Value::UNDEFINED);
-    let get_method_result = iterator.get_method_with_cache(vm, &vm.names.return_, return_method_cache);
+    let get_method_result = iterator.get_method_with_cache(vm, &NAMES.return_, return_method_cache);
     if let Err(throw) = get_method_result {
         inner_result = Err(throw);
     }
@@ -688,6 +695,13 @@ pub fn create_iterator_result_object(vm: &Vm, realm: Gc<Realm>, value: Value, do
 
     // 4. Return obj.
     object
+}
+
+/// The iterator result object that the builtin `next` of an iterator makes of its next value, or of None at the end.
+pub(crate) fn create_iterator_result_of_step(vm: &Vm, step: Option<Value>) -> Value {
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let result = create_iterator_result_object(vm, realm, step.unwrap_or(Value::UNDEFINED), step.is_none());
+    Value::from_object(result)
 }
 
 // 7.4.17 IteratorToList ( iteratorRecord ), https://tc39.es/ecma262/#sec-iteratortolist
@@ -829,4 +843,44 @@ pub fn get_iterator_values(
             return iterator_close(vm, &iterator_record, completion);
         }
     }
+}
+
+// 24.1.1.2 AddEntriesFromIterable ( target, iterable, adder ), https://tc39.es/ecma262/#sec-add-entries-from-iterable
+/// `add_entry` is the adder, which knows its target.
+pub fn add_entries_from_iterable(
+    vm: &Vm,
+    iterable: Value,
+    add_entry: impl Fn(Value, Value) -> ThrowCompletionOr<()>,
+) -> ThrowCompletionOr<()> {
+    let add_next = |next: Value| -> ThrowCompletionOr<()> {
+        // c. If next is not an Object, then
+        if !next.is_object() {
+            // i. Let error be ThrowCompletion(a newly created TypeError object).
+            // ii. Return ? IteratorClose(iteratorRecord, error).
+            return vm.throw_completion(
+                ErrorKind::TypeError,
+                ErrorType::NotAnObject,
+                &[&utf16_formatted("Iterator value {}", &[&next])],
+            );
+        }
+
+        // d. Let key be Completion(Get(next, "0")).
+        // e. IfAbruptCloseIterator(key, iteratorRecord).
+        let key = next.as_object().get(vm, &PropertyKey::from(0))?;
+
+        // f. Let value be Completion(Get(next, "1")).
+        // g. IfAbruptCloseIterator(value, iteratorRecord).
+        let value = next.as_object().get(vm, &PropertyKey::from(1))?;
+
+        // h. Let status be Completion(Call(adder, target, « key, value »)).
+        // i. IfAbruptCloseIterator(status, iteratorRecord).
+        add_entry(key, value)
+    };
+
+    // 1. Let iteratorRecord be ? GetIterator(iterable, sync).
+    // 2. Repeat,
+    //     a. Let next be ? IteratorStepValue(iteratorRecord).
+    //     b. If next is done, return target.
+    get_iterator_values(vm, iterable, |next| add_next(next).err().map(Completion::from)).into_throw_completion_or()?;
+    Ok(())
 }

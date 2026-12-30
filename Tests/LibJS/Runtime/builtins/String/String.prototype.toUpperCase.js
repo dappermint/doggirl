@@ -28,3 +28,20 @@ test("special case folding", () => {
     expect("\u1FC7".toUpperCase()).toBe("\u0397\u0342\u0399");
     expect("\u1FF7".toUpperCase()).toBe("\u03A9\u0342\u0399");
 });
+
+test("expansions mixed with supplementary letters and unpaired surrogates", () => {
+    const prefix = "A".repeat(63);
+    expect((prefix + "𐐨ﬃßΐ").toUpperCase()).toBe(prefix + "𐐀FFISSΙ\u0308\u0301");
+    expect("\uD801ß\uDC00ıſ".toUpperCase()).toBe("\uD801SS\uDC00IS");
+});
+
+test("uppercase ASCII across inline storage boundaries", () => {
+    for (const length of [7, 8, 15, 16, 17, 31, 32, 33]) {
+        const input = "az\0{".repeat(9).slice(0, length);
+        const expected = "AZ\0{".repeat(9).slice(0, length);
+        const result = input.toUpperCase();
+        expect(result).toBe(expected);
+        expect(result.toUpperCase()).toBe(expected);
+        expect({ [result]: length }[expected]).toBe(length);
+    }
+});

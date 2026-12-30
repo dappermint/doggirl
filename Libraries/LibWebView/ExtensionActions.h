@@ -7,13 +7,15 @@
 #pragma once
 
 #include <AK/Error.h>
+#include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
-// The Hub's side of the action API of extensions, which Manifest V2 calls browserAction, or pageAction.
+// The Hub's side of the action, browserAction and pageAction APIs.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action
 //
 // The Hub keeps what the toolbar button of each extension shows, globally and for each tab, see
@@ -21,9 +23,27 @@
 // until the tab navigates to another document, or closes.
 namespace WebView::ExtensionActions {
 
+ErrorOr<Optional<String>, String> handle_sidebar_request(Extension&, Optional<u64> current_window, bool user_activation, StringView namespace_name, StringView function_name, StringView arguments_json);
+
 // Runs the function of the action API that the document of the extension called, with its arguments as a JSON array,
 // and answers the page.
-void handle_request(WebContentPage&, Extension&, Web::HTML::CrossProcessId document_id, u64 request_id, StringView namespace_name, StringView function_name, StringView arguments_json);
+void handle_request(Extension&, Optional<u64> current_window, bool user_activation, ExtensionAPIReply reply, StringView namespace_name, StringView function_name, StringView arguments_json);
+
+WEBVIEW_API String command_shortcut(Web::KeyEvent const&);
+
+// Tells the UI and the extension of a change made by the extension or by the user in about:extensions.
+void commands_changed(Extension const&, String const& change);
+
+enum class CommandDispatch {
+    Execute,
+    CheckOnly,
+};
+WEBVIEW_API bool dispatch_command(ViewImplementation&, StringView shortcut, CommandDispatch = CommandDispatch::Execute);
+
+// Whether the extension ran its action. An ordinary command, which only a shortcut can run, returns no value.
+Optional<bool> dispatch_action_command(ViewImplementation& tab, Extension const&, StringView name);
+
+WEBVIEW_API ErrorOr<void, String> toggle_sidebar(ViewImplementation&, StringView extension_id);
 
 // The user clicked the toolbar button of the extension in the tab: it opens the popup, or fires onClicked in the pages
 // of the extension, unless the extension disabled the button for the tab.

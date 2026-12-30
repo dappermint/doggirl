@@ -26,20 +26,21 @@
 #include <LibFetch/Fetch/Fetching/RequestHeaders.h>
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/CORS.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibFetch/Loader/LoaderConfig.h>
+#include <LibFetch/MixedContent/AbstractOperations.h>
 #include <LibFetch/ReferrerPolicy/AbstractOperations.h>
+#include <LibFetch/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibGC/Heap.h>
-#include <LibHTTP/Cache/MemoryCache.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/Method.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestTimingInfo.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibTextCodec/Encoder.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
@@ -83,21 +84,71 @@ extern "C" {
 
 // Defined in Bindings/Rust/src/fetch/fetching.rs.
 void* web_fetch_response_body_stream_for_consumer(Streams::ReadableStream* stream, GC::Function<void()>* process_response_end_of_body);
+void web_fetch_process_response(GC::Cell& process_response, Infrastructure::ResponseView&);
 void web_fetch_process_response_consume_body(GC::Cell& process_response_consume_body, Infrastructure::ResponseView&, bool is_failure, Core::ImmutableBytes const* body_bytes);
 
 // Called by Bindings/Rust/src/fetch/fetching.rs.
-Infrastructure::FetchController* web_fetch_fetch(HTML::EnvironmentSettingsObject&, Infrastructure::Request&, Engine::BodyIntent, GC::Cell* process_response_consume_body, bool use_parallel_queue);
+Infrastructure::FetchController* web_fetch_fetch(HTML::EnvironmentSettingsObject&, Infrastructure::Request&, Engine::BodyIntent, GC::Cell* process_response, GC::Cell* process_response_consume_body, bool use_parallel_queue);
 
 // Defined in Bindings/Rust/src/html/preload_entry.rs.
 bool web_html_consume_a_preloaded_resource(DOM::Document&, Infrastructure::Request*, GC::Cell& on_response_available, bool consumer_is_sync_xhr, bool& preload_reports_timing);
 
-// Called by Bindings/Rust/src/html/preload_entry.rs.
+// Defined in Bindings/Rust/src/html/shared_responses.rs.
+bool web_html_use_shared_response(DOM::Document&, Infrastructure::Request*, GC::Cell& on_response_available);
+GC::Cell* web_html_share_response(DOM::Document&, Infrastructure::Request*);
+void web_html_shared_response_did_receive_headers(GC::Cell& entry, Infrastructure::ResponseView&);
+void web_html_shared_response_did_receive_body(GC::Cell& entry, Infrastructure::ResponseView&, Core::ImmutableBytes const* body_bytes);
+
+// Called by Bindings/Rust/src/html/preload_entry.rs and shared_responses.rs.
 void web_fetch_call_on_preloaded_response_available(GC::Function<void(RefPtr<Infrastructure::Response>)>& on_response_available, Infrastructure::Response* response);
+void web_fetch_request_fields_to_match_with_vary(Infrastructure::Request const&, void* fields, void (*on_field)(void* fields, ReadonlyBytes name, ReadonlyBytes value));
 }
 
 void web_fetch_call_on_preloaded_response_available(GC::Function<void(RefPtr<Infrastructure::Response>)>& on_response_available, Infrastructure::Response* response)
 {
     on_response_available.function()(response);
+}
+
+// The header fields that fetching the request now would send, as far as they can differ from those of an earlier request
+// of the same client that has the same preload key.
+void web_fetch_request_fields_to_match_with_vary(Infrastructure::Request const& original_request, void* fields, void (*on_field)(void* fields, ReadonlyBytes name, ReadonlyBytes value))
+{
+    auto request = original_request.clone();
+    if (!request->client_snapshot())
+        populate_request_from_client(request, resolve_fetch_client(request));
+    auto loader_config = current_loader_config();
+
+    // https://fetch.spec.whatwg.org/#concept-main-fetch
+    // 5. Upgrade request to a potentially trustworthy URL, if appropriate.
+    UpgradeInsecureRequests::upgrade_request_to_a_potentially_trustworthy_url_if_appropriate(request);
+
+    // 6. Upgrade a mixed content request to a potentially trustworthy URL, if appropriate.
+    MixedContent::upgrade_a_mixed_content_request_to_a_potentially_trustworthy_url_if_appropriate(request);
+
+    // 8. If request’s referrer policy is the empty string, then set request’s referrer policy to request’s policy
+    //    container’s referrer policy.
+    if (request->referrer_policy() == ReferrerPolicy::ReferrerPolicy::EmptyString)
+        request->set_referrer_policy(request->policy_container().get<NonnullRefPtr<HTML::PolicyContainer const>>()->referrer_policy);
+
+    // 9. If request’s referrer is not "no-referrer", then set request’s referrer to the result of invoking determine
+    //    request’s referrer.
+    auto const* referrer = request->referrer().get_pointer<Infrastructure::Request::Referrer>();
+    if (!referrer || *referrer != Infrastructure::Request::Referrer::NoReferrer) {
+        if (auto determined_referrer = ReferrerPolicy::determine_requests_referrer(request); determined_referrer.has_value())
+            request->header_list()->append({ "Referer"sv, TextCodec::isomorphic_encode(determined_referrer->serialize()) });
+    }
+
+    append_accept_header_if_missing(request);
+    append_accept_language_header_if_missing(request, loader_config->config);
+    if (!request->header_list()->contains("User-Agent"sv))
+        request->header_list()->append({ "User-Agent"sv, Infrastructure::default_user_agent_value(loader_config->config, *request).to_byte_string() });
+    if (loader_config->config.enable_global_privacy_control)
+        request->header_list()->append({ "Sec-GPC"sv, "1"sv });
+    append_fetch_metadata_headers_for_request(*request);
+    update_request_headers_for_webdriver_bidi(*HTML::surrounding_agent().network_activity_observers, *request);
+
+    for (auto const& header : *request->header_list())
+        on_field(fields, header.name.bytes(), header.value.bytes());
 }
 
 // The view of the body of response, for the document that loads it, which takes the channel the body's bytes arrive
@@ -140,12 +191,52 @@ GC::Ref<ProcessResponseConsumeBodyFunction> create_process_response_consume_body
     });
 }
 
-Infrastructure::FetchController* web_fetch_fetch(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Engine::BodyIntent body_intent, GC::Cell* process_response_consume_body, bool use_parallel_queue)
+Infrastructure::FetchController* web_fetch_fetch(HTML::EnvironmentSettingsObject& settings_object, Infrastructure::Request& request, Engine::BodyIntent body_intent, GC::Cell* process_response, GC::Cell* process_response_consume_body, bool use_parallel_queue)
 {
     Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { body_intent };
+    if (process_response) {
+        fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *process_response }), [](GC::Ref<GC::Cell>& steps, GC::Ref<Infrastructure::ResponseView> response) {
+            web_fetch_process_response(steps, response);
+        });
+    }
     if (process_response_consume_body)
         fetch_algorithms_input.process_response_consume_body = create_process_response_consume_body(*process_response_consume_body);
     return fetch(settings_object, request, Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), use_parallel_queue ? UseParallelQueue::Yes : UseParallelQueue::No).ptr();
+}
+
+// AD-HOC: Whether a document that is still loading fetches the resource only once for all of its equal requests, see
+//         Bindings/Rust/src/html/shared_responses.rs. A request that script makes with fetch() or XMLHttpRequest has no
+//         destination, so it always gets a response of its own.
+static bool document_may_share_response(Infrastructure::Request const& request, Infrastructure::FetchAlgorithms const& algorithms, UseParallelQueue use_parallel_queue)
+{
+    using Destination = Infrastructure::Request::Destination;
+    return request.destination().has_value()
+        && first_is_one_of(*request.destination(), Destination::Font, Destination::Script, Destination::Style)
+        && request.cache_mode() == HTTP::CacheMode::Default
+        && algorithms.body_intent() == Engine::BodyIntent::ConsumeForCallback
+        && algorithms.process_response_consume_body()
+        && use_parallel_queue == UseParallelQueue::No;
+}
+
+// The algorithms, which also hand the response over to the entry that shares it.
+static GC::Ref<Infrastructure::FetchAlgorithms> algorithms_sharing_response(Infrastructure::FetchAlgorithms const& algorithms, GC::Ref<GC::Cell> entry)
+{
+    Infrastructure::FetchAlgorithms::Input input { algorithms.body_intent() };
+    input.process_request_body_chunk_length = algorithms.process_request_body_chunk_length();
+    input.process_request_end_of_body = algorithms.process_request_end_of_body();
+    input.process_early_hints_response = algorithms.process_early_hints_response();
+    input.process_response = GC::create_function(GC::Heap::the(), GC::captures(entry, algorithms.process_response()), [](auto& entry, auto& process_response, GC::Ref<Infrastructure::ResponseView> response) {
+        web_html_shared_response_did_receive_headers(entry, response);
+        if (process_response)
+            process_response->function()(response);
+    });
+    input.process_response_end_of_body = algorithms.process_response_end_of_body();
+    input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(entry, algorithms.process_response_consume_body()), [](auto& entry, auto& process_response_consume_body, GC::Ref<Infrastructure::ResponseView> response, Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
+        web_html_shared_response_did_receive_body(entry, response, body_bytes.get_pointer<Core::ImmutableBytes>());
+        process_response_consume_body->function()(response, move(body_bytes));
+    });
+    input.request_body_reader = algorithms.request_body_reader();
+    return Infrastructure::FetchAlgorithms::create(move(input));
 }
 
 // https://fetch.spec.whatwg.org/#concept-fetch
@@ -253,6 +344,8 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
         // 2. Let onPreloadedResponseAvailable be an algorithm that runs the following step given a response
         //    response: set fetchParams’s preloaded response candidate to response.
         auto on_preloaded_response_available = GC::create_function(GC::Heap::the(), GC::captures(fetch_params, controller), [](auto& fetch_params, auto& controller, RefPtr<Infrastructure::Response> response) {
+            controller->set_waits_for_preloaded_response(false);
+
             // AD-HOC: A fetch whose preload was cancelled reports its own timing, as one that found no preload does.
             if (!response)
                 controller->set_preload_reports_timing(false);
@@ -280,10 +373,29 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
             preload_reports_timing);
         controller->set_preload_reports_timing(preload_reports_timing);
 
+        // AD-HOC: Without a preloaded resource, the response of an equal request of the document will do while it loads.
+        auto may_share_response = document_may_share_response(request, algorithms, use_parallel_queue);
+        if (!found_preloaded_resource && may_share_response) {
+            found_preloaded_resource = web_html_use_shared_response(
+                client_window->associated_document(),
+                &NonnullRefPtr { request }.leak_ref(),
+                on_preloaded_response_available);
+        }
+
         // 4. If foundPreloadedResource is true and fetchParams’s preloaded response candidate is null, then set
         //    fetchParams’s preloaded response candidate to "pending".
-        if (found_preloaded_resource && fetch_params->preloaded_response_candidate().has<Empty>())
+        if (found_preloaded_resource && fetch_params->preloaded_response_candidate().has<Empty>()) {
             fetch_params->set_preloaded_response_candidate(Infrastructure::FetchParams::PreloadedResponseCandidatePendingTag {});
+            controller->set_waits_for_preloaded_response(true);
+        }
+
+        // AD-HOC: Share the response of this fetch, unless one for the same requests is shared already.
+        if (may_share_response) {
+            if (auto* entry = web_html_share_response(client_window->associated_document(), &NonnullRefPtr { request }.leak_ref())) {
+                controller->set_shared_response(*entry);
+                controller->set_algorithms(algorithms_sharing_response(algorithms, *entry));
+            }
+        }
     }
 
     // 12. If request’s header list does not contain `Accept`, then:
@@ -618,10 +730,15 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
 
     // 5. If fetchParams’s process response is non-null, then queue a fetch task to run fetchParams’s process response
     //    given response, with fetchParams’s task destination.
-    if (controller->algorithms()->process_response()) {
-        controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller, response_view), [](auto& controller, auto& response_view) {
-            controller->algorithms()->process_response()->function()(response_view);
-        }));
+    if (auto process_response = controller->algorithms()->process_response()) {
+        // AD-HOC: For a sync XHR's body, run processResponse directly (see read_body_in_parallel below).
+        if (controller->control_block().body_intent() == Engine::BodyIntent::SyncAccumulate) {
+            process_response->function()(response_view);
+        } else {
+            controller->queue_fetch_task(GC::create_function(GC::Heap::the(), GC::captures(controller, response_view), [](auto& controller, auto& response_view) {
+                controller->algorithms()->process_response()->function()(response_view);
+            }));
+        }
     }
 
     // 6. Let internalResponse be response, if response is a network error; otherwise response’s internal response.
@@ -672,14 +789,13 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
     //         in the order the parallel queue would have run them.
     bool read_body_in_parallel = body_intent == Engine::BodyIntent::SyncAccumulate;
 
-    // AD-HOC: That direct read runs processResponseEndOfBody and processBody itself. processResponse (step 4 above)
-    //         and processResponseEndOfBody's task (step 3) are queued either way — onto a parallel queue backed by the
-    //         event loop's task queue (ParallelQueue::enqueue) — so they'd stay frozen til send() unpauses the loop,
-    //         and run after the body they precede was consumed. No caller sets either; assert it, so that adding one
-    //         fails here instead of silently reordering the algorithms.
+    // AD-HOC: That direct read runs processResponseEndOfBody and processBody itself. processResponseEndOfBody's task
+    //         (step 3 above) is queued either way — onto a parallel queue backed by the event loop's task queue
+    //         (ParallelQueue::enqueue) — so it'd stay frozen til send() unpauses the loop, and run after the body it
+    //         precedes was consumed. No caller sets it; assert it, so that adding one fails here instead of silently
+    //         reordering the algorithms.
     if (read_body_in_parallel) {
         VERIFY(algorithms->process_response_consume_body());
-        VERIFY(!algorithms->process_response());
         VERIFY(!algorithms->process_response_end_of_body());
     }
 
@@ -782,7 +898,7 @@ void finish_fetch_response_handover(GC::Ref<Infrastructure::FetchController> con
             });
 
             // NB: A body that carries its full contents as an in-memory source (data: URLs, cached responses, and such)
-            //     is read from that directly: Its stream may be populated thru the event loop (Blob::get_stream()
+            //     is read from that directly: Its stream may be populated thru the event loop (a Blob's get stream
             //     enqueues from a queued global task, e.g.) — which can't happen while the loop is paused.
             auto const& network_transport = internal_response->network_transport();
             auto has_whole_body = network_transport.has_value() && network_transport->body_channel->whole_body().has_value();
@@ -924,15 +1040,6 @@ GC::Ptr<Infrastructure::Body> adopt_navigation_response_body(HTML::EnvironmentSe
     return create_body_view(settings_object, response);
 }
 
-// AD-HOC: See Bindings::WrapperWorld::origin().
-void give_request_origin_of_wrapper_world(Infrastructure::Request& request, Bindings::HostDefined const& host_defined)
-{
-    if (auto const& world_origin = host_defined.wrapper_world->origin(); world_origin.has_value()
-        && request.origin().has<Infrastructure::Request::Origin>()
-        && request.url().origin().is_same_origin(*world_origin))
-        request.set_origin(*world_origin);
-}
-
 void clear_http_memory_cache()
 {
     clear_http_memory_cache_entries();
@@ -957,12 +1064,39 @@ public:
     }
 };
 
+class ResourceLoaderAuthenticationEntries final : public Engine::AuthenticationEntries {
+public:
+    virtual void look_up(Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer) override
+    {
+        auto network_isolation_key = Infrastructure::determine_the_network_partition_key(fetch_params.request());
+        ResourceLoader::the().look_up_authentication_entry(network_isolation_key, url, realm, move(on_answer));
+    }
+
+    virtual Function<void()> prompt(Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_complete) override
+    {
+        auto page_id = fetch_params.originating_page_id();
+        if (!page_id.has_value()) {
+            on_complete({});
+            return [] { };
+        }
+        auto network_isolation_key = Infrastructure::determine_the_network_partition_key(fetch_params.request());
+        return ResourceLoader::the().prompt_for_credentials(network_isolation_key, url, realm, page_id->value(), move(on_complete));
+    }
+
+    virtual void store_url_credentials(Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm) override
+    {
+        auto network_isolation_key = Infrastructure::determine_the_network_partition_key(fetch_params.request());
+        ResourceLoader::the().store_url_credentials(network_isolation_key, url, realm);
+    }
+};
+
 NonnullRefPtr<Engine::FetchExecutor> create_inline_fetch_executor(NonnullRefPtr<Engine::NetworkActivityObservers const> network_activity_observers)
 {
     static NeverDestroyed<NonnullRefPtr<Infrastructure::PreflightCache>> session_preflight_cache { make_ref_counted<Infrastructure::PreflightCache>() };
     Engine::FetchExecutorServices services {
         .event_loop = Core::EventLoop::current_weak(),
         .known_hsts_host_provider = make_ref_counted<ResourceLoaderKnownHSTSHostProvider>(),
+        .authentication_entries = make_ref_counted<ResourceLoaderAuthenticationEntries>(),
         .preflight_cache = *session_preflight_cache,
     };
     return Engine::InlineFetchExecutor::create(move(services), make<FetchEngine>(move(network_activity_observers), make<Engine::FetchEngineRecords::Agent>()));

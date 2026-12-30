@@ -24,7 +24,6 @@ use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrapped};
 use crate::indexed_db::client;
-use crate::indexed_db::cpp::DomException;
 use crate::indexed_db::idb_database::IDBDatabase;
 use crate::indexed_db::idb_request::AnyIDBRequest;
 use crate::indexed_db::idb_transaction::IDBTransaction;
@@ -34,6 +33,7 @@ use crate::indexed_db::internal::function::{Function, FunctionWith, NoCells, cre
 use crate::indexed_db::internal::index::Index;
 use crate::indexed_db::internal::object_store::ObjectStore;
 use crate::indexed_db::internal::storage::storage;
+use crate::webidl::dom_exception::AnyDOMException;
 
 pub(crate) struct CellMap<K, V>(HashMap<K, V>);
 
@@ -82,7 +82,6 @@ struct PendingOpen {
 #[derive(Trace)]
 struct PendingDelete {
     request: AnyIDBRequest,
-    realm: Gc<Realm>,
     on_complete: FunctionWith<DeleteResult>,
 }
 
@@ -312,7 +311,7 @@ pub(crate) fn perform_now(
     );
 }
 
-pub(crate) fn dom_exception_from(error: &BackendError) -> DomException {
+pub(crate) fn dom_exception_from(error: &BackendError) -> AnyDOMException {
     let name = match error.kind {
         ErrorKind::Abort => "AbortError",
         ErrorKind::Constraint => "ConstraintError",
@@ -323,8 +322,9 @@ pub(crate) fn dom_exception_from(error: &BackendError) -> DomException {
         ErrorKind::Unknown => "UnknownError",
         ErrorKind::Version => "VersionError",
         ErrorKind::QuotaExceeded => "QuotaExceededError",
+        ErrorKind::NotReadable => "NotReadableError",
     };
-    DomException::create(name, &error.message)
+    AnyDOMException::create(name, &error.message)
 }
 
 pub(crate) fn name_from(string: &Utf16String) -> Name {
@@ -408,21 +408,17 @@ pub(crate) fn open_a_database_connection(
 // https://w3c.github.io/IndexedDB/#delete-a-database
 pub(crate) fn delete_a_database(
     vm: &Vm,
-    realm: Gc<Realm>,
     client_id: u64,
     name: &Utf16String,
     request: AnyIDBRequest,
     on_complete: FunctionWith<DeleteResult>,
 ) {
     let request_id = next_id(vm);
-    remote(vm).remote().deletes.borrow_mut(vm).insert(
-        (client_id, request_id),
-        PendingDelete {
-            request,
-            realm,
-            on_complete,
-        },
-    );
+    remote(vm)
+        .remote()
+        .deletes
+        .borrow_mut(vm)
+        .insert((client_id, request_id), PendingDelete { request, on_complete });
     // NB: The backend queues and deletes the database; the agent fires versionchange and blocked.
     send(
         client_id,
@@ -650,31 +646,24 @@ pub(crate) fn handle_event(vm: &Vm, client_id: u64, event: Event) {
                 .opens
                 .borrow()
                 .get(&(client_id, request))
-                .map(|pending| (pending.realm, pending.request))
+                .map(|pending| pending.request)
                 .or_else(|| {
                     remote
                         .deletes
                         .borrow()
                         .get(&(client_id, request))
-                        .map(|pending| (pending.realm, pending.request))
+                        .map(|pending| pending.request)
                 });
-            let Some((realm, request)) = target else {
+            let Some(request) = target else {
                 return;
             };
             queue_a_database_task(
                 vm,
                 create_function(
                     vm,
-                    (realm, request, NoCells((old_version, new_version))),
-                    |vm, &(realm, request, NoCells((old_version, new_version))), ()| {
-                        fire_a_version_change_event(
-                            vm,
-                            realm,
-                            "blocked",
-                            request.event_target(),
-                            old_version,
-                            new_version,
-                        );
+                    (request, NoCells((old_version, new_version))),
+                    |vm, &(request, NoCells((old_version, new_version))), ()| {
+                        fire_a_version_change_event(vm, "blocked", request.event_target(), old_version, new_version);
                     },
                 ),
             );
@@ -710,7 +699,6 @@ pub(crate) fn handle_event(vm: &Vm, client_id: u64, event: Event) {
                         if !entry.close_pending() {
                             fire_a_version_change_event(
                                 vm,
-                                entry.realm(),
                                 "versionchange",
                                 entry.event_target(),
                                 old_version,

@@ -114,11 +114,11 @@ impl Hasher for PropertyIdHasher {
     }
 }
 
+/// The winning value, its importance, its optional resource context slot and its dependencies.
 pub(crate) type WinningDeclaration<'a> = (
     &'a RetainedStyleValueData,
     bool,
-    u32,
-    bool,
+    Option<u32>,
     crate::css::style_compute::ExternalValueDependencies,
 );
 
@@ -310,8 +310,7 @@ impl CascadedPropertyStore {
             (
                 &entry.value,
                 entry.important,
-                entry.source_slot,
-                entry.has_style_sheet_context,
+                entry.has_style_sheet_context.then_some(entry.source_slot),
                 entry.dependencies(),
             )
         })
@@ -394,6 +393,18 @@ pub struct StyleQueryInputs {
 }
 
 impl StyleQueryInputs {
+    /// Whether what resolves against these inputs resolves the same against `other`, inputs of the same element: they
+    /// differ only in what they take of a style.
+    pub(crate) fn resolves_the_same_as(&self, other: &Self) -> bool {
+        self.length.font_metrics == other.length.font_metrics
+            && self.length.font_metrics_depend_on_viewport_metrics
+                == other.length.font_metrics_depend_on_viewport_metrics
+            && self.length.subject_inline_axis_is_horizontal == other.length.subject_inline_axis_is_horizontal
+            && self.length.zoom == other.length.zoom
+            && self.color_scheme == other.color_scheme
+            && self.current_color == other.current_color
+    }
+
     pub(crate) fn color_input(&self) -> crate::css::color_resolution::ColorResolutionInput<'_> {
         crate::css::color_resolution::ColorResolutionInput {
             scheme: Some(self.color_scheme),

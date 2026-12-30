@@ -22,29 +22,23 @@ void ControlConnection::die()
     Core::Process::terminate_immediately(0);
 }
 
-Messages::AudioServerControl::ConnectNewClientResponse ControlConnection::connect_new_client(u64 tab_id)
+void ControlConnection::connect_new_client(u64 tab_id, IPC::ChannelEnd<AudioServerEndpoint> client, IPC::Reply<> reply)
 {
-    auto handle = Tabs::the().connect_client(tab_id);
-    if (handle.is_error()) {
-        dbgln("Failed to connect an audio client: {}", handle.error());
-        return OptionalNone {};
-    }
-    return handle.release_value();
+    if (auto result = Tabs::the().connect_client(tab_id, client); result.is_error())
+        dbgln("Failed to connect an audio client: {}", result.error());
+    reply();
 }
 
-void ControlConnection::set_capture_permission(u64 tab_id, bool granted)
+void ControlConnection::set_capture_permission(u64 tab_id, bool granted, IPC::Reply<> reply)
 {
     Tabs::the().set_capture_permission(tab_id, granted);
+    reply();
 }
 
-void ControlConnection::capture_decided(u64 request_id, bool allowed)
-{
-    Tabs::the().capture_decided(request_id, allowed);
-}
-
-void ControlConnection::authorize_playback_group(u64 tab_id, Audio::PlaybackGroupId group)
+void ControlConnection::authorize_playback_group(u64 tab_id, Audio::PlaybackGroupId group, IPC::Reply<> reply)
 {
     Tabs::the().set_playback_group_authorization(tab_id, group, Audio::PlaybackGroupAuthorization::Authorized);
+    reply();
 }
 
 void ControlConnection::revoke_playback_group(u64 tab_id, Audio::PlaybackGroupId group)

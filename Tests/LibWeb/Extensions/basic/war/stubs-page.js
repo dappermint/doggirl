@@ -20,30 +20,76 @@
         "windows",
         "idle",
         "management",
+        "topSites",
         "privacy",
         "browserAction",
     ])
         report(`${name}: ${typeof browser[name]}`);
 
-    const closed = new Promise(resolve => browser.notifications.onClosed.addListener((...args) => resolve(args)));
+    // Reading the current theme and listening for changes need no theme permission.
+    report(`theme.getCurrent(): ${await settle(browser.theme?.getCurrent())}`);
+    report(`theme.onUpdated: ${isEvent(browser.theme?.onUpdated)}`);
+    report(`theme.update without permission: ${typeof browser.theme?.update}`);
+
+    const identities = browser.contextualIdentities;
+    report(`contextualIdentities.query(): ${await settle(identities?.query({}))}`);
+    // Sidebery asks for both lists alongside the identities when it opens its sidebar.
+    for (const name of ["getSupportedColors", "getSupportedIcons"]) {
+        const choices = await identities?.[name]?.();
+        const fromCallback = await new Promise(resolve => {
+            if (chrome.contextualIdentities?.[name]) chrome.contextualIdentities[name](resolve);
+            else resolve();
+        });
+        report(`${name}(): ${JSON.stringify(choices)}, callback: ${JSON.stringify(fromCallback)}`);
+        report(`${name}(true): ${await settle(identities?.[name]?.(true))}`);
+    }
+    report(`query by name: ${await settle(chrome.contextualIdentities?.query({ name: "work" }))}`);
+    report(`get default store: ${await settle(identities?.get("firefox-default"))}`);
+    report(`remove unknown container: ${await settle(identities?.remove("firefox-container-1"))}`);
+    report(`create container: ${await settle(identities?.create({ name: "work", icon: "briefcase", color: "blue" }))}`);
     report(
-        `notifications.create(): ${await settle(browser.notifications.create({ type: "basic", title: "t", message: "m" }))}`
+        `contextualIdentities events: ${["onCreated", "onUpdated", "onRemoved"].every(name => isEvent(identities?.[name]))}`
     );
-    report(`notifications.onClosed: ${JSON.stringify(await closed)}`);
-    const closedInBrowser = new Promise(resolve =>
-        browser.notifications.onClosed.addListener(function listener(...args) {
-            browser.notifications.onClosed.removeListener(listener);
-            resolve(args);
-        })
-    );
-    chrome.notifications.create("from-chrome", { type: "basic", title: "t", message: "m" });
-    report(`chrome notification closes in browser: ${JSON.stringify(await closedInBrowser)}`);
+
+    const groups = browser.tabGroups;
+    report(`tabGroups.query(): ${await settle(groups?.query({}))}`);
+    report(`tabGroups.query(color): ${await settle(chrome.tabGroups?.query({ color: "blue" }))}`);
+    report(`invalid group color: ${await settle(groups?.query({ color: "silver" }))}`);
+    report(`tabGroups.get(): ${await settle(groups?.get(42))}`);
+    report(`tabGroups.move(): ${await settle(groups?.move(42, { index: 0 }))}`);
+    report(`tabGroups.update(): ${await settle(groups?.update(42, { title: "Work" }))}`);
     report(
-        `notifications.create("id"): ${await settle(browser.notifications.create("id", { type: "basic", title: "t", message: "m" }))}`
+        `tabGroups events: ${["onCreated", "onUpdated", "onRemoved", "onMoved"].every(name => isEvent(groups?.[name]))}`
     );
-    report(`notifications.update(): ${await settle(browser.notifications.update("id", {}))}`);
-    report(`notifications.clear(): ${await settle(browser.notifications.clear("id"))}`);
-    report(`notifications.getAll(): ${await settle(browser.notifications.getAll())}`);
+
+    const omnibox = browser.omnibox;
+    report(`omnibox suggestion: ${omnibox?.setDefaultSuggestion({ description: "Search" })}`);
+    try {
+        chrome.omnibox?.setDefaultSuggestion({});
+    } catch (error) {
+        report(`missing description: ${error.name}`);
+    }
+    for (const [label, args] of [
+        ["extra field", [{ description: "Search", content: "query" }]],
+        ["extra argument", [{ description: "Search" }, null]],
+    ]) {
+        try {
+            omnibox.setDefaultSuggestion(...args);
+            report(`omnibox ${label}: accepted`);
+        } catch (error) {
+            report(`omnibox ${label}: ${error.name}`);
+        }
+    }
+    const inputEvents = [
+        "onInputStarted",
+        "onInputChanged",
+        "onInputEntered",
+        "onInputCancelled",
+        "onDeleteSuggestion",
+    ];
+    report(`omnibox events: ${inputEvents.every(name => isEvent(omnibox?.[name]))}`);
+    report(`omnibox disposition: ${omnibox?.OnInputEnteredDisposition.NEWBACKGROUNDTAB}`);
+
     report(
         `notifications events: ${["onClicked", "onButtonClicked", "onClosed", "onShown"].every(name => isEvent(browser.notifications[name]))}`
     );
@@ -58,6 +104,9 @@
         `windows.WINDOW_ID_NONE: ${browser.windows.WINDOW_ID_NONE}, WINDOW_ID_CURRENT: ${browser.windows.WINDOW_ID_CURRENT}`
     );
     const tab = await browser.tabs.getCurrent();
+    report(`no group: ${groups?.TAB_GROUP_ID_NONE === tab.groupId}, color: ${groups?.Color.BLUE}`);
+    report(`chrome.theme.getCurrent(window): ${await settle(chrome.theme?.getCurrent(tab.windowId))}`);
+    report(`theme.getCurrent(unknown window): ${await settle(browser.theme?.getCurrent(999999999))}`);
     // NB: Other tests open windows at the same time, so the IDs and the number of windows vary.
     const describeWindow = window =>
         `the tab's window ${window.id === tab.windowId}, ${window.type}, ${window.state}, incognito ${window.incognito}`;
@@ -126,6 +175,23 @@
     report(`idle.queryState(): ${await settle(browser.idle.queryState(60))}`);
     report(`idle.setDetectionInterval(): ${browser.idle.setDetectionInterval(60)}`);
     report(`idle.onStateChanged: ${isEvent(browser.idle.onStateChanged)}`);
+    report(`idle.queryState() callback: ${await new Promise(resolve => chrome.idle.queryState(15, resolve))}`);
+    for (const method of ["queryState", "setDetectionInterval"]) {
+        const invalid = [[], [null], [14], [15.5], ["60"], [Infinity], [60, true]];
+        if (method === "setDetectionInterval") invalid.push([60, null]);
+        function throws(api, args) {
+            try {
+                api.idle[method](...args);
+            } catch (error) {
+                return error instanceof TypeError;
+            }
+            return false;
+        }
+        report(`idle.${method}() throws: ${invalid.every(args => throws(browser, args) && throws(chrome, args))}`);
+        report(
+            `idle.${method}() large interval: ${throws(chrome, [2 ** 31])}, ${typeof (await browser.idle[method](2 ** 31))}`
+        );
+    }
 
     const self = await browser.management.getSelf();
     report(
@@ -151,7 +217,7 @@
         for (const name of settingNames(names).filter(name => !controllable.includes(name)))
             report(`privacy.${group}.${name}: ${await settle(browser.privacy[group][name].get({}))}`);
     }
-    for (const name of settingNames(browser.browserSettings))
+    for (const name of settingNames(browser.browserSettings).filter(name => name !== "newTabPageOverride"))
         report(`browserSettings.${name}: ${await settle(browser.browserSettings[name].get({}))}`);
     report(
         `browserSettings.verticalTabs.set(): ${await settle(chrome.browserSettings.verticalTabs.set({ value: true }))}`
@@ -159,7 +225,6 @@
 
     report(`browserAction.getTitle(): ${await settle(browser.browserAction.getTitle({}))}`);
     report(`browserAction.getPopup(): ${await settle(browser.browserAction.getPopup({}))}`);
-    report(`browserAction.openPopup(): ${await settle(browser.browserAction.openPopup())}`);
     report(`browserAction.onClicked: ${isEvent(browser.browserAction.onClicked)}`);
     report(`pageAction.show(): ${await settle(browser.pageAction.show(1))}`);
     report(`pageAction.isShown(): ${await settle(browser.pageAction.isShown({ tabId: 1 }))}`);
@@ -168,6 +233,34 @@
 
     report(`storage.managed.get(): ${await settle(browser.storage.managed.get())}`);
     report(`storage.managed.onChanged: ${isEvent(browser.storage.managed.onChanged)}`);
+    const managed = chrome.storage.managed;
+    await new Promise(resolve =>
+        managed.get(null, items => {
+            report(
+                `chrome.storage.managed.get: ${JSON.stringify(items)}, lastError: ${chrome.runtime.lastError?.message}`
+            );
+            resolve();
+        })
+    );
+    const defaults = { list: ["a"], enabled: false };
+    const settings = await managed.get(defaults).catch(() => null);
+    report(`managed defaults: ${JSON.stringify(settings)}, copied: ${settings?.list !== defaults.list}`);
+    for (const [area, method, ...args] of [
+        [managed, "get", ["key"]],
+        [managed, "getKeys"],
+        [browser.storage.managed, "getKeys"],
+        [managed, "getBytesInUse", ["key"]],
+        [browser.storage.managed, "getBytesInUse"],
+        [managed, "getBytesInUse", {}],
+        [managed, "set", { key: true }],
+        [browser.storage.managed, "remove", "key"],
+        [managed, "clear"],
+        [managed, "get", "key"],
+    ]) {
+        const name = area === managed ? "chrome" : "browser";
+        const result = await settle(Promise.resolve().then(() => area[method](...args)));
+        report(`${name}.storage.managed.${method}(${args.map(arg => JSON.stringify(arg)).join()}): ${result}`);
+    }
     for (const url of ["https://example.com/goodbye", "", "ftp://example.com/"])
         report(`runtime.setUninstallURL("${url}"): ${await settle(browser.runtime.setUninstallURL(url))}`);
     await new Promise(resolve =>

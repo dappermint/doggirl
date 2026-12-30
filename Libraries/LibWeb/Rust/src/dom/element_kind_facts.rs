@@ -16,10 +16,7 @@ use super::node_class::NodeClassId;
 use super::strings::units_equal_ascii;
 use crate::css::style::bridge::element_adjustment_fact as adjustment;
 use crate::css::style::bridge::element_construction_fact as construction;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::layout::math_formatting_context::MathLayoutKind;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The facts of an element: its element style adjustment facts (see `element_adjustment_fact`) and its construction
 /// facts (see `element_construction_fact`).
@@ -135,11 +132,7 @@ const LISTED_CLASSES: &[(NodeClassId, ClassFacts)] = &[
     ),
     (
         NodeClassId::HTMLImageElement,
-        ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS),
-    ),
-    (
-        NodeClassId::HTMLInputElement,
-        ClassFacts::construction(construction::IS_HTML_INPUT_ELEMENT),
+        ClassFacts::of(DISALLOW_DISPLAY_CONTENTS, construction::IS_HTML_IMAGE_ELEMENT),
     ),
     (
         NodeClassId::HTMLMediaElement,
@@ -192,12 +185,16 @@ const LISTED_CLASSES: &[(NodeClassId, ClassFacts)] = &[
         ClassFacts::adjustment(adjustment::IS_TABLE),
     ),
     (
-        NodeClassId::HTMLTextAreaElement,
-        ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS | adjustment::REWRITE_INLINE_FLOW),
-    ),
-    (
         NodeClassId::HTMLUListElement,
         ClassFacts::construction(QUIRKY_BLOCK_START_MARGIN),
+    ),
+    (
+        NodeClassId::HTMLInputElement,
+        ClassFacts::construction(construction::IS_HTML_INPUT_ELEMENT),
+    ),
+    (
+        NodeClassId::HTMLTextAreaElement,
+        ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS | adjustment::REWRITE_INLINE_FLOW),
     ),
     (
         NodeClassId::NavigableContainer,
@@ -303,14 +300,14 @@ static ELEMENT_KIND_FACTS: [ClassFacts; NODE_CLASS_ID_COUNT] = {
 
 /// The facts that the local name of an HTML element decides, for the classes whose elements go by many names.
 fn html_element_facts(element: Element<'_>) -> Facts {
-    let name = element.local_name().units();
-    if units_equal_ascii(name, "wbr") {
+    let name = element.local_name();
+    if name.raw_identity() == ak::fly_string_raw!("wbr") {
         return Facts {
             adjustment: adjustment::IS_WBR,
             construction: 0,
         };
     }
-    if units_equal_ascii(name, "plaintext") {
+    if name.raw_identity() == ak::fly_string_raw!("plaintext") {
         return Facts {
             adjustment: 0,
             construction: QUIRKY_BLOCK_MARGINS,
@@ -318,7 +315,7 @@ fn html_element_facts(element: Element<'_>) -> Facts {
     }
     // NB: An HTML element by the name of th in another case is no table cell, but still takes the th style
     //     adjustments.
-    if equals_ignoring_case(name, "th") {
+    if name.units().eq_ignore_ascii_case("th") {
         return Facts {
             adjustment: adjustment::IS_TH,
             construction: 0,
@@ -330,7 +327,7 @@ fn html_element_facts(element: Element<'_>) -> Facts {
 fn quote_facts(element: Element<'_>) -> Facts {
     Facts {
         adjustment: 0,
-        construction: match units_equal_ascii(element.local_name().units(), "blockquote") {
+        construction: match element.local_name().raw_identity() == ak::fly_string_raw!("blockquote") {
             true => QUIRKY_BLOCK_START_MARGIN,
             false => 0,
         },
@@ -339,7 +336,7 @@ fn quote_facts(element: Element<'_>) -> Facts {
 
 fn table_cell_facts(element: Element<'_>) -> Facts {
     Facts {
-        adjustment: match units_equal_ascii(element.local_name().units(), "th") {
+        adjustment: match element.local_name().raw_identity() == ak::fly_string_raw!("th") {
             true => adjustment::IS_TH,
             false => 0,
         },
@@ -351,6 +348,7 @@ fn table_cell_facts(element: Element<'_>) -> Facts {
 const MATH_LAYOUT_KINDS: &[(&str, MathLayoutKind)] = &[
     ("math", MathLayoutKind::Math),
     ("mtext", MathLayoutKind::Mtext),
+    ("mtd", MathLayoutKind::Mtd),
     ("mi", MathLayoutKind::Token),
     ("mn", MathLayoutKind::Token),
     ("ms", MathLayoutKind::Token),
@@ -376,13 +374,13 @@ const MATH_LAYOUT_KINDS: &[(&str, MathLayoutKind)] = &[
 fn mathml_element_facts(element: Element<'_>) -> Facts {
     let name = element.local_name().units();
     let mut adjustment = 0;
-    if units_equal_ascii(name, "mtable") {
+    if element.local_name().raw_identity() == ak::fly_string_raw!("mtable") {
         adjustment |= adjustment::IS_MATHML_MTABLE;
     }
-    if equals_ignoring_case(name, "mtr") {
+    if name.eq_ignore_ascii_case("mtr") {
         adjustment |= adjustment::IS_MATHML_MTR;
     }
-    if equals_ignoring_case(name, "mtd") {
+    if name.eq_ignore_ascii_case("mtd") {
         adjustment |= adjustment::IS_MATHML_MTD;
     }
     // https://w3c.github.io/mathml-core/#new-display-math-value
@@ -474,10 +472,6 @@ const CATEGORIZED_CLASSES: &[(NodeClassId, u8)] = &[
     ),
     (NodeClassId::HTMLFieldSetElement, LISTED | AUTOCAPITALIZE_INHERITING),
     (NodeClassId::HTMLImageElement, FORM_ASSOCIATED),
-    (
-        NodeClassId::HTMLInputElement,
-        LISTED | SUBMITTABLE | RESETTABLE | AUTOCAPITALIZE_INHERITING | HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE,
-    ),
     // https://html.spec.whatwg.org/multipage/rendering.html#the-meter-element-2
     // The meter element is a devolvable widget.
     (NodeClassId::HTMLMeterElement, LABELABLE | DEVOLVABLE),
@@ -494,6 +488,10 @@ const CATEGORIZED_CLASSES: &[(NodeClassId, u8)] = &[
     (
         NodeClassId::HTMLSelectElement,
         LISTED | SUBMITTABLE | RESETTABLE | AUTOCAPITALIZE_INHERITING | LABELABLE | DEVOLVABLE,
+    ),
+    (
+        NodeClassId::HTMLInputElement,
+        LISTED | SUBMITTABLE | RESETTABLE | AUTOCAPITALIZE_INHERITING | HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE,
     ),
     // https://html.spec.whatwg.org/multipage/rendering.html#the-textarea-element-2
     // The textarea element is a devolvable widget [...]

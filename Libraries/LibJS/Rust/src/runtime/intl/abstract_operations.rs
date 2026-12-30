@@ -16,6 +16,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, get_options_object};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::TimeZoneIdentifier;
 use crate::runtime::error::ErrorKind;
@@ -23,7 +24,6 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::intl_object::IntlObject;
 use crate::runtime::intl::locale::as_locale;
 use crate::runtime::intl::single_unit_identifiers::sanctioned_single_unit_identifiers;
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::unicode::intl::{self as unicode, Extension, Keyword, LocaleExtension, LocaleID};
@@ -152,56 +152,24 @@ pub fn throw_invalid_language_tag<T>(vm: &Vm, tag: Utf16View<'_>) -> ThrowComple
 
 /// AK's Utf16View::equals_ignoring_ascii_case.
 pub fn equals_ignoring_ascii_case(lhs: Utf16View<'_>, rhs: Utf16View<'_>) -> bool {
-    fn to_ascii_lowercase(code_unit: u16) -> u16 {
-        if (u16::from(b'A')..=u16::from(b'Z')).contains(&code_unit) {
-            code_unit + 0x20
-        } else {
-            code_unit
-        }
-    }
-
-    lhs.length_in_code_units() == rhs.length_in_code_units()
-        && lhs
-            .code_units()
-            .zip(rhs.code_units())
-            .all(|(lhs, rhs)| to_ascii_lowercase(lhs) == to_ascii_lowercase(rhs))
+    lhs.equals_ignoring_ascii_case(rhs)
 }
 
 /// The ASCII-lowercase of `string`, as AK's Utf16String::to_ascii_lowercase.
 pub fn to_ascii_lowercase(string: Utf16View<'_>) -> Utf16String {
-    let code_units: Vec<u16> = string
-        .code_units()
-        .map(|code_unit| {
-            if (u16::from(b'A')..=u16::from(b'Z')).contains(&code_unit) {
-                code_unit + 0x20
-            } else {
-                code_unit
-            }
-        })
-        .collect();
-    Utf16String::from_utf16(&code_units)
+    string.to_utf16_string().to_ascii_lowercase()
 }
 
 /// The ASCII-uppercase of `string`, as AK's Utf16String::to_ascii_uppercase.
 pub fn to_ascii_uppercase(string: Utf16View<'_>) -> Utf16String {
-    let code_units: Vec<u16> = string
-        .code_units()
-        .map(|code_unit| {
-            if (u16::from(b'a')..=u16::from(b'z')).contains(&code_unit) {
-                code_unit - 0x20
-            } else {
-                code_unit
-            }
-        })
-        .collect();
-    Utf16String::from_utf16(&code_units)
+    string.to_utf16_string().to_ascii_uppercase()
 }
 
 /// CreateArrayFromList of a list of strings.
 pub fn create_array_from_string_list(vm: &Vm, realm: Gc<Realm>, list: &[Utf16String]) -> Gc<Array> {
     let values = MarkedVec::new(vm);
     for string in list {
-        values.push(Value::from_string(PrimitiveString::create(vm, string.clone())));
+        values.push(Value::from_utf16_string(vm, string.clone()));
     }
     Array::create_from_list(vm, realm, &values)
 }
@@ -211,17 +179,37 @@ fn contains_duplicate_variant(variants: &[Utf16String]) -> bool {
         return false;
     }
 
-    let mut lowercase_variants: Vec<Utf16String> = variants
-        .iter()
-        .map(|variant| to_ascii_lowercase(Utf16View::of_string(variant)))
-        .collect();
+    let mut lowercase_variants: Vec<Utf16String> = variants.iter().map(Utf16String::to_ascii_lowercase).collect();
 
     lowercase_variants.sort_unstable_by(|lhs, rhs| {
         let (lhs, rhs) = (Utf16View::of_string(lhs), Utf16View::of_string(rhs));
-        lhs.code_units().cmp(rhs.code_units())
+        lhs.as_ak_view().cmp(&rhs.as_ak_view())
     });
 
     lowercase_variants.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+/// The array that the formatToParts() functions of all formats return: one object for each part, with the properties
+/// that `create_properties` passes on to the function it is given, which cannot fail for a new ordinary object.
+pub fn create_array_of_parts<Part>(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    parts: Vec<Part>,
+    create_properties: impl Fn(Part, &dyn Fn(&PropertyKey, Utf16String)),
+) -> Gc<Array> {
+    let result = Array::create(vm, realm, 0, None).must();
+    for (n, part) in parts.into_iter().enumerate() {
+        let object = Object::create(vm, realm, Some(realm.object_prototype()));
+        create_properties(part, &|property, value| {
+            object
+                .create_data_property_or_throw(vm, property, Value::from_utf16_string(vm, value))
+                .must();
+        });
+        result
+            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
+            .must();
+    }
+    result
 }
 
 // 6.2.1 IsWellFormedLanguageTag ( locale ), https://tc39.es/ecma402/#sec-iswellformedlanguagetag
@@ -484,7 +472,7 @@ pub fn canonicalize_locale_list(vm: &Vm, locales: Value) -> ThrowCompletionOr<Ve
     };
 
     // 5. Let len be ? ToLength(? Get(O, "length")).
-    let length_value = object.get(vm, &vm.names.length)?;
+    let length_value = object.get(vm, &NAMES.length)?;
     let length = length_value.to_length(vm)?;
 
     // 6. Let k be 0.
@@ -905,7 +893,7 @@ pub fn resolve_options(
     let matcher = get_option(
         vm,
         &options,
-        &vm.names.localeMatcher,
+        &NAMES.localeMatcher,
         OptionType::String,
         &["lookup", "best fit"],
         OptionDefault::string("best fit"),
@@ -918,7 +906,7 @@ pub fn resolve_options(
     };
 
     // 6. For each Resolution Option Descriptor desc of constructor.[[ResolutionOptionDescriptors]], do
-    for descriptor in object.resolution_option_descriptors(vm) {
+    for descriptor in object.resolution_option_descriptors() {
         // a. If desc has a [[Type]] field, let type be desc.[[Type]]. Otherwise, let type be STRING.
         let type_ = descriptor.type_;
 
@@ -947,7 +935,7 @@ pub fn resolve_options(
         let key = descriptor.key;
 
         // f. Set opt.[[<key>]] to value.
-        if *descriptor.property == vm.names.hour12 {
+        if *descriptor.property == NAMES.hour12 {
             opt.hour12 = value;
         } else {
             *find_key_in_locale_options(&mut opt, key) = locale_key;
@@ -985,7 +973,7 @@ pub fn filter_locales(
     let matcher = get_option(
         vm,
         &options,
-        &vm.names.localeMatcher,
+        &NAMES.localeMatcher,
         OptionType::String,
         &["lookup", "best fit"],
         OptionDefault::string("best fit"),

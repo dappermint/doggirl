@@ -14,8 +14,13 @@
 //! and stepDown() methods, the value sanitization algorithm, and the constraints on its range and step.
 //! https://html.spec.whatwg.org/multipage/input.html
 
+use crate::dom::entry_node::EntryNode;
 use std::fmt::Write;
 
+use crate::dom::dispatch::PlatformInputEvent;
+use crate::dom::dispatch::create_beforeinput_event;
+use crate::dom::dispatch::fire_user_input_event;
+use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
@@ -31,8 +36,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
-use crate::dom::hooks;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::editing::algorithms::string;
 use crate::html::color_well;
@@ -43,14 +46,21 @@ use crate::html::dates::MS_PER_DAY;
 use crate::html::dates::MS_PER_HOUR;
 use crate::html::dates::MS_PER_MINUTE;
 use crate::html::dates::MS_PER_SECOND;
-use crate::html::hyperlink::url_input;
+use crate::html::form_controls::non_negative_attribute;
 use crate::html::input_state;
+use crate::html::input_state::INPUT_FACT_MULTIPLE_APPLIES;
+use crate::html::input_state::INPUT_FACT_PATTERN_APPLIES;
+use crate::html::input_state::facts;
+use crate::html::input_state::is_mutable;
 use crate::html::input_state::type_state;
+use crate::html::key_input::InputType;
+use crate::html::key_input::TargetRange;
 use crate::html::microsyntaxes::CodeUnits;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::is_valid_floating_point_number;
-use crate::html::microsyntaxes::parse_floating_point_number;
 use crate::html::microsyntaxes::parse_non_negative_integer;
+use crate::html::microsyntaxes::parse_numeric_input_attribute;
+use crate::html::microsyntaxes::parse_valid_floating_point_number;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::text_control;
@@ -61,18 +71,19 @@ use ak::time::civil_from_days;
 use ak::time::days_since_epoch;
 use ak::time::is_leap_year;
 use ak::time::iso8061_weeks_in_year;
+use libregex_compiler::ast::Flags;
+use libregex_rust::regex::Regex;
+use libregex_rust::vm::VmResult;
 use liburl_rust::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The value of the attribute of `input` whose name is `name`, as code units, if it has one.
-fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> Option<CodeUnits> {
+fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> Option<CodeUnits> {
     let element = as_element(main_thread, input);
     attribute(element, name).map(|value| code_units(value.units()))
 }
 
-fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> bool {
+fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> bool {
     let element = as_element(main_thread, input);
     has_attribute(element, name)
 }
@@ -129,7 +140,9 @@ pub(crate) fn convert_string_to_number(type_state: u8, input: &[u16]) -> Option<
     match type_state {
         // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-value-string-number
         // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-value-string-number
-        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => parse_floating_point_number(input),
+        // INTEROP: Require a complete number, but allow a decimal point immediately before an
+        //          exponent as the HTML number parser, Chromium and WebKit do.
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => parse_numeric_input_attribute(input),
         // https://html.spec.whatwg.org/multipage/input.html#month-state-(type=month):concept-input-value-string-number
         INPUT_TYPE_STATE_MONTH => {
             // The algorithm to convert a string to a number, given a string input, is as follows: If parsing a month
@@ -400,38 +413,37 @@ fn convert_date_to_string(type_state: u8, input: f64) -> String {
     }
 }
 
+fn numeric_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: usize) -> Option<f64> {
+    let value = attribute_units(main_thread, input, name)?;
+    convert_string_to_number(type_state(input), &value)
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#attr-input-min
 pub(crate) fn minimum(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f64> {
-    let type_state = type_state(input);
     // If the element has a min attribute, and the result of applying the algorithm to convert a string to a number to
     // the value of the min attribute is a number, then that number is the element's minimum; otherwise, if the type
     // attribute's current state defines a default minimum, then that is the minimum; otherwise, the element has no
     // minimum.
-    if let Some(min) = attribute_units(main_thread, input, "min")
-        .and_then(|min_string| convert_string_to_number(type_state, &min_string))
-    {
+    if let Some(min) = numeric_attribute(main_thread, input, ak::fly_string_raw!("min")) {
         return Some(min);
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-min-default
-    (type_state == INPUT_TYPE_STATE_RANGE).then_some(0.0)
+    (type_state(input) == INPUT_TYPE_STATE_RANGE).then_some(0.0)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#attr-input-max
 pub(crate) fn maximum(main_thread: &MainThread<'_>, input: NodeRef) -> Option<f64> {
-    let type_state = type_state(input);
     // If the element has a max attribute, and the result of applying the algorithm to convert a string to a number to
     // the value of the max attribute is a number, then that number is the element's maximum; otherwise, if the type
     // attribute's current state defines a default maximum, then that is the maximum; otherwise, the element has no
     // maximum.
-    if let Some(max) = attribute_units(main_thread, input, "max")
-        .and_then(|max_string| convert_string_to_number(type_state, &max_string))
-    {
+    if let Some(max) = numeric_attribute(main_thread, input, ak::fly_string_raw!("max")) {
         return Some(max);
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-max-default
-    (type_state == INPUT_TYPE_STATE_RANGE).then_some(100.0)
+    (type_state(input) == INPUT_TYPE_STATE_RANGE).then_some(100.0)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#concept-input-step-default
@@ -483,7 +495,7 @@ pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -
 
     // 2. Otherwise, if the attribute is absent, then the allowed value step is the default step multiplied by the step
     //    scale factor.
-    let Some(step_string) = attribute_units(main_thread, input, "step") else {
+    let Some(step_string) = attribute_units(main_thread, input, ak::fly_string_raw!("step")) else {
         return Some(default_step(type_state) * step_scale_factor(type_state));
     };
 
@@ -501,7 +513,8 @@ pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -
     // 4. Otherwise, if the rules for parsing floating-point number values, when they are applied to the attribute's
     //    value, return an error, zero, or a number less than zero, then the allowed value step is the default step
     //    multiplied by the step scale factor.
-    let step = parse_floating_point_number(&step_string);
+    // INTEROP: As with min and max, Chromium and WebKit require a complete number for step.
+    let step = parse_numeric_input_attribute(&step_string);
     let Some(step) = step.filter(|&step| step > 0.0) else {
         return Some(default_step(type_state) * step_scale_factor(type_state));
     };
@@ -519,24 +532,20 @@ pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -
 
 /// https://html.spec.whatwg.org/multipage/input.html#concept-input-min-zero
 fn step_base(main_thread: &MainThread<'_>, input: NodeRef) -> f64 {
-    let type_state = type_state(input);
-
     // 1. If the element has a min content attribute, and the result of applying the algorithm to convert a string to
     //    a number to the value of the min content attribute is not an error, then return that result.
-    if let Some(min) = minimum(main_thread, input) {
+    if let Some(min) = numeric_attribute(main_thread, input, ak::fly_string_raw!("min")) {
         return min;
     }
 
     // 2. If the element has a value content attribute, and the result of applying the algorithm to convert a string
     //    to a number to the value of the value content attribute is not an error, then return that result.
-    if let Some(value) =
-        attribute_units(main_thread, input, "value").and_then(|value| convert_string_to_number(type_state, &value))
-    {
+    if let Some(value) = numeric_attribute(main_thread, input, ak::fly_string_raw!("value")) {
         return value;
     }
 
     // 3. If a default step base is defined for this element given its type attribute's state, then return it.
-    if type_state == INPUT_TYPE_STATE_WEEK {
+    if type_state(input) == INPUT_TYPE_STATE_WEEK {
         // The default step base is −259,200,000 (the start of week 1970-W01).
         return -259_200_000.0;
     }
@@ -545,37 +554,302 @@ fn step_base(main_thread: &MainThread<'_>, input: NodeRef) -> f64 {
     0.0
 }
 
-fn step_tolerance(step: f64) -> f64 {
-    if step.round() == step {
-        0.0
-    } else {
-        step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
+fn fractional_step_tolerance(step: f64) -> f64 {
+    step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
+}
+
+fn decimal_step_units(value: f64, base: f64, step: f64) -> Option<([i128; 3], i32)> {
+    let [value, base, step] =
+        [value, base, step].map(|n| ak::convert_to_decimal_exponential_form(n, ak::RemoveTrailingZeroes::Yes));
+    let exponent = value.exponent.min(base.exponent).min(step.exponent);
+    let scaled = |n: ak::DecimalExponentialForm| {
+        if n.fraction == 0 {
+            return Some(0);
+        }
+        let fraction = i128::from(n.fraction);
+        let scale = 10_i128.checked_pow((n.exponent - exponent) as u32)?;
+        scale.checked_mul(if n.sign { -fraction } else { fraction })
+    };
+    Some(([scaled(value)?, scaled(base)?, scaled(step)?], exponent))
+}
+
+// NB: Check alignment before converting the nearest step back to a double. For example, 17
+//     and the closest multiple of 3e-15 are distinct in decimal but round to the same double.
+fn decimal_step_remainder(value: f64, base: f64, step: f64) -> Option<(f64, f64, i32)> {
+    let ([value, base, step], exponent) = decimal_step_units(value, base, step)?;
+    let distance = value.abs_diff(base);
+    let step = step as u128;
+    Some(((distance % step) as f64, step as f64, exponent))
+}
+
+// NB: At 2^52 the distance from the step base can lose the half step. At 2^53 even a
+//     neighboring integer can round back to the original value. Keep the integer through
+//     validation, stepping and serialization, including the digits in the input's value.
+#[derive(Clone, Copy)]
+struct IntegerStep {
+    value: i64,
+    base: i64,
+    step: i64,
+}
+
+impl IntegerStep {
+    const EXACT_LIMIT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
+    // NB: Leave a digit for sums and differences in the 18-digit decimals used by
+    //     other engines. The bounds also keep both candidates and the distance in i64.
+    const LIMIT: f64 = 1e17;
+
+    fn new(value: f64, base: f64, step: f64) -> Option<Self> {
+        if ((value - base).abs() < Self::EXACT_LIMIT / 2.0
+            && value.abs() < Self::EXACT_LIMIT / 2.0
+            && base.abs() < Self::EXACT_LIMIT
+            && step < Self::EXACT_LIMIT)
+            || value.abs() >= Self::LIMIT
+            || base.abs() >= Self::LIMIT
+            || step >= Self::LIMIT
+            || value.fract() != 0.0
+            || base.fract() != 0.0
+            || step.fract() != 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            value: value as i64,
+            base: base as i64,
+            step: step as i64,
+        })
+    }
+
+    // NB: The number has already been parsed. Recover its exact integer when the decimal
+    //     and the closest double differ, as in 9007199254740993 or 9.007199254740993e15.
+    fn exact_integer(text: &[u16], number: f64) -> Option<i64> {
+        let text = String::from_utf16(text).ok()?;
+        if let Ok(integer) = text.parse::<i64>() {
+            return (integer as f64 == number).then_some(integer);
+        }
+        let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+            None => (text.as_str(), 0),
+        };
+        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{integer}{fraction}");
+        // NB: Remove trailing zeroes before parsing the significand. It can otherwise
+        //     overflow even for an integer in range, as in 90071992547409930000e-4.
+        let significant = digits.trim_end_matches('0');
+        let zeroes = i32::try_from(digits.len() - significant.len()).ok()?;
+        let exponent = exponent
+            .checked_sub(i32::try_from(fraction.len()).ok()?)?
+            .checked_add(zeroes)?;
+        let scale = 10_i64.checked_pow(u32::try_from(exponent).ok()?)?;
+        let exact = significant.parse::<i64>().ok()?.checked_mul(scale)?;
+        (exact as f64 == number).then_some(exact)
+    }
+
+    fn attribute(main_thread: &MainThread<'_>, input: NodeRef, name: usize, number: f64) -> Option<i64> {
+        let text = attribute_units(main_thread, input, name)?;
+        // NB: A valid min takes precedence over the value attribute even if its fractional
+        //     part was lost in conversion. Only fall through when parsing itself failed.
+        parse_numeric_input_attribute(&text)?;
+        Some(Self::exact_integer(&text, number).unwrap_or(number as i64))
+    }
+
+    fn for_input(
+        main_thread: &MainThread<'_>,
+        input: NodeRef,
+        text: Option<&[u16]>,
+        value: f64,
+        base: f64,
+        step: f64,
+    ) -> Option<Self> {
+        let mut integers = Self::new(value, base, step)?;
+        if !matches!(type_state(input), INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE) {
+            return None;
+        }
+        if value.abs() >= Self::EXACT_LIMIT
+            && let Some(text) = text
+        {
+            integers.value = Self::exact_integer(text, value).unwrap_or(integers.value);
+        }
+        if base.abs() >= Self::EXACT_LIMIT {
+            integers.base = Self::attribute(main_thread, input, ak::fly_string_raw!("min"), base)
+                .or_else(|| Self::attribute(main_thread, input, ak::fly_string_raw!("value"), base))
+                .unwrap_or(integers.base);
+        }
+        if step >= Self::EXACT_LIMIT {
+            integers.step =
+                Self::attribute(main_thread, input, ak::fly_string_raw!("step"), step).unwrap_or(integers.step);
+        }
+        Some(integers)
+    }
+
+    fn candidates(self) -> [i64; 2] {
+        let down = (self.value - self.base).rem_euclid(self.step);
+        if down == 0 {
+            return [self.value; 2];
+        }
+        let up = self.step - down;
+        let lower = self.value - down;
+        let upper = self.value + up;
+        if up <= down { [upper, lower] } else { [lower, upper] }
+    }
+
+    // INTEROP: Chromium and WebKit waive a mismatch beyond 2^53 steps and
+    //          step from the nearest multiple. Keep checking exact inputs as
+    //          Firefox does if both integers survive conversion to a double
+    //          and back to the shortest decimal representation.
+    fn has_imprecise_index(self) -> bool {
+        i128::from((self.value - self.base).abs()) > i128::from(self.step) << f64::MANTISSA_DIGITS
+            && [self.value, self.base].into_iter().any(|number| {
+                number.unsigned_abs() >= 1_u64 << f64::MANTISSA_DIGITS
+                    && format_f64(number as f64) != number.to_string()
+            })
+    }
+
+    fn has_step_mismatch(self) -> bool {
+        (self.value - self.base) % self.step != 0 && !self.has_imprecise_index()
+    }
+
+    // NB: An explicit minimum is also the step base. Otherwise the range minimum is zero.
+    fn minimum(self, minimum: f64) -> i64 {
+        if minimum == self.base as f64 { self.base } else { 0 }
+    }
+
+    fn maximum(main_thread: &MainThread<'_>, input: NodeRef, maximum: f64) -> i64 {
+        if maximum.abs() >= Self::EXACT_LIMIT
+            && let Some(maximum) = Self::attribute(main_thread, input, ak::fly_string_raw!("max"), maximum)
+        {
+            return maximum;
+        }
+        maximum.floor() as i64
+    }
+
+    fn stepped(self, mut count: i64, is_down: bool) -> i128 {
+        let mut value = self.value;
+        let [first, second] = self.candidates();
+        if first != self.value {
+            if self.has_imprecise_index() {
+                // INTEROP: Round ties away from the base in this case.
+                value = if self.value < self.base && first - self.value == self.value - second {
+                    second
+                } else {
+                    first
+                };
+            } else if count != 0 {
+                value = if is_down { first.min(second) } else { first.max(second) };
+                count -= 1;
+            } else if (first - self.value).abs() <= self.step >> f32::MANTISSA_DIGITS {
+                // INTEROP: Even with a zero count Chromium and WebKit round to the
+                //          nearest step within 1/2^24 of a step. Keep the comparison
+                //          in integer units so it remains exact for large steps.
+                value = first;
+            }
+        }
+        // NB: A 32-bit count times a 17-digit step fits in i128.
+        let delta = i128::from(self.step) * i128::from(count);
+        i128::from(value) + if is_down { -delta } else { delta }
     }
 }
 
-/// Whether `value` is an integral multiple of `step`, which is positive.
-fn is_integral_multiple(value: f64, step: f64) -> bool {
-    debug_assert!(step > 0.0);
+// NB: A range can be halfway between two steps even when their indices both round to
+//     the same double. Compare the distances in a common decimal unit before serializing.
+fn fractional_range_steps(value: f64, base: f64, step: f64) -> Option<(IntegerStep, i32)> {
+    // NB: Whole steps must preserve the fractional part of the base. For fractional steps
+    //     use this path when the index needs at least 15 digits before the decimal point,
+    //     leaving no room for a half step at the precision used for serialization.
+    if !step.is_finite() || step.fract() == 0.0 || (value - base).abs() < step * 1e14 {
+        return None;
+    }
+    let ([scaled_value, base, step], exponent) = decimal_step_units(value, base, step)?;
+    // NB: With at most 18 digits the distance and both candidates fit in i64.
+    if scaled_value.unsigned_abs().max(base.unsigned_abs()).max(step as u128) >= 1_000_000_000_000_000_000 {
+        return None;
+    }
+    Some((
+        IntegerStep {
+            value: scaled_value as i64,
+            base: base as i64,
+            step: step as i64,
+        },
+        exponent,
+    ))
+}
 
-    // NB: The step is so small that the integral multiple closest to the value cannot be accurately expressed as a
-    //     double.
-    if value.abs() / 2.0_f64.powi(f64::MANTISSA_DIGITS as i32) > step {
+fn decimal_range_value(coefficient: i128, exponent: i32, minimum: f64, maximum: f64) -> Option<f64> {
+    let in_range = |number| number >= minimum && (maximum < minimum || number <= maximum);
+    // NB: Converting the coefficient to a double before scaling can round twice.
+    let number = format!("{coefficient}e{exponent}").parse::<f64>().ok()?;
+    if !in_range(number) {
+        return None;
+    }
+    // INTEROP: Chromium, Firefox and WebKit serialize a snapped fractional range value
+    //          with at most 15 significant digits. Do not round it past a bound.
+    if coefficient.unsigned_abs() >= 10_u128.pow(f64::DIGITS) {
+        let places = coefficient.unsigned_abs().ilog10() + 1 - f64::DIGITS;
+        let divisor = 10_i128.pow(places);
+        let rounded = (coefficient + coefficient.signum() * (divisor / 2)) / divisor;
+        let exponent = exponent + places as i32;
+        let rounded = format!("{rounded}e{exponent}").parse::<f64>().ok()?;
+        if in_range(rounded) {
+            return Some(rounded);
+        }
+    }
+    Some(number)
+}
+// NB: A distant base can lose the half step in the index or in the product of the
+//     index and the step. At 2^52 a double can no longer represent half-integers.
+//     Subtract whole steps from the base to keep both calculations close to zero.
+fn reduce_step_base(value: f64, base: f64, step: f64) -> f64 {
+    if base.abs() <= value.abs() || !step.is_finite() {
+        return base;
+    }
+    let distance = (value - base).abs();
+    let unit = step.min(1.0);
+    if distance < unit * (1_u64 << (f64::MANTISSA_DIGITS - 1)) as f64 {
+        return base;
+    }
+    // INTEROP: Chromium, Firefox and WebKit use 18 decimal digits. Once
+    //          the index or distance needs all 18 for its integer part,
+    //          keep the existing fallback for indistinguishable steps.
+    if distance >= unit * 1e17 {
+        return base;
+    }
+    if step.fract() == 0.0 && base.fract() == 0.0 {
+        return base % step;
+    }
+    if let Some((remainder, _, exponent)) = decimal_step_remainder(base, 0.0, step)
+        && -exponent <= f64::MAX_10_EXP
+    {
+        return (remainder / 10.0_f64.powi(-exponent)).copysign(base);
+    }
+    base
+}
+
+/// Whether `value` is an integral number of steps from `base`.
+fn is_step_aligned(value: f64, base: f64, step: f64) -> bool {
+    debug_assert!(step > 0.0);
+    if let Some(integers) = IntegerStep::new(value, base, step) {
+        return !integers.has_step_mismatch();
+    }
+    let base = reduce_step_base(value, base, step);
+    let distance = (value - base).abs();
+    // NB: If even the reduced index exceeds 2^53, adjacent indices can coincide. In that case
+    //     step_candidates() leaves the value alone, and validation accepts it as aligned.
+    if distance > step * (1_u64 << f64::MANTISSA_DIGITS) as f64 || !step.is_finite() {
         return true;
     }
+    if step.fract() == 0.0 {
+        if base.fract() == 0.0 {
+            return value.fract() == 0.0 && distance % step == 0.0;
+        }
+        // NB: Adding a whole step can round away a digit of a fractional base. Accept the same
+        //     representable value that stepping and range sanitization produce.
+        return step_candidates(value, base, step)[0] == value;
+    }
 
-    // NB: This is the magnitude of the IEEE remainder of the value and the step, which subtracting the remainder of
-    //     the truncating division from the step gives exactly where it is more than half the step.
-    let truncated_remainder = (value % step).abs();
-    let division_remainder = if truncated_remainder > step / 2.0 {
-        step - truncated_remainder
-    } else {
-        truncated_remainder
-    };
-
-    // NB: There is no spec for the integral multiple. However, chromium uses tolerance so we comply here.
-    //     https://github.com/chromium/chromium/blob/18aeefb6d0fe94e267c08e1aaeaf2632937f4ce2/third_party/blink/renderer/core/html/forms/step_range.cc#L67
-    let acceptable_error = step_tolerance(step);
-    division_remainder <= acceptable_error || division_remainder >= (step - acceptable_error)
+    // INTEROP: Chromium allows a small error for fractional steps. Use decimal units when possible
+    //          so that an exact multiple like 100000000.1 with a step of 0.1 passes this check.
+    let (remainder, step, _) = decimal_step_remainder(value, base, step).unwrap_or_else(|| (distance % step, step, 0));
+    let tolerance = fractional_step_tolerance(step);
+    remainder.min(step - remainder) <= tolerance
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#has-a-periodic-domain
@@ -635,14 +909,79 @@ fn is_number_overflowing(main_thread: &MainThread<'_>, input: NodeRef, number: f
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#the-step-attribute%3Asuffering-from-a-step-mismatch
-fn is_number_mismatching_step(main_thread: &MainThread<'_>, input: NodeRef, number: f64) -> bool {
+fn is_number_mismatching_step(main_thread: &MainThread<'_>, input: NodeRef, text: &[u16], number: f64) -> bool {
     // When the element has an allowed value step,
     let Some(allowed_value_step) = allowed_value_step(main_thread, input) else {
         return false;
     };
     // and that number subtracted from the step base is not an integral multiple of the allowed value step, the element
     // is suffering from a step mismatch.
-    !is_integral_multiple(step_base(main_thread, input) - number, allowed_value_step)
+    let base = step_base(main_thread, input);
+    if let Some(integers) = IntegerStep::for_input(main_thread, input, Some(text), number, base, allowed_value_step) {
+        return integers.has_step_mismatch();
+    }
+    !is_step_aligned(number, base, allowed_value_step)
+}
+
+/// The two steps surrounding a value, nearer one first and preferring the higher one for ties.
+fn step_candidates(value: f64, base: f64, step: f64) -> [f64; 2] {
+    debug_assert!(step > 0.0);
+    if let Some(integers) = IntegerStep::new(value, base, step) {
+        return integers.candidates().map(|candidate| candidate as f64);
+    }
+    let base = reduce_step_base(value, base, step);
+    let position = (value - base) / step;
+    // NB: At this distance from the base, consecutive step indices no longer fit in a double.
+    if !step.is_finite() || position.abs() > (1_u64 << f64::MANTISSA_DIGITS) as f64 {
+        return [value; 2];
+    }
+
+    // INTEROP: Browsers align values in decimal. Work in integer multiples of the smallest
+    //          decimal place in the base and step, so 0.15 is halfway between 0.1 and 0.2.
+    let decimal_places = |n: f64| {
+        if n.fract() == 0.0 {
+            return 0;
+        }
+        -ak::convert_to_decimal_exponential_form(n, ak::RemoveTrailingZeroes::Yes).exponent
+    };
+    let precision = decimal_places(base).max(decimal_places(step));
+    let scale = 10.0_f64.powi(precision);
+    let (scaled_base, scaled_step, scale) =
+        if precision > 0 && base.abs().max(step).max(value.abs()) * scale < (1_u64 << f64::MANTISSA_DIGITS) as f64 {
+            ((base * scale).round(), (step * scale).round(), scale)
+        } else {
+            (base, step, 1.0)
+        };
+    let at = |index: f64| (scaled_base + index * scaled_step) / scale;
+
+    // NB: Dividing by the step can round the position to an integer even if value is just above or
+    //     below that step. Compare the value with the decimal step before choosing its neighbors.
+    let index = position.round();
+    let candidate = at(index);
+    // NB: Reconstructing an aligned value can move it by a step when the index loses precision.
+    //     Check for an exact decimal multiple. A range still needs to snap values that only pass
+    //     validation because they are within the step mismatch tolerance.
+    if value == candidate || matches!(decimal_step_remainder(value, base, step), Some((0.0, ..))) {
+        return [value; 2];
+    }
+    let lower = if value < candidate { index - 1.0 } else { index };
+    let upper = lower + 1.0;
+    let midpoint = lower + 0.5;
+    let prefer_upper = if midpoint == lower || midpoint == upper {
+        at(upper) - value <= value - at(lower)
+    } else {
+        value >= at(midpoint)
+    };
+    if prefer_upper {
+        [at(upper), at(lower)]
+    } else {
+        [at(lower), at(upper)]
+    }
+}
+
+fn step_bounds(value: f64, base: f64, step: f64) -> [f64; 2] {
+    let [first, second] = step_candidates(value, base, step);
+    [first.min(second), first.max(second)]
 }
 
 fn representable_step(type_state: u8, step: f64) -> f64 {
@@ -662,7 +1001,7 @@ fn representable_step(type_state: u8, step: f64) -> f64 {
     while denominator != 0 {
         let quotient = numerator / denominator;
         (previous, spacing) = (spacing, previous + quotient * spacing);
-        if spacing != 0 && is_integral_multiple(spacing as f64, step) {
+        if spacing != 0 && is_step_aligned(spacing as f64, 0.0, step) {
             break;
         }
         (numerator, denominator) = (denominator, numerator % denominator);
@@ -670,41 +1009,70 @@ fn representable_step(type_state: u8, step: f64) -> f64 {
     spacing as f64
 }
 
-pub(crate) fn nearest_step_values(main_thread: &MainThread<'_>, input: NodeRef) -> [Option<f64>; 2] {
+// NB: A suggestion must still be valid when the user enters its text.
+fn is_valid_step_suggestion(main_thread: &MainThread<'_>, input: NodeRef, value: f64, serialized: &str) -> bool {
+    let units = serialized.encode_utf16().collect::<Vec<_>>();
+    convert_string_to_number(type_state(input), &units) == Some(value)
+        && !is_number_mismatching_step(main_thread, input, &units, value)
+}
+
+pub(crate) fn nearest_step_values(main_thread: &mut MainThread<'_>, input: NodeRef) -> [Option<String>; 2] {
     let Some(step) = allowed_value_step(main_thread, input) else {
         return [None, None];
     };
     let base = step_base(main_thread, input);
     let type_state = type_state(input);
-    let spacing = representable_step(type_state, step);
-    let position = (value_as_number(input) - base) / spacing;
-    let decimal_places = |n: f64| n.to_string().split_once('.').map_or(0, |(_, fraction)| fraction.len());
-    let precision = decimal_places(step).max(decimal_places(base));
-
-    [(position.floor(), -1.0), (position.ceil(), 1.0)].map(|(mut index, direction)| {
-        if spacing != step && !is_integral_multiple(index * spacing, step) {
-            let remainder = spacing % step;
-            let drift = remainder.min(step - remainder);
-            let tolerance = step_tolerance(step);
-            if drift > 0.0 && drift <= tolerance {
-                let distance_to_alignment = (-direction * index * drift).rem_euclid(step);
-                index += direction * ((distance_to_alignment - tolerance) / drift).ceil();
+    let input_value = value(input);
+    let input_value = input_value.to_utf16();
+    let Some(value) = convert_string_to_number(type_state, &input_value) else {
+        return [None, None];
+    };
+    // NB: With a step of 2 and a minimum of 9007199254740993, neither neighbor
+    //     of 9007199254740994 can be suggested as a double.
+    if let Some(integers) = IntegerStep::for_input(main_thread, input, Some(&input_value), value, base, step) {
+        let minimum = minimum(main_thread, input).map(|min| integers.minimum(min));
+        let maximum = maximum(main_thread, input).map(|max| IntegerStep::maximum(main_thread, input, max));
+        let [a, b] = integers.candidates();
+        return [a.min(b), a.max(b)].map(|candidate| {
+            if minimum.is_some_and(|min| candidate < min) || maximum.is_some_and(|max| candidate > max) {
+                return None;
             }
-        }
+            let serialized = candidate.to_string();
+            is_valid_step_suggestion(main_thread, input, candidate as f64, &serialized).then_some(serialized)
+        });
+    }
 
-        let mut value = base + index * spacing;
+    let spacing = representable_step(type_state, step);
+    let candidates = if spacing == step {
+        step_bounds(value, base, step)
+    } else {
+        // NB: Time strings can only express whole milliseconds. Find multiples of the
+        //     fractional step that are also representable as a time.
+        let position = (value - base) / spacing;
+        [(position.floor(), -1.0), (position.ceil(), 1.0)].map(|(mut index, direction)| {
+            if !is_step_aligned(index * spacing, 0.0, step) {
+                let remainder = spacing % step;
+                let drift = remainder.min(step - remainder);
+                let tolerance = fractional_step_tolerance(step);
+                if drift > 0.0 && drift <= tolerance {
+                    let distance_to_alignment = (-direction * index * drift).rem_euclid(step);
+                    index += direction * ((distance_to_alignment - tolerance) / drift).ceil();
+                }
+            }
+
+            base + index * spacing
+        })
+    };
+    candidates.map(|value| {
         if !value.is_finite() {
             return None;
-        }
-        if precision != 0 {
-            value = format!("{value:.precision$}").parse().ok()?;
         }
         if is_number_underflowing(main_thread, input, value) || is_number_overflowing(main_thread, input, value) {
             return None;
         }
         let serialized = convert_number_to_string(type_state, value);
-        let reparsed = convert_string_to_number(type_state, &serialized.encode_utf16().collect::<Vec<_>>())?;
-        (reparsed == value && is_integral_multiple(base - value, step)).then_some(value)
+        is_valid_step_suggestion(main_thread, input, value, &serialized)
+            .then(|| display_value(main_thread, input, value))
     })
 }
 
@@ -752,7 +1120,9 @@ pub(crate) fn range_and_step_validity_flags(main_thread: &mut MainThread<'_>, in
 
     // and the result of applying the algorithm to convert a string to a number to the string given by the element's
     // value is a number
-    let Some(number) = convert_string_to_number(type_state, &value(input).to_utf16()) else {
+    let input_value = value(input);
+    let input_value = input_value.to_utf16();
+    let Some(number) = convert_string_to_number(type_state, &input_value) else {
         return 0;
     };
     let stop_at_first = wanted & VALIDITY_STOP_AT_FIRST != 0;
@@ -768,7 +1138,7 @@ pub(crate) fn range_and_step_validity_flags(main_thread: &mut MainThread<'_>, in
     }
     if !(stop_at_first && flags != 0)
         && wanted & VALIDITY_STEP_MISMATCH != 0
-        && is_number_mismatching_step(main_thread, input, number)
+        && is_number_mismatching_step(main_thread, input, &input_value, number)
     {
         flags |= VALIDITY_STEP_MISMATCH;
     }
@@ -815,18 +1185,21 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
             //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
             //         engines actually do. So we instead just implement what matches the behavior in existing engines.
             let value = value(input);
-            !value.is_empty() && basic_parse(url_input(value.as_units()), BasicParseOptions::new()).is_none()
+            !value.is_empty() && basic_parse(value.as_units(), BasicParseOptions::new()).is_none()
         }
 
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch
         INPUT_TYPE_STATE_EMAIL => {
             let value = value(input);
+            if value.is_empty() {
+                return false;
+            }
             let value = value.to_utf16();
 
             // When the multiple attribute is not specified on the element: While the value of the element is neither
             // the empty string nor a single valid email address, the element is suffering from a type mismatch.
-            if !input_has_attribute(main_thread, input, "multiple") {
-                return !value.is_empty() && !is_valid_email_address(&value);
+            if !input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple")) {
+                return !is_valid_email_address(&value);
             }
 
             // When the multiple attribute is specified on the element: While the value of the element is not a valid
@@ -835,15 +1208,82 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
             // A valid email address list is a set of comma-separated tokens, where each token is itself a valid email
             // address. To obtain the list of tokens from a valid email address list, an implementation must split the
             // string on commas.
-            // NB: Empty tokens are skipped, as AK's splitting has it.
             !value
                 .split(|&code_unit| code_unit == u16::from(b','))
-                .filter(|address| !address.is_empty())
                 .all(is_valid_email_address)
         }
 
         _ => false,
     }
+}
+
+/// The compiled pattern regular expression of `input`, or none where it has none.
+/// https://html.spec.whatwg.org/multipage/input.html#compiled-pattern-regular-expression
+fn compiled_pattern_regular_expression(main_thread: &MainThread<'_>, input: NodeRef) -> Option<Regex> {
+    // 1. If the element does not have a pattern attribute specified, then return nothing. The element has no compiled pattern regular expression.
+    // 2. Let pattern be the value of the pattern attribute of the element.
+    let pattern = attribute_units(main_thread, input, ak::fly_string_raw!("pattern"))?;
+
+    // 3. Let regexpCompletion be RegExpCreate(pattern, "v").
+    let flags = Flags {
+        unicode_sets: true,
+        ..Flags::default()
+    };
+
+    // 4. If regexpCompletion is an abrupt completion, then return nothing. The element has no compiled pattern regular expression.
+    Regex::compile_utf16(&pattern, flags, |_| ()).ok()?;
+
+    // 5. Let anchoredPattern be the string "^(?:", followed by pattern, followed by ")$".
+    let anchored_pattern: Vec<u16> = "^(?:"
+        .encode_utf16()
+        .chain(pattern.iter().copied())
+        .chain(")$".encode_utf16())
+        .collect();
+
+    // 6. Return ! RegExpCreate(anchoredPattern, "v").
+    Regex::compile_utf16(&anchored_pattern, flags, |_| ()).ok()
+}
+
+/// Whether `input` is suffering from a pattern mismatch.
+/// https://html.spec.whatwg.org/multipage/input.html#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
+pub(crate) fn suffering_from_a_pattern_mismatch(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
+    // If the element's value is not the empty string, and either the element's multiple attribute is not specified or
+    // it does not apply to the input element given its type attribute's current state, and the element has a compiled
+    // pattern regular expression but that regular expression does not match the element's value, then the element is
+    // suffering from a pattern mismatch.
+
+    // If the element's value is not the empty string, and the element's multiple attribute is specified and applies to
+    // the input element, and the element has a compiled pattern regular expression but that regular expression does not
+    // match each of the element's values, then the element is suffering from a pattern mismatch.
+
+    let facts = input_state::facts(type_state(input));
+    if facts & INPUT_FACT_PATTERN_APPLIES == 0 {
+        return false;
+    }
+
+    let value = value(input);
+    if value.is_empty() {
+        return false;
+    }
+
+    let Some(regexp) = compiled_pattern_regular_expression(main_thread, input) else {
+        return false;
+    };
+    let matches = |value: &[u16]| regexp.test(value, 0) == VmResult::Match;
+
+    let value = value.to_utf16();
+    if input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple"))
+        && facts & INPUT_FACT_MULTIPLE_APPLIES != 0
+    {
+        assert_eq!(type_state(input), INPUT_TYPE_STATE_EMAIL);
+        // NB: Empty values are skipped, as AK's splitting has it.
+        return !value
+            .split(|&code_unit| code_unit == u16::from(b','))
+            .filter(|value| !value.is_empty())
+            .all(matches);
+    }
+
+    !matches(&value)
 }
 
 /// Whether `input` is suffering from bad input.
@@ -912,12 +1352,16 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
 }
 
 /// https://infra.spec.whatwg.org/#strip-newlines
-fn strip_newlines(value: &[u16]) -> Vec<u16> {
+fn strip_newlines(value: &[u16]) -> impl Iterator<Item = u16> {
     value
         .iter()
         .copied()
         .filter(|&unit| unit != u16::from(b'\r') && unit != u16::from(b'\n'))
-        .collect()
+}
+
+fn strip_newlines_and_trim(value: &[u16]) -> impl Iterator<Item = u16> {
+    // OPTIMIZATION: CR and LF are ASCII whitespace, so we can trim first without allocating an intermediate string.
+    strip_newlines(strip_leading_and_trailing_ascii_whitespace(value))
 }
 
 /// Whether `units` hold a newline, a U+000A LF or U+000D CR.
@@ -949,19 +1393,19 @@ pub(crate) fn value_sanitization_algorithm(
         // https://html.spec.whatwg.org/multipage/input.html#password-state-(type=password):value-sanitization-algorithm
         INPUT_TYPE_STATE_TEXT | INPUT_TYPE_STATE_SEARCH | INPUT_TYPE_STATE_TELEPHONE | INPUT_TYPE_STATE_PASSWORD => {
             // Strip newlines from the value.
-            strip_newlines(value)
+            strip_newlines(value).collect()
         }
         // https://html.spec.whatwg.org/multipage/input.html#url-state-(type=url):value-sanitization-algorithm
         INPUT_TYPE_STATE_URL => {
             // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
-            strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec()
+            strip_newlines_and_trim(value).collect()
         }
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm-2
         INPUT_TYPE_STATE_EMAIL => {
-            if !input_has_attribute(main_thread, input, "multiple") {
+            if !input_has_attribute(main_thread, input, ak::fly_string_raw!("multiple")) {
                 // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
-                return strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec();
+                return strip_newlines_and_trim(value).collect();
             }
 
             // 1. Split on commas the element's value, strip leading and trailing ASCII whitespace from each resulting
@@ -974,7 +1418,8 @@ pub(crate) fn value_sanitization_algorithm(
                 if index > 0 {
                     result.push(u16::from(b','));
                 }
-                result.extend_from_slice(strip_leading_and_trailing_ascii_whitespace(token));
+                // INTEROP: Browsers also strip newlines within each address, as for a single address.
+                result.extend(strip_newlines_and_trim(token));
             }
             result
         }
@@ -982,13 +1427,13 @@ pub(crate) fn value_sanitization_algorithm(
         INPUT_TYPE_STATE_NUMBER => {
             // If the value of the element is not a valid floating-point number, then set it to the empty string
             // instead.
-            if !is_valid_floating_point_number(value) {
-                return Vec::new();
-            }
-
-            // AD-HOC: The spec doesn't require these checks - but other engines do them, and there's a WPT case which
-            //         tests that the value is less than Number.MAX_VALUE.
-            if !parse_floating_point_number(value).is_some_and(f64::is_finite) {
+            if parse_valid_floating_point_number(value).is_none() {
+                // INTEROP: Chromium, Firefox and WebKit read a value attribute like "1.e2" as 100.
+                //          Like Firefox, normalize it to a valid number and keep the stricter grammar
+                //          for assignments to the value IDL attribute.
+                if !dirty_value && let Some(number) = parse_numeric_input_attribute(value) {
+                    return utf16_units(&format_f64(number));
+                }
                 return Vec::new();
             }
             value.to_vec()
@@ -1025,22 +1470,22 @@ pub(crate) fn value_sanitization_algorithm(
 
             // If the value of the element is not a valid floating-point number, then set it to the best
             // representation, as a floating-point number, of the default value.
-            let parsed_value = parse_floating_point_number(value);
-            let mut number_value = match parsed_value {
+            // NB: Only recover exact integer digits from a value that was actually used.
+            //     A rejected string can round to the same double as the default.
+            let (mut number_value, value_text) = match parse_valid_floating_point_number(value) {
+                // AD-HOC: Use the default value if the value has not been set.
                 Some(number)
-                    if is_valid_floating_point_number(value)
-                        // AD-HOC: Use the default value if the value has not been set.
-                        && (dirty_value || input_has_attribute(main_thread, input, "value"))
-                        // AD-HOC: The spec doesn't require these checks - but other engines do them.
-                        && number.is_finite() =>
+                    if dirty_value || input_has_attribute(main_thread, input, ak::fly_string_raw!("value")) =>
                 {
-                    number
+                    (number, Some(value))
                 }
                 // The default value is the minimum plus half the difference between the minimum and the maximum,
                 // unless the maximum is less than the minimum, in which case the default value is the minimum.
-                _ if maximum < minimum => minimum,
-                _ => minimum + ((maximum - minimum) / 2.0),
+                _ if maximum < minimum => (minimum, None),
+                _ => (minimum + ((maximum - minimum) / 2.0), None),
             };
+
+            let value_before_clamping = number_value;
 
             // When the element is suffering from an overflow, if the maximum is not less than the minimum, the user
             // agent must set the element's value to a valid floating-point number that represents the maximum.
@@ -1059,22 +1504,43 @@ pub(crate) fn value_sanitization_algorithm(
             // than or equal to the minimum, and, if the maximum is not less than the minimum, which is less than or
             // equal to the maximum, if there is a number that matches these constraints. If two numbers match these
             // constraints, then user agents must use the one nearest to positive infinity.
-            if is_number_mismatching_step(main_thread, input, number_value) {
-                let allowed_step = allowed_value_step(main_thread, input).expect("a step mismatch has an allowed step");
+            // INTEROP: Range inputs snap to the step even when the value is within the tolerance for validation.
+            if let Some(allowed_step) = allowed_value_step(main_thread, input) {
                 let step_base = step_base(main_thread, input);
-                let steps = (number_value - step_base) / allowed_step;
-                let step_mismatch = steps - steps.floor();
-                let is_within_range = |number: f64| number >= minimum && (maximum <= minimum || number <= maximum);
-                if step_mismatch >= 0.5 {
-                    let nearest_number = step_base + (allowed_step * steps.ceil());
-                    if is_within_range(nearest_number) {
-                        return utf16_units(&format_f64(nearest_number));
+                if let Some(mut integers) =
+                    IntegerStep::for_input(main_thread, input, value_text, number_value, step_base, allowed_step)
+                {
+                    let lower = integers.minimum(minimum);
+                    let upper = IntegerStep::maximum(main_thread, input, maximum);
+                    // NB: Clamping to a bound must preserve its last digit, even when it
+                    //     maps to the same double as an adjacent value.
+                    integers.value = if upper < lower || value_before_clamping < minimum {
+                        lower
+                    } else if value_before_clamping > maximum {
+                        upper
+                    } else {
+                        integers.value.clamp(lower, upper)
+                    };
+                    for candidate in integers.candidates() {
+                        if candidate >= lower && (upper < lower || candidate <= upper) {
+                            return utf16_units(&candidate.to_string());
+                        }
                     }
-                }
-                if step_mismatch <= 0.5 {
-                    let nearest_number = step_base + (allowed_step * steps.floor());
-                    if is_within_range(nearest_number) {
-                        return utf16_units(&format_f64(nearest_number));
+                } else if let Some((integers, exponent)) = fractional_range_steps(number_value, step_base, allowed_step)
+                {
+                    for candidate in integers.candidates() {
+                        if candidate == integers.value {
+                            break;
+                        }
+                        if let Some(number) = decimal_range_value(i128::from(candidate), exponent, minimum, maximum) {
+                            return utf16_units(&format_f64(number));
+                        }
+                    }
+                } else {
+                    for nearest_number in step_candidates(number_value, step_base, allowed_step) {
+                        if nearest_number >= minimum && (maximum < minimum || nearest_number <= maximum) {
+                            return utf16_units(&format_f64(nearest_number));
+                        }
                     }
                 }
             }
@@ -1200,6 +1666,30 @@ pub(crate) fn set_value_as_date(
     set_value(main_thread, input, &convert_date_to_string(type_state, value))
 }
 
+/// Fires the cancelable beforeinput event for the user stepping the value of `input` to `value`, and answers whether
+/// the stepping goes ahead.
+fn before_stepping_by_user_interaction(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    value: ak::Utf16String,
+) -> bool {
+    let type_state_before_event = type_state(input);
+    let mut beforeinput_event = PlatformInputEvent {
+        input_type: InputType::InsertText,
+        data: value.raw_identity(),
+        has_data: true,
+        is_composition: false,
+        target_range: TargetRange::none(),
+        input_type_name: 0,
+    };
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = create_beforeinput_event(main_thread, input, &mut beforeinput_event);
+    fire_user_input_event(main_thread, event, input).not_canceled
+        && is_fully_active(input.document())
+        && type_state(input) == type_state_before_event
+        && is_mutable(main_thread, input, facts(type_state_before_event))
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
 ///
 /// `user_interaction` is whether the user steps the value, which fires a beforeinput event first.
@@ -1249,7 +1739,9 @@ pub(crate) fn step_up_or_down(
 
     // 5. If applying the algorithm to convert a string to a number to the string given by the element's value does
     //    not result in an error, then let value be the result of that algorithm. Otherwise, let value be zero.
-    let maybe_value = convert_string_to_number(type_state, &value(input).to_utf16());
+    let input_value = value(input);
+    let input_value = input_value.to_utf16();
+    let maybe_value = convert_string_to_number(type_state, &input_value);
     let mut value = maybe_value.unwrap_or(0.0);
 
     // 6. Let valueBeforeStepping be value.
@@ -1259,15 +1751,88 @@ pub(crate) fn step_up_or_down(
     //    to the nearest value that, when subtracted from the step base, is an integral multiple of the allowed value
     //    step, and that is less than value if the method invoked was the stepDown() method, and more than value
     //    otherwise.
-    if !is_integral_multiple(step_base - value, allowed_value_step) {
-        let steps = (value - step_base) / allowed_value_step;
-        value = step_base + if is_down { steps.floor() } else { steps.ceil() } * allowed_value_step;
+    // INTEROP: In number and range inputs all three engines count alignment as the first
+    //          step and apply the remaining steps in the requested direction.
+    let is_numeric = matches!(type_state, INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE);
+    let (is_down, mut remaining_steps) = if is_numeric && n < 0 {
+        (!is_down, -i64::from(n))
+    } else {
+        (is_down, i64::from(n))
+    };
+    let mut exact_value = None;
+    if let Some(integers) = IntegerStep::for_input(
+        main_thread,
+        input,
+        Some(&input_value),
+        value,
+        step_base,
+        allowed_value_step,
+    ) {
+        let mut result = integers.stepped(remaining_steps, is_down);
+        let step = i128::from(integers.step);
+        let base = i128::from(integers.base);
+        if let Some(minimum) = maybe_minimum {
+            let lower = i128::from(integers.minimum(minimum));
+            result = result.max(lower + (base - lower).rem_euclid(step));
+        }
+        if let Some(maximum) = maybe_maximum
+            && maximum.abs() < IntegerStep::LIMIT
+            && result as f64 >= maximum
+        {
+            let upper = i128::from(IntegerStep::maximum(main_thread, input, maximum));
+            // NB: The two doubles can compare equal on either side of the limit.
+            //     A zero count can also leave an off-step value at the maximum.
+            if result > upper {
+                result = upper - (upper - base).rem_euclid(step);
+            }
+        }
+        // NB: Even when the input and the bound convert to the same double,
+        //     clamping must not reverse the direction of a step. When aligning
+        //     uses the only step, keep the ordinary number check in step 10.
+        let before = i128::from(integers.value);
+        if maybe_value.is_some()
+            && remaining_steps != 0
+            && ((is_down && result > before) || (!is_down && result < before))
+            && (remaining_steps != 1 || !integers.has_step_mismatch())
+        {
+            return Ok(false);
+        }
+        value = result as f64;
+        if result.abs() < 1_000_000_000_000_000_000 {
+            exact_value = Some(result);
+        }
+        remaining_steps = 0;
+    } else if is_numeric && remaining_steps == 0 {
+        // INTEROP: As in the integer case, only round values very close to a step.
+        let nearest = step_candidates(value, step_base, allowed_value_step)[0];
+        if (value - nearest).abs() <= fractional_step_tolerance(allowed_value_step) {
+            value = nearest;
+        }
+    } else if type_state == INPUT_TYPE_STATE_RANGE
+        && let Some((integers, exponent)) = fractional_range_steps(value, step_base, allowed_value_step)
+        && let (Some(minimum), Some(maximum)) = (maybe_minimum, maybe_maximum)
+        && let Some(stepped) =
+            decimal_range_value(integers.stepped(remaining_steps, is_down), exponent, minimum, maximum)
+    {
+        // NB: Use the same precision as range sanitization before checking the direction in step 10.
+        value = stepped;
+        remaining_steps = 0;
+    } else if !is_step_aligned(value, step_base, allowed_value_step) {
+        remaining_steps = if is_numeric { remaining_steps - 1 } else { 0 };
+        let [lower, upper] = step_bounds(value, step_base, allowed_value_step);
+        value = if is_down { lower } else { upper };
+        // INTEROP: When the adjacent bounds coincide at this precision all three engines
+        //          can leave the number unchanged even for multiple steps. For example,
+        //          stepping twice from 9007199254741000 with a base of -1 and a step
+        //          of 1.5 leaves valueAsNumber unchanged in both directions.
+        if lower == upper {
+            remaining_steps = 0;
+        }
     }
-    // Otherwise (value subtracted from the step base is an integral multiple of the allowed value step):
-    else {
-        // 1. Let n be the argument.
+
+    if remaining_steps != 0 {
         // 2. Let delta be the allowed value step multiplied by n.
-        let mut delta = allowed_value_step * f64::from(n);
+        let mut delta = allowed_value_step * remaining_steps as f64;
 
         // 3. If the method invoked was the stepDown() method, negate delta.
         if is_down {
@@ -1276,6 +1841,15 @@ pub(crate) fn step_up_or_down(
 
         // 4. Let value be the result of adding delta to value.
         value += delta;
+        // NB: Correct decimal roundoff such as 0.2 + 0.1. Reconstructing an integer sum from
+        //     the step index can lose precision even when the sum itself is exact. Range inputs
+        //     already snap to the nearest step when setting the value.
+        if type_state == INPUT_TYPE_STATE_NUMBER && (step_base.fract() != 0.0 || allowed_value_step.fract() != 0.0) {
+            let nearest = step_candidates(value, step_base, allowed_value_step)[0];
+            if (nearest - value).abs() < allowed_value_step / 2.0 {
+                value = nearest;
+            }
+        }
     }
 
     // 8. If the element has a minimum, and value is less than that minimum, then set value to the smallest value that,
@@ -1284,7 +1858,7 @@ pub(crate) fn step_up_or_down(
     if let Some(minimum) = maybe_minimum
         && value < minimum
     {
-        value = step_base + ((minimum - step_base) / allowed_value_step).ceil() * allowed_value_step;
+        value = step_bounds(minimum, step_base, allowed_value_step)[1];
     }
 
     // 9. If the element has a maximum, and value is greater than that maximum, then set value to the largest value
@@ -1293,14 +1867,17 @@ pub(crate) fn step_up_or_down(
     if let Some(maximum) = maybe_maximum
         && value > maximum
     {
-        value = step_base + ((maximum - step_base) / allowed_value_step).floor() * allowed_value_step;
+        value = step_bounds(maximum, step_base, allowed_value_step)[0];
     }
 
     // 10. If either the method invoked was the stepDown() method and value is greater than valueBeforeStepping, or the
     //     method invoked was the stepUp() method and value is less than valueBeforeStepping, then return.
     // INTEROP: Browsers only do this when the element's value could be converted to a number, so stepping an element
     //          without a value always gives it one.
+    // INTEROP: With a zero count, number and range inputs clamp to their bounds in
+    //          either direction, without taking a step.
     if maybe_value.is_some()
+        && (!is_numeric || n != 0)
         && ((is_down && value > value_before_stepping) || (!is_down && value < value_before_stepping))
     {
         return Ok(false);
@@ -1308,13 +1885,16 @@ pub(crate) fn step_up_or_down(
 
     // 11. Let value as string be the result of running the algorithm to convert a number to a string, as defined for
     //     the input element's type attribute's current state, on value.
-    let value_as_string = convert_number_to_string(type_state, value);
+    let value_as_string = match exact_value {
+        Some(integer) if integer as f64 == value => integer.to_string(),
+        _ => convert_number_to_string(type_state, value),
+    };
 
     // INTEROP: When the user steps the value, other engines first fire a cancelable beforeinput event with the new
     //          value, and leave the value alone if that event is canceled or makes the element's node document no
     //          longer fully active.
     //          We also leave it alone if the event changes the element's type or makes it immutable.
-    if user_interaction && !hooks::before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
+    if user_interaction && !before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
         return Ok(false);
     }
 
@@ -1324,29 +1904,13 @@ pub(crate) fn step_up_or_down(
     Ok(self::value(input) != value_before_setting)
 }
 
-/// The number that `number` is, or none, for C++.
-#[repr(C)]
-pub struct InputNumber {
-    pub has_value: bool,
-    pub value: f64,
-}
-
-impl From<Option<f64>> for InputNumber {
-    fn from(number: Option<f64>) -> Self {
-        Self {
-            has_value: number.is_some(),
-            value: number.unwrap_or(0.0),
-        }
-    }
-}
-
 /// The number of characters an input element in the Number state is wide: its size attribute, if that is a valid
 /// positive number, or else as many as its min, max and step take when written out as they are, or none.
 fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef) -> Option<u32> {
     if type_state(input) != INPUT_TYPE_STATE_NUMBER {
         return None;
     }
-    if let Some(explicit_size) = attribute_units(main_thread, input, "size") {
+    if let Some(explicit_size) = attribute_units(main_thread, input, ak::fly_string_raw!("size")) {
         let parsed_size = parse_non_negative_integer(&explicit_size);
         if let Some(parsed_size) = parsed_size
             && parsed_size > 0
@@ -1356,9 +1920,9 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
         }
     }
 
-    let minimum = attribute_units(main_thread, input, "min");
-    let maximum = attribute_units(main_thread, input, "max");
-    let step = attribute_units(main_thread, input, "step");
+    let minimum = attribute_units(main_thread, input, ak::fly_string_raw!("min"));
+    let maximum = attribute_units(main_thread, input, ak::fly_string_raw!("max"));
+    let step = attribute_units(main_thread, input, ak::fly_string_raw!("step"));
     let (Some(minimum), Some(maximum)) = (minimum, maximum) else {
         return None;
     };
@@ -1387,10 +1951,7 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
     let mut integer_columns: u32 = 1;
     let mut fractional_columns: u32 = 0;
     let mut include_number = |mut text: &[u16]| {
-        if !is_valid_floating_point_number(text) {
-            return false;
-        }
-        let Some(value) = parse_floating_point_number(text).filter(|value| value.is_finite()) else {
+        let Some(value) = parse_valid_floating_point_number(text) else {
             return false;
         };
         // Zero takes one column, however it's written, e.g. -0 or 0.000.
@@ -1428,29 +1989,29 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
     Some(integer_columns + fractional_columns + u32::from(fractional_columns > 0))
 }
 
-/// The number of characters `input`, an input element, is wide, as number_input_size_in_characters() works it out,
-/// or 0 if it has none, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    number_input_size_in_characters(&main_thread, input).unwrap_or(0)
+/// https://html.spec.whatwg.org/multipage/input.html#the-size-attribute
+fn size(main_thread: &MainThread<'_>, input: NodeRef) -> u32 {
+    // The size attribute, if specified, must have a value that is a valid non-negative integer greater than zero.
+    // The size IDL attribute is limited to only positive numbers and has a default value of 20.
+    match non_negative_attribute(as_element(main_thread, input), ak::fly_string_raw!("size")) {
+        size @ 1.. => u32::try_from(size).expect("the attribute is limited to 32 bits"),
+        _ => 20,
+    }
 }
 
-/// The minimum of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
+/// See [`size`], for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    minimum(&main_thread, input).into()
+pub extern "C" fn rust_html_input_size(input: EntryNode<'_>) -> u32 {
+    let (main_thread, input) = input.enter();
+    size(&main_thread, input)
+}
+
+/// The number of characters `input`, an input element, is wide, as number_input_size_in_characters() works it out,
+/// or 0 if it has none, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_input_number_size_in_characters(input: EntryNode<'_>) -> u32 {
+    let (main_thread, input) = input.enter();
+    number_input_size_in_characters(&main_thread, input).unwrap_or(0)
 }
 
 /// Where `input`, an input element, is with regard to its range limitations.
@@ -1480,52 +2041,4 @@ pub(crate) fn range_state(main_thread: &mut MainThread<'_>, input: NodeRef) -> I
     } else {
         InputRangeState::InRange
     }
-}
-
-/// The maximum of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    maximum(&main_thread, input).into()
-}
-
-/// The allowed value step of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, input) = unsafe { main_thread_and_node(input) };
-    allowed_value_step(&main_thread, input).into()
-}
-
-/// Whether the valueAsNumber attribute applies to `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value_as_number_applies(input: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, input) = unsafe { main_thread_and_node(input) };
-    value_as_number_applies(type_state(input))
-}
-
-/// The valueAsNumber of `input`, an input element, which is NaN where it does not apply, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value_as_number(input: &NodeCell) -> f64 {
-    // SAFETY: Guaranteed by the caller.
-    let (_, input) = unsafe { main_thread_and_node(input) };
-    value_as_number(input)
 }

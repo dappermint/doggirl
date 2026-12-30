@@ -4,35 +4,67 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Array.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegVideoEncoder.h>
-#include <LibMediaCodecs/I420Picture.h>
+#include <LibMediaCodecs/I420Conversion.h>
+#include <LibMediaCodecs/VideoFramePool.h>
 #include <LibTest/TestCase.h>
 
 namespace {
 
-// Rows of pixels that are all one color, in the order blue, green, red, alpha.
-ByteBuffer pixels_of(u32 width, u32 height, Array<u8, 4> pixel)
+struct Color {
+    u8 red { 0 };
+    u8 green { 0 };
+    u8 blue { 0 };
+};
+
+struct Picture {
+    Media::VideoFrameMetadata metadata;
+    Core::AnonymousBuffer buffer;
+    Gfx::YUVData planes;
+};
+
+Picture picture_to_fill(int width, int height, Media::Subsampling subsampling, Media::CodingIndependentCodePoints cicp)
 {
-    auto pixels = MUST(ByteBuffer::create_uninitialized(static_cast<size_t>(width) * height * 4));
-    for (size_t i = 0; i < pixels.size(); ++i)
-        pixels[i] = pixel[i % 4];
-    return pixels;
+    Media::VideoFrameMetadata metadata;
+    metadata.size = { width, height };
+    metadata.bit_depth = 8;
+    metadata.subsampling = subsampling;
+    metadata.color_metadata.cicp = cicp;
+    auto layout = MUST(Media::frame_plane_layout(metadata.size, metadata.bit_depth, metadata.subsampling));
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(layout.total_byte_count));
+    auto planes = MUST(Media::yuv_data_in_slot({ buffer.data<u8>(), buffer.size() }, metadata.size, metadata.bit_depth, metadata.subsampling, metadata.color_metadata.cicp));
+    return { metadata, move(buffer), move(planes) };
 }
 
-NonnullRefPtr<Media::I420Picture> picture_of(u32 width, u32 height, Array<u8, 4> pixel)
+// Planes of green, blue and red in shared memory, as the media server gives a captured canvas to an encoder.
+Picture rgb_picture_of(int width, int height, Color color)
 {
-    auto pixels = pixels_of(width, height, pixel);
-    return MUST(Media::I420Picture::from_bgra(pixels, width, height, static_cast<size_t>(width) * 4));
+    auto picture = picture_to_fill(width, height, Media::Subsampling::yuv444(), { Media::ColorPrimaries::BT709, Media::TransferCharacteristics::SRGB, Media::MatrixCoefficients::Identity, Media::VideoFullRangeFlag::Full });
+    picture.planes.y_data().fill(color.green);
+    picture.planes.u_data().fill(color.blue);
+    picture.planes.v_data().fill(color.red);
+    return picture;
 }
 
-void expect_planes(Media::I420Picture const& picture, u8 y, u8 u, u8 v)
+Picture i420_picture_of(int width, int height, Color color)
 {
-    for (auto sample : picture.y())
+    auto rgb = rgb_picture_of(width, height, color);
+    auto picture = picture_to_fill(width, height, Media::Subsampling::yuv420(), { Media::ColorPrimaries::BT709, Media::TransferCharacteristics::SRGB, Media::MatrixCoefficients::BT601, Media::VideoFullRangeFlag::Studio });
+    auto bytes_per_row = static_cast<size_t>(width);
+    auto bytes_per_chroma_row = (bytes_per_row + 1) / 2;
+    Media::write_rgb_planes_as_i420(rgb.metadata.size, rgb.planes.y_data().data(), rgb.planes.u_data().data(), rgb.planes.v_data().data(),
+        { { picture.planes.y_data().data(), bytes_per_row }, { picture.planes.u_data().data(), bytes_per_chroma_row }, { picture.planes.v_data().data(), bytes_per_chroma_row } });
+    return picture;
+}
+
+void expect_planes(Gfx::YUVData const& planes, u8 y, u8 u, u8 v)
+{
+    for (auto sample : planes.y_data())
         EXPECT_EQ(sample, y);
-    for (auto sample : picture.u())
+    for (auto sample : planes.u_data())
         EXPECT_EQ(sample, u);
-    for (auto sample : picture.v())
+    for (auto sample : planes.v_data())
         EXPECT_EQ(sample, v);
 }
 
@@ -41,54 +73,28 @@ void expect_planes(Media::I420Picture const& picture, u8 y, u8 u, u8 v)
 TEST_CASE(colors_become_limited_range_bt601)
 {
     // White, black and red, as ITU-R BT.601 has them in limited range.
-    auto white = picture_of(4, 4, { 255, 255, 255, 255 });
-    expect_planes(white, 235, 128, 128);
-    auto black = picture_of(4, 4, { 0, 0, 0, 255 });
-    expect_planes(black, 16, 128, 128);
-    auto red = picture_of(4, 4, { 0, 0, 255, 255 });
-    expect_planes(red, 82, 90, 240);
-
-    auto red_first_pixels = pixels_of(4, 4, { 255, 0, 0, 255 });
-    auto red_first = MUST(Media::I420Picture::from_rgba(red_first_pixels, 4, 4, 16));
-    expect_planes(red_first, 82, 90, 240);
+    auto white = i420_picture_of(4, 4, { 255, 255, 255 });
+    expect_planes(white.planes, 235, 128, 128);
+    auto black = i420_picture_of(4, 4, { 0, 0, 0 });
+    expect_planes(black.planes, 16, 128, 128);
+    auto red = i420_picture_of(4, 4, { 255, 0, 0 });
+    expect_planes(red.planes, 82, 90, 240);
 }
 
 TEST_CASE(pictures_of_odd_size_round_their_chroma_up)
 {
-    auto picture = picture_of(5, 3, { 0, 0, 255, 255 });
-    EXPECT_EQ(picture->y().size(), 15u);
-    EXPECT_EQ(picture->chroma_width(), 3u);
-    EXPECT_EQ(picture->chroma_height(), 2u);
-    EXPECT_EQ(picture->u().size(), 6u);
-    expect_planes(picture, 82, 90, 240);
-}
-
-TEST_CASE(pictures_need_all_their_pixels)
-{
-    auto pixels = pixels_of(4, 4, { 0, 0, 0, 255 });
-    EXPECT(Media::I420Picture::from_bgra(pixels.bytes().slice(0, 60), 4, 4, 16).is_error());
-    EXPECT(Media::I420Picture::from_bgra(pixels, 4, 4, 12).is_error());
-    EXPECT(Media::I420Picture::from_bgra(pixels, 0, 4, 16).is_error());
-    EXPECT(Media::I420Picture::from_yuyv(pixels.bytes().slice(0, 30), 4, 4, 8).is_error());
-}
-
-TEST_CASE(yuyv_keeps_its_luma_and_averages_its_chroma_over_rows)
-{
-    // Two rows of two pixels: luma 10 and 20 with chroma (100, 200), then luma 30 and 40 with chroma (110, 210).
-    Array<u8, 8> pixels { 10, 100, 20, 200, 30, 110, 40, 210 };
-    auto picture = MUST(Media::I420Picture::from_yuyv(pixels, 2, 2, 4));
-    EXPECT_EQ(picture->y()[0], 10);
-    EXPECT_EQ(picture->y()[1], 20);
-    EXPECT_EQ(picture->y()[2], 30);
-    EXPECT_EQ(picture->y()[3], 40);
-    EXPECT_EQ(picture->u()[0], 105);
-    EXPECT_EQ(picture->v()[0], 205);
+    auto picture = i420_picture_of(5, 3, { 255, 0, 0 });
+    EXPECT_EQ(picture.planes.y_data().size(), 15u);
+    EXPECT_EQ(picture.planes.u_data().size(), 6u);
+    EXPECT_EQ(picture.planes.v_data().size(), 6u);
+    expect_planes(picture.planes, 82, 90, 240);
 }
 
 TEST_CASE(vp8_frames_follow_from_a_keyframe_and_keyframes_come_when_asked_for)
 {
     auto encoder = MUST(Media::FFmpeg::FFmpegVideoEncoder::try_create(Media::CodecID::VP8, 64, 36, 200'000));
-    auto picture = picture_of(64, 36, { 0, 0, 255, 255 });
+    auto rgb_picture = rgb_picture_of(64, 36, { 255, 0, 0 });
+    auto i420_picture = i420_picture_of(64, 36, { 255, 0, 0 });
 
     // https://datatracker.ietf.org/doc/html/rfc6386#section-9.1
     // The lowest bit of a frame's first byte is clear in a keyframe.
@@ -96,7 +102,9 @@ TEST_CASE(vp8_frames_follow_from_a_keyframe_and_keyframes_come_when_asked_for)
 
     Vector<bool> keyframes;
     for (int index = 0; index < 6; ++index) {
-        auto frame = MUST(encoder->encode(*picture, AK::Duration::from_milliseconds(index * 33), index == 3));
+        auto const& picture = index % 2 == 0 ? rgb_picture : i420_picture;
+        MUST(encoder->load_picture(picture.metadata, picture.buffer.bytes()));
+        auto frame = MUST(encoder->encode_loaded_picture(AK::Duration::from_milliseconds(index * 33), index == 3));
         VERIFY(frame.has_value());
         EXPECT(!frame->data.is_empty());
         EXPECT_EQ(frame->is_keyframe, is_keyframe_by_its_bytes(frame->data));
@@ -104,6 +112,6 @@ TEST_CASE(vp8_frames_follow_from_a_keyframe_and_keyframes_come_when_asked_for)
     }
     EXPECT_EQ(keyframes, (Vector<bool> { true, false, false, true, false, false }));
 
-    auto larger_picture = MUST(Media::I420Picture::create(128, 72));
-    EXPECT(encoder->encode(*larger_picture, AK::Duration::from_seconds(1), false).is_error());
+    auto larger_picture = i420_picture_of(128, 72, { 255, 0, 0 });
+    EXPECT(encoder->load_picture(larger_picture.metadata, larger_picture.buffer.bytes()).is_error());
 }

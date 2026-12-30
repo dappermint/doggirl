@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -266,6 +267,22 @@ TEST_CASE(runtime_policy_refuses_other_processes_and_resource_limit_changes)
         VERIFY(syscall(__NR_tgkill, getpid(), syscall(__NR_gettid), 0) == 0);
     };
     auto status = run_with_policy([](auto&) { }, body);
+    EXPECT(WIFEXITED(status));
+    if (WIFEXITED(status))
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST_CASE(executable_mappings_are_refused_without_killing_the_process)
+{
+    auto body = [] {
+        auto* executable = mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        VERIFY(executable == MAP_FAILED);
+        VERIFY(errno == EPERM);
+        auto* data = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        VERIFY(data != MAP_FAILED);
+        VERIFY(munmap(data, 4096) == 0);
+    };
+    auto status = run_with_policy([](auto& policy) { policy.refuse_executable_mappings(); }, body);
     EXPECT(WIFEXITED(status));
     if (WIFEXITED(status))
         EXPECT_EQ(WEXITSTATUS(status), 0);
@@ -657,6 +674,28 @@ TEST_CASE(gpu_policy_refuses_device_node_creation_without_crashing)
     VERIFY(rmdir(directory) == 0);
 }
 
+TEST_CASE(gpu_policy_allows_residency_queries)
+{
+    auto status = run_with_policy(
+        [](auto& policy) { policy.allow_gpu_device_operations(); },
+        [] {
+            auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            auto* page = mmap(nullptr, page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            VERIFY(page != MAP_FAILED);
+            unsigned char residency = 0;
+            VERIFY(mincore(page, page_size, &residency) == 0);
+
+            // ENOMEM is how a caller tells that the pointer it's checking isn't mapped.
+            VERIFY(munmap(page, page_size) == 0);
+            VERIFY(mincore(page, page_size, &residency) == -1);
+            VERIFY(errno == ENOMEM);
+        });
+
+    EXPECT(WIFEXITED(status));
+    if (WIFEXITED(status))
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 TEST_CASE(common_runtime_refuses_memory_locking_without_crashing)
 {
     auto status = run_with_policy(
@@ -687,6 +726,34 @@ TEST_CASE(common_runtime_refuses_memory_locking_without_crashing)
             VERIFY(errno == EPERM);
 #endif
             VERIFY(munmap(pool, size) == 0);
+        });
+
+    EXPECT(WIFEXITED(status));
+    if (WIFEXITED(status))
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST_CASE(common_runtime_refuses_system_v_ipc_without_crashing)
+{
+    auto status = run_with_policy(
+        [](auto&) { },
+        [] {
+#ifdef __NR_shmget
+            VERIFY(syscall(__NR_shmget, IPC_PRIVATE, 1, IPC_CREAT | 0600) == -1);
+            VERIFY(errno == EPERM);
+#endif
+#ifdef __NR_shmdt
+            VERIFY(syscall(__NR_shmdt, nullptr) == -1);
+            VERIFY(errno == EPERM);
+#endif
+#ifdef __NR_semget
+            VERIFY(syscall(__NR_semget, IPC_PRIVATE, 1, IPC_CREAT | 0600) == -1);
+            VERIFY(errno == EPERM);
+#endif
+#ifdef __NR_msgget
+            VERIFY(syscall(__NR_msgget, IPC_PRIVATE, IPC_CREAT | 0600) == -1);
+            VERIFY(errno == EPERM);
+#endif
         });
 
     EXPECT(WIFEXITED(status));

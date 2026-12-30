@@ -13,12 +13,11 @@
 #include <AK/HashTable.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibWeb/Bindings/NavigationType.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/ApplyHistoryStep.h>
-#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/Bindings/NavigationType.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 
 namespace Web::HTML {
@@ -29,8 +28,8 @@ class WEB_API LocalTraversableNavigable final : public LocalNavigable {
     GC_DECLARE_ALLOCATOR(LocalTraversableNavigable);
 
 public:
-    static GC::Ref<LocalTraversableNavigable> create_a_new_top_level_traversable(GC::Ref<Page>, GC::Ptr<BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry = {}, Optional<CrossProcessId> document_id = {}, Optional<EnvironmentId> environment_id = {});
-    static GC::Ref<LocalTraversableNavigable> create_for_new_web_view(PageClient::NewWebViewResult&&, GC::Ptr<BrowsingContext> opener);
+    static GC::Ref<LocalTraversableNavigable> create_a_new_top_level_traversable(GC::Ref<Page>, GC::Ptr<BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry = {}, Optional<CrossProcessId> document_id = {}, Optional<EnvironmentId> environment_id = {}, SandboxingFlagSet popup_sandboxing_flags = {});
+    static GC::Ref<LocalTraversableNavigable> create_for_new_web_view(PageClient::NewWebViewResult&&, GC::Ptr<BrowsingContext> opener, SandboxingFlagSet popup_sandboxing_flags);
     static GC::Ref<LocalTraversableNavigable> create_a_fresh_top_level_traversable(GC::Ref<Page>, SessionHistoryEntryDescriptor initial_history_entry, CrossProcessId document_id, EnvironmentId environment_id);
     static GC::Ref<LocalTraversableNavigable> create_stand_in(Badge<Page>, RemoteNavigable&, SessionHistoryEntryDescriptor const& current_history_entry);
 
@@ -51,11 +50,9 @@ public:
         Yes,
     };
     void close_top_level_traversable(PromptToUnload = PromptToUnload::Yes);
-    void request_close_preflight(GC::Ref<GC::Function<void(bool)>> callback);
-    GC::Ptr<CheckUnloadingCanceledState> active_beforeunload_check(Badge<CheckUnloadingCanceledState>) const { return m_active_beforeunload_check; }
-    void set_active_beforeunload_check(Badge<CheckUnloadingCanceledState>, GC::Ptr<CheckUnloadingCanceledState> check) { m_active_beforeunload_check = check; }
     void close_top_level_traversable_from_script();
     void definitely_close_top_level_traversable(PromptToUnload = PromptToUnload::Yes);
+    void did_cancel_close();
     void run_ui_traversable_close_unload_task();
     void destroy_top_level_traversable();
 
@@ -76,10 +73,7 @@ private:
     // https://html.spec.whatwg.org/multipage/document-sequences.html#is-created-by-web-content
     bool m_is_created_by_web_content { false };
 
-    GC::Ptr<CheckUnloadingCanceledState> m_active_beforeunload_check;
-
-    // AD-HOC: A forced close may supersede a prompted close while its beforeunload check is still pending.
-    bool m_close_steps_have_been_appended { false };
+    bool m_close_without_prompting_requested { false };
 
     Utf16String m_window_handle;
 };

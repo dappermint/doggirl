@@ -14,16 +14,18 @@ use core::cell::Cell;
 use std::collections::VecDeque;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, Trace, Vm};
+use libjs_rust::api::{
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm,
+};
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{
-    Ref, realm_is_window, report_an_exception, with_temporary_execution_context_and_callbacks,
+    Ref, realm_is_window, report_an_exception_to_global_object, with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_a_task};
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::Event;
 use crate::high_resolution_time::performance::Performance;
 use crate::performance_timeline::entry_types::supported_entry_types;
 use crate::performance_timeline::performance_entry::{
@@ -38,7 +40,7 @@ pub(crate) struct PerformanceTimeline {
     realm: Gc<Realm>,
 
     // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
-    performance: Cell<Option<Ref<Performance>>>,
+    performance: RecordedCell<Option<Ref<Performance>>>,
 
     // https://w3c.github.io/performance-timeline/#performance-timeline
     // Each global object has:
@@ -89,7 +91,7 @@ impl PerformanceTimeline {
         }
         let timeline = PERFORMANCE_TIMELINE_CLASS.allocate(vm, |defer_gc| Self {
             realm,
-            performance: Cell::new(None),
+            performance: RecordedCell::new(None),
             performance_observer_task_queued: Cell::new(false),
             registered_performance_observer_objects: GcRefCell::default(),
             performance_entry_buffer_map: GcRefCell::new(
@@ -307,6 +309,29 @@ impl PerformanceTimeline {
             .retain(|registered_observer| *registered_observer != observer);
     }
 
+    /// Whether a registered performance observer observes entries of `entry_type`, as queuing an entry checks.
+    pub(crate) fn has_registered_performance_observer_for(&self, entry_type: &Utf16String) -> bool {
+        self.registered_performance_observer_objects
+            .borrow()
+            .iter()
+            .any(|registered_observer| {
+                registered_observer
+                    .options_list()
+                    .iter()
+                    .any(|options| match &options.entry_types {
+                        Some(entry_types) => entry_types.contains(entry_type),
+                        None => options.r#type.as_ref() == Some(entry_type),
+                    })
+            })
+    }
+
+    /// Whether the performance entry buffer of the relevant performance entry tuple of `entry_type` is full, as adding
+    /// an entry of that type determines first.
+    /// https://w3c.github.io/performance-timeline/#dfn-determine-if-a-performance-entry-buffer-is-full
+    pub(crate) fn determine_if_performance_entry_buffer_is_full(&self, vm: &Vm, entry_type: &Utf16String) -> bool {
+        self.with_relevant_performance_entry_tuple_mut(vm, entry_type, |tuple| tuple.is_full())
+    }
+
     pub(crate) fn has_registered_performance_observer(&self, observer: Ref<PerformanceObserver>) -> bool {
         self.registered_performance_observer_objects
             .borrow()
@@ -400,7 +425,7 @@ impl PerformanceTimeline {
                 observer_entry_list,
                 dropped_entries_count,
             ) {
-                report_an_exception(self.realm, throw.value());
+                report_an_exception_to_global_object(self.realm, throw.value());
             }
         }
     }
@@ -466,8 +491,8 @@ impl PerformanceTimeline {
 
             // 2. If can add resource timing entry returns false, then fire an event named resourcetimingbufferfull at the Performance object.
             if !self.can_add_resource_timing_entry() {
-                let full_event = CppEvent::create(self.realm, "resourcetimingbufferfull", false, false, false);
-                self.performance(vm).event_target().dispatch_event(&full_event);
+                let full_event = Event::create("resourcetimingbufferfull", false, false, false);
+                self.performance(vm).event_target().dispatch_event(full_event);
             }
 
             // 3. Run copy secondary buffer.

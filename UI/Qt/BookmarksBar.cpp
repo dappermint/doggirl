@@ -7,8 +7,8 @@
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/BrowserWindow.h>
@@ -575,13 +575,22 @@ QPixmap BookmarksBar::bookmark_button_image(QIcon const& icon, QString const& ti
     return button.grab();
 }
 
-void BookmarksBar::show_context_menu(QPoint position, Optional<BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
+void BookmarksBar::show_context_menu(QPoint position, Optional<WebView::BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
     if (!current_view())
         return;
 
     auto type = !item.has_value() ? Bookmarks::ContextMenuType::Bar : (item->is_bookmark() ? Bookmarks::ContextMenuType::Bookmark : Bookmarks::ContextMenuType::Folder);
     auto& menu = Application::bookmarks().create_context_menu(*this, type, item.has_value() ? item->id : String {}, target_folder_id.copy(), parent_folder_id.copy());
+    execute_context_menu_later(m_context_menu, menu, position);
+}
+
+void BookmarksBar::show_context_menu_for_items(QPoint position, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete)
+{
+    if (!current_view())
+        return;
+
+    auto& menu = Application::bookmarks().create_context_menu_for_items(*this, item_ids, AK::move(on_move), AK::move(on_delete));
     execute_context_menu_later(m_context_menu, menu, position);
 }
 
@@ -1070,7 +1079,7 @@ void BookmarksBar::drop_dragged_item(QPoint global_position)
         folder_menu = nullptr;
     auto folder_id = folder_menu ? ak_string_from_qstring(folder_menu->property("id").toString()) : Optional<String> {};
 
-    auto parent_folder = folder_id.has_value() ? store.find_item_by_id(*folder_id) : Optional<BookmarkItem const&> {};
+    auto parent_folder = folder_id.has_value() ? store.find_item_by_id(*folder_id) : Optional<WebView::BookmarkItem const&> {};
     auto const& siblings = parent_folder.has_value() ? parent_folder->folder().children : store.root_items();
     auto current_index = siblings.find_first_index_if([&](auto const& item) { return item.id == id; });
 
@@ -1522,7 +1531,7 @@ bool BookmarksBarContainer::shows_over_page() const
 
 bool BookmarksBarContainer::can_expand_on_hover() const
 {
-    return !m_suppressed && shows_over_page() && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
+    return !m_suppressed && shows_over_page() && m_page_stack.isVisible() && m_toolbar.isVisible()
         && !(m_tab && m_tab->is_loaded() && m_tab->location_edit().property("autocompleteOpen").toBool());
 }
 
@@ -1598,10 +1607,10 @@ void BookmarksBarContainer::update_geometry()
     auto show_bookmarks_bar = settings.appearance().show_bookmarks_bar;
     auto on_hover = show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
 
-    auto visible = !m_suppressed && !window()->isFullScreen()
+    auto visible = !m_suppressed
         && (show_bookmarks_bar == WebView::ShowBookmarksBar::Always
             || (on_hover && m_hover_expanded)
-            || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage && m_tab && m_tab->url() == settings.new_tab_page_url()));
+            || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage && m_tab && m_tab->is_new_tab_page()));
 
     auto full_height = m_bar->sizeHint().height();
     auto height = on_hover
@@ -1614,7 +1623,10 @@ void BookmarksBarContainer::update_geometry()
         setGeometry(m_page_stack.x(), m_page_stack.y(), m_page_stack.width(), height);
     m_bar->setGeometry(0, height - full_height, width(), full_height);
     set_view_overlay_height(on_hover && visible ? height : 0);
+    auto visibility_changed = visible == isHidden();
     setVisible(visible);
+    if (visibility_changed && show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage)
+        parentWidget()->layout()->activate();
 
     if (on_hover && visible) {
         raise();

@@ -1,0 +1,9 @@
+{
+    "manifest_version": 2,
+    "name": "Search the library",
+    "version": "1.0",
+    "omnibox": { "keyword": "books" },
+    "background": { "scripts": ["background.js", "late.js"] },
+    "permissions": ["activeTab", "webRequest", "webRequestBlocking"],
+    "web_accessible_resources": ["page.html", "page.js"]
+}

@@ -26,14 +26,17 @@ mod exit_unboxing;
 mod facts;
 mod frame_initialization;
 mod gvn;
+mod instruction_fusion;
 mod interrupt_check_elimination;
 mod key_strings;
 mod licm;
 mod loop_rotation;
 mod representation;
-mod simplify;
+pub(crate) mod simplify;
 pub(crate) use simplify::may_stand_for_result;
+mod switch_formation;
 mod truncation;
+mod uint32_conversions;
 pub mod verify;
 
 #[cfg(test)]
@@ -45,7 +48,7 @@ use core::fmt;
 use crate::CompileFailure;
 use crate::bytecode::FrameLayout;
 use crate::ir::Graph;
-use dominators::CachedDominators;
+use crate::ir::Op;
 use dominators::Dominators;
 
 /// One transformation of the graph.
@@ -65,6 +68,9 @@ enum Run {
     /// A pass that keeps what lasts for the whole pass in the work zone, and the data of its steps in the step zones
     /// (see `Scratch::steps`).
     Steps(fn(&mut Graph, &Zone, &mut [Zone; 2])),
+    /// These two passes tell us whether we need another round of dead code elimination.
+    DeadCodeElimination,
+    EscapeAnalysis,
 }
 
 /// How many bytes of memory each step zone keeps after a pass, so that the steps of most functions take no memory from
@@ -72,19 +78,36 @@ enum Run {
 const STEP_MEMORY_KEPT: usize = 4 << 20;
 
 /// Runs the pass `run`. It keeps its own data in `work` and `steps`, which hold none of it when this returns.
-fn run_pass(run: Run, graph: &mut Graph, work: &mut Zone, steps: &mut [Zone; 2]) -> Result<(), CompileFailure> {
+/// A pass sets `needs_dce` unless it knows the graph still has no dead code.
+fn run_pass(
+    run: Run,
+    graph: &mut Graph,
+    work: &mut Zone,
+    steps: &mut [Zone; 2],
+    needs_dce: &mut bool,
+) -> Result<(), CompileFailure> {
     fits(graph)?;
-    match run {
-        Run::Once(run) => work.scope(|work| run(graph, work)),
+    // If the last sweep folded no branches, only a change to the graph can make
+    // another sweep find dead code. Escape analysis often leaves the graph alone.
+    *needs_dce = work.scope(|work| match run {
+        Run::DeadCodeElimination => *needs_dce && dce::run(graph, work).folded_branches,
+        Run::EscapeAnalysis => escape_analysis::run(graph, work, steps) || *needs_dce,
+        Run::Once(run) => {
+            run(graph, work);
+            true
+        }
         Run::Steps(run) => {
-            work.scope(|work| run(graph, work, steps));
-            // NB: A pass that moves its data between the step zones leaves data in both. The memory of large steps
-            //     goes back to the system, so that it does not stay on top of what the stages after this one take
-            //     in the work zone.
-            for zone in steps {
-                zone.reset();
-                zone.trim(STEP_MEMORY_KEPT);
-            }
+            run(graph, work, steps);
+            true
+        }
+    });
+    if matches!(run, Run::Steps(_) | Run::EscapeAnalysis) {
+        // NB: A pass that moves its data between the step zones leaves data in both. The memory of large steps
+        //     goes back to the system, so that it does not stay on top of what the stages after this one take
+        //     in the work zone.
+        for zone in steps {
+            zone.reset();
+            zone.trim(STEP_MEMORY_KEPT);
         }
     }
     Ok(())
@@ -99,7 +122,7 @@ fn fits(graph: &Graph) -> Result<(), CompileFailure> {
     Ok(())
 }
 
-/// The early passes before simplification and representation selection.
+/// The passes before the ones that share a dominator tree.
 const EARLY_PASSES: &[Pass] = &[
     Pass {
         name: "loop rotation",
@@ -110,8 +133,82 @@ const EARLY_PASSES: &[Pass] = &[
         run: Run::Once(edit::remove_trivial_phis),
     },
     Pass {
+        name: "uint32 conversions",
+        run: Run::Once(uint32_conversions::run),
+    },
+    Pass {
         name: "truncation",
         run: Run::Once(truncation::run),
+    },
+    Pass {
+        name: "simplification",
+        run: Run::Once(simplify::run),
+    },
+    Pass {
+        name: "representation selection",
+        run: Run::Once(representation::run),
+    },
+    Pass {
+        name: "simplification",
+        run: Run::Once(simplify::run),
+    },
+    Pass {
+        name: "branch splitting",
+        run: Run::Steps(branch_splitting::run),
+    },
+    Pass {
+        name: "global value numbering",
+        run: Run::Once(gvn::run),
+    },
+    Pass {
+        name: "check elimination",
+        run: Run::Steps(check_elimination::run),
+    },
+    Pass {
+        name: "simplification",
+        run: Run::Once(simplify::run_after_check_elimination),
+    },
+];
+
+type DominatorPass = fn(&mut Graph, &Zone, &mut Dominators);
+
+/// These passes keep the control flow intact, except when LICM adds preheaders
+/// and recomputes the dominators. Keep that tree across the passes.
+const DOMINATOR_PASSES: &[(&str, DominatorPass)] = &[
+    ("global value numbering", gvn::run_with_dominators),
+    ("loop invariant code motion", licm::run),
+    ("bounds check elimination", bounds_check_elimination::run),
+    ("interrupt check elimination", interrupt_check_elimination::run),
+];
+
+const LATE_PASSES: &[Pass] = &[
+    Pass {
+        name: "exit unboxing",
+        run: Run::Once(exit_unboxing::run),
+    },
+    Pass {
+        name: "dead code elimination",
+        run: Run::DeadCodeElimination,
+    },
+    Pass {
+        name: "escape analysis",
+        run: Run::EscapeAnalysis,
+    },
+    Pass {
+        name: "dead code elimination",
+        run: Run::DeadCodeElimination,
+    },
+    Pass {
+        name: "enumerated keys",
+        run: Run::Once(enumerated_keys::run),
+    },
+    Pass {
+        name: "branch fusion",
+        run: Run::Once(branch_fusion::run),
+    },
+    Pass {
+        name: "key strings",
+        run: Run::Once(key_strings::run),
     },
 ];
 
@@ -160,167 +257,38 @@ fn run_passes(
     work.scope(|work| edit::remove_unreachable_blocks(graph, work));
     check(graph, layout, verify, work, "graph building");
     observe(graph, "graph building");
+    let mut needs_dce = true;
     for pass in EARLY_PASSES {
-        run_pass(pass.run, graph, work, steps)?;
+        run_pass(pass.run, graph, work, steps, &mut needs_dce)?;
         check(graph, layout, verify, work, pass.name);
         observe(graph, pass.name);
     }
-
-    fits(graph)?;
-    let simplify1_changed = work.scope(|work| simplify::run_checked(graph, work));
-    check(graph, layout, verify, work, "simplification");
-    observe(graph, "simplification");
-
-    fits(graph)?;
-    let repr_changed = work.scope(|work| representation::run_checked(graph, work));
-    check(graph, layout, verify, work, "representation selection");
-    observe(graph, "representation selection");
-
-    fits(graph)?;
-    if simplify1_changed || repr_changed {
-        work.scope(|work| simplify::run_checked(graph, work));
+    // Each pass can still reclaim its work zone. The tree in the step
+    // zone lasts until the last pass that can use it.
+    steps[0].scope(|step| -> Result<(), CompileFailure> {
+        let mut dominators = Dominators::new_in(step);
+        for &(name, run) in DOMINATOR_PASSES {
+            fits(graph)?;
+            work.scope(|work| run(graph, work, &mut dominators));
+            check(graph, layout, verify, work, name);
+            observe(graph, name);
+        }
+        Ok(())
+    })?;
+    steps[0].trim(STEP_MEMORY_KEPT);
+    needs_dce = true;
+    for pass in LATE_PASSES {
+        run_pass(pass.run, graph, work, steps, &mut needs_dce)?;
+        check(graph, layout, verify, work, pass.name);
+        observe(graph, pass.name);
     }
-    check(graph, layout, verify, work, "simplification");
-    observe(graph, "simplification");
-
-    // NB: Share lazily computed dominators in `steps[1]` across `branch_splitting` and the first `gvn` pass
-    //     (`branch_splitting` only uses `steps[0]`).
-    {
-        let [step0, step1] = steps;
-        step1.scope(|dom_zone| -> Result<(), CompileFailure> {
-            let mut dominators = CachedDominators::new_in(dom_zone);
-
-            fits(graph)?;
-            work.scope(|work| branch_splitting::run_with_dominators(graph, work, step0, &mut dominators));
-            step0.reset();
-            step0.trim(STEP_MEMORY_KEPT);
-            check(graph, layout, verify, work, "branch splitting");
-            observe(graph, "branch splitting");
-
-            fits(graph)?;
-            work.scope(|work| gvn::run_with_dominators(graph, work, &mut dominators));
-            check(graph, layout, verify, work, "global value numbering");
-            observe(graph, "global value numbering");
-            Ok(())
-        })?;
-        step1.trim(STEP_MEMORY_KEPT);
-    }
-
-    // Check elimination uses both step zones when facts exceed the move limit.
-    fits(graph)?;
-    let ce_changed = work.scope(|work| check_elimination::run_checked(graph, work, steps));
-    for zone in &mut *steps {
-        zone.reset();
-        zone.trim(STEP_MEMORY_KEPT);
-    }
-    check(graph, layout, verify, work, "check elimination");
-    observe(graph, "check elimination");
-
-    // NB: No remaining pass touches `steps[1]`, so keep a lazily computed `Dominators` there and reuse it across
-    //     every consecutive CFG-preserving pass through the post-refinement GVN pass.
-    {
-        let [step0, step1] = steps;
-        step1.scope(|dom_zone| -> Result<(), CompileFailure> {
-            let mut dominators = CachedDominators::new_in(dom_zone);
-
-            fits(graph)?;
-            let simplify_changed = work.scope(|work| simplify::run_after_check_elimination_checked(graph, work));
-            check(graph, layout, verify, work, "simplification");
-            observe(graph, "simplification");
-
-            fits(graph)?;
-            if ce_changed || simplify_changed {
-                work.scope(|work| gvn::run_with_dominators(graph, work, &mut dominators));
-            }
-            check(graph, layout, verify, work, "global value numbering");
-            observe(graph, "global value numbering");
-
-            fits(graph)?;
-            let licm_changed = work.scope(|work| licm::run_with_dominators(graph, work, &mut dominators));
-            check(graph, layout, verify, work, "loop invariant code motion");
-            observe(graph, "loop invariant code motion");
-
-            fits(graph)?;
-            let bce_changed =
-                work.scope(|work| bounds_check_elimination::run_with_dominators(graph, work, &mut dominators));
-            check(graph, layout, verify, work, "bounds check elimination");
-            observe(graph, "bounds check elimination");
-
-            fits(graph)?;
-            work.scope(|work| interrupt_check_elimination::run_with_dominators(graph, work, &mut dominators));
-            check(graph, layout, verify, work, "interrupt check elimination");
-            observe(graph, "interrupt check elimination");
-
-            fits(graph)?;
-            work.scope(|work| exit_unboxing::run(graph, work));
-            check(graph, layout, verify, work, "exit unboxing");
-            observe(graph, "exit unboxing");
-
-            fits(graph)?;
-            let dce1_changed_cfg = work.scope(|work| dce::run(graph, work).folded_branches);
-            if dce1_changed_cfg {
-                dominators.invalidate();
-            }
-            check(graph, layout, verify, work, "dead code elimination");
-            observe(graph, "dead code elimination");
-
-            fits(graph)?;
-            let ea_changed = work.scope(|work| escape_analysis::run_checked(graph, work, step0));
-            step0.reset();
-            step0.trim(STEP_MEMORY_KEPT);
-            check(graph, layout, verify, work, "escape analysis");
-            observe(graph, "escape analysis");
-
-            fits(graph)?;
-            if ea_changed || dce1_changed_cfg {
-                let dce2_changed_cfg = work.scope(|work| dce::run(graph, work).folded_branches);
-                if dce2_changed_cfg {
-                    dominators.invalidate();
-                }
-            }
-            check(graph, layout, verify, work, "dead code elimination");
-            observe(graph, "dead code elimination");
-
-            fits(graph)?;
-            work.scope(|work| enumerated_keys::run(graph, work));
-            check(graph, layout, verify, work, "enumerated keys");
-            observe(graph, "enumerated keys");
-
-            fits(graph)?;
-            let (branch_fusion_changed_cfg, branch_fusion_changed) =
-                work.scope(|work| branch_fusion::run_checked(graph, work));
-            if branch_fusion_changed_cfg {
-                dominators.invalidate();
-            }
-            check(graph, layout, verify, work, "branch fusion");
-            observe(graph, "branch fusion");
-
-            fits(graph)?;
-            work.scope(|work| key_strings::run(graph, work));
-            check(graph, layout, verify, work, "key strings");
-            observe(graph, "key strings");
-
-            // NB: Nodes that took different refinements of one value compute the
-            //     same once the refinements are gone, and nothing moves anymore.
-            let refinements_changed = work.scope(|work| edit::remove_refinements(graph, work));
-            fits(graph)?;
-            if licm_changed
-                || bce_changed
-                || ea_changed
-                || branch_fusion_changed
-                || refinements_changed
-            {
-                work.scope(|work| gvn::run_with_dominators(graph, work, &mut dominators));
-            }
-            Ok(())
-        })?;
-        step1.trim(STEP_MEMORY_KEPT);
-    }
-
+    // NB: Nodes that took different refinements of one value compute the
+    //     same once the refinements are gone, and nothing moves anymore.
+    work.scope(|work| edit::remove_refinements(graph, work));
+    run_pass(Run::Once(gvn::run), graph, work, steps, &mut needs_dce)?;
     // NB: Checks that merged took their frame states along, which may have been the last uses of what those refer to.
     // Frame initialization only moves and inserts nodes without frame states.
     // Keep the marks from the last sweep until we can discard unused frame states.
-    fits(graph)?;
     steps[0].scope(|step| {
         let sweep = dce::run(graph, step);
         check(graph, layout, verify, work, "refinement removal");
@@ -330,14 +298,30 @@ fn run_passes(
         work.scope(|work| edit::remove_unused_frame_states(graph, sweep.live_frames, work));
     });
     steps[0].trim(STEP_MEMORY_KEPT);
+    // NB: Refinements use the bounds of their index too, so they have to be gone.
+    work.scope(|work| instruction_fusion::run(graph, work));
+    check(graph, layout, verify, work, "instruction fusion");
+    work.scope(|work| switch_formation::run(graph, work));
+    check(graph, layout, verify, work, "switch formation");
     work.scope(|work| exit_unboxing::sink_return_boxings(graph, work));
+    check(graph, layout, verify, work, "return boxing");
     // NB: Only the final block order puts the cold code last; passes see
     //     every block after its predecessors (except over back edges).
-    //     On-stack replacement entries run once per entry, so they are cold
-    //     code too, which keeps the blocks they lead to from starting with
-    //     their register state.
+    //     An on-stack replacement entry should not set the register state of
+    //     a merge with a hot path. But if it is the only way into a loop,
+    //     let the header inherit its registers, including loop invariants.
     for index in 0..graph.osr_entries.len() {
         let (_, block) = graph.osr_entries[index];
+        if let Op::Jump { target } = graph.control(block).op
+            && graph.block(target).is_loop_header
+            && graph
+                .block(target)
+                .predecessors
+                .iter()
+                .all(|&pred| pred == block || pred >= target)
+        {
+            continue;
+        }
         graph.blocks[block.index()].is_cold = true;
     }
     work.scope(|work| edit::move_cold_blocks_last(graph, work));

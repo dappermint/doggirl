@@ -5,25 +5,23 @@
  */
 
 use ak::Utf16FlyString;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm::Realm;
 
 // 10.5.14 ProxyCreate ( target, handler ), https://tc39.es/ecma262/#sec-proxycreate
-fn proxy_create(vm: &Vm, target: Value, handler: Value) -> ThrowCompletionOr<Gc<ProxyObject>> {
+pub(crate) fn proxy_create(vm: &Vm, target: Value, handler: Value) -> ThrowCompletionOr<Gc<ProxyObject>> {
     let realm = vm.current_realm().expect("there is a current realm");
 
     // 1. If target is not an Object, throw a TypeError exception.
@@ -56,64 +54,24 @@ fn proxy_create(vm: &Vm, target: Value, handler: Value) -> ThrowCompletionOr<Gc<
     Ok(ProxyObject::create(vm, realm, target.as_object(), handler.as_object()))
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ProxyConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ProxyConstructor,
-    initialize: ProxyConstructor::initialize,
-    call: ProxyConstructor::call,
-    construct: ProxyConstructor::construct
-);
+define_constructor!(ProxyConstructor, Proxy, requires_new: "Proxy");
 
 impl ProxyConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ProxyConstructor> {
-        realm.create_object(vm, |_| ProxyConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Proxy.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.revocable,
-            raw_native!(ProxyConstructor::revocable),
-            2,
-            attributes,
-            None,
+            &[(&NAMES.revocable, raw_native!(ProxyConstructor::revocable), 2)],
         );
 
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 28.2.1.1 Proxy ( target, handler ), https://tc39.es/ecma262/#sec-proxy-target-handler
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&vm.names.Proxy],
-        )
+        object.define_function_length(vm, 2);
     }
 
     // 28.2.1.1 Proxy ( target, handler ), https://tc39.es/ecma262/#sec-proxy-target-handler
     fn construct(_: &NativeFunction, vm: &Vm, _new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let target = vm.argument(0);
         let handler = vm.argument(1);
 
@@ -168,12 +126,12 @@ impl ProxyConstructor {
 
         // 6. Perform ! CreateDataPropertyOrThrow(result, "proxy", p).
         result
-            .create_data_property_or_throw(vm, &vm.names.proxy, Value::from_object(proxy))
+            .create_data_property_or_throw(vm, &NAMES.proxy, Value::from_object(proxy))
             .must();
 
         // 7. Perform ! CreateDataPropertyOrThrow(result, "revoke", revoker).
         result
-            .create_data_property_or_throw(vm, &vm.names.revoke, Value::from_object(revoker))
+            .create_data_property_or_throw(vm, &NAMES.revoke, Value::from_object(revoker))
             .must();
 
         // 8. Return result.

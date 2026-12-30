@@ -12,11 +12,10 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::{RecordedCell, Trace, Vm};
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::text_track_cue::TextTrackCue;
@@ -84,12 +83,24 @@ enum WritingDirection {
 
 // https://w3c.github.io/webvtt/#vttcue
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct VTTCue {
     cue: TextTrackCue,
 
     // https://w3c.github.io/webvtt/#cue-text
     #[gc(untraced)]
     text: RefCell<Utf16String>,
+
+    // https://w3c.github.io/webvtt/#webvtt-cue-line
+    #[gc(untraced)]
+    line: Cell<LineAndPositionSetting>,
+
+    // https://w3c.github.io/webvtt/#webvtt-cue-position
+    #[gc(untraced)]
+    position: Cell<LineAndPositionSetting>,
+
+    // https://w3c.github.io/webvtt/#webvtt-cue-size
+    size: Cell<f64>,
 
     // https://w3c.github.io/webvtt/#webvtt-cue-writing-direction
     #[gc(untraced)]
@@ -98,48 +109,27 @@ pub(crate) struct VTTCue {
     // https://w3c.github.io/webvtt/#webvtt-cue-snap-to-lines-flag
     snap_to_lines: Cell<bool>,
 
-    // https://w3c.github.io/webvtt/#webvtt-cue-line
-    #[gc(untraced)]
-    line: Cell<LineAndPositionSetting>,
-
     // https://w3c.github.io/webvtt/#webvtt-cue-line-alignment
     #[gc(untraced)]
     line_alignment: Cell<LineAlignSetting>,
 
-    // https://w3c.github.io/webvtt/#webvtt-cue-position
-    #[gc(untraced)]
-    position: Cell<LineAndPositionSetting>,
-
     // https://w3c.github.io/webvtt/#webvtt-cue-position-alignment
     #[gc(untraced)]
     position_alignment: Cell<PositionAlignSetting>,
-
-    // https://w3c.github.io/webvtt/#webvtt-cue-size
-    size: Cell<f64>,
 
     // https://w3c.github.io/webvtt/#webvtt-cue-text-alignment
     #[gc(untraced)]
     text_alignment: Cell<AlignSetting>,
 
     // https://w3c.github.io/webvtt/#webvtt-cue-region
-    region: Cell<Option<Ref<VTTRegion>>>,
+    region: RecordedCell<Option<Ref<VTTRegion>>>,
 }
 
-impl Inherits<TextTrackCue> for VTTCue {
-    fn parent(&self) -> &TextTrackCue {
-        &self.cue
-    }
-}
+inherits!(VTTCue, TextTrackCue, cue);
 
 impl Wrappable for VTTCue {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.cue.cpp_parent()
-    }
-}
-
-impl GetTheParent for VTTCue {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        self.cue.get_the_parent()
     }
 }
 
@@ -167,7 +157,7 @@ impl VTTCue {
             cue: TextTrackCue::new(start_time, end_time),
 
             // 7. Let cue’s WebVTT cue region be null.
-            region: Cell::new(None),
+            region: RecordedCell::new(None),
 
             // 8. Let cue’s WebVTT cue writing direction be horizontal.
             writing_direction: Cell::new(WritingDirection::Horizontal),
@@ -283,9 +273,10 @@ impl VTTCue {
         if let LineAndPositionSetting::Double(position) = value
             && !(0.0..=100.0).contains(&position)
         {
-            return Err(Exception::index_size_error(Utf16String::from_utf8(
+            return Err(Exception::dom(
+                "IndexSizeError",
                 "Value is negative or greater than 100",
-            )));
+            ));
         }
 
         // Otherwise, the WebVTT cue position must be set to the new value; if the new value is the string "auto", then
@@ -318,9 +309,10 @@ impl VTTCue {
     pub(crate) fn set_size(&self, _: &BrandedCallContext<'_>, value: f64) -> WebIdlResult<()> {
         // On setting, if the new value is negative or greater than 100, then an IndexSizeError exception must be thrown.
         if !(0.0..=100.0).contains(&value) {
-            return Err(Exception::index_size_error(Utf16String::from_utf8(
+            return Err(Exception::dom(
+                "IndexSizeError",
                 "Value is negative or greater than 100",
-            )));
+            ));
         }
 
         // Otherwise, the WebVTT cue size must be set to the new value.

@@ -4,19 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
+use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::get_prototype_from_constructor;
 use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::number_object::NumberObject;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -24,23 +23,18 @@ use crate::runtime::realm::Realm;
 
 pub(crate) static IS_NAN_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
     raw_native!(NumberConstructor::is_nan);
+pub(crate) static IS_FINITE_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(NumberConstructor::is_finite);
+pub(crate) static IS_INTEGER_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(NumberConstructor::is_integer);
+pub(crate) static IS_SAFE_INTEGER_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(NumberConstructor::is_safe_integer);
 
 const EPSILON_VALUE: f64 = f64::EPSILON;
-const MAX_SAFE_INTEGER_VALUE: f64 = 9_007_199_254_740_991.0;
+const MAX_SAFE_INTEGER_VALUE: f64 = libjs_abi::number::MAX_SAFE_INTEGER;
 const MIN_SAFE_INTEGER_VALUE: f64 = -9_007_199_254_740_991.0;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct NumberConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    NumberConstructor,
-    initialize: NumberConstructor::initialize,
-    call: NumberConstructor::call,
-    construct: NumberConstructor::construct
-);
+define_constructor!(NumberConstructor, Number);
 
 // Most of 21.1.1.1 Number ( value ) factored into a separate function for sharing between call() and construct().
 fn get_value_from_constructor_argument(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -66,58 +60,17 @@ fn get_value_from_constructor_argument(vm: &Vm) -> ThrowCompletionOr<Value> {
 }
 
 impl NumberConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<NumberConstructor> {
-        realm.create_object(vm, |_| NumberConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Number.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 21.1.2.15 Number.prototype, https://tc39.es/ecma262/#sec-number.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().number_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().number_prototype(vm));
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isFinite,
-            raw_native!(NumberConstructor::is_finite),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isInteger,
-            raw_native!(NumberConstructor::is_integer),
-            1,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.isFinite, IS_FINITE_FUNCTION, 1, attr, None);
+        object.define_native_function(vm, realm, &names.isInteger, IS_INTEGER_FUNCTION, 1, attr, None);
         object.define_native_function(vm, realm, &names.isNaN, IS_NAN_FUNCTION, 1, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isSafeInteger,
-            raw_native!(NumberConstructor::is_safe_integer),
-            1,
-            attr,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.isSafeInteger, IS_SAFE_INTEGER_FUNCTION, 1, attr, None);
         object.define_direct_property(
             vm,
             &names.parseInt,
@@ -143,12 +96,7 @@ impl NumberConstructor {
         constant(&names.POSITIVE_INFINITY, f64::INFINITY);
         constant(&names.NaN, f64::NAN);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 21.1.1.1 Number ( value ), https://tc39.es/ecma262/#sec-number-constructor-number-value

@@ -14,6 +14,10 @@ set(SOURCES
     main.cpp
 )
 
+if (NOT WIN32)
+    list(APPEND SOURCES StderrCapture.cpp)
+endif()
+
 add_executable(test-web ${SOURCES})
 target_compile_definitions(test-web PRIVATE HAS_PDFJS=$<BOOL:${PDFJS_FOUND}>)
 target_compile_definitions(test-web PRIVATE LADYBIRD_PYTHON_EXECUTABLE="${LADYBIRD_TEST_PYTHON}")
@@ -34,10 +38,21 @@ if (BUILD_TESTING)
         PYTHON_EXECUTABLE "${LADYBIRD_TEST_PYTHON}" ARGS $<TARGET_FILE:test-web> TIMEOUT 240)
     ladybird_python_test(test-pointer-input-reset.py
         PYTHON_EXECUTABLE "${LADYBIRD_TEST_PYTHON}" ARGS $<TARGET_FILE:test-web> TIMEOUT 240)
+    if (NOT WIN32)
+        ladybird_python_test(test-long-log-message.py
+            PYTHON_EXECUTABLE "${LADYBIRD_TEST_PYTHON}" ARGS $<TARGET_FILE:test-web>)
+    endif()
 
     add_test(
         NAME LibWeb
         COMMAND $<TARGET_FILE:test-web> --per-test-timeout 120 -v -v
+    )
+
+    add_test(
+        NAME LibWebExtensions
+        COMMAND $<TARGET_FILE:test-web> --per-test-timeout 120
+            --run-extension-tests -f "Text/input/WebExtensions/*"
+            --results-dir test-dumps/extension-results
     )
 
     add_test(
@@ -53,11 +68,11 @@ if (BUILD_TESTING)
             --results-dir test-dumps/select-picker-reset-results
     )
 
-    set_tests_properties(LibWeb LibWebUIProcessSessionHistory LibWebSelectPickerReset PROPERTIES
+    set_tests_properties(LibWeb LibWebExtensions LibWebUIProcessSessionHistory LibWebSelectPickerReset PROPERTIES
         ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR}
         RUN_SERIAL TRUE)
     # CTest refuses to run tests with a timeout signal on Windows.
     if (NOT WIN32)
-        set_tests_properties(LibWeb LibWebUIProcessSessionHistory PROPERTIES TIMEOUT_SIGNAL_NAME SIGTERM)
+        set_tests_properties(LibWeb LibWebExtensions LibWebUIProcessSessionHistory PROPERTIES TIMEOUT_SIGNAL_NAME SIGTERM)
     endif()
 endif()

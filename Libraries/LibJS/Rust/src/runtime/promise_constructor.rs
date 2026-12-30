@@ -6,44 +6,47 @@
 
 use core::cell::Cell;
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::gc::heap_function::create_heap_function;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     call, call_function_object, ordinary_create_from_constructor_of, species_constructor,
 };
 use crate::runtime::aggregate_error::AggregateError;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator::{IteratorHint, IteratorRecord, get_iterator, iterator_close, iterator_step_value};
 use crate::runtime::job_callback::JobCallback;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::promise::{Promise, PromiseState, promise_resolve};
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability, try_or_reject};
+use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::promise_prototype::PromisePrototype;
 use crate::runtime::promise_resolving_element_functions::{
     PromiseAllResolveElementFunction, PromiseAllSettledRejectElementFunction, PromiseAllSettledResolveElementFunction,
     PromiseAnyRejectElementFunction, PromiseValueList, RemainingElements,
 };
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::PropertyDescriptor;
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::regexp_constructor::is_raw_native_function_running;
+use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
+
+/// Promise.resolve, which JIT code calls through a runtime helper.
+pub(crate) static RESOLVE_FUNCTION: RawNativeFunctionPointer = raw_native!(PromiseConstructor::resolve);
 
 // 27.2.4.1.1 GetPromiseResolve ( promiseConstructor ), https://tc39.es/ecma262/#sec-getpromiseresolve
 fn get_promise_resolve(vm: &Vm, constructor: Value) -> ThrowCompletionOr<Value> {
     assert!(constructor.is_constructor());
 
     // 1. Let promiseResolve be ? Get(promiseConstructor, "resolve").
-    let promise_resolve = constructor.get(vm, &vm.names.resolve)?;
+    let promise_resolve = constructor.get(vm, &NAMES.resolve)?;
 
     // 2. If IsCallable(promiseResolve) is false, throw a TypeError exception.
     if !promise_resolve.is_function() {
@@ -52,6 +55,27 @@ fn get_promise_resolve(vm: &Vm, constructor: Value) -> ThrowCompletionOr<Value> 
 
     // 3. Return promiseResolve.
     Ok(promise_resolve)
+}
+
+fn call_promise_resolve(
+    vm: &Vm,
+    promise_resolve_function: Value,
+    constructor: Value,
+    next: Value,
+) -> ThrowCompletionOr<Value> {
+    // OPTIMIZATION: %Promise.resolve% only performs PromiseResolve, which needs no call.
+    let function = promise_resolve_function.as_function();
+    if function.realm() == vm.current_realm() && is_raw_native_function_running(vm, function, RESOLVE_FUNCTION) {
+        return Ok(Value::from_object(promise_resolve(vm, constructor.as_object(), next)?));
+    }
+    call(vm, promise_resolve_function, constructor, &[next])
+}
+
+fn get_then(vm: &Vm, promise_value: Value) -> ThrowCompletionOr<Value> {
+    if promise_value.is_object() {
+        return special_property_cache::get(vm, &promise_value.as_object(), SpecialPropertyKey::Then);
+    }
+    promise_value.get(vm, &NAMES.then)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +100,7 @@ fn invoke_then(
     on_rejected: Value,
     result_visibility: ResultVisibility,
 ) -> ThrowCompletionOr<Value> {
-    let then = promise_value.get(vm, &vm.names.then)?;
+    let then = get_then(vm, promise_value)?;
 
     // OPTIMIZATION: Promise combinators do not use the result of invoking the intrinsic Promise.prototype.then. If its
     //               species is also the intrinsic Promise, omit the otherwise unused promise and resolving functions.
@@ -160,7 +184,7 @@ fn invoke_promise_all_then(
         )));
     }
 
-    let then = promise_value.get(vm, &vm.names.then)?;
+    let then = get_then(vm, promise_value)?;
 
     let create_on_fulfilled = || {
         Value::from_object(PromiseAllResolveElementFunction::create(
@@ -206,7 +230,7 @@ fn invoke_promise_all_then(
                         )
                     },
                 );
-                vm.host_enqueue_promise_job()(vm, job, Some(realm));
+                vm.host_enqueue_promise_job()(vm, PromiseJob::Function(job), Some(realm));
                 promise.set_is_handled();
                 return Ok(Value::UNDEFINED);
             }
@@ -219,7 +243,7 @@ fn invoke_promise_all_then(
                 let job = create_heap_function(vm, (reject, reason), |vm, &(reject, reason)| {
                     call_function_object(vm, reject, Value::UNDEFINED, &[reason])
                 });
-                vm.host_enqueue_promise_job()(vm, job, Some(realm));
+                vm.host_enqueue_promise_job()(vm, PromiseJob::Function(job), Some(realm));
                 return Ok(Value::UNDEFINED);
             }
 
@@ -296,7 +320,7 @@ fn perform_promise_common(
         values.append(vm, Value::UNDEFINED);
 
         // d. Let nextPromise be ? Call(promiseResolve, constructor, « next »).
-        let next_promise = call(vm, promise_resolve, constructor, &[next])?;
+        let next_promise = call_promise_resolve(vm, promise_resolve, constructor, next)?;
 
         // e-l. are handled in `invoke_element_function`
 
@@ -309,6 +333,28 @@ fn perform_promise_common(
         // o. Set index to index + 1.
         index += 1;
     }
+}
+
+/// The end of PerformPromiseAll and PerformPromiseAllSettled, once every element has a value.
+fn resolve_with_values(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    result_capability: Gc<PromiseCapability>,
+    values: Gc<PromiseValueList>,
+) -> ThrowCompletionOr<Value> {
+    // 1. Let valuesArray be CreateArrayFromList(values).
+    let values_array = values.create_array(vm, realm);
+
+    // 2. Perform ? Call(resultCapability.[[Resolve]], undefined, « valuesArray »).
+    call_function_object(
+        vm,
+        result_capability.resolve(),
+        Value::UNDEFINED,
+        &[Value::from_object(values_array)],
+    )?;
+
+    // iv. Return resultCapability.[[Promise]].
+    Ok(Value::from_object(result_capability.promise()))
 }
 
 // 27.2.4.1.2 PerformPromiseAll ( iteratorRecord, constructor, resultCapability, promiseResolve ), https://tc39.es/ecma262/#sec-performpromiseall
@@ -329,21 +375,7 @@ fn perform_promise_all(
         constructor,
         result_capability,
         promise_resolve,
-        |values| {
-            // 1. Let valuesArray be CreateArrayFromList(values).
-            let values_array = values.create_array(vm, realm);
-
-            // 2. Perform ? Call(resultCapability.[[Resolve]], undefined, « valuesArray »).
-            call_function_object(
-                vm,
-                result_capability.resolve(),
-                Value::UNDEFINED,
-                &[Value::from_object(values_array)],
-            )?;
-
-            // iv. Return resultCapability.[[Promise]].
-            Ok(Value::from_object(result_capability.promise()))
-        },
+        |values| resolve_with_values(vm, realm, result_capability, values),
         |values, remaining_elements_count, next_promise, index| {
             invoke_promise_all_then(
                 vm,
@@ -377,18 +409,7 @@ fn perform_promise_all_settled(
         constructor,
         result_capability,
         promise_resolve,
-        |values| {
-            let values_array = values.create_array(vm, realm);
-
-            call_function_object(
-                vm,
-                result_capability.resolve(),
-                Value::UNDEFINED,
-                &[Value::from_object(values_array)],
-            )?;
-
-            Ok(Value::from_object(result_capability.promise()))
-        },
+        |values| resolve_with_values(vm, realm, result_capability, values),
         |values, remaining_elements_count, next_promise, index| {
             // j. Let stepsFulfilled be the algorithm steps defined in Promise.allSettled Resolve Element Functions.
             // k. Let lengthFulfilled be the number of non-optional parameters of the function definition in Promise.allSettled Resolve Element Functions.
@@ -469,7 +490,7 @@ fn perform_promise_any(
                 ..Default::default()
             };
             error
-                .define_property_or_throw(vm, &vm.names.errors, &mut descriptor)
+                .define_property_or_throw(vm, &NAMES.errors, &mut descriptor)
                 .must();
 
             // 3. Return ThrowCompletion(error).
@@ -518,28 +539,28 @@ fn perform_promise_race(
     let realm = vm.current_realm().expect("there is a current realm");
     let result_visibility = result_visibility_of(vm, realm, constructor);
 
-    perform_promise_common(
-        vm,
-        iterator_record,
-        constructor,
-        result_capability,
-        promise_resolve,
-        |_| {
-            // ii. Return resultCapability.[[Promise]].
-            Ok(Value::from_object(result_capability.promise()))
-        },
-        |_, _, next_promise, _| {
-            // i. Perform ? Invoke(nextPromise, "then", « resultCapability.[[Resolve]], resultCapability.[[Reject]] »).
-            invoke_then(
-                vm,
-                realm,
-                next_promise,
-                Value::from_object(result_capability.resolve()),
-                Value::from_object(result_capability.reject()),
-                result_visibility,
-            )
-        },
-    )
+    // 1. Repeat,
+    loop {
+        // a. Let next be ? IteratorStepValue(iteratorRecord).
+        // b. If next is DONE, then
+        let Some(next) = iterator_step_value(vm, &iterator_record)? else {
+            // i. Return resultCapability.[[Promise]].
+            return Ok(Value::from_object(result_capability.promise()));
+        };
+
+        // c. Let nextPromise be ? Call(promiseResolve, ctor, « next »).
+        let next_promise = call_promise_resolve(vm, promise_resolve, constructor, next)?;
+
+        // d. Perform ? Invoke(nextPromise, "then", « resultCapability.[[Resolve]], resultCapability.[[Reject]] »).
+        invoke_then(
+            vm,
+            realm,
+            next_promise,
+            Value::from_object(result_capability.resolve()),
+            Value::from_object(result_capability.reject()),
+            result_visibility,
+        )?;
+    }
 }
 
 /// The perform_promise_* function a combinator runs on the iterator of its argument.
@@ -585,142 +606,40 @@ fn promise_combinator(vm: &Vm, perform: PerformPromiseCombinator) -> ThrowComple
     result
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct PromiseConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    PromiseConstructor,
-    initialize: PromiseConstructor::initialize,
-    call: PromiseConstructor::call,
-    construct: PromiseConstructor::construct
-);
+define_constructor!(PromiseConstructor, Promise, requires_new: "Promise");
 
 impl PromiseConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PromiseConstructor> {
-        realm.create_object(vm, |_| PromiseConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Promise.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 27.2.4.4 Promise.prototype, https://tc39.es/ecma262/#sec-promise.prototype
-        object.define_direct_property(
+        object.define_constructor_prototype(vm, realm.intrinsics().promise_prototype(vm));
+
+        object.define_native_functions(
             vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().promise_prototype(vm)),
-            PropertyAttributes::new(0),
+            realm,
+            &[
+                (&names.all, raw_native!(PromiseConstructor::all), 1),
+                (&names.allSettled, raw_native!(PromiseConstructor::all_settled), 1),
+                (&names.any, raw_native!(PromiseConstructor::any), 1),
+                (&names.race, raw_native!(PromiseConstructor::race), 1),
+                (&names.reject, raw_native!(PromiseConstructor::reject), 1),
+                (&names.resolve, RESOLVE_FUNCTION, 1),
+                (&names.try_, raw_native!(PromiseConstructor::try_), 1),
+                (&names.withResolvers, raw_native!(PromiseConstructor::with_resolvers), 0),
+            ],
         );
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.all,
-            raw_native!(PromiseConstructor::all),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.allSettled,
-            raw_native!(PromiseConstructor::all_settled),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.any,
-            raw_native!(PromiseConstructor::any),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.race,
-            raw_native!(PromiseConstructor::race),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.reject,
-            raw_native!(PromiseConstructor::reject),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.resolve,
-            raw_native!(PromiseConstructor::resolve),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.try_,
-            raw_native!(PromiseConstructor::try_),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.withResolvers,
-            raw_native!(PromiseConstructor::with_resolvers),
-            0,
-            attr,
-            None,
-        );
+        object.define_species_getter(vm, realm);
 
-        object.define_native_accessor(
-            vm,
-            realm,
-            &PropertyKey::from(vm.well_known_symbols().species),
-            raw_native!(PromiseConstructor::symbol_species_getter),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 27.2.3.1 Promise ( executor ), https://tc39.es/ecma262/#sec-promise-executor
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
+    fn construct(function: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
         // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(ErrorKind::TypeError, ErrorType::ConstructorWithoutNew, &[&"Promise"])
-    }
+        // NB: The call() of define_constructor! does this.
 
-    // 27.2.3.1 Promise ( executor ), https://tc39.es/ecma262/#sec-promise-executor
-    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
         let realm = vm.current_realm().expect("there is a current realm");
 
         let executor = vm.argument(0);
@@ -735,13 +654,19 @@ impl PromiseConstructor {
         // 5. Set promise.[[PromiseFulfillReactions]] to a new empty List.
         // 6. Set promise.[[PromiseRejectReactions]] to a new empty List.
         // 7. Set promise.[[PromiseIsHandled]] to false.
-        let promise = ordinary_create_from_constructor_of(
-            vm,
-            realm,
-            new_target,
-            |intrinsics, vm| intrinsics.promise_prototype(vm),
-            |defer_gc, prototype| Promise::new(defer_gc, vm, realm, prototype),
-        )?;
+        // OPTIMIZATION: The intrinsic Promise constructor's "prototype" is a non-writable, non-configurable data
+        //               property, so its promises get the premade shape of promises with %Promise.prototype%.
+        let promise = if new_target == function.as_function_object_gc() {
+            Promise::create(vm, realm)
+        } else {
+            ordinary_create_from_constructor_of(
+                vm,
+                realm,
+                new_target,
+                |intrinsics, vm| intrinsics.promise_prototype(vm),
+                |defer_gc, prototype| Promise::new(defer_gc, vm, realm, prototype),
+            )?
+        };
 
         // 8. Let resolvingFunctions be CreateResolvingFunctions(promise).
         let resolving_functions = promise.create_resolving_functions(vm);
@@ -874,27 +799,20 @@ impl PromiseConstructor {
 
         // 4. Perform ! CreateDataPropertyOrThrow(obj, "promise", promiseCapability.[[Promise]]).
         object
-            .create_data_property_or_throw(vm, &vm.names.promise, Value::from_object(promise_capability.promise()))
+            .create_data_property_or_throw(vm, &NAMES.promise, Value::from_object(promise_capability.promise()))
             .must();
 
         // 5. Perform ! CreateDataPropertyOrThrow(obj, "resolve", promiseCapability.[[Resolve]]).
         object
-            .create_data_property_or_throw(vm, &vm.names.resolve, Value::from_object(promise_capability.resolve()))
+            .create_data_property_or_throw(vm, &NAMES.resolve, Value::from_object(promise_capability.resolve()))
             .must();
 
         // 6. Perform ! CreateDataPropertyOrThrow(obj, "reject", promiseCapability.[[Reject]]).
         object
-            .create_data_property_or_throw(vm, &vm.names.reject, Value::from_object(promise_capability.reject()))
+            .create_data_property_or_throw(vm, &NAMES.reject, Value::from_object(promise_capability.reject()))
             .must();
 
         // 7. Return obj.
         Ok(Value::from_object(object))
-    }
-
-    // 27.2.4.10 get Promise [ @@species ], https://tc39.es/ecma262/#sec-get-promise-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
     }
 }

@@ -5,52 +5,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::ffi::c_void;
-use std::ptr::NonNull;
-
-use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::rendering::render_nodes::create_channel_merger_render_node;
+use libweb_webaudio::rendering::render_nodes::create_channel_merger_render_node;
 
 use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#ChannelMergerNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ChannelMergerNode {
     node: AudioNode,
     number_of_inputs: u32,
 }
 
-impl Inherits<AudioNode> for ChannelMergerNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for ChannelMergerNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for ChannelMergerNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(ChannelMergerNode, AudioNode);
 
 pub(crate) struct ChannelMergerOptions {
     pub parent: AudioNodeOptions,
@@ -63,10 +37,7 @@ impl ChannelMergerNode {
         // An IndexSizeError exception MUST be thrown if numberOfInputs is less than 1 or is greater
         // than the number of supported channels.
         if options.number_of_inputs < 1 || options.number_of_inputs > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-            return Err(Exception::Dom(
-                "IndexSizeError",
-                Utf16String::from_ascii(b"Invalid number of inputs"),
-            ));
+            return Err(Exception::dom("IndexSizeError", "Invalid number of inputs"));
         }
         Ok(())
     }
@@ -97,7 +68,7 @@ impl ChannelMergerNode {
         let default_options = AudioNodeDefaultOptions {
             channel_count: 1,
             channel_count_mode: ChannelCountMode::Explicit,
-            channel_interpretation: ChannelInterpretation::Speakers,
+            ..Default::default()
         };
 
         // FIXME: Set tail-time to no
@@ -128,10 +99,7 @@ impl ChannelMergerNode {
         // The channel count cannot be changed, and an InvalidStateError exception MUST be thrown for
         // any attempt to change the value.
         if channel_count != 1 {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Channel count cannot be changed"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Channel count cannot be changed"));
         }
 
         self.node.set_channel_count_impl(channel_count)
@@ -145,9 +113,9 @@ impl ChannelMergerNode {
         // The channel count mode cannot be changed from "explicit" and an InvalidStateError exception
         // MUST be thrown for any attempt to change the value.
         if channel_count_mode != ChannelCountMode::Explicit {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Channel count mode cannot be changed"),
+                "Channel count mode cannot be changed",
             ));
         }
 

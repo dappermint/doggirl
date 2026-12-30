@@ -103,38 +103,51 @@ impl CompilePool {
         self.enqueue(UNOWNED, task);
     }
 
+    /// Runs a task that nothing depends on like [`Self::run_unowned()`], or drops it if the process cannot start a thread
+    /// for it.
+    pub fn run_unowned_if_possible(self: &Arc<Self>, task: Task) {
+        let _ = self.try_enqueue(UNOWNED, task);
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn enqueue(self: &Arc<Self>, client: u64, task: Task) {
+        self.try_enqueue(client, task).expect("starting a compile thread");
+    }
+
+    /// Drops the task if the pool has no thread and cannot start one.
+    fn try_enqueue(self: &Arc<Self>, client: u64, task: Task) -> std::io::Result<()> {
         let mut state = self.lock_state();
+        if state.queued_task_count >= state.idle_thread_count
+            && state.thread_count < self.max_thread_count
+            && let Err(error) = self.start_thread(&mut state)
+            // NB: The pool needs one thread. If the process cannot start more, the tasks run on those it started.
+            && state.thread_count == 0
+        {
+            return Err(error);
+        }
         state.enqueue(client, task);
-        // Only signal one sleeping worker from the caller thread per burst; waking workers cascade signals off-thread
-        // in `next_task()` when additional queued tasks and idle workers remain.
+        // Signal one sleeping worker per burst. Waking workers cascade signals in next_task().
         let should_notify = state.waking_thread_count == 0 && state.idle_thread_count > 0;
         if should_notify {
             state.waking_thread_count += 1;
-        }
-        if state.queued_task_count > state.idle_thread_count && state.thread_count < self.max_thread_count {
-            self.start_thread(&mut state);
         }
         drop(state);
         if should_notify {
             self.task_available.notify_one();
         }
+        Ok(())
     }
 
-    fn start_thread(self: &Arc<Self>, state: &mut State) {
+    fn start_thread(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
         let pool = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(self.thread_name.to_string())
-            .spawn(move || pool.run_thread());
-        match spawned {
-            Ok(_) => state.thread_count += 1,
-            // NB: The pool needs one thread. If the process cannot start more, the tasks run on those it started.
-            Err(error) => assert!(state.thread_count > 0, "starting a compile thread: {error}"),
-        }
+            .spawn(move || pool.run_thread())?;
+        state.thread_count += 1;
+        Ok(())
     }
 
     fn run_thread(&self) {

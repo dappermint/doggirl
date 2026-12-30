@@ -4,13 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -21,9 +19,7 @@ use crate::runtime::intl::date_time_format::{
 use crate::runtime::intl::date_time_format_function::DateTimeFormatFunction;
 use crate::runtime::intl::intl::Intl;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
@@ -31,17 +27,8 @@ use crate::runtime::temporal::now::system_utc_epoch_milliseconds;
 use crate::runtime::value::ordinary_has_instance;
 use crate::unicode::date_time_format::{self as unicode, CalendarPatternFieldValue, HourCycle};
 
-/// 11.3 Properties of the Intl.DateTimeFormat Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-datetimeformat-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct DateTimeFormatPrototype {
-    base: Object,
-}
-
-define_object_class!(DateTimeFormatPrototype, extends: [Object], methods: {
-    initialize: DateTimeFormatPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 11.3 Properties of the Intl.DateTimeFormat Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-datetimeformat-prototype-object
+define_prototype!(DateTimeFormatPrototype);
 
 fn typed_this_date_time_format(vm: &Vm) -> ThrowCompletionOr<Gc<DateTimeFormat>> {
     typed_this_object::<DateTimeFormat>(vm, "Intl.DateTimeFormat")
@@ -84,81 +71,50 @@ fn unwrapped_this_date_time_format(vm: &Vm) -> ThrowCompletionOr<Gc<DateTimeForm
 }
 
 impl DateTimeFormatPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DateTimeFormatPrototype> {
-        realm.create_prototype_object(vm, |_| DateTimeFormatPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 11.3.7 Intl.DateTimeFormat.prototype [ %Symbol.toStringTag% ], https://tc39.es/ecma402/#sec-intl.datetimeformat.prototype-%symbol.tostringtag%
-        object.define_direct_property(
+        object.define_to_string_tag(vm, "Intl.DateTimeFormat");
+
+        object.define_native_getters(
             vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Intl.DateTimeFormat")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
+            realm,
+            &[(&names.format, raw_native!(DateTimeFormatPrototype::format))],
         );
 
-        object.define_native_accessor(
+        object.define_native_functions(
             vm,
             realm,
-            &names.format,
-            raw_native!(DateTimeFormatPrototype::format),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.resolvedOptions,
-            raw_native!(DateTimeFormatPrototype::resolved_options),
-            0,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.formatRange,
-            raw_native!(DateTimeFormatPrototype::format_range),
-            2,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.formatRangeToParts,
-            raw_native!(DateTimeFormatPrototype::format_range_to_parts),
-            2,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.formatToParts,
-            raw_native!(DateTimeFormatPrototype::format_to_parts),
-            1,
-            attr,
-            None,
+            &[
+                (
+                    &names.resolvedOptions,
+                    raw_native!(DateTimeFormatPrototype::resolved_options),
+                    0,
+                ),
+                (
+                    &names.formatRange,
+                    raw_native!(DateTimeFormatPrototype::format_range),
+                    2,
+                ),
+                (
+                    &names.formatRangeToParts,
+                    raw_native!(DateTimeFormatPrototype::format_range_to_parts),
+                    2,
+                ),
+                (
+                    &names.formatToParts,
+                    raw_native!(DateTimeFormatPrototype::format_to_parts),
+                    1,
+                ),
+            ],
         );
     }
 
     // 11.3.2 Intl.DateTimeFormat.prototype.resolvedOptions ( ), https://tc39.es/ecma402/#sec-intl.datetimeformat.prototype.resolvedoptions
     fn resolved_options(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = vm.current_realm().expect("a built-in function runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 1. Let dtf be the this value.
         // 2. If the implementation supports the normative optional constructor mode of 4.3 Note 1, then
@@ -172,7 +128,7 @@ impl DateTimeFormatPrototype {
         let create_data_property = |property: &PropertyKey, value: Value| {
             options.create_data_property_or_throw(vm, property, value).must();
         };
-        let string = |string: &'static str| Value::from_string(PrimitiveString::create_from_utf8(vm, string));
+        let string = |string: &'static str| Value::from_utf8(vm, string);
 
         // 5. For each row of Table 15, except the header row, in table order, do
         //    a. Let p be the Property value of the current row.
@@ -193,21 +149,18 @@ impl DateTimeFormatPrototype {
         //                a. Assert: conversion is number.
         //                b. Set v to 𝔽(v).
         //        ii. Perform ! CreateDataPropertyOrThrow(options, p, v).
-        create_data_property(
-            &names.locale,
-            Value::from_string(PrimitiveString::create(vm, date_time_format.locale())),
-        );
+        create_data_property(&names.locale, Value::from_utf16_string(vm, date_time_format.locale()));
         create_data_property(
             &names.calendar,
-            Value::from_string(PrimitiveString::create(vm, date_time_format.calendar())),
+            Value::from_utf16_string(vm, date_time_format.calendar()),
         );
         create_data_property(
             &names.numberingSystem,
-            Value::from_string(PrimitiveString::create(vm, date_time_format.numbering_system())),
+            Value::from_utf16_string(vm, date_time_format.numbering_system()),
         );
         create_data_property(
             &names.timeZone,
-            Value::from_string(PrimitiveString::create(vm, date_time_format.time_zone())),
+            Value::from_utf16_string(vm, date_time_format.time_zone()),
         );
 
         let format = date_time_format.date_time_format();
@@ -222,7 +175,7 @@ impl DateTimeFormatPrototype {
         }
 
         if !date_time_format.has_date_style() && !date_time_format.has_time_style() {
-            for_each_calendar_field(vm, |row| {
+            for_each_calendar_field(|row| {
                 match format.field(row.field) {
                     None => {}
                     Some(CalendarPatternFieldValue::FractionalSecondDigits(digits)) => {
@@ -303,7 +256,7 @@ impl DateTimeFormatPrototype {
 
         // 6. Return ? FormatDateTimeRange(dtf, x, y).
         let formatted = format_date_time_range(vm, &date_time_format, &start_date, &end_date)?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 11.3.5 Intl.DateTimeFormat.prototype.formatRangeToParts ( startDate, endDate ), https://tc39.es/ecma402/#sec-Intl.DateTimeFormat.prototype.formatRangeToParts

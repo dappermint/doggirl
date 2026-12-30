@@ -74,8 +74,6 @@ pub struct Program {
     pub repeat_checks: Vec<RepeatCheck>,
     /// The data of `StringPropertyMatch` instructions.
     pub string_properties: Vec<StringProperty>,
-    /// The registers that `ProgressCheck` instructions clear, as lists packed as [len, reg0, reg1, ..., len, ...].
-    pub register_lists: Vec<u32>,
     /// The data of `GreedyLoop` and `LazyLoop` instructions.
     pub loops: Vec<SimpleLoop>,
     /// The data of `LiteralAlternatives` instructions.
@@ -131,8 +129,8 @@ pub enum Instruction {
     /// Save current input position to register `reg`.
     Save(u32),
 
-    /// Clear register `reg` to -1 (no match).
-    ClearRegister(u32),
+    /// Clear `count` registers from register `first` on to -1 (no match).
+    ClearRegisters { first: u32, count: u32 },
 
     /// Assert start of input (or line if multiline).
     AssertStart { multiline: bool },
@@ -162,8 +160,8 @@ pub enum Instruction {
     /// Sets the register to 0.
     RepeatStart { counter_reg: u32 },
 
-    /// Check repetition: if counter < max, increment and jump to `body`.
-    /// Otherwise fall through. Used with Split for greedy/lazy.
+    /// End a repetition: count it, then jump to `body` for another one if there are fewer than min, fall through if
+    /// there are max, and try both otherwise. Fails if the repetition was empty and there were min without it.
     /// The bounds of the check are `Program::repeat_checks[check]`.
     RepeatCheck { check: u32, body: u32 },
 
@@ -198,9 +196,8 @@ pub enum Instruction {
 
     /// Progress check: save position at `reg`, fail if no progress since last visit.
     /// Used to prevent infinite loops in zero-width quantifier bodies.
-    /// The registers of the list at `Program::register_lists[clear_captures]` are cleared to -1 before
-    /// backtracking on zero-width, per ECMA-262 RepeatMatcher step 2.b.
-    ProgressCheck { reg: u32, clear_captures: u32 },
+    /// Backtracking takes back the captures of an empty repetition, per ECMA-262 RepeatMatcher step 2.b.
+    ProgressCheck(u32),
 
     /// Greedy loop for simple character matchers.
     /// Greedily consumes as many matching characters as possible, then pushes a
@@ -223,6 +220,8 @@ const _: () = assert!(size_of::<Instruction>() == 12);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatCheck {
     pub counter_reg: u32,
+    /// Holds where the repetition started, if it can be empty.
+    pub progress_reg: Option<u32>,
     pub min: u32,
     pub max: Option<u32>,
     pub greedy: bool,
@@ -350,39 +349,34 @@ pub enum SimpleMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharRanges {
     ranges: Vec<CharRange>,
-    // One byte per low nibble, with the high nibble selecting the bit. Shared by scalar and SIMD searches.
+    // The low nibble selects a byte and the high nibble selects a bit in that byte.
+    // This lets a byte shuffle look up sixteen characters at once.
     ascii: [u8; 16],
-    ascii_ignore_case: [u64; 2],
-    #[cfg(target_arch = "aarch64")]
-    ascii_only: bool,
 }
 
 impl CharRanges {
     pub fn new(ranges: Vec<CharRange>) -> Self {
         let mut ascii = [0u8; 16];
-        let mut ascii_ignore_case = [0u64; 2];
         for range in &ranges {
             for code_point in range.start..=range.end.min(0x7F) {
                 ascii[(code_point % 16) as usize] |= 1 << (code_point / 16);
-                ascii_ignore_case[(code_point / 64) as usize] |= 1 << (code_point % 64);
-                if (b'A' as u32..=b'Z' as u32).contains(&code_point) {
-                    let lower = code_point + 32;
-                    ascii_ignore_case[(lower / 64) as usize] |= 1 << (lower % 64);
-                } else if (b'a' as u32..=b'z' as u32).contains(&code_point) {
-                    let upper = code_point - 32;
-                    ascii_ignore_case[(upper / 64) as usize] |= 1 << (upper % 64);
-                }
             }
         }
-        #[cfg(target_arch = "aarch64")]
-        let ascii_only = ranges.last().is_none_or(|range| range.end < 0x80);
-        Self {
-            ranges,
-            ascii,
-            ascii_ignore_case,
-            #[cfg(target_arch = "aarch64")]
-            ascii_only,
-        }
+        Self { ranges, ascii }
+    }
+
+    /// The ranges of a builtin class without the u and v flags.
+    pub(crate) fn of_builtin_class(class: BuiltinCharacterClass) -> Self {
+        let ranges = libregex_compiler::compiler::builtin_class_ranges(class);
+        Self::new(
+            ranges
+                .iter()
+                .map(|range| CharRange {
+                    start: range.start,
+                    end: range.end,
+                })
+                .collect(),
+        )
     }
 
     /// Whether `code_point` is in one of the ranges.
@@ -394,82 +388,114 @@ impl CharRanges {
         crate::vm::char_in_ranges(code_point, &self.ranges)
     }
 
-    /// Whether `code_point` matches this class under non-Unicode case-insensitive matching.
-    #[inline(always)]
-    pub fn contains_ignore_case_non_unicode(&self, code_point: u32) -> bool {
-        if code_point < 0x80 {
-            return self.ascii_ignore_case[(code_point / 64) as usize] & (1 << (code_point % 64)) != 0;
-        }
-        crate::vm::match_char_class(code_point, self, true, false, false)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    pub fn ascii_nibble_lo(&self) -> &[u8; 16] {
-        &self.ascii
-    }
-
-    /// Whether every range lies completely inside ASCII (`<= 0x7F`), so `ascii_nibble_lo()` fully determines
-    /// membership for all Latin-1 bytes (`0..=255`).
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    pub fn is_ascii_only(&self) -> bool {
-        self.ascii_only
-    }
-
-    /// The first code unit that matches the class. In an ASCII class, non-ASCII units can
-    /// only match when the class is negated, so they never need a search through the ranges.
+    /// The first code unit that matches the class.
     #[inline(always)]
     pub(crate) fn find<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
-        if self.last().is_none_or(|range| range.end < 128) {
-            #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-            if units.len() >= 16 {
-                return self.find_ascii(units, negated);
+        let Some(last) = units.len().checked_sub(16) else {
+            return units
+                .iter()
+                .position(|&unit| self.contains(u32::from(unit.into())) != negated);
+        };
+        let mut offset = 0;
+        loop {
+            // NB: The final block can overlap its predecessor.
+            let block = units[offset..].first_chunk().expect("the offset is at most len - 16");
+            let matches = self.matches_in_block(block, negated);
+            if matches != 0 {
+                return Some(offset + matches.trailing_zeros() as usize);
             }
-            return units.iter().position(|&unit| {
-                let code_point = u32::from(unit.into());
-                (code_point < 128 && self.contains(code_point)) != negated
-            });
+            if offset == last {
+                return None;
+            }
+            offset = (offset + 16).min(last);
         }
-        units
-            .iter()
-            .position(|&unit| self.contains(u32::from(unit.into())) != negated)
     }
 
+    /// Which of the first 16 code units match the class, with the first unit in the lowest bit.
+    #[inline(always)]
+    pub(crate) fn matches_at_start<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> u16 {
+        match units.first_chunk() {
+            Some(block) => self.matches_in_block(block, negated),
+            None => units.iter().enumerate().fold(0, |matches, (lane, &unit)| {
+                matches | u16::from(self.contains(u32::from(unit.into())) != negated) << lane
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn matches_in_block<T: Copy + Into<u16>>(&self, block: &[T; 16], negated: bool) -> u16 {
+        // Saturate non-Latin-1 code units so their low bytes can't match an ASCII character.
+        let bytes = block.map(|unit| unit.into().min(0xff) as u8);
+        let (mut members, mut non_ascii) = self.ascii_members(&bytes);
+        // OPTIMIZATION: In an ASCII class, the other units never need a search through the ranges.
+        if self.last().is_some_and(|range| range.end >= 0x80) {
+            while non_ascii != 0 {
+                let lane = non_ascii.trailing_zeros();
+                let code_point = u32::from(block[lane as usize].into());
+                members |= u16::from(crate::vm::char_in_ranges(code_point, &self.ranges)) << lane;
+                non_ascii &= non_ascii - 1;
+            }
+        }
+        if negated { !members } else { members }
+    }
+
+    /// Which bytes are ASCII members of the class, and which are not ASCII.
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     #[inline(always)]
-    fn find_ascii<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
+    fn ascii_members(&self, bytes: &[u8; 16]) -> (u16, u16) {
         use core::arch::x86_64::*;
 
-        debug_assert!(self.last().is_none_or(|range| range.end < 128));
-        let last = units.len().checked_sub(16)?;
         // SAFETY: SSSE3 is enabled. The bitmap and `bytes` each hold 16 bytes.
-        // `offset` never exceeds `last`, so there are at least 16 code units to read,
-        // with the same alignment as [T; 16]. The last block can overlap its predecessor.
         unsafe {
             let table = _mm_loadu_si128(self.ascii.as_ptr().cast());
             let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
-            let mut offset = 0;
-            loop {
-                // Saturate non-Latin-1 code units so their low bytes can't match an ASCII character.
-                let block = units.as_ptr().add(offset).cast::<[T; 16]>().read();
-                let bytes = block.map(|unit| unit.into().min(0xff) as u8);
-                let input = _mm_loadu_si128(bytes.as_ptr().cast());
-                // PSHUFB yields zero for a non-ASCII byte, which is outside this class.
-                let masks = _mm_shuffle_epi8(table, input);
-                let high = _mm_and_si128(_mm_srli_epi16::<4>(input), _mm_set1_epi8(15));
-                let selected = _mm_and_si128(masks, _mm_shuffle_epi8(bits, high));
-                let absent = _mm_movemask_epi8(_mm_cmpeq_epi8(selected, _mm_setzero_si128())) as u16;
-                let matches = if negated { absent } else { !absent };
-                if matches != 0 {
-                    return Some(offset + matches.trailing_zeros() as usize);
-                }
-                if offset == last {
-                    return None;
-                }
-                offset = (offset + 16).min(last);
-            }
+            let input = _mm_loadu_si128(bytes.as_ptr().cast());
+            // PSHUFB yields zero for a non-ASCII byte, which makes it no member.
+            let masks = _mm_shuffle_epi8(table, input);
+            let high = _mm_and_si128(_mm_srli_epi16::<4>(input), _mm_set1_epi8(15));
+            let selected = _mm_and_si128(masks, _mm_shuffle_epi8(bits, high));
+            let absent = _mm_movemask_epi8(_mm_cmpeq_epi8(selected, _mm_setzero_si128())) as u16;
+            (!absent, _mm_movemask_epi8(input) as u16)
         }
+    }
+
+    /// Which bytes are ASCII members of the class, and which are not ASCII.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(always)]
+    fn ascii_members(&self, bytes: &[u8; 16]) -> (u16, u16) {
+        use core::arch::aarch64::*;
+
+        // SAFETY: NEON is enabled. Each load reads a 16-byte array.
+        unsafe {
+            let table = vld1q_u8(self.ascii.as_ptr());
+            let input = vld1q_u8(bytes.as_ptr());
+            let masks = vqtbl1q_u8(table, vandq_u8(input, vdupq_n_u8(15)));
+            // A non-ASCII unit shifts the bit out of the byte, even after saturation.
+            let high = vreinterpretq_s8_u8(vshrq_n_u8::<4>(input));
+            let members = vtstq_u8(masks, vshlq_u8(vdupq_n_u8(1), high));
+            let non_ascii = vcgeq_u8(input, vdupq_n_u8(0x80));
+            // Keep one bit of each lane, and add up the lanes of each half and mask.
+            let lane_bits = vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+            let sums = vpaddq_u8(vandq_u8(members, lane_bits), vandq_u8(non_ascii, lane_bits));
+            let sums = vpaddq_u8(sums, sums);
+            let sums = vreinterpretq_u16_u8(vpaddq_u8(sums, sums));
+            (vgetq_lane_u16::<0>(sums), vgetq_lane_u16::<1>(sums))
+        }
+    }
+
+    /// Which bytes are ASCII members of the class, and which are not ASCII.
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "ssse3"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    #[inline(always)]
+    fn ascii_members(&self, bytes: &[u8; 16]) -> (u16, u16) {
+        let mut masks = (0, 0);
+        for (lane, &byte) in bytes.iter().enumerate() {
+            masks.0 |= u16::from(byte < 0x80 && self.contains(u32::from(byte))) << lane;
+            masks.1 |= u16::from(byte >= 0x80) << lane;
+        }
+        masks
     }
 
     pub fn into_vec(self) -> Vec<CharRange> {
@@ -520,7 +546,6 @@ impl Program {
             backref_names: Vec::new(),
             repeat_checks: Vec::new(),
             string_properties: Vec::new(),
-            register_lists: Vec::new(),
             loops: Vec::new(),
             literal_alternatives: Vec::new(),
         }
@@ -574,14 +599,6 @@ impl Program {
     #[inline(always)]
     pub fn string_property(&self, index: u32) -> &StringProperty {
         &self.string_properties[index as usize]
-    }
-
-    /// The registers of the list that starts at `index` in `register_lists`.
-    #[inline(always)]
-    pub fn register_list(&self, index: u32) -> &[u32] {
-        let start = index as usize;
-        let len = self.register_lists[start] as usize;
-        &self.register_lists[start + 1..start + 1 + len]
     }
 
     #[inline(always)]

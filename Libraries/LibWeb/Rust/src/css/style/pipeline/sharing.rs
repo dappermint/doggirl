@@ -10,16 +10,15 @@
 //!
 //! Two elements agree when their parents are the same element or shared a style through this cache, which by
 //! induction makes their ancestor chains indistinguishable to selectors, and they themselves have
-//! the same tag, namespace, type attribute, relevant classes and states, no id a selector tests for,
-//! and no declarations of their own. Rules that read anything beyond that, such as other attributes or siblings,
-//! revalidate: they are evaluated for the element and must match exactly as they matched the
-//! candidate.
+//! the same tag, namespace, relevant attributes, classes and states, no id a selector tests for,
+//! and the same element declarations. Rules that read anything beyond that, such as siblings or
+//! attributes in any namespace, revalidate: they must match exactly as they matched the candidate.
 //!
 //! The children of two shadow roots can also agree. Selectors in a shadow tree see a featureless
 //! host except through selectors such as `:host()`, which revalidate. Start the same induction
 //! at roots with the same sheets and layers when their children inherit the same style.
 
-use super::super::index::StateSet;
+use super::super::index::{AttributeFact, StateSet};
 use super::super::pointer_key::PointerKey;
 use super::super::*;
 use super::invalidation::Trigger;
@@ -27,15 +26,15 @@ use super::matching::ElementMatch;
 use super::projection::ElementFacts;
 use super::records::{Record, Records};
 use super::rules::{RuleIndex, ScopeGroupID};
+use super::traversal::PassContext;
 use smallvec::SmallVec;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 /// One bit per candidate in a bucket.
 const CAPACITY: usize = u64::BITS as usize;
 const BUCKETS: usize = 32;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 enum Parents {
     /// The sharing identities of the parent and the inheritance parent. Keep the latter's
     /// own identity if it composes animations, which two elements sharing a record need not share.
@@ -78,20 +77,19 @@ impl TestedNames {
     }
 }
 
-/// What two elements must agree on, besides the class prefix, custom states and parts, to share.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// What two elements must agree on, besides their lists, to share.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SharingKey {
     parents: Parents,
+    host_group: Option<ScopeGroupID>,
     /// The last class tested by a selector and the number of classes preceding it.
     last_class: StyleAtomID,
     class_prefix_len: usize,
     tag: StyleAtomID,
-    namespace: StyleAtomID,
     states: StateSet,
-    directionality: StyleAtomID,
-    language: StyleAtomID,
     heading_level: u8,
-    part_exposure: StyleAtomID,
+    /// SVG siblings often differ only in presentation hints such as their coordinates.
+    declaration_row_hash: u8,
     adjustment_facts: u32,
     assigned_slot: Option<StyleNodeID>,
     /// The records of the highlight pseudo-elements of the inheritance parent, which those of the
@@ -104,29 +102,34 @@ pub(super) struct SharingKey {
 /// The matched entries that revalidate, with the scope proximity of each.
 pub(super) type Revalidation = SmallVec<[(u32, u32); 4]>;
 
-pub(super) fn revalidation_of(index: &RuleIndex, matches: &[ElementMatch]) -> Revalidation {
+pub(super) fn revalidation_of<'a>(
+    index: &'a RuleIndex,
+    matches: &'a [ElementMatch],
+) -> impl Iterator<Item = (u32, u32)> + Clone + 'a {
     matches
         .iter()
-        .filter(|matched| index.entries.view(matched.entry as usize).revalidates())
+        .filter(move |matched| index.entries.view(matched.entry as usize).revalidates())
         .map(|matched| (matched.entry, matched.scope_proximity))
-        .collect()
 }
 
 fn parents_of(
-    state: &RetainedState,
-    index: &RuleIndex,
-    records: &Records<'_>,
+    context: &PassContext<'_>,
     node: StyleNodeID,
+    parent: StyleNodeID,
     inheritance_parent: StyleNodeID,
 ) -> Option<Parents> {
-    let parent = state.projection.parent(node)?;
+    let state = context.state;
+    let records = context.records;
     let inheritance_parent_composes = records.composition(inheritance_parent).is_some();
-    if let Some(parent) = records.sharing_identity(parent) {
+    if let Some(identity) = records.sharing_identity(parent) {
         return Some(Parents::Elements {
-            parent,
-            inheritance_parent: match inheritance_parent_composes {
-                true => inheritance_parent,
-                false => records.sharing_identity(inheritance_parent)?,
+            parent: identity,
+            inheritance_parent: if inheritance_parent_composes {
+                inheritance_parent
+            } else if inheritance_parent == parent {
+                identity
+            } else {
+                records.sharing_identity(inheritance_parent)?
             },
             inheritance_parent_composes,
         });
@@ -150,28 +153,30 @@ fn parents_of(
         return None;
     }
     Some(Parents::ShadowRoot {
-        group: index.group_of(scope)?,
+        group: context.index.group_of(scope)?,
         host_scope: state.projection.tree_scope(host),
         host_record: PointerKey::new(record, ()),
     })
 }
 
 /// The key `node` shares under, or none where it cannot share: it has an id a selector tests for,
-/// declarations of its own, a shadow tree or parts, a composition of its animations over its
+/// a shadow tree outside a sheet group, parts, a composition of its animations over its
 /// record, or a parent this pass did not style.
 pub(super) fn key_of(
-    state: &RetainedState,
-    index: &RuleIndex,
+    context: &PassContext<'_>,
     tested: &mut TestedNames,
-    records: &Records<'_>,
     node: StyleNodeID,
     facts: &ElementFacts,
+    parent: StyleNodeID,
+    shadow_root: Option<StyleNodeID>,
+    adjustment_facts: u32,
 ) -> Option<SharingKey> {
+    let state = context.state;
+    let index = context.index;
+    let records = context.records;
     let id = facts.id();
     if state.is_quirks_table(node)
         || (id != StyleAtomID::NONE && tested.contains(index, Trigger::Id(id)))
-        || state.element_declarations.has_declarations(node)
-        || state.projection.shadow_root_of(node).is_some()
         || !state.projection.part_hosts_of(node).is_empty()
         // https://drafts.csswg.org/css-pseudo-4/#treelike
         // An element sharing a style takes the records of its pseudo-elements too, which inherit
@@ -184,8 +189,11 @@ pub(super) fn key_of(
     {
         return None;
     }
-    let inheritance_parent = state.projection.inheritance_parent(node)?;
-    let parents = parents_of(state, index, records, node, inheritance_parent)?;
+    let assigned_slot = facts.assigned_slot();
+    let inheritance_parent = state
+        .projection
+        .inheritance_parent_from_links(Some(parent), assigned_slot)?;
+    let parents = parents_of(context, node, parent, inheritance_parent)?;
     // Ignore trailing classes no selector tests for. Selectors on the class attribute
     // revalidate separately. Keep the last tested class in the key to rule out most
     // mismatches without loading the other element's facts. Compare the preceding classes
@@ -196,19 +204,28 @@ pub(super) fn key_of(
         .rposition(|&class| tested.contains(index, Trigger::Class(class)))
         .map_or((StyleAtomID::NONE, 0), |i| (classes[i], i));
     Some(SharingKey {
+        declaration_row_hash: if adjustment_facts & bridge::element_adjustment_fact::IS_SVG_ELEMENT != 0 {
+            state.element_declarations.row_hash(node)
+        } else {
+            0
+        },
         parents,
+        // A host can also match its shadow tree's rules. Check the same
+        // sheets and layers here, then revalidate their :host selectors.
+        host_group: match shadow_root {
+            Some(root) => Some(index.group_of(state.scope_by_root.get(root)?)?),
+            None => None,
+        },
         last_class,
         class_prefix_len,
         tag: facts.tag(),
-        namespace: facts.namespace(),
         states: facts.states(),
-        directionality: facts.directionality(),
-        language: facts.language(),
         heading_level: facts.heading_level(),
-        part_exposure: facts.part_exposure(),
-        adjustment_facts: state.projection.adjustment_facts(node),
-        assigned_slot: state.projection.assigned_slot_of(node),
-        highlight_parents: {
+        adjustment_facts,
+        assigned_slot,
+        // The pass generates built-in highlights only where the host shows one. A style
+        // read elsewhere computes the highlight on demand, with its own inheritance parent.
+        highlight_parents: if state.highlight_observers.observes_any_kind() {
             let parent_records = records.pseudo_element_records(inheritance_parent);
             super::HIGHLIGHT_KINDS.map(|kind| {
                 parent_records
@@ -216,22 +233,17 @@ pub(super) fn key_of(
                     .find(|(held, _)| *held == super::PseudoElementTarget::of_kind(kind))
                     .map_or(0, |(_, record)| Arc::as_ptr(record) as usize)
             })
+        } else {
+            [0; 4]
         },
         highlight_observers: state.highlight_observers.kinds_of(node),
     })
 }
 
-fn key_hash_of(key: &SharingKey) -> u64 {
-    let mut hasher = crate::fast_hash::fast_hasher();
-    key.hash(&mut hasher);
-    hasher.finish()
-}
-
 struct Candidate {
-    key_hash: u64,
     key: SharingKey,
-    record: Arc<Record>,
-    /// The element whose record the candidate holds. Check its class prefix, custom states and
+    names_shadow_tree: bool,
+    /// The element that holds the candidate's records. Check its class prefix, custom states and
     /// parts when the key agrees.
     identity: StyleNodeID,
     revalidation: Revalidation,
@@ -263,6 +275,28 @@ pub(super) struct SharingCache {
 }
 
 impl SharingKey {
+    /// Elements exposed as parts cannot share. The key already describes the two remaining
+    /// ways rules from another tree can reach this element.
+    pub(super) fn is_reached_from_other_trees(&self) -> bool {
+        self.host_group.is_some() || self.assigned_slot.is_some()
+    }
+
+    /// Lists interned together also hold the namespace, language, directionality and part exposure.
+    /// The tag and last tested class are in the key already to select a bucket.
+    fn same_lists(&self, state: &RetainedState, left: &ElementFacts, right: &ElementFacts) -> bool {
+        if left.lists_identity() == right.lists_identity() {
+            return true;
+        }
+        left.namespace() == right.namespace()
+            && left.directionality() == right.directionality()
+            && left.language() == right.language()
+            && left.part_exposure() == right.part_exposure()
+            && left.classes()[..self.class_prefix_len] == right.classes()[..self.class_prefix_len]
+            && same_attributes(state, left, right)
+            && left.custom_states() == right.custom_states()
+            && left.parts() == right.parts()
+    }
+
     /// Avoid looking through all the candidates with other parents, tags or classes.
     /// A collision just makes us check more keys.
     fn bucket(&self) -> usize {
@@ -273,39 +307,49 @@ impl SharingKey {
         };
         (parent ^ self.tag.0 ^ self.last_class.0) as usize % BUCKETS
     }
+
+    /// The local ring can fill with siblings that differ in their presentation hints.
+    /// Filter those before walking the candidates. Keep the parallel buckets as they
+    /// are so one such family doesn't occupy the slots available to other workers.
+    fn local_bucket(&self) -> usize {
+        self.bucket() ^ (usize::from(self.declaration_row_hash) % BUCKETS)
+    }
 }
 
-fn same_type_attribute(left: &ElementFacts, right: &ElementFacts) -> bool {
-    if left.attributes().is_empty() && right.attributes().is_empty() {
-        return true;
-    }
-    let name = selector_analysis::type_attribute_name();
+/// Compare attributes a selector could test once instead of matching all the rules
+/// testing them again. Selectors with a namespace prefix, a mixed-case name
+/// or the raw spelling of the id or class attribute still revalidate.
+fn same_attributes(state: &RetainedState, left: &ElementFacts, right: &ElementFacts) -> bool {
+    let revalidated = selector_analysis::revalidated_attributes();
+    let tested = |attribute: &&AttributeFact| {
+        !revalidated.contains(&attribute.name) && state.selector_tested_attribute_names().contains(&attribute.name)
+    };
     left.attributes()
         .iter()
-        .filter(|attr| attr.name == name)
-        .eq(right.attributes().iter().filter(|attr| attr.name == name))
+        .filter(tested)
+        .eq(right.attributes().iter().filter(tested))
 }
 
 impl SharingCache {
     /// The record of a candidate an element with `facts` agrees with, asking `revalidate` for the
     /// element's matches among the entries that revalidate once some candidate agrees on
     /// everything else.
-    pub(super) fn find(
+    pub(super) fn find<M: Iterator<Item = (u32, u32)> + Clone>(
         &mut self,
-        projection: &super::projection::Projection,
-        records: &Records<'_>,
+        state: &RetainedState,
         node: StyleNodeID,
         key: &SharingKey,
         facts: &ElementFacts,
-        mut revalidate: impl FnMut() -> Option<Revalidation>,
-    ) -> Option<(Arc<Record>, StyleNodeID)> {
+        revalidate: impl FnOnce() -> Option<M>,
+    ) -> Option<StyleNodeID> {
+        let projection = &state.projection;
+        // Match at most once. Each candidate reads the entries it needs from the same buffer.
+        let revalidation = std::cell::LazyCell::new(revalidate);
         let bucket = key.bucket();
-        let mut local = self.buckets[bucket];
+        let mut local = self.buckets[key.local_bucket()];
         if local == 0 && self.parallel.is_none() {
             return None;
         }
-        let key_hash = key_hash_of(key);
-        let mut revalidation = None;
         let recent = std::iter::from_fn(|| {
             if local == 0 {
                 return None;
@@ -319,36 +363,33 @@ impl SharingCache {
             .iter()
             .flat_map(|table| table.slots(bucket).map_while(OnceLock::get));
         for candidate in recent.chain(parallel) {
-            if candidate.key_hash != key_hash || candidate.key != *key {
-                continue;
-            }
-            // An animation name or a position fallback can refer to the tree the declaration
-            // came from. A shared record, including one of a pseudo-element, would keep it.
-            if projection.tree_scope(node) != projection.tree_scope(candidate.identity)
-                && (candidate.record.rare().declaration_scopes.name_shadow_tree()
-                    || records
-                        .pseudo_element_records(candidate.identity)
-                        .iter()
-                        .any(|(_, record)| record.rare().declaration_scopes.name_shadow_tree()))
-            {
+            if candidate.key != *key {
                 continue;
             }
             let Some(held) = projection.facts(candidate.identity) else {
                 continue;
             };
-            if held.classes()[..key.class_prefix_len] != facts.classes()[..key.class_prefix_len]
-                || !same_type_attribute(held, facts)
-                || held.custom_states() != facts.custom_states()
-                || held.parts() != facts.parts()
+            // An animation name or a position fallback can refer to the tree the declaration
+            // came from. A shared record, including one of a pseudo-element, would keep it.
+            // Two hosts have different shadow trees even in the same scope.
+            // A declaration naming one of them must stay with that tree.
+            if candidate.names_shadow_tree && (key.host_group.is_some() || facts.tree_scope() != held.tree_scope()) {
+                continue;
+            }
+            // Siblings such as SVG shapes often differ in their presentation
+            // attributes. A different declaration row rules out the candidate
+            // without walking either element's lists of attributes and classes.
+            if !state.element_declarations.same_declarations(node, candidate.identity)
+                || !key.same_lists(state, held, facts)
             {
                 continue;
             }
             if revalidation
-                .get_or_insert_with(&mut revalidate)
-                .as_ref()
-                .is_some_and(|revalidation| *revalidation == candidate.revalidation)
+                .as_ref()?
+                .clone()
+                .eq(candidate.revalidation.iter().copied())
             {
-                return Some((candidate.record.clone(), candidate.identity));
+                return Some(candidate.identity);
             }
         }
         None
@@ -356,15 +397,19 @@ impl SharingCache {
 
     pub(super) fn insert(
         &mut self,
+        records: &Records<'_>,
         key: SharingKey,
-        record: Arc<Record>,
         identity: StyleNodeID,
         revalidation: Revalidation,
     ) {
+        let record = records.get(identity).expect("a candidate has a record");
         let mut candidate = Candidate {
-            key_hash: key_hash_of(&key),
             key,
-            record,
+            names_shadow_tree: record.rare().declaration_scopes.name_shadow_tree()
+                || records
+                    .pseudo_element_records(identity)
+                    .iter()
+                    .any(|(_, record)| record.rare().declaration_scopes.name_shadow_tree()),
             identity,
             revalidation,
         };
@@ -385,18 +430,11 @@ impl SharingCache {
         self.next = (slot + 1) % CAPACITY;
         let bit = 1 << slot;
         if self.candidates.len() == CAPACITY {
-            self.buckets[self.candidates[slot].key.bucket()] &= !bit;
+            self.buckets[self.candidates[slot].key.local_bucket()] &= !bit;
             self.candidates[slot] = candidate;
         } else {
             self.candidates.push(candidate);
         }
-        self.buckets[self.candidates[slot].key.bucket()] |= bit;
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.parallel = None;
-        self.candidates.clear();
-        self.buckets = [0; BUCKETS];
-        self.next = 0;
+        self.buckets[self.candidates[slot].key.local_bucket()] |= bit;
     }
 }

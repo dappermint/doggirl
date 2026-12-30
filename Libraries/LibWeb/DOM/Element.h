@@ -14,48 +14,25 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/ARIA/ARIAMixin.h>
 #include <LibWeb/Animations/Animatable.h>
-#include <LibWeb/Bindings/Element.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/DOM/ChildNode.h>
 #include <LibWeb/DOM/ElementData.h>
 #include <LibWeb/DOM/NonDocumentTypeChildNode.h>
 #include <LibWeb/DOM/ParentNode.h>
-#include <LibWeb/DOM/PseudoElement.h>
 #include <LibWeb/DOM/QualifiedName.h>
-#include <LibWeb/DOM/RequestFullscreenError.h>
-#include <LibWeb/DOM/Slottable.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
-#include <LibWeb/HTML/ScrollOptions.h>
 #include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/HTML/TokenizedFeatures.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
-#include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
-#include <LibWebCommon/Bindings/ShadowRoot.h>
-#include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/WebIDL/Types.h>
-
-namespace Web::Animations {
-
-struct AnimationUpdateContext;
-
-}
-
-namespace Web::CSS {
-
-enum class MainEffects : u32;
-
-}
 
 namespace Web::DOM {
 
@@ -63,37 +40,26 @@ class Element;
 
 }
 
-namespace Web::HTML {
-
-template<typename>
-class HTMLOrSVGOrMathMLElement;
-
-}
-
 namespace Web::Bindings {
 
-class WrapperWorld;
 enum class ScrollBehavior : u8;
-enum class ScrollIntoViewContainer : u8;
 enum class ScrollLogicalPosition : u8;
-// NB: The frozen arrays of the reflected FrozenArray<Element>? attributes are created by the Rust bindings, see
-//     Bindings/Rust/src/bindings/reflection.rs. C++ keeps them as the foreign cells they are.
-WEB_API GC::Ptr<GC::ForeignCell> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
-WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&, GC::Ptr<GC::ForeignCell>);
-WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell>, GC::RootVector<GC::Ref<DOM::Element>> const&);
 
 }
 
 namespace Web::DOM {
 
-using ScrollIntoViewTarget = Variant<Element*, AbstractRange*>;
-
-enum class ScrollIntoViewMode {
+enum class ScrollIntoViewMode : u8 {
     Always,
     IfNeeded,
 };
 
-void scroll_a_target_into_view(Layout::BegunRead const&, ScrollIntoViewTarget, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_, GC::Ptr<Element> container = nullptr, GC::Ptr<WebIDL::Promise> promise = nullptr, ScrollIntoViewMode = ScrollIntoViewMode::Always);
+// Scrolls the element into view as scrollIntoView() does, or where it is null, scrolls the target range into view, see
+// Bindings/Rust/src/html/navigable_scrolling/scroll_into_view.rs.
+extern "C" void web_dom_scroll_into_view(Node*, AbstractRange const*, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_, ScrollIntoViewMode = ScrollIntoViewMode::Always);
+
+// NB: For callers outside LibWeb, which cannot link against an export of the Rust crates directly.
+WEB_API void scroll_element_into_view(Element&, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_);
 
 // https://dom.spec.whatwg.org/#concept-element-custom-element-state
 // An element’s custom element state is one of "undefined", "failed", "uncustomized", "precustomized", or "custom".
@@ -105,15 +71,9 @@ enum class CustomElementState : u8 {
     Custom,
 };
 
-// https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
-// An element that has content-visibility: auto is in one of three states when it comes to its proximity to the viewport:
-enum class ProximityToTheViewport : u8 {
-    // - The element is close to the viewport:
-    CloseToTheViewport,
-    // - The element is far away from the viewport:
-    FarAwayFromTheViewport,
-    // - The element’s proximity to the viewport is not determined:
-    NotDetermined,
+enum class FullscreenRequester : u8 {
+    Bindings,
+    WebDriver,
 };
 
 // NB: libweb_rust defines, allocates and destroys every element whose class is Element, see
@@ -122,16 +82,13 @@ class WEB_API AK_COMPACT_EMPTY_BASES Element
     : public ParentNode
     , public ChildNode<Element>
     , public NonDocumentTypeChildNode<Element>
-    , public ARIA::ARIAMixin
     , public Animations::Animatable {
-    WEB_WRAPPABLE(Element, ParentNode);
+    GC_CELL(Element, ParentNode);
 
 public:
     Utf16FlyString const& qualified_name() const { return m_element_core.qualified_name.as_string(); }
-    QualifiedName::Impl const* qualified_name_identity() const { return m_element_core.qualified_name.identity(); }
     Utf16FlyString const& html_uppercased_qualified_name() const;
 
-    virtual Utf16FlyString node_name() const final { return html_uppercased_qualified_name(); }
     Utf16FlyString const& local_name() const { return m_element_core.qualified_name.local_name(); }
 
     Utf16FlyString const& lowercased_local_name() const { return m_element_core.qualified_name.lowercased_local_name(); }
@@ -145,7 +102,6 @@ public:
     Optional<Utf16FlyString> const& namespace_uri() const { return m_element_core.qualified_name.namespace_(); }
 
     bool has_attribute(Utf16FlyString const& name) const;
-    bool has_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name) const;
     bool has_attributes() const;
 
     Optional<Utf16String> attribute(Utf16FlyString const& name) const { return get_attribute(name); }
@@ -154,25 +110,8 @@ public:
     Optional<Utf16String> get_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name) const;
     Utf16String get_attribute_value(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_ = {}) const;
 
-    Utf16String get_an_elements_target(Optional<Utf16String> target = {}) const;
-    HTML::TokenizedFeature::NoOpener get_an_elements_noopener(URL::URL const& url, Utf16View target);
-    bool link_types_include(Utf16View) const;
-
-    bool cannot_navigate() const;
-
-    bool creates_a_hyperlink() const;
     Utf16String hyperlink_href() const;
-    // NB: Laid out as the Rust side's InNewTopLevelTraversable.
-    enum class InNewTopLevelTraversable : u8 {
-        No,
-        InForeground,
-        InBackground,
-    };
-    void follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None, InNewTopLevelTraversable = InNewTopLevelTraversable::No);
     ReferrerPolicy::ReferrerPolicy hyperlink_referrer_policy() const;
-    void download_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement = HTML::UserNavigationInvolvement::None);
-
-    Utf16String advisory_information() const;
 
     Optional<Utf16String> lang() const;
 
@@ -181,7 +120,6 @@ public:
 
     void append_attribute(QualifiedName, Utf16String value);
     void remove_attribute(Utf16FlyString const& name);
-    void remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name);
 
     size_t attribute_list_size() const;
 
@@ -189,10 +127,6 @@ public:
 
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
-    // The same, as they were last written: a style attribute whose declarations script changed since is as it was
-    // before, or not there yet. The document knows every connected element that holds such a style attribute.
-    ReadonlySpan<Attribute> attribute_list_as_last_written() const { return m_element_core.data.span(); }
-    void const* attribute_list_memory() const { return m_element_core.data.memory(); }
 
     // A filter over the local names of the attributes and the classes of this element and its descendants: a name whose
     // bit is clear is on none of them. Bits are only ever added, so a name may keep its bit after it is last removed.
@@ -203,62 +137,11 @@ public:
     GC::Ptr<NamedNodeMap const> attributes() const;
     GC::Ptr<NamedNodeMap> attributes();
 
-    GC::Ptr<DOM::Element> get_the_attribute_associated_element(Utf16FlyString const& content_attribute, GC::Ptr<DOM::Element> explicitly_set_attribute_element) const;
-    Optional<GC::RootVector<GC::Ref<DOM::Element>>> get_the_attribute_associated_elements(Utf16FlyString const& content_attribute, Optional<Vector<GC::Weak<DOM::Element>> const&> explicitly_set_attribute_elements) const;
-
     GC::Ref<DOMTokenList> class_list();
-    GC::Ref<DOMTokenList> part_list();
-
-    // https://dom.spec.whatwg.org/#dictdef-shadowrootinit
-    struct ShadowRootOptions {
-        ShadowRootMode mode { ShadowRootMode::Open };
-        bool delegates_focus { false };
-        SlotAssignmentMode slot_assignment { SlotAssignmentMode::Named };
-        bool clonable { false };
-        bool serializable { false };
-        Optional<GC::Ptr<HTML::CustomElementRegistry>> custom_element_registry {};
-    };
-
-    // https://drafts.csswg.org/css-shadow-1/#exportparts
-    // The `exportparts` attribute as a list of (inner name, outer name) pairs.
-    template<typename Callback>
-    void for_each_exported_part(Callback callback) const
-    {
-        auto exportparts = get_attribute(HTML::AttributeNames::exportparts);
-        if (!exportparts.has_value())
-            return;
-
-        exportparts->for_each_split_view(u',', SplitBehavior::Nothing, [&](Utf16View mapping) {
-            auto trimmed = mapping.trim_ascii_whitespace();
-            if (trimmed.is_empty())
-                return IterationDecision::Continue;
-
-            Vector<Utf16View, 2> parts;
-            trimmed.for_each_split_view(u':', SplitBehavior::KeepEmpty, [&](Utf16View part) {
-                parts.append(part);
-                return IterationDecision::Continue;
-            });
-            if (parts.size() == 1) {
-                auto name = parts[0].trim_ascii_whitespace();
-                callback(name, name);
-            } else if (parts.size() == 2) {
-                callback(parts[0].trim_ascii_whitespace(), parts[1].trim_ascii_whitespace());
-            }
-            return IterationDecision::Continue;
-        });
-    }
-
-    WebIDL::ExceptionOr<GC::Ref<ShadowRoot>> attach_shadow(ShadowRootOptions const&);
-    WebIDL::ExceptionOr<void> attach_a_shadow_root(ShadowRootMode mode, bool clonable, bool serializable, bool delegates_focus, SlotAssignmentMode slot_assignment, GC::Ptr<HTML::CustomElementRegistry> registry);
-
-    WebIDL::ExceptionOr<bool> matches(Utf16String const& selectors) const;
-    WebIDL::ExceptionOr<DOM::Element const*> closest(Utf16String const& selectors) const;
 
     int client_top() const;
     int client_left() const;
     [[nodiscard]] double current_css_zoom() const;
-
-    void for_each_attribute(Function<void(Attr const&)>) const;
 
     void for_each_attribute(Function<void(QualifiedName, Utf16String)>) const;
     void for_each_attribute(Function<void(Utf16FlyString, Utf16String)>) const;
@@ -268,103 +151,17 @@ public:
     bool has_class(Utf16FlyString const&, CaseSensitivity = CaseSensitivity::CaseSensitive) const;
     ReadonlySpan<Utf16FlyString> class_names() const { return m_element_core.data.classes().span(); }
 
-    // The element's StyleEngine identity, or 0 while it has none. Disconnected and never-styled
-    // elements keep 0, which is what makes them free.
-    void set_style_node_id(CSS::StyleNodeID);
-
-    GC::Ptr<Element> implicit_anchor_element() const;
-    void set_implicit_anchor_element(GC::Ptr<Element>);
     // Tells the hover of the render clock what link this element is, as its href or style node changed.
-    void update_hover_link();
     void record_style_environment_change();
 
-    // https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
-    virtual bool supports_dimension_attributes() const { return false; }
+    void set_inline_style_declarations_from_text(Utf16View text, bool text_is_value);
 
-    // https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
-    // Whether the attribute whose qualified name is `name` is a presentational hint for this element.
-    bool attribute_is_presentational_hint(Utf16FlyString const& name) const;
-    bool has_presentational_hint_attribute() const;
-    // Appends the hints the element's attributes map to, as its class maps them, in order.
-    void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
-    virtual bool publishes_presentational_hints_on_arrival() const { return false; }
-    // The hints last published for an element that keeps them itself rather than in its rare data.
-    virtual Vector<CSS::PresentationalHint>* own_published_presentational_hint_properties() const { return nullptr; }
-    bool presentational_hint_properties_need_publication(ReadonlySpan<CSS::PresentationalHint>) const;
-    void did_publish_presentational_hint_properties(ReadonlySpan<CSS::PresentationalHint>);
-
-    enum class AttributeValueChanged : bool {
-        No,
-        Yes,
-    };
-    void run_attribute_change_steps(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_, AttributeValueChanged);
-    void tell_style_engine_of_attribute_change(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
-
-    // Whether an element's display is none, with its animations and ignoring them.
-    struct DisplayNoneState {
-        bool display_is_none { true };
-        bool display_ignoring_animations_is_none { true };
-
-        static DisplayNoneState of(CSS::ComputedValues const&, CSS::InstalledStyle const&);
-    };
-    // None for an element without style.
-    [[nodiscard]] Optional<DisplayNoneState> display_none_state() const;
-    // Terminates or resumes the animations of a subtree whose display, ignoring animations, left or entered none since
-    // `before`, and clears the styles of a subtree that became display:none.
-    void apply_display_none_change(DisplayNoneState before);
-    // Terminates or resumes the animations of the element and of what is below it in the flat tree.
-    void play_or_cancel_animations_of_flat_tree_subtree();
-    // As above, for a subtree that may have entered the flat tree, whose animations a record that did not move has yet
-    // to plan.
-    void settle_animations_of_flat_tree_subtree(Layout::BegunRead const&, Function<void(Element&)> const& compose_element);
-    // Clears the style of a descendant of a display:none element, which has no box: a CSSOM read or the subtree's
-    // reveal materializes it again. The style of an SVG element visible content can reference is computed again.
-    void clear_computed_style_below_display_none(Layout::BegunRead const& read);
-    // The custom-property environment an engine-computed record was published with: the one the
-    // element inherits, or one the engine resolved over it. Nothing when it cannot be installed.
-    [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_environment_of_engine_record(Layout::BegunRead const& read, u64 environment, bool& installable) const;
-    // Swaps in the style record the render side installed for the element, or for one of its synthetic
-    // pseudo-elements, in its box too. The side effects of the move are left to apply_style_main_effects().
-    void swap_in_style_record(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, CSS::StyleEngineFFI::Record const* record);
-    using CustomHighlightStyles = HashMap<CSS::StyleAtomID, CSS::InstalledStyle>;
-    [[nodiscard]] CustomHighlightStyles const* custom_highlight_styles() const;
-    void swap_in_custom_highlight_style_record(CSS::StyleAtomID, CSS::StyleEngineFFI::Record const* record);
-    // Moves the animation subtree style generation of the element and its ancestors.
-    void note_subtree_style_moved();
-    [[nodiscard]] RefPtr<CSS::CustomPropertyData const> style_custom_property_environment(Layout::BegunRead const& read, CSS::InstalledStyle const&) const;
-    // Performs the main-side effects of the element's move from `old_style_record`, if it held one, to the style
-    // record it holds, which damages `invalidation`.
-    void apply_style_main_effects(Layout::BegunRead const& read, CSS::MainEffects, CSS::LayoutTreeRebuildRoot, CSS::RequiredInvalidationAfterStyleChange const& invalidation, CSS::InstalledStyle const& old_style);
-    // The pseudo-elements the style engine computes beside their element.
-    static constexpr Array<CSS::PseudoElement, 9> computed_pseudo_elements {
-        CSS::PseudoElement::Before,
-        CSS::PseudoElement::After,
-        CSS::PseudoElement::FirstLetter,
-        CSS::PseudoElement::Selection,
-        CSS::PseudoElement::SearchText,
-        CSS::PseudoElement::SearchTextCurrent,
-        CSS::PseudoElement::SpellingError,
-        CSS::PseudoElement::Backdrop,
-        CSS::PseudoElement::Marker,
-    };
-    // Composes the style records swapped in for those of the element's pseudo-elements the `composed` mask names, a
-    // bit at each kind: applies the plan each record decides, samples the animations over it, and runs the transition
-    // step for those the `transition_steps` mask names, against the record each held before, which
-    // `before_change_style_records` names in the order of `computed_pseudo_elements`. A pseudo-element the
-    // `displayed_before` mask names, which was displayed before its record was swapped in, ends the CSS animations and
-    // transitions it owns where the record is `display: none`.
-    CSS::RequiredInvalidationAfterStyleChange compose_style_pseudo_element_records(Layout::BegunRead const& read, u16 composed, u16 transition_steps, Array<CSS::InstalledStyle, computed_pseudo_elements.size()> const& before_change_styles, u16 displayed_before);
-
-    void set_needs_layout_tree_rebuild(Layout::BegunRead const& read, SetNeedsLayoutTreeUpdateReason, CSS::LayoutTreeRebuildRoot);
+    [[nodiscard]] bool has_custom_highlight_styles() const;
 
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element() const;
-    void set_associated_shadow_host_pseudo_element(CSS::PseudoElement pseudo_element);
 
     Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read);
     Layout::NodeWithStyle const* layout_node(Layout::BegunRead const& read) const;
-
-    // The box that CSSOM View geometry describes. For a table, this is the table wrapper box.
-    Layout::NodeWithStyle const* principal_layout_node(Layout::BegunRead const& read) const;
 
     Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
     Layout::NodeWithStyle const* unsafe_layout_node(Layout::BegunRead const& read) const;
@@ -374,9 +171,9 @@ public:
     [[nodiscard]] CSS::InstalledStyle const& installed_style(Optional<CSS::PseudoElement> = {}) const;
     [[nodiscard]] CSS::StyleRecordID style_record_identity(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).record(); }
     // A stamp of the style of the element and its pseudo-elements, which a later read gives again exactly where neither
-    // moved in between, see Element.cpp.
+    // moved in between.
     u64 animation_style_generation() const;
-    u64 animation_subtree_style_generation() const { return m_animation_subtree_style_generation; }
+    u64 animation_subtree_style_generation() const { return m_element_core.animation_subtree_style_generation; }
     [[nodiscard]] bool has_style(Optional<CSS::PseudoElement> pseudo_element = {}) const { return !!style_record_identity(pseudo_element); }
     [[nodiscard]] CSS::ComputedValuesFFI::StyleRecordGroups const* style_record_groups(Optional<CSS::PseudoElement> pseudo_element = {}) const { return installed_style(pseudo_element).groups(); }
     template<typename StyleGroup>
@@ -403,69 +200,19 @@ public:
             return nullptr;
         return &CSS::style_record_inherited_values(groups);
     }
-    void set_computed_style(Layout::BegunRead const&, Optional<CSS::PseudoElement>, CSS::InstalledStyle);
-    // Installs `style`, which the engine just published for the element or a pseudo-element of it, without asking the
-    // engine for it.
-    void refresh_computed_style(Layout::BegunRead const&, Optional<CSS::PseudoElement>, CSS::InstalledStyle);
-    // Install the custom properties beside a pseudo-element record the style engine derived.
-    void install_engine_pseudo_element_custom_property_data(Layout::BegunRead const& read, CSS::PseudoElement, u64 environment);
-    void update_animated_properties(Badge<Web::Animations::EffectRef> const&, Optional<CSS::PseudoElement>, Web::Animations::EffectRef const&, Web::Animations::AnimationUpdateContext&);
-    void update_animated_properties_for_abstract_element(Badge<Web::Animations::EffectRef> const&, DOM::AbstractElement, Web::Animations::EffectRef const&, Web::Animations::AnimationUpdateContext&);
 
-    Optional<SyntheticPseudoElement&> get_synthetic_pseudo_element(CSS::PseudoElement) const;
-    Optional<PseudoElement&> get_pseudo_element(CSS::PseudoElement) const;
-
-    template<typename Callback>
-    void for_each_synthetic_pseudo_element(Callback const& callback)
-    {
-        auto* pseudo_element_data = this->pseudo_element_data();
-        if (!pseudo_element_data)
-            return;
-
-        for (auto i = to_underlying(CSS::first_synthetic_pseudo_element); i <= to_underlying(CSS::last_synthetic_pseudo_element); ++i) {
-            auto type = static_cast<CSS::PseudoElement>(i);
-            auto pseudo_element = pseudo_element_data->get(type);
-            if (!pseudo_element.has_value())
-                continue;
-
-            using ReturnType = InvokeResult<Callback, CSS::PseudoElement, SyntheticPseudoElement&>;
-            if constexpr (IsSame<ReturnType, IterationDecision>) {
-                if (callback(type, as<SyntheticPseudoElement>(*pseudo_element.release_value())) == IterationDecision::Break)
-                    return;
-            } else {
-                static_assert(IsSame<ReturnType, void>);
-                callback(type, as<SyntheticPseudoElement>(*pseudo_element.release_value()));
-            }
-        }
-    }
+    // The element that an element-reference pseudo-element of this element stands for.
+    GC::Ptr<Element> referenced_element(CSS::PseudoElement) const;
 
     template<typename Callback>
     void for_each_synthetic_pseudo_element(Callback const& callback) const
     {
-        auto const* pseudo_element_data = this->pseudo_element_data();
-        if (!pseudo_element_data)
-            return;
-
-        for (auto i = to_underlying(CSS::first_synthetic_pseudo_element); i <= to_underlying(CSS::last_synthetic_pseudo_element); ++i) {
-            auto type = static_cast<CSS::PseudoElement>(i);
-            auto pseudo_element = pseudo_element_data->get(type);
-            if (!pseudo_element.has_value())
-                continue;
-
-            using ReturnType = InvokeResult<Callback, CSS::PseudoElement, SyntheticPseudoElement&>;
-            if constexpr (IsSame<ReturnType, IterationDecision>) {
-                if (callback(type, as<SyntheticPseudoElement>(*pseudo_element.release_value())) == IterationDecision::Break)
-                    return;
-            } else {
-                static_assert(IsSame<ReturnType, void>);
-                callback(type, as<SyntheticPseudoElement>(*pseudo_element.release_value()));
-            }
-        }
+        for (auto pseudo_elements = synthetic_pseudo_elements(); pseudo_elements != 0; pseudo_elements &= pseudo_elements - 1)
+            callback(static_cast<CSS::PseudoElement>(count_trailing_zeroes(pseudo_elements)));
     }
 
     // The CSSOM object of the element's own declarations, made on first use; null if it has none.
     GC::Ptr<CSS::CSSStyleProperties> inline_style();
-    GC::Ptr<CSS::CSSStyleProperties const> inline_style() const;
     // The element's own declarations, without making their CSSOM object; null if it has none.
     CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
     bool has_inline_style_declarations() const;
@@ -476,28 +223,17 @@ public:
     void clone_inline_style_from(Element const&);
 
     GC::Ref<CSS::CSSStyleProperties> style();
-    GC::Ref<CSS::StylePropertyMap> attribute_style_map();
 
     [[nodiscard]] GC::Ptr<Element const> element_to_inherit_style_from(Optional<CSS::PseudoElement>) const;
 
     // NB: Empty if the steps threw.
     Optional<Utf16String> inner_html() const;
     // NB: False if the steps threw.
-    bool set_inner_html(Utf16String const& html);
 
-    enum class FullscreenRequester {
-        Bindings,
-        WebDriver,
-    };
-    void request_fullscreen(GC::Ptr<WebIDL::Promise>, FullscreenRequester = FullscreenRequester::Bindings, Fullscreen::RequestType = Fullscreen::RequestType::Standard);
-    void webkit_request_fullscreen();
-
-    RequestFullscreenError is_element_allowed_to_enter_fullscreen(FullscreenRequester) const;
-    bool is_element_ready_for_fullscreen() const;
+    void request_fullscreen(GC::Ptr<WebIDL::Promise>, FullscreenRequester = FullscreenRequester::Bindings);
 
     // https://fullscreen.spec.whatwg.org/#fullscreen-flag
     bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
-    Fullscreen::RequestType fullscreen_request_type() const { return (m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST) ? Fullscreen::RequestType::WebKit : Fullscreen::RequestType::Standard; }
 
     bool is_picture_in_picture_element() const;
 
@@ -507,12 +243,9 @@ public:
     bool set_outer_html(Utf16String const& html);
 
     bool is_focused() const;
-    bool is_the_active_element() const;
 
     bool is_being_activated() const { return has_element_state_flag(RustFFI::ELEMENT_STATE_BEING_ACTIVATED); }
-    virtual void set_being_activated(bool);
 
-    bool is_target() const;
     bool is_document_element() const;
 
     bool is_shadow_host() const;
@@ -523,95 +256,30 @@ public:
     // NB: It is defined in HTML/HTMLSlotElementInlines.h.
     inline GC::Ptr<HTML::HTMLSlotElement> assigned_slot_internal() const;
     Element* assigned_slot_in_core() const { return m_element_core.assigned_slot.ptr(); }
-    void set_assigned_slot_in_core(Badge<SlottableMixin>, Element* slot) { m_element_core.assigned_slot = slot; }
-    void set_shadow_root(GC::Ptr<ShadowRoot>);
 
-    void set_custom_property_data(Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>);
-    void replace_custom_property_data(Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
     [[nodiscard]] RefPtr<CSS::CustomPropertyData const> custom_property_data(Optional<CSS::PseudoElement>) const;
     // Whether the environment `custom_property_data()` answers is the overlay of what the element's or the
     // pseudo-element's own animations sample.
     [[nodiscard]] bool custom_property_data_is_animation_overlay(Optional<CSS::PseudoElement>) const;
-    [[nodiscard]] size_t published_presentational_hint_properties_heap_size() const;
 
     // Publish the environment the element's custom-property data moved to on its record, so the
     // engine reads the environment the element holds.
 
-    bool style_uses_attr_css_function() const { return m_style_uses_attr_css_function; }
-    void set_style_uses_attr_css_function() { m_style_uses_attr_css_function = true; }
-    // A tree-counting function is answered from the element's position among its siblings, so what
-    // has to be remembered is on the parent: a child list mutation there moves the answer.
-    void set_style_uses_tree_counting_function()
-    {
-        m_style_uses_tree_counting_function = true;
-        if (auto parent = parent_element())
-            parent->set_child_style_uses_tree_counting_function();
-    }
-    // Whether this element's own style read its place among its siblings, which is what makes its
-    // computed values its own rather than a function of what decides for it.
-    bool style_uses_tree_counting_function() const { return m_style_uses_tree_counting_function; }
     // Whether this element's style resolution called a custom function. Which one is not reported by
     // the substitution machinery, so an `@function` change reaches the elements that called any.
-    void set_style_uses_custom_function();
-    bool style_uses_custom_function() const { return m_style_uses_custom_function; }
+    bool style_uses_custom_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION); }
 
-    bool style_uses_if_css_function() const { return m_style_uses_if_css_function; }
-    void set_style_uses_if_css_function();
-    bool style_depends_on_viewport_metrics() const { return m_style_depends_on_viewport_metrics; }
-    void set_style_depends_on_viewport_metrics();
-    void record_engine_container_query_effects(Layout::BegunRead const&);
-    bool style_depends_on_size_container_query() const { return m_style_depends_on_size_container_query; }
-    void set_style_depends_on_size_container_query()
-    {
-        if (m_style_depends_on_size_container_query)
-            return;
-        m_style_depends_on_size_container_query = true;
-        publish_size_container_query_facts();
-    }
-    bool style_depends_on_style_container_query() const { return m_style_depends_on_style_container_query; }
-    void set_style_depends_on_style_container_query()
-    {
-        if (m_style_depends_on_style_container_query)
-            return;
-        m_style_depends_on_style_container_query = true;
-    }
-    // Set on the element a container query selected as its query container, so a change on it knows
-    // whether anything under it was ever asking. Neither is ever cleared: a dependent that stops
-    // asking republishes nothing, and answering "maybe" costs the scan the element used to pay
-    // unconditionally.
-    void set_is_style_query_container() { m_is_style_query_container = true; }
-    bool is_style_query_container() const { return m_is_style_query_container; }
-    bool is_size_query_container() const { return m_is_size_query_container; }
-    void set_is_size_query_container()
-    {
-        if (m_is_size_query_container)
-            return;
-        m_is_size_query_container = true;
-        publish_size_container_query_facts();
-    }
-    // Tell the style engine what this element's styles asked of size query containers, which is what
-    // finds the dependents a container's new box moves.
-    void publish_size_container_query_facts();
-    void invalidate_descendant_styles_depending_on_style_container_query();
+    bool style_uses_if_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION); }
+    bool style_depends_on_viewport_metrics() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS); }
+    bool style_depends_on_size_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY); }
+    bool is_size_query_container() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER); }
 
     bool child_style_uses_tree_counting_function() const { return has_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION); }
-    void set_child_style_uses_tree_counting_function() { set_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION, true); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
 
-    bool is_void_element() const;
-
-    [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean() const;
-    // The same, with the compositor's animations sampled at the time, as the screen shows them then.
-    [[nodiscard]] CSSPixelRect bounding_client_rect_assuming_layout_clean(Layout::BegunRead const& read, MonotonicTime visual_animation_sample_time) const;
-
-    virtual void did_receive_focus() { }
-    virtual void did_lose_focus() { }
-    bool should_indicate_focus() const;
-    virtual bool is_focusable() const override;
-
-    // https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
-    virtual Optional<URL::Origin> extract_an_origin() const override;
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    bool is_focusable() const;
 
     Layout::NodeWithStyle* pseudo_element_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
     Layout::NodeWithStyle* pseudo_element_unsafe_layout_node(Layout::BegunRead const& read, CSS::PseudoElement) const;
@@ -620,121 +288,39 @@ public:
 
     void serialize_children_as_json(Layout::BegunRead const& read, JsonObjectSerializer<Utf16StringBuilder>&) const;
 
-    i32 tab_index() const;
-    void set_tab_index(i32 tab_index);
-
-    enum class TreatOverflowClipOnBodyParentAsOverflowHidden {
-        No,
-        Yes,
-    };
-    bool is_potentially_scrollable(TreatOverflowClipOnBodyParentAsOverflowHidden) const;
     bool is_viewport_propagation_source() const;
 
-    static void rust_prepare_geometry_read(Node*, RustFFI::GeometryRead, RustFFI::GeometryReadFacts*);
-    static bool rust_scroll_step(Node*, RustFFI::ScrollStep, RustFFI::ScrollStepArguments const*, void* promise);
+    static bool rust_stays_at_scroll_origin(Node*);
 
     bool is_actually_disabled() const;
-    bool is_disabled_form_control() const;
 
-    WebIDL::ExceptionOr<GC::Ptr<Element>> insert_adjacent_element(Utf16View where, GC::Ref<Element> element);
-    WebIDL::ExceptionOr<void> insert_adjacent_text(Utf16View where, Utf16View data);
-
-    using ScrollBehavior = Bindings::ScrollBehavior;
-    using ScrollLogicalPosition = Bindings::ScrollLogicalPosition;
-    using ScrollIntoViewContainer = Bindings::ScrollIntoViewContainer;
-    using ScrollIntoViewOptions = HTML::ScrollIntoViewOptions;
-
-    // https://w3c.github.io/csswg-drafts/cssom-view-1/#dom-element-scrollintoview
-    void scroll_into_view(ScrollIntoViewOptions const&, GC::Ptr<WebIDL::Promise>, ScrollIntoViewMode = ScrollIntoViewMode::Always);
-
-    // https://www.w3.org/TR/wai-aria-1.2/#ARIAMixin
-#define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute) \
-    Optional<Utf16String> name() const;             \
-    void set_##name(Optional<Utf16String> const& value);
-    ENUMERATE_ARIA_ATTRIBUTES
-#undef __ENUMERATE_ARIA_ATTRIBUTE
-
-    // https://www.w3.org/TR/html-aria/#docconformance
-    virtual Optional<ARIA::Role> default_role() const { return {}; }
-
-    // The value of the default ARIA state or property semantics for the given state or property, if the host language
-    // defines one.
-    virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const { return {}; }
-
-    // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
-    bool exclude_from_accessibility_tree() const;
     bool has_display_contents() const;
-    bool is_aria_hidden() const;
 
-    // https://www.w3.org/TR/wai-aria-1.2/#tree_inclusion
-    bool include_in_accessibility_tree() const;
+    // The name of the role of the element, a static string, if it has one.
+    // https://w3c.github.io/core-aam/#roleMappingComputedRole
 
-    bool is_hidden(Layout::BegunRead const& read) const;
-    bool has_hidden_ancestor(Layout::BegunRead const& read) const;
-
-    bool is_referenced() const;
-    bool has_referenced_and_hidden_ancestor(Layout::BegunRead const& read) const;
-
-    HTML::CustomStateSet& ensure_custom_state_set();
-
-    GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
-    bool has_custom_element_definition() const { return !!custom_element_definition(); }
-
-    bool is_defined() const;
     bool is_custom() const;
 
     // https://dom.spec.whatwg.org/#concept-element-is-value
     Optional<Utf16FlyString> is_value() const;
 
-    // https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
-    struct CheckVisibilityOptions {
-        bool check_opacity { false };
-        bool check_visibility_css { false };
-        bool content_visibility_auto { false };
-        bool opacity_property { false };
-        bool visibility_property { false };
-    };
-
-    bool check_visibility(CheckVisibilityOptions const&);
-
     // Whether an intersection observer of any document observes the element.
     bool is_intersection_observation_target() const;
-
-    // The intersection observers that observe the element, a cell of the Rust implementation of IntersectionObserver,
-    // or null.
-    GC::Ptr<GC::ForeignCell> intersection_observer_registrations() const;
-    void set_intersection_observer_registrations(GC::Ref<GC::ForeignCell>);
-
-    // The resize observers that observe the element, a cell of the Rust implementation of ResizeObserver, or null.
-    GC::Ptr<GC::ForeignCell> resize_observer_registrations() const;
-    void set_resize_observer_registrations(GC::Ref<GC::ForeignCell>);
+    // Whether an intersection observer was made with this element as its root.
+    bool is_intersection_observer_root() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_INTERSECTION_OBSERVER_ROOT); }
 
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
     // Returns whether the offset changed.
     bool store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
-
-    // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
-    // NB: libweb_rust works out the translation mode, see Rust/src/html/html_element.rs.
-    using TranslationMode = RustFFI::TranslationMode;
-    TranslationMode translation_mode() const;
 
     enum class Directionality {
         Ltr,
         Rtl,
     };
     Directionality directionality() const;
-    Optional<Directionality> directionality_unless_from_parent() const;
-
-    bool is_inside_svg_paint_resource() const { return m_is_inside_svg_paint_resource; }
-    void set_is_inside_svg_paint_resource(bool value) { m_is_inside_svg_paint_resource = value; }
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
-
-    virtual GC::Ptr<GC::Function<void()>> take_lazy_load_resumption_steps(Badge<DOM::Document>)
-    {
-        return nullptr;
-    }
 
     // https://drafts.csswg.org/css-position-4/#in-the-top-layer
     // An element el is in the top layer if el is contained in its node document’s top layer
@@ -748,156 +334,52 @@ public:
     // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
     bool rendered_in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER; }
 
-    ProximityToTheViewport proximity_to_the_viewport() const;
-    void determine_proximity_to_the_viewport(Layout::BegunRead const& read);
-
-    // https://w3c.github.io/paint-timing/#set-of-elements-with-rendered-text
-    bool is_relevant_to_the_user();
-
-    // https://drafts.csswg.org/css-contain-2/#skips-its-contents
-    bool skips_its_contents();
-
-    bool matches_link_pseudo_class() const;
-    bool matches_visited_pseudo_class() const;
-    bool matches_local_link_pseudo_class() const;
-
-    void schedule_list_item_renumber_for_list_owner();
-    bool list_item_renumber_affects_rendered_content() const;
-    bool after_pseudo_element_style_depends_on_list_item_counter() const;
-
-    bool captured_in_a_view_transition() const;
-    void set_captured_in_a_view_transition(bool);
-
     // https://drafts.csswg.org/css-images-4/#element-not-rendered
     bool not_rendered(Layout::BegunRead const& read) const;
-
-    bool meets_focusable_area_rendering_requirements() const;
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-scoped-view-transition-name
     Optional<Utf16FlyString> document_scoped_view_transition_name();
 
-    WebIDL::ExceptionOr<void> set_pointer_capture(WebIDL::Long pointer_id);
-    WebIDL::ExceptionOr<void> release_pointer_capture(WebIDL::Long pointer_id);
-    bool has_pointer_capture(WebIDL::Long pointer_id) const;
-
-    virtual bool contributes_a_script_blocking_style_sheet() const { return false; }
-
-    void set_had_duplicate_attribute_during_tokenization(Badge<HTML::HTMLParser>);
-    bool had_duplicate_attribute_during_tokenization() const;
-
-    GC::Ref<CSS::StylePropertyMapReadOnly> computed_style_map();
-
-    // https://html.spec.whatwg.org/multipage/dom.html#block-rendering
-    void block_rendering();
-    // https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
-    void unblock_rendering();
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#potentially-render-blocking
-    bool is_potentially_render_blocking();
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#implicitly-potentially-render-blocking
-    virtual bool is_implicitly_potentially_render_blocking() const { return false; }
-
     virtual void initialize_element() { }
-
-    void prepare_for_style_computation(Badge<CSS::StyleComputer>) { prepare_for_style_computation(); }
-    virtual bool needs_preparation_for_style_computation() const { return false; }
 
     // Whether the element holds a style node whose initial features the style engine has not been told yet.
     bool initial_style_features_pending() const { return has_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING); }
-    void set_initial_style_features_pending(bool value) { set_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING, value); }
-
-    // Unregisters the anchor names this element registered in the tree scope `tree_root` is the root of.
-    void unregister_anchor_names_before_leaving_tree_scope(Badge<Node>, Node& tree_root);
 
     // The state the element's class keeps in its core, which libweb_rust reads and writes, see
     // Rust/src/dom/element_core.rs.
     u8 class_state() const { return m_element_core.class_state; }
 
-    using ConditionalFinalizeBase = Element;
+    // The RustFFI::HTML_ELEMENT_STATE_* bits of an HTML element.
+    u8 html_element_state() const { return m_element_core.html_element_state; }
+
+    bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
+    bool has_element_style_flag(u16 flag) const { return m_element_core.style_flags & flag; }
 
 protected:
-    // The presentational hints of the classes whose steps are in C++, see Rust/src/dom/element_steps.rs, which
-    // attribute_is_presentational_hint() and append_presentational_hints() run.
-    virtual bool is_presentational_hint(Utf16FlyString const&) const { return false; }
-    virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const { }
-    // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
-    // say, see Rust/src/dom/element_steps.rs, which Rust/src/css/style/element_facts.rs asks.
-    virtual CSS::ElementBoxKind box_kind() const;
-
     explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
 
-    void set_class_state(u8 state) { m_element_core.class_state = state; }
-
-    bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
-    void set_element_core_flag(u8 flag, bool value) { m_element_core.flags = static_cast<u8>(value ? (m_element_core.flags | flag) : (m_element_core.flags & ~flag)); }
     bool has_element_state_flag(u8 flag) const { return m_element_core.state_flags & flag; }
     void set_element_state_flag(u8 flag, bool value) { m_element_core.state_flags = static_cast<u8>(value ? (m_element_core.state_flags | flag) : (m_element_core.state_flags & ~flag)); }
-
-    virtual void inserted() override;
-    virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
-    virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
-
-    virtual void children_changed(ChildrenChangedMetadata const&) override;
-    virtual i32 default_tab_index_value() const;
-
-    // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-    MUST_UPCALL virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
-
-    virtual void computed_properties_changed() { }
-    virtual void prepare_for_style_computation() { }
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
     virtual size_t external_memory_size() const override;
 
-    bool id_reference_exists(Utf16View) const;
-
-    CustomElementState custom_element_state() const { return m_custom_element_state; }
-
-    template<typename>
-    friend class HTML::HTMLOrSVGOrMathMLElement;
-
-    void play_or_cancel_animations_after_display_property_change();
-    void clear_element_reference_pseudo_elements();
+    CustomElementState custom_element_state() const { return static_cast<CustomElementState>(m_element_core.custom_element_state); }
 
     struct RareData;
 
-public:
-    void bump_dom_tree_version_for_attribute_change();
-
 private:
-    void publish_implicit_anchor_element();
-    void clear_custom_highlight_styles();
-
-    void install_custom_property_data(Layout::BegunRead const& read, Optional<CSS::PseudoElement>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
     void synchronize_style_attribute() const;
     bool style_attribute_is_watched_as_it_changes() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
 
-    using PseudoElementData = HashMap<CSS::PseudoElement, GC::Ref<PseudoElement>>;
-
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
-    friend class SlottableMixin;
-    SlottableMixin::RareData* slottable_rare_data();
-    SlottableMixin::RareData& ensure_slottable_rare_data();
-    friend class ARIA::ARIAMixin;
-    ARIA::ARIAMixin::RareData* aria_rare_data();
-    ARIA::ARIAMixin::RareData const* aria_rare_data() const;
-    ARIA::ARIAMixin::RareData& ensure_aria_rare_data();
-    RareData& ensure_element_rare_data() const;
     RareData* element_rare_data();
     RareData const* element_rare_data() const;
-    PseudoElementData* pseudo_element_data();
-    PseudoElementData const* pseudo_element_data() const;
-
-    void apply_computed_style_to_layout_node_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
-    void apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Layout::BegunRead const& read, CSS::RequiredInvalidationAfterStyleChange const&);
-    void update_anchor_name_registry(CSS::ComputedValues const* old_computed_values, CSS::ComputedValues const& new_computed_values);
-    void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
-
-    void enqueue_an_element_on_the_appropriate_element_queue();
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.
@@ -906,53 +388,14 @@ private:
         RustFFI::ElementCore m_element_core;
     };
 
-    // A consumer handle mirroring StyleEngine's authoritative style-record column. C++ consumers
-    // borrow the record-owned computed-values view rather than retaining one complete style per
-    // element.
-    CSS::InstalledStyle m_installed_style;
-    u64 m_animation_subtree_style_generation { 0 };
+    // The synthetic pseudo-elements of the element, as a bit for each type.
+    u32 synthetic_pseudo_elements() const;
+    // The style of a pseudo-element, or null if the element has no such pseudo-element.
+    CSS::InstalledStyle* pseudo_element_style(CSS::PseudoElement) const;
 
-    void note_style_moved_for_animations();
-
-    void register_element_reference_pseudo_element(CSS::PseudoElement type, GC::Ref<Element> element);
-    SyntheticPseudoElement& ensure_synthetic_pseudo_element(CSS::PseudoElement) const;
-
-    friend class Attr;
     friend struct RustAttributeHooks;
     friend struct RustElementObjectHooks;
     friend class RustDOMHooks;
-
-    // Authoritative dependency marks left by this element's latest style computation.
-    bool m_style_uses_attr_css_function : 1 { false };
-    bool m_style_uses_if_css_function : 1 { false };
-    bool m_style_depends_on_viewport_metrics : 1 { false };
-    bool m_style_uses_custom_function : 1 { false };
-    bool m_style_depends_on_size_container_query : 1 { false };
-    bool m_style_depends_on_style_container_query : 1 { false };
-    bool m_is_style_query_container : 1 { false };
-    bool m_is_size_query_container : 1 { false };
-    bool m_style_uses_tree_counting_function : 1 { false };
-    bool m_has_name : 1 { false };
-    // Whether the style attribute was set while the element was not connected, so that whether Content Security
-    // Policy blocks it is decided when the element is inserted.
-    bool m_style_attribute_awaits_content_security_policy_check : 1 { false };
-    bool m_is_inside_svg_paint_resource : 1 { false };
-
-    // https://dom.spec.whatwg.org/#concept-element-custom-element-state
-    CustomElementState m_custom_element_state { CustomElementState::Undefined };
-
-protected:
-    // The state of an HTML::HTMLElement that fits in bits, kept here, in a byte that is free, so that an HTML element
-    // is no larger than an element. The content editable state is in the low bits.
-    // NB: libweb_rust reads and writes this as ElementPrefix::html_element_state.
-    u8 m_html_element_state { RustFFI::HTML_ELEMENT_STATE_OF_NEW_ELEMENT };
-
-private:
-    // NB: This is declared next to the flags above, so that they pack without padding.
-    GC::Member<CSS::CSSStyleProperties> m_inline_style;
-
-    // NB: libweb_rust caches the element's language here, see Rust/src/dom/language.rs.
-    Optional<Utf16String> m_lang_value;
 };
 
 inline GC::Ptr<Element> Node::parent_element()
@@ -993,8 +436,6 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 // The callbacks of the attribute algorithms in libweb_rust (see Rust/src/dom/attributes.rs), which DOM::Node registers
 // with the other DOM hooks.
 struct RustAttributeHooks {
-    static void attribute_changed(Node*, QualifiedName::Impl*, size_t old_value, size_t new_value, u8 steps);
-    static void synchronize_style_attribute(Node*);
     static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
 

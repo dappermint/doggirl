@@ -12,6 +12,9 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
 
+#[cfg(web_idl_bindings)]
+use crate::bindings::conversions::FrozenArray;
+use crate::bindings::conversions::WorldArrays;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{
@@ -118,6 +121,7 @@ pub(crate) struct GamepadHapticActuator {
     // Represents the effects supported by the actuator.
     #[gc(untraced)]
     effects: Vec<GamepadHapticEffectType>,
+    effects_arrays: WorldArrays,
 
     // https://w3c.github.io/gamepad/#dfn-playingeffectpromise
     // The completion steps for playing some effect, or null if no effect is playing.
@@ -180,6 +184,7 @@ impl GamepadHapticActuator {
             window: window.clone(),
             document_became_hidden_observer: GcRefCell::new(None),
             effects: supported_effects_list,
+            effects_arrays: WorldArrays::default(),
             playing_effect_completion_steps: GcRefCell::new(None),
             playing_effect_timer: GcRefCell::new(None),
         });
@@ -192,8 +197,10 @@ impl GamepadHapticActuator {
         gamepad_haptic_actuator
     }
 
-    pub(crate) fn effects(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<GamepadHapticEffectType>> {
-        Ok(self.effects.clone())
+    #[cfg(web_idl_bindings)]
+    pub(crate) fn effects(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.effects_arrays
+            .get_or_create(cx, || FrozenArray::from_values(cx, self.effects.clone()))
     }
 
     // https://w3c.github.io/gamepad/#dfn-valid-effect
@@ -299,10 +306,7 @@ impl GamepadHapticActuator {
         if Self::current_document_is_hidden_or_inactive(vm) {
             promise.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("Haptics are not allowed in a hidden document"),
-                ),
+                Exception::dom("InvalidStateError", "Haptics are not allowed in a hidden document"),
             );
             return Ok(());
         }
@@ -312,10 +316,7 @@ impl GamepadHapticActuator {
         if !this.can_play_effect_with_type(r#type) {
             promise.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "NotSupportedError",
-                    Utf16String::from_utf8("Gamepad does not support this effect"),
-                ),
+                Exception::dom("NotSupportedError", "Gamepad does not support this effect"),
             );
             return Ok(());
         }
@@ -338,10 +339,7 @@ impl GamepadHapticActuator {
         if Self::current_document_is_hidden_or_inactive(vm) {
             promise.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("Haptics are not allowed in a hidden document"),
-                ),
+                Exception::dom("InvalidStateError", "Haptics are not allowed in a hidden document"),
             );
             return Ok(());
         }

@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use super::dominators::CachedDominators;
 use super::dominators::Dominators;
 use super::verify::verify_with;
 use crate::code::Repr;
@@ -21,9 +20,9 @@ fn verify(graph: &Graph) -> Result<(), String> {
     verify_with(graph, &crate::test_work()).map_err(|errors| errors.to_string())
 }
 
-fn run_with_dominators(pass: fn(&mut Graph, &ak::Zone, &mut CachedDominators) -> bool, graph: &mut Graph) {
+fn run_with_dominators(pass: super::DominatorPass, graph: &mut Graph) {
     let work = crate::test_zone();
-    pass(graph, work, &mut CachedDominators::new_in(work));
+    pass(graph, work, &mut Dominators::new_in(work));
 }
 
 fn node<'z>(graph: &mut Graph<'z>, op: Op<'z>, inputs: Vec<NodeId>, repr: Option<Repr>) -> NodeId {
@@ -171,6 +170,7 @@ fn verifier_rejects_slow_path_outputs_away_from_their_call() {
     let call = node(
         &mut graph,
         Op::CallSlowPath {
+            call: None,
             opcode: crate::bytecode::OpCode::GetIterator,
             executable: 0,
             pc: 0,
@@ -355,7 +355,7 @@ fn element_counts_move_out_of_loops_that_only_store_elements() {
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
 
-    run_with_dominators(super::licm::run_with_dominators, &mut graph);
+    run_with_dominators(super::licm::run, &mut graph);
     assert!(graph.blocks[0].body.contains(&length), "{:?}", graph.blocks);
     assert_eq!(graph.blocks[1].body, vec![store]);
 }
@@ -380,6 +380,7 @@ fn loads_of_slots_that_nothing_writes_move_out_of_loops_that_call() {
     let call = node(
         &mut graph,
         Op::Generic {
+            call: None,
             opcode: crate::bytecode::OpCode::Call,
             executable: 0,
             pc: 0,
@@ -414,7 +415,7 @@ fn loads_of_slots_that_nothing_writes_move_out_of_loops_that_call() {
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
 
-    run_with_dominators(super::licm::run_with_dominators, &mut graph);
+    run_with_dominators(super::licm::run, &mut graph);
     assert_eq!(graph.blocks[0].body, vec![unwritten], "{:?}", graph.blocks);
     assert_eq!(graph.blocks[1].body, vec![written, call]);
     verify(&graph).unwrap();
@@ -428,6 +429,7 @@ fn direct_getter(field: crate::snapshot::DirectGetterField) -> &'static crate::s
         },
         wrapper_implementation: 8,
         wrappers: Default::default(),
+        receiver_wrapper: None,
         field,
     })
 }
@@ -466,6 +468,7 @@ fn direct_getter_loads_are_reused_until_a_call_may_change_the_field() {
     let call = node(
         &mut graph,
         Op::Generic {
+            call: None,
             opcode: crate::bytecode::OpCode::Call,
             executable: 0,
             pc: 0,
@@ -532,6 +535,7 @@ fn typed_array_storage_offsets_are_reused_across_stores_but_not_calls() {
     let call = node(
         &mut graph,
         Op::Generic {
+            call: None,
             opcode: crate::bytecode::OpCode::Call,
             executable: 0,
             pc: 0,
@@ -627,7 +631,7 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_also_grow_an_array() {
     let ret = node(&mut graph, Op::Return, vec![object], None);
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
-    run_with_dominators(super::licm::run_with_dominators, &mut graph);
+    run_with_dominators(super::licm::run, &mut graph);
     for metadata in [length, offset, data] {
         assert!(graph.blocks[0].body.contains(&metadata));
     }
@@ -636,6 +640,53 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_also_grow_an_array() {
     //     such address: the store itself keeps the typed array alive.
     assert_eq!(graph.node(store).inputs.last(), Some(&address));
     verify(&graph).unwrap();
+}
+
+/// Stores to a typed array change no element of an ordinary array, so its known elements stay known.
+#[test]
+fn elements_of_arrays_stay_known_across_stores_to_typed_arrays() {
+    use crate::ir::{ElementsKind, TypedArrayElement};
+    let typed = ElementsKind::TypedArray(TypedArrayElement::Float32);
+    for (stored, is_known) in [(typed, true), (ElementsKind::Packed, false)] {
+        let mut graph = Graph::default();
+        graph.add_block(Block::default());
+        let array = node(&mut graph, Op::LoadSlot { slot: 0 }, vec![], Some(Repr::Tagged));
+        let address = node(&mut graph, Op::CellAddress, vec![array], Some(Repr::Pointer));
+        let other = node(&mut graph, Op::LoadSlot { slot: 1 }, vec![], Some(Repr::Tagged));
+        let other_address = node(&mut graph, Op::CellAddress, vec![other], Some(Repr::Pointer));
+        let zero = node(&mut graph, Op::Constant(0), vec![], Some(Repr::Int32));
+        let load_op = Op::LoadElementAt {
+            kind: ElementsKind::Packed,
+        };
+        let first = node(&mut graph, load_op.clone(), vec![address, zero], Some(Repr::Tagged));
+        graph.blocks[0]
+            .body
+            .extend([array, address, other, other_address, first]);
+        let store_op = Op::StoreElementAt { kind: stored };
+        let store = if stored == typed {
+            let offset = node(
+                &mut graph,
+                Op::LoadTypedArrayDataOffset,
+                vec![other_address],
+                Some(Repr::Pointer),
+            );
+            let data = node(&mut graph, Op::TypedArrayDataAddress, vec![offset], Some(Repr::Pointer));
+            let number = node(&mut graph, Op::Constant(0), vec![], Some(Repr::Float64));
+            graph.blocks[0].body.extend([offset, data]);
+            node(&mut graph, store_op, vec![data, zero, number, other_address], None)
+        } else {
+            node(&mut graph, store_op, vec![other_address, zero, other], None)
+        };
+        let second = node(&mut graph, load_op, vec![address, zero], Some(Repr::Tagged));
+        graph.blocks[0].body.extend([store, second]);
+        let ret = node(&mut graph, Op::Return, vec![second], None);
+        graph.blocks[0].control = Some(ret);
+        verify(&graph).unwrap();
+        super::check_elimination::run(&mut graph, crate::test_zone(), &mut crate::test_steps());
+        assert_eq!(!graph.blocks[0].body.contains(&second), is_known);
+        assert_eq!(graph.node(ret).inputs[0], if is_known { first } else { second });
+        verify(&graph).unwrap();
+    }
 }
 
 /// An access of a typed array through its data address alone keeps nothing alive, so the verifier rejects it.
@@ -1236,6 +1287,7 @@ fn frame_writes_after_slow_paths_that_may_initialize_the_frame_check_first() {
     let call = node(
         &mut graph,
         Op::CallSlowPath {
+            call: None,
             opcode: crate::bytecode::OpCode::GetIterator,
             executable: 0,
             pc: 0,
@@ -1327,7 +1379,7 @@ fn hoisted_checks_gate_exits_by_the_loop_headers_executable() {
         graph.blocks[2].control = Some(ret);
         graph.exit_sites.push((failed_executable, 77, ExitKind::NotObject));
         verify(&graph).unwrap();
-        run_with_dominators(super::licm::run_with_dominators, &mut graph);
+        run_with_dominators(super::licm::run, &mut graph);
         verify(&graph).unwrap();
         assert_eq!(graph.blocks[0].body.contains(&check), failed_executable == 0);
         let recovery = graph.frame_state(graph.node(check).frame_state.unwrap());
@@ -1559,7 +1611,7 @@ fn overflow_checks_removed_by_bounds_checks_check_the_counters_of_their_counts()
         graph.blocks[5].control = Some(ret);
 
         verify(&graph).unwrap();
-        run_with_dominators(super::bounds_check_elimination::run_with_dominators, &mut graph);
+        run_with_dominators(super::bounds_check_elimination::run, &mut graph);
         verify(&graph).unwrap();
 
         let guarded = graph.blocks[1].body.iter().any(|node| {
@@ -1574,18 +1626,17 @@ fn overflow_checks_removed_by_bounds_checks_check_the_counters_of_their_counts()
 
 #[test]
 fn another_dead_code_sweep_depends_on_changes_to_the_graph() {
+    use super::{Run, run_pass};
     let mut work = crate::test_work();
     let mut steps = crate::test_steps();
-    let run_dce = |graph: &mut Graph, work: &mut ak::Zone| work.scope(|work| super::dce::run(graph, work).folded_branches);
-    let run_ea = |graph: &mut Graph, work: &mut ak::Zone, steps: &mut [ak::Zone; 2]| {
-        let changed = work.scope(|work| super::escape_analysis::run_checked(graph, work, &mut steps[0]));
-        steps[0].reset();
-        changed
+    let mut sweep = |graph: &mut Graph, pass, mut needed| {
+        run_pass(pass, graph, &mut work, &mut steps, &mut needed).unwrap();
+        needed
     };
     let (mut graph, condition) = diamond();
-    let dce_changed = run_dce(&mut graph, &mut work);
-    assert!(!dce_changed);
-    assert!(!run_ea(&mut graph, &mut work, &mut steps));
+    let needed = sweep(&mut graph, Run::DeadCodeElimination, true);
+    assert!(!needed);
+    assert!(!sweep(&mut graph, Run::EscapeAnalysis, needed));
 
     let allocation = graph.add(
         Op::AllocateObject {
@@ -1597,20 +1648,21 @@ fn another_dead_code_sweep_depends_on_changes_to_the_graph() {
         Some(Repr::Tagged),
     );
     graph.blocks[0].body.push(allocation);
-    assert!(run_ea(&mut graph, &mut work, &mut steps));
+    assert!(sweep(&mut graph, Run::EscapeAnalysis, false));
     assert!(!graph.blocks[0].body.contains(&allocation));
 
     let guard = graph.add(Op::AssumeLegacyArgumentsUnread, &[], None);
     graph.blocks[0].body.push(guard);
     graph.legacy_arguments_guards.push((guard, graph.list(&[condition])));
-    assert!(run_ea(&mut graph, &mut work, &mut steps));
+    assert!(sweep(&mut graph, Run::EscapeAnalysis, false));
     assert!(!graph.blocks[0].body.contains(&guard));
 
     // Returning the condition makes both arms of the diamond redundant.
     graph.blocks[3].control = Some(graph.add(Op::Return, &[condition], None));
-    assert!(run_dce(&mut graph, &mut work));
-    assert!(!run_ea(&mut graph, &mut work, &mut steps));
-    assert!(!run_dce(&mut graph, &mut work));
+    let needed = sweep(&mut graph, Run::DeadCodeElimination, true);
+    assert!(needed);
+    assert!(sweep(&mut graph, Run::EscapeAnalysis, needed));
+    assert!(!sweep(&mut graph, Run::DeadCodeElimination, needed));
 }
 
 #[test]
@@ -1689,4 +1741,202 @@ fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
     let boxed = graph.node(inserted).inputs[0];
     assert_eq!(graph.node(boxed).op, Op::BoxFloat64);
     assert_eq!(graph.node(boxed).inputs[0], number);
+}
+
+/// A block that checks an object like `checks` say, each check of the value of the one it names, or of the object
+/// itself, and loads a property of what the last check refined. Returns the graph with the checks and the load.
+fn checks_before_a_load(checks: &[(Op<'static>, Option<usize>)]) -> (Graph<'static>, Vec<NodeId>, NodeId) {
+    let mut graph = Graph::default();
+    graph.add_block(Block::default());
+    let object = node(&mut graph, Op::LoadSlot { slot: 0 }, vec![], Some(Repr::Tagged));
+    graph.blocks[0].body.push(object);
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for (op, checked) in checks {
+        let input = checked.map_or(object, |index| nodes[index]);
+        let mut inputs = vec![input];
+        if matches!(op, Op::CheckShape { .. } | Op::CheckElements { .. }) {
+            let address = node(&mut graph, Op::CellAddress, vec![input], Some(Repr::Pointer));
+            graph.blocks[0].body.push(address);
+            inputs.push(address);
+        }
+        let check = node(&mut graph, op.clone(), inputs, Some(Repr::Tagged));
+        graph.nodes[check.index()].frame_state = Some(graph.add_frame_state(empty_frame_state()));
+        graph.blocks[0].body.push(check);
+        nodes.push(check);
+    }
+    let checked = *nodes.last().unwrap();
+    let address = node(&mut graph, Op::CellAddress, vec![checked], Some(Repr::Pointer));
+    let load = node(
+        &mut graph,
+        Op::LoadNamed {
+            offset: 0,
+            holds_data: true,
+        },
+        vec![checked, address],
+        Some(Repr::Tagged),
+    );
+    let ret = node(&mut graph, Op::Return, vec![load], None);
+    graph.blocks[0].body.extend([address, load]);
+    graph.blocks[0].control = Some(ret);
+    verify(&graph).unwrap();
+    (graph, nodes, load)
+}
+
+fn empty_frame_state() -> crate::ir::FrameState<'static> {
+    crate::ir::FrameState {
+        executable: 0,
+        pc: 0,
+        mode: crate::code::ResumeMode::ResumeAt,
+        values: ak::ZoneVec::new_in(crate::test_zone()),
+        in_frame: ak::ZoneVec::new_in(crate::test_zone()),
+        parent: None,
+        passed_argument_count: None,
+        legacy_arguments: 0..0,
+    }
+}
+
+fn check_shape(shapes: &[u64]) -> Op<'static> {
+    Op::CheckShape {
+        shapes: crate::test_zone().alloc_slice_from_iter(shapes.iter().map(|shape| crate::ir::ShapeCheck {
+            shape: crate::snapshot::CellId::from_address(*shape),
+            dictionary_generation: None,
+        })),
+    }
+}
+
+fn eliminate_checks(graph: &mut Graph) {
+    super::check_elimination::run(graph, crate::test_zone(), &mut crate::test_steps());
+    verify(graph).unwrap();
+}
+
+/// What uses a check that is removed depends on the check that established what it tests, and not on whatever checked
+/// the value last.
+#[test]
+fn uses_of_removed_checks_depend_on_what_established_them() {
+    use crate::ir::ElementsKind;
+    let elements = || Op::CheckElements {
+        kind: ElementsKind::Packed,
+    };
+    // The elements check refines the value that the first shape check did, so it stands for both.
+    let (mut graph, checks, load) = checks_before_a_load(&[
+        (Op::CheckObject, None),
+        (check_shape(&[16]), Some(0)),
+        (elements(), Some(1)),
+        (check_shape(&[16, 32]), Some(2)),
+    ]);
+    eliminate_checks(&mut graph);
+    assert!(!graph.blocks[0].body.contains(&checks[3]));
+    assert_eq!(graph.node(load).inputs[0], checks[2]);
+
+    // The first shape check depends on all that the second one's input does.
+    let (mut graph, checks, load) = checks_before_a_load(&[
+        (Op::CheckObject, None),
+        (check_shape(&[16]), Some(0)),
+        (elements(), Some(0)),
+        (check_shape(&[16]), Some(0)),
+    ]);
+    eliminate_checks(&mut graph);
+    assert!(!graph.blocks[0].body.contains(&checks[3]));
+    assert_eq!(graph.node(load).inputs[0], checks[1]);
+
+    // No value depends on both checks, so the last one stays.
+    let (mut graph, checks, load) = checks_before_a_load(&[
+        (Op::CheckObject, None),
+        (check_shape(&[16]), Some(0)),
+        (elements(), Some(0)),
+        (check_shape(&[16]), Some(2)),
+    ]);
+    eliminate_checks(&mut graph);
+    assert!(graph.blocks[0].body.contains(&checks[3]));
+    assert_eq!(graph.node(load).inputs[0], checks[3]);
+}
+
+/// Where paths that established a shape with different checks meet, a check of it stays, even if both paths have the
+/// same check of something else.
+#[test]
+fn checks_known_from_different_paths_stay() {
+    let (mut graph, condition) = diamond();
+    let object = node(&mut graph, Op::LoadSlot { slot: 5 }, vec![], Some(Repr::Tagged));
+    let check = |graph: &mut Graph<'static>, block: usize, op: Op<'static>, value: NodeId| {
+        let mut inputs = vec![value];
+        if matches!(op, Op::CheckShape { .. }) {
+            let address = node(graph, Op::CellAddress, vec![value], Some(Repr::Pointer));
+            graph.blocks[block].body.push(address);
+            inputs.push(address);
+        }
+        let check = node(graph, op, inputs, Some(Repr::Tagged));
+        graph.nodes[check.index()].frame_state = Some(graph.add_frame_state(empty_frame_state()));
+        graph.blocks[block].body.push(check);
+        check
+    };
+    graph.blocks[0].body.push(object);
+    let is_object = check(&mut graph, 0, Op::CheckObject, object);
+    check(&mut graph, 1, check_shape(&[16]), is_object);
+    check(&mut graph, 2, check_shape(&[32]), is_object);
+    let is_object_again = check(&mut graph, 3, Op::CheckObject, object);
+    let shaped = check(&mut graph, 3, check_shape(&[16, 32]), is_object_again);
+    let ret = node(&mut graph, Op::Return, vec![shaped], None);
+    graph.blocks[3].control = Some(ret);
+    verify(&graph).unwrap();
+    eliminate_checks(&mut graph);
+    assert!(graph.blocks[0].body.starts_with(&[condition]));
+    assert!(!graph.blocks[3].body.contains(&is_object_again));
+    assert!(graph.blocks[3].body.contains(&shaped));
+    assert_eq!(graph.node(shaped).inputs[0], is_object);
+}
+
+/// A check that makes no value is no input of the loads that rely on it, so loads after one that stays in a loop stay
+/// too, and those before it move out.
+#[test]
+fn loads_do_not_move_above_checks_without_a_value() {
+    use crate::ir::Locations;
+    let mut graph = Graph::default();
+    for predecessors in [vec![], vec![BlockId(0), BlockId(1)], vec![BlockId(1)]] {
+        graph.add_block(Block {
+            predecessors: graph.list(&predecessors),
+            ..Block::default()
+        });
+    }
+    let object = node(&mut graph, Op::LoadSlot { slot: 0 }, vec![], Some(Repr::Tagged));
+    let address = node(&mut graph, Op::CellAddress, vec![object], Some(Repr::Pointer));
+    let enter = node(&mut graph, Op::Jump { target: BlockId(1) }, vec![], None);
+    graph.blocks[0].body.extend([object, address]);
+    graph.blocks[0].control = Some(enter);
+    let mut load = |offset| {
+        node(
+            &mut graph,
+            Op::LoadNamed {
+                offset,
+                holds_data: true,
+            },
+            vec![object, address],
+            Some(Repr::Tagged),
+        )
+    };
+    let (before, after) = (load(0), load(1));
+    let assume = node(&mut graph, Op::AssumeValid, vec![], None);
+    graph.nodes[assume.index()].frame_state = Some(graph.add_frame_state(empty_frame_state()));
+    // NB: The code stays valid for as long as nothing the loop writes can change that.
+    let store = node(&mut graph, Op::StoreSlot { slot: 1 }, vec![object], None);
+    assert!(!graph.node(store).op.properties().writes.intersects(Locations::NAMED));
+    let more = node(
+        &mut graph,
+        Op::Branch {
+            condition: BranchCondition::Undefined,
+            if_true: BlockId(1),
+            if_false: BlockId(2),
+        },
+        vec![after],
+        None,
+    );
+    graph.blocks[1].is_loop_header = true;
+    graph.blocks[1].body.extend([before, assume, after, store]);
+    graph.blocks[1].control = Some(more);
+    let ret = node(&mut graph, Op::Return, vec![before], None);
+    graph.blocks[2].control = Some(ret);
+    verify(&graph).unwrap();
+
+    run_with_dominators(super::licm::run, &mut graph);
+    assert!(graph.blocks[0].body.contains(&before));
+    assert_eq!(graph.blocks[1].body, vec![assume, after, store]);
 }

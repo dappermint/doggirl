@@ -124,9 +124,9 @@ static ErrorOr<void> add_config_paths(StringView test_root_path, Vector<ByteStri
     return {};
 }
 
-static ByteString unique_hostname_within(StringView domain, StringView prefix)
+static String unique_hostname_within(StringView domain, StringView prefix)
 {
-    return ByteString::formatted("{}-{}.{}", prefix, generate_random_uuid().to_byte_string(), domain);
+    return MUST(String::formatted("{}-{}.{}", prefix, generate_random_uuid(), domain));
 }
 
 static ErrorOr<void> load_test_config(StringView test_root_path)
@@ -927,16 +927,14 @@ static void run_screenshot_test(TestWebView& view, TestRunContext& context, Test
         // Try to load and compare against existing expected PNG first.
         auto expectation_file_or_error = Core::MappedFile::map(test.expectation_path);
         if (!expectation_file_or_error.is_error()) {
-            auto decoder = TRY(Gfx::ImageDecoder::try_create_for_raw_bytes(expectation_file_or_error.value()->bytes()));
-            if (decoder) {
-                auto frame = TRY(decoder->frame(0));
-                test.expectation_screenshot = move(frame.image);
+            auto decoder = TRY(Gfx::ImageDecoder::create(expectation_file_or_error.value()->bytes()));
+            auto frame = TRY(decoder->frame(0));
+            test.expectation_screenshot = move(frame.image);
 
-                auto const& expected = *test.expectation_screenshot;
-                auto screenshot_matches = fuzzy_screenshot_match(url, url, actual, expected, test.fuzzy_matches, true);
-                if (screenshot_matches)
-                    return TestResult::Pass;
-            }
+            auto const& expected = *test.expectation_screenshot;
+            auto screenshot_matches = fuzzy_screenshot_match(url, url, actual, expected, test.fuzzy_matches, true);
+            if (screenshot_matches)
+                return TestResult::Pass;
         }
 
         // Screenshots don't match (or expected file doesn't exist yet).
@@ -1091,8 +1089,10 @@ static void run_test(TestWebView& view, TestRunContext& context, size_t test_ind
                 if (s_loaded_under_shared_domain.contains_slow(test.input_path))
                     domain = is_loaded_from_insecure_origin ? "shared.test"sv : "shared.localhost"sv;
                 auto hostname = unique_hostname_within(domain, "test-web"sv);
+                view.set_echo_server_hostname(hostname);
                 url = URL::Parser::basic_parse(ByteString::formatted("{}://{}:{}/static/{}", is_loaded_over_https ? "https"sv : "http"sv, hostname, echo_server_port.value(), relative_path.value())).release_value();
             } else {
+                view.set_echo_server_hostname(unique_hostname_within("localhost"sv, "test-web"sv));
                 url = URL::create_with_file_scheme(real_path).release_value();
             }
 
@@ -1148,6 +1148,9 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
                         add_cpp_files = true;
                     if (extension.value == "bin"sv)
                         add_bin_files = true;
+                    if (extension.value.is_one_of("mov"sv, "docx"sv, "sql"sv, "ini"sv)
+                        && (selected_files.is_empty() || allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes))
+                        selected_files.empend(Utf16String::formatted("sample.{}", extension.value), MUST(ByteBuffer::copy("plain text"sv.bytes())));
                 });
         }
 
@@ -1194,12 +1197,12 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
         view.file_picker_closed(move(selected_files));
     };
 
-    view.on_request_color_picker = [&](auto) {
-        view.color_picker_update(Color(255, 0, 0), Web::HTML::ColorPickerUpdateState::Update);
-        view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
+    view.on_request_color_picker = [&](u64 picker_id, auto) {
+        view.color_picker_update(picker_id, Color(255, 0, 0), Web::HTML::ColorPickerUpdateState::Update);
+        view.color_picker_update(picker_id, {}, Web::HTML::ColorPickerUpdateState::Closed);
     };
 
-    view.on_request_alert = [&](auto const&) {
+    view.on_request_alert = [&](auto const&, auto const&) {
         // For tests, just close the alert right away to unblock JS execution.
         view.alert_closed();
     };
@@ -1262,6 +1265,9 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     TRY(collect_screenshot_tests(app, tests, ByteString::formatted("{}/Screenshot", app.test_root_path), "."sv));
 
     tests.remove_all_matching([&](auto const& test) {
+        if (test.relative_path.starts_with("Text/input/WebExtensions/"sv) != app.run_extension_tests)
+            return true;
+
         static constexpr Array support_file_patterns {
             "*/wpt-import/*/support/*"sv,
             "*/wpt-import/*/resources/*"sv,
@@ -1362,9 +1368,11 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
         warnln("test-web: {} of {} views did not finish their initial about:blank load within {} seconds", concurrency - initial_load_tracker.ready_count(), concurrency, app.per_test_timeout_in_seconds);
         return Error::from_string_literal("Timed out waiting for the initial about:blank loads");
     }
-    TRY(app.wait_for_test_extensions(test_run_was_stopped));
-    if (test_run_was_stopped())
-        return s_all_tests_complete->await().release_error();
+    if (app.run_extension_tests) {
+        TRY(app.wait_for_test_extensions(test_run_was_stopped));
+        if (test_run_was_stopped())
+            return s_all_tests_complete->await().release_error();
+    }
 
     // Initialize view display states (used for idle tracking even when not on TTY)
     s_view_display_states.resize(concurrency);
@@ -1424,6 +1432,7 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
             // A test's virtual authenticators live in this process too.
             view->reset_virtual_authenticators();
             view->reset_extension_test_ui();
+            view->reset_display_capture_choice();
 
             // Don't try to reset state if WebContent crashed - it's gone
             if (test_result != TestResult::Crashed) {
@@ -1586,6 +1595,12 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
             }
         }
     }
+    // Helpers may have exited after the last pump of the event loop.
+#if defined(AK_OS_WINDOWS)
+    Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
+#else
+    WebView::Application::process_manager().handle_exited_processes();
+#endif
     bool has_helper_output = test_run_capture.write_helper_process_output();
 
     // Generate result files (JSON data and HTML index)
@@ -1599,8 +1614,13 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     auto crashed_worker_count = test_run_capture.crashed_worker_count();
     if (crashed_worker_count > 0)
         warnln("test-web: {} worker(s) crashed, see the helper process logs", crashed_worker_count);
+    auto crashed_media_helper_count = test_run_capture.crashed_media_helper_count();
+    if (crashed_media_helper_count > 0)
+        warnln("test-web: {} MediaServer or VideoDecoderServer process(es) crashed, see the helper process logs", crashed_media_helper_count);
 
-    return display.fail_count + display.timeout_count + display.crashed_count + tests_remaining + crashed_worker_count;
+    auto failure_count = display.fail_count + display.timeout_count + display.crashed_count + tests_remaining + crashed_worker_count + crashed_media_helper_count;
+    // An exit status wraps around past 255.
+    return static_cast<int>(min(failure_count, 255uz));
 }
 
 static void handle_signal(int signal)
@@ -1667,7 +1687,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     TRY(Core::Directory::create(app->results_directory, Core::Directory::CreateDirectories::Yes));
 
     TRY(app->launch_test_fixtures());
-    TRY(app->load_test_extensions());
+    if (app->run_extension_tests)
+        TRY(app->load_test_extensions());
     TRY(app->create_service_worker_store());
 
     return TestWeb::run_tests(theme, window_size);

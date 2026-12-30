@@ -7,6 +7,7 @@
 #include <AK/Array.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Time.h>
+#include <AK/Vector.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/HSTSStore.h>
 
@@ -121,7 +122,7 @@ void HSTSStore::store_policy(String const& domain, HTTP::HSTS::ParsedHSTSPolicy 
         };
     }
 
-    m_transient_storage.set_policy(domain.to_ascii_lowercase(), stored_policy);
+    m_transient_storage.set_policy(HTTP::HSTS::canonicalize_domain_name(domain), stored_policy);
     m_transient_storage.purge_expired_policies();
 }
 
@@ -134,7 +135,7 @@ bool HSTSStore::is_known_hsts_host(StringView domain)
     // For each Known HSTS Host's domain name, the comparison is done with the given domain name label-by-label
     // (comparing only labels) using an ASCII case-insensitive comparison beginning with the rightmost label,
     // and continuing right-to-left.
-    auto canonical = domain.to_ascii_lowercase_string();
+    auto canonical = HTTP::HSTS::canonicalize_domain_name(domain);
 
     // Congruent Match: If a label-for-label match between a Known HSTS Host's domain name and the given domain name
     // is found -- i.e., there are no further labels to compare -- then the given domain name congruently matches
@@ -172,6 +173,29 @@ void HSTSStore::TransientStorage::set_policies(Policies policies)
 {
     m_policies = move(policies);
     purge_expired_policies();
+
+    // Lookups go by the canonical name of a domain, so a policy saved under a name with a trailing dot would never
+    // match.
+    Vector<String> names_with_trailing_dot;
+    for (auto const& [domain, policy] : m_policies) {
+        if (domain.bytes_as_string_view().ends_with('.'))
+            names_with_trailing_dot.append(domain);
+    }
+    for (auto const& domain : names_with_trailing_dot) {
+        auto policy = m_policies.take(domain).release_value();
+        auto canonical = HTTP::HSTS::canonicalize_domain_name(domain);
+        if (auto other = get_policy(canonical); other.has_value()) {
+            auto last_observed_time = max(policy.last_observed_time, other->last_observed_time);
+            if (other->expiry > policy.expiry || (other->expiry == policy.expiry && other->include_sub_domains))
+                policy = *other;
+            policy.last_observed_time = last_observed_time;
+        }
+        set_policy(canonical, policy);
+
+        // Saving the policy as expired has the next synchronization delete it from the database.
+        policy.expiry = UnixDateTime::earliest();
+        m_dirty_policies.set(domain, policy);
+    }
 }
 
 void HSTSStore::TransientStorage::restore_dirty_policy(String const& domain, StoredPolicy const& policy)

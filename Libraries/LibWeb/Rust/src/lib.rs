@@ -4,19 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// The browser transfers HTML buffers to C++, so both sides must use the same allocator.
-#[cfg(feature = "allocator")]
-extern crate ladybird_allocator;
-
 #[path = "../../../RustDemangle.rs"]
 mod rust_demangle;
 
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+#[cfg(test)]
+#[path = "../../../../Tests/LibRegex/unicode_test_stubs.rs"]
+mod unicode_test_stubs;
+
 pub(crate) mod cow_column;
 pub(crate) mod cow_map;
-#[cfg(not(test))]
 pub mod encoding_declaration_prescan;
 pub mod encoding_detection;
 #[cfg(not(test))]
@@ -27,49 +26,92 @@ pub(crate) mod fork_vec;
 mod gc_test_stubs;
 #[cfg(test)]
 mod gfx_test_stubs;
-pub(crate) mod heap_size;
+pub(crate) use libweb_css_parser::heap_size;
+#[cfg(test)]
+#[path = "../../../../Tests/LibWeb/css_test_stubs.rs"]
+mod css_test_stubs;
 #[cfg(not(test))]
 pub mod incremental_document_parser;
 pub(crate) mod main_thread_cell;
+// The unit tests link the C++ libraries through it that the library's users do.
 #[cfg(test)]
-mod url_test_stubs;
+use ladybird_test_links as _;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod bindings_hooks;
+pub mod compositor;
+pub mod crypto;
 pub(crate) mod css;
 pub mod dom;
+pub mod domurl;
 pub mod editing;
 pub mod html;
+pub mod image_decoder;
 pub(crate) mod layout;
 pub(crate) mod mathml;
 pub(crate) mod namespace;
+pub mod page;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
+pub(crate) use libweb_css_parser::platform;
 pub(crate) mod render_state;
 pub mod selection;
+pub mod service_worker;
 pub(crate) mod stage;
 pub(crate) mod stage_thread;
 pub(crate) mod style_layout_pool;
 pub(crate) mod svg;
-pub mod web_audio;
+pub mod translation;
+mod unicode;
+pub mod webdriver;
 
 // What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
-pub use css::declaration_block::DeclarationBlock as NativeDeclarationBlock;
+pub use css::custom_property_registration;
+pub use css::declaration_block::{
+    CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock, SharedDeclarationBlock,
+};
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
-pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult};
+pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
 pub use css::parser::value_parser::{
     IntersectionObserverMargin, parse_an_intersection_observer_margin, serialize_intersection_observer_margins,
 };
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
+pub use css::style::sheet_input::media_queries_match_document;
+/// The state and the steps of font faces and font computers that are not objects.
+pub mod fonts {
+    pub use crate::css::media_features::FfiViewportSize;
+    pub use crate::css::style::font_computer::{AddFontFaces, FontComputerState};
+    pub use crate::css::style::font_face_descriptors::{FontDisplay, FontFaceDescriptor, FontFaceKey, FontFaceValues};
+    pub use crate::css::style::font_face_snapshot::{FontFaceGroup, FontFaceTable, PublishedFontFace};
+    pub use crate::css::style::font_face_sources::{FontLoadKey, LoadableFontSource, loadable_font_sources};
+    pub use crate::css::style::sheet_fonts::{
+        FontFaceRuleDescriptors, FontFaceRuleId, FontRule, effective_font_face_rules, families_with_font_values,
+        font_face_rules_of_document, font_rules, font_rules_of_rule, length_resolution_context_of_document,
+        set_font_face_rule_descriptor,
+    };
+    pub use crate::css::style::{PublishedFontFaces, scope_sheets::ScopeSheet};
+    pub use crate::css::style_compute::FfiLengthResolutionContext;
+}
+pub use css::style::applied_rules;
+pub use css::style::computed_style_read;
 pub use css::style::scope_sheets;
 pub use css::style::sheet_input;
 pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
+pub use layout::text_chunker::for_each_font_run;
+pub use libweb_css_parser::ua_stylesheets;
+
+pub mod typed_om {
+    pub use crate::css::table_group_builder::transform_matrix;
+    pub use crate::css::typed_om::*;
+}
 
 /// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
 /// the ID of its property, as a Web::CSS::PropertyID.
@@ -79,10 +121,15 @@ pub fn css_property_names() -> impl Iterator<Item = (&'static str, u16)> {
 pub use css::canvas_values;
 pub use css::image_resource_key;
 pub use css::serialize::TextSink;
-pub use css::typed_om;
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
 pub use svg::animation as svg_animation;
+pub use svg::parse_svg_order;
+pub use svg::svg_length_value;
+pub use svg::svg_svg_element::{
+    current_translate_is_writable as svg_current_translate_is_writable,
+    set_current_translate as svg_set_current_translate,
+};
 pub use svg::{
     TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,
     gfx_path_from_path_data, parse_svg_angle, parse_svg_integer, parse_svg_length_list, parse_svg_number,
@@ -140,16 +187,3 @@ pub fn concrete_object_size_without_specified_size(
 extern crate libweb_html_tokenizer;
 
 use crate::rust_panic::abort_on_panic;
-
-unsafe fn bytes_from_raw<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
-    unsafe {
-        if len == 0 {
-            return Some(&[]);
-        }
-        if bytes.is_null() {
-            ak::warnln!("bytes_from_raw: null pointer with non-zero length {len}");
-            return None;
-        }
-        Some(ak::slice_from_raw_parts(bytes, len))
-    }
-}

@@ -1,0 +1,226 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script src="message-queue.js"></script>
+<script>
+    promiseTest(async () => {
+        const { id, uuid } = JSON.parse(await internals.loadTestExtension("bookmarks"));
+        const { nextMessage, messages } = messageQueue();
+        const iframe = document.createElement("iframe");
+        iframe.src = `moz-extension://${uuid}/bookmarks-page.html`;
+        document.body.appendChild(iframe);
+        await nextMessage(message => message.ready);
+        let token = 0;
+        const call = async (method, ...args) => {
+            const id = ++token;
+            iframe.contentWindow.postMessage({ id, call: method, args }, "*");
+            const reply = await nextMessage(message => message.id === id);
+            if (reply.error) throw new Error(reply.error);
+            return reply.result;
+        };
+        const reject = async (description, method, ...args) => {
+            try {
+                await call(method, ...args);
+                println(`${description}: unexpected success`);
+            } catch {
+                println(`${description}: rejected`);
+            }
+        };
+        const event = async (name, id) => (await nextMessage(message => message.event === name && message.id === id)).info;
+        const children = async id => (await call("getChildren", id)).map(node => node.title || node.url).join(", ");
+        const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+
+        const create = async details => {
+            const node = await call("create", details);
+            const info = await event("onCreated", node.id);
+            const [stored] = await call("get", node.id);
+            println(`created ${node.type} "${node.title}" at ${node.index}, matching event: ${same(node, info)}, stored: ${same(node, stored)}`);
+            return node;
+        };
+        const toolbar = "toolbar_____";
+        const folder = await create({ title: "News" });
+        println(`default parent: ${folder.parentId}, dated: ${folder.dateGroupModified >= folder.dateAdded && folder.dateAdded > 0}`);
+        const parentId = folder.id;
+        const page = await create({ parentId, title: "Home", url: "https://EXAMPLE.test" });
+        println(`canonical URL: ${page.url}, same parent: ${page.parentId === parentId}`);
+        const first = await create({ parentId, index: 0, type: "bookmark", title: "First", url: "https://example.test/first" });
+        const nested = await create({ parentId, type: "folder", title: "Nested", index: 100 });
+        const other = await create({ parentId: toolbar, title: "Other" });
+        await reject("invalid URL", "create", { parentId, url: "invalid" });
+        await reject("missing URL", "create", { parentId, type: "bookmark" });
+        await reject("negative index", "create", { parentId, index: -1 });
+        await reject("invalid index", "create", { parentId, index: NaN });
+        await reject("missing parent", "create", { parentId: "missing" });
+        await reject("bookmark as parent", "create", { parentId: page.id });
+        await reject("root", "create", { parentId: "root________" });
+        await reject("unexpected property", "create", { parentId, name: "typo" });
+        for (const placeholder of [null, undefined]) {
+            const node = await call("create", { title: "Optional callback" }, placeholder);
+            await event("onCreated", node.id);
+            println(`optional callback: ${node.title}`);
+        }
+        await reject("extra argument", "create", { title: "Extra" }, "invalid");
+        println(`toolbar: ${await children(toolbar)}`);
+        println(`folder: ${await children(parentId)}`);
+
+        const update = (node, changes) => call("update", node.id, changes);
+        const changed = await update(page, { title: "New title", url: "https://UPDATED.test/path#part" });
+        println(`updated: ${changed.title}, ${changed.url}, same id and date: ${changed.id === page.id && changed.dateAdded === page.dateAdded}`);
+        println(`onChanged: ${JSON.stringify(await event("onChanged", page.id))}`);
+        println(`onChanged: ${JSON.stringify(await event("onChanged", page.id))}`);
+        const renamed = await update(page, { title: "" });
+        println(`cleared title: "${renamed.title}", kept URL: ${renamed.url === changed.url}`);
+        println(`onChanged: ${JSON.stringify(await event("onChanged", page.id))}`);
+        await update(page, { url: renamed.url });
+        const renamedFolder = await update(folder, { title: "Articles" });
+        println(`renamed folder: ${renamedFolder.title}, onChanged: ${JSON.stringify(await event("onChanged", folder.id))}`);
+        for (const placeholder of [null, undefined]) {
+            const unchanged = await call("update", folder.id, { title: "Articles" }, placeholder);
+            println(`optional update callback: ${unchanged.title}`);
+        }
+        await reject("extra update argument", "update", folder.id, { title: "Articles" }, "invalid");
+        await reject("missing item", "update", "missing", { title: "Missing" });
+        await reject("root folder", "update", toolbar, { title: "Changed" });
+        await reject("URL for folder", "update", parentId, { url: "https://example.test/" });
+        await reject("bad URL", "update", page.id, { url: "bad", title: "Wrong" });
+        await reject("empty changes", "update", page.id, {});
+        await reject("unexpected change", "update", page.id, { index: 0 });
+        const [stored] = await call("get", page.id);
+        println(`unchanged after invalid updates: ${same(stored, renamed)}`);
+        println(`redundant update: ${messages.some(message => message.event === "onChanged" && message.id === page.id)}`);
+
+        const move = async (node, destination, expectedParent, expectedIndex) => {
+            const [before] = await call("get", node.id);
+            const moved = await call("move", node.id, destination);
+            const info = await event("onMoved", node.id);
+            const [after] = await call("get", node.id);
+            const oldPosition = info.oldParentId === before.parentId && info.oldIndex === before.index;
+            const newPosition = info.parentId === expectedParent && info.index === expectedIndex;
+            const matches = moved.parentId === info.parentId && moved.index === info.index && same(moved, after);
+            println(`move from ${before.index} to ${moved.index}: old ${oldPosition}, new ${newPosition}, stored ${matches}`);
+        };
+        await reject("self", "move", folder.id, { parentId });
+        await reject("into descendant", "move", folder.id, { parentId: nested.id });
+        await reject("into bookmark", "move", first.id, { parentId: page.id });
+        await reject("unknown target", "move", first.id, { parentId: "missing" });
+        await reject("invalid position", "move", first.id, { index: NaN });
+        await reject("unknown bookmark", "move", "missing", { index: 0 });
+        await reject("move toolbar", "move", toolbar, { parentId });
+        await move(first, { index: 2 }, parentId, 2);
+        println(`moved forward: ${await children(parentId)}`);
+        await move(first, { index: 0 }, parentId, 0);
+        await call("move", first.id, { index: 0 });
+        for (const placeholder of [null, undefined]) {
+            const unchanged = await call("move", first.id, { index: 0 }, placeholder);
+            println(`optional move callback: ${unchanged.index}`);
+        }
+        await reject("extra move argument", "move", first.id, { index: 0 }, "invalid");
+        await move(nested, { parentId: other.id }, other.id, 0);
+        await move(page, { parentId: other.id, index: 0 }, other.id, 0);
+        await move(nested, { parentId: toolbar }, toolbar, 4);
+        await move(folder, {}, toolbar, 4);
+        println(`after moves: ${await children(toolbar)}, remaining in Articles: ${await children(parentId)}`);
+        println(`redundant move: ${messages.some(message => message.event === "onMoved" && message.id === first.id)}`);
+
+        await reject("non-empty folder", "remove", folder.id);
+        await reject("remove toolbar", "removeTree", toolbar);
+        await reject("missing folder", "removeTree", "missing");
+        println(`after failed removals: ${await children(parentId)}`);
+
+        const remove = async (method, node) => {
+            const [before] = await call("get", node.id);
+            const result = await call(method, node.id);
+            const info = await event("onRemoved", node.id);
+            // The removed node has neither timestamps nor children.
+            const { dateAdded, dateGroupModified, ...removed } = before;
+            const matches = info.index === before.index && info.parentId === before.parentId && same(info.node, removed);
+            println(`${method} ${node.type} returned ${result}, matching event: ${matches}`);
+        };
+        await remove("remove", page);
+        await reject("remove twice", "remove", page.id);
+        await remove("remove", other);
+        await remove("removeTree", folder);
+        await reject("removed descendant", "get", first.id);
+        const childEvent = messages.some(message => message.event === "onRemoved" && message.id === first.id);
+        println(`removed child separately: ${childEvent}, remaining: ${await children(toolbar)}`);
+        const leaf = await create({ parentId: nested.id, url: "https://leaf.test/" });
+        await remove("removeTree", leaf);
+        println(`empty: ${(await call("getChildren", nested.id)).length === 0}`);
+        for (const [method, placeholder] of [["remove", null], ["removeTree", undefined]]) {
+            const node = await create({ title: `Callback ${method}` });
+            const result = await call(method, node.id, placeholder);
+            await event("onRemoved", node.id);
+            println(`optional ${method} callback: ${result}`);
+        }
+        await reject("extra remove argument", "remove", nested.id, "invalid");
+        const datedRemoval = { id: "date-removal", type: "folder", title: "Removal", dateAdded: 1, lastModified: 0, children: [{ id: "old-item", type: "bookmark", url: "https://old.test/", dateAdded: 1, lastModified: 0 }] };
+        const removalError = await internals.changeHistoryForTesting(
+            "bookmarks-set",
+            JSON.stringify({ extension: id, items: [datedRemoval] })
+        );
+        if (removalError) throw new Error(removalError);
+        await call("remove", "old-item");
+        await event("onRemoved", "old-item");
+        const [removalParent] = await call("get", "date-removal");
+        println(`remove folder date: ${removalParent.dateGroupModified > 0}`);
+
+        const datedSource = { id: "date-source", type: "folder", title: "Source", dateAdded: 1, lastModified: 0, children: [{ id: "date-item", type: "bookmark", url: "https://date.test/", dateAdded: 1, lastModified: 0 }] };
+        const datedTarget = { id: "date-target", type: "folder", title: "Target", dateAdded: 1, lastModified: 0, children: [] };
+        const dateError = await internals.changeHistoryForTesting(
+            "bookmarks-set",
+            JSON.stringify({ extension: id, items: [datedSource, datedTarget] })
+        );
+        if (dateError) throw new Error(dateError);
+        const datedMove = await call("move", "date-item", { parentId: "date-target" });
+        await event("onMoved", "date-item");
+        const [sourceAfterMove] = await call("get", "date-source");
+        const [targetAfterMove] = await call("get", "date-target");
+        println(`move folder dates: ${sourceAfterMove.dateGroupModified > 0 && targetAfterMove.dateGroupModified > 0 && datedMove.parentId === "date-target"}`);
+
+        const staleItem = { id: "stale", type: "folder", title: "Old", dateAdded: 1, lastModified: 0, children: [] };
+        const stalePage = { id: "stale-page", type: "bookmark", title: "Old page", url: "https://example.test/", dateAdded: 1, lastModified: 0 };
+        const staleError = await internals.changeHistoryForTesting(
+            "bookmarks-set",
+            JSON.stringify({ extension: id, items: [staleItem, stalePage] })
+        );
+        if (staleError) throw new Error(staleError);
+        const unchangedDate = await call("update", "stale", { title: "Old" });
+        println(`same title kept timestamp: ${unchangedDate.dateGroupModified === 0}`);
+        const updatedDate = await call("update", "stale", { title: "New" });
+        await event("onChanged", "stale");
+        println(`updated old timestamp: ${updatedDate.dateGroupModified > 0}`);
+        const pageTimestamp = () => internals.changeHistoryForTesting(
+            "bookmarks-last-modified", JSON.stringify({ extension: id, id: "stale-page" })
+        );
+        const oldPageTimestamp = await pageTimestamp();
+        await call("update", "stale-page", { title: "Old page" });
+        println(`unchanged bookmark timestamp updated: ${oldPageTimestamp === "0" && Number(await pageTimestamp()) > 0}`);
+        let deepTree = { id: "f62", type: "folder", title: "62", children: [] };
+        for (let depth = 61; depth > 0; --depth)
+            deepTree = { id: `f${depth}`, type: "folder", title: String(depth), children: [deepTree] };
+        const setError = await internals.changeHistoryForTesting(
+            "bookmarks-set",
+            JSON.stringify({ extension: id, items: [deepTree] })
+        );
+        if (setError) throw new Error(setError);
+        const last = await create({ parentId: "f62", title: "Last" });
+        const candidate = await create({ title: "Move candidate" });
+        await reject("move depth limit", "move", candidate.id, { parentId: last.id });
+        println(`move rejection kept parent: ${(await call("get", candidate.id))[0].parentId === toolbar}`);
+        await reject("folder depth limit", "create", { parentId: last.id, title: "Too deep" });
+        await reject("bookmark depth limit", "create", { parentId: last.id, url: "https://example.test/" });
+        println(`depth still readable: ${(await call("getChildren", last.id)).length === 0 && (await call("get", "f62"))[0].id === "f62"}`);
+        println(`depth rejection emitted event: ${messages.some(message => message.event === "onCreated" && message.info.parentId === last.id)}`);
+
+        const datedItem = { id: "dated", type: "folder", title: "Dated", dateAdded: 1, lastModified: 2, children: [] };
+        const datedError = await internals.changeHistoryForTesting(
+            "bookmarks-set",
+            JSON.stringify({ extension: id, items: [datedItem] })
+        );
+        if (datedError) throw new Error(datedError);
+        await create({ parentId: "dated", url: "https://date.test/" });
+        const [dated] = await call("get", "dated");
+        println(`parent date after insertion: ${dated.dateGroupModified > 2}`);
+
+        await internals.unloadExtension(id);
+    });
+</script>

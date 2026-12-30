@@ -11,8 +11,8 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/DocumentLoading.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 
 namespace Web {
 
@@ -23,6 +23,6 @@ bool build_xml_document(DOM::Document& document, ReadonlyBytes data, Optional<St
 GC::Ref<HTML::PendingDocument> load_document(GC::Ref<HTML::NavigationParams> navigation_params, HTML::DocumentLoadingAlgorithm algorithm, MimeSniff::MimeType const& type);
 bool can_load_document_with_type(MimeSniff::MimeType const&);
 
-GC::Ref<HTML::PendingDocument> load_pdf_viewer(GC::Ref<HTML::NavigationParams>, GC::Ref<Fetch::Infrastructure::ResponseView>);
+ErrorOr<GC::Ref<HTML::PendingDocument>> load_pdf_viewer(GC::Ref<HTML::NavigationParams>, GC::Ref<Fetch::Infrastructure::ResponseView>);
 
 }

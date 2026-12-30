@@ -13,3 +13,5 @@ transformed rect matches updated visual contexts: true
 nested fragment x: 38
 visual context updates after fragment read: (none)
 fragment matches updated visual contexts: true
+inline left edges: 8 8
+transformed inline left edges: 18 18

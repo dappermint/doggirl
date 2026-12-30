@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use encoding_rs::{Encoding, UTF_8};
+use libhttp_rust::header_list::HeaderList;
 use libjs_rust::api::{Trace, Value, Vm};
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
@@ -26,8 +27,9 @@ use libweb_rust::dom::document_loading::{
     set_document_encoding, sniff_document_encoding,
 };
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::node_core::DocumentLoadingFlag;
+use libweb_rust::dom::node_core::{DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED, DocumentLoadingFlag};
 use libweb_rust::incremental_document_parser::start_incremental_document_parser;
+use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -35,13 +37,11 @@ use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::fetch::body::{ProcessBody, fully_read};
-use crate::fetch::infrastructure::http::header_list::CppHeaderList;
-use crate::fetch::infrastructure::http::response_view::{CppResponseView, mime_type_if_not_null};
+use crate::fetch::infrastructure::http::response_view::{InfrastructureResponse, mime_type_if_not_null};
 use crate::html::html_link_element::{LinkHeaderPhase, process_link_headers};
 use crate::html::navigation_params::CppNavigationParams;
 
 unsafe extern "C" {
-    fn web_dom_document_navigation_parser_was_aborted(document: *mut c_void) -> bool;
     /// Runs `steps` with `cell` once scripts may run for the document.
     fn web_dom_document_set_deferred_parser_start(
         document: *mut c_void,
@@ -50,14 +50,16 @@ unsafe extern "C" {
     );
     fn web_dom_document_set_parser_cannot_change_the_mode(document: *mut c_void, parser_cannot_change_the_mode: bool);
     fn web_dom_document_set_no_quirks_mode(document: *mut c_void);
-    fn web_dom_document_support_light_and_dark_color_schemes(document: *mut c_void);
     /// Gives `element` the inline style `declarations`, which no Content-Security-Policy blocks.
     fn web_dom_element_set_inline_style_declarations(element: &NodeCell, declarations: usize);
 }
 
-fn navigation_parser_was_aborted(document: &CppDocument) -> bool {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_navigation_parser_was_aborted(document.as_ptr()) }
+fn navigation_parser_was_aborted(vm: &Vm, document: &CppDocument) -> bool {
+    dom_bindings::document_has_open_flag(
+        on_main_thread(vm),
+        document.cell(),
+        DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED,
+    )
 }
 
 fn set_navigation_parser_is_pending(vm: &Vm, document: &CppDocument, pending: bool) {
@@ -98,21 +100,27 @@ fn charset(mime_type: &MimeType) -> Option<&str> {
 #[derive(Clone, Trace)]
 pub(crate) struct ResponseLinkHeaders {
     #[gc(untraced)]
-    header_list: Rc<CppHeaderList>,
+    header_list: Rc<RefCell<HeaderList>>,
     #[gc(untraced)]
     url: Url,
 }
 
 impl ResponseLinkHeaders {
-    fn of(response: &CppResponseView) -> Self {
+    fn of(response: &InfrastructureResponse) -> Self {
         Self {
-            header_list: Rc::new(response.header_list()),
-            url: response.parsed_url().expect("the response of a navigation has a URL"),
+            header_list: response.header_list.clone(),
+            url: response.url().expect("the response of a navigation has a URL").clone(),
         }
     }
 
     fn process(&self, vm: &Vm, document: &CppDocument) {
-        process_link_headers(vm, document, &self.header_list, &self.url, LinkHeaderPhase::Media);
+        process_link_headers(
+            vm,
+            document,
+            &*self.header_list.borrow(),
+            &self.url,
+            LinkHeaderPhase::Media,
+        );
     }
 }
 
@@ -126,7 +134,7 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     let navigable = navigation_params.navigable();
     let url = document.url();
     let url = url.serialize(ExcludeFragment::No);
-    let mime_type = response.extract_mime_type();
+    let mime_type = extract_mime_type(&*response.describe().header_list.borrow());
     let transport_layer_charset = mime_type.as_ref().and_then(charset);
 
     // 2. If document's URL is about:blank, then populate with html/head/body given document.
@@ -135,8 +143,7 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     if url == "about:blank" && response.body_length().unwrap_or(0) == 0 {
         populate(on_main_thread(vm), document.cell());
         if navigable.is_some_and(|navigable| navigable.is_top_level_traversable()) {
-            // SAFETY: The document is live.
-            unsafe { web_dom_document_support_light_and_dark_color_schemes(document.as_ptr()) };
+            dom_bindings::document_support_light_and_dark_color_schemes(on_main_thread(vm), document.cell());
         }
         dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
     }
@@ -244,13 +251,13 @@ fn load_xml_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNav
 
     set_navigation_parser_is_pending(vm, document, true);
 
-    let response = navigation_params.response();
+    let response = navigation_params.response().describe();
     let steps = LoadXmlDocumentSteps {
         document: document.clone(),
         link_headers: ResponseLinkHeaders::of(&response),
         content_encoding: charset(r#type).map(String::from),
     };
-    let body = response.body().expect("the response of a navigation has a body");
+    let body = response.body.expect("the response of a navigation has a body");
     let realm = document.relevant_settings_object().realm();
     fully_read(vm, realm, &body, steps, realm);
 }
@@ -283,7 +290,7 @@ impl ProcessBody for LoadXmlDocumentSteps {
 
         let captures = (document.clone(), self.link_headers.clone(), Captured::new(source));
         start_parser(vm, document, captures, |vm, (document, link_headers, source)| {
-            if navigation_parser_was_aborted(&document) {
+            if navigation_parser_was_aborted(vm, &document) {
                 return;
             }
             set_navigation_parser_is_pending(vm, &document, false);
@@ -331,7 +338,7 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     //    document's relevant global object to have the parser to process the implied EOF character, which eventually causes a
     //    load event to be fired.
     // FIXME: Parse as we receive the document data, instead of waiting for the whole document to be fetched first.
-    let response = navigation_params.response();
+    let response = navigation_params.response().describe();
     let steps = LoadTextDocumentSteps {
         document: document.clone(),
         container_document: navigation_params
@@ -341,7 +348,7 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
         is_json: r#type.essence().is_json(),
         transport_layer_charset: charset(r#type).map(String::from),
     };
-    let body = response.body().expect("the response of a navigation has a body");
+    let body = response.body.expect("the response of a navigation has a body");
     let realm = document.relevant_settings_object().realm();
     fully_read(vm, realm, &body, steps, realm);
 
@@ -389,7 +396,7 @@ impl ProcessBody for LoadTextDocumentSteps {
             Captured::new((encoding, decoded)),
         );
         start_parser(vm, document, captures, |vm, (document, link_headers, text)| {
-            if navigation_parser_was_aborted(&document) {
+            if navigation_parser_was_aborted(vm, &document) {
                 return;
             }
             let (encoding, decoded) = text.take();
@@ -408,21 +415,18 @@ impl ProcessBody for LoadTextDocumentSteps {
             //         style that wraps long lines, so a line of text never runs off the side of the page. The
             //         Content-Security-Policy of the response must not block that style, so set it directly rather than
             //         through a style attribute.
-            // SAFETY: The document keeps the body element and its child alive, as no script runs before they are used.
-            let pre = unsafe {
-                dom_bindings::document_body(on_main_thread(vm), document.cell())
-                    .and_then(|body| dom_bindings::first_element_child(on_main_thread(vm), body))
-            };
+            let pre = dom_bindings::document_body(on_main_thread(vm), document.cell())
+                .and_then(|body| dom_bindings::first_element_child(on_main_thread(vm), body.cell()));
             if let Some(pre) = pre {
                 let declarations = Utf16String::from_utf8("word-wrap: break-word; white-space: pre-wrap;");
                 // SAFETY: The element and the string are live.
-                unsafe { web_dom_element_set_inline_style_declarations(pre, declarations.raw_identity()) };
+                unsafe { web_dom_element_set_inline_style_declarations(pre.cell(), declarations.raw_identity()) };
             }
 
             parser.switch_the_tokenizer_to_the_plaintext_state();
             parser.insert_input_at_insertion_point(&decoded);
             parser.insert_eof();
-            parser.run_and_record_source();
+            parser.run_and_record_inserted_source(&decoded);
 
             set_document_encoding(on_main_thread(vm), document.cell(), encoding);
             link_headers.process(vm, &document);

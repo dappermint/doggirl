@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/CrashHandler.h>
 #include <LibCore/Process.h>
 #include <LibSandbox/Sandbox.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #if defined(AK_OS_LINUX)
 #    include <AK/LexicalPath.h>
 #    include <AK/ScopeGuard.h>
+#    include <AK/StringBuilder.h>
 #    include <AK/Vector.h>
 #    include <LibSandbox/FileBroker.h>
 #    include <dirent.h>
@@ -111,7 +113,8 @@ ErrorOr<void> add_path_if_exists(Vector<PathRule>& paths, StringView path, PathR
 
     struct stat statbuf;
     if (stat(path_bytes.characters(), &statbuf) < 0) {
-        if (errno == ENOENT)
+        // NB: A rule cannot give access to a path that the process has none to.
+        if (errno == ENOENT || errno == EACCES)
             return {};
         return Error::from_syscall("stat"sv, errno);
     }
@@ -396,12 +399,11 @@ static ErrorOr<void> append_allowed_mach_services(StringBuilder& builder, Seatbe
 )~~~"sv);
     }
 
-    // Two frameworks ask for the path behind a descriptor they hold: ANGLE for its own descriptors while it sets up an
-    // EGL display, and AudioToolbox's code-signing workaround checks while it creates its first AudioConverter — which
-    // crash with SIGBUS rather than fail when the command is denied. F_GETPATH also reveals the path of a descriptor
-    // that was handed over without one, so the Audio service alone doesn't grant it: The renderer plays WebAudio, but
-    // it also receives files from the Browser. MediaServer decodes, and receives nothing but sockets.
-    if (has_flag(options.system_services, SystemService::GPU) || has_flag(options.system_services, SystemService::AudioDecoding)) {
+    // Two frameworks ask for the path behind a descriptor they hold: ANGLE while it sets up an EGL display, and
+    // AudioToolbox while it opens an audio unit or creates its first AudioConverter — which fails or crashes with SIGBUS
+    // when the command is denied. F_GETPATH also reveals the path of a descriptor that was handed over without one, so
+    // only services whose helpers never receive files from the Browser grant it.
+    if (has_flag(options.system_services, SystemService::GPU) || has_flag(options.system_services, SystemService::Audio) || has_flag(options.system_services, SystemService::AudioDecoding)) {
         builder.append(R"~~~(
 (allow system-fcntl
     (fcntl-command F_GETPATH))
@@ -428,6 +430,16 @@ static ErrorOr<void> append_allowed_mach_services(StringBuilder& builder, Seatbe
 (allow file-read* file-test-existence
     (subpath "/Library/GPUBundles"))
 
+)~~~"sv);
+    }
+
+    // ScreenCaptureKit presents the system's picker and starts a capture through the daemon of ReplayKit, which lends
+    // the frames in surfaces. AppKit, which the picker also sets up, reaches more than this, so a helper that captures
+    // sets AppKit up before it applies its sandbox.
+    if (has_flag(options.system_services, SystemService::ScreenCapture)) {
+        builder.append(R"~~~(
+(allow mach-lookup
+    (global-name "com.apple.replayd"))
 )~~~"sv);
     }
 
@@ -842,6 +854,36 @@ static ErrorOr<size_t> count_threads()
     return thread_count;
 }
 
+// The names of the threads other than this one, which say what started them.
+static ByteString describe_other_threads()
+{
+    auto* directory = opendir("/proc/self/task");
+    if (!directory)
+        return {};
+
+    StringBuilder builder;
+    auto this_thread = gettid();
+    while (auto* entry = readdir(directory)) {
+        if (entry->d_name[0] == '.' || atoi(entry->d_name) == this_thread)
+            continue;
+        if (!builder.is_empty())
+            builder.append(", "sv);
+        char name[16] = {};
+        auto path = ByteString::formatted("/proc/self/task/{}/comm", entry->d_name);
+        auto fd = open(path.characters(), O_RDONLY | O_CLOEXEC);
+        auto length = fd >= 0 ? read(fd, name, sizeof(name) - 1) : -1;
+        if (fd >= 0)
+            close(fd);
+        if (length <= 0) {
+            builder.append("(gone)"sv);
+            continue;
+        }
+        builder.append(StringView { name, static_cast<size_t>(length) }.trim_whitespace());
+    }
+    closedir(directory);
+    return builder.to_byte_string();
+}
+
 static bool s_signals_stay_within_the_process_tree = false;
 
 bool signals_stay_within_the_process_tree()
@@ -983,8 +1025,10 @@ ErrorOr<void> restrict_filesystem(ReadonlySpan<PathRule> paths)
 {
     // Landlock confines only the calling thread and the threads that it starts later, and forking the broker is only
     // safe with one thread. A thread that already runs would keep full access to the file system.
-    if (TRY(count_threads()) != 1)
+    if (TRY(count_threads()) != 1) {
+        Core::CrashHandler::set_main_error_detail(ByteString::formatted("other threads: {}", describe_other_threads()));
         return Error::from_string_literal("The file system must be restricted before the process starts a second thread");
+    }
 
     // Any failure means we can't have Landlock here: a kernel without it says ENOSYS or EOPNOTSUPP, and a container's
     // own seccomp filter can say anything.

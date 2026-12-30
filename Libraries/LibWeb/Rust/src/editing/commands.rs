@@ -9,13 +9,13 @@
 //! https://w3c.github.io/editing/docs/execCommand/#inline-formatting-commands
 //! https://w3c.github.io/editing/docs/execCommand/#state-override
 
+use crate::dom::entry_node::EntryNode;
 use core::ops::ControlFlow;
 
 use hashbrown::HashSet;
 
 use crate::dom::editability::{is_editable, is_editable_or_editing_host, is_editing_host};
 use crate::dom::element::as_element;
-use crate::dom::node::NodeCell;
 use crate::dom::node_core::{DOCUMENT_EDITING_CSS_STYLING_FLAG, DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RangeCell, range_boundary_points};
@@ -41,8 +41,6 @@ use crate::html::microsyntaxes::{is_valid_floating_point_number, parse_non_negat
 use crate::selection::caret_navigation::canonical_location_for_editing;
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The overridden state or value of a command, as "record current overrides" and "record current states and values"
 /// record it.
@@ -336,12 +334,16 @@ fn create_link_action(main_thread: &mut MainThread<'_>, document: NodeRef, value
                 true
             });
         }
-        let href = ak::Utf16FlyString::from_utf8("href");
+        let href = ak::fly_string!("href");
         for index in 0..anchors.len() {
             let anchor = anchors.get(index);
             if is_anchor(anchor)
                 && is_editable(main_thread, anchor)
-                && crate::html::presentational_hints::attribute(as_element(main_thread, anchor), "href").is_some()
+                && crate::html::presentational_hints::attribute(
+                    as_element(main_thread, anchor),
+                    ak::fly_string_raw!("href"),
+                )
+                .is_some()
             {
                 history::set_attribute_value(main_thread, anchor, &href, value.clone());
             }
@@ -448,7 +450,9 @@ fn font_size_action(main_thread: &mut MainThread<'_>, document: NodeRef, value: 
 /// https://w3c.github.io/editing/docs/execCommand/#the-unlink-command
 fn unlink_action(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     let is_hyperlink = |main_thread: &MainThread<'_>, node: NodeRef| {
-        is_anchor(node) && crate::html::presentational_hints::attribute(as_element(main_thread, node), "href").is_some()
+        is_anchor(node)
+            && crate::html::presentational_hints::attribute(as_element(main_thread, node), ak::fly_string_raw!("href"))
+                .is_some()
     };
     with_rooted_nodes(main_thread, |main_thread, hyperlinks| {
         // 1. Let hyperlinks be a list of every a element that has an href attribute and is contained in the active
@@ -773,7 +777,11 @@ pub(crate) fn default_single_line_container_name(document: NodeRef) -> ak::Utf16
     let is_p = document
         .document_core()
         .has_editing_flag(DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P);
-    ak::Utf16FlyString::from_utf8(if is_p { "p" } else { "div" })
+    if is_p {
+        ak::fly_string!("p")
+    } else {
+        ak::fly_string!("div")
+    }
 }
 
 /// The CSS styling flag of `document`.
@@ -822,14 +830,9 @@ pub(crate) fn restore_recorded_overrides(
 
 /// Unsets the state override and the value override of the document for every command.
 /// https://w3c.github.io/editing/docs/execCommand/#state-override
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_reset_command_overrides(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_editing_reset_command_overrides(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
     history::reset_overrides(document);
 }
 
@@ -1004,7 +1007,7 @@ pub(crate) fn insert_image_action(
     let img = create_html_element(main_thread, document, "img");
 
     // 7. Run setAttribute("src", value) on img.
-    history::set_attribute_value(main_thread, img, &ak::Utf16FlyString::from_utf8("src"), value.clone());
+    history::set_attribute_value(main_thread, img, &ak::fly_string!("src"), value.clone());
 
     // AD-HOC: Gecko/WebKit/Blink all split ancestor inline elements around the insertion point, instead of inserting
     //         the image into them as the spec's step 8 specifies. WPT expectations follow the Gecko/WebKit/Blink

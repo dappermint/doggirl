@@ -11,6 +11,7 @@
 
 use crate::embedding::abi_types::{completion_from_abi, optional_cell_from_abi};
 use crate::interpreter::vm::Vm;
+use crate::jit::dependencies::note_htmldda_object;
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{
     JS_HOST_CLASS_ARRAY, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JS_HOST_CLASS_IMMUTABLE_PROTOTYPE,
@@ -23,9 +24,11 @@ use crate::layout::host_class::{
     JS_PROPERTY_LOOKUP_PHASE_PROTOTYPE_CHAIN, JSCompletion, JSGetCacheMetadata, JSHostArrayHooks, JSHostClass,
     JSHostFunctionHooks, JSHostModuleHooks, JSHostObjectHooks, JSObject, JSSetCacheMetadata,
 };
-use crate::layout::object::Object;
+use crate::layout::object::{Object, object_flag};
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::object::{CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, PropertyLookupPhase};
+use crate::runtime::object::{
+    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, PropertyLookupPhase, SetResult,
+};
 
 /// The engine flags that every kind of host object copies into the objects of its class.
 const FLAGS_COPIED_INTO_OBJECTS: u32 = JS_HOST_CLASS_IS_PLATFORM_OBJECT
@@ -40,26 +43,10 @@ const FLAGS_OF_HOST_OBJECTS_ONLY: u32 = JS_HOST_CLASS_IMMUTABLE_PROTOTYPE
     | JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS
     | JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH;
 
-static HOST_OBJECT_HOOKS_THAT_ARE_ALL_ORDINARY: JSHostObjectHooks = JSHostObjectHooks {
-    get_prototype_of: None,
-    set_prototype_of: None,
-    is_extensible: None,
-    prevent_extensions: None,
-    get_own_property: None,
-    define_own_property: None,
-    has_property: None,
-    get: None,
-    set: None,
-    delete_property: None,
-    own_property_keys: None,
-    is_cacheable_for_inherited_property: None,
-    error_data: None,
-    get_indexed_value: None,
-    has_own_index: None,
-    preserve_identity: None,
-};
+static HOST_OBJECT_HOOKS_THAT_ARE_ALL_ORDINARY: JSHostObjectHooks = JSHostObjectHooks::ORDINARY;
 
 static HOST_ARRAY_HOOKS_THAT_ARE_ALL_ORDINARY: JSHostArrayHooks = JSHostArrayHooks {
+    prevent_extensions: None,
     define_own_property: None,
     set: None,
     delete_property: None,
@@ -186,6 +173,13 @@ impl JSHostClass {
             self.class_name(),
             self.flags
         );
+        if kind == JS_HOST_CLASS_OBJECT {
+            assert!(
+                self.host_object_hooks().preserve_identity.is_none() || self.has_flag(JS_HOST_CLASS_IS_PLATFORM_OBJECT),
+                "the host class {} has a preserve_identity hook, but is not for platform objects",
+                self.class_name()
+            );
+        }
         if kind == JS_HOST_CLASS_FUNCTION {
             let hooks = self.host_function_hooks();
             assert!(hooks.call.is_some(), "a host function class has a call hook");
@@ -197,23 +191,36 @@ impl JSHostClass {
     }
 }
 
-/// Gives a host object the flags of its class that the engine keeps in every object.
-#[inline(always)]
-pub fn copy_host_class_flags_into_object(vm: &Vm, table: &JSHostClass, object: &Object) {
-    if table.has_flag(JS_HOST_CLASS_IS_PLATFORM_OBJECT) {
-        object.set_is_platform_object();
-    }
-    if table.has_flag(JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY) {
-        object.set_requires_slow_add_own_property();
-    }
-    if table.has_flag(JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS) {
-        object.set_may_interfere_with_indexed_property_access();
-    }
-    if table.has_flag(JS_HOST_CLASS_IS_HTMLDDA) {
-        object.set_is_htmldda(vm);
-    }
-    if table.has_flag(JS_HOST_CLASS_IS_GLOBAL_OBJECT) {
-        object.set_global_object_flag();
+/// The flags of a host class that the engine keeps in every object of the class, as object flags.
+pub fn object_flags_of_host_class(table: &JSHostClass) -> u16 {
+    [
+        (JS_HOST_CLASS_IS_PLATFORM_OBJECT, object_flag::IS_PLATFORM_OBJECT),
+        (
+            JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY,
+            object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY,
+        ),
+        (
+            JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS,
+            object_flag::MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS,
+        ),
+        (
+            JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
+            object_flag::HAS_PROPERTIES_BEYOND_SHAPE,
+        ),
+        (JS_HOST_CLASS_IS_HTMLDDA, object_flag::IS_HTMLDDA),
+        (JS_HOST_CLASS_IS_GLOBAL_OBJECT, object_flag::IS_GLOBAL_OBJECT),
+    ]
+    .into_iter()
+    .filter(|&(class_flag, _)| table.has_flag(class_flag))
+    .fold(0, |flags, (_, object_flag)| flags | object_flag)
+}
+
+/// Gives a new host object `flags`, the object flags of its class.
+#[inline]
+pub fn add_host_class_flags_to_object(vm: &Vm, flags: u16, object: &Object) {
+    object.flags.set(object.flags.get() | flags);
+    if flags & object_flag::IS_HTMLDDA != 0 {
+        note_htmldda_object(vm);
     }
 }
 
@@ -247,6 +254,23 @@ pub fn completion_without_result_from_hook(completion: JSCompletion) -> ThrowCom
 /// The completion of a hook whose normal completion carries a bool, as 0 or 1.
 pub fn bool_completion_from_hook(completion: JSCompletion) -> ThrowCompletionOr<bool> {
     completion_from_abi(completion).map(|payload| payload.0 != 0)
+}
+
+/// The completion of a [[Set]] hook, whose normal completion carries a SetResult.
+pub fn set_result_completion_from_hook(completion: JSCompletion) -> ThrowCompletionOr<SetResult> {
+    completion_from_abi(completion).map(|payload| {
+        [
+            SetResult::Refused,
+            SetResult::Succeeded,
+            SetResult::RefusedByProxyTrap,
+            SetResult::RefusedForGetterOnlyProperty,
+            SetResult::RefusedForNonExtensibleObject,
+            SetResult::RefusedForReadOnlyProperty,
+        ]
+        .into_iter()
+        .find(|result| *result as u64 == payload.0)
+        .expect("a [[Set]] hook returns a SetResult")
+    })
 }
 
 /// The completion of a hook whose normal completion carries an object or null.

@@ -17,6 +17,10 @@ channel.onmessage = async event => {
         case "report":
             post({
                 type: "report",
+                currentTab: JSON.stringify(await browser.tabs.getCurrent()),
+                callbackTab: await new Promise(resolve =>
+                    chrome.tabs.getCurrent(tab => resolve(chrome.runtime.lastError?.message ?? JSON.stringify(tab)))
+                ),
                 processId: internals.webContentProcessId(),
                 ping: await browser.runtime.sendMessage({ kind: "ping" }),
                 fromBackground: await browser.runtime.sendMessage({ kind: "ask the popup" }),
@@ -122,6 +126,40 @@ channel.onmessage = async event => {
             document.body.replaceChildren(outer);
             return;
         }
+        case "align right": {
+            // Content at the right of the page, whose absolutely positioned box is thus further right in a wider popup.
+            document.documentElement.style.cssText = "display: flex; justify-content: flex-end";
+            const content = document.createElement("div");
+            content.style.cssText = "position: relative; width: 120px; height: 40px";
+            const positioned = document.createElement("div");
+            positioned.style.cssText = "position: absolute; top: 0; right: 3px; width: 20px; height: 20px";
+            content.append(positioned);
+            document.body.replaceChildren(content);
+            return;
+        }
+        case "stick out": {
+            // The same, with a box that reaches out of the content.
+            document.body.firstChild.firstChild.style.right = "-30px";
+            return;
+        }
+        case "stop aligning":
+            document.documentElement.style.cssText = "margin: 0";
+            return;
+        case "background":
+            document.documentElement.style.background = "lime";
+            return;
+        case "hidden content": {
+            // Content that the page keeps transparent until it is complete.
+            const content = document.createElement("div");
+            content.id = "content";
+            content.style.cssText = "opacity: 0; width: 200px; height: 60px";
+            content.append("content");
+            document.body.replaceChildren(content);
+            return;
+        }
+        case "reveal":
+            document.getElementById("content").style.cssText = "width: 300px; height: 90px";
+            return;
         case "fixed clip": {
             // NB: A fixed box that clips its overflow, whose chain of containing blocks reaches the viewport without the
             //     root.
@@ -198,6 +236,19 @@ channel.onmessage = async event => {
             post({ type: "viewport", width: innerWidth, height: innerHeight });
             return;
         }
+        case "counter": {
+            const counter = document.createElement("div");
+            counter.id = "counter";
+            counter.style.cssText = "display: flow-root; width: 100%; height: 40px";
+            const content = document.createElement("div");
+            content.style.cssText = "width: 120px; height: 40px";
+            counter.append(content);
+            document.body.replaceChildren(counter);
+            return;
+        }
+        case "grow counter":
+            document.getElementById("counter").firstChild.style.cssText = "width: 320px; height: 70px";
+            return;
         case "svg":
             location.href = `size.svg#${token}`;
             return;

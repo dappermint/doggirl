@@ -84,7 +84,7 @@ impl ISOBMFFDemuxer {
                 let movie_end = header.end_position().unwrap_or(stream.position());
                 let mut demuxer = ISOBMFFDemuxer::new(source.clone(), movie, movie_end);
                 demuxer.earliest_possible_position = demuxer.find_earliest_possible_position();
-                demuxer.start_scan();
+                demuxer.start_scan()?;
                 return Ok(Arc::new(demuxer));
             }
             let Some(end_position) = header.end_position() else {
@@ -150,7 +150,7 @@ impl ISOBMFFDemuxer {
         max(earliest.unwrap_or(Duration::zero()), Duration::zero())
     }
 
-    fn start_scan(&mut self) {
+    fn start_scan(&mut self) -> DecoderErrorOr<()> {
         let mut cursor = self.stream.create_cursor();
         cursor.set_is_blocking(false);
         let initial = DemuxerScanState {
@@ -252,7 +252,8 @@ impl ISOBMFFDemuxer {
                 }
                 state
             }),
-        ));
+        )?);
+        Ok(())
     }
 }
 
@@ -508,14 +509,7 @@ impl Demuxer for ISOBMFFDemuxer {
     }
 
     fn set_scan_state_change_handler(&self, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
-        self.scan.as_ref().unwrap().set_change_handler(
-            event_loop,
-            Some(Box::new(move || {
-                if let Some(handler) = &handler {
-                    handler(&TimeRanges::default());
-                }
-            })),
-        );
+        self.scan.as_ref().unwrap().set_change_handler(event_loop, handler);
     }
 }
 

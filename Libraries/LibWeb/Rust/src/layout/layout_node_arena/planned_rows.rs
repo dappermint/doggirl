@@ -22,8 +22,16 @@ mod planned_style_fact {
     pub(crate) const MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS: u32 = 1 << 7;
     pub(crate) const IS_ABSOLUTELY_POSITIONED: u32 = 1 << 8;
     /// The box has size containment or is a size container, which a box's replaced content facts follow.
-    pub(crate) const HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER: u32 = 1 << 9;
-    pub(crate) const HAS_NON_NORMAL_MIX_BLEND_MODE: u32 = 1 << 10;
+    pub(crate) const MAY_HAVE_SIZE_CONTAINMENT: u32 = 1 << 9;
+    pub(crate) const POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK: u32 = 1 << 10;
+    /// The style has `auto` in contain-intrinsic-size, so the box is to remember its size.
+    pub(crate) const HAS_AUTO_CONTAIN_INTRINSIC_SIZE: u32 = 1 << 11;
+    pub(crate) const MAY_ISOLATE_ANCESTORS: u32 = 1 << 12;
+    /// The style has a content-visibility other than visible, so the box may skip its contents.
+    pub(crate) const MAY_SKIP_CONTENTS: u32 = 1 << 13;
+    /// The element matches rules for `::first-line`.
+    pub(crate) const MATCHES_FIRST_LINE_RULES: u32 = 1 << 14;
+    pub(crate) const HAS_VERTICAL_WRITING_MODE: u32 = 1 << 15;
     /// Where the SVG paint resource kinds the row enrolls start, in the bits above the others.
     pub(crate) const SVG_PAINT_RESOURCE_KINDS_SHIFT: u32 = 16;
 }
@@ -31,10 +39,13 @@ mod planned_style_fact {
 /// The facts of [`planned_style_fact`] `style` says whatever the kind of the box it styles, for
 /// [`planned_style_facts_for_kind`] to complete: [`planned_style_fact::MAKES_SCROLL_CONTAINER`] where its overflow
 /// values make a scroll container, and the SVG paint resource kinds of its fill and stroke as if it styled an SVG path.
-pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
+pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>, matches_first_line_rules: bool) -> u32 {
     use crate::painting::svg_paint_resources::SvgPaintResourceKind;
     use planned_style_fact::*;
     let mut facts: u32 = 0;
+    if matches_first_line_rules {
+        facts |= MATCHES_FIRST_LINE_RULES;
+    }
     if !style.anchor().anchor_names.as_slice().is_empty() {
         facts |= HAS_ANCHOR_NAMES;
     }
@@ -47,28 +58,42 @@ pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
     if style.content_visibility() == crate::css::css_enums::content_visibility::AUTO {
         facts |= HAS_AUTO_CONTENT_VISIBILITY;
     }
+    if style.content_visibility() != crate::css::css_enums::content_visibility::VISIBLE {
+        facts |= MAY_SKIP_CONTENTS;
+    }
+    if style.contain_intrinsic_width_has_auto() || style.contain_intrinsic_height_has_auto() {
+        facts |= HAS_AUTO_CONTAIN_INTRINSIC_SIZE;
+    }
     if style.misc_interaction().scroll_snap_strictness != crate::css::css_enums::scroll_snap_strictness::NONE {
         facts |= HAS_SCROLL_SNAP_AREA;
     }
     if style.text_box_trim() != crate::css::css_enums::text_box_trim::NONE {
         facts |= HAS_TEXT_BOX_TRIM;
     }
+    if crate::layout::geometry::Frame::of(style.writing_mode()).is_transposed() {
+        facts |= HAS_VERTICAL_WRITING_MODE;
+    }
     if super::super::node_facts::style_makes_scroll_container(style) {
         facts |= MAKES_SCROLL_CONTAINER;
     }
-    if crate::painting::style_queries::style_may_establish_positioning_containing_blocks(style) {
+    if crate::painting::style_queries::style_may_establish_containing_block_apart_from_position(style) {
         facts |= MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS;
+    } else if style.position() != crate::css::css_enums::positioning::STATIC {
+        facts |= POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK;
     }
     if style.is_absolutely_positioned() {
         facts |= IS_ABSOLUTELY_POSITIONED;
     }
-    if style.has_size_containment() || style.is_size_container() {
-        facts |= HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER;
+    if style.has_size_containment()
+        || style.is_size_container()
+        || style.content_visibility() == crate::css::css_enums::content_visibility::AUTO
+    {
+        facts |= MAY_HAVE_SIZE_CONTAINMENT;
+    }
+    if crate::painting::style_queries::may_isolate_ancestors(style) {
+        facts |= MAY_ISOLATE_ANCESTORS;
     }
     let effects = style.effects();
-    if effects.mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL {
-        facts |= HAS_NON_NORMAL_MIX_BLEND_MODE;
-    }
     let mut kinds = 0u8;
     if crate::painting::css_filter::contains_url(&effects.filter) {
         kinds |= SvgPaintResourceKind::Filter.bit();
@@ -92,6 +117,13 @@ pub(crate) fn planned_style_facts_for_kind(record_facts: u32, kind: NodeKind) ->
     use crate::painting::svg_paint_resources::SvgPaintResourceKind;
     use planned_style_fact::*;
     let mut facts = record_facts;
+    // The style of an ordinary positioned block settles this before the box has a parent.
+    // Other kinds can have their own rules, or hand their position to a table wrapper.
+    if facts & POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK != 0
+        && !matches!(kind, NodeKind::BlockContainer | NodeKind::ListItemBox)
+    {
+        facts = (facts & !POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK) | MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS;
+    }
     if kind == NodeKind::Viewport {
         facts |= MAKES_SCROLL_CONTAINER;
     }
@@ -131,6 +163,9 @@ pub(crate) struct PreallocatedRow {
 pub(crate) fn planned_style_flags(style_facts: u32) -> u32 {
     use planned_style_fact::*;
     let mut flags = 0;
+    if style_facts & POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK != 0 {
+        flags |= NodeFlag::EstablishesAbsolutePositionContainingBlock as u32;
+    }
     if style_facts & HAS_ANCHOR_NAMES != 0 {
         flags |= NodeFlag::HasAnchorNames as u32;
     }
@@ -147,7 +182,12 @@ pub(crate) fn planned_style_flags(style_facts: u32) -> u32 {
 /// notes once for all rows of a plan (see [`LayoutNodeArena::note_planned_style_may_have_facts`]).
 pub(crate) fn planned_style_may_have_facts(style_facts: u32) -> u32 {
     use planned_style_fact::*;
-    style_facts & (HAS_AUTO_CONTENT_VISIBILITY | HAS_SCROLL_SNAP_AREA | HAS_NON_NORMAL_MIX_BLEND_MODE)
+    style_facts
+        & (HAS_AUTO_CONTENT_VISIBILITY
+            | HAS_SCROLL_SNAP_AREA
+            | MAY_ISOLATE_ANCESTORS
+            | MAY_SKIP_CONTENTS
+            | HAS_VERTICAL_WRITING_MODE)
 }
 
 /// Whether a row stamped completely by a plan, `row`, with a record whose facts are `style_facts` (see
@@ -156,31 +196,43 @@ fn planned_row_enrolls_for_replaced_content_facts(row: &NodeData, style_facts: u
     let kind = row.kind.get();
     (super::super::node_facts::node_may_have_replaced_content_facts(row)
         || (super::super::node_facts::kind_is_box(kind)
-            && style_facts & planned_style_fact::HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER != 0))
+            && style_facts & planned_style_fact::MAY_HAVE_SIZE_CONTAINMENT != 0))
         && kind != NodeKind::SVGSVGBox
+}
+
+fn planned_row_needs_containing_block_flags(row: &NodeData, style_facts: u32) -> bool {
+    use planned_style_fact::*;
+    let absolute = NodeFlag::EstablishesAbsolutePositionContainingBlock as u32;
+    let fixed = NodeFlag::EstablishesFixedPositionContainingBlock as u32;
+    let expected = if style_facts & POSITION_ALONE_ESTABLISHES_CONTAINING_BLOCK != 0 {
+        absolute
+    } else {
+        0
+    };
+    style_facts & MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS != 0
+        || matches!(row.kind.get(), NodeKind::Viewport | NodeKind::SVGForeignObjectBox)
+        || row.flags.get() & (absolute | fixed) != expected
 }
 
 /// Whether the build has to note what the style of `row`, an element's row stamped completely by a plan with a record
 /// whose facts are `style_facts` (see [`planned_style_facts_for_kind`]), tells the rest of the document with
 /// [`LayoutNodeArena::note_planned_element_row_style`], or derive what attaching it derives with
-/// [`LayoutNodeArena::note_planned_child_attached_with_derived_facts`]: a row that may establish a containing block, is
-/// absolutely positioned, enrolls for a sync, holds SVG paint resources, trims lines, is a scroll container or is the
-/// document element's. Any other row of a planned parent takes nothing from either.
+/// [`LayoutNodeArena::note_planned_child_attached_with_derived_facts`]: a row whose containing block flags depend
+/// on the attached box, is absolutely positioned, enrolls for a sync, holds SVG paint resources, trims lines,
+/// matches rules for `::first-line`, remembers its size, is a scroll container or is the document element's. Any other row of a planned parent takes
+/// nothing from either.
 pub(crate) fn planned_element_row_notes_its_style(row: &NodeData, style_facts: u32) -> bool {
     use planned_style_fact::*;
     style_facts
-        & (MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS
-            | IS_ABSOLUTELY_POSITIONED
+        & (IS_ABSOLUTELY_POSITIONED
             | HAS_TEXT_BOX_TRIM
             | MAKES_SCROLL_CONTAINER
+            | HAS_AUTO_CONTAIN_INTRINSIC_SIZE
+            | MATCHES_FIRST_LINE_RULES
             | (u32::from(u8::MAX) << SVG_PAINT_RESOURCE_KINDS_SHIFT))
         != 0
-        || row.flags.get()
-            & (NodeFlag::IsDocumentElement as u32
-                | NodeFlag::EstablishesAbsolutePositionContainingBlock as u32
-                | NodeFlag::EstablishesFixedPositionContainingBlock as u32)
-            != 0
-        || matches!(row.kind.get(), NodeKind::Viewport | NodeKind::SVGForeignObjectBox)
+        || row.flags.get() & NodeFlag::IsDocumentElement as u32 != 0
+        || planned_row_needs_containing_block_flags(row, style_facts)
         || planned_row_enrolls_for_replaced_content_facts(row, style_facts)
 }
 
@@ -218,6 +270,13 @@ impl LayoutNodeArena {
         if style_facts & HAS_TEXT_BOX_TRIM != 0 {
             self.pending_text_box_trim.insert(slot);
         }
+        if style_facts & MATCHES_FIRST_LINE_RULES != 0 {
+            self.note_first_line_rules(slot);
+        }
+        if style_facts & HAS_AUTO_CONTAIN_INTRINSIC_SIZE != 0 {
+            self.rows_remembering_their_size.insert(slot);
+            self.rows_enrolled_since_sizes_were_recorded.insert(slot);
+        }
         if self.data(slot).flags.get() & NodeFlag::IsDocumentElement as u32 != 0 {
             let viewport = self.bound_viewport_row();
             if !viewport.is_invalid() {
@@ -233,8 +292,10 @@ impl LayoutNodeArena {
     pub(crate) fn note_planned_style_may_have_facts(&mut self, facts: u32) {
         use planned_style_fact::*;
         self.may_have_auto_content_visibility |= facts & HAS_AUTO_CONTENT_VISIBILITY != 0;
+        self.may_skip_contents |= facts & MAY_SKIP_CONTENTS != 0;
         self.may_have_scroll_snap_areas |= facts & HAS_SCROLL_SNAP_AREA != 0;
-        self.may_have_non_normal_mix_blend_mode |= facts & HAS_NON_NORMAL_MIX_BLEND_MODE != 0;
+        self.may_have_blending_or_backdrop_filters |= facts & MAY_ISOLATE_ANCESTORS != 0;
+        self.may_have_vertical_writing_modes |= facts & HAS_VERTICAL_WRITING_MODE != 0;
     }
 
     /// Binds the rows of `rows`, each a row a build stamped completely for the element or text node it is listed with,
@@ -249,6 +310,7 @@ impl LayoutNodeArena {
                 position += 1;
             }
         }
+        self.forget_last_remembered_size_axes_of_planned_rows(rows);
     }
 
     /// Binds the rows of `rows` as [`Self::bind_planned_rows`] does, as long as no row carries their nodes and they
@@ -302,7 +364,7 @@ impl LayoutNodeArena {
         slot: NodeSlotId,
         kind: super::super::math_formatting_context::MathLayoutKind,
     ) {
-        self.math_layout_kinds.insert(slot, kind);
+        self.math_layout_facts.insert(slot, MathLayoutFacts::new(kind));
     }
 
     /// Notes that `child`, a row of a planned subtree, is a child of `parent`, which the build linked it under, as
@@ -354,28 +416,28 @@ impl LayoutNodeArena {
         if rows != 0 {
             self.slot_metadata.reserve_log(rows);
             self.style_records.reserve_log(rows);
-            self.image_resources_owed_records.reserve_log(rows);
+            self.image_resources_owed.reserve_log(rows);
             self.style_record_pins.reserve_log(rows);
             self.style_nodes.reserve_log(rows);
             self.next_rows_with_same_style_node.reserve_log(rows);
             self.pre_order_labels.reserve_log(rows);
         }
         for group in reused {
-            for (offset, &slot) in group.slots.iter().enumerate() {
-                debug_assert_eq!(group.rows.len(), group.slots.len());
+            assert_eq!(group.rows.len(), group.slots.len());
+            for (&slot, row) in group.slots.iter().zip(group.rows) {
                 let index = slot.slot_index();
                 let metadata = self.metadata_mut(index);
                 assert!(!metadata.occupied(), "a tree build filled a slot that is live");
                 metadata.generation = slot.generation();
                 metadata.set_occupied(true);
-                *self.data_mut(index) = group.rows[offset].clone();
-                self.may_have_svg_resource_box |=
-                    super::super::node_facts::kind_is_svg_resource_box(group.rows[offset].kind.get());
-                // NB: A chunk the arena had is not marked for publication as a new one is.
-                self.write_shape(slot).mark_identity();
-                self.adopt_row_columns(slot, &group.columns[offset]);
+                if row.data.slot_generation.get() != slot.generation() {
+                    stale_slot_access(slot, row.data.slot_generation.get(), "wrote")
+                }
+                // data_mut marks the row and its chunk for publication and advances the identity version.
+                *self.data_mut(index) = row.data;
+                self.adopt_row_columns(slot, &row.columns);
                 if let Some(labels) = labels {
-                    self.set_node_pre_order_label(slot, labels.label(group.columns[offset].pre_order_position));
+                    self.set_node_pre_order_label(slot, labels.label(row.columns.pre_order_position));
                 }
                 self.note_tree_build_allocation(slot);
             }
@@ -411,6 +473,14 @@ impl LayoutNodeArena {
             end <= MAX_NODE_SLOT_COUNT as usize,
             "layout node arena exhausted its slot index space"
         );
+        // The build hands over chunks in index order. Put their unused tails on the stack
+        // highest first, so that taking the free slots can skip sorting them next time.
+        for chunk in filled.iter().rev() {
+            let start = chunk.index as usize * SLOTS_PER_CHUNK;
+            for index in (start + chunk.used..start + SLOTS_PER_CHUNK).rev() {
+                self.free_list.push(free_slot_entry(index as u32, 0));
+            }
+        }
         let previous_end = self.slot_metadata.len();
         for index in (previous_end..first_slot).rev() {
             self.free_list.push(free_slot_entry(index as u32, 0));
@@ -478,16 +548,10 @@ impl LayoutNodeArena {
                 .checked_add(chunk.used as u32)
                 .expect("layout node arena live count overflowed");
             for index in chunk_slot..chunk_slot + chunk.used {
-                let slot = NodeSlotId::new(index as u32, FRESH_ROW_GENERATION);
-                self.may_have_svg_resource_box |=
-                    super::super::node_facts::kind_is_svg_resource_box(self.data(slot).kind.get());
-                self.note_tree_build_allocation(slot);
-            }
-            for index in (chunk_slot + chunk.used..chunk_slot + SLOTS_PER_CHUNK).rev() {
-                self.free_list.push(free_slot_entry(index as u32, 0));
+                self.note_tree_build_allocation(NodeSlotId::new(index as u32, FRESH_ROW_GENERATION));
             }
         }
-        self.image_resources_owed_records.resize_with_default(end);
+        self.image_resources_owed.resize_with_default(end);
         self.style_records_pinned_by_host.resize_with_default(end);
         self.next_rows_with_same_style_node.resize_with_default(end);
         self.next_rows_built_for_same_node.resize_with_default(end);
@@ -508,7 +572,7 @@ impl LayoutNodeArena {
         for (row, text) in texts {
             self.set_generated_text(*row, ak::Utf16String::from_utf16(text));
         }
-        self.enroll_built_text_rows_for_content_sync(rows.iter().copied());
+        self.enroll_built_text_rows_for_content_sync(rows);
     }
 
     /// Links `previous` and `next`, rows a planned build made, as siblings, `next` after `previous`.
@@ -619,20 +683,7 @@ impl LayoutNodeArena {
         if super::super::node_facts::kind_is_text(kind) {
             return false;
         }
-        let (may_establish_positioning_containing_blocks, may_be_absolutely_positioned) =
-            style_facts.map_or((true, true), |facts| {
-                (
-                    facts & MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS != 0,
-                    facts & IS_ABSOLUTELY_POSITIONED != 0,
-                )
-            });
-        if may_establish_positioning_containing_blocks
-            || matches!(kind, NodeKind::Viewport | NodeKind::SVGForeignObjectBox)
-            || data.flags.get()
-                & (NodeFlag::EstablishesAbsolutePositionContainingBlock as u32
-                    | NodeFlag::EstablishesFixedPositionContainingBlock as u32)
-                != 0
-        {
+        if style_facts.is_none_or(|facts| planned_row_needs_containing_block_flags(data, facts)) {
             self.derive_containing_block_establishment_flags(child);
         }
 
@@ -644,7 +695,7 @@ impl LayoutNodeArena {
             self.paintable_rows.invalidate_committed_geometry(child.slot_index());
             self.invalidate_committed_geometry_of_ancestors(child);
         }
-        may_be_absolutely_positioned
+        style_facts.is_none_or(|facts| facts & IS_ABSOLUTELY_POSITIONED != 0)
     }
 
     /// Marks the boxes `node`, a row of a planned subtree, escapes if it is absolutely positioned, as attaching it
@@ -656,13 +707,14 @@ impl LayoutNodeArena {
     /// Whether `row` is an anonymous box that the child list it is in made around entries of the list, and which a build
     /// of that list makes again: a wrapper around a run of inline boxes, a box a button or fieldset lays its contents
     /// out in, or a box table fixup made. The anonymous boxes that belong to one entry are not: a table's wrapper, the
-    /// inline box a text renders in below a `display: contents` element, the box of a writing suggestion, and every
-    /// box of a pseudo-element.
+    /// anonymous box a text renders in (see [`crate::layout::tree_plan::TextWrapperKind`]), the box of a writing
+    /// suggestion, and every box of a pseudo-element.
     pub(crate) fn is_list_closure_wrapper(&self, row: NodeSlotId) -> bool {
         let data = self.data(row);
         let kind = data.kind.get();
         if !crate::layout::node_facts::has_flag(data, NodeFlag::Anonymous)
             || data.generated_for.get() != 0
+            || self.text_wrapper_kind(row).is_some()
             || kind == NodeKind::InlineNode
             || crate::layout::node_facts::kind_is_text(kind)
         {
@@ -682,7 +734,7 @@ impl LayoutNodeArena {
     }
 
     /// The top row of the entry of a child list the box `row` is the box of: the wrapper table fixup made around it
-    /// for a table, the anonymous inline box a text renders in below a `display: contents` element, or the row.
+    /// for a table, the anonymous box a text renders in (see [`crate::layout::tree_plan::TextWrapperKind`]), or the row.
     pub(crate) fn list_entry_top_row(&self, row: NodeSlotId) -> NodeSlotId {
         let parent = self.data(row).parent.get();
         if parent.is_invalid() {
@@ -691,9 +743,9 @@ impl LayoutNodeArena {
         let parent_data = self.data(parent);
         let is_entry_wrapper = match parent_data.kind.get() {
             NodeKind::TableWrapper => parent_data.first_child.get() == row && !self.is_list_made_table(row),
-            NodeKind::InlineNode => {
+            NodeKind::InlineNode | NodeKind::BlockContainer => {
                 crate::layout::node_facts::has_flag(parent_data, NodeFlag::Anonymous)
-                    && self.is_display_contents_text_wrapper(parent)
+                    && self.text_wrapper_kind(parent).is_some()
             }
             _ => false,
         };
@@ -713,11 +765,6 @@ impl LayoutNodeArena {
             ancestor = self.data(ancestor).parent.get();
         }
         true
-    }
-
-    /// Whether `row` is the anonymous inline box a text renders in below a `display: contents` element.
-    pub(crate) fn is_display_contents_text_wrapper(&self, row: NodeSlotId) -> bool {
-        self.display_contents_text_wrappers.contains_key(&row)
     }
 
     /// Links `row` as a child list planned again places it, writing only the links that change.
@@ -747,6 +794,7 @@ impl LayoutNodeArena {
     /// order.
     pub(crate) fn note_kept_child_moved(&mut self, parent: NodeSlotId, child: NodeSlotId) {
         self.note_layout_subtree_attached(child);
+        self.forget_recently_invalidated_ancestors();
         self.note_child_attached(parent, child);
     }
 
@@ -755,7 +803,7 @@ impl LayoutNodeArena {
     pub(crate) fn note_child_list_restructured(&mut self, parent: NodeSlotId) {
         self.invalidate_self_and_ancestors(
             parent,
-            AncestorInvalidation::StructuralChanges(1),
+            AncestorInvalidation::ChildListChange,
             AncestorIntrinsicSizes::Reset,
         );
     }

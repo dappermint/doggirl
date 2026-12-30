@@ -11,11 +11,11 @@ use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::typed_om::{NumericValue, RetainedStyleValue, TransformFunction, transformation_style_value};
 
 use super::css_transform_component::{AnyCSSTransformComponent, CSSTransformComponent, Is2D, create_dom_matrix};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::geometry::dom_matrix::DOMMatrix;
-use crate::geometry::dom_matrix_read_only::{AnyDOMMatrixReadOnly, DOMMatrixReadOnly};
+use crate::geometry::dom_matrix_read_only::AnyDOMMatrixReadOnly;
 use crate::geometry::matrix::{ColumnMajor, Matrix4};
 
 // https://drafts.css-houdini.org/css-typed-om-1/#dictdef-cssmatrixcomponentoptions
@@ -25,6 +25,7 @@ pub(crate) struct CSSMatrixComponentOptions {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSMatrixComponent {
     transform_component: CSSTransformComponent,
     matrix: GcRefCell<Ref<DOMMatrix>>,
@@ -32,11 +33,7 @@ pub(crate) struct CSSMatrixComponent {
 
 impl Wrappable for CSSMatrixComponent {}
 
-impl Inherits<CSSTransformComponent> for CSSMatrixComponent {
-    fn parent(&self) -> &CSSTransformComponent {
-        &self.transform_component
-    }
-}
+inherits!(CSSMatrixComponent, CSSTransformComponent, transform_component);
 
 impl CSSMatrixComponent {
     pub(crate) fn create(vm: &Vm, is_2d: Is2D, matrix: Ref<DOMMatrix>) -> Ref<Self> {
@@ -77,9 +74,7 @@ impl CSSMatrixComponent {
     /// The elements m11, m12, m13, m14, m21, ..., m44 of the matrix internal slot.
     fn elements(&self) -> [f64; 16] {
         let matrix = *self.matrix.borrow();
-        <DOMMatrix as Inherits<DOMMatrixReadOnly>>::parent(&matrix)
-            .matrix()
-            .to_column_major()
+        matrix.matrix().to_column_major()
     }
 
     pub(crate) fn matrix(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMMatrix>> {
@@ -98,14 +93,9 @@ impl CSSMatrixComponent {
         // 1. Return the serialization of this’s matrix internal slot.
         // FIXME: This means we ignore our is_2d state. https://github.com/w3c/css-houdini-drafts/issues/1155
         let matrix = *self.matrix.borrow();
-        <DOMMatrix as Inherits<DOMMatrixReadOnly>>::parent(&matrix)
+        matrix
             .stringify()
-            .ok_or_else(|| {
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_ascii(b"Cannot stringify non-finite matrix values"),
-                )
-            })
+            .ok_or_else(|| Exception::dom("InvalidStateError", "Cannot stringify non-finite matrix values"))
     }
 
     pub(crate) fn to_matrix(&self, vm: &Vm) -> Ref<DOMMatrix> {

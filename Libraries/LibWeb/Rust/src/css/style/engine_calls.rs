@@ -11,23 +11,50 @@
 //! change.
 
 use super::StyleEngine;
-use super::atoms::{AtomKey, AtomLease};
+use super::atoms::AtomLease;
 use super::bridge::{
-    FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
-    FfiRecordDemand, FfiRecordDemandAnswer, borrow,
+    FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiRecordDemand, FfiRecordDemandAnswer,
+    PseudoElementRecordDemand,
 };
+use super::custom_property_environments::{environment_identity, retained_store};
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
+use super::identities::MintedElements;
 use super::inputs::RetainedCustomPropertyData;
 use super::instrumentation::Counter;
+use super::pipeline::compute::DocumentFonts;
 use super::pipeline::projection::ProjectionPublication;
 use super::publication::RecordDemand;
 use super::random_bases::ParkedBaseValues;
+use super::sheet_input::host_of;
+use super::style_nodes::node_for_style_node;
 use super::tree::{StyleNodeID, TextArrival, TreeScopeID};
 use super::{HashMap, StyleAtomID};
+use crate::css::custom_properties::CustomPropertyStore;
 use crate::css::transition::{FfiTransitionAction, FfiTransitionInput, TransitionDecision};
+use crate::dom::node::NodeCell;
+use crate::dom::node_core::TimerMember;
+use crate::dom::node_ref::NodeRef;
+use crate::fast_hash::FastSet;
+use crate::platform::font_plugin::FontPlugin;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
+use crate::stage::MainThread;
+use ak::time::{Duration, MonotonicTime};
+use libgc_api::Trace;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::Arc;
+
+unsafe extern "C" {
+    /// A timer, not started yet, that calls `steps` with `cell`, which it keeps alive, and `data`.
+    fn web_platform_timer_create_restartable(
+        cell: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void, usize),
+        data: usize,
+        repeating: bool,
+    ) -> NonNull<c_void>;
+    /// Trims the scratch of the style engine of `document` where that is due.
+    fn web_css_trim_style_scratch(document: &NodeCell);
+}
 
 /// One hand-written write of the host to a document's style engine.
 pub(crate) enum EngineWrite {
@@ -54,14 +81,14 @@ pub(crate) enum EngineWrite {
         sampled_over: Option<u64>,
     },
     /// The host minted these identities, which the engine's tree makes live ahead of anything recorded about them.
-    MintStyleNodes(Box<[u32]>),
+    MintStyleNodes(MintedElements),
     /// The unique node ids the document names the elements of an arriving subtree by.
     ElementUniqueNodeIds(Box<[(StyleNodeID, i64)]>),
     /// Newly minted text identities of an arriving subtree, with what each holds.
     TextArrivals(Box<[TextArrival]>),
     /// Elements and text nodes take their places in their parents' child sequences, as (node, parent, previous
     /// sibling) triples in tree order, each previous sibling taking its place first.
-    DomOrderLinks(Box<[u32]>),
+    DomOrderLinks(Box<[[u32; 3]]>),
     /// The host ended the style update it took last: the engine lets go of the records it pinned for the host's
     /// layout, and releases the identities no reader can name any more, which the job that applies it pays the host
     /// to mint again.
@@ -85,11 +112,10 @@ pub(crate) enum EngineWrite {
     /// The ID the engine finds an element by, or none.
     ElementIdName { node: StyleNodeID, name: StyleAtomID },
     /// The characters a text node holds.
-    TextData { node: u32, data: ak::Utf16String },
-    /// The presentational hints of one kind an element declares, expanded to the longhands they decide.
+    TextData(u32, ak::Utf16String, bool),
+    /// The presentational hints an element declares, expanded to the longhands they decide.
     PresentationalHints {
         node: StyleNodeID,
-        kind: super::bridge::FfiElementDeclarationKind,
         properties: Box<[crate::css::declaration_block::DeclaredProperty]>,
     },
     /// The custom properties an element's inline declaration block declares, which the engine names in atoms of its own.
@@ -153,9 +179,9 @@ pub(crate) struct HostPublication {
 }
 
 impl HostPublication {
-    /// Upper-bound tree depth contributions from this publication's link writes.
-    pub(crate) fn link_depth_bounds(&self) -> (u32, u32) {
-        self.projection.link_depth_bounds()
+    /// How many elements' links the publication wrote, each of which may deepen the tree by a level.
+    pub(crate) fn link_rows_written(&self) -> usize {
+        self.projection.link_rows_written()
     }
 }
 
@@ -169,10 +195,42 @@ pub(crate) struct UnpublishedInputs {
 }
 
 impl EngineWrite {
-    /// Whether the write may move a fact the host knows of the render state. What a text, an attribute name or an
-    /// attribute value spells never does: it stages no style input and touches no layout box.
+    #[cfg(test)]
+    pub(crate) fn mint_element_for_test() -> Self {
+        let mut identities = super::identities::StyleNodeIdAllocator::default();
+        Self::MintStyleNodes(identities.mint_elements(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_arrival_for_test(node: StyleNodeID) -> Self {
+        Self::TextArrivals(Box::new([TextArrival {
+            node,
+            data: ak::Utf16String::default(),
+            is_in_user_agent_shadow_tree: false,
+            is_password_input: false,
+        }]))
+    }
+
+    /// Whether the write may move a fact the host knows of the render state.
     pub(crate) fn may_move_facts(&self) -> bool {
-        !matches!(self, Self::TextData { .. } | Self::EndStyleUpdate { .. })
+        !matches!(self, Self::TextData(_, _, false) | Self::EndStyleUpdate { .. })
+    }
+
+    /// Whether the write is a publication, says where nodes stand in the tree whose links one publishes, or has the
+    /// engine read rows that one made before it holds.
+    pub(crate) fn goes_with_publications(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(_)
+                | Self::DomOrderLinks(_)
+                | Self::RetireTexts(_)
+                | Self::ShadowRoot { .. }
+                | Self::TreeScopeRoot { .. }
+                | Self::SlotAssignedNodes
+                | Self::TopLayerMove { .. }
+                | Self::BoxKindChange { .. }
+                | Self::MoveHover(_)
+        )
     }
 
     pub(crate) fn apply(self, engine: &mut StyleEngine) {
@@ -189,7 +247,11 @@ impl EngineWrite {
             } => {
                 match &mut engine.host.font_resolver {
                     Some(resolver) => resolver.publish(font_faces),
-                    None => engine.host.font_resolver = Some(FontResolverHost::new(font_faces)),
+                    None => {
+                        engine.host.font_resolver = Some(FontResolverHost::new(font_faces));
+                        engine.retained.document_fonts =
+                            DocumentFonts::without_document_element(FontPlugin::the().initial_font_metrics());
+                    }
                 }
                 let font_resolution = engine.retained.font_resolution.get_or_insert_default();
                 font_resolution.forget_earlier_generations();
@@ -220,18 +282,10 @@ impl EngineWrite {
                 identity,
                 sampled_over,
             } => engine.set_pseudo_element_custom_property_data(node, pseudo, data, identity, sampled_over),
-            Self::MintStyleNodes(nodes) => engine.mint_style_nodes(&nodes),
-            Self::ElementUniqueNodeIds(ids) => {
-                for &(node, unique_node_id) in &ids {
-                    engine.set_element_unique_node_id(node, unique_node_id);
-                }
-            }
+            Self::MintStyleNodes(nodes) => engine.mint_style_elements(&nodes),
+            Self::ElementUniqueNodeIds(ids) => engine.retained.tree.set_unique_node_ids(&ids),
             Self::DomOrderLinks(links) => engine.link_style_nodes_in_dom_order(&links),
-            Self::TextArrivals(texts) => {
-                for text in texts {
-                    engine.retained.tree.mint_arriving_text(text);
-                }
-            }
+            Self::TextArrivals(texts) => engine.retained.tree.mint_arriving_texts(texts),
             Self::Publish(publication) => {
                 let HostPublication {
                     projection,
@@ -253,16 +307,17 @@ impl EngineWrite {
                 }
             }
             Self::ElementIdName { node, name } => engine.set_element_id_name(node, name),
-            Self::TextData { node, data } => {
+            Self::TextData(node, data, _) => {
                 if let Some(node) = StyleNodeID::from_raw(node) {
                     engine.set_text_data(node, data);
                 }
             }
-            Self::PresentationalHints { node, kind, properties } => {
-                super::bridge::register_element_declared_properties(engine, node, kind, properties.into_vec());
+            Self::PresentationalHints { node, properties } => {
+                let declarations = super::specified_value::take_presentational_hints(properties.into_vec());
+                engine.set_presentational_hints(node, declarations);
             }
             Self::AnimationKeyframes { tree_scope, row } => engine.animation_keyframes.set(tree_scope, row),
-            Self::PositionTryRules { tree_scope, row } => engine.position_try_rules.set(tree_scope, row),
+            Self::PositionTryRules { tree_scope, row } => engine.set_position_try_rules(tree_scope, row),
             Self::AnimationEffectDescriptions { node, slot, effects } => {
                 engine.animation_effect_descriptions.set(node, slot, effects);
             }
@@ -284,15 +339,7 @@ impl EngineWrite {
                         .map_or(Default::default(), |data| data.custom_properties()),
                 );
             }
-            Self::AdoptAtom(lease) => {
-                debug_assert!(lease.is_of(engine.retained.atoms.process_atoms()));
-                let atom = match lease.key() {
-                    AtomKey::Raw(raw) => engine.intern_atom(raw).0,
-                    AtomKey::Qualified(namespace, name) => engine.intern_qualified_atom(namespace, name).0,
-                };
-                // The engine took a reference of its own, so the global atom stays the one the lease held.
-                assert_eq!(atom, lease.atom().0, "a document adopts the atom its host interned");
-            }
+            Self::AdoptAtom(lease) => engine.atoms.adopt(lease),
             Self::ParkRandomBaseValues { node, slot } => {
                 *slot.lock().expect("a parked row is never poisoned") =
                     engine.random_base_values.take_element_values(node);
@@ -324,142 +371,76 @@ pub(super) fn queue(host: &DocumentHost, write: EngineWrite) {
     host.queue_change(ArenaChange::Engine(write));
 }
 
-/// Publishes the document's `@font-face` table and the memo of the cascades resolved from it, which every later font
-/// resolution of the engine reads. Takes one reference to each. The shadow tree scopes that declare
-/// `@font-feature-values` are the ones whose values the table carries beside the document's.
-///
-/// # Safety
-/// `host` must be a live document host, `snapshot` and `memo` a live `Web::CSS::FontFaceSnapshot` and
-/// `FontCascadeMemo`, and `feature_values_shadow_scopes` must point at `feature_values_shadow_scope_count` scopes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_publish_font_faces(
+pub(crate) fn set_element_custom_property_data(
     host: &DocumentHost,
-    snapshot: *const c_void,
-    memo: *const c_void,
-    feature_values_shadow_scopes: *const u32,
-    feature_values_shadow_scope_count: usize,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let font_faces = unsafe { PublishedFontFaces::adopt(snapshot, memo) };
-    // SAFETY: Guaranteed by the caller.
-    let feature_values_shadow_scopes =
-        unsafe { borrow(feature_values_shadow_scopes, feature_values_shadow_scope_count) }
-            .iter()
-            .map(|&scope| TreeScopeID(scope))
-            .collect();
-    let write = EngineWrite::PublishFontFaces {
-        font_faces,
-        feature_values_shadow_scopes,
-    };
-    host.queue_change(ArenaChange::Engine(write));
-}
-
-/// Keeps the custom-property environment an element now holds, named by `identity`: for the element's animation
-/// overlay, and the environment `base` its style resolved to beneath it. A null `data` is none.
-///
-/// # Safety
-/// `host` must be a live document host, and `data` null or a live `Web::CSS::CustomPropertyData`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_element_custom_property_data(
-    host: &DocumentHost,
-    node: u32,
-    data: *const c_void,
-    identity: u64,
+    node: StyleNodeID,
+    data: Option<Arc<CustomPropertyStore>>,
     is_animation_overlay: bool,
-    base: u64,
 ) {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
     host.engine_memo()
         .held
         .borrow_mut()
-        .follow_element(node, HeldEnvironment::new(data, is_animation_overlay));
-    // SAFETY: Guaranteed by the caller.
-    let data = (!data.is_null()).then(|| unsafe { RetainedCustomPropertyData::retain(data) });
+        .follow_element(node, HeldEnvironment::new(data.as_ref(), is_animation_overlay));
     let write = EngineWrite::ElementCustomPropertyData {
         node,
-        data,
-        identity,
-        sampled_over: is_animation_overlay.then_some(base),
+        identity: data.as_ref().map_or(0, environment_identity),
+        sampled_over: sampled_over(data.as_ref(), is_animation_overlay),
+        data: data.map(RetainedCustomPropertyData::new),
     };
     host.queue_change(ArenaChange::Engine(write));
 }
 
-/// Keeps the custom-property environment one of an element's synthetic pseudo-elements now holds, named by
-/// `identity`: for the pseudo-element's animation overlay, the environment `base` its style resolved to beneath it. A
-/// null `data` is none.
-///
-/// # Safety
-/// `host` must be a live document host, and `data` null or a live `Web::CSS::CustomPropertyData`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_pseudo_element_custom_property_data(
+pub(crate) fn set_pseudo_element_custom_property_data(
     host: &DocumentHost,
-    node: u32,
+    node: StyleNodeID,
     pseudo: u8,
-    data: *const c_void,
-    identity: u64,
+    data: Option<Arc<CustomPropertyStore>>,
     is_animation_overlay: bool,
-    base: u64,
 ) {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
     host.engine_memo().held.borrow_mut().follow_pseudo_element(
         node,
         pseudo,
-        HeldEnvironment::new(data, is_animation_overlay),
+        HeldEnvironment::new(data.as_ref(), is_animation_overlay),
     );
-    // SAFETY: Guaranteed by the caller.
-    let data = (!data.is_null()).then(|| unsafe { RetainedCustomPropertyData::retain(data) });
     let write = EngineWrite::PseudoElementCustomPropertyData {
         node,
         pseudo,
-        data,
-        identity,
-        sampled_over: is_animation_overlay.then_some(base),
+        identity: data.as_ref().map_or(0, environment_identity),
+        sampled_over: sampled_over(data.as_ref(), is_animation_overlay),
+        data: data.map(RetainedCustomPropertyData::new),
     };
     host.queue_change(ArenaChange::Engine(write));
 }
 
-/// Mints an identity into each slot of `nodes`, text identities where `text`, otherwise element ones, and makes them
-/// live in the engine.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_mint_style_nodes(host: &DocumentHost, text: bool, nodes: ak::SpanMut<'_, u32>) {
-    mint_style_nodes(host, text, nodes.into_slice());
-}
-
-pub(crate) fn mint_style_nodes(host: &DocumentHost, text: bool, nodes: &mut [u32]) {
-    host.engine_memo().identities.borrow_mut().mint(text, nodes);
-    host.engine_memo()
-        .projection
-        .borrow_mut()
-        .writes()
-        .mint(nodes.iter().copied().filter_map(StyleNodeID::from_raw));
-    host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes((&*nodes).into())));
-}
-
-/// Whether the host's projection row of `node` holds the attribute `name`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_row_holds_attribute(host: &DocumentHost, node: u32, name: u32) -> bool {
-    let name = StyleAtomID(name);
-    StyleNodeID::from_raw(node).is_some_and(|node| {
-        host.engine_memo()
-            .projection
-            .borrow()
-            .written_facts(node)
-            .is_some_and(|facts| facts.attributes().iter().any(|attribute| attribute.name == name))
+fn sampled_over(data: Option<&Arc<CustomPropertyStore>>, is_animation_overlay: bool) -> Option<u64> {
+    is_animation_overlay.then(|| {
+        data.and_then(|data| data.chain_parent())
+            .map_or(0, environment_identity)
     })
 }
 
-/// Writes the local feature delta `delta` into the host's projection rows.
+/// Mint the identity of the document itself.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_stage_local_feature_delta(host: &DocumentHost, delta: &FfiLocalFeatureDelta) {
+pub extern "C" fn style_engine_mint_style_node(host: &DocumentHost) -> u32 {
+    mint_style_nodes(host, 1).only().raw()
+}
+
+/// The host publishes the nodes' facts under the same identities it sends the engine.
+/// A shadow root can take its identity alone before any of its descendants arrive.
+pub(crate) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
+    let nodes = host.engine_memo().identities.borrow_mut().mint_elements(count);
+    host.engine_memo().projection.borrow_mut().writes().mint(nodes.iter());
+    host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes(nodes.clone())));
+    nodes
+}
+
+/// Whether the host's projection row of `node` holds the attribute `name`.
+pub(super) fn row_holds_attribute(host: &DocumentHost, node: StyleNodeID, name: StyleAtomID) -> bool {
     host.engine_memo()
         .projection
-        .borrow_mut()
-        .writes()
-        .record_ffi_local_feature(delta);
+        .borrow()
+        .written_facts(node)
+        .is_some_and(|facts| facts.attributes().iter().any(|attribute| attribute.name == name))
 }
 
 /// Keeps the element declaration delta `delta` for the host's next barrier.
@@ -480,11 +461,31 @@ pub extern "C" fn style_engine_stage_element_declaration_delta(
     unpublished.declarations.push(*delta);
 }
 
-/// Whether the host noted arrivals or wrote anything of its elements it has not published yet.
+/// Whether the host has arrivals, changes to placeholder visibility, unpublished writes or deferred validity states.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_has_recorded_input(host: &DocumentHost) -> bool {
     let memo = host.engine_memo();
-    memo.arrivals.has_pending() || memo.has_unpublished_element_writes()
+    memo.arrivals.has_pending()
+        || memo.has_unpublished_element_writes()
+        || memo.initial_features.pending_placeholder_styles.get()
+        || !memo.nodes_with_deferred_validity_states.borrow().is_empty()
+}
+
+pub(super) fn record_deferred_validity_states(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    let nodes = host_of(document)
+        .engine_memo()
+        .nodes_with_deferred_validity_states
+        .take();
+    for node in nodes {
+        if let Some(element) = node_for_style_node(document, node.raw()).filter(|node| node.element_core().is_some()) {
+            crate::css::state_invalidation::record_validity_states(main_thread, element);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_css_transitions_may_observe_style_changes(host: &DocumentHost) -> bool {
+    host.engine_memo().css_transitions_may_observe_style_changes.get()
 }
 
 /// Publishes what the host wrote of its elements since its last barrier, which the engine takes in order with the
@@ -511,15 +512,6 @@ pub(crate) fn with_engine<R>(read: &BegunRead, host: &DocumentHost, call: impl F
     with_engine_and_arena(read, host, |engine, _| call(engine))
 }
 
-/// Like [`with_engine`], for O(1) non-recursive queries that do not walk the style tree.
-pub(crate) fn with_engine_shallow<R>(
-    read: &BegunRead,
-    host: &DocumentHost,
-    call: impl FnOnce(&mut StyleEngine) -> R,
-) -> R {
-    host.ask_shallow(read, |state| call(state.engine_mut()))
-}
-
 /// Like [`with_engine`], with the document's layout arena beside the engine, as of the same writes.
 pub(crate) fn with_engine_and_arena<R>(
     read: &BegunRead,
@@ -532,38 +524,8 @@ pub(crate) fn with_engine_and_arena<R>(
     })
 }
 
-/// The custom-property environment an element holds, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_custom_property_data(host: &DocumentHost, node: u32) -> *const c_void {
-    held_environment(host, node, None).data()
-}
-
-/// The custom-property environment one of an element's synthetic pseudo-elements holds, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_pseudo_element_custom_property_data(
-    host: &DocumentHost,
-    node: u32,
-    pseudo: u8,
-) -> *const c_void {
-    held_environment(host, node, Some(pseudo)).data()
-}
-
-/// Whether the custom-property environment an element holds, or one of its synthetic pseudo-elements of the kind
-/// `pseudo` where it is not `u8::MAX`, is the overlay of what the holder's own animations sample.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_custom_property_data_is_animation_overlay(
-    host: &DocumentHost,
-    node: u32,
-    pseudo: u32,
-) -> bool {
-    let pseudo = pseudo as u8;
-    held_environment(host, node, (pseudo != u8::MAX).then_some(pseudo)).is_animation_overlay()
-}
-
-fn held_environment(host: &DocumentHost, node: u32, pseudo: Option<u8>) -> HeldEnvironment {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return HeldEnvironment::NONE;
-    };
+/// The custom-property environment that lies over the one of the record.
+pub(crate) fn held_environment(host: &DocumentHost, node: StyleNodeID, pseudo: Option<u8>) -> HeldEnvironment {
     let held = host.engine_memo().held.borrow();
     match pseudo {
         None => held.element(node),
@@ -586,11 +548,14 @@ pub unsafe extern "C" fn style_engine_viewport_dependent_nodes(
     append: unsafe extern "C" fn(*mut c_void, u32),
 ) {
     let moved = super::input_types::StyleEnvironment::from_bits(moved_axes);
-    let nodes = with_engine(read, host, |engine| {
+    let nodes = with_engine_and_arena(read, host, |engine, arena| {
         let mut nodes = engine.computed_group_sets.viewport_dependent_nodes();
         if let Some(live) = engine.retained.live_style.as_ref() {
             nodes.retain(|&node| StyleNodeID::from_raw(node).is_none_or(|node| live.reads_viewport_axes(node, moved)));
         }
+        nodes.extend(arena.nodes_with_first_line_reading_viewport().map(StyleNodeID::raw));
+        nodes.sort_unstable();
+        nodes.dedup();
         nodes
     });
     for node in nodes {
@@ -600,14 +565,10 @@ pub unsafe extern "C" fn style_engine_viewport_dependent_nodes(
 }
 
 /// Has the engine keep the random base values of the keys that name the element whose style node `node` was, as the
-/// element loses it, in a slot the element holds, or answers null where no element has any.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_park_element_random_base_values(host: &DocumentHost, node: u32) -> *const c_void {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return std::ptr::null();
-    };
+/// element loses it, in a slot the element holds, or answers none where no element has any.
+pub(crate) fn park_element_random_base_values(host: &DocumentHost, node: StyleNodeID) -> Option<ParkedBaseValues> {
     if !host.element_random_base_values_may_exist() {
-        return std::ptr::null();
+        return None;
     }
     let slot = ParkedBaseValues::default();
     queue(
@@ -617,38 +578,12 @@ pub extern "C" fn style_engine_park_element_random_base_values(host: &DocumentHo
             slot: Arc::clone(&slot),
         },
     );
-    Arc::into_raw(slot).cast()
+    Some(slot)
 }
 
-/// Gives the element's new style node `node` the random base values it kept in `slot`, which the call takes.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `slot` a slot
-/// [`style_engine_park_element_random_base_values`] answered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_unpark_element_random_base_values(
-    host: &DocumentHost,
-    node: u32,
-    slot: *const c_void,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let slot = unsafe { ParkedBaseValues::from_raw(slot.cast()) };
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
-    host.queue_change(ArenaChange::Engine(EngineWrite::UnparkRandomBaseValues { node, slot }));
-}
-
-/// Lets go of a slot of random base values the element that held it no longer needs.
-///
-/// # Safety
-///
-/// `slot` must be a slot [`style_engine_park_element_random_base_values`] answered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_release_random_base_values(slot: *const c_void) {
-    // SAFETY: Guaranteed by the caller.
-    drop(unsafe { ParkedBaseValues::from_raw(slot.cast()) });
+/// Gives the element's new style node `node` the random base values it kept in `slot`.
+pub(crate) fn unpark_element_random_base_values(host: &DocumentHost, node: StyleNodeID, slot: ParkedBaseValues) {
+    queue(host, EngineWrite::UnparkRandomBaseValues { node, slot });
 }
 
 /// Answer a read of one element's style the host makes before the next style update.
@@ -666,27 +601,22 @@ pub extern "C" fn style_engine_answer_record_demand(
     ask_record_demand(host, read, node, RecordDemand::Element(demand))
 }
 
-/// Answer a read of one of an element's pseudo-elements the host makes before the next style update. `highlight_name`
-/// is the atom of the custom highlight name of a `::highlight()`, and zero for any other pseudo-element.
-///
-/// NB: The demand and the pseudo-element arrive as `u32`s, as the one of an element does.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_answer_pseudo_element_record_demand(
+/// Answer a read of one of an element's pseudo-elements the host makes before the next style update. `name_argument`
+/// is the atom of the custom highlight name of a `::highlight()` or of the view transition name of a named view
+/// transition pseudo-element, and zero for any other pseudo-element.
+pub(crate) fn answer_pseudo_element_record_demand(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    node: u32,
-    demand: u32,
-    pseudo_element: u32,
-    highlight_name: u32,
+    node: StyleNodeID,
+    demand: PseudoElementRecordDemand,
+    pseudo_element: FfiDemandedPseudoElement,
+    name_argument: StyleAtomID,
 ) -> FfiRecordDemandAnswer {
-    let demand = FfiPseudoElementRecordDemand::from_raw(demand).expect("the host demands a record it names");
-    let pseudo_element =
-        FfiDemandedPseudoElement::from_raw(pseudo_element).expect("the host demands a pseudo-element it names");
     ask_record_demand(
         host,
         read,
-        node,
-        RecordDemand::PseudoElement(demand, pseudo_element, StyleAtomID(highlight_name)),
+        node.raw(),
+        RecordDemand::PseudoElement(demand, pseudo_element, name_argument),
     )
 }
 
@@ -706,13 +636,9 @@ fn ask_record_demand(
 
 /// What the host knows of its document's style engine, which answers the host's reads without asking the render owner.
 pub(crate) struct EngineMemo {
-    /// The record of each style record identity the host asked about: a published record never changes while it is
-    /// live, and no other record ever takes its identity, as each identity carries the generation of its slot.
-    /// The records the host holds for the records it asked for or a transaction carried, by record, which the engine
-    /// holds while it holds the record.
-    pub(crate) views: Memo<*const crate::css::style::pipeline::Record>,
     /// The custom-property environments the engine holds for elements.
     pub(crate) held: std::cell::RefCell<HeldEnvironments>,
+    pub(crate) style_computer: super::style_computer::StyleComputer,
     /// The element style inputs the engine defers.
     pub(crate) deferred: std::cell::RefCell<DeferredInputs>,
     /// The transition baselines the host recorded in the engine.
@@ -734,9 +660,39 @@ pub(crate) struct EngineMemo {
     pub(super) style_self_check: super::pipeline::SelfCheckSettings,
     /// Whether the self-check of a style update that flew is yet to run: it is the next update's to run.
     pub(super) flown_update_awaits_self_check: std::cell::Cell<bool>,
+    pub(super) style_sheet_resource_contexts:
+        std::cell::RefCell<Option<super::computation_inputs::StyleSheetResourceContexts>>,
+    pub(super) function_rules_checked_generation: std::cell::Cell<Option<u64>>,
+    pub(super) document_has_function_rules: std::cell::Cell<bool>,
+    pub(super) starting_style_rules_checked_generation: std::cell::Cell<Option<u64>>,
+    pub(super) document_has_starting_style_rules: std::cell::Cell<bool>,
+    /// Whether the document had `@starting-style` rules as the last style update gathered its inputs.
+    pub(super) last_style_update_has_starting_style_rules: std::cell::Cell<bool>,
+    pub(super) document_has_size_dependent_starting_style: std::cell::Cell<bool>,
+    pub(super) published_font_environment_generation: std::cell::Cell<u64>,
+    scratch_trim_timer: TimerMember,
+    last_style_update_time: std::cell::Cell<MonotonicTime>,
+    /// The transaction that flew counted the children of these as they were when it was sealed. A child whose style it
+    /// found to read their count is known to only once the drain installs that style, so the drain's end recounts them.
+    pub(crate) parents_whose_children_changed_beside_flown_transaction: std::cell::RefCell<FastSet<StyleNodeID>>,
+    /// Whether what waited for the drain of a style update that flew waits for the writes set aside, too.
+    pub(super) changes_wait_for_writes_set_aside: std::cell::Cell<bool>,
+    pub(crate) nodes_with_deferred_validity_states: std::cell::RefCell<FastSet<StyleNodeID>>,
+    /// Whether the engine did not hear of some link whether it is a local link, as no selector tested `:local-link`.
+    pub(crate) local_link_state_is_withheld: std::cell::Cell<bool>,
+    /// Whether the engine did not hear of the validity of some control, as no selector tested that.
+    pub(crate) validity_state_is_withheld: std::cell::Cell<bool>,
+    /// Geometry reads establish the before-change style used by CSS transitions. This never goes back to false, because
+    /// an inactive rule or a later inline edit can expose the transition only after that boundary.
+    pub(crate) css_transitions_may_observe_style_changes: std::cell::Cell<bool>,
 }
 
 impl EngineMemo {
+    pub(super) fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        self.style_nodes.trace(visitor);
+        self.scratch_trim_timer.trace(visitor);
+    }
+
     /// Forgets the atoms the engine reclaimed, whose numbers may name other names from now on: those the host interned,
     /// and what the catalogs its projection rows are spelled with spell of them.
     pub(crate) fn forget_reclaimed_atoms(&self, reclaimed: &[super::atoms::ReclaimedStyleAtom]) {
@@ -752,8 +708,7 @@ impl EngineMemo {
     pub(crate) fn report_memory(&self, report: &mut super::memory_report::MemoryReport) {
         use crate::heap_size::{map_bytes, vec_bytes};
         let unpublished = self.unpublished.borrow();
-        let bytes = size_of::<Memo<*const c_void>>()
-            + self.held.borrow().heap_size()
+        let bytes = self.held.borrow().heap_size()
             + self.deferred.borrow().heap_size()
             + self.baselines.borrow().heap_size()
             + self.atoms.borrow().heap_size()
@@ -815,19 +770,6 @@ impl EngineMemo {
         self.identities.borrow_mut().release(released);
     }
 
-    pub(crate) fn forget_released_animation_overlay_records(&self, released: &super::ReleasedAnimationOverlayRecords) {
-        if released.overflowed() {
-            let is_animation_overlay = |key: u64| {
-                super::computed::FinalStyleRecordID::from_raw(key).is_some_and(|record| record.is_animation_overlay())
-            };
-            self.views.forget_where(is_animation_overlay);
-            return;
-        }
-        for record in released.records() {
-            self.views.forget(record);
-        }
-    }
-
     /// Follows `change`, a write the host queued for the engine, as the host makes it.
     pub(crate) fn follow(&self, change: &super::boundary::StyleChange) {
         self.baselines.borrow_mut().follow(change);
@@ -842,9 +784,9 @@ impl EngineMemo {
 impl Default for EngineMemo {
     fn default() -> Self {
         Self {
-            views: Memo::new(std::ptr::null()),
             held: Default::default(),
             deferred: Default::default(),
+            style_computer: super::style_computer::StyleComputer::new(),
             baselines: Default::default(),
             atoms: Default::default(),
             identities: Default::default(),
@@ -855,6 +797,22 @@ impl Default for EngineMemo {
             unpublished: Default::default(),
             style_self_check: super::pipeline::SelfCheckSettings::from_environment(),
             flown_update_awaits_self_check: Default::default(),
+            style_sheet_resource_contexts: Default::default(),
+            function_rules_checked_generation: Default::default(),
+            document_has_function_rules: Default::default(),
+            starting_style_rules_checked_generation: Default::default(),
+            document_has_starting_style_rules: Default::default(),
+            last_style_update_has_starting_style_rules: Default::default(),
+            document_has_size_dependent_starting_style: Default::default(),
+            published_font_environment_generation: Default::default(),
+            scratch_trim_timer: TimerMember::null(),
+            last_style_update_time: std::cell::Cell::new(MonotonicTime::now()),
+            parents_whose_children_changed_beside_flown_transaction: Default::default(),
+            changes_wait_for_writes_set_aside: Default::default(),
+            nodes_with_deferred_validity_states: Default::default(),
+            local_link_state_is_withheld: Default::default(),
+            validity_state_is_withheld: Default::default(),
+            css_transitions_may_observe_style_changes: Default::default(),
         }
     }
 }
@@ -880,8 +838,8 @@ impl HeldEnvironment {
     const IS_ANIMATION_OVERLAY: usize = 1;
     pub(crate) const NONE: Self = Self(0);
 
-    pub(crate) fn new(data: *const c_void, is_animation_overlay: bool) -> Self {
-        let address = data.expose_provenance();
+    pub(crate) fn new(data: Option<&Arc<CustomPropertyStore>>, is_animation_overlay: bool) -> Self {
+        let address = data.map_or(std::ptr::null(), Arc::as_ptr).expose_provenance();
         debug_assert_eq!(
             address & Self::IS_ANIMATION_OVERLAY,
             0,
@@ -994,9 +952,11 @@ impl DeferredInputs {
                 reaction,
                 inherited_style_groups,
             } => (node, reaction, inherited_style_groups),
-            StyleChange::RecordContainerQueryInput { node } => {
-                (node, STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE, 0)
-            }
+            StyleChange::RecordContainerQueryInput { node } => (
+                Some(node),
+                STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
+                0,
+            ),
             StyleChange::ConsumeElementStyleInput { node } => {
                 if let Ok(index) = self.search(node) {
                     self.inputs.remove(index);
@@ -1058,107 +1018,47 @@ impl DeferredInputs {
     }
 }
 
-/// The record the host holds for `style_record` the host has without asking: one it asked for before, or one the style
-/// transaction it drains carried. A published record never changes while it is live.
-pub(crate) fn known_host_record(
-    host: &DocumentHost,
-    style_record: u64,
-) -> Option<*const crate::css::style::pipeline::Record> {
-    let memo = &host.engine_memo().views;
-    if let Some(style) = memo.get(style_record) {
-        return Some(style);
-    }
-    let style = host.transaction_record(style_record)?;
-    memo.set(style_record, style);
-    Some(style)
-}
-
-/// The before-change style the current style stabilization epoch decides the transitions of `node`'s element, or of
-/// one of its pseudo-elements, against: a record the host takes a reference to before it lets go of the baselines, or
-/// null where the target held no style. Sets `recorded` to whether a pass has recorded the baseline. The host knows it
-/// without asking: it follows every baseline it records in the engine.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_transition_baseline(
-    host: &DocumentHost,
-    node: u32,
-    pseudo_kind: u32,
-    recorded: &mut bool,
-) -> *const crate::css::style::pipeline::Record {
-    let pseudo_kind = pseudo_kind as u8;
-    let baselines = host.engine_memo().baselines.borrow();
-    let baseline = StyleNodeID::from_raw(node).and_then(|node| baselines.get(node, pseudo_kind));
-    *recorded = baseline.is_some();
-    baseline.flatten().map_or(std::ptr::null(), std::sync::Arc::as_ptr)
-}
-
-/// Whether the engine has a style update pending, which the host knows without asking where it wrote nothing
-/// since its last job.
-/// Hands the host every custom-property environment the engine holds for an element, with the element's style node,
-/// for the host to name again what each hands down. The callbacks run outside the engine, so each may queue a write
-/// to it or ask it.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_for_each_element_custom_property_environment(
+pub(super) fn element_custom_property_environments(
     host: &DocumentHost,
     read: &BegunRead,
-    context: *mut c_void,
-    callback: extern "C" fn(*mut c_void, u32, *const c_void),
-) {
-    // The engine keeps each environment alive while an element holds it, and nothing moves one on before the
-    // callbacks have run.
-    let held: Vec<(u32, *const c_void)> = with_engine(read, host, |engine| {
+) -> Vec<(StyleNodeID, Arc<CustomPropertyStore>)> {
+    with_engine(read, host, |engine| {
         let retained = &engine.retained;
         let lying_over = &retained.element_custom_property_data;
         let mut named = super::fast_hash::FastSet::default();
         lying_over
             .iter()
-            .map(|(node, held)| (node.raw(), held.data.data()))
+            .map(|(&node, held)| (node, held.data.data()))
             .chain(
                 retained
                     .computed_group_sets
                     .installed_custom_property_environments()
                     .filter(|&(node, environment)| environment != 0 && !lying_over.contains_key(&node))
                     .filter(|&(_, environment)| named.insert(environment))
-                    .map(|(node, environment)| (node.raw(), std::ptr::with_exposed_provenance(environment as usize))),
+                    .map(|(node, environment)| (node, std::ptr::with_exposed_provenance(environment as usize))),
             )
+            // SAFETY: The engine, or the record the engine holds, keeps the store alive.
+            .filter_map(|(node, data)| Some((node, unsafe { retained_store(data) }?)))
             .collect()
-    });
-    for (node, data) in held {
-        callback(context, node, data);
-    }
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_begin_composition_settling(host: &DocumentHost, read: &BegunRead, node: u32) {
-    let node = StyleNodeID::from_raw(node).expect("a composition settles for an element");
-    with_engine(read, host, |engine| engine.begin_composition_settling(node));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_composition_settling(host: &DocumentHost, read: &BegunRead) {
-    with_engine(read, host, |engine| engine.end_composition_settling());
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_pending_transaction(host: &DocumentHost, read: &BegunRead) -> bool {
+/// Whether the engine has a style update pending, which the host knows without asking where it wrote nothing
+/// since its last job.
+pub(super) fn has_pending_transaction(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.has_pending_style_update,
-        None => with_engine_shallow(read, host, |engine| engine.has_pending_transaction()),
+        None => with_engine(read, host, |engine| engine.has_pending_transaction()),
     }
 }
 
 /// Whether the host's unpublished writes or pending engine transaction may affect any element in `chain` (an
 /// element and its inclusive ancestors up to the document root). Answers conservatively (`true`) whenever the
 /// document has `:has()` selectors, pending engine-side work, or unknown facts.
-///
-/// # Safety
-/// `host` must be a live document host, and `chain` must point at `chain_len` readable `u32` style node IDs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
-    host: &DocumentHost,
-    read: &BegunRead,
-    chain: *const u32,
-    chain_len: usize,
-) -> bool {
+pub(super) fn unpublished_writes_may_affect_chain(host: &DocumentHost, read: &BegunRead, chain: &[u32]) -> bool {
+    if host.non_author_sheets().has_text_selectors.get() {
+        return true;
+    }
     let Some((_, keys)) = host.known_relational_arrival_keys() else {
         return true;
     };
@@ -1178,8 +1078,6 @@ pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
     if !unpublished.backing_elements.is_empty() {
         return true;
     }
-    // SAFETY: Guaranteed by the caller.
-    let chain = unsafe { borrow(chain, chain_len) };
     if unpublished.declarations.iter().any(|delta| chain.contains(&delta.node))
         || unpublished
             .inline_declarations
@@ -1191,20 +1089,18 @@ pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
     memo.projection.borrow().unpublished_writes_may_affect_chain(chain)
 }
 
-/// Whether the engine defers any element style input, which the host knows without asking where it wrote nothing since
-/// its last job.
 /// Whether the host knows what the engine answers of itself without asking: no write it queued since the last job may
 /// have moved it.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_knows_engine_facts(host: &DocumentHost) -> bool {
+pub(super) fn knows_engine_facts(host: &DocumentHost) -> bool {
     host.known_engine_facts().is_some()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_deferred_element_style_inputs(host: &DocumentHost, read: &BegunRead) -> bool {
+/// Whether the engine defers any element style input, which the host knows without asking where it wrote nothing since
+/// its last job.
+pub(super) fn has_deferred_element_style_inputs(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.has_deferred_element_style_inputs,
-        None => with_engine_shallow(read, host, |engine| engine.has_deferred_element_style_inputs()),
+        None => with_engine(read, host, |engine| engine.has_deferred_element_style_inputs()),
     }
 }
 
@@ -1217,7 +1113,7 @@ pub(crate) fn has_deferred_element_style_input(host: &DocumentHost, read: &Begun
             return deferred.search(style_node).is_ok();
         }
     }
-    with_engine_shallow(read, host, |engine| engine.has_deferred_element_style_input(style_node))
+    with_engine(read, host, |engine| engine.has_deferred_element_style_input(style_node))
 }
 
 /// Whether a size container waits for layout to be evaluated, which the host knows without asking where it wrote
@@ -1225,7 +1121,7 @@ pub(crate) fn has_deferred_element_style_input(host: &DocumentHost, read: &Begun
 pub(crate) fn has_size_containers_needing_evaluation_after_layout(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.has_size_containers_needing_evaluation_after_layout,
-        None => with_engine_shallow(read, host, |engine| {
+        None => with_engine(read, host, |engine| {
             engine.has_size_containers_needing_evaluation_after_layout()
         }),
     }
@@ -1239,310 +1135,150 @@ pub extern "C" fn style_engine_has_size_containers_needing_evaluation_after_layo
     has_size_containers_needing_evaluation_after_layout(host, read)
 }
 
+/// Whether an element of the document of `host` may remember its size.
+pub(crate) fn may_have_elements_remembering_size(host: &DocumentHost, read: &BegunRead) -> bool {
+    match host.known_engine_facts() {
+        Some(facts) => facts.may_have_elements_remembering_size,
+        None => with_engine(read, host, |engine| engine.may_have_elements_remembering_size()),
+    }
+}
+
 /// Whether some element is a size container, or a size query or a container-relative unit resolved against one: the
 /// style that such a query or unit decides moves with the layout of the container.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_may_have_styles_decided_by_size_containers(
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> bool {
+pub(crate) fn may_have_styles_decided_by_size_containers(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.may_have_styles_decided_by_size_containers,
         None => with_engine(read, host, |engine| engine.may_have_styles_decided_by_size_containers()),
     }
 }
 
-type MemoSlot<T> = std::cell::Cell<(u64, T)>;
-
-/// A direct-mapped memo of one answer per key, which keeps the answers of the keys the host asked about last. It doubles
-/// with the answers it is told, up to its full size, so that a document of a few elements holds a small one.
-pub(crate) struct Memo<T: Copy> {
-    slots: std::cell::RefCell<Box<[MemoSlot<T>]>>,
-    answers_told: std::cell::Cell<usize>,
-    empty: T,
+/// Whether the layout work that is pending may resize a size container that a style was decided against, and so change
+/// that style.
+pub(crate) fn pending_layout_may_change_styles(host: &DocumentHost, read: &BegunRead) -> bool {
+    may_have_styles_decided_by_size_containers(host, read)
+        && !with_engine_and_arena(read, host, |engine, arena| {
+            arena.size_containers_keep_their_sizes(engine.queried_size_containers())
+        })
 }
 
-impl<T: Copy> Memo<T> {
-    const FIRST_SLOTS: usize = 8;
-    const MAX_SLOTS: usize = 256;
-    /// No record has this identity: a base record's leaves the top bit clear, and an overlay's generation is below it.
-    const NO_KEY: u64 = u64::MAX;
-
-    fn new(empty: T) -> Self {
-        Self {
-            slots: std::cell::RefCell::new(Self::empty_slots(Self::FIRST_SLOTS, empty)),
-            answers_told: std::cell::Cell::new(0),
-            empty,
-        }
-    }
-
-    fn empty_slots(count: usize, empty: T) -> Box<[MemoSlot<T>]> {
-        (0..count)
-            .map(|_| std::cell::Cell::new((Self::NO_KEY, empty)))
-            .collect()
-    }
-
-    fn slot(slots: &[MemoSlot<T>], key: u64) -> &MemoSlot<T> {
-        &slots[(key ^ (key >> 32)) as usize & (slots.len() - 1)]
-    }
-
-    pub(crate) fn get(&self, key: u64) -> Option<T> {
-        let (held, answer) = Self::slot(&self.slots.borrow(), key).get();
-        (held == key).then_some(answer)
-    }
-
-    pub(crate) fn set(&self, key: u64, answer: T) {
-        let told = self.answers_told.get() + 1;
-        self.answers_told.set(told);
-        let mut slots = self.slots.borrow_mut();
-        if told > slots.len() && slots.len() < Self::MAX_SLOTS {
-            let grown = Self::empty_slots(slots.len() * 2, self.empty);
-            for slot in slots.iter() {
-                let (held, kept) = slot.get();
-                if held != Self::NO_KEY {
-                    Self::slot(&grown, held).set((held, kept));
-                }
-            }
-            *slots = grown;
-        }
-        Self::slot(&slots, key).set((key, answer));
-    }
-
-    fn forget(&self, key: u64) {
-        let slots = self.slots.borrow();
-        let slot = Self::slot(&slots, key);
-        let (held, answer) = slot.get();
-        if held == key {
-            slot.set((Self::NO_KEY, answer));
-        }
-    }
-
-    fn forget_where(&self, forgets: impl Fn(u64) -> bool) {
-        for slot in self.slots.borrow().iter() {
-            let (held, answer) = slot.get();
-            if held != Self::NO_KEY && forgets(held) {
-                slot.set((Self::NO_KEY, answer));
-            }
-        }
-    }
-}
-
-/// The engine's id of the native rule `identity` names, plus one, or 0 for none.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_native_rule_id(
+/// What the document's style engine holds on the heap, by owner, with the elements the document holds and those of them
+/// holding a style record, past what `sizer` has counted already.
+pub(crate) fn memory_report(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-) -> u32 {
-    with_engine(read, host, |engine| {
-        engine.native_rule_id(identity).map_or(0, |id| id.0 + 1)
-    })
-}
-
-/// The name of the style memory owner at `index`, with its length written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_owner_name(index: usize, out_name_length: &mut usize) -> *const u8 {
-    let Some(owner) = super::memory_report::MemoryOwner::ALL.get(index) else {
-        return std::ptr::null();
-    };
-    let name = owner.name();
-    *out_name_length = name.len();
-    name.as_ptr()
-}
-
-/// What the document's style engine holds on the heap, by owner, as a job on the render owner: the bytes of each owner
-/// in the order `style_engine_memory_owner_name` names them, with the elements the document holds and those of them
-/// holding a style record.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_report(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    out_bytes: ak::SpanMut<'_, u64>,
-    out_elements: &mut u64,
-    out_styled_elements: &mut u64,
-) -> usize {
-    use super::memory_report::MemoryOwner;
-    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report(arena));
+    read: &BegunRead,
+    sizer: crate::heap_size::HeapSizer,
+) -> super::memory_report::MemoryReport {
+    let report = super::memory_report::MemoryReport::past(sizer);
+    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report(report, arena));
     // NB: The host's rows share every chunk they were not written in since the barrier with the
     //     published projection the engine counted.
     host.engine_memo().projection.borrow().report_memory(&mut report);
     host.engine_memo().report_memory(&mut report);
-    for (slot, owner) in out_bytes.into_slice().iter_mut().zip(MemoryOwner::ALL) {
-        *slot = report.bytes(*owner) as u64;
+    report
+}
+
+/// How long the document goes without a style update before the engine gives back what its passes keep for the next one.
+/// Each update starts the wait over, so a document that styles every frame, as an animation does, keeps it.
+const SCRATCH_TRIM_DELAY: Duration = Duration::from_seconds(1);
+
+pub(super) fn note_style_update_for_scratch_trim(document: NodeRef) {
+    unsafe extern "C" fn trim(document: *mut c_void, _: usize) {
+        // SAFETY: The timer keeps the document alive.
+        unsafe { web_css_trim_style_scratch(&*document.cast::<NodeCell>()) };
     }
-    *out_elements = report.elements as u64;
-    *out_styled_elements = report.styled_elements as u64;
-    MemoryOwner::COUNT
+
+    let memo = host_of(document).engine_memo();
+    // NB: An update only notes its time, so that a document styling every frame does not move the timer each frame.
+    //     The timer, once it fires, waits again for what is left of the delay after the last update.
+    memo.last_style_update_time.set(MonotonicTime::now());
+    if !memo.scratch_trim_timer.is_set() {
+        // SAFETY: The document is live, and the memo keeps the timer alive.
+        memo.scratch_trim_timer.set(unsafe {
+            web_platform_timer_create_restartable(std::ptr::from_ref(document.cell()).cast_mut().cast(), trim, 0, false)
+        });
+    }
+    if !memo.scratch_trim_timer.is_active() {
+        memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY);
+    }
+}
+
+/// Whether the document of `host` has not styled for long enough to trim its scratch. Where it has, the timer waits
+/// again.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_scratch_trim_is_due(host: &DocumentHost) -> bool {
+    let memo = host.engine_memo();
+    let since_last_update = MonotonicTime::now() - memo.last_style_update_time.get();
+    if since_last_update < SCRATCH_TRIM_DELAY {
+        memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY - since_last_update);
+        return false;
+    }
+    // NB: An update that still flies is a document that is still styling.
+    if super::style_job::style_engine_style_update_flies(host) {
+        memo.scratch_trim_timer.restart(SCRATCH_TRIM_DELAY);
+        return false;
+    }
+    true
 }
 
 /// Lets go of what the style passes of `host`'s document work in and keep for the next one, for a document that has not
 /// styled in a while.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_trim_scratch(host: &DocumentHost, read: &crate::render_state::BegunRead) {
-    // NB: A document that stopped styling stopped laying out, too; fuse both trims into one host.ask.
-    host.ask(read, |state| {
-        state.engine_mut().trim_scratch();
-        state.arena_handle_mut().trim_scratch();
-    });
+    with_engine(read, host, StyleEngine::trim_scratch);
+    // NB: A document that stopped styling stopped laying out, too.
+    host.ask(read, |state| state.arena_handle_mut().trim_scratch());
+    host.trim_vector_image();
 }
 
-/// A record of the allocations reports have counted, for [`style_engine_memory_beyond`].
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_sizer_create() -> *mut crate::heap_size::HeapSizer {
-    Box::into_raw(Box::default())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_sizer_destroy(
-    sizer: crate::css::ffi_support::OwnedBox<crate::heap_size::HeapSizer>,
-) {
-    drop(sizer);
-}
-
-/// What the document's style engine holds on the heap that the reports `sizer` has been through have not counted.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_beyond(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    sizer: &mut crate::heap_size::HeapSizer,
-) -> u64 {
-    use super::memory_report::{MemoryOwner, MemoryReport};
-    let report = MemoryReport::past(std::mem::take(sizer));
-    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report_into(report, arena));
-    host.engine_memo().projection.borrow().report_memory(&mut report);
-    host.engine_memo().report_memory(&mut report);
-    *sizer = std::mem::take(&mut report.sizer);
-    MemoryOwner::ALL.iter().map(|&owner| report.bytes(owner) as u64).sum()
-}
-
-/// The name of the engine's counter at `index`, with its length and value written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_counter(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    index: usize,
-    out_value: &mut u64,
-    out_name_length: &mut usize,
-) -> *const u8 {
-    let counter = with_engine(read, host, |engine| {
+/// The name and the value of each of the engine's counters.
+pub(crate) fn counters(host: &DocumentHost, read: &BegunRead) -> Vec<(&'static str, u64)> {
+    with_engine(read, host, |engine| {
         let retired = engine.computed_group_sets.retired_animation_overlay_records();
         engine
             .counters
             .set(Counter::RetiredAnimationOverlayRecords, retired as u64);
-        engine.counters().iter().nth(index)
-    });
-    let Some((name, value)) = counter else {
-        return std::ptr::null();
-    };
-    *out_value = value;
-    *out_name_length = name.len();
-    name.as_ptr()
-}
-
-pub(crate) struct TransitionRecordPair {
-    pub(crate) before: *const c_void,
-    pub(crate) after: *const c_void,
+        engine.counters().iter().collect()
+    })
 }
 
 /// Decides what the transition step of the target `input` names, which holds the transitions `existing`, does to its
-/// transitions, as the target's style changes from `records.before` to `records.after` that it installed, and hands
+/// transitions, as the target's style changes from the record `before` to the record `after` it installed, and hands
 /// `on_actions` one action per property it decided over. The style update the host drains decided the step beside the
 /// row of an element whose step nothing but the engine's records decides; any other the render owner decides, reading
 /// the transform reference box of the target's element's box as it does.
 ///
-/// # Safety
-///
-/// `records.before` and `records.after` must be records the host holds. The values the actions point at live until
-/// `on_actions` returns.
-pub(crate) unsafe fn decide_transitions(
+/// The values the actions point at live until `on_actions` returns.
+pub(crate) fn decide_transitions(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
-    records: TransitionRecordPair,
+    before: &std::sync::Arc<super::pipeline::Record>,
+    after: &std::sync::Arc<super::pipeline::Record>,
     input: &FfiTransitionInput,
     existing: &[crate::css::transition::FfiExistingTransition],
-    no_ancestor_animations: bool,
     mut on_actions: impl FnMut(&[FfiTransitionAction]),
 ) {
-    if !records.before.is_null() && !records.after.is_null() {
-        let before_ptr = records.before.cast::<crate::css::style::pipeline::Record>();
-        let after_ptr = records.after.cast::<crate::css::style::pipeline::Record>();
-        // SAFETY: Guaranteed by the caller: `records.before` and `records.after` are live host records.
-        let before_ref = unsafe { &*before_ptr };
-        let after_ref = unsafe { &*after_ptr };
-        if existing.is_empty() {
-            let after_base = after_ref
-                .sample_of_animations()
-                .map_or(after_ref, |sample| &sample.base);
-            let after_longhands = crate::css::style::ViewLonghands::of_record(after_base);
-            if crate::css::style_compute::transition_delay_and_duration_are_single_zero(after_longhands)
-                || (no_ancestor_animations
-                    && before_ref.sample_of_animations().is_none()
-                    && after_ref.sample_of_animations().is_none()
-                    && crate::css::transition::is_noop_without_engine_unoverlaid_records(before_ref, after_ref))
-            {
-                on_actions(&[]);
-                return;
-            }
-        }
-        if input.target_pseudo_kind == u8::MAX
-            && StyleNodeID::from_raw(input.target_node).is_some()
-            && host.answer_decided_transition_step(
-                input.target_node,
-                before_ptr,
-                after_ptr,
-                existing,
-                no_ancestor_animations,
-                |actions| {
-                    on_actions(&TransitionDecision::actions_for_rendering_of_record(
-                        after_ref, actions, existing,
-                    ))
-                },
-            )
-        {
-            return;
-        }
-        if no_ancestor_animations
-            && let Some(length_inputs) = host.transition_length_inputs()
-            && let Some(actions) =
-                TransitionDecision::try_decide_without_engine(before_ref, after_ref, existing, length_inputs)
-        {
-            on_actions(&TransitionDecision::actions_for_rendering_of_record(
-                after_ref, &actions, existing,
-            ));
-            return;
-        }
-    }
-    // SAFETY: Guaranteed by the caller.
-    let (Some(before), Some(after)) = (unsafe { super::bridge::retain_host_record(records.before) }, unsafe {
-        super::bridge::retain_host_record(records.after)
-    }) else {
-        debug_assert!(false, "a transition step decides over two records");
-        return;
-    };
+    let node = StyleNodeID::from_raw(input.target_node);
+    let is_element = input.target_pseudo_kind == u8::MAX;
     let decision = TransitionDecision {
-        before,
-        after,
-        element: (input.target_pseudo_kind == u8::MAX)
-            .then(|| StyleNodeID::from_raw(input.target_node))
-            .flatten(),
+        before: before.clone(),
+        after: after.clone(),
+        element: node.filter(|_| is_element),
+        originating_element: node
+            .filter(|_| !is_element && !super::publication::pseudo_kind::is_highlight(input.target_pseudo_kind)),
     };
     let mut on_actions =
         |actions: &[FfiTransitionAction]| on_actions(&decision.actions_for_rendering(actions, existing));
-    let input_element_box = crate::layout::node_data::NodeSlotId {
+    if decision.element.is_some()
+        && host.answer_decided_transition_step(input.target_node, &decision, existing, &mut on_actions)
+    {
+        return;
+    }
+    let element_box = crate::layout::node_data::NodeSlotId {
         index: input.element_box_slot,
     };
     let (mut actions, custom_properties) = with_engine_and_arena(read, host, |engine, arena| {
-        let element_box = if !input_element_box.is_invalid() {
-            input_element_box
-        } else if let Some(target_node) = StyleNodeID::from_raw(input.target_node)
-            && input.target_pseudo_kind == u8::MAX
-        {
-            arena.bound_row(target_node)
-        } else {
-            crate::layout::node_data::NodeSlotId::INVALID
-        };
         let reference_box =
-            crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), element_box);
+            crate::painting::ffi::committed_transform_reference_box_size(&arena.paintable_rows(), element_box);
         (
             decision.decide(engine, reference_box, existing),
             decision.decide_custom_properties(engine, existing),

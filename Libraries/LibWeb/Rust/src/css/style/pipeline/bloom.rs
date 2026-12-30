@@ -74,6 +74,40 @@ impl AncestorHashes {
     pub(super) fn required_left_of(compound: crate::css::selector::Selector<'_>) -> Self {
         let mut hashes: SmallVec<[u32; MAX_REQUIRED_HASHES]> = SmallVec::new();
         collect_ancestor_hashes(compound, false, &mut hashes);
+        Self::pack(&hashes)
+    }
+
+    /// What `required_left_of()` answers for each compound of `selector`, from the leftmost to the subject's.
+    pub(super) fn for_chain(selector: crate::css::selector::Selector<'_>) -> SmallVec<[Self; 8]> {
+        use crate::css::selector::Combinator;
+        let compounds: SmallVec<[_; 8]> = selector.chain().collect();
+        let mut result = SmallVec::with_capacity(compounds.len());
+        let mut previous = Self::default();
+        for compound in compounds.into_iter().rev() {
+            previous = match compound.left() {
+                Some((Combinator::Descendant | Combinator::ImmediateChild, left)) => {
+                    let mut hashes = SmallVec::new();
+                    if collect_compound_hashes(left, &mut hashes) {
+                        for hash in previous.hashes() {
+                            if hashes.len() == MAX_REQUIRED_HASHES {
+                                break;
+                            }
+                            if !hashes.contains(&hash) {
+                                hashes.push(hash);
+                            }
+                        }
+                    }
+                    Self::pack(&hashes)
+                }
+                Some((Combinator::NextSibling | Combinator::SubsequentSibling, _)) => previous,
+                _ => Self::default(),
+            };
+            result.push(previous);
+        }
+        result
+    }
+
+    fn pack(hashes: &[u32]) -> Self {
         let slot = |index: usize| hashes.get(index).copied().unwrap_or(0);
         let fourth = slot(3);
         Self {
@@ -140,14 +174,14 @@ fn collect_compound_hashes(
     compound: crate::css::selector::Selector<'_>,
     hashes: &mut SmallVec<[u32; MAX_REQUIRED_HASHES]>,
 ) -> bool {
+    use super::super::component_matching::{is_host_pseudo_class, mentions};
     use crate::css::selector::{NamespaceType, PseudoClassType, SimpleSelector};
     use crate::css::selector_arena::Nesting;
     let simple_selectors = compound.first_compound().simple_selectors;
-    if simple_selectors.iter().any(|simple| {
-        super::super::component_matching::mentions(&simple, &|simple| {
-            matches!(simple, SimpleSelector::PseudoClass(pseudo_class) if pseudo_class.pseudo_class == PseudoClassType::Host)
-        })
-    }) {
+    if simple_selectors
+        .iter()
+        .any(|simple| mentions(&simple, &is_host_pseudo_class))
+    {
         return false;
     }
     let push = |hash: u32, hashes: &mut SmallVec<[u32; MAX_REQUIRED_HASHES]>| {
@@ -248,21 +282,43 @@ impl AncestorPath {
         }
         let mut chain: SmallVec<[StyleNodeID; 32]> = SmallVec::new();
         let mut ancestor = parent;
+        let mut held = self.ancestors.iter().rev();
+        let mut common = 0;
         while let Some(node) = ancestor {
+            // The breadth-first walk often moves between branches of the same depth.
+            // Stop as soon as both paths reach the same ancestor.
+            if held.next().is_some_and(|(previous, _)| *previous == node) {
+                common = held.len() + 1;
+                break;
+            }
             chain.push(node);
             ancestor = tree.parent(node);
         }
-        chain.reverse();
-        let common = self
-            .ancestors
-            .iter()
-            .zip(&chain)
-            .take_while(|((held, _), wanted)| held == *wanted)
-            .count();
-        self.let_go_of_ancestors_after(common);
-        for &node in &chain[common..] {
-            self.hold_ancestor(node, keys_of(node));
+        // At different depths the paths meet only when compared from the root.
+        while let Some(&node) = chain.last()
+            && self
+                .ancestors
+                .get(common)
+                .is_some_and(|(previous, _)| *previous == node)
+        {
+            common += 1;
+            chain.pop();
         }
+        // The next branch can have the same ancestor keys on different nodes.
+        // Keep those keys in the filter, but let the path name the actual ancestors.
+        for &node in chain.iter().rev() {
+            let keys = keys_of(node);
+            if let Some((held, previous)) = self.ancestors.get_mut(common)
+                && *previous == keys
+            {
+                *held = node;
+            } else {
+                self.let_go_of_ancestors_after(common);
+                self.hold_ancestor(node, keys);
+            }
+            common += 1;
+        }
+        self.let_go_of_ancestors_after(common);
     }
 
     /// Take the keys of every ancestor held past the first `count` out of the filter.
@@ -299,14 +355,20 @@ impl AncestorPath {
     }
 }
 
+pub(super) type AncestorBits = [u64; SLOT_COUNT / 64];
+
 /// A counting Bloom filter of the keys of the current element's ancestors.
 pub(super) struct AncestorFilter {
     /// One bit per slot (512 bytes, 8 cache lines), kept in sync with `counters` so probes stay in L1.
-    bits: [u64; SLOT_COUNT / 64],
+    bits: AncestorBits,
     counters: Box<[u8; SLOT_COUNT]>,
 }
 
 impl AncestorFilter {
+    pub(super) fn bits(&self) -> &AncestorBits {
+        &self.bits
+    }
+
     /// The bytes the filter holds on the heap.
     pub(super) fn heap_size(&self) -> usize {
         size_of_val(&*self.counters)
@@ -333,11 +395,6 @@ impl AncestorFilter {
     pub(super) fn fill(&mut self) {
         self.bits.fill(u64::MAX);
         self.counters.fill(u8::MAX);
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.bits.fill(0);
-        self.counters.fill(0);
     }
 
     #[inline]
@@ -436,15 +493,62 @@ impl SiblingFilter {
     }
 }
 
-/// The filter hash of a key every element the compound left of the subject of `selector` matches carries, where the
-/// subject is right of `~`: what the filter of an element's earlier siblings rejects the selector on. Only names
-/// written in ASCII lowercase count, which every document carries as written.
-pub(super) fn earlier_sibling_key(selector: crate::css::selector::Selector<'_>) -> Option<u32> {
-    use crate::css::selector::{NamespaceType, SimpleSelector};
-    let (combinator, left) = selector.left()?;
-    if combinator != crate::css::selector::Combinator::SubsequentSibling || left.is_relative_anchor() {
-        return None;
+/// What an element matching the subject needs from its siblings. A general sibling
+/// selector tests one hash against the filter of all earlier siblings. An adjacent
+/// sibling selector can use every required key of the compound just to the left.
+pub(super) enum SiblingKey {
+    Earlier(u32),
+    Previous(u32),
+}
+
+impl SiblingKey {
+    // The filter hash leaves the high bit of the bucket word free to distinguish the two.
+    const PREVIOUS_FLAG: u32 = 1 << 31;
+
+    pub(super) fn required_left_of(subject: crate::css::selector::Selector<'_>) -> Option<Self> {
+        use crate::css::selector::Combinator;
+        let (combinator, left) = subject.left()?;
+        if left.is_relative_anchor() {
+            return None;
+        }
+        match combinator {
+            Combinator::NextSibling => {
+                let bits = Self::previous_bits(left.required_dispatch_bloom());
+                (bits != 0).then_some(Self::Previous(bits))
+            }
+            Combinator::SubsequentSibling => earlier_sibling_hash(left).map(Self::Earlier),
+            _ => None,
+        }
     }
+
+    /// Fold the two halves together to fit the bucket word. Collisions only admit extra candidates.
+    #[inline]
+    pub(super) fn previous_bits(bloom: u64) -> u32 {
+        (bloom | (bloom >> 32)) as u32 & !Self::PREVIOUS_FLAG
+    }
+
+    pub(super) fn packed(self) -> u32 {
+        const { assert!(HASH_MASK & Self::PREVIOUS_FLAG == 0) };
+        match self {
+            Self::Previous(bits) => bits | Self::PREVIOUS_FLAG,
+            Self::Earlier(hash) => hash,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_packed(word: u32) -> Self {
+        if word & Self::PREVIOUS_FLAG == 0 {
+            Self::Earlier(word)
+        } else {
+            Self::Previous(word & !Self::PREVIOUS_FLAG)
+        }
+    }
+}
+
+/// A filter hash a matching earlier sibling must carry. Use only names written in ASCII
+/// lowercase, which every document carries as written.
+fn earlier_sibling_hash(left: crate::css::selector::Selector<'_>) -> Option<u32> {
+    use crate::css::selector::{NamespaceType, SimpleSelector};
     let mut id = None;
     for name in left.ids_and_classes() {
         match name {

@@ -6,14 +6,16 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebView/Autocomplete.h>
+#include <LibWebView/BookmarkStore.h>
 #include <LibWebView/Settings.h>
-#include <UI/Qt/BookmarkStore.h>
 
+#include <QKeySequence>
 #include <QObject>
 #include <QPointer>
 
@@ -25,22 +27,24 @@ namespace Ladybird {
 
 class WebContentView;
 
-// Everything about bookmarks: they are a feature of this application, of which the Hub knows nothing.
+// Bookmarks live in the UI. The Hub gets the tree and its edits for extensions.
 class Bookmarks final
-    : public BookmarkStoreObserver
+    : public WebView::BookmarkStoreObserver
     , public WebView::SettingsObserver {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit Bookmarks(BookmarkStore&);
+    explicit Bookmarks(WebView::BookmarkStore&);
     virtual ~Bookmarks() override;
 
-    void add_bookmark(BookmarkItem::Bookmark, Optional<String const&> target_folder_id = {});
+    void add_bookmark(WebView::BookmarkItem::Bookmark, Optional<String const&> target_folder_id = {});
+    void edit_bookmark(String const& id, WebView::BookmarkItem::Bookmark, WebView::BookmarkStore::FolderChange);
     Vector<WebView::AutocompleteSuggestion> suggestions_for(StringView query, size_t max_suggestions) const;
 
+    static QList<QKeySequence> shortcuts();
     QMenu& create_menu(QWidget& parent);
-    QAction& create_bookmark_action(QWidget& parent, BookmarkItem const&, Optional<String const&> parent_folder_id = {});
-    QMenu& create_folder_menu(QWidget& parent, BookmarkItem const&, Optional<String const&> parent_folder_id = {});
+    QAction& create_bookmark_action(QWidget& parent, WebView::BookmarkItem const&, Optional<String const&> parent_folder_id = {});
+    QMenu& create_folder_menu(QWidget& parent, WebView::BookmarkItem const&, Optional<String const&> parent_folder_id = {});
 
     enum class ContextMenuType {
         Bar,
@@ -48,6 +52,8 @@ public:
         Folder,
     };
     QMenu& create_context_menu(QWidget& parent, ContextMenuType, String const& id = {}, Optional<String> target_folder_id = {}, Optional<String> parent_folder_id = {});
+    // Moving and deleting the items is up to whoever shows them, which asks the user about it first.
+    QMenu& create_context_menu_for_items(QWidget& parent, ReadonlySpan<String> ids, Function<void()> on_move, Function<void()> on_delete);
 
     QAction* toggle_bookmark_bar_action() { return m_toggle_bookmark_bar_action; }
     void update_toggle_bookmark_action();
@@ -55,6 +61,7 @@ public:
 
 private:
     virtual void bookmarks_changed() override;
+    virtual void bookmark_changed(WebView::BookmarkChange const&) override;
 
     virtual void appearance_changed() override;
     virtual void tab_settings_changed() override;
@@ -67,11 +74,13 @@ private:
     void open_url(URL::URL const&) const;
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab) const;
     void open_url_in_new_window(String const& bookmark_id, WebView::IsPrivate) const;
+    Vector<URL::URL> urls_to_open(ReadonlySpan<String> ids) const;
     void open_folder_in_new_tabs(String const& folder_id) const;
+    void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
 
     void update_autocomplete_bookmarks();
 
-    BookmarkStore& m_store;
+    WebView::BookmarkStore& m_store;
 
     QObject m_action_owner;
     QAction* m_manage_bookmarks_action { nullptr };

@@ -5,17 +5,16 @@
  */
 
 use super::builder::read_command;
-use crate::display_list::ffi_bytes::FfiBytes;
+use super::nested_records::span_bytes;
 use crate::display_list_record_fields;
-use crate::ffi_bytes_fields;
-use crate::ffi_enum_bytes;
 use libgfx_rust::*;
 use libipc_rust::wire::{Decode, Encode};
+use zerocopy::{Immutable, IntoBytes, TryFromBytes};
 
 // The layout of records and runs on the tape, which only Rust reads.
 pub use super::tape::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum DisplayListCommandType {
     DrawGlyphRun,
@@ -55,8 +54,6 @@ pub enum DisplayListCommandType {
     CompositorNestedContextWheelRegion,
     Canvas2DFillPath,
     Canvas2DStrokePath,
-    Canvas2DFillRect,
-    Canvas2DStrokeRect,
     Canvas2DDrawGlyphRuns,
     Canvas2DClearRect,
     Canvas2DDrawImageFrame,
@@ -70,21 +67,11 @@ pub enum DisplayListCommandType {
     Canvas2DClearCanvas,
     Canvas2DPutImageFrame,
     Canvas2DPutPixels,
+    Canvas2DSolidFillPath,
+    Canvas2DSolidStrokePath,
 }
-ffi_enum_bytes!(DisplayListCommandType as u8);
-
-pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DPutPixels as usize + 1;
 
 impl DisplayListCommandType {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        if (value as usize) < DISPLAY_LIST_COMMAND_TYPE_COUNT {
-            // SAFETY: the enum is a dense u8 range starting at zero.
-            Some(unsafe { std::mem::transmute::<u8, Self>(value) })
-        } else {
-            None
-        }
-    }
-
     pub const fn is_compositor_metadata(self) -> bool {
         matches!(
             self,
@@ -112,46 +99,37 @@ impl DisplayListCommandType {
 
     /// A command of the stream of a 2D canvas, which the canvas replays against its own surface in recording order,
     /// under the state that the commands before it saved, transformed, clipped and restored. Such a command draws no
-    /// known rect, and the display list of a page never holds one. Its name starts with "Canvas2D", which is how the
-    /// build script tells it apart, and it comes after every other command.
+    /// known rect, and the display list of a page never holds one. Its name starts with "Canvas2D", and it comes after
+    /// every other command.
     pub const fn is_canvas_2d(self) -> bool {
         self as u8 >= Self::Canvas2DFillPath as u8
     }
 }
 
-macro_rules! command_types_played_as_recorded {
-    () => {
-        DisplayListCommandType::DrawScaledDecodedImageFrame
-            | DisplayListCommandType::DrawRepeatedDecodedImageFrame
-            | DisplayListCommandType::DrawTiledDecodedImageFrame
-            | DisplayListCommandType::DrawCanvas
-            | DisplayListCommandType::DrawVideoFrame
-            | DisplayListCommandType::PaintLinearGradient
-            | DisplayListCommandType::PaintRadialGradient
-            | DisplayListCommandType::PaintConicGradient
-            | DisplayListCommandType::PaintOuterBoxShadow
-            | DisplayListCommandType::PaintInnerBoxShadow
-            | DisplayListCommandType::PaintPathBoxShadow
-            | DisplayListCommandType::PaintTextShadow
-            | DisplayListCommandType::FillRoundedRectRing
-            | DisplayListCommandType::FillPath
-            | DisplayListCommandType::StrokePath
-            | DisplayListCommandType::DrawEllipse
-            | DisplayListCommandType::DrawLine
-            | DisplayListCommandType::DrawRect
-    };
-}
-pub(crate) use command_types_played_as_recorded;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    Immutable,
+    IntoBytes,
+    TryFromBytes,
+)]
 #[repr(transparent)]
 pub struct SpatialNodeIndex(pub u32);
-ffi_bytes_fields!(SpatialNodeIndex(0));
 
 // Indices into the clip and effect trees. `u32::MAX` is the absent node.
 macro_rules! optional_node_index {
     ($name:ident) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+        #[derive(Immutable, IntoBytes, TryFromBytes)]
         #[repr(transparent)]
         pub struct $name(pub u32);
 
@@ -168,31 +146,27 @@ macro_rules! optional_node_index {
                 Self::NONE
             }
         }
-
-        ffi_bytes_fields!($name(0));
     };
 }
 
 optional_node_index!(ClipNodeIndex);
 optional_node_index!(EffectNodeIndex);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct ContextRef {
     pub spatial: SpatialNodeIndex,
     pub clip: ClipNodeIndex,
     pub effect: EffectNodeIndex,
 }
-ffi_bytes_fields!(ContextRef { spatial, clip, effect });
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum ClipMode {
     #[default]
     Intersect,
     Difference,
 }
-ffi_enum_bytes!(ClipMode as u8);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -229,8 +203,8 @@ pub struct ReplayLayer {
     pub backdrop_corner_radii: CornerRadii,
     /// The color the backdrop is read over, transparent unless the parent layer is the root isolation layer.
     pub backdrop_base_color: Color,
-    /// Where a blur() in the backdrop filter mirrors: the region as the clips around the box leave it, in the
-    /// effect's space. None when the filter holds no such blur.
+    /// Where a blur() in the backdrop filter mirrors: the border box of the box, in the effect's space. The clips around
+    /// the box clip what the filter draws, not where it mirrors. None when the filter holds no such blur.
     pub backdrop_blur_edge: OptionalFloatRect,
     /// The same for as long as the effect's filters are, which lets a painter keep what it builds from them. Zero
     /// where nothing tells that, and a painter keeps nothing.
@@ -242,6 +216,39 @@ pub struct ReplayLayer {
     /// it holds, its backdrop included.
     pub is_masked: bool,
     pub draws_content_onto_canvas_below: bool,
+    /// The layer only filters one source-over image sampled without interpolation. A painter that can
+    /// apply the filter to the image directly can draw it without an intermediate surface.
+    pub filters_single_image: bool,
+    /// Where it has a color, the layer draws only the shadow of what it holds, offset and blurred in its coordinates.
+    pub shadow_color: OptionalColor,
+    pub shadow_offset: FloatPoint,
+    pub shadow_sigma: f32,
+}
+
+impl Default for ReplayLayer {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            blend_mode: CompositingAndBlendingOperator::Normal,
+            filter_bytes: std::ptr::null(),
+            filter_bytes_size: 0,
+            backdrop_filter_bytes: std::ptr::null(),
+            backdrop_filter_bytes_size: 0,
+            backdrop_region: IntRect::default(),
+            backdrop_corner_radii: CornerRadii::default(),
+            backdrop_base_color: Color::TRANSPARENT,
+            backdrop_blur_edge: OptionalFloatRect::none(),
+            filter_cache_key: 0,
+            content_bounds: OptionalFloatRect::none(),
+            color_filter: LayerColorFilter::None,
+            is_masked: false,
+            draws_content_onto_canvas_below: false,
+            filters_single_image: false,
+            shadow_color: OptionalColor::none(),
+            shadow_offset: FloatPoint::default(),
+            shadow_sigma: 0.0,
+        }
+    }
 }
 
 impl ContextRef {
@@ -254,40 +261,108 @@ impl ContextRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    Immutable,
+    IntoBytes,
+    TryFromBytes,
+)]
 #[repr(transparent)]
 pub struct FontResourceId(pub u64);
-ffi_bytes_fields!(FontResourceId(0));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    Immutable,
+    IntoBytes,
+    TryFromBytes,
+)]
 #[repr(transparent)]
 pub struct ImageFrameResourceId(pub u64);
-ffi_bytes_fields!(ImageFrameResourceId(0));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    Immutable,
+    IntoBytes,
+    TryFromBytes,
+)]
 #[repr(transparent)]
 pub struct VideoSinkHandle(pub u64);
-ffi_bytes_fields!(VideoSinkHandle(0));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Immutable, IntoBytes, TryFromBytes)]
 #[repr(transparent)]
 pub struct DisplayListResourceId(pub u64);
-ffi_bytes_fields!(DisplayListResourceId(0));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    Immutable,
+    IntoBytes,
+    TryFromBytes,
+)]
 #[repr(transparent)]
 pub struct CanvasId(pub u64);
-ffi_bytes_fields!(CanvasId(0));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    Immutable,
+    IntoBytes,
+    TryFromBytes,
+)]
 #[repr(transparent)]
 pub struct CompositorContextId(pub u64);
-ffi_bytes_fields!(CompositorContextId(0));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[repr(transparent)]
 pub struct UniqueNodeId(pub i64);
-ffi_bytes_fields!(UniqueNodeId(0));
 
 pub const VISUAL_VIEWPORT_NODE_INDEX: SpatialNodeIndex = SpatialNodeIndex(0);
 
@@ -328,7 +403,6 @@ pub struct OptionalFloatRect {
     pub value: FloatRect,
     pub has_value: bool,
 }
-ffi_bytes_fields!(OptionalFloatRect { value, has_value });
 optional_value!(OptionalFloatRect(FloatRect), none: FloatRect::new(0.0, 0.0, 0.0, 0.0));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -337,35 +411,15 @@ pub struct OptionalColor {
     pub value: Color,
     pub has_value: bool,
 }
-ffi_bytes_fields!(OptionalColor { value, has_value });
 optional_value!(OptionalColor(Color), none: Color(0));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct OptionalU32 {
-    pub value: u32,
-    pub has_value: bool,
-}
-ffi_bytes_fields!(OptionalU32 { value, has_value });
-optional_value!(OptionalU32(u32), none: 0);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct OptionalAffineTransform {
-    pub value: AffineTransform,
-    pub has_value: bool,
-}
-ffi_bytes_fields!(OptionalAffineTransform { value, has_value });
-optional_value!(OptionalAffineTransform(AffineTransform), none: AffineTransform { values: [0.0; 6] });
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct DisplayListDataSpan {
     // Offset into the command payload containing this span.
     pub offset: u32,
     pub size: u32,
 }
-ffi_bytes_fields!(DisplayListDataSpan { offset, size });
 
 impl DisplayListDataSpan {
     pub const fn is_empty(self) -> bool {
@@ -373,20 +427,15 @@ impl DisplayListDataSpan {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DisplayListGradientColorStops {
     pub colors: DisplayListDataSpan,
     pub positions: DisplayListDataSpan,
     pub repeating: bool,
 }
-ffi_bytes_fields!(DisplayListGradientColorStops {
-    colors,
-    positions,
-    repeating
-});
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct DisplayListGlyph {
     pub position: FloatPoint,
@@ -406,27 +455,17 @@ impl From<text_layout::PlacedGlyph> for DisplayListGlyph {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum PathPaintKind {
     #[default]
     Color,
-    PaintStyle,
-}
-ffi_enum_bytes!(PathPaintKind as u8);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DisplayListPaintStyleType {
-    #[default]
-    None,
     LinearGradient,
     RadialGradient,
     Pattern,
 }
-ffi_enum_bytes!(DisplayListPaintStyleType as u8);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum DisplayListGradientSpreadMethod {
     #[default]
@@ -434,80 +473,86 @@ pub enum DisplayListGradientSpreadMethod {
     Repeat,
     Reflect,
 }
-ffi_enum_bytes!(DisplayListGradientSpreadMethod as u8);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct DisplayListGradientPaintStyle {
-    pub gradient_transform: OptionalAffineTransform,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct PathGradient {
+    pub transform: AffineTransform,
+    pub start_point: FloatPoint,
+    pub start_radius: f32,
+    pub end_point: FloatPoint,
+    pub end_radius: f32,
+    pub color_stops: DisplayListGradientColorStops,
     pub spread_method: DisplayListGradientSpreadMethod,
     pub color_space: InterpolationColorSpace,
-    pub color_stops: DisplayListGradientColorStops,
 }
-display_list_record_fields!(DisplayListGradientPaintStyle {
-    gradient_transform,
+display_list_record_fields!(PathGradient {
+    transform,
+    start_point,
+    start_radius,
+    end_point,
+    end_radius,
+    color_stops,
     spread_method,
-    color_space,
-    color_stops
+    color_space
 });
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct DisplayListPaintStyle {
-    pub paint_style_type: DisplayListPaintStyleType,
-    pub gradient: DisplayListGradientPaintStyle,
-    pub linear_gradient_start_point: FloatPoint,
-    pub linear_gradient_end_point: FloatPoint,
-    pub radial_gradient_start_center: FloatPoint,
-    pub radial_gradient_start_radius: f32,
-    pub radial_gradient_end_center: FloatPoint,
-    pub radial_gradient_end_radius: f32,
-    pub pattern_tile: DisplayListDataSpan,
-    pub pattern_tile_rect: FloatRect,
-    pub pattern_content_scale: FloatSize,
-    pub pattern_transform: OptionalAffineTransform,
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct PathPattern {
+    pub tile: DisplayListDataSpan,
+    pub tile_rect: FloatRect,
+    pub content_scale: FloatSize,
+    pub transform: AffineTransform,
 }
-display_list_record_fields!(DisplayListPaintStyle {
-    paint_style_type,
-    gradient,
-    linear_gradient_start_point,
-    linear_gradient_end_point,
-    radial_gradient_start_center,
-    radial_gradient_start_radius,
-    radial_gradient_end_center,
-    radial_gradient_end_radius,
-    pattern_tile,
-    pattern_tile_rect,
-    pattern_content_scale = FloatSize {
+display_list_record_fields!(PathPattern {
+    tile,
+    tile_rect,
+    content_scale = FloatSize {
         width: 1.0,
         height: 1.0
     },
-    pattern_transform
+    transform
 });
 
-impl Default for DisplayListPaintStyle {
-    fn default() -> Self {
+/// What paints a path: a color, or the gradient or pattern that follows the command in its payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct PathPaint {
+    pub kind: PathPaintKind,
+    pub color: Color,
+    /// A `PathGradient` or a `PathPattern`, as `kind` says. Empty for a color.
+    pub style: DisplayListDataSpan,
+}
+
+pub enum PathPaintStyle {
+    Color(Color),
+    LinearGradient(PathGradient),
+    RadialGradient(PathGradient),
+    Pattern(PathPattern),
+}
+
+impl PathPaint {
+    pub fn with_color(color: Color) -> Self {
         Self {
-            paint_style_type: DisplayListPaintStyleType::None,
-            gradient: DisplayListGradientPaintStyle::default(),
-            linear_gradient_start_point: FloatPoint::default(),
-            linear_gradient_end_point: FloatPoint::default(),
-            radial_gradient_start_center: FloatPoint::default(),
-            radial_gradient_start_radius: 0.0,
-            radial_gradient_end_center: FloatPoint::default(),
-            radial_gradient_end_radius: 0.0,
-            pattern_tile: DisplayListDataSpan::default(),
-            pattern_tile_rect: FloatRect::default(),
-            pattern_content_scale: FloatSize {
-                width: 1.0,
-                height: 1.0,
-            },
-            pattern_transform: OptionalAffineTransform::none(),
+            color,
+            ..Self::default()
+        }
+    }
+
+    /// Reads the paint out of the payload of the command that holds it.
+    pub fn read_style(self, payload: &[u8]) -> PathPaintStyle {
+        let style = span_bytes(payload, self.style);
+        match self.kind {
+            PathPaintKind::Color => PathPaintStyle::Color(self.color),
+            PathPaintKind::LinearGradient => PathPaintStyle::LinearGradient(read_command(style)),
+            PathPaintKind::RadialGradient => PathPaintStyle::RadialGradient(read_command(style)),
+            PathPaintKind::Pattern => PathPaintStyle::Pattern(read_command(style)),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct Repeat {
     pub x: bool,
@@ -515,7 +560,44 @@ pub struct Repeat {
 }
 display_list_record_fields!(Repeat { x, y });
 
-pub trait DisplayListCommand: Copy + FfiBytes + super::record_fields::RecordFields {
+/// How a draw blends: with what is already painted, or with an opaque color of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C)]
+pub struct Blend {
+    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    /// Transparent where the draw blends with what is already painted.
+    pub isolated_backdrop_color: Color,
+}
+display_list_record_fields!(Blend {
+    compositing_and_blending_operator,
+    isolated_backdrop_color = Color::TRANSPARENT
+});
+
+impl Blend {
+    pub const NORMAL: Self = Self::with_destination(CompositingAndBlendingOperator::Normal);
+
+    pub const fn with_destination(compositing_and_blending_operator: CompositingAndBlendingOperator) -> Self {
+        Self {
+            compositing_and_blending_operator,
+            isolated_backdrop_color: Color::TRANSPARENT,
+        }
+    }
+
+    pub fn isolated_backdrop_color(self) -> Option<Color> {
+        (self.isolated_backdrop_color.alpha() != 0).then_some(self.isolated_backdrop_color)
+    }
+
+    /// The operator the draw applies to its destination, or none where it blends with a backdrop of its own.
+    pub fn destination_operator(self) -> Option<CompositingAndBlendingOperator> {
+        self.isolated_backdrop_color()
+            .is_none()
+            .then_some(self.compositing_and_blending_operator)
+    }
+}
+
+/// The bytes of a command go on a tape that is hashed and sent to another process, so a command has no padding, which
+/// `IntoBytes` checks.
+pub trait DisplayListCommand: Copy + Immutable + IntoBytes + TryFromBytes + super::record_fields::RecordFields {
     const COMMAND_TYPE: DisplayListCommandType;
     // Encloses everything the command draws. Only compositor metadata, which draws nothing, and the commands of the
     // canvas 2D stream, which draw under state that only replay knows, have none.
@@ -576,10 +658,10 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::CompositorBlockingWheelEventRegion => visitor.visit::<CompositorBlockingWheelEventRegion>(),
         T::PaintScrollBar => visitor.visit::<PaintScrollBar>(),
         T::CompositorNestedContextWheelRegion => visitor.visit::<CompositorNestedContextWheelRegion>(),
+        T::Canvas2DSolidFillPath => visitor.visit::<Canvas2DSolidFillPath>(),
         T::Canvas2DFillPath => visitor.visit::<Canvas2DFillPath>(),
+        T::Canvas2DSolidStrokePath => visitor.visit::<Canvas2DSolidStrokePath>(),
         T::Canvas2DStrokePath => visitor.visit::<Canvas2DStrokePath>(),
-        T::Canvas2DFillRect => visitor.visit::<Canvas2DFillRect>(),
-        T::Canvas2DStrokeRect => visitor.visit::<Canvas2DStrokeRect>(),
         T::Canvas2DDrawGlyphRuns => visitor.visit::<Canvas2DDrawGlyphRuns>(),
         T::Canvas2DClearRect => visitor.visit::<Canvas2DClearRect>(),
         T::Canvas2DDrawImageFrame => visitor.visit::<Canvas2DDrawImageFrame>(),
@@ -618,8 +700,19 @@ pub fn command_bounding_rect_computed_from_payload(
     visit_command_struct(command_type, BoundingRect(payload))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+/// The `-webkit-font-smoothing` that glyphs are drawn with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(u8)]
+pub enum FontSmoothing {
+    #[default]
+    Auto,
+    None,
+    Antialiased,
+    SubpixelAntialiased,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawGlyphRun {
     /// Zero fills the glyphs; a positive device-pixel width strokes their outlines.
     pub stroke_width: f32,
@@ -629,9 +722,11 @@ pub struct DrawGlyphRun {
     pub glyph_bounding_rect: IntRect,
     pub translation: FloatPoint,
     pub scale: f32,
+    /// How much the glyphs and their positions are drawn narrower than they are shaped.
+    pub horizontal_scale: f32,
     pub color: Color,
     pub orientation: GlyphRunOrientation,
-    pub font_smoothing: u8,
+    pub font_smoothing: FontSmoothing,
 }
 display_list_record_fields!(DrawGlyphRun {
     stroke_width,
@@ -641,6 +736,7 @@ display_list_record_fields!(DrawGlyphRun {
     glyph_bounding_rect,
     translation,
     scale = 1.0,
+    horizontal_scale = 1.0,
     color,
     orientation,
     font_smoothing
@@ -653,8 +749,8 @@ impl DisplayListCommand for DrawGlyphRun {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct FillRect {
     pub rect: IntRect,
     pub color: Color,
@@ -675,8 +771,8 @@ impl DisplayListCommand for FillRect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintCaret {
     pub rect: IntRect,
     pub color: Color,
@@ -697,15 +793,15 @@ impl DisplayListCommand for PaintCaret {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawScaledDecodedImageFrame {
     pub dst_rect: FloatRect,
-    pub src_rect: OptionalFloatRect,
+    /// Empty where the whole image is drawn.
+    pub src_rect: FloatRect,
     pub frame_id: ImageFrameResourceId,
     pub scaling_mode: ScalingMode,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub blend: Blend,
     pub apply_force_dark: bool,
     /// The image is drawn as a background fill, which force-dark inverts only when it's light.
     pub force_dark_as_fill: bool,
@@ -715,11 +811,17 @@ display_list_record_fields!(DrawScaledDecodedImageFrame {
     src_rect,
     frame_id,
     scaling_mode,
-    compositing_and_blending_operator,
-    isolated_backdrop_color,
+    blend,
     apply_force_dark,
     force_dark_as_fill
 });
+
+impl DrawScaledDecodedImageFrame {
+    /// The part of the image that is drawn, or none for the whole image.
+    pub fn src_rect(&self) -> Option<FloatRect> {
+        (!self.src_rect.is_empty()).then_some(self.src_rect)
+    }
+}
 
 impl DisplayListCommand for DrawScaledDecodedImageFrame {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawScaledDecodedImageFrame;
@@ -728,16 +830,15 @@ impl DisplayListCommand for DrawScaledDecodedImageFrame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawRepeatedDecodedImageFrame {
     pub dst_rect: IntRect,
     pub clip_rect: IntRect,
     pub frame_id: ImageFrameResourceId,
     pub scaling_mode: ScalingMode,
     pub repeat: Repeat,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub blend: Blend,
     pub apply_force_dark: bool,
     /// The image is drawn as a background fill, which force-dark inverts only when it's light.
     pub force_dark_as_fill: bool,
@@ -748,8 +849,7 @@ display_list_record_fields!(DrawRepeatedDecodedImageFrame {
     frame_id,
     scaling_mode,
     repeat,
-    compositing_and_blending_operator,
-    isolated_backdrop_color,
+    blend,
     apply_force_dark,
     force_dark_as_fill
 });
@@ -761,8 +861,8 @@ impl DisplayListCommand for DrawRepeatedDecodedImageFrame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawRepeatedTile {
     pub dst_rect: FloatRect,
     pub clip_rect: IntRect,
@@ -771,8 +871,7 @@ pub struct DrawRepeatedTile {
     // Tile records paint into a raster of tile_size, with its origin at (0, 0).
     pub tile: DisplayListDataSpan,
     pub scaling_mode: ScalingMode,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub blend: Blend,
     pub repeat: Repeat,
 }
 display_list_record_fields!(DrawRepeatedTile {
@@ -782,8 +881,7 @@ display_list_record_fields!(DrawRepeatedTile {
     tile_step,
     tile,
     scaling_mode,
-    compositing_and_blending_operator,
-    isolated_backdrop_color,
+    blend,
     repeat
 });
 
@@ -794,40 +892,38 @@ impl DisplayListCommand for DrawRepeatedTile {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawTiledDecodedImageFrame {
     pub tile_rect: FloatRect,
-    pub clip_rect: IntRect,
+    pub painted_rect: FloatRect,
     pub src_rect: FloatRect,
     pub tile_step: FloatSize,
     pub frame_id: ImageFrameResourceId,
     pub scaling_mode: ScalingMode,
-    pub tile_count_x: OptionalU32,
-    pub tile_count_y: OptionalU32,
+    pub repeat: Repeat,
     pub apply_force_dark: bool,
 }
 display_list_record_fields!(DrawTiledDecodedImageFrame {
     tile_rect,
-    clip_rect,
+    painted_rect,
     src_rect,
     tile_step,
     frame_id,
     scaling_mode,
-    tile_count_x,
-    tile_count_y,
+    repeat,
     apply_force_dark
 });
 
 impl DisplayListCommand for DrawTiledDecodedImageFrame {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawTiledDecodedImageFrame;
     fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.clip_rect)
+        Some(enclosing_int_rect(self.painted_rect))
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawCompositedContext {
     pub dst_rect: FloatRect,
     pub child_context_id: CompositorContextId,
@@ -850,8 +946,8 @@ impl DisplayListCommand for DrawCompositedContext {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawCanvas {
     pub dst_rect: IntRect,
     pub canvas_id: CanvasId,
@@ -870,8 +966,8 @@ impl DisplayListCommand for DrawCanvas {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawVideoFrame {
     pub dst_rect: IntRect,
     pub video_sink_handle: VideoSinkHandle,
@@ -890,17 +986,16 @@ impl DisplayListCommand for DrawVideoFrame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintLinearGradient {
-    pub gradient_rect: IntRect,
+    pub gradient_rect: FloatRect,
     pub gradient_angle: f32,
     pub color_stops: DisplayListGradientColorStops,
     pub first_stop_position: f32,
     pub repeat_length: f32,
     pub interpolation_method: GradientInterpolationMethod,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub blend: Blend,
 }
 display_list_record_fields!(PaintLinearGradient {
     gradient_rect,
@@ -909,22 +1004,21 @@ display_list_record_fields!(PaintLinearGradient {
     first_stop_position,
     repeat_length,
     interpolation_method,
-    compositing_and_blending_operator,
-    isolated_backdrop_color
+    blend
 });
 
 impl DisplayListCommand for PaintLinearGradient {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintLinearGradient;
     fn bounding_rect(&self) -> Option<IntRect> {
-        Some(self.gradient_rect)
+        Some(enclosing_int_rect(self.gradient_rect))
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintOuterBoxShadow {
     pub color: Color,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub device_content_rect: IntRect,
     pub content_corner_radii: CornerRadii,
     pub shadow_rect: IntRect,
@@ -942,7 +1036,7 @@ display_list_record_fields!(PaintOuterBoxShadow {
 impl DisplayListCommand for PaintOuterBoxShadow {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::PaintOuterBoxShadow;
     fn bounding_rect(&self) -> Option<IntRect> {
-        let blur_margin = i64::from(self.blur_radius) * 2;
+        let blur_margin = i64::from((self.blur_radius * 2.0).ceil() as i32);
         let rect = self.shadow_rect;
         Some(int_rect_of_edges_within_record_bounds_limit(
             i64::from(rect.x) - blur_margin,
@@ -953,11 +1047,11 @@ impl DisplayListCommand for PaintOuterBoxShadow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintInnerBoxShadow {
     pub color: Color,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub device_content_rect: IntRect,
     pub content_corner_radii: CornerRadii,
     pub outer_shadow_rect: IntRect,
@@ -985,11 +1079,11 @@ impl DisplayListCommand for PaintInnerBoxShadow {
 /// it. The shadow's shape is the box's shape grown by the spread distance for an outer shadow, or what lies outside
 /// the box's shape shrunk by it for an inner one, moved by the offset. When the spread shadow shape path is not empty,
 /// it is the box's shape grown or shrunk by the spread distance, so the player does not have to compute that.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintPathBoxShadow {
     pub color: Color,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub spread_distance: f32,
     pub offset: FloatPoint,
     pub shape_path_bounding_rect: FloatRect,
@@ -1024,7 +1118,7 @@ impl DisplayListCommand for PaintPathBoxShadow {
         } else {
             self.spread_distance.max(0.0)
         };
-        let margin = spread_reach.ceil() as i64 + i64::from(self.blur_radius) * 2;
+        let margin = spread_reach.ceil() as i64 + i64::from((self.blur_radius * 2.0).ceil() as i32);
         let left = i64::from(shape_rect.x) - margin + self.offset.x.floor() as i64;
         let top = i64::from(shape_rect.y) - margin + self.offset.y.floor() as i64;
         Some(int_rect_of_edges_within_record_bounds_limit(
@@ -1036,14 +1130,14 @@ impl DisplayListCommand for PaintPathBoxShadow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct TextShadowLayer {
     // Added to the glyph run's translation.
     pub offset: FloatPoint,
     // Added to the glyph run's rect, which is the rotation pivot of vertical text.
     pub rounded_offset: IntPoint,
-    pub blur_radius: i32,
+    pub blur_radius: f32,
     pub color: Color,
 }
 display_list_record_fields!(TextShadowLayer {
@@ -1054,8 +1148,8 @@ display_list_record_fields!(TextShadowLayer {
 });
 
 // Every text-shadow layer of one glyph run, in painting order (the bottom-most layer first).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintTextShadow {
     pub font_id: FontResourceId,
     pub glyphs: DisplayListDataSpan,
@@ -1064,8 +1158,10 @@ pub struct PaintTextShadow {
     pub rect: IntRect,
     pub translation: FloatPoint,
     pub scale: f32,
+    /// How much the glyphs and their positions are drawn narrower than they are shaped.
+    pub horizontal_scale: f32,
     pub orientation: GlyphRunOrientation,
-    pub font_smoothing: u8,
+    pub font_smoothing: FontSmoothing,
 }
 display_list_record_fields!(PaintTextShadow {
     font_id,
@@ -1075,6 +1171,7 @@ display_list_record_fields!(PaintTextShadow {
     rect,
     translation,
     scale = 1.0,
+    horizontal_scale = 1.0,
     orientation,
     font_smoothing
 });
@@ -1086,8 +1183,8 @@ impl DisplayListCommand for PaintTextShadow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct FillRectWithRoundedCorners {
     pub rect: IntRect,
     pub color: Color,
@@ -1111,8 +1208,8 @@ impl DisplayListCommand for FillRectWithRoundedCorners {
 /// The band between a rounded rect and the same rect shrunk by an edge width on each side, with each corner
 /// of the inner outline keeping the outer radius minus the widths of its two adjacent edges (square once
 /// either reaches zero). This is the shape of a uniformly colored CSS border, painted in one draw.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct FillRoundedRectRing {
     pub rect: IntRect,
     pub corner_radii: CornerRadii,
@@ -1163,15 +1260,13 @@ impl DisplayListCommand for FillRoundedRectRing {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct FillPath {
     pub path_bounding_rect: FloatRect,
     pub path_data: DisplayListDataSpan,
     pub opacity: f32,
-    pub paint_kind: PathPaintKind,
-    pub color: Color,
-    pub paint_style: DisplayListPaintStyle,
+    pub paint: PathPaint,
     pub winding_rule: WindingRule,
     pub should_anti_alias: ShouldAntiAlias,
 }
@@ -1179,9 +1274,7 @@ display_list_record_fields!(FillPath {
     path_bounding_rect,
     path_data,
     opacity = 1.0,
-    paint_kind,
-    color,
-    paint_style,
+    paint,
     winding_rule,
     should_anti_alias
 });
@@ -1193,8 +1286,8 @@ impl DisplayListCommand for FillPath {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct StrokePath {
     pub cap_style: CapStyle,
     pub join_style: JoinStyle,
@@ -1204,9 +1297,7 @@ pub struct StrokePath {
     pub path_bounding_rect: FloatRect,
     pub path_data: DisplayListDataSpan,
     pub opacity: f32,
-    pub paint_kind: PathPaintKind,
-    pub color: Color,
-    pub paint_style: DisplayListPaintStyle,
+    pub paint: PathPaint,
     pub thickness: f32,
     pub should_anti_alias: ShouldAntiAlias,
 }
@@ -1219,9 +1310,7 @@ display_list_record_fields!(StrokePath {
     path_bounding_rect,
     path_data,
     opacity = 1.0,
-    paint_kind,
-    color,
-    paint_style,
+    paint,
     thickness,
     should_anti_alias
 });
@@ -1233,10 +1322,10 @@ impl DisplayListCommand for StrokePath {
     // the corners of square caps reach out diagonally.
     fn bounding_rect(&self) -> Option<IntRect> {
         let mut reach_multiplier: f32 = 1.0;
-        if self.join_style == JoinStyle::Miter {
+        if matches!(self.join_style, JoinStyle::Miter) {
             reach_multiplier = reach_multiplier.max(self.miter_limit);
         }
-        if self.cap_style == CapStyle::Square {
+        if matches!(self.cap_style, CapStyle::Square) {
             reach_multiplier = reach_multiplier.max(std::f32::consts::SQRT_2);
         }
         let reach_past_path_bounding_rect = self.thickness / 2.0 * (reach_multiplier - 1.0);
@@ -1247,8 +1336,8 @@ impl DisplayListCommand for StrokePath {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawEllipse {
     pub rect: IntRect,
     pub color: Color,
@@ -1263,23 +1352,21 @@ impl DisplayListCommand for DrawEllipse {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawLine {
     pub color: Color,
     pub from: IntPoint,
     pub to: IntPoint,
     pub thickness: i32,
     pub style: LineStyle,
-    pub alternate_color: Color,
 }
 display_list_record_fields!(DrawLine {
     color,
     from,
     to,
     thickness,
-    style,
-    alternate_color = Color::TRANSPARENT
+    style
 });
 
 impl DisplayListCommand for DrawLine {
@@ -1299,8 +1386,8 @@ impl DisplayListCommand for DrawLine {
 
 // The backdrop filter is applied by the effect the box records under. This command holds the box's
 // place in paint order, so the effect is entered there even when the box paints nothing else.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct BackdropFilterRegion {
     pub rect: IntRect,
 }
@@ -1313,14 +1400,13 @@ impl DisplayListCommand for BackdropFilterRegion {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawRect {
     pub rect: IntRect,
     pub color: Color,
-    pub rough: bool,
 }
-display_list_record_fields!(DrawRect { rect, color, rough });
+display_list_record_fields!(DrawRect { rect, color });
 
 impl DisplayListCommand for DrawRect {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawRect;
@@ -1329,25 +1415,27 @@ impl DisplayListCommand for DrawRect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintRadialGradient {
+    pub start_radius: f32,
+    pub end_radius: f32,
     pub rect: IntRect,
     pub color_stops: DisplayListGradientColorStops,
     pub interpolation_method: GradientInterpolationMethod,
-    pub center: IntPoint,
-    pub size: IntSize,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub center: FloatPoint,
+    pub size: FloatSize,
+    pub blend: Blend,
 }
 display_list_record_fields!(PaintRadialGradient {
+    start_radius,
+    end_radius,
     rect,
     color_stops,
     interpolation_method,
     center,
     size,
-    compositing_and_blending_operator,
-    isolated_backdrop_color
+    blend
 });
 
 impl DisplayListCommand for PaintRadialGradient {
@@ -1357,8 +1445,8 @@ impl DisplayListCommand for PaintRadialGradient {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintConicGradient {
     pub rect: IntRect,
     pub start_angle: f32,
@@ -1366,9 +1454,8 @@ pub struct PaintConicGradient {
     pub first_stop_position: f32,
     pub repeat_length: f32,
     pub interpolation_method: GradientInterpolationMethod,
-    pub position: IntPoint,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub position: FloatPoint,
+    pub blend: Blend,
 }
 display_list_record_fields!(PaintConicGradient {
     rect,
@@ -1378,8 +1465,7 @@ display_list_record_fields!(PaintConicGradient {
     repeat_length,
     interpolation_method,
     position,
-    compositing_and_blending_operator,
-    isolated_backdrop_color
+    blend
 });
 
 impl DisplayListCommand for PaintConicGradient {
@@ -1393,8 +1479,8 @@ impl DisplayListCommand for PaintConicGradient {
 // The records name no visual context of their own and sit in this command's payload. The process that records a tape
 // leaves them out and names them by `vector_image_id` until it sends the tape, so that a tape it keeps does not hold a
 // copy of the image for each place that draws it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintVectorImage {
     pub vector_image_id: DisplayListResourceId,
     pub rect: FloatRect,
@@ -1403,6 +1489,7 @@ pub struct PaintVectorImage {
     // Whether a raster of the records can differ from replaying them in place: they draw content that changes under
     // them.
     pub requires_direct_replay: bool,
+    // Whether force-dark inverts the image where a sample of it comes out as an icon or line art.
     pub apply_force_dark: bool,
 }
 display_list_record_fields!(PaintVectorImage {
@@ -1426,8 +1513,8 @@ impl DisplayListCommand for PaintVectorImage {
 // records composited with DestinationIn, so a group that must not blend with
 // the canvas needs no clips or effects. Both runs are recorded in place inside
 // this command's payload under its context.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DrawIsolatedGroup {
     pub clip_rect: FloatRect,
     pub content: DisplayListDataSpan,
@@ -1454,8 +1541,8 @@ impl DisplayListCommand for DrawIsolatedGroup {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct DeclareMaskContent {
     pub rect: IntRect,
     pub effect: EffectNodeIndex,
@@ -1470,16 +1557,16 @@ impl DisplayListCommand for DeclareMaskContent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct CompositorBlockingWheelEventRegion {
     pub rect: FloatRect,
 }
 display_list_record_fields!(CompositorBlockingWheelEventRegion { rect });
 display_list_command_drawing_no_known_rect!(CompositorBlockingWheelEventRegion);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct CompositorWheelHitTestTarget {
     pub target_scroll_node_index: SpatialNodeIndex,
     pub rect: FloatRect,
@@ -1490,8 +1577,8 @@ display_list_record_fields!(CompositorWheelHitTestTarget {
 });
 display_list_command_drawing_no_known_rect!(CompositorWheelHitTestTarget);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct CompositorWheelHitTestTargetWithCornerRadii {
     pub target_scroll_node_index: SpatialNodeIndex,
     pub rect: FloatRect,
@@ -1505,31 +1592,35 @@ display_list_record_fields!(CompositorWheelHitTestTargetWithCornerRadii {
 display_list_command_drawing_no_known_rect!(CompositorWheelHitTestTargetWithCornerRadii);
 
 /// Where a nested context is painted: its content box, clipped to the rounded padding edge. The compositor can hand a
-/// wheel inside `rect` that nothing painted later covers to the nested context's own scroll nodes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+/// wheel inside both `rect` and `viewport_rect` that nothing painted later covers to the nested context's own scroll
+/// nodes. The viewport of the nested context is drawn over `viewport_rect`, which may be smaller than `rect` or reach
+/// out of it.
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct CompositorNestedContextWheelRegion {
     pub rect: FloatRect,
+    pub viewport_rect: FloatRect,
     pub corner_radii: CornerRadii,
     pub child_context_id: CompositorContextId,
 }
 display_list_record_fields!(CompositorNestedContextWheelRegion {
     rect,
+    viewport_rect,
     corner_radii,
     child_context_id
 });
 display_list_command_drawing_no_known_rect!(CompositorNestedContextWheelRegion);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct CompositorMainThreadWheelEventRegion {
     pub rect: FloatRect,
 }
 display_list_record_fields!(CompositorMainThreadWheelEventRegion { rect });
 display_list_command_drawing_no_known_rect!(CompositorMainThreadWheelEventRegion);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct CompositorScrollbar {
     pub scroll_node_index: SpatialNodeIndex,
     pub thumb_rect: IntRect,
@@ -1558,8 +1649,8 @@ display_list_record_fields!(CompositorScrollbar {
 });
 display_list_command_drawing_no_known_rect!(CompositorScrollbar);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct PaintScrollBar {
     pub scroll_node_index: SpatialNodeIndex,
     pub gutter_rect: IntRect,
@@ -1597,7 +1688,7 @@ impl DisplayListCommand for PaintScrollBar {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum Canvas2DPaintKind {
     #[default]
@@ -1607,9 +1698,8 @@ pub enum Canvas2DPaintKind {
     ConicGradient,
     Pattern,
 }
-ffi_enum_bytes!(Canvas2DPaintKind as u8);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum Canvas2DPatternRepetition {
     #[default]
@@ -1618,14 +1708,13 @@ pub enum Canvas2DPatternRepetition {
     RepeatY,
     NoRepeat,
 }
-ffi_enum_bytes!(Canvas2DPatternRepetition as u8);
 
 /// The fill or stroke style of a 2D canvas draw. Only the fields of its kind are read: the color, the points and the
 /// radii of a gradient, which are in the coordinates the draw is transformed from, or the image of a pattern. A
 /// pattern without an image is one whose image was not available when script created it. A pattern samples its image
 /// with the nearest neighbor where the context has image smoothing disabled.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DPaint {
     pub kind: Canvas2DPaintKind,
     pub pattern_repetition: Canvas2DPatternRepetition,
@@ -1639,7 +1728,7 @@ pub struct Canvas2DPaint {
     pub start_angle: f32,
     pub color_stops: DisplayListGradientColorStops,
     pub pattern_image_id: ImageFrameResourceId,
-    pub pattern_transform: OptionalAffineTransform,
+    pub pattern_transform: AffineTransform,
 }
 display_list_record_fields!(Canvas2DPaint {
     kind,
@@ -1659,8 +1748,8 @@ display_list_record_fields!(Canvas2DPaint {
 
 /// The shadow that a 2D canvas draw casts, with its offset and blur in the coordinates of the canvas, which the
 /// current transformation matrix does not affect.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DShadow {
     pub color: Color,
     pub offset_x: f32,
@@ -1677,29 +1766,54 @@ display_list_record_fields!(Canvas2DShadow {
 /// How a 2D canvas draw composites onto the canvas: through the serialized filter graph of the context, if it has one,
 /// with the global alpha of the context, with its compositing and blending operator, and with the shadow that it
 /// casts, if it casts one.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DCompositing {
+    /// Empty where the draw goes through no filter.
     pub filter: DisplayListDataSpan,
-    pub has_filter: bool,
     pub filter_in_bitmap_space: bool,
     pub global_alpha: f32,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub has_shadow: bool,
+    /// Transparent where the draw casts no shadow.
     pub shadow: Canvas2DShadow,
 }
 display_list_record_fields!(Canvas2DCompositing {
     filter,
-    has_filter,
     filter_in_bitmap_space,
     global_alpha = 1.0,
     compositing_and_blending_operator,
-    has_shadow,
-    shadow
+    shadow = Canvas2DShadow::default()
 });
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+impl Canvas2DCompositing {
+    pub fn has_filter(&self) -> bool {
+        !self.filter.is_empty()
+    }
+
+    pub fn has_shadow(&self) -> bool {
+        self.shadow.color.alpha() != 0
+    }
+}
+
+/// A solid color composited source-over, without a filter or shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct Canvas2DSolidFillPath {
+    pub path_data: DisplayListDataSpan,
+    pub color: Color,
+    pub global_alpha: f32,
+    pub winding_rule: WindingRule,
+}
+display_list_record_fields!(Canvas2DSolidFillPath {
+    path_data,
+    color,
+    global_alpha = 1.0,
+    winding_rule
+});
+display_list_command_drawing_no_known_rect!(Canvas2DSolidFillPath);
+
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DFillPath {
     pub path_data: DisplayListDataSpan,
     pub paint: Canvas2DPaint,
@@ -1714,8 +1828,31 @@ display_list_record_fields!(Canvas2DFillPath {
 });
 display_list_command_drawing_no_known_rect!(Canvas2DFillPath);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+/// An undashed stroke of a solid color composited source-over, without a filter or shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct Canvas2DSolidStrokePath {
+    pub path_data: DisplayListDataSpan,
+    pub color: Color,
+    pub global_alpha: f32,
+    pub thickness: f32,
+    pub cap_style: CapStyle,
+    pub join_style: JoinStyle,
+    pub miter_limit: f32,
+}
+display_list_record_fields!(Canvas2DSolidStrokePath {
+    path_data,
+    color,
+    global_alpha = 1.0,
+    thickness,
+    cap_style,
+    join_style,
+    miter_limit
+});
+display_list_command_drawing_no_known_rect!(Canvas2DSolidStrokePath);
+
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DStrokePath {
     pub path_data: DisplayListDataSpan,
     pub paint: Canvas2DPaint,
@@ -1740,48 +1877,8 @@ display_list_record_fields!(Canvas2DStrokePath {
 });
 display_list_command_drawing_no_known_rect!(Canvas2DStrokePath);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct Canvas2DFillRect {
-    pub rect: FloatRect,
-    pub paint: Canvas2DPaint,
-    pub compositing: Canvas2DCompositing,
-}
-display_list_record_fields!(Canvas2DFillRect {
-    rect,
-    paint,
-    compositing
-});
-display_list_command_drawing_no_known_rect!(Canvas2DFillRect);
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
-pub struct Canvas2DStrokeRect {
-    pub rect: FloatRect,
-    pub paint: Canvas2DPaint,
-    pub thickness: f32,
-    pub cap_style: CapStyle,
-    pub join_style: JoinStyle,
-    pub miter_limit: f32,
-    pub dash_array: DisplayListDataSpan,
-    pub dash_offset: f32,
-    pub compositing: Canvas2DCompositing,
-}
-display_list_record_fields!(Canvas2DStrokeRect {
-    rect,
-    paint,
-    thickness,
-    cap_style,
-    join_style,
-    miter_limit,
-    dash_array,
-    dash_offset,
-    compositing
-});
-display_list_command_drawing_no_known_rect!(Canvas2DStrokeRect);
-
 // A font and how many of the next glyphs of a Canvas2DDrawGlyphRuns it draws.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(C)]
 pub struct Canvas2DGlyphRun {
     pub font_id: FontResourceId,
@@ -1792,8 +1889,8 @@ display_list_record_fields!(Canvas2DGlyphRun { font_id, glyph_count });
 // The glyphs of a text, positioned relative to the translation, with the top of the line box at the glyph position.
 // The text is a single draw, so that its runs of different fonts share one shadow and one composite. The horizontal
 // scale condenses the glyphs and their positions towards the translation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DDrawGlyphRuns {
     pub runs: DisplayListDataSpan,
     pub glyphs: DisplayListDataSpan,
@@ -1812,8 +1909,8 @@ display_list_record_fields!(Canvas2DDrawGlyphRuns {
 });
 display_list_command_drawing_no_known_rect!(Canvas2DDrawGlyphRuns);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DClearRect {
     pub rect: FloatRect,
     pub color: Color,
@@ -1821,8 +1918,8 @@ pub struct Canvas2DClearRect {
 display_list_record_fields!(Canvas2DClearRect { rect, color });
 display_list_command_drawing_no_known_rect!(Canvas2DClearRect);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DDrawImageFrame {
     pub frame_id: ImageFrameResourceId,
     pub dst_rect: FloatRect,
@@ -1840,8 +1937,8 @@ display_list_record_fields!(Canvas2DDrawImageFrame {
 display_list_command_drawing_no_known_rect!(Canvas2DDrawImageFrame);
 
 // Draws what another canvas of the same connection holds at this point of the stream.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DDrawCanvas {
     pub source_canvas_id: CanvasId,
     pub dst_rect: FloatRect,
@@ -1859,8 +1956,8 @@ display_list_record_fields!(Canvas2DDrawCanvas {
 display_list_command_drawing_no_known_rect!(Canvas2DDrawCanvas);
 
 // Draws a frame of a video that WebContent holds for the stream, named by the handle of its sink and its generation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DDrawVideoFrame {
     pub video_sink_handle: u64,
     pub generation: u64,
@@ -1879,34 +1976,28 @@ display_list_record_fields!(Canvas2DDrawVideoFrame {
 });
 display_list_command_drawing_no_known_rect!(Canvas2DDrawVideoFrame);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DSetTransform {
     pub transform: AffineTransform,
 }
 display_list_record_fields!(Canvas2DSetTransform { transform });
 display_list_command_drawing_no_known_rect!(Canvas2DSetTransform);
 
-// NB: C++ gives a struct without fields a size of one byte, so the commands that take no arguments carry padding to
-//     be the same size on both sides.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Canvas2DSave {
-    pub padding: u32,
-}
-display_list_record_fields!(Canvas2DSave { padding });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct Canvas2DSave {}
+display_list_record_fields!(Canvas2DSave {});
 display_list_command_drawing_no_known_rect!(Canvas2DSave);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Canvas2DRestore {
-    pub padding: u32,
-}
-display_list_record_fields!(Canvas2DRestore { padding });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct Canvas2DRestore {}
+display_list_record_fields!(Canvas2DRestore {});
 display_list_command_drawing_no_known_rect!(Canvas2DRestore);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DClipPath {
     pub path_data: DisplayListDataSpan,
     pub winding_rule: WindingRule,
@@ -1918,17 +2009,15 @@ display_list_record_fields!(Canvas2DClipPath {
 display_list_command_drawing_no_known_rect!(Canvas2DClipPath);
 
 // Drops every saved state and clip, back to the state the canvas was created with.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
-pub struct Canvas2DReset {
-    pub padding: u32,
-}
-display_list_record_fields!(Canvas2DReset { padding });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
+pub struct Canvas2DReset {}
+display_list_record_fields!(Canvas2DReset {});
 display_list_command_drawing_no_known_rect!(Canvas2DReset);
 
 // Sets every pixel of the canvas to the color, outside of any transform or clip.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DClearCanvas {
     pub color: Color,
 }
@@ -1937,18 +2026,23 @@ display_list_command_drawing_no_known_rect!(Canvas2DClearCanvas);
 
 // Sets the pixels of the canvas at the position to those of the frame, regardless of the transform, the clip and the
 // compositing of the context, as putImageData() does.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DPutImageFrame {
     pub frame_id: ImageFrameResourceId,
     pub position: IntPoint,
+    pub replaces_every_pixel_of_canvas: bool,
 }
-display_list_record_fields!(Canvas2DPutImageFrame { frame_id, position });
+display_list_record_fields!(Canvas2DPutImageFrame {
+    frame_id,
+    position,
+    replaces_every_pixel_of_canvas
+});
 display_list_command_drawing_no_known_rect!(Canvas2DPutImageFrame);
 
 /// The color space that the pixels of a context, and the colors of its commands, are in: the values of
 /// Web::Bindings::PredefinedColorSpace, https://html.spec.whatwg.org/multipage/canvas.html#predefinedcolorspace
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum Canvas2DColorSpace {
     #[default]
@@ -1957,22 +2051,23 @@ pub enum Canvas2DColorSpace {
     DisplayP3,
     DisplayP3Linear,
 }
-ffi_enum_bytes!(Canvas2DColorSpace as u8);
 
 // Canvas2DPutImageFrame, for the unpremultiplied RGBA8888 pixels the record carries rather than those of a frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Immutable, IntoBytes, TryFromBytes)]
+#[repr(C, packed)]
 pub struct Canvas2DPutPixels {
     pub pixels: DisplayListDataSpan,
     pub position: IntPoint,
     pub size: IntSize,
     pub color_space: Canvas2DColorSpace,
+    pub replaces_every_pixel_of_canvas: bool,
 }
 display_list_record_fields!(Canvas2DPutPixels {
     pixels,
     position,
     size,
-    color_space
+    color_space,
+    replaces_every_pixel_of_canvas
 });
 display_list_command_drawing_no_known_rect!(Canvas2DPutPixels);
 
@@ -2013,9 +2108,8 @@ mod tests {
 
     #[test]
     fn the_commands_of_the_canvas_2d_stream_are_the_ones_whose_names_say_so() {
-        // The build script sorts the commands into the C++ lists by their names.
-        for value in 0..DISPLAY_LIST_COMMAND_TYPE_COUNT {
-            let command_type = DisplayListCommandType::from_u8(value as u8).unwrap();
+        for value in 0..=DisplayListCommandType::Canvas2DSolidStrokePath as u8 {
+            let command_type = DisplayListCommandType::try_read_from_bytes(&[value]).unwrap();
             let name = format!("{command_type:?}");
             assert_eq!(command_type.is_canvas_2d(), name.starts_with("Canvas2D"), "{name}");
             assert!(!(command_type.is_canvas_2d() && command_type.is_compositor_metadata()));

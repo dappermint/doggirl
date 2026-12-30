@@ -533,6 +533,9 @@ impl RenderingContext<WebGL2> {
     }
 
     fn get_indexed_parameter_steps(&self, cx: &BrandedCallContext<'_>, target: u32, index: u32) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         let count_of_indices = match target {
             GL_TRANSFORM_FEEDBACK_BUFFER_BINDING
             | GL_TRANSFORM_FEEDBACK_BUFFER_SIZE
@@ -578,6 +581,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     fn get_buffer_parameter_steps(&self, _: &BrandedCallContext<'_>, target: u32, pname: u32) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         match pname {
             GL_BUFFER_SIZE | GL_BUFFER_USAGE => {
                 let mut result = [0];
@@ -598,6 +604,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     fn get_parameter_steps(&self, cx: &BrandedCallContext<'_>, pname: u32) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         if let Some(value) = parameter_of_either_version(self, cx, pname) {
             return Ok(value);
         }
@@ -628,6 +637,9 @@ impl<V: Version> RenderingContext<V> {
         attachment: u32,
         pname: u32,
     ) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         if !is_valid_framebuffer_binding_target(self.version(), target) {
             return Ok(null_with_invalid_enum_error(self));
         }
@@ -695,7 +707,9 @@ impl<V: Version> RenderingContext<V> {
             // https://registry.khronos.org/webgl/extensions/EXT_color_buffer_half_float/
             // In WebGL 1.0 contexts, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT is accepted as the pname parameter.
             GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE
-                if self.is_webgl2() || self.extension_enabled("EXT_color_buffer_half_float") =>
+                if self.is_webgl2()
+                    || self.extension_enabled("EXT_color_buffer_half_float")
+                    || self.extension_enabled("WEBGL_color_buffer_float") =>
             {
                 // An INVALID_OPERATION error is generated if attachment is DEPTH_STENCIL_ATTACHMENT and pname is
                 // FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT.
@@ -741,6 +755,10 @@ impl<V: Version> RenderingContext<V> {
         let Some(program_handle) = self.handle_of_program_or_shader(program) else {
             return Ok(Value::NULL);
         };
+        // NB: GL has not been told of the deletion of an object that is still in use.
+        if pname == GL_DELETE_STATUS {
+            return Ok(Value::from_bool(program.is_marked_for_deletion()));
+        }
         // NB: GL answers a query only after the replayer executes all the commands published before it, which include
         //     the link. Thus the answer is false without a query until the replayer has executed the link.
         if pname == GL_COMPLETION_STATUS_KHR && self.proxy.replayer_is_behind(program.flush_with_last_link()) {
@@ -762,9 +780,7 @@ impl<V: Version> RenderingContext<V> {
                 }
             }
 
-            GL_DELETE_STATUS | GL_LINK_STATUS | GL_VALIDATE_STATUS | GL_COMPLETION_STATUS_KHR => {
-                Ok(Value::from_bool(is_gl_true(result)))
-            }
+            GL_LINK_STATUS | GL_VALIDATE_STATUS | GL_COMPLETION_STATUS_KHR => Ok(Value::from_bool(is_gl_true(result))),
             _ => Ok(null_with_invalid_enum_error(self)),
         }
     }
@@ -786,6 +802,9 @@ impl<V: Version> RenderingContext<V> {
         target: u32,
         pname: u32,
     ) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         match pname {
             GL_RENDERBUFFER_WIDTH
             | GL_RENDERBUFFER_HEIGHT
@@ -831,6 +850,10 @@ impl<V: Version> RenderingContext<V> {
         let Some(shader_handle) = self.handle_of_program_or_shader(shader) else {
             return Ok(Value::NULL);
         };
+        // NB: GL has not been told of the deletion of an object that is still in use.
+        if pname == GL_DELETE_STATUS {
+            return Ok(Value::from_bool(shader.is_marked_for_deletion()));
+        }
         // NB: GL answers a query only after the replayer executes all the commands published before it, which include
         //     the compile. Thus the answer is false without a query until the replayer has executed the compile.
         if pname == GL_COMPLETION_STATUS_KHR && self.proxy.replayer_is_behind(shader.flush_with_last_compile()) {
@@ -843,7 +866,7 @@ impl<V: Version> RenderingContext<V> {
         let result = result[0];
         match pname {
             GL_SHADER_TYPE => Ok(Value::from_i32(result)),
-            GL_DELETE_STATUS | GL_COMPILE_STATUS | GL_COMPLETION_STATUS_KHR => Ok(Value::from_bool(is_gl_true(result))),
+            GL_COMPILE_STATUS | GL_COMPLETION_STATUS_KHR => Ok(Value::from_bool(is_gl_true(result))),
             _ => Ok(null_with_invalid_enum_error(self)),
         }
     }
@@ -858,6 +881,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     fn get_tex_parameter_steps(&self, _: &BrandedCallContext<'_>, target: u32, pname: u32) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         if !self.has_texture_bound_to(target, TextureTargets::Texture) {
             return Ok(Value::NULL);
         }
@@ -999,6 +1025,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     fn get_vertex_attrib_steps(&self, cx: &BrandedCallContext<'_>, index: u32, pname: u32) -> WebIdlResult<Value> {
+        if ContextState::is_context_lost(self) {
+            return Ok(Value::NULL);
+        }
         match pname {
             GL_CURRENT_VERTEX_ATTRIB => Ok(match self.current_vertex_attrib_value_type(index) {
                 VertexAttribValueType::Float => {

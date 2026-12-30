@@ -12,7 +12,7 @@
 #include <AK/Types.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
-#include <LibGC/Forward.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibHTTP/Header.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -88,9 +88,8 @@ struct ServiceWorkerRegistrationSnapshot {
 
 // https://w3c.github.io/ServiceWorker/#dfn-job
 struct ServiceWorkerJobRequest {
-    ServiceWorkerRequestId request_id { 0 };
     ServiceWorkerJobType job_type { ServiceWorkerJobType::Register };
-    HTML::SerializedEnvironmentSettingsObject client;
+    HTML::HostedEnvironmentSettings client;
     URL::URL scope_url;
     Optional<URL::URL> script_url;
     HTML::WorkerType worker_type { HTML::WorkerType::Classic };

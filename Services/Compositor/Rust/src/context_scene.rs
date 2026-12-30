@@ -8,17 +8,21 @@
 
 use crate::layer_plan::{LayerPlan, PreparedLayerPlan, WantedLayerPlan};
 use ak::time::MonotonicTime;
-use libcompositing_rust::display_list::commands::{CanvasId, SpatialNodeIndex};
+use libcompositing_rust::display_list::animated_transform_spaces::nodes_that_can_anchor_spaces_in_motion;
+use libcompositing_rust::display_list::commands::{CanvasId, ClipMode, SpatialNodeIndex};
 use libcompositing_rust::scrolling::{DisplayList, ScrollStateSnapshot, TransformWithOrigin};
 use libcompositing_rust::visual_animation::VisualAnimationSample;
-use libcompositing_rust::visual_context::VisualContextTree;
+use libcompositing_rust::visual_context::{
+    ClipNodeData, SpatialData, SpatialNodeTransforms, TransformInMotion, VisualContextTree, WorldTransforms,
+};
 use libgfx_rust::{
     AffineTransform, FloatMatrix4x4, FloatPoint, FloatRect, IntRect, IntSize, enclosing_int_rect, multiply_affine,
     scale_matrix,
 };
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::io::Write;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,25 +41,23 @@ impl PreparedVisualContextTree {
     }
 }
 
-/// The scene's plan and the identity of the list it was made for.
-struct HeldLayerPlan {
-    plan: LayerPlan,
-    display_list: Weak<DisplayList>,
-}
-
 #[derive(Default)]
 pub struct ContextScene {
     display_list: Option<Rc<DisplayList>>,
     visual_context_tree: Option<Arc<VisualContextTree>>,
-    layer_plan: Option<HeldLayerPlan>,
+    // The dependency order is fixed until a different tree is published, even as the offsets change.
+    sticky_nodes: OnceCell<Box<[SpatialNodeIndex]>>,
+    layer_plan: Option<LayerPlan>,
     async_visual_viewport_transform: Option<TransformWithOrigin>,
     visual_context_tree_for_compositing: Option<Arc<VisualContextTree>>,
     sampled_visual_context_tree: Option<Arc<VisualContextTree>>,
     samples_of_visual_animations: Option<SamplesOfVisualAnimations>,
     has_active_visual_animations: bool,
     /// The published tree with its visual viewport at identity, which plans of layers are made under. It stays the
-    /// same copy while the trees WebContent publishes differ from it only in the visual viewport.
+    /// same copy while the trees WebContent publishes differ from it only in the visual viewport, and in where the
+    /// transforms in motion are within their bounds.
     tree_of_layer_plans: Option<Arc<VisualContextTree>>,
+    transforms_in_motion: Arc<[TransformInMotion]>,
     /// The tree of layer plans with its visual viewport at a raster scale other than 1, by that scale and the number of
     /// the copy of the tree of layer plans.
     tree_at_raster_scale: Option<(i32, u64, Arc<VisualContextTree>)>,
@@ -80,7 +82,9 @@ struct SamplesOfVisualAnimations {
 /// were written into and the values of the samples.
 struct SampledRasterTree {
     copy_without_samples: u64,
-    values_of_samples: Rc<[Option<VisualAnimationSample>]>,
+    /// Of the published tree the transforms in motion were taken from, if there are any.
+    copy_of_transforms_in_motion: Option<u64>,
+    values_of_samples: Option<Rc<[Option<VisualAnimationSample>]>>,
     tree: Arc<VisualContextTree>,
 }
 
@@ -104,6 +108,8 @@ pub struct RasterOfFrame {
 // A scale this close to another shows the raster at that scale.
 const SCALE_ROUNDING_OF_RASTER_TO_FRAME: f32 = 1e-4;
 const LARGEST_RASTER_SCALE: i32 = 8;
+
+const DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN: i32 = 256;
 
 /// The raster scale of frames that show the page zoomed by `zoom` at rest: the smallest power of two the zoom does not
 /// pass, so that frames scale their raster down, by at most half.
@@ -242,11 +248,145 @@ impl ContextScene {
             return;
         }
         self.invalidate_visual_context_tree_for_compositing();
-        self.tree_of_layer_plans = Some(VisualContextTree::tree_of_layer_plans_for(
-            &tree.for_layer_plans,
-            self.tree_of_layer_plans.as_ref(),
-        ));
+        self.sticky_nodes.take();
         self.visual_context_tree = Some(tree.published);
+        self.renew_tree_of_layer_plans(&tree.for_layer_plans);
+    }
+
+    fn renew_tree_of_layer_plans(&mut self, for_layer_plans: &Arc<VisualContextTree>) {
+        let mut bounds_changed = false;
+        let transforms_in_motion: Vec<TransformInMotion> = self
+            .transforms_in_motion
+            .iter()
+            .filter_map(|in_motion| {
+                let widened = match for_layer_plans
+                    .spatial_nodes
+                    .get(in_motion.node.0 as usize)
+                    .map(|node| &node.data)
+                {
+                    Some(SpatialData::Transform(transform)) if in_motion.holds(transform) => return Some(*in_motion),
+                    Some(SpatialData::Transform(transform)) => in_motion.widened_to_hold(transform),
+                    _ => None,
+                };
+                bounds_changed = true;
+                widened
+            })
+            .collect();
+        if bounds_changed {
+            self.transforms_in_motion = transforms_in_motion.into();
+        }
+        if self.transforms_in_motion.is_empty() {
+            self.tree_of_layer_plans = Some(VisualContextTree::tree_of_layer_plans_for(
+                for_layer_plans,
+                self.tree_of_layer_plans.as_ref(),
+            ));
+            return;
+        }
+        if self.tree_of_layer_plans.as_ref().is_some_and(|held| {
+            *held.transforms_in_motion() == *self.transforms_in_motion
+                && held.plans_hold_for_transforms_of(for_layer_plans)
+        }) {
+            return;
+        }
+        let mut tree = (**for_layer_plans).clone();
+        tree.set_transforms_in_motion(self.transforms_in_motion.clone());
+        self.tree_of_layer_plans = Some(Arc::new(tree));
+    }
+
+    /// Those of `nodes` whose content can have layers of its own while their transforms are in motion, each with the area
+    /// of the viewport, and of a little around it, that their content shows in.
+    pub fn visible_areas_of_transforms_that_can_have_layers(
+        &self,
+        nodes: &[SpatialNodeIndex],
+        viewport_rect: IntRect,
+        scroll_offsets: &[FloatPoint],
+    ) -> Vec<(SpatialNodeIndex, i64)> {
+        let (Some(list), Some(tree)) = (&self.display_list, &self.visual_context_tree) else {
+            return Vec::new();
+        };
+        let nodes = nodes_that_can_anchor_spaces_in_motion(tree, nodes);
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut position_of_node_at_or_above: Vec<Option<usize>> = vec![None; tree.spatial_nodes.len()];
+        tree.visit_spatial_nodes_parents_first(|index| {
+            position_of_node_at_or_above[index] = nodes
+                .binary_search(&SpatialNodeIndex(index as u32))
+                .ok()
+                .or(position_of_node_at_or_above[tree.spatial_nodes[index].parent.0 as usize]);
+        });
+        let world = WorldTransforms::new(tree, scroll_offsets, None);
+        let near_viewport = viewport_rect
+            .inflated_edges(
+                DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN,
+                DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN,
+                DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN,
+                DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN,
+            )
+            .to_float();
+        let mut visible_rects = vec![FloatRect::default(); nodes.len()];
+        for run in list.storage().runs() {
+            let Some(position) = position_of_node_at_or_above[run.context.spatial.0 as usize] else {
+                continue;
+            };
+            let visible_rect = tree
+                .clip_chain_from(run.context.clip)
+                .filter_map(|clip| {
+                    let node = &tree.clip_nodes[clip.0 as usize];
+                    match &node.data {
+                        ClipNodeData::Rect(clip) if clip.mode == ClipMode::Intersect => {
+                            Some(world.map_rect_to_root(node.spatial, clip.rect))
+                        }
+                        _ => None,
+                    }
+                })
+                .fold(
+                    world
+                        .map_rect_to_root(run.context.spatial, run.ink_bounds.to_float())
+                        .intersected(near_viewport),
+                    |visible_rect, clip_rect| visible_rect.intersected(clip_rect),
+                );
+            visible_rects[position] = visible_rects[position].united(visible_rect);
+        }
+        nodes
+            .into_iter()
+            .zip(visible_rects)
+            .map(|(node, visible_rect)| (node, (visible_rect.width * visible_rect.height) as i64))
+            .collect()
+    }
+
+    /// Takes the nodes whose transforms the page keeps changing, in the order of their indices, which plans of layers
+    /// hold for within bounds from now on.
+    pub fn set_nodes_in_motion(&mut self, nodes: &[SpatialNodeIndex]) {
+        if self
+            .transforms_in_motion
+            .iter()
+            .map(|in_motion| in_motion.node)
+            .eq(nodes.iter().copied())
+        {
+            return;
+        }
+        let Some(tree) = &self.visual_context_tree else {
+            return;
+        };
+        let for_layer_plans = VisualContextTree::with_visual_viewport_at_identity(tree);
+        self.transforms_in_motion = nodes
+            .iter()
+            .filter_map(|&node| {
+                let held = self
+                    .transforms_in_motion
+                    .iter()
+                    .find(|in_motion| in_motion.node == node);
+                held.copied().or_else(|| {
+                    let SpatialData::Transform(transform) = &for_layer_plans.spatial_nodes.get(node.0 as usize)?.data
+                    else {
+                        return None;
+                    };
+                    TransformInMotion::starting_at(node, transform)
+                })
+            })
+            .collect();
+        self.renew_tree_of_layer_plans(&for_layer_plans);
     }
 
     /// Returns false, leaving everything as it was, for a tree that does not fit the installed display list.
@@ -287,27 +427,24 @@ impl ContextScene {
         &self,
         viewport_rect: IntRect,
         scroll_offsets: &'a [FloatPoint],
-    ) -> Option<(Weak<DisplayList>, WantedLayerPlan<'a>)> {
+    ) -> Option<WantedLayerPlan<'a>> {
         let list = self.display_list.as_ref()?;
         let tree = self.tree_of_layer_plans.as_ref()?;
         let earlier = self
             .layer_plan
             .as_ref()
-            .map(|held| &held.plan.inputs)
+            .map(|held| &held.inputs)
             .filter(|inputs| Arc::ptr_eq(inputs.tree(), tree))
             .cloned();
-        Some((
-            Rc::downgrade(list),
-            WantedLayerPlan {
-                list: list.storage().clone(),
-                tree: tree.clone(),
-                scroll_offsets: Cow::Borrowed(scroll_offsets),
-                viewport_rect,
-                scrollers_in_use: self.scrollers_in_use.clone(),
-                still_canvases: self.still_canvases.clone(),
-                earlier,
-            },
-        ))
+        Some(WantedLayerPlan {
+            list: list.storage().clone(),
+            tree: tree.clone(),
+            scroll_offsets: Cow::Borrowed(scroll_offsets),
+            viewport_rect,
+            scrollers_in_use: self.scrollers_in_use.clone(),
+            still_canvases: self.still_canvases.clone(),
+            earlier,
+        })
     }
 
     /// Takes the scroll nodes of the scrollers in use, in the order of their indices, which the plans of layers asked
@@ -327,23 +464,23 @@ impl ContextScene {
         true
     }
 
-    pub(crate) fn reuse_layer_plan(&self, list: &Weak<DisplayList>, wanted: &WantedLayerPlan<'_>) -> Option<LayerPlan> {
+    pub(crate) fn reuse_layer_plan(&self, wanted: &WantedLayerPlan<'_>) -> Option<LayerPlan> {
         let held = self.layer_plan.as_ref()?;
-        if Weak::ptr_eq(list, &held.display_list) {
-            return wanted.matches(&held.plan.inputs).then(|| held.plan.clone());
+        if Arc::ptr_eq(&wanted.list, held.inputs.list()) {
+            return wanted.matches(&held.inputs).then(|| held.clone());
         }
 
         // A new list can contain exactly the same chunks. Give it its own stack identity even in that case.
         let inputs = wanted.earlier.as_ref().map(|_| wanted.inputs())?;
-        held.plan.inputs.plan_alike_as(&inputs).then(|| LayerPlan {
+        held.inputs.plan_alike_as(&inputs).then(|| LayerPlan {
             inputs: Arc::new(inputs),
-            stack: Arc::new((*held.plan.stack).clone()),
-            ..held.plan.clone()
+            stack: Arc::new((*held.stack).clone()),
+            ..held.clone()
         })
     }
 
-    pub(crate) fn hold_layer_plan(&mut self, display_list: Weak<DisplayList>, plan: LayerPlan) {
-        self.layer_plan = Some(HeldLayerPlan { plan, display_list });
+    pub(crate) fn hold_layer_plan(&mut self, plan: LayerPlan) {
+        self.layer_plan = Some(plan);
     }
 
     pub(crate) fn make_layer_plan(wanted: WantedLayerPlan<'_>) -> LayerPlan {
@@ -361,6 +498,21 @@ impl ContextScene {
         assert!(self.display_list.is_some());
         assert!(self.visual_context_tree.is_some());
         self.visual_context_tree.as_ref().unwrap()
+    }
+
+    pub fn resolve_sticky_offsets(&self, snapshot: &mut ScrollStateSnapshot) {
+        let tree = self.current_visual_context_tree();
+        let nodes = self
+            .sticky_nodes
+            .get_or_init(|| tree.sticky_nodes_in_dependency_order().collect());
+        for &node in nodes {
+            let offset = tree.sticky_offset(node, snapshot.device_offsets());
+            snapshot.set_device_offset_for_index(node, offset);
+        }
+    }
+
+    pub fn count_of_transforms_in_motion(&self) -> usize {
+        self.transforms_in_motion.len()
     }
 
     pub fn visual_context_tree_for_compositing(&mut self) -> &Arc<VisualContextTree> {
@@ -402,6 +554,15 @@ impl ContextScene {
                 viewport_to_frame,
             ),
             raster_scale,
+        }
+    }
+
+    /// Document crops use layout viewport device pixels, regardless of how the user has pinched or panned.
+    pub fn raster_of_document(&mut self, translation: AffineTransform) -> RasterOfFrame {
+        RasterOfFrame {
+            visual_context_tree: self.sampled_tree_at_raster_scale(1),
+            raster_to_frame: (!translation.is_identity()).then_some(translation),
+            raster_scale: 1,
         }
     }
 
@@ -458,20 +619,38 @@ impl ContextScene {
                 }
             }
         };
-        let Some(samples) = &self.samples_of_visual_animations else {
+        let values_of_samples = self
+            .samples_of_visual_animations
+            .as_ref()
+            .map(|samples| &samples.values);
+        let some_transform_is_in_motion = !tree.transforms_in_motion().is_empty();
+        let published = self
+            .visual_context_tree
+            .as_ref()
+            .filter(|_| some_transform_is_in_motion);
+        if values_of_samples.is_none() && published.is_none() {
             return tree;
-        };
+        }
         let copy_without_samples = tree.copy.number();
+        let copy_of_transforms_in_motion = published.map(|published| published.copy.number());
         if let Some(sampled) = &self.sampled_raster_tree
             && sampled.copy_without_samples == copy_without_samples
-            && Rc::ptr_eq(&sampled.values_of_samples, &samples.values)
+            && sampled.copy_of_transforms_in_motion == copy_of_transforms_in_motion
+            && sampled.values_of_samples.as_ref().map(Rc::as_ptr) == values_of_samples.map(Rc::as_ptr)
         {
             return sampled.tree.clone();
         }
-        let sampled = Arc::new(tree.with_samples_of_visual_animations(&samples.values));
+        let sampled = Arc::new(match (published, values_of_samples) {
+            (Some(published), samples) => {
+                tree.with_transforms_in_motion_of_and_samples(published, samples.map(|samples| &**samples))
+            }
+            (None, Some(samples)) => tree.with_samples_of_visual_animations(samples),
+            (None, None) => unreachable!("a frame of the tree as it is needs no copy"),
+        });
         self.sampled_raster_tree = Some(SampledRasterTree {
             copy_without_samples,
-            values_of_samples: samples.values.clone(),
+            copy_of_transforms_in_motion,
+            values_of_samples: values_of_samples.cloned(),
             tree: sampled.clone(),
         });
         sampled
@@ -550,10 +729,10 @@ impl ContextScene {
         let Some(held) = &self.layer_plan else {
             return true;
         };
-        let Some((list, wanted)) = self.wanted_layer_plan(viewport_rect, scroll_state_snapshot.device_offsets()) else {
+        let Some(wanted) = self.wanted_layer_plan(viewport_rect, scroll_state_snapshot.device_offsets()) else {
             return true;
         };
-        if !Weak::ptr_eq(&held.display_list, &list) || !wanted.matches(&held.plan.inputs) {
+        if !wanted.matches(&held.inputs) {
             return true;
         }
         let Some(part_of_viewport_frames_show) = self.part_of_layout_viewport_frames_show(viewport_rect) else {
@@ -563,8 +742,8 @@ impl ContextScene {
             .samples_of_visual_animations
             .as_ref()
             .map_or(now.nanoseconds(), |samples| samples.time_ns);
-        let animations = held.plan.inputs.tree().visual_animations();
-        let stack = &held.plan.stack;
+        let animations = held.inputs.tree().visual_animations();
+        let stack = &held.stack;
         stack.running_animations_can_show_within(
             |animation_index| {
                 animations
@@ -578,7 +757,7 @@ impl ContextScene {
 
     /// The part of the layout viewport, in its device pixels, that frames within `viewport_rect` show through the
     /// visual viewport.
-    fn part_of_layout_viewport_frames_show(&self, viewport_rect: IntRect) -> Option<IntRect> {
+    pub fn part_of_layout_viewport_frames_show(&self, viewport_rect: IntRect) -> Option<IntRect> {
         let raster_scale = self.raster_scale_of_frames();
         let shown_in_raster = match raster_to_frame_through_visual_viewport(
             &self.visual_viewport_transform(),
@@ -623,9 +802,9 @@ mod tests {
     use libcompositing_rust::visual_context::scroll_state::NO_SCROLL_STATE_SLOT;
     use libcompositing_rust::visual_context::{
         ClipNodeIndex, CompositorScrollNodeRecord, CompositorScrollTable, EffectNodeData, EffectsData, ScrollData,
-        SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
+        SpatialData, StickyData, TransformData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree,
     };
-    use libgfx_rust::{Color, CompositingAndBlendingOperator};
+    use libgfx_rust::{Color, CompositingAndBlendingOperator, translation_matrix};
     use std::sync::Arc;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
@@ -656,6 +835,44 @@ mod tests {
             MonotonicTime::default(),
         );
         scene
+    }
+
+    #[test]
+    fn sticky_offsets_follow_scrolls_and_a_replacement_tree() {
+        let mut tree = VisualContextTree::create_identity();
+        let scroller = tree.append_spatial(
+            SpatialData::Scroll(ScrollData {
+                state_slot: NO_SCROLL_STATE_SLOT,
+                owner_paintable: NodeSlotId::INVALID,
+            }),
+            VISUAL_VIEWPORT_NODE_INDEX,
+        );
+        let original = Arc::new(tree.clone());
+        let list = DisplayListStorage::recorded(&DisplayListBuilder::new().finish());
+        let mut scene = scene_installing(list, original);
+        let mut snapshot = ScrollStateSnapshot::default();
+        snapshot.set_device_offset_for_index(scroller, FloatPoint { x: 0.0, y: -50.0 });
+        scene.resolve_sticky_offsets(&mut snapshot);
+
+        // The list remains valid, but the new tree has a sticky box where the previous tree had none.
+        let sticky = tree.append_spatial(
+            SpatialData::Sticky(StickyData {
+                position_relative_to_scroller: FloatPoint { x: 0.0, y: 20.0 },
+                containing_block_region: FloatRect::new(0.0, 0.0, 100.0, 500.0),
+                inset_top: Some(0.0),
+                ..StickyData::unconstrained(scroller, None, NO_SCROLL_STATE_SLOT, NodeSlotId::INVALID)
+            }),
+            scroller,
+        );
+        assert!(
+            scene.replace_visual_context_tree(PreparedVisualContextTree::new(Arc::new(tree)), MonotonicTime::default())
+        );
+        scene.resolve_sticky_offsets(&mut snapshot);
+        assert_eq!(snapshot.device_offset_for_index(sticky).y, 30.0);
+
+        snapshot.set_device_offset_for_index(scroller, FloatPoint { x: 0.0, y: -10.0 });
+        scene.resolve_sticky_offsets(&mut snapshot);
+        assert_eq!(snapshot.device_offset_for_index(sticky).y, 0.0);
     }
 
     const VIEWPORT_SIZE: IntSize = IntSize {
@@ -763,13 +980,13 @@ mod tests {
         }
         tree.set_visual_animations(animations);
         let tree = Arc::new(tree);
-        let list = DisplayListStorage::recorded(&builder.finish(), tree.clone());
+        let list = DisplayListStorage::recorded(&builder.finish());
         let mut scene = scene_installing(list, tree);
         if takes_plan {
-            let (list, wanted) = scene.wanted_layer_plan(VIEWPORT, &[]).unwrap();
+            let wanted = scene.wanted_layer_plan(VIEWPORT, &[]).unwrap();
             let plan = ContextScene::make_layer_plan(wanted);
             assert_eq!(plan.stack.why_list_is_one_layer, None);
-            scene.hold_layer_plan(list, plan);
+            scene.hold_layer_plan(plan);
         }
         scene
     }
@@ -859,6 +1076,73 @@ mod tests {
         assert!(advance_to(&mut scene, past_end_ns).some_animation_is_active);
         // The animation below the viewport runs on, and needs no frame.
         assert!(!needs_frame(&scene, 0.0, VIEWPORT_SIZE, past_end_ns));
+    }
+
+    #[test]
+    fn a_plan_holds_and_frames_follow_while_a_transform_in_motion_stays_within_its_bounds() {
+        let mut tree = VisualContextTree::create_identity();
+        let moving = tree.append_spatial(
+            SpatialData::Transform(TransformData {
+                bounds: BOX_ON_SCREEN.to_float(),
+                ..Default::default()
+            }),
+            VISUAL_VIEWPORT_NODE_INDEX,
+        );
+        let mut builder = DisplayListBuilder::new();
+        builder.append(&fill_of(VIEWPORT), &[], ContextRef::default());
+        builder.append(
+            &fill_of(BOX_ON_SCREEN),
+            &[],
+            ContextRef {
+                spatial: moving,
+                ..ContextRef::default()
+            },
+        );
+        let tree_moved_by = |x: f32| {
+            let mut moved = tree.clone();
+            let SpatialData::Transform(transform) = &mut moved.spatial_nodes[moving.0 as usize].data else {
+                unreachable!();
+            };
+            transform.matrix = translation_matrix(x, 0.0, 0.0);
+            PreparedVisualContextTree::new(Arc::new(moved))
+        };
+        let x_in_frame = |scene: &mut ContextScene| {
+            let tree = scene.raster_of_frame(AffineTransform::identity()).visual_context_tree;
+            tree.local_transform(moving, &[]).matrix.elements[0][3]
+        };
+        let layers_planned_anew = |scene: &mut ContextScene| {
+            let wanted = scene.wanted_layer_plan(VIEWPORT, &[]).unwrap();
+            if scene.reuse_layer_plan(&wanted).is_some() {
+                return None;
+            }
+            let plan = ContextScene::make_layer_plan(wanted);
+            let layer_count = plan.stack.layers().len();
+            scene.hold_layer_plan(plan);
+            Some(layer_count)
+        };
+        let now = MonotonicTime::default();
+        let tree_at_start = Arc::new(tree.clone());
+        let list = DisplayListStorage::recorded(&builder.finish());
+        let mut scene = scene_installing(list, tree_at_start);
+        assert_eq!(layers_planned_anew(&mut scene), Some(1));
+        assert!(scene.replace_visual_context_tree(tree_moved_by(10.0), now));
+        assert_eq!(layers_planned_anew(&mut scene), Some(1));
+
+        scene.set_nodes_in_motion(&[moving]);
+        assert_eq!(layers_planned_anew(&mut scene), Some(2));
+        for x in [20.0, 30.0, 40.0] {
+            assert!(scene.replace_visual_context_tree(tree_moved_by(x), now));
+            assert_eq!(layers_planned_anew(&mut scene), None);
+            assert_eq!(x_in_frame(&mut scene), x);
+        }
+        let past_bounds = 500.0;
+        assert!(scene.replace_visual_context_tree(tree_moved_by(past_bounds), now));
+        assert_eq!(layers_planned_anew(&mut scene), Some(2));
+        assert_eq!(x_in_frame(&mut scene), past_bounds);
+
+        scene.set_nodes_in_motion(&[]);
+        assert_eq!(layers_planned_anew(&mut scene), Some(1));
+        assert_eq!(x_in_frame(&mut scene), past_bounds);
     }
 
     #[test]

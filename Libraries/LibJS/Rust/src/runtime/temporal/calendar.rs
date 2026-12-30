@@ -14,6 +14,7 @@ use ak::Utf16String;
 use crate::interpreter::vm::Vm;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -88,6 +89,36 @@ const CALENDAR_FIELDS: [CalendarField; 14] = [
     CalendarField::Month,
     CalendarField::MonthCode,
     CalendarField::Day,
+    CalendarField::Hour,
+    CalendarField::Minute,
+    CalendarField::Second,
+    CalendarField::Millisecond,
+    CalendarField::Microsecond,
+    CalendarField::Nanosecond,
+    CalendarField::Offset,
+    CalendarField::TimeZone,
+];
+
+/// The fields that name a date.
+pub(crate) const DATE_FIELDS: [CalendarField; 4] = [
+    CalendarField::Year,
+    CalendarField::Month,
+    CalendarField::MonthCode,
+    CalendarField::Day,
+];
+
+/// The fields that name a wall-clock time.
+pub(crate) const TIME_FIELDS: [CalendarField; 6] = [
+    CalendarField::Hour,
+    CalendarField::Minute,
+    CalendarField::Second,
+    CalendarField::Millisecond,
+    CalendarField::Microsecond,
+    CalendarField::Nanosecond,
+];
+
+/// The fields that name a time in a time zone.
+pub(crate) const TIME_AND_ZONE_FIELDS: [CalendarField; 8] = [
     CalendarField::Hour,
     CalendarField::Minute,
     CalendarField::Second,
@@ -241,8 +272,8 @@ struct CalendarFieldData {
 }
 
 // https://tc39.es/proposal-temporal/#table-temporal-calendar-fields-record-fields
-fn calendar_field_data(vm: &Vm, field: CalendarField) -> CalendarFieldData {
-    let names = &vm.names;
+fn calendar_field_data(field: CalendarField) -> CalendarFieldData {
+    let names = &NAMES;
     let (property, conversion) = match field {
         CalendarField::Era => (&names.era, CalendarFieldConversion::ToString),
         CalendarField::EraYear => (&names.eraYear, CalendarFieldConversion::ToIntegerWithTruncation),
@@ -266,13 +297,13 @@ fn calendar_field_data(vm: &Vm, field: CalendarField) -> CalendarFieldData {
     }
 }
 
-fn sorted_calendar_fields(vm: &Vm, fields: &[CalendarField]) -> Vec<CalendarFieldData> {
-    let mut result: Vec<CalendarFieldData> = fields.iter().map(|&field| calendar_field_data(vm, field)).collect();
+fn sorted_calendar_fields(fields: &[CalendarField]) -> Vec<CalendarFieldData> {
+    let mut result: Vec<CalendarFieldData> = fields.iter().map(|&field| calendar_field_data(field)).collect();
 
     result.sort_by(|lhs, rhs| {
         let lhs = Utf16View::of_fly_string(lhs.property.as_string());
         let rhs = Utf16View::of_fly_string(rhs.property.as_string());
-        lhs.code_units().cmp(rhs.code_units())
+        lhs.as_ak_view().cmp(&rhs.as_ak_view())
     });
 
     result
@@ -627,7 +658,7 @@ pub fn prepare_calendar_fields(
 
     // 8. Let sortedPropertyNames be a List whose elements are the values in the Property Key column of Table 19
     //    corresponding to the elements of fieldNames, sorted according to lexicographic code unit order.
-    let sorted_property_names = sorted_calendar_fields(vm, &field_names);
+    let sorted_property_names = sorted_calendar_fields(&field_names);
 
     // 9. For each property name property of sortedPropertyNames, do
     for CalendarFieldData {
@@ -1210,7 +1241,7 @@ pub fn get_temporal_calendar_identifier_with_iso_default(vm: &Vm, item: &Object)
     }
 
     // 2. Let calendarLike be ? Get(item, "calendar").
-    let calendar_like = item.get(vm, &vm.names.calendar)?;
+    let calendar_like = item.get(vm, &NAMES.calendar)?;
 
     // 3. If calendarLike is undefined, return "iso8601".
     if calendar_like.is_undefined() {

@@ -6,19 +6,16 @@
 
 //! %Temporal.PlainDateTime%.
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::{ascii_view, to_integer_with_truncation};
 use crate::runtime::temporal::calendar::{ISO8601_CALENDAR, canonicalize_calendar};
@@ -30,83 +27,32 @@ use crate::runtime::temporal::plain_time::{create_time_record, is_valid_time};
 use crate::utf16::Utf16View;
 
 // 5.1 The Temporal.PlainDateTime Constructor, https://tc39.es/proposal-temporal/#sec-temporal-plaindatetime-constructor
-#[repr(C)]
-#[derive(Trace)]
-pub struct PlainDateTimeConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    PlainDateTimeConstructor,
-    initialize: PlainDateTimeConstructor::initialize,
-    call: PlainDateTimeConstructor::call,
-    construct: PlainDateTimeConstructor::construct
-);
+define_constructor!(PlainDateTimeConstructor, PlainDateTime, requires_new: "Temporal.PlainDateTime");
 
 impl PlainDateTimeConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainDateTimeConstructor> {
-        realm.create_object(vm, |_| PlainDateTimeConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.PlainDateTime.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 5.2.1 Temporal.PlainDateTime.prototype, https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().temporal_plain_date_time_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().temporal_plain_date_time_prototype(vm));
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.from,
-            raw_native!(PlainDateTimeConstructor::from),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.compare,
-            raw_native!(PlainDateTimeConstructor::compare),
-            2,
-            attr,
-            None,
+            &[
+                (&names.from, raw_native!(PlainDateTimeConstructor::from), 1),
+                (&names.compare, raw_native!(PlainDateTimeConstructor::compare), 2),
+            ],
         );
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(3),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 5.1.1 Temporal.PlainDateTime ( isoYear, isoMonth, isoDay [ , hour [ , minute [ , second [ , millisecond [ , microsecond [ , nanosecond [ , calendar ] ] ] ] ] ] ] ), https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Temporal.PlainDateTime"],
-        )
+        object.define_function_length(vm, 3);
     }
 
     // 5.1.1 Temporal.PlainDateTime ( isoYear, isoMonth, isoDay [ , hour [ , minute [ , second [ , millisecond [ , microsecond [ , nanosecond [ , calendar ] ] ] ] ] ] ] ), https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let calendar_value = vm.argument(9);
 
         let mut index = 0;

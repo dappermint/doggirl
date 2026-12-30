@@ -59,9 +59,8 @@ fn offsets() -> RuntimeOffsets {
         execution_context_variable_environment: 96,
         execution_context_frame_id: 104,
         execution_context_yield_continuation: 112,
-        execution_context_yield_is_await: 116,
-        execution_context_yield_value_is_iterator_result: 117,
-        execution_context_caller_is_construct: 118,
+        execution_context_suspend_kind: 118,
+        execution_context_caller_is_construct: 116,
         execution_context_this_value: 120,
         execution_context_caller_frame: (8 * FRAME_CALLER_WORD) as u32,
         execution_context_passed_argument_count: 136,
@@ -72,51 +71,36 @@ fn offsets() -> RuntimeOffsets {
         execution_context_returns_to_native_caller: 156,
         execution_context_runs_jit_code: 157,
         execution_context_caller_is_derived_construct: 158,
+        execution_context_returns_promise_to_caller: 159,
         execution_context_new_target: 160,
         ecmascript_function_environment: 0,
         ecmascript_function_private_environment: 8,
         object_class_bits: 40,
         ecmascript_function_flag_has_rare_data: 8,
-        vm_execution_generation: 8 * VM_EXECUTION_GENERATION_WORD as u32,
         realm_array_iterator_next_watchpoint_set: 0,
         realm_array_iterator_method_watchpoint_set: 8,
     }
 }
 
 /// Words of the fake VM.
-const VM_EXECUTION_GENERATION_WORD: usize = 6;
 const VM_CURRENT_REALM_WORD: usize = 7;
 const VM_WORDS: usize = 9;
 #[cfg(target_arch = "x86_64")]
 /// The word of the fake VM with its native function table.
 const VM_NATIVE_FUNCTION_TABLE_WORD: usize = 8;
 
-/// A fake heap block for code that pops local free lists: a link in a free
-/// cell only leads within the block of the cell (see
-/// `ObjectAllocationInfo`), so free cells must be in a block.
+/// Storage for a cell allocated by the generated code.
 #[cfg(target_arch = "x86_64")]
-#[repr(C, align(16384))]
-struct FakeBlock([u64; 2048]);
+struct FakeBlock(Vec<u64>);
 
 #[cfg(target_arch = "x86_64")]
 impl FakeBlock {
-    const LINK_MASK: u32 = 16384 - 1;
-    /// Where its one free cell is, in words.
-    const CELL: usize = 8;
-
-    /// A block with a free cell of `words` words, `filler` beyond the link.
-    fn new(words: usize, filler: u64) -> Box<Self> {
-        let mut block = Box::new(Self([0; 2048]));
-        block.0[Self::CELL + 1..Self::CELL + words].fill(filler);
-        block
+    fn new(words: usize, filler: u64) -> Self {
+        Self(vec![filler; words])
     }
 
     fn cell(&self) -> &[u64] {
-        &self.0[Self::CELL..]
-    }
-
-    fn address(&self) -> u64 {
-        self.0.as_ptr() as u64
+        &self.0
     }
 }
 
@@ -151,8 +135,6 @@ struct TestState {
     generic_calls: u32,
     /// How often `libjs_jit_create_arguments` ran.
     arguments_created: u32,
-    /// The receiver, site cache and property name passed to `libjs_jit_remember_vm_cache_get`.
-    vm_cache_lesson: Option<(u64, u64, u64)>,
     /// What direct calls did.
     direct: direct_calls::DirectCallState,
 }
@@ -209,16 +191,6 @@ fn int(value: u64) -> i32 {
 #[cfg(target_arch = "x86_64")]
 fn is_int32(bits: u64) -> bool {
     (bits >> 48) as u16 == value::INT32_TAG
-}
-
-#[cfg(target_arch = "x86_64")]
-fn add(dst: Operand, lhs: Operand, rhs: Operand) -> Instruction<'static> {
-    Instruction::Add {
-        arith_feedback: 0,
-        dst,
-        lhs,
-        rhs,
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -423,37 +395,22 @@ extern "C" fn create_arguments(vm: *mut u64, _frame: *mut u64, mapped: u32) -> u
     fake_arguments_object(mapped != 0)
 }
 
-/// A fake `libjs_jit_call_forwarding_arguments` that "calls" its function, an
-/// int32, by adding the frame's passed arguments to it.
-#[jit_abi]
-extern "C" fn call_forwarding_arguments(vm: *mut u64, frame: *mut u64, pc: u32) -> i64 {
-    let Instruction::Call { dst, this_value, .. } = decoded(vm, pc) else {
-        panic!("not a Call");
-    };
-    let layout = test_state(vm).borrow().layouts[0];
-    let slot = |index: u32| FRAME_HEADER_WORDS + index as usize;
-    // SAFETY: The frame is the fake frame of the running test.
-    unsafe {
-        let passed = *frame.cast::<u8>().add(136).cast::<u32>();
-        let mut result = int(*frame.add(slot(this_value.raw())));
-        for index in 0..passed {
-            result = result.wrapping_add(int(*frame.add(slot(layout.arguments_base() + index))));
-        }
-        *frame.add(slot(dst.raw())) = value::int32(result);
-    }
-    continuation_after(vm, pc)
-}
-
 /// A fake `asm_helper_to_boolean`, for values that are no strings, symbols
 /// or bigints: doubles by their value, and other values truthy unless they
-/// are undefined or null.
+/// are undefined, null or empty.
 #[jit_abi]
 extern "C" fn to_boolean(value: u64) -> u64 {
     const NAN_BASE_TAG: u64 = 0x7FF8;
     if (value >> 48) & NAN_BASE_TAG != NAN_BASE_TAG {
         return u64::from(value << 1 != 0);
     }
-    u64::from(value != value::UNDEFINED && value != value::NULL && value != NAN_BASE_TAG << 48)
+    u64::from(![value::UNDEFINED, value::NULL, value::EMPTY, value::CANONICAL_NAN].contains(&value))
+}
+
+/// Fake strings are ordered by their addresses.
+#[jit_abi]
+extern "C" fn string_order(lhs: u64, rhs: u64) -> i32 {
+    lhs.cmp(&rhs) as i32
 }
 
 /// A fake `asm_helper_strictly_equals`, for values that are equal only if their bits are.
@@ -677,8 +634,8 @@ fn runtime() -> RuntimeInfo {
         jit_exit: jit_exit as *const () as u64,
         to_boolean: to_boolean as *const () as u64,
         strictly_equals: strictly_equals as *const () as u64,
+        string_order: string_order as *const () as u64,
         create_arguments: create_arguments as *const () as u64,
-        call_forwarding_arguments: call_forwarding_arguments as *const () as u64,
         finish_direct_call: direct_calls::finish_direct_call as *const () as u64,
         heap_region_offset_mask: (1 << 48) - 1,
         primitive_storage_cage_base: PRIMITIVE_STORAGE_CAGE_BASE,
@@ -692,6 +649,10 @@ fn runtime() -> RuntimeInfo {
         },
         // NB: The functions of the tests run in the realm of the compiled code.
         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
+        // NB: Nothing reads or fires the set, so any cell will do.
+        default_array_prototype_chain_watchpoint_set: Some(CellId::from_address(
+            crate::builder::tests::inlining::REALM,
+        )),
         ..RuntimeInfo::default()
     }
 }
@@ -1000,8 +961,7 @@ impl Machine {
         let code = crate::asm::executable_code::ExecutableCode::new(&compiled.code);
         // NB: Native code enters JIT code through the entry trampoline.
         let trampoline = crate::asm::executable_code::ExecutableCode::new(
-            &generate_entry_trampoline::<crate::asm::MacroAssembler>(snapshot.runtime.heap_region_base)
-                .expect("the trampoline assembles"),
+            &generate_entry_trampoline::<crate::asm::MacroAssembler>().expect("the trampoline assembles"),
         );
         type Trampoline = extern "sysv64" fn(*mut u64, *mut u64, u64) -> JitResult;
         // SAFETY: The trampoline implements `Trampoline`, and compiled code
@@ -1098,7 +1058,7 @@ fn back_edge_pc(program: &Program) -> u32 {
     crate::bytecode::decode_all(&program.bytes, crate::test_zone())
         .unwrap()
         .iter()
-        .find(|decoded| crate::builder::is_loop_back_edge(decoded.instruction.opcode()))
+        .find(|decoded| decoded.instruction.opcode().is_loop_back_edge())
         .expect("the program has a loop")
         .pc
 }
@@ -1136,9 +1096,9 @@ fn returned(value: u64) -> JitResult {
 mod execution {
     use super::*;
 
-    /// A generic instruction whose fake slow path adds.
-    fn add(dst: Operand, lhs: Operand, rhs: Operand) -> Instruction<'static> {
-        Instruction::Exp {
+    // NB: The fake slow paths of Exp and ExpRhsInt32 add.
+    fn exp_rhs_int32(dst: Operand, lhs: Operand, rhs: i32) -> Instruction<'static> {
+        Instruction::ExpRhsInt32 {
             arith_feedback: 0,
             dst,
             lhs,
@@ -1146,16 +1106,29 @@ mod execution {
         }
     }
 
+    /// The operands that the interpreter can still read when it resumes at `pc`.
+    fn live_operands(program: &Program, layout: &FrameLayout, pc: u32) -> Vec<Operand> {
+        let instructions = program.instructions();
+        let work = crate::test_work();
+        let cfg = crate::bytecode::cfg::Cfg::new(instructions, &[], layout, &work).unwrap();
+        let liveness = crate::bytecode::liveness::Liveness::compute(instructions, &cfg, layout, false, &work);
+        let index = instructions
+            .iter()
+            .position(|instruction| instruction.pc == pc)
+            .unwrap();
+        let mut live = ak::ZoneBitSet::new_in(0, &work);
+        liveness.live_in(index, &mut live);
+        live.iter().map(|slot| layout.operand_for_tracked_index(slot)).collect()
+    }
+
     #[test]
     fn enter_initializes_the_frame_and_slow_paths_get_values() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(5), src: c(1) },
-                add(r(6), r(5), a(0)),
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(5), src: c(1) },
+            exp(r(6), r(5), a(0)),
+            Instruction::Return { value: r(6) },
+        ]);
         let (result, machine) = run(&program, &[value::int32(5)]);
         assert_eq!(result, returned(value::int32(15)));
         // The slow path got the Mov's value as its operand, so the frame
@@ -1184,13 +1157,8 @@ mod execution {
                     true_target: label(4),
                     false_target: label(7),
                 },
-                add(l(0), l(0), r(5)),
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp(l(0), l(0), r(5)),
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::Jump { target: label(3) },
                 Instruction::Return { value: l(0) },
             ]
@@ -1216,13 +1184,8 @@ mod execution {
                     true_target: label(4),
                     false_target: label(7),
                 },
-                add(l(0), l(0), r(5)),
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp(l(0), l(0), r(5)),
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::JumpLoop { target: label(3) },
                 Instruction::Return { value: l(0) },
             ]
@@ -1233,13 +1196,8 @@ mod execution {
                 Instruction::Enter,
                 Instruction::Mov { dst: l(0), src: c(0) },
                 Instruction::Mov { dst: r(5), src: c(0) },
-                add(l(0), l(0), r(5)),
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp(l(0), l(0), r(5)),
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::JumpLessThanLoop {
                     arith_feedback: 0,
                     lhs: r(5),
@@ -1258,13 +1216,8 @@ mod execution {
                 Instruction::Mov { dst: l(0), src: c(0) },
                 Instruction::Mov { dst: r(5), src: c(0) },
                 Instruction::Jump { target: label(6) },
-                add(l(0), l(0), r(5)),
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp(l(0), l(0), r(5)),
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::JumpLessThanLoop {
                     arith_feedback: 0,
                     lhs: r(5),
@@ -1317,13 +1270,8 @@ mod execution {
                 Instruction::Mov { dst: l(0), src: c(0) },
                 Instruction::Mov { dst: r(5), src: c(0) },
                 Instruction::Jump { target: label(7) },
-                add(l(0), l(0), r(5)),
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp(l(0), l(0), r(5)),
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::JumpLessThanLoop {
                     arith_feedback: 0,
                     lhs: r(5),
@@ -1368,12 +1316,7 @@ mod execution {
                 Instruction::Mov { dst: r(5), src: c(0) },
                 Instruction::Jump { target: label(6) },
                 Instruction::GetLexicalEnvironment { dst: r(6) },
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::JumpLessThanLoop {
                     arith_feedback: 0,
                     lhs: r(5),
@@ -1408,13 +1351,8 @@ mod execution {
                     target: label(10),
                 },
                 Instruction::Mov { dst: r(5), src: c(0) },
-                add(l(0), l(0), r(5)),
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: r(5),
-                    rhs: 1,
-                },
+                exp(l(0), l(0), r(5)),
+                exp_rhs_int32(r(5), r(5), 1),
                 Instruction::JumpLessThanLoop {
                     arith_feedback: 0,
                     lhs: r(5),
@@ -1423,12 +1361,7 @@ mod execution {
                     false_target: label(9),
                 },
                 Instruction::Mov { dst: l(1), src: c(0) },
-                Instruction::ExpRhsInt32 {
-                    arith_feedback: 0,
-                    dst: r(6),
-                    lhs: r(6),
-                    rhs: 1,
-                },
+                exp_rhs_int32(r(6), r(6), 1),
                 Instruction::JumpLessThanLoop {
                     arith_feedback: 0,
                     lhs: r(6),
@@ -1543,32 +1476,30 @@ mod execution {
 
     #[test]
     fn return_turns_empty_into_undefined_but_end_does_not() {
-        let program = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: r(5) }]);
         assert_eq!(run(&program, &[0]).0, returned(value::UNDEFINED));
-        let program = assemble(|_| vec![Instruction::End { value: a(0) }]);
+        let program = assemble_without_labels(vec![Instruction::End { value: a(0) }]);
         assert_eq!(run(&program, &[value::EMPTY]).0, returned(value::EMPTY));
     }
 
     #[test]
     fn calls_and_values_live_across_them() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(6), src: a(0) },
-                Instruction::Call {
-                    call_feedback: 0,
-                    dst: r(7),
-                    callee: c(1),
-                    this_value: c(0),
-                    argument_count: 2,
-                    arguments: crate::test_zone().alloc_slice_copy(&[r(6), c(1)]),
-                },
-                // r6 still holds the argument, which lived across the call.
-                Instruction::IsCallable { dst: l(1), value: r(6) },
-                add(l(0), r(7), r(6)),
-                Instruction::Return { value: l(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(6), src: a(0) },
+            Instruction::Call {
+                call_feedback: 0,
+                dst: r(7),
+                callee: c(1),
+                this_value: c(0),
+                argument_count: 2,
+                arguments: crate::test_zone().alloc_slice_copy(&[r(6), c(1)]),
+            },
+            // r6 still holds the argument, which lived across the call.
+            Instruction::IsCallable { dst: l(1), value: r(6) },
+            exp(l(0), r(7), r(6)),
+            Instruction::Return { value: l(0) },
+        ]);
         let (result, _) = run(&program, &[value::int32(7)]);
         // callee 10 + arguments 7 + 10, plus 7.
         assert_eq!(result, returned(value::int32(34)));
@@ -1576,19 +1507,17 @@ mod execution {
 
     #[test]
     fn record_conventions() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::ToLength { dst: r(5), value: a(0) },
-                Instruction::ConcatString { dst: r(5), src: c(1) },
-                Instruction::NewArray {
-                    dst: r(6),
-                    element_count: 3,
-                    elements: crate::test_zone().alloc_slice_copy(&[r(5), c(1), a(0)]),
-                },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::ToLength { dst: r(5), value: a(0) },
+            Instruction::ConcatString { dst: r(5), src: c(1) },
+            Instruction::NewArray {
+                dst: r(6),
+                element_count: 3,
+                elements: crate::test_zone().alloc_slice_copy(&[r(5), c(1), a(0)]),
+            },
+            Instruction::Return { value: r(6) },
+        ]);
         // NB: ToLength's fast path passes int32 values that are not negative
         //     through, so a negative one takes the slow path.
         let (result, machine) = run(&program, &[value::int32(-4)]);
@@ -1600,14 +1529,12 @@ mod execution {
 
     #[test]
     fn slow_paths_that_do_not_continue_return_to_the_interpreter() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                add(r(5), a(0), a(0)),
-                add(r(6), r(5), r(5)),
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            exp(r(5), a(0), a(0)),
+            exp(r(6), r(5), r(5)),
+            Instruction::Return { value: r(6) },
+        ]);
         let add_pc = program.offsets[2];
         let run_failing = |control: i64| {
             run_with(&program, test_layout(), &[value::int32(1)], &[], |machine| {
@@ -1632,15 +1559,13 @@ mod execution {
     fn slow_paths_that_do_not_continue_write_their_frame_state() {
         // l0 is no operand of the first Exp, so compiled code keeps it out
         // of the frame unless the slow path leaves.
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: l(0), src: a(0) },
-                add(r(5), a(0), a(0)),
-                add(r(6), r(5), l(0)),
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: l(0), src: a(0) },
+            exp(r(5), a(0), a(0)),
+            exp(r(6), r(5), l(0)),
+            Instruction::Return { value: r(6) },
+        ]);
         let add_pc = program.offsets[2];
         let run_failing = |control: Option<i64>| {
             run_with(&program, test_layout(), &[value::int32(7)], &[], |machine| {
@@ -1665,16 +1590,14 @@ mod execution {
 
     #[test]
     fn instructions_that_never_ran_exit_with_their_frame_state() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(5), src: c(1) },
-                Instruction::Mov { dst: r(6), src: a(0) },
-                Instruction::Mov { dst: l(0), src: r(6) },
-                add(r(7), r(5), r(6)),
-                Instruction::Return { value: l(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(5), src: c(1) },
+            Instruction::Mov { dst: r(6), src: a(0) },
+            Instruction::Mov { dst: l(0), src: r(6) },
+            exp(r(7), r(5), r(6)),
+            Instruction::Return { value: l(0) },
+        ]);
         let (result, machine) = run_with(&program, test_layout(), &[value::int32(42)], &[4], |_| {});
         assert_eq!(result.status, RESUME);
         assert_eq!(machine.state.borrow().exits_taken, [0]);
@@ -1687,17 +1610,15 @@ mod execution {
     #[test]
     fn exit_values_survive_in_spill_slots_across_calls() {
         // r6 lives across a call in a spill slot, then the next instruction exits.
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                add(r(6), a(0), c(1)),
-                Instruction::ConcatString { dst: r(5), src: c(1) },
-                Instruction::Mov { dst: l(0), src: r(6) },
-                Instruction::Mov { dst: l(1), src: r(5) },
-                add(r(7), l(0), l(1)),
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            exp(r(6), a(0), c(1)),
+            Instruction::ConcatString { dst: r(5), src: c(1) },
+            Instruction::Mov { dst: l(0), src: r(6) },
+            Instruction::Mov { dst: l(1), src: r(5) },
+            exp(r(7), l(0), l(1)),
+            Instruction::Return { value: r(7) },
+        ]);
         let (result, machine) = run_with(&program, test_layout(), &[value::int32(5)], &[5], |_| {});
         assert_eq!(result.status, RESUME);
         assert_eq!(machine.slot(l(0)), value::int32(15));
@@ -1708,17 +1629,15 @@ mod execution {
     #[test]
     fn exit_values_survive_in_frame_slots_that_nothing_writes_across_calls() {
         // r6 holds the argument across a call, and its frame slot holds it for the exit after the call.
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(6), src: a(0) },
-                Instruction::ConcatString { dst: r(5), src: c(1) },
-                Instruction::Mov { dst: l(0), src: r(6) },
-                Instruction::Mov { dst: l(1), src: r(5) },
-                add(r(7), l(0), l(1)),
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(6), src: a(0) },
+            Instruction::ConcatString { dst: r(5), src: c(1) },
+            Instruction::Mov { dst: l(0), src: r(6) },
+            Instruction::Mov { dst: l(1), src: r(5) },
+            exp(r(7), l(0), l(1)),
+            Instruction::Return { value: r(7) },
+        ]);
         let (_, compiled) = compile_program(&program, test_layout(), &[5]);
         assert!(compiled.artifact().sites().any(|site| {
             site.frame(0)
@@ -1742,17 +1661,15 @@ mod execution {
         let function_object = fake_heap::cell(&[0, u64::from(FUNCTION_FLAG)]);
         let plain_object = fake_heap::cell(&[0, 0]);
         let object_tag = u64::from(value::OBJECT_TAG) << 48;
-        let program = assemble(|_| {
-            vec![
-                Instruction::GetLexicalEnvironment { dst: r(5) },
-                Instruction::LeavePrivateEnvironment,
-                Instruction::IsCallable { dst: r(6), value: a(0) },
-                Instruction::SetLexicalEnvironment { environment: c(0) },
-                Instruction::IsCallable { dst: r(7), value: r(5) },
-                Instruction::SetLexicalEnvironment { environment: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::GetLexicalEnvironment { dst: r(5) },
+            Instruction::LeavePrivateEnvironment,
+            Instruction::IsCallable { dst: r(6), value: a(0) },
+            Instruction::SetLexicalEnvironment { environment: c(0) },
+            Instruction::IsCallable { dst: r(7), value: r(5) },
+            Instruction::SetLexicalEnvironment { environment: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         for (argument, expected) in [
             (function_object.as_ptr() as u64 | object_tag, value::TRUE),
             (plain_object.as_ptr() as u64 | object_tag, value::FALSE),
@@ -1930,7 +1847,6 @@ mod execution {
                     }
                 }
                 Instruction::Mov { dst, src } => slots[dst.raw() as usize] = read(&slots, src),
-                Instruction::MovSrcUndefined { dst } => slots[dst.raw() as usize] = value::UNDEFINED,
                 Instruction::Add { dst, lhs, rhs, .. } => {
                     slots[dst.raw() as usize] = reference_add(read(&slots, lhs), read(&slots, rhs));
                 }
@@ -2082,24 +1998,12 @@ mod execution {
                     assert_eq!(result.status, RESUME, "seed {seed}");
                     assert_eq!(machine.program_counter(), pc, "seed {seed}");
                     // Every slot the interpreter can still read must be right.
-                    let instructions = crate::bytecode::decode_all(&program.bytes, crate::test_zone()).unwrap();
-                    let work = crate::test_work();
-                    let cfg = crate::bytecode::cfg::Cfg::new(&instructions, &[], &layout, &work).unwrap();
-                    let liveness =
-                        crate::bytecode::liveness::Liveness::compute(&instructions, &cfg, &layout, false, &work);
-                    let index = instructions
-                        .iter()
-                        .position(|instruction| instruction.pc == pc)
-                        .unwrap();
-                    let mut live = ak::ZoneBitSet::new_in(0, &work);
-                    liveness.live_in(index, &mut live);
-                    for slot in live.iter() {
-                        let operand = layout.operand_for_tracked_index(slot);
+                    for operand in live_operands(&program, &layout, pc) {
+                        let slot = operand.raw() as usize;
                         assert_eq!(
                             machine.slot(operand),
-                            slots[operand.raw() as usize],
-                            "seed {seed}: slot {} at pc {pc}",
-                            operand.raw()
+                            slots[slot],
+                            "seed {seed}: slot {slot} at pc {pc}"
                         );
                     }
                 }
@@ -2255,19 +2159,8 @@ mod execution {
                         },
                     ) => {
                         assert_eq!(resumed_pc, *pc, "seed {seed}: resumed exit");
-                        let instructions = crate::bytecode::decode_all(&program.bytes, crate::test_zone()).unwrap();
-                        let work = crate::test_work();
-                        let cfg = crate::bytecode::cfg::Cfg::new(&instructions, &[], &layout, &work).unwrap();
-                        let liveness =
-                            crate::bytecode::liveness::Liveness::compute(&instructions, &cfg, &layout, false, &work);
-                        let index = instructions
-                            .iter()
-                            .position(|instruction| instruction.pc == *pc)
-                            .unwrap();
-                        let mut live = ak::ZoneBitSet::new_in(0, &work);
-                        liveness.live_in(index, &mut live);
-                        for slot in live.iter() {
-                            let slot = layout.operand_for_tracked_index(slot).raw() as usize;
+                        for operand in live_operands(&program, &layout, *pc) {
+                            let slot = operand.raw() as usize;
                             assert_eq!(resumed_slots[slot], slots[slot], "seed {seed}: slot {slot} at pc {pc}");
                         }
                     }
@@ -2287,24 +2180,12 @@ mod execution {
                     exits += 1;
                     assert_eq!(result.status, RESUME, "seed {seed}");
                     assert_eq!(machine.program_counter(), pc, "seed {seed}");
-                    let instructions = crate::bytecode::decode_all(&program.bytes, crate::test_zone()).unwrap();
-                    let work = crate::test_work();
-                    let cfg = crate::bytecode::cfg::Cfg::new(&instructions, &[], &layout, &work).unwrap();
-                    let liveness =
-                        crate::bytecode::liveness::Liveness::compute(&instructions, &cfg, &layout, false, &work);
-                    let index = instructions
-                        .iter()
-                        .position(|instruction| instruction.pc == pc)
-                        .unwrap();
-                    let mut live = ak::ZoneBitSet::new_in(0, &work);
-                    liveness.live_in(index, &mut live);
-                    for slot in live.iter() {
-                        let operand = layout.operand_for_tracked_index(slot);
+                    for operand in live_operands(&program, &layout, pc) {
+                        let slot = operand.raw() as usize;
                         assert_eq!(
                             machine.slot(operand),
-                            slots[operand.raw() as usize],
-                            "seed {seed}: slot {} at pc {pc}",
-                            operand.raw()
+                            slots[slot],
+                            "seed {seed}: slot {slot} at pc {pc}"
                         );
                     }
                 }
@@ -2326,7 +2207,7 @@ mod execution {
 
     #[test]
     fn stack_overflow_at_entry_resumes_in_the_interpreter() {
-        let program = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let program = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let (result, machine) = run_with(&program, test_layout(), &[value::int32(1)], &[], |machine| {
             machine.vm[1] = u64::MAX - 1;
             // NB: The code has to make the frame the running one before it resumes in the interpreter.
@@ -2397,7 +2278,7 @@ fn jumps_skip_blocks_that_only_jump_on() {
 fn prologues_check_the_stack_limit_before_they_move_the_stack_pointer() {
     // NB: A frame larger than the headroom below the native stack limit could otherwise skip past the guard page at
     //     the end of the stack, and the prologue would write past it.
-    let program = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+    let program = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
     let x86_64 =
@@ -2496,8 +2377,7 @@ fn aarch64_code_disassembles() {
         .iter()
         .position(|line| line.starts_with("b."))
         .expect("a stack limit check");
-    assert!(lines[check + 1].starts_with("sub sp, sp, #"), "{text}");
-    assert!(lines[check + 2].starts_with("stp x29, x30, [sp"), "{text}");
+    assert!(lines[check + 1].starts_with("stp x29, x30, [sp"), "{text}");
     assert!(text.contains("blr"), "{text}");
     assert!(text.contains("ret"), "{text}");
     // NB: The slow paths of JumpLessThan and NewArray leave through sites.
@@ -2566,12 +2446,7 @@ fn slow_paths_share_initialization_of_large_frames() {
             },
         ];
         for index in 0..64 {
-            instructions.push(Instruction::Add {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: r(5),
-                rhs: Operand::from_raw(layout.constants_base() + index),
-            });
+            instructions.push(add(r(5), r(5), Operand::from_raw(layout.constants_base() + index)));
         }
         instructions.push(Instruction::Return { value: r(5) });
         instructions
@@ -2607,12 +2482,36 @@ fn slow_paths_share_initialization_of_large_frames() {
 }
 
 #[test]
+fn slow_paths_save_live_registers_inputs_and_exit_values() {
+    fn check<M: PortableMacroAssembler>() {
+        let clobbered: Vec<_> = slow_path_calls::slow_path_saved_registers::<M>().iter().collect();
+        let allocation = crate::regalloc::NodeAllocation {
+            live_gprs: crate::asm::GprSet::of(&[clobbered[0]]),
+            live_fprs: crate::asm::FprSet::EMPTY,
+            moves_before: &[],
+            inputs: &[Location::Register(clobbered[1].0), Location::Register(clobbered[1].0)],
+            temps: &[],
+            output: Some(Location::Register(clobbered[1].0)),
+            spill_slot: None,
+            exit_values: &[(0, Location::Register(clobbered[2].0))],
+        };
+        assert_eq!(
+            &*slow_path_calls::slow_path_saved_registers_of::<M>(allocation),
+            &clobbered[..3]
+        );
+    }
+    check::<crate::asm::x86_64::MacroAssembler>();
+    check::<crate::asm::aarch64::MacroAssembler>();
+}
+
+#[test]
 fn slow_paths_save_no_more_registers_than_the_saves_area_holds() {
     fn check<M: PortableMacroAssembler>() {
         let words = slow_path_calls::slow_path_saved_registers::<M>().len();
         for register in target_registers::<M>().0.allocatable_gprs.iter() {
             let allocation = crate::regalloc::NodeAllocation {
                 live_gprs: crate::asm::GprSet::EMPTY,
+                live_fprs: crate::asm::FprSet::EMPTY,
                 moves_before: &[],
                 inputs: &[Location::Register(register)],
                 temps: &[],
@@ -2631,25 +2530,23 @@ fn slow_paths_save_no_more_registers_than_the_saves_area_holds() {
 }
 
 #[test]
-fn x86_64_shifts_find_their_amount_in_cl() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::BitwiseXorRhsInt32 {
-                arith_feedback: 1,
-                dst: r(4),
-                lhs: a(0),
-                rhs: 5,
-            },
-            Instruction::LeftShift {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: r(4),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+fn x86_64_shifts_need_no_scratch_registers() {
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::BitwiseXorRhsInt32 {
+            arith_feedback: 1,
+            dst: r(4),
+            lhs: a(0),
+            rhs: 5,
+        },
+        Instruction::LeftShift {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: r(4),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32; 2]);
@@ -2657,14 +2554,17 @@ fn x86_64_shifts_find_their_amount_in_cl() {
         compile_for::<crate::asm::x86_64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
             .unwrap();
     let text = crate::asm::disassembler::x86_64(&compiled.code[..compiled.data_offset as usize]).join("\n");
-    // NB: The macro assembler shifts amounts in other registers in a scratch register, saving RCX in another.
-    assert!(text.contains(", cl"), "{text}");
+    if crate::asm::x86_64::CpuFeatures::host().bmi2 {
+        assert!(text.contains("shlx "), "{text}");
+    } else {
+        assert!(text.contains(", cl"), "{text}");
+    }
     assert!(!text.contains("r11d, cl") && !text.contains("mov r10, rcx"), "{text}");
 }
 
 #[test]
 fn dumps_ir_and_code_on_request() {
-    let program = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+    let program = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
     snapshot.options.dump_ir = true;
@@ -2680,17 +2580,15 @@ fn dumps_ir_and_code_on_request() {
 
 #[test]
 fn missing_slow_paths_fail_compilation_cleanly() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mod {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: a(0),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mod {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: a(0),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
     let failure = compile_for::<crate::asm::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
@@ -2793,15 +2691,13 @@ mod property_access {
 
     #[test]
     fn monomorphic_gets_hit_and_exit_on_misses() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(6), src: c(1) },
-                get_by_id(r(5), a(0), 0),
-                add(r(7), r(5), r(6)),
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(6), src: c(1) },
+            get_by_id(r(5), a(0), 0),
+            add(r(7), r(5), r(6)),
+            Instruction::Return { value: r(7) },
+        ]);
         // The entry records generation 0, but the shape is not a dictionary,
         // so its generation word is never checked.
         let shape = Cell::new([5, 0, 0]);
@@ -2834,7 +2730,7 @@ mod property_access {
 
     #[test]
     fn polymorphic_gets_dispatch_on_the_shape() {
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
         let shapes = [Cell::new([0; 3]), Cell::new([0; 3]), Cell::new([0; 3])];
         let caches = || {
             vec![cache(vec![
@@ -2860,7 +2756,7 @@ mod property_access {
 
     #[test]
     fn prototype_chain_gets_and_dictionary_shapes() {
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
         let receiver_shape = Cell::new([7, 0, 0]);
         let holder_shape = Cell::new([0; 3]);
         let holder = Object::new(&holder_shape, &[0, value::int32(42)]);
@@ -2970,21 +2866,19 @@ mod property_access {
 
             /// Runs `a0.push(10)`, and returns its result and the exits taken.
             fn push(&self, array: &FakeObject) -> (JitResult, Vec<ExitKind>) {
-                let program = assemble(|_| {
-                    vec![
-                        Instruction::Enter,
-                        get_by_id(r(6), a(0), 0),
-                        Instruction::Call {
-                            call_feedback: 0,
-                            dst: r(5),
-                            callee: r(6),
-                            this_value: a(0),
-                            argument_count: 1,
-                            arguments: crate::test_zone().alloc_slice_copy(&[c(1)]),
-                        },
-                        Instruction::Return { value: r(5) },
-                    ]
-                });
+                let program = assemble_without_labels(vec![
+                    Instruction::Enter,
+                    get_by_id(r(6), a(0), 0),
+                    Instruction::Call {
+                        call_feedback: 0,
+                        dst: r(5),
+                        callee: r(6),
+                        this_value: a(0),
+                        argument_count: 1,
+                        arguments: crate::test_zone().alloc_slice_copy(&[c(1)]),
+                    },
+                    Instruction::Return { value: r(5) },
+                ]);
                 let mut entry = own(GetPropertyInPrototypeChain, self.array_shape.address(), 0);
                 entry.prototype = Some(CellId::from_address(self.array_prototype.address()));
                 entry.prototype_chain_validity = Some(self.validity.id());
@@ -2997,6 +2891,7 @@ mod property_access {
                     runtime.array_push = grow as *const () as u64;
                     runtime.array_prototype = CellId::from_address(self.array_prototype.address());
                     runtime.object_prototype = CellId::from_address(self.object_prototype.address());
+                    runtime.default_array_prototype_chain_watchpoint_set = Some(self.validity.id());
                     runtime.layout = RuntimeLayout {
                         object_indexed_elements: 24,
                         object_indexed_storage_kind: 32,
@@ -3076,37 +2971,29 @@ mod property_access {
             ] {
                 assert_eq!(exits(&world, change), [ExitKind::SlowPath]);
             }
-            // Indexed properties on the prototype chain.
-            world.array_prototype.0[4] = PACKED | 1 << 32;
-            assert_eq!(exits(&world, &|_| {}), [ExitKind::SlowPath]);
-            world.array_prototype.0[4] = PACKED;
-            world.object_prototype.0[1] |= u64::from(MAY_INTERFERE);
-            assert_eq!(exits(&world, &|_| {}), [ExitKind::SlowPath]);
         }
     }
 
     #[test]
     fn stores_forward_to_loads_and_calls_force_shape_checks_again() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                put_by_id(a(0), c(1), 0),
-                get_by_id(r(5), a(0), 1),
-                get_by_id(r(6), a(0), 1),
-                Instruction::Call {
-                    call_feedback: 0,
-                    dst: l(1),
-                    callee: c(0),
-                    this_value: c(0),
-                    argument_count: 0,
-                    arguments: &[],
-                },
-                get_by_id(r(7), a(0), 1),
-                add(l(0), r(5), r(7)),
-                add(l(0), l(0), r(6)),
-                Instruction::Return { value: l(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            put_by_id(a(0), c(1), 0),
+            get_by_id(r(5), a(0), 1),
+            get_by_id(r(6), a(0), 1),
+            Instruction::Call {
+                call_feedback: 0,
+                dst: l(1),
+                callee: c(0),
+                this_value: c(0),
+                argument_count: 0,
+                arguments: &[],
+            },
+            get_by_id(r(7), a(0), 1),
+            add(l(0), r(5), r(7)),
+            add(l(0), l(0), r(6)),
+            Instruction::Return { value: l(0) },
+        ]);
         let shape = Cell::new([0; 3]);
         let other_shape = Cell::new([0; 3]);
         let caches = || {
@@ -3139,7 +3026,7 @@ mod property_access {
 
     #[test]
     fn stores_exit_on_accessors_and_unknown_shapes() {
-        let program = assemble(|_| vec![put_by_id(a(0), c(1), 0), Instruction::End { value: a(0) }]);
+        let program = assemble_without_labels(vec![put_by_id(a(0), c(1), 0), Instruction::End { value: a(0) }]);
         let shape = Cell::new([0; 3]);
         let caches = || vec![cache(vec![own(ChangeOwnProperty, shape.address(), 0)])];
         let object = Object::new(&shape, &[accessor()]);
@@ -3147,6 +3034,73 @@ mod property_access {
         assert_eq!(result.status, RESUME);
         assert_eq!(exit_kinds_taken(&machine, &compiled), [ExitKind::BadShape]);
         assert_eq!(object.storage[0], accessor(), "nothing was stored");
+    }
+}
+
+/// How many tables the code of a switch over an int32 with `cases` jumps through, which `disassemble` shows as
+/// `table_jump`.
+fn table_jumps_of_switch<M: PortableMacroAssembler>(
+    cases: &[i32],
+    disassemble: fn(&[u8]) -> Vec<String>,
+    table_jump: &str,
+) -> usize {
+    let program = assemble(|label| {
+        let mut instructions = vec![
+            Instruction::Enter,
+            Instruction::ToInt32 {
+                arith_feedback: 0,
+                dst: r(5),
+                value: a(0),
+            },
+        ];
+        // NB: Each test is followed by its clause, which the test after it skips.
+        for (index, case) in cases.iter().enumerate() {
+            let next = 2 + 2 * (index + 1);
+            instructions.push(Instruction::JumpStrictlyEqualsRhsInt32 {
+                arith_feedback: 0,
+                lhs: r(5),
+                rhs: *case,
+                true_target: label(next - 1),
+                false_target: label(next),
+            });
+            instructions.push(Instruction::Return { value: c(0) });
+        }
+        instructions.push(Instruction::Return { value: r(5) });
+        instructions
+    });
+    let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
+    snapshot.runtime = runtime();
+    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::INT32]);
+    let compiled = compile_for::<M>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new()).unwrap();
+    disassemble(&compiled.code[..compiled.data_offset as usize])
+        .iter()
+        .filter(|instruction| instruction.starts_with(table_jump))
+        .count()
+}
+
+#[test]
+fn switches_over_cases_that_are_close_to_each_other_jump_through_tables() {
+    let clusters: Vec<i32> = (0..3)
+        .flat_map(|cluster| (0..6).map(move |case| 1000 * cluster + case))
+        .collect();
+    for (cases, tables) in [
+        (vec![1, 2, 3, 4], 0),
+        (vec![1, 2, 3, 4, 5], 1),
+        (vec![0, 5, 10, 15, 20], 1),
+        (vec![0, 100, 200, 300, 400, 500], 0),
+        (clusters, 3),
+    ] {
+        let aarch64 = table_jumps_of_switch::<crate::asm::aarch64::MacroAssembler>(
+            &cases,
+            crate::asm::disassembler::aarch64,
+            "br x16",
+        );
+        let x86_64 = table_jumps_of_switch::<crate::asm::x86_64::MacroAssembler>(
+            &cases,
+            crate::asm::disassembler::x86_64,
+            "jmp r",
+        );
+        assert_eq!((aarch64, x86_64), (tables, tables), "{cases:?}");
     }
 }
 
@@ -3162,27 +3116,31 @@ fn aarch64_property_access_disassembles() {
     use crate::snapshot::PropertyCacheEntryType::GetOwnProperty;
     use crate::snapshot::PropertyCacheEntryType::GetPropertyInPrototypeChain;
 
-    let program = assemble(|_| {
-        vec![
-            get_by_id(r(5), a(0), 0),
-            get_by_id(r(6), r(5), 1),
-            put_by_id(r(6), r(5), 2),
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        get_by_id(r(5), a(0), 0),
+        get_by_id(r(6), r(5), 1),
+        put_by_id(r(6), r(5), 2),
+        Instruction::Return { value: r(6) },
+    ]);
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
-    let mut prototype_entry = own(GetPropertyInPrototypeChain, 0x1_2345_6780, 3);
-    prototype_entry.prototype = Some(CellId::from_address(0x2_0000_1000));
-    prototype_entry.prototype_chain_validity = Some(CellId::from_address(0x2_0000_2000));
+    const BASE: u64 = 1 << 39;
+    snapshot.runtime.heap_region_base = BASE;
+    snapshot.runtime.heap_region_offset_mask = (1 << 35) - 1;
+    let mut prototype_entry = own(GetPropertyInPrototypeChain, BASE + 0x1_2345_6780, 3);
+    prototype_entry.prototype = Some(CellId::from_address(BASE + 0x2_0000_1000));
+    prototype_entry.prototype_chain_validity = Some(CellId::from_address(BASE + 0x2_0000_2000));
     prototype_entry.shape_dictionary_generation = 9;
     prototype_entry.shape_is_dictionary = true;
     snapshot.executables[0].property_caches = add_caches(
         &mut snapshot,
         &[
-            cache(vec![own(GetOwnProperty, 0x1000, 1), own(GetOwnProperty, 0x2000, 4)]),
+            cache(vec![
+                own(GetOwnProperty, BASE + 0x1000, 1),
+                own(GetOwnProperty, BASE + 0x2000, 4),
+            ]),
             cache(vec![prototype_entry]),
-            cache(vec![own(ChangeOwnProperty, 0x3000, 2)]),
+            cache(vec![own(ChangeOwnProperty, BASE + 0x3000, 2)]),
         ],
     );
     let compiled =
@@ -3190,6 +3148,11 @@ fn aarch64_property_access_disassembles() {
             .unwrap();
     let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
     assert!(text.contains("ldrb"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("orr ") && line.contains("#0x8000000000")),
+        "{text}"
+    );
     // Object check, shape switch and two loads; object, shape, chain and
     // holder load checks; object, shape and store checks.
     assert_eq!(compiled.artifact().site_count(), 11, "{text}");
@@ -3221,37 +3184,23 @@ mod inlining {
 
     /// `return callee(10) + r6` with the callee in a0.
     fn caller() -> Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(6), src: c(1) },
-                call(r(5), a(0), c(0), vec![c(1)]),
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(7),
-                    lhs: r(5),
-                    rhs: r(6),
-                },
-                Instruction::Return { value: r(7) },
-            ]
-        })
+        assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(6), src: c(1) },
+            call(r(5), a(0), c(0), vec![c(1)]),
+            add(r(7), r(5), r(6)),
+            Instruction::Return { value: r(7) },
+        ])
     }
 
     /// `function twice(v) { let x = v + v; return x; }`
     fn twice() -> Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: l(0), src: a(0) },
-                Instruction::Exp {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: l(0),
-                    rhs: l(0),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        })
+        assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: l(0), src: a(0) },
+            exp(r(5), l(0), l(0)),
+            Instruction::Return { value: r(5) },
+        ])
     }
 
     /// Runs `caller` with `callee` inlined, passing `callee_value(function)`
@@ -3311,25 +3260,13 @@ mod inlining {
     #[test]
     fn slow_paths_in_inlined_callees_write_their_frames_only_if_they_leave() {
         // l1 is no operand of the Exp, which reads a0.
-        let callee = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: l(1), src: a(0) },
-                Instruction::Exp {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: a(0),
-                    rhs: a(0),
-                },
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(6),
-                    lhs: r(5),
-                    rhs: l(1),
-                },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let callee = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: l(1), src: a(0) },
+            exp(r(5), a(0), a(0)),
+            add(r(6), r(5), l(1)),
+            Instruction::Return { value: r(6) },
+        ]);
         let exp_pc = callee.offsets[2];
         let slot = |machine: &Machine, operand: Operand| {
             machine.interpreter_stack[FRAME_HEADER_WORDS + operand.raw() as usize]
@@ -3363,27 +3300,10 @@ mod inlining {
         assert_eq!(machine.slot(r(6)), machine.slot(c(1)));
     }
 
-    /// `function plus(v) { return v + other; }`, with `other` from `src`.
-    fn plus(src: Instruction<'static>) -> Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                src.clone(),
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: a(0),
-                    rhs: r(6),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        })
-    }
-
     #[test]
     fn slow_paths_of_arithmetic_in_inlined_callees_run_in_published_frames() {
+        let callee = assemble_returning_r5(add(r(5), a(0), c(0)));
         // 10 + 5 in the callee, then 10 more in the caller, without pushing a frame.
-        let callee = plus(Instruction::Mov { dst: r(6), src: c(0) });
         let (result, machine, compiled) = run_inlined(
             &caller(),
             &callee,
@@ -3402,8 +3322,11 @@ mod inlining {
         // which compiled code publishes, and continues after popping it: 10
         // + undefined (as an int32, 0) in the callee, then 10 more in the
         // caller.
-        let callee = plus(Instruction::MovSrcUndefined { dst: r(6) });
-        let (result, machine, compiled) = run_inlined(&caller(), &callee, |function| function, |_| {}, |_| {});
+        let set_undefined = |snapshot: &mut Snapshot| {
+            let constants = snapshot.executables[1].constants;
+            snapshot[constants][0] = value::UNDEFINED;
+        };
+        let (result, machine, compiled) = run_inlined(&caller(), &callee, |function| function, set_undefined, |_| {});
         assert_eq!(result, returned(value::int32(int(value::UNDEFINED).wrapping_add(20))));
         assert!(machine.state.borrow().exits_taken.is_empty());
         assert_eq!(machine.vm[0], machine.frame.as_ptr() as u64);
@@ -3413,12 +3336,12 @@ mod inlining {
 
         // A slow path that does not continue leaves the interpreter in the
         // callee's frame.
-        let add_pc = callee.offsets[2];
+        let add_pc = callee.offsets[1];
         let (result, machine, _) = run_inlined(
             &caller(),
             &callee,
             |function| function,
-            |_| {},
+            set_undefined,
             |machine| machine.state.borrow_mut().fail = Some((add_pc, (CONTINUATION_BIT | 0x40) as i64)),
         );
         assert_eq!(result.status, RESUME);
@@ -3513,37 +3436,35 @@ mod virtual_arguments {
     /// `arguments.length + arguments[a2] + arguments.length`, with an
     /// unmapped arguments object.
     fn program() -> Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::CreateArguments {
-                    dst: Some(l(0)),
-                    kind: libjs_abi::ArgumentsKind::Unmapped as u8,
-                },
-                Instruction::GetLength {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: l(0),
-                    cache: 0,
-                },
-                Instruction::GetByValue {
-                    keyed_feedback: 0,
-                    dst: r(6),
-                    base: l(0),
-                    property: argument(2),
-                    cache: 0,
-                },
-                add(r(7), r(5), r(6)),
-                Instruction::GetLength {
-                    keyed_feedback: 0,
-                    dst: r(6),
-                    base: l(0),
-                    cache: 0,
-                },
-                add(r(7), r(7), r(6)),
-                Instruction::Return { value: r(7) },
-            ]
-        })
+        assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::CreateArguments {
+                dst: Some(l(0)),
+                kind: libjs_abi::ArgumentsKind::Unmapped as u8,
+            },
+            Instruction::GetLength {
+                keyed_feedback: 0,
+                dst: r(5),
+                base: l(0),
+                cache: 0,
+            },
+            Instruction::GetByValue {
+                keyed_feedback: 0,
+                dst: r(6),
+                base: l(0),
+                property: argument(2),
+                cache: 0,
+            },
+            add(r(7), r(5), r(6)),
+            Instruction::GetLength {
+                keyed_feedback: 0,
+                dst: r(6),
+                base: l(0),
+                cache: 0,
+            },
+            add(r(7), r(7), r(6)),
+            Instruction::Return { value: r(7) },
+        ])
     }
 
     /// Runs `program()` with two passed arguments and `index` as the third.
@@ -3788,13 +3709,7 @@ mod direct_calls {
 
     /// `return callee.call(a2, a1, 10)` with the callee in a0.
     fn caller() -> Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                call(r(5), argument(0), argument(2), vec![argument(1), c(1)]),
-                Instruction::Return { value: r(5) },
-            ]
-        })
+        assemble_returning_r5(call(r(5), argument(0), argument(2), vec![argument(1), c(1)]))
     }
 
     fn compile_caller(target: DirectCallTarget) -> (Snapshot, CompiledCode) {
@@ -3803,28 +3718,27 @@ mod direct_calls {
 
     fn compile_direct_call(program: &Program, target: DirectCallTarget) -> (Snapshot, CompiledCode) {
         compile_program_with(program, caller_layout(), &[], |snapshot| {
-            snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+            let feedback = CallFeedbackSnapshot {
                 target: Some(target.function.function),
-                direct_call: Some(target),
+                direct_call: snapshot.add(&[target]),
                 ..CallFeedbackSnapshot::default()
-            }]);
+            };
+            snapshot.executables[0].feedback.call = snapshot.add(&[feedback]);
         })
     }
 
     #[test]
     fn direct_call_fallbacks_keep_the_callers_live_values() {
         let callee = Callee::new();
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov {
-                    dst: l(0),
-                    src: argument(1),
-                },
-                call(r(5), argument(0), argument(2), vec![argument(1), c(1)]),
-                Instruction::Return { value: l(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov {
+                dst: l(0),
+                src: argument(1),
+            },
+            call(r(5), argument(0), argument(2), vec![argument(1), c(1)]),
+            Instruction::Return { value: l(0) },
+        ]);
         let (_, compiled) = compile_direct_call(&program, callee.target(true, false));
         assert!(compiled.artifact().sites().any(|site| {
             site.kind() == SiteKind::Leave && site.frame(0).values().any(|(slot, _)| slot == l(0).raw())
@@ -3915,7 +3829,7 @@ mod direct_calls {
             assert_eq!(word(8), FUNCTION_WORDS[0], "lexical environment");
             assert_eq!(word(104), 0, "no frame id yet");
             assert_eq!(half(0), 0, "program counter");
-            assert_eq!((byte(118), byte(24)), (0, 0), "not a construct call, not initialized");
+            assert_eq!((byte(116), byte(24)), (0, 0), "not a construct call, not initialized");
             assert_eq!(word(120), value::EMPTY, "no this value");
             assert_eq!(word(32), callee.executable.as_ptr() as u64);
             assert_eq!(word(8 * FRAME_CALLER_WORD), machine.frame.as_ptr() as u64);
@@ -3935,7 +3849,6 @@ mod direct_calls {
             assert_ne!(machine.slot(r(5)), value::int32(99));
             assert_eq!(machine.vm[0], machine.frame.as_ptr() as u64);
             assert_eq!(machine.vm[3], callee.interpreter_stack.as_ptr() as u64);
-            assert_eq!(machine.vm[VM_EXECUTION_GENERATION_WORD], 1);
             assert_eq!(machine.program_counter(), program.offsets[1]);
             assert!(state.direct.finishes.is_empty());
             assert_eq!(state.generic_calls, 0);
@@ -4012,20 +3925,31 @@ mod direct_calls {
             assert_eq!(machine.vm[3], callee.interpreter_stack.as_ptr() as u64);
         }
 
+        /// Where a test's local free cell is, if it has one.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FreeCell {
+            InList,
+            InRun,
+            None,
+        }
+
         #[test]
         fn direct_calls_allocate_the_function_environments_of_their_callees() {
-            // Local bump run of one cell (14 words: 12 template words + two binding values).
-            let run = |free_cell: bool| {
+            // A fake heap (allocated bytes and threshold), and the
+            // local free cells with room for 12 words and two binding values.
+            let run = |threshold: u64, free_cell: FreeCell| {
                 let mut callee = Callee::new();
-                let mut block = FakeBlock::new(14, 0x5a5a_5a5a_5a5a_5a5a);
+                let mut heap = vec![100u64, threshold];
+                let block = FakeBlock::new(14, 0x5a5a_5a5a_5a5a_5a5a);
                 let address = block.cell().as_ptr() as u64;
-                // NB: [cursor, end, cell_size] of the local bump run.
-                let mut local_run = if free_cell {
-                    vec![address, address + 14 * 8, 14 * 8]
-                } else {
-                    vec![0, 0, 14 * 8]
+                let addresses = [address];
+                let start = addresses.as_ptr() as u64;
+                let mut free_list = match free_cell {
+                    FreeCell::InList => vec![start, start + 8, 8],
+                    FreeCell::InRun => vec![address, address + 14 * 8, 14 * 8],
+                    FreeCell::None => vec![0, 0, 14 * 8],
                 };
-                let allocator = local_run.as_mut_ptr() as u64;
+                let allocator = free_list.as_mut_ptr() as u64;
                 let template = |snapshot: &mut Snapshot| crate::snapshot::EnvironmentTemplateSnapshot {
                     allocator,
                     cell_size: 14 * 8,
@@ -4047,17 +3971,21 @@ mod direct_calls {
                     ..callee.target(true, true)
                 };
                 let (snapshot, compiled) = compile_program_with(&caller(), caller_layout(), &[], |snapshot| {
-                    snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+                    let feedback = CallFeedbackSnapshot {
                         target: Some(target.function.function),
-                        direct_call: Some(target),
+                        direct_call: snapshot.add(&[target]),
                         ..CallFeedbackSnapshot::default()
-                    }]);
+                    };
+                    snapshot.executables[0].feedback.call = snapshot.add(&[feedback]);
                     let template = template(snapshot);
                     snapshot.executables[0].environment_templates = snapshot.add(&[template]);
                     let allocation = &mut snapshot.runtime.object_allocation;
+                    allocation.heap = heap.as_mut_ptr() as u64;
+                    allocation.heap_allocated_bytes_offset = 0;
+                    allocation.heap_threshold_offset = 8;
                     allocation.local_cursor_offset = 0;
                     allocation.local_end_offset = 8;
-                    allocation.local_cell_size_offset = 16;
+                    allocation.local_stride_offset = 16;
                 });
                 assert!(
                     compiled
@@ -4078,29 +4006,52 @@ mod direct_calls {
                 let result = machine.run(&snapshot, &compiled);
                 let frames = machine.state.borrow().direct.callee_frames.clone();
                 let generic_calls = machine.state.borrow().generic_calls;
-                (result, frames, generic_calls, block, local_run, machine.vm[3] == stack)
+                (
+                    result,
+                    frames,
+                    generic_calls,
+                    heap,
+                    block,
+                    free_list,
+                    machine.vm[3] == stack,
+                )
             };
 
-            let (result, frames, generic_calls, block, local_run, popped) = run(true);
-            assert_eq!((result, generic_calls), (returned(value::int32(99)), 0));
-            let cell = block.cell();
-            let address = cell.as_ptr() as u64;
-            let mut expected = (0..12).map(|index| 0x1000 + index).collect::<Vec<u64>>();
-            expected[6] = address + 96;
-            expected[9] = value::TRUE;
-            assert_eq!(cell[..12], expected[..]);
-            assert_eq!(&cell[12..14], &[value::EMPTY, value::UNDEFINED]);
-            assert_eq!(local_run[..2], [address + 112, address + 112], "the advanced cursor");
-            // The callee's lexical and variable environments, and its `this`.
-            let frame = &frames[0];
-            assert_eq!((frame[1], frame[12], frame[15]), (address, address, value::TRUE));
-            assert!(popped);
+            for free_cell in [FreeCell::InList, FreeCell::InRun] {
+                let (result, frames, generic_calls, heap, block, free_list, popped) = run(10_000, free_cell);
+                assert_eq!((result, generic_calls), (returned(value::int32(99)), 0));
+                let cell = block.cell();
+                let address = cell.as_ptr() as u64;
+                let mut expected = (0..12).map(|index| 0x1000 + index).collect::<Vec<u64>>();
+                expected[6] = address + 96;
+                expected[9] = value::TRUE;
+                assert_eq!(cell[..12], expected[..]);
+                assert_eq!(&cell[12..14], &[value::EMPTY, value::UNDEFINED]);
+                assert_eq!(heap, [100 + 112, 10_000]);
+                if free_cell == FreeCell::InList {
+                    assert_eq!(free_list[0], free_list[1], "the end of the batch");
+                    assert_eq!(free_list[2], 8);
+                } else {
+                    assert_eq!(free_list, [address + 112, address + 112, 112], "the advanced cursor");
+                }
+                // The callee's lexical and variable environments, and its `this`.
+                let frame = &frames[0];
+                assert_eq!((frame[1], frame[12], frame[15]), (address, address, value::TRUE));
+                assert!(popped);
+            }
 
-            // Without free cells in the bump run, the call takes the generic path and frees its frame.
-            let (result, frames, generic_calls, _, _, popped) = run(false);
-            assert_eq!(result.status, RETURNED);
-            assert_eq!((frames.len(), generic_calls), (0, 1));
-            assert!(popped);
+            // Without room before the next collection, or without free
+            // cells, the call takes the generic path and frees its frame.
+            for (threshold, free_cell) in [
+                (150, FreeCell::InList),
+                (150, FreeCell::InRun),
+                (10_000, FreeCell::None),
+            ] {
+                let (result, frames, generic_calls, heap, _, _, popped) = run(threshold, free_cell);
+                assert_eq!(result.status, RETURNED);
+                assert_eq!((frames.len(), generic_calls, heap[0]), (0, 1, 100));
+                assert!(popped);
+            }
         }
 
         #[test]
@@ -4215,7 +4166,7 @@ mod direct_calls {
                 shared_data_executable: 0,
                 shared_data_asm_call_metadata: 8,
                 metadata_can_inline_call: CAN_INLINE_CALL,
-                metadata_needs_environment_or_this_value_resolution: NEEDS_ENVIRONMENT,
+                metadata_function_environment_needed: NEEDS_ENVIRONMENT,
                 metadata_uses_this: USES_THIS,
                 metadata_strict: STRICT,
                 executable_registers_and_locals_and_constants_count: (8 * EXECUTABLE_ARGUMENTS_BASE_WORD) as u32,
@@ -4248,6 +4199,15 @@ mod direct_calls {
                     ..CallFeedbackSnapshot::default()
                 }]);
             });
+            run_dynamic_code(callee, arguments, &snapshot, &compiled)
+        }
+
+        fn run_dynamic_code(
+            callee: &mut DynamicCallee,
+            arguments: &[u64],
+            snapshot: &Snapshot,
+            compiled: &CompiledCode,
+        ) -> (JitResult, Machine) {
             let mut machine = Machine::new(caller_layout(), arguments);
             let stack = callee.callee.interpreter_stack.as_mut_ptr() as u64;
             machine.vm[3] = stack;
@@ -4257,7 +4217,7 @@ mod direct_calls {
                 std::ptr::from_ref::<RefCell<TestState>>(&machine.state) as u64;
             machine.state.borrow_mut().direct.callee_result = Some((value::int32(99), RETURNED));
             machine.state.borrow_mut().direct.finish_result = value::int32(6);
-            let result = machine.run(&snapshot, &compiled);
+            let result = machine.run(snapshot, compiled);
             (result, machine)
         }
 
@@ -4459,17 +4419,13 @@ mod direct_calls {
             let run = |case: Case| {
                 let flags = CAN_INLINE_CALL | NEEDS_ENVIRONMENT | USES_THIS | if case.strict { STRICT } else { 0 };
                 let mut callee = DynamicCallee::new(1, flags);
+                let mut heap = vec![100u64, 10_000];
                 let block = FakeBlock::new(8, 0x5a5a);
-                let cell_addr = block.cell().as_ptr() as u64;
-                // NB: [cursor, end, cell_size] of the local bump run.
-                let mut local_run = if case.free_cell {
-                    vec![cell_addr, cell_addr + 64, 64]
-                } else {
-                    vec![0, 0, 64]
-                };
-                // The bump allocators of size classes 0 to 3: the template's
-                // size class 6 masks to 2.
-                let free_lists = vec![0, 0, local_run.as_mut_ptr() as u64, 0];
+                let address = block.cell().as_ptr() as u64;
+                let mut free_list = vec![address, if case.free_cell { address + 64 } else { address }, 64];
+                // The free lists of size classes 0 to 3: the template's size
+                // class 6 masks to 2.
+                let free_lists = vec![0, 0, free_list.as_mut_ptr() as u64, 0];
                 let mut template = vec![
                     6,
                     64,
@@ -4508,9 +4464,12 @@ mod direct_calls {
                     layout.function_environment_function_object = 32;
                     layout.function_environment_this_value = 40;
                     let allocation = &mut snapshot.runtime.object_allocation;
+                    allocation.heap = heap.as_mut_ptr() as u64;
+                    allocation.heap_allocated_bytes_offset = 0;
+                    allocation.heap_threshold_offset = 8;
                     allocation.local_cursor_offset = 0;
                     allocation.local_end_offset = 8;
-                    allocation.local_cell_size_offset = 16;
+                    allocation.local_stride_offset = 16;
                     install_call_stub(&mut snapshot.runtime);
                     snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
                         target: Some(CellId::from_address(call_function_cell())),
@@ -4535,7 +4494,7 @@ mod direct_calls {
                 let state = machine.state.borrow();
                 let frame = state.direct.callee_frames[0].clone();
                 let from_runtime = !state.direct.prepared.is_empty();
-                (callee, frame, from_runtime, block)
+                (callee, frame, from_runtime, heap, block)
             };
 
             let inline = |strict, binds_this, this_value, inline| Case {
@@ -4553,7 +4512,7 @@ mod direct_calls {
             ] {
                 let binds_this = case.binds_this;
                 let in_cell = case.inline;
-                let (callee, frame, from_runtime, block) = run(case);
+                let (callee, frame, from_runtime, heap, block) = run(case);
                 assert!(!from_runtime);
                 let cell = block.cell();
                 let address = cell.as_ptr() as u64;
@@ -4571,11 +4530,12 @@ mod direct_calls {
                     "compressed function object"
                 );
                 assert_eq!(cell[5], if binds_this { value::int32(3) } else { 0 });
+                assert_eq!(heap, [164, 10_000]);
             }
 
             // Without the fields of a function environment, `this` only goes in
             // the frame, and the cell's words after the declarative ones stay.
-            let (_, frame, from_runtime, block) = run(Case {
+            let (_, frame, from_runtime, _, block) = run(Case {
                 function_fields: false,
                 ..inline(true, true, value::int32(3), true)
             });
@@ -4601,10 +4561,52 @@ mod direct_calls {
                     ..inline(true, true, value::int32(3), true)
                 },
             ] {
-                let (_, frame, from_runtime, _) = run(case);
+                let (_, frame, from_runtime, heap, _) = run(case);
                 assert!(from_runtime);
                 assert_eq!((frame[1], frame[120 / 8]), (0xe9e9_0000, value::int32(5)));
+                assert_eq!(heap[0], 100);
             }
+        }
+
+        #[test]
+        fn apply_copies_packed_arguments_within_capacity() {
+            let caller = assemble_returning_r5(call(r(5), argument(0), argument(2), vec![c(1), argument(1)]));
+            let mut callee = DynamicCallee::new(1, CAN_INLINE_CALL | STRICT | USES_THIS);
+            let apply = fake_heap::cell(&[0]).as_ptr() as u64;
+            let (snapshot, compiled) = compile_program_with(&caller, caller_layout(), &[], |snapshot| {
+                dynamic_runtime(&mut snapshot.runtime, &callee);
+                let layout = &mut snapshot.runtime.layout;
+                layout.object_indexed_elements = 16;
+                layout.object_indexed_storage_kind = 24;
+                layout.object_indexed_array_like_size = 28;
+                layout.indexed_elements_capacity = -8;
+                layout.indexed_storage_kind_packed = 1;
+                layout.object_flag_has_magical_length = 2;
+                snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+                    target: Some(CellId::from_address(apply)),
+                    target_intrinsic: Some(crate::snapshot::Intrinsic::FunctionPrototypeApply),
+                    ..CallFeedbackSnapshot::default()
+                }]);
+            });
+            let elements = [2, value::int32(11), value::int32(12)];
+            let array = fake_heap::cell(&[0, 2, elements[1..].as_ptr() as u64, 1 | (2 << 32)]);
+            let arguments = [
+                fake_heap::object_value(apply),
+                fake_heap::object_value(array.as_ptr() as u64),
+                callee.value(),
+            ];
+            let (result, machine) = run_dynamic_code(&mut callee, &arguments, &snapshot, &compiled);
+            assert_eq!(result, returned(value::int32(99)));
+            let state = machine.state.borrow();
+            let frame = &state.direct.callee_frames[0];
+            assert_eq!(frame[120 / 8], value::int32(10));
+            assert_eq!(frame[136 / 8] as u32, 2);
+            assert_eq!(frame[FRAME_HEADER_WORDS + 9..FRAME_HEADER_WORDS + 11], elements[1..]);
+
+            // A length beyond the buffer must take the generic path before copying.
+            array[3] = 1 | (3 << 32);
+            let (_, machine) = run_dynamic_code(&mut callee, &arguments, &snapshot, &compiled);
+            assert_eq!(machine.state.borrow().generic_calls, 1);
         }
 
         #[test]
@@ -4742,7 +4744,7 @@ mod direct_calls {
         #[test]
         fn direct_calls_enter_compiled_callees() {
             // `function (a) { return a; }`, compiled for real.
-            let callee_program = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+            let callee_program = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
             let callee_layout = test_layout();
             let (_, callee_code) = compile_program(&callee_program, callee_layout, &[]);
             let code = crate::asm::executable_code::ExecutableCode::new(&callee_code.code);
@@ -4770,13 +4772,7 @@ fn aarch64_direct_calls_disassemble() {
     use crate::snapshot::DirectCallTarget;
     use crate::snapshot::InlinedFunctionSnapshot;
 
-    let caller = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            call(r(5), r(6), r(7), vec![c(1)]),
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let caller = assemble_returning_r5(call(r(5), r(6), r(7), vec![c(1)]));
     let mut snapshot = crate::builder::tests::snapshot_for(&caller, test_layout());
     snapshot.runtime = runtime();
     let target = DirectCallTarget {
@@ -4799,14 +4795,23 @@ fn aarch64_direct_calls_disassemble() {
         environment: None,
         closures: false,
     };
-    snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+    let feedback = CallFeedbackSnapshot {
         target: Some(target.function.function),
-        direct_call: Some(target),
+        direct_call: snapshot.add(&[target]),
         ..CallFeedbackSnapshot::default()
-    }]);
+    };
+    snapshot.executables[0].feedback.call = snapshot.add(&[feedback]);
     let compiled =
         compile_for::<crate::asm::aarch64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
             .unwrap();
+    let &[(offset, crate::relocation::ExecutableAddress::DirectCall(_))] = &*compiled.executable_addresses else {
+        panic!("expected one direct-call relocation");
+    };
+    assert!(offset >= compiled.data_offset);
+    assert_eq!(
+        &compiled.code[offset as usize..offset as usize + 8],
+        &target.entry.to_le_bytes()
+    );
     let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
     // The callee's entry, the runtime's finish helper, and the generic path.
     assert!(text.matches("blr").count() >= 3, "{text}");
@@ -4818,94 +4823,18 @@ fn aarch64_inlined_calls_disassemble() {
     use crate::builder::tests::inlining::function;
     use crate::builder::tests::inlining::snapshot_with_callee;
 
-    let caller = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            call(r(5), a(0), c(0), vec![c(1)]),
-            Instruction::Return { value: r(5) },
-        ]
-    });
-    let callee = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: a(0),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let caller = assemble_returning_r5(call(r(5), a(0), c(0), vec![c(1)]));
+    let callee = assemble_returning_r5(exp(r(5), a(0), a(0)));
     let mut snapshot = snapshot_with_callee(&caller, &callee, function(true, false));
     snapshot.runtime = runtime();
     let compiled =
         compile_for::<crate::asm::aarch64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
             .unwrap();
     let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
-    // The slow path, the exit stub and the leave stub are the only calls:
-    // the callee's frame is published and popped inline.
-    assert_eq!(text.matches("blr").count(), 3, "{text}");
-}
-
-#[test]
-fn aarch64_bump_allocation_disassembles() {
-    use crate::snapshot::{CellId, CellSlot, CellSlotHolds, ObjectSizeClass, ShapeSnapshot};
-
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::NewObject {
-                dst: r(5),
-                cache: u32::MAX,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
-    let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
-    snapshot.runtime = runtime();
-    snapshot.executables[0].new_object_shape = Some(ShapeSnapshot {
-        shape: CellId::from_address(0x5000),
-        property_count: 0,
-    });
-    let template = snapshot.add(&[0u64; 8]);
-    let template_slots = snapshot.add(&[CellSlot {
-        offset: 48,
-        holds: CellSlotHolds::CompressedCell,
-    }]);
-    let size_classes = snapshot.add(&[ObjectSizeClass {
-        allocator: 0x1_0000_0000,
-        cell_size: 64,
-        inline_capacity: 2,
-    }]);
-    let alloc = &mut snapshot.runtime.object_allocation;
-    alloc.size_classes = size_classes;
-    alloc.empty_object_inline_capacity = 2;
-    alloc.local_cursor_offset = 0;
-    alloc.local_end_offset = 8;
-    alloc.local_cell_size_offset = 16;
-    alloc.template = template;
-    alloc.template_slots = template_slots;
-    alloc.shape_offset = 48;
-    alloc.named_properties_offset = 56;
-    alloc.inline_storage_offset = 64;
-    alloc.plain_inline_storage_offset = 64;
-    alloc.inline_capacity_offset = 40;
-    alloc.slow_path = 0x2_0000_0000;
-
-    let compiled =
-        compile_for::<crate::asm::aarch64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
-            .unwrap();
-    let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
-    assert!(text.contains("ldp"), "expected pair load of [cursor, end]:\n{text}");
-    assert!(text.contains("cmp"), "expected cursor >= end check:\n{text}");
-    assert!(text.contains("b.hs"), "expected unsigned >= slow branch:\n{text}");
-    assert!(
-        text.lines().any(|line| line.starts_with("add ") && line.ends_with(", #0x40")),
-        "expected compile-time cell size add #0x40:\n{text}"
-    );
-    // Only the deferred runtime allocation call (plus no inline threshold/counter calls or branching on free_list).
-    assert_eq!(text.matches("blr").count(), 1, "{text}");
+    // The exit stub and the leave stub have the only calls, and the slow path thunk jumps to the slow path: the callee's
+    // frame is published and popped inline.
+    assert_eq!(text.matches("blr").count(), 2, "{text}");
+    assert_eq!(text.matches("br x16").count(), 1, "{text}");
 }
 
 #[cfg(target_arch = "x86_64")]

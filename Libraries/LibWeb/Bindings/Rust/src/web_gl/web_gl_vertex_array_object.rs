@@ -6,15 +6,14 @@
 
 //! https://registry.khronos.org/webgl/specs/latest/2.0/#3.6
 
-use core::cell::Cell;
-
-use libjs_rust::api::{DeferGc, Gc, Realm, Trace, Vm};
+use libjs_rust::api::{DeferGc, Gc, Realm, RecordedCell, Trace, Vm};
 
 use super::indexed_bindings::IndexedBindings;
+use super::object_memory::ObjectKind;
 use super::state::{Binding, ContextState};
 use super::web_gl_buffer::WebGLBuffer;
 use super::web_gl_object::WebGLObject;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 
 /// The state of a vertex array object, which a context also has for its default one.
 #[derive(Trace)]
@@ -27,13 +26,14 @@ pub(crate) struct VertexArrayState {
 impl VertexArrayState {
     pub(crate) fn new(defer_gc: &DeferGc<'_>) -> Self {
         Self {
-            element_array_buffer_binding: Cell::new(None),
+            element_array_buffer_binding: RecordedCell::new(None),
             attribute_buffer_bindings: IndexedBindings::new(defer_gc),
         }
     }
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WebGLVertexArrayObject {
     object: WebGLObject,
     pub(crate) state: VertexArrayState,
@@ -43,13 +43,15 @@ impl Wrappable for WebGLVertexArrayObject {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
     }
-}
 
-impl Inherits<WebGLObject> for WebGLVertexArrayObject {
-    fn parent(&self) -> &WebGLObject {
-        &self.object
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.object.finalize(ObjectKind::VertexArray);
     }
 }
+
+inherits!(WebGLVertexArrayObject, WebGLObject, object);
 
 impl WebGLVertexArrayObject {
     pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> {

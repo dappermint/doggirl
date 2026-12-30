@@ -14,6 +14,7 @@
 #include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/Request.h>
@@ -23,7 +24,6 @@
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/NavigationParamsDescriptor.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
-#include <LibWebCommon/Page/NavigationTarget.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalNavigation.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -58,6 +58,8 @@ public:
         browser_options.headless_mode = WebView::HeadlessMode::Test;
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         web_content_options.is_test_mode = WebView::IsTestMode::No;
+        // Test results must not depend on the machine's GPU, which only test mode sees to by itself.
+        web_content_options.force_cpu_painting = WebView::ForceCPUPainting::Yes;
     }
 };
 
@@ -160,13 +162,13 @@ WebView::NavigationPopulationResult result_with_response_body_of(int request_ser
     };
 }
 
-Web::HTML::NavigationPopulationRequest population_request_for(WebView::HeadlessWebView& view, URL::URL const& url, Utf16String const& navigation_id)
+Web::HTML::NavigationPopulationRequest population_request_for(WebView::HeadlessWebView& view, URL::URL const& url, Utf16String const& navigation_id, Web::HTML::SandboxingFlagSet target_sandboxing_flags)
 {
     Web::HTML::NavigationPopulationRequest request {
         .navigable_id = view.traversable().id(),
         .history_entry = {},
         .source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document(),
-        .target_snapshot_params = {},
+        .target_snapshot_params = { .sandboxing_flags = target_sandboxing_flags },
         .csp_navigation_type = Web::ContentSecurityPolicy::Directives::NavigationType::Other,
         .history_handling = Web::HTML::HistoryHandlingBehavior::Push,
         .user_involvement = Web::HTML::UserNavigationInvolvement::None,
@@ -182,8 +184,8 @@ Web::HTML::NavigationPopulationRequest population_request_for(WebView::HeadlessW
 NonnullRefPtr<Requests::RequestClient> connect_client(WebView::HeadlessWebView& view, Optional<Utf16String> top_level_site = {})
 {
     auto& stub = static_cast<WebContentClientStub&>(view.page().client());
-    auto handle = stub.did_lose_request_server_connection(move(top_level_site)).take_handle();
-    return make_ref_counted<Requests::RequestClient>(MUST(handle->create_transport()));
+    auto response = stub.did_lose_request_server_connection(move(top_level_site));
+    return MUST(response.end()->connect<Requests::RequestClient>(response.client_id()));
 }
 
 NonnullRefPtr<WebView::PartitionedRequestServerClient> connect_navigation_client(Optional<Utf16String> top_level_site = {})
@@ -216,11 +218,11 @@ void load_page(WebView::HeadlessWebView& view, URL::URL const& url)
 // A navigation of the view in which the test acts for the processes running it.
 class TestPopulation {
 public:
-    TestPopulation(WebView::HeadlessWebView& view, URL::URL url)
+    TestPopulation(WebView::HeadlessWebView& view, URL::URL url, Web::HTML::SandboxingFlagSet target_sandboxing_flags = {})
         : m_view(view)
         , m_url(move(url))
         , m_navigation_id(Utf16String::from_utf8(generate_random_uuid()))
-        , m_loader(WebView::NavigationLoader::create(population_request_for(view, m_url, m_navigation_id)))
+        , m_loader(WebView::NavigationLoader::create(population_request_for(view, m_url, m_navigation_id, target_sandboxing_flags)))
     {
         view.traversable().set_ongoing_navigation({
             .url = m_url,
@@ -265,7 +267,9 @@ public:
         report(result);
         m_loader->did_finish_navigation_params_creation(move(result), {});
 
-        if (!m_loader->acquire_response_body_fetched_through(client, m_fetch, HTTP::Cookie::SameSiteContext::same_site()))
+        auto navigation_request = Web::Fetch::Infrastructure::Request::create();
+        navigation_request->set_url(m_url);
+        if (!m_loader->acquire_response_body_fetched_through(client, m_fetch, navigation_request))
             return false;
 
         m_view.traversable().navigation_with_id(m_navigation_id)->state = WebView::CanonicalNavigation::Populating { *m_loader };
@@ -552,11 +556,10 @@ TEST_CASE(sandboxed_navigable_does_not_download_an_attachment)
     TestResponseServer server;
     auto view = fixture.create_view();
 
-    TestPopulation population { *view, server.unique_url() };
+    TestPopulation population { *view, server.unique_url(), Web::HTML::SandboxingFlagSet::SandboxedDownloads };
     EXPECT(population.try_fetch_response_through(*connect_navigation_client(), {}, [](WebView::NavigationPopulationResult& result) {
-        auto& navigation_params = result.navigation_params.get<WebView::NavigationParams>();
-        navigation_params.response->header_list()->append({ "Content-Disposition"sv, "attachment"sv });
-        navigation_params.final_sandboxing_flag_set = Web::HTML::SandboxingFlagSet::SandboxedDownloads;
+        auto& response = result.navigation_params.get<WebView::NavigationParams>().response;
+        response->header_list()->append({ "Content-Disposition"sv, "attachment"sv });
     }));
 
     view->page().handle_navigation_response_as_a_download(population.loader());

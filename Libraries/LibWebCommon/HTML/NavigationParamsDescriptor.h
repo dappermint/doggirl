@@ -8,7 +8,6 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
-#include <AK/Error.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
@@ -17,12 +16,11 @@
 #include <AK/Vector.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Header.h>
-#include <LibIPC/Forward.h>
-#include <LibIPC/TransportHandle.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/PerformanceNavigationTiming.h>
-#include <LibWebCommon/Export.h>
+#include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/Fetch/Infrastructure/ConnectionTimingInfo.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/RequestReferrer.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/ResponseCacheState.h>
@@ -39,6 +37,8 @@
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerDescriptor.h>
 #include <LibWebCommon/WebExtensions/ContentScripts.h>
+
+class ServiceWorkerResponseBodySinkEndpoint;
 
 namespace Web::HTML {
 
@@ -64,7 +64,7 @@ struct NavigationResponseBodyStream {
     // The bytes of the body that the Hub read from the channel.
     ByteBuffer bytes_read;
     // The channel the rest of the body arrives through.
-    IPC::TransportHandle channel;
+    IPC::ChannelEnd<ServiceWorkerResponseBodySinkEndpoint> channel;
 };
 
 // The body of the response that the process creating a navigation's document gets, which can be a stream.
@@ -147,6 +147,8 @@ struct DocumentInitialization {
     SandboxingFlagSet sandboxing_flags {};
     OpenerPolicy opener_policy;
     PermissionsPolicy::PermissionsPolicy permissions_policy;
+    Vector<URL::Origin> internal_ancestor_origin_objects_list {};
+    Optional<DOM::ContainerDocumentOrigins> container_document_origins {};
 
     Variant<ReusedWindow, NewWindow> window;
     EnvironmentId environment_id;
@@ -155,6 +157,7 @@ struct DocumentInitialization {
     Optional<ServiceWorker::ServiceWorkerDescriptor> active_service_worker;
     bool agent_cluster_is_origin_keyed { false };
     Optional<u64> new_browsing_context_group_id;
+    SandboxingFlagSet popup_sandboxing_flags {};
 
     Optional<URL::URL> referrer;
     Optional<HTTP::CacheMode> navigation_cache_mode;
@@ -177,60 +180,4 @@ using NavigationParamsNullOrError = Optional<Utf16String>;
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::OpenerPolicy const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::OpenerPolicy> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseBodyHandle const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseBodyStream const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseBodyStream> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseDescriptor> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::Fetch::Infrastructure::ConnectionTimingInfo const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::Fetch::Infrastructure::ConnectionTimingInfo> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationFetchTimingInfoDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationFetchTimingInfoDescriptor> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::ReusedWindow const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::ReusedWindow> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NewWindow const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NewWindow> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::DocumentInitialization const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::DocumentInitialization> decode(Decoder&);
-
-}
+#include <LibWebCommon/HTML/NavigationParamsDescriptorCodecs.h>

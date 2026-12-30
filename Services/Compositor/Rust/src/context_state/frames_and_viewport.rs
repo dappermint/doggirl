@@ -7,7 +7,9 @@
 //! Frames, viewport state, and scroll update publication for a compositor context.
 
 use super::*;
+use crate::context_scene::RasterOfFrame;
 use crate::layer_plan::LayerPlanForFrame;
+use libgfx_rust::IntPoint;
 use std::fmt::Write;
 
 struct JsonWriter(String);
@@ -195,6 +197,8 @@ impl ContextState {
         scroll_state.point(stretch.x as f64, stretch.y as f64);
         scroll_state.key("scrollerIsInUse");
         scroll_state.boolean(self.scrollers_in_use.scrollers().any(|in_use| in_use == scroller));
+        scroll_state.key("transformsInMotion");
+        scroll_state.number(self.scene.count_of_transforms_in_motion() as f64);
         scroll_state.key("visualViewportScale");
         scroll_state.number(self.scene.visual_viewport_scale().unwrap_or(1.0) as f64);
         let visual_viewport_offset = visual_viewport_scroll_offset(&self.scene.visual_viewport_transform());
@@ -268,6 +272,15 @@ impl ContextState {
         self.overlays.set_compositor_layers_overlay_needs_frames_until(until);
     }
 
+    pub fn drag_image(&self) -> Option<&DragImage> {
+        self.overlays.drag_image()
+    }
+
+    /// Answers whether what the drag image draws changed.
+    pub fn set_drag_image(&mut self, drag_image: Option<DragImage>) -> bool {
+        self.overlays.set_drag_image(drag_image)
+    }
+
     /// Advances the fades of the overlays to a frame, and answers whether any of them changed. The frame finds what
     /// changed by comparing what the overlays draw over it with what they drew over the frame before.
     pub fn advance_overlay_fades(&mut self, frame_time: MonotonicTime) -> bool {
@@ -283,11 +296,60 @@ impl ContextState {
         IntRect::new(0, 0, self.viewport_size.width, self.viewport_size.height)
     }
 
+    pub fn presented_viewport_scroll_offset(&self) -> FloatPoint {
+        let stretched = self.scroll_state_snapshot_stretched_by_elastic_overscrolls();
+        let presented = stretched.as_ref().unwrap_or(&self.scroll_state_snapshot);
+        self.async_scroll_tree
+            .viewport_scroll_node_index()
+            .and_then(|index| self.async_scroll_tree.scroll_offset_for_node(index, presented))
+            .unwrap_or_default()
+    }
+
+    /// The part of a document screenshot that the viewport can reach, in pixels of the screenshot.
+    pub fn document_clip_for_screenshot(&self, origin: IntPoint, size: IntSize) -> IntRect {
+        let state = self.async_scroll_tree.state();
+        let (min, max) = state
+            .scroll_nodes
+            .iter()
+            .find(|node| node.is_viewport)
+            .map(|node| (node.min_scroll_offset, node.max_scroll_offset))
+            .unwrap_or_default();
+        let viewport = state.viewport_rect;
+        let left = (min.x.floor() as i32).saturating_sub(origin.x).clamp(0, size.width);
+        let top = (min.y.floor() as i32).saturating_sub(origin.y).clamp(0, size.height);
+        let right = viewport
+            .width
+            .saturating_add(max.x.ceil() as i32)
+            .saturating_sub(origin.x)
+            .clamp(0, size.width);
+        let bottom = viewport
+            .height
+            .saturating_add(max.y.ceil() as i32)
+            .saturating_sub(origin.y)
+            .clamp(0, size.height);
+        IntRect::new(left, top, right - left, bottom - top)
+    }
+
+    pub fn quantized_high_dynamic_range_headroom(&self) -> Option<f32> {
+        let headroom = self.display_high_dynamic_range_headroom?;
+        // Round down in sixteenths of a stop so small variations do not invalidate tiles.
+        let stops = (ak::math::log2(headroom) * 16.0).floor() / 16.0;
+        // Some screens report 1.0 until a layer requests extended range.
+        Some(ak::math::exp2(stops).min(headroom).max(1.0625))
+    }
+
+    pub fn deliver_worker_display_tick(&mut self) {
+        if let Some(reply) = self.worker_display_tick_reply.take() {
+            reply.send(RequestWorkerDisplayTickResponse {});
+        }
+    }
+
     pub fn set_visibility(&mut self, visibility: ContextVisibility) -> bool {
         if self.visibility == visibility {
             return false;
         }
         self.visibility = visibility;
+        self.released_surfaces_while_hidden = false;
         if visibility == ContextVisibility::Hidden {
             self.end_keyboard_scroll_gesture();
             self.elastic_overscroll_controller.forget();
@@ -316,6 +378,7 @@ impl ContextState {
         choose: impl FnOnce(&mut ContextScene, IntRect, &[FloatPoint]) -> R,
     ) -> R {
         self.tell_scene_the_scrollers_in_use();
+        self.tell_scene_the_transforms_in_motion(viewport);
         // A plan holds wherever the document's scroller, the scrollers in use and the sticky nodes are, and is made for
         // the scroll offset that a frame presents of every other scroll node.
         let stretched_scroll_state_snapshot = self.scroll_state_snapshot_stretched_by_elastic_overscrolls();
@@ -333,7 +396,7 @@ impl ContextState {
         &mut self,
         now: MonotonicTime,
         layer_plan: LayerPlanForFrame,
-        viewport_to_frame: AffineTransform,
+        raster: RasterOfFrame,
     ) -> FrameInputs {
         assert!(!self.sticky_offsets_are_stale);
         let stretched_scroll_state_snapshot = self.scroll_state_snapshot_stretched_by_elastic_overscrolls();
@@ -347,7 +410,6 @@ impl ContextState {
             self.device_pixel_ratio,
             &self.host.overlay_label_shaper(self.context_id),
         );
-        let raster = self.scene.raster_of_frame(viewport_to_frame);
         FrameInputs {
             visual_context_tree: raster.visual_context_tree,
             raster_to_frame: raster.raster_to_frame,
@@ -421,7 +483,8 @@ impl ContextState {
         self.scene.display_list().as_ref()?;
         let layer_plan = layer_plan.expect("a scene with a display list has a plan of layers for its frames");
         self.ask_render_clock_for_display_list_where_scrolled_past_its_window();
-        Some(self.frame_inputs_as_presented_now(now, layer_plan, viewport_to_frame))
+        let raster = self.scene.raster_of_frame(viewport_to_frame);
+        Some(self.frame_inputs_as_presented_now(now, layer_plan, raster))
     }
 
     fn ask_render_clock_for_display_list_where_scrolled_past_its_window(&mut self) {
@@ -459,7 +522,12 @@ impl ContextState {
     /// The inputs of a screenshot of `rect_shown` of the viewport, in its device pixels. That can reach past the viewport
     /// the compositor knows of on any side, as a full-page screenshot of a scrolled page or one taken after the page
     /// changes its device pixel ratio does, so the screenshot is planned for a viewport that holds both.
-    pub fn frame_inputs_for_screenshot(&mut self, now: MonotonicTime, rect_shown: IntRect) -> ScreenshotInputs {
+    pub fn frame_inputs_for_screenshot(
+        &mut self,
+        now: MonotonicTime,
+        rect_shown: IntRect,
+        relative_to_document: bool,
+    ) -> ScreenshotInputs {
         assert!(self.scene.display_list().is_some());
         // Screenshot requests can arrive between display ticks, so sample animations and scrollbar visibility at capture
         // time.
@@ -469,21 +537,23 @@ impl ContextState {
         let scrollbar_fades_changed = self.advance_scrollbar_fades(capture_time);
         let viewport = self.viewport_rect().united(rect_shown);
         let layer_plan = self.with_layer_plan_viewport(viewport, |scene, viewport, offsets| {
-            let (list, wanted) = scene
+            let wanted = scene
                 .wanted_layer_plan(viewport, offsets)
                 .expect("a scene with a display list has a tree");
             LayerPlanForFrame::Held(
                 scene
-                    .reuse_layer_plan(&list, &wanted)
+                    .reuse_layer_plan(&wanted)
                     .unwrap_or_else(|| ContextScene::make_layer_plan(wanted)),
             )
         });
+        let translation = AffineTransform::identity().translated(-rect_shown.x as f32, -rect_shown.y as f32);
+        let raster = if relative_to_document {
+            self.scene.raster_of_document(translation)
+        } else {
+            self.scene.raster_of_frame(translation)
+        };
         ScreenshotInputs {
-            frame_inputs: self.frame_inputs_as_presented_now(
-                capture_time,
-                layer_plan,
-                AffineTransform::identity().translated(-rect_shown.x as f32, -rect_shown.y as f32),
-            ),
+            frame_inputs: self.frame_inputs_as_presented_now(capture_time, layer_plan, raster),
             scrollbar_fades_changed,
         }
     }
@@ -575,7 +645,7 @@ impl ContextState {
                 clamped_scroll_offsets.push((node.stable_node_id, kept_scroll_offset));
             }
         }
-        // Resolving sticky offsets walks the whole visual context tree, so it runs once, after every offset is kept.
+        // Resolve sticky offsets once, after every offset is kept.
         if kept_any_scroll_offset {
             self.sticky_offsets_are_stale = true;
             self.resolve_stale_sticky_offsets();
@@ -591,10 +661,7 @@ impl ContextState {
         if !self.sticky_offsets_are_stale {
             return;
         }
-        resolve_sticky_offsets(
-            self.scene.current_visual_context_tree(),
-            &mut self.scroll_state_snapshot,
-        );
+        self.scene.resolve_sticky_offsets(&mut self.scroll_state_snapshot);
         self.sticky_offsets_are_stale = false;
     }
 

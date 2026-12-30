@@ -30,7 +30,6 @@ public:
     struct CacheKey {
         Utf16String partition;
         Utf16String url_without_fragment;
-        u64 inline_source_hash { 0 };
     };
 
     // Takes a compilation that the Rust bindings give up.

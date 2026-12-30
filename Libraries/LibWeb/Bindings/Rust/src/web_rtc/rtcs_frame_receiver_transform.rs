@@ -12,7 +12,7 @@ use core::ptr::NonNull;
 use libjs_rust::api::{Gc, Realm, Trace};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::web_rtc::rtcs_frame_sender_transform::SFrameTransformOptions;
@@ -31,12 +31,6 @@ impl Wrappable for RTCSFrameReceiverTransform {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for RTCSFrameReceiverTransform {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

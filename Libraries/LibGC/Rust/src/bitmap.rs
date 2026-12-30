@@ -30,11 +30,20 @@ pub fn clear(bits: &mut CellBits, index: usize) {
     bits[index / 64] &= !bit(index);
 }
 
-#[cfg(test)]
 pub fn count(bits: &CellBits) -> usize {
     bits.iter().map(|word| word.count_ones() as usize).sum()
 }
 
+/// The bits of word `word` that are within `begin..end`.
+pub(crate) fn word_mask(word: usize, begin: usize, end: usize) -> u64 {
+    let first = word * 64;
+    let below = |limit: usize| match limit.saturating_sub(first) {
+        0 => 0,
+        n if n >= 64 => u64::MAX,
+        n => (1 << n) - 1,
+    };
+    below(end) & !below(begin)
+}
 pub fn set_range(bits: &mut CellBits, begin: usize, end: usize) {
     if begin >= end {
         return;

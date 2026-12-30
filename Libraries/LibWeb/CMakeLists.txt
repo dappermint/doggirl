@@ -4,135 +4,65 @@ set(SOURCES
     Animations/Animatable.cpp
     Animations/AnimationEffect.cpp
     Animations/RecordHandles.cpp
-    ARIA/ARIAMixin.cpp
-    ARIA/AttributeNames.cpp
-    ARIA/ReflectedElementsBindingsExports.cpp
-    ARIA/Roles.cpp
-    Bindings/HostDefined.cpp
     Bindings/MainThreadVM.cpp
-    Bindings/PlatformObject.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
     Bindings/Testing.cpp
-    Bindings/PrincipalHostDefined.cpp
     Bindings/Wrappable.cpp
     Bindings/WrapperWorld.cpp
     Clipboard/Clipboard.cpp
-    Clipboard/ClipboardEvent.cpp
-    Compositor/Canvas2DStreamFFI.cpp
     Compositor/CompositorConnection.cpp
     Compositor/CompositorHost.cpp
     Compositor/NavigablePresenter.cpp
     Compositor/RenderClock.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
-    ContentSecurityPolicy/Directives/HTMLIntegration.cpp
-    ContentSecurityPolicy/Directives/KeywordTrustedTypes.cpp
-    ContentSecurityPolicy/SecurityPolicyViolationEvent.cpp
-    ContentSecurityPolicy/Violation.cpp
     CookieStore/CookieStore.cpp
-    CredentialManagement/CredentialsContainer.cpp
     Crypto/Crypto.cpp
     Crypto/CryptoKey.cpp
-    CSS/Angle.cpp
-    CSS/ComputedStyleWorkingSet.cpp
+    CSS/ColorResolutionStyle.cpp
     CSS/ComputedValues.cpp
     CSS/RustDeclarationBlock.cpp
-    CSS/RustDescriptorBlock.cpp
-    CSS/CountersSet.cpp
-    CSS/CustomPropertyRegistration.cpp
     CSS/CSS.cpp
-    CSS/CSSFontFaceRule.cpp
-    CSS/CSSFontFeatureValuesRule.cpp
-    CSS/CSSGroupingRule.cpp
-    CSS/CSSImportRule.cpp
-    CSS/CSSNestedDeclarations.cpp
-    CSS/CSSRule.cpp
-    CSS/CSSRuleList.cpp
-    CSS/CSSStyleDeclaration.cpp
     CSS/CSSStyleProperties.cpp
-    CSS/CSSStyleRule.cpp
-    CSS/CSSStyleSheet.cpp
     CSS/CustomPropertyData.cpp
-    CSS/Descriptor.cpp
-    CSS/Display.cpp
-    CSS/EasingFunction.cpp
     CSS/Fetch.cpp
-    CSS/FontComputer.cpp
-    CSS/FontFace.cpp
     CSS/FontLoading.cpp
-    CSS/FontResolution.cpp
-    CSS/FontFaceSet.cpp
-    CSS/HighlightRegistry.cpp
-    CSS/Invalidation/AttributeInvalidator.cpp
     CSS/Invalidation/EmbeddedContentInvalidator.cpp
     CSS/Invalidation/ElementStateInvalidator.cpp
-    CSS/Invalidation/FormControlInvalidator.cpp
-    CSS/Invalidation/LinkInvalidator.cpp
     CSS/Invalidation/MediaQueryInvalidator.cpp
-    CSS/Invalidation/PseudoClassInvalidator.cpp
-    CSS/Length.cpp
     CSS/MediaList.cpp
-    CSS/MediaQueryList.cpp
-    CSS/NumericType.cpp
     CSS/Parser/ErrorReporter.cpp
     CSS/Parser/Helpers.cpp
     CSS/Parser/Parser.cpp
     CSS/Parser/RustValueParsing.cpp
     CSS/Parser/RustSyntaxParsing.cpp
-    CSS/Parser/SelectorParsing.cpp
-    CSS/Resolution.cpp
     CSS/Screen.cpp
-    CSS/Selector.cpp
-    CSS/Serialize.cpp
-    CSS/Sizing.cpp
-    CSS/DevToolsAppliedStyleRules.cpp
     CSS/StyleComputer.cpp
     CSS/StyleEngineBridge.cpp
     CSS/StyleEngineInput.cpp
     CSS/StyleInvalidation.cpp
-    CSS/StyleProperty.cpp
-    CSS/StylePropertyMapReadOnly.cpp
     CSS/Zoom.cpp
     CSS/StyleScope.cpp
     CSS/StyleSheetIdentifier.cpp
     CSS/StyleSheetImport.cpp
     CSS/StyleSheetState.cpp
-    CSS/StyleValues/CalculatedStyleValue.cpp
-    CSS/StyleValues/ColorStyleValue.cpp
     CSS/StyleValues/CursorStyleValue.cpp
-    CSS/StyleValues/LengthStyleValue.cpp
-    CSS/StyleValues/StyleValue.cpp
-    CSS/StyleValues/StyleValueList.cpp
+    CSS/StyleValues/RustStyleValueHandle.cpp
     CSS/Supports.cpp
-    CSS/SyntaxHighlighter/SyntaxHighlighter.cpp
     CSS/URL.cpp
-    CSS/UpdateStyle.cpp
-    CSS/VisualViewport.cpp
     DOM/AbortController.cpp
-    DOM/AbortSignal.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
-    DOM/AccessibilityChangeTracker.cpp
-    DOM/AccessibilityTreeNode.cpp
-    DOM/AdoptedStyleSheets.cpp
-    DOM/AnchorNameMap.cpp
-    DOM/Attr.cpp
+    DOM/AccessibilityTree.cpp
     DOM/ElementData.cpp
-    DOM/CDATASection.cpp
-    DOM/CharacterData.cpp
     DOM/ClassNames.cpp
-    DOM/Comment.cpp
     DOM/CommitMessages.cpp
     DOM/CustomEvent.cpp
     DOM/Document.cpp
-    DOM/DocumentHighlightStyles.cpp
     DOM/DocumentBindingsExports.cpp
-    DOM/DocumentFragment.cpp
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
-    DOM/DocumentType.cpp
-    DOM/DOMEventListener.cpp
     DOM/DOMImplementation.cpp
     DOM/DOMTokenList.cpp
     DOM/Element.cpp
@@ -140,52 +70,28 @@ set(SOURCES
     DOM/ElementFactory.cpp
     DOM/ElementObjects.cpp
     DOM/Event.cpp
-    DOM/EventDispatcher.cpp
     DOM/EventTarget.cpp
-    DOM/FragmentDirective.cpp
-    DOM/HTMLCollection.cpp
-    DOM/IDLEventListener.cpp
-    DOM/LiveNodeList.cpp
-    DOM/MutationObserver.cpp
-    DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
     DOM/NodeBindingsExports.cpp
-    DOM/NodeClassSteps.cpp
     DOM/NodeIdentity.cpp
-    DOM/NodeList.cpp
     DOM/NodeObjects.cpp
-    DOM/ParentNode.cpp
     DOM/Position.cpp
-    DOM/ProcessingInstruction.cpp
-    DOM/PseudoElement.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
-    DOM/SelectorQuery.cpp
-    DOM/ShadowRoot.cpp
-    DOM/Slottable.cpp
-    DOM/StaticNodeList.cpp
     DOM/StaticRange.cpp
-    DOM/SubtreeInsertionScope.cpp
-    DOM/StyleElementBase.cpp
-    DOM/Text.cpp
     DOM/Utils.cpp
-    DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
     Editing/EditingHistory.cpp
     Editing/LegacyFontStyle.cpp
-    Editing/Internal/Algorithms.cpp
-    Editing/ReplacementStyleCleanup.cpp
-    Editing/TextReplacement.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
     Fetch/Fetching/ClientContextSnapshots.cpp
     Fetch/Fetching/FetchEventSink.cpp
     Fetch/FetchMethod.cpp
-    Fetch/Headers.cpp
     Fetch/Infrastructure/FetchAlgorithms.cpp
     Fetch/Infrastructure/FetchController.cpp
     Fetch/Infrastructure/FetchControllerRegistry.cpp
@@ -201,43 +107,32 @@ set(SOURCES
     FileAPI/File.cpp
     FileAPI/FileList.cpp
     FileSystem/Locks.cpp
-    Gamepad/EventNames.cpp
     Gamepad/GamepadRegistry.cpp
     Gamepad/NavigatorGamepad.cpp
-    Geolocation/Geolocation.cpp
-    Geolocation/GeolocationCoordinates.cpp
     Geometry/DOMMatrixReadOnly.cpp
     Geometry/DOMPoint.cpp
     Geometry/DOMPointReadOnly.cpp
     Geometry/DOMRect.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
-    HTML/AnimationFrameCallbackDriver.cpp
-    HTML/AttributeNames.cpp
+    HTML/AudioTrackList.cpp
     HTML/AutoplaySettings.cpp
-    HTML/BarProp.cpp
     HTML/BeforeUnloadEvent.cpp
     HTML/BroadcastChannel.cpp
     HTML/BrowsingContext.cpp
     HTML/Canvas/Canvas2DContextBase.cpp
-    HTML/Canvas/CanvasHost.cpp
     HTML/Canvas/PredefinedColorSpace.cpp
     HTML/Canvas/SerializeBitmap.cpp
     HTML/CheckUnloadingCanceledState.cpp
-    HTML/CommandEvent.cpp
     HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
-    HTML/CustomElements/CustomElementDefinition.cpp
-    HTML/CustomElements/CustomElementAlgorithms.cpp
     HTML/CustomElements/CustomElementName.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
-    HTML/CustomElements/CustomStateSet.cpp
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
+    HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
     HTML/DOMParser.cpp
-    HTML/DOMStringList.cpp
-    HTML/DOMStringMap.cpp
     HTML/DragDataStore.cpp
     HTML/DragEvent.cpp
     HTML/ErrorEvent.cpp
@@ -246,24 +141,16 @@ set(SOURCES
     HTML/EventLoop/FrameCompletion.cpp
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
-    HTML/EventNames.cpp
     HTML/EventSource.cpp
-    HTML/External.cpp
-    HTML/FormAssociatedElement.cpp
+    HTML/Favicon.cpp
+    HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
-    HTML/FormDataEvent.cpp
     HTML/GlobalScopeBindingsExports.cpp
-    HTML/HashChangeEvent.cpp
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
-    HTML/HTMLAllCollection.cpp
     HTML/HTMLCanvasElement.cpp
-    HTML/HTMLDocument.cpp
     HTML/HTMLElement.cpp
     HTML/HTMLEmbedElement.cpp
-    HTML/HTMLFormControlsCollection.cpp
-    HTML/HTMLFrameElement.cpp
-    HTML/HTMLHtmlElement.cpp
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
@@ -273,24 +160,17 @@ set(SOURCES
     HTML/MediaControls.cpp
     HTML/MediaStatistics.cpp
     HTML/HTMLObjectElement.cpp
-    HTML/HTMLOptionsCollection.cpp
-    HTML/HTMLOrSVGOrMathMLElement.cpp
     HTML/HTMLScriptElement.cpp
-    HTML/HTMLStyleElement.cpp
-    HTML/HTMLTextAreaElement.cpp
     HTML/HTMLTrackElement.cpp
     HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
-    HTML/ImageBitmapRenderingContext.cpp
+    HTML/LinkHeaders.cpp
     HTML/LocalNavigable.cpp
     HTML/LocalTraversableNavigable.cpp
     HTML/Location.cpp
     HTML/MediaError.cpp
-    HTML/MediaStreamPlayback.cpp
-    HTML/MediaTrackBase.cpp
     HTML/MessageEvent.cpp
     HTML/MessagePort.cpp
-    HTML/MimeTypeArray.cpp
     HTML/Navigable.cpp
     HTML/NavigableContainer.cpp
     HTML/NavigateParams.cpp
@@ -303,17 +183,12 @@ set(SOURCES
     HTML/NavigatorBeacon.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
-    HTML/PageTransitionEvent.cpp
     HTML/Parser/HTMLEncodingDetection.cpp
     HTML/Parser/HTMLParser.cpp
     HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/TokenDump.cpp
-    HTML/PluginArray.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
-    HTML/PopStateEvent.cpp
-    HTML/PotentialCORSRequest.cpp
-    HTML/RadioNodeList.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
     HTML/SanitizerConfiguration.cpp
@@ -334,7 +209,6 @@ set(SOURCES
     HTML/Scripting/SimilarOriginWindowAgent.cpp
     HTML/Scripting/TemporaryExecutionContext.cpp
     HTML/Scripting/WindowEnvironmentSettingsObject.cpp
-    HTML/Scripting/WindowRealm.cpp
     HTML/Scripting/WorkerAgent.cpp
     HTML/Scripting/WorkerEnvironmentSettingsObject.cpp
     HTML/Scripting/WorkletEnvironmentSettingsObject.cpp
@@ -346,21 +220,12 @@ set(SOURCES
     HTML/Storage.cpp
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
-    HTML/SubmitEvent.cpp
-    HTML/SyntaxHighlighter/SyntaxHighlighter.cpp
-    HTML/TagNames.cpp
     HTML/TextTrack.cpp
     HTML/TextTrackList.cpp
-    HTML/Timer.cpp
     HTML/TimeRanges.cpp
-    HTML/ToggleEvent.cpp
-    HTML/TokenizedFeatures.cpp
     HTML/TrackEvent.cpp
-    HTML/UserActivation.cpp
-    HTML/UserNavigationInvolvement.cpp
-    HTML/UniversalGlobalScope.cpp
+    HTML/VideoTrackList.cpp
     HTML/VisibilityStateEntry.cpp
-    HTML/WebViewHints.cpp
     HTML/Window.cpp
     HTML/WindowOrWorkerGlobalScope.cpp
     HTML/WindowProxy.cpp
@@ -368,17 +233,11 @@ set(SOURCES
     HTML/WorkerAgentParent.cpp
     HTML/WorkerDebugConsoleClient.cpp
     HTML/WorkerGlobalScope.cpp
-    HTML/WorkerLocation.cpp
-    HTML/WorkerNavigator.cpp
     HTML/WorkletGlobalScope.cpp
-    IndexedDB/IDBFactory.cpp
     IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
-    Infra/JSON.cpp
-    Internals/InternalGamepad.cpp
     Internals/Internals.cpp
-    Internals/InternalsBase.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
     Layout/LayoutRustBridge.cpp
@@ -389,45 +248,41 @@ set(SOURCES
     Loader/FileRequest.cpp
     Loader/ResourceLoader.cpp
     Loader/SourceHighlighter.cpp
-    MathML/AttributeNames.cpp
-    MathML/MathMLElement.cpp
-    MathML/TagNames.cpp
-    MediaCapabilitiesAPI/MediaCapabilities.cpp
     MediaClient/AudioDecoder.cpp
     MediaClient/Client.cpp
-    MediaClient/RemoteLiveSource.cpp
-    MediaClient/RemoteMediaStream.cpp
+    MediaClient/RemoteAudioEncoder.cpp
+    MediaClient/RemoteLiveAudioSource.cpp
+    MediaClient/RemoteLivePictureSource.cpp
     MediaClient/RemotePlaybackManager.cpp
+    MediaClient/RemoteVideoEncoder.cpp
     MediaClient/StreamFormatTracker.cpp
+    MediaCapture/AudioTrackSource.cpp
+    MediaCapture/BlackVideoSource.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
+    MediaCapture/DisplayCaptureVideoSource.cpp
     MediaCapture/EncodedVideoSource.cpp
-    MediaCapture/MediaDeviceInfo.cpp
     MediaCapture/MediaDevices.cpp
     MediaCapture/MediaStream.cpp
     MediaCapture/MediaStreamTrack.cpp
+    MediaCapture/ScreenCaptureStream.cpp
+    MediaCapture/TrackMedia.cpp
     MediaCapture/VideoPictureSource.cpp
     MediaCapture/VideoTrackEncoder.cpp
     MediaSession/ActiveMediaSessionTracker.cpp
     MediaSession/MediaSession.cpp
     MediaSourceExtensions/MediaSource.cpp
     MixedContent/SettingsObject.cpp
-    Namespace.cpp
-    NavigationTiming/PerformanceNavigationTiming.cpp
     NotificationsAPI/Notification.cpp
-    Page/AutoScrollHandler.cpp
     Page/EventHandler.cpp
-    Page/MiddleButtonScrollHandler.cpp
     Page/Page.cpp
     Page/PageCursor.cpp
-    Page/PageHoverLink.cpp
+    Page/PointersExports.cpp
     Page/RenderingStats.cpp
     Page/ScreenWakeLockHandle.cpp
     Painting/BoxViews.cpp
     Painting/PaintFacts.cpp
     Painting/DocumentPaintState.cpp
-    Painting/HitTestQuery.cpp
-    Painting/HitTestResult.cpp
     Painting/PaintingRustBridge.cpp
     Painting/Scrolling.cpp
     Painting/ScrollSnap.cpp
@@ -439,8 +294,7 @@ set(SOURCES
     PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
-    Platform/ImageCodecPlugin.cpp
-    Platform/RemoteImageCodecPlugin.cpp
+    Platform/ImageDecoder.cpp
     Platform/ThreadPoolWork.cpp
     Platform/Timer.cpp
     RequestIdleCallback/IdleDeadline.cpp
@@ -448,55 +302,25 @@ set(SOURCES
     ResourceTiming/PerformanceResourceTiming.cpp
     Selection/Selection.cpp
     ServiceWorker/Cache.cpp
-    ServiceWorker/EventNames.cpp
     ServiceWorker/HandleFetch.cpp
     ServiceWorker/RustIntegration.cpp
     ServiceWorker/ServiceWorkerGlobalScope.cpp
-    Speech/SpeechSynthesis.cpp
     StorageAPI/StorageAreaMirrorClient.cpp
     StorageAPI/StorageKey.cpp
     StorageAPI/StorageManager.cpp
     Streams/ReadableStream.cpp
-    SVG/AttributeNames.cpp
     SVG/SVGDecodedImageData.cpp
-    SVG/SVGElement.cpp
-    SVG/SVGFEImageElement.cpp
     SVG/SVGGeometryElement.cpp
-    SVG/SVGGraphicsElement.cpp
-    SVG/SVGImageElement.cpp
     SVG/SVGLength.cpp
-    SVG/SVGLengthValue.cpp
-    SVG/SVGPatternElement.cpp
     SVG/SVGResourceDocument.cpp
-    SVG/SVGStyleElement.cpp
-    SVG/SVGSVGElement.cpp
-    SVG/SVGTextContentElement.cpp
-    SVG/SVGTextPositioningElement.cpp
-    SVG/SVGUseElement.cpp
-    SVG/SVGViewElement.cpp
-    SVG/TagNames.cpp
-    Translation/DocumentTranslator.cpp
-    TrustedTypes/InjectionSink.cpp
-    TrustedTypes/RequireTrustedTypesForDirective.cpp
-    TrustedTypes/TrustedHTML.cpp
-    TrustedTypes/TrustedHTMLParserOptions.cpp
-    TrustedTypes/TrustedScript.cpp
-    TrustedTypes/TrustedScriptURL.cpp
-    TrustedTypes/TrustedTypePolicy.cpp
-    TrustedTypes/TrustedTypePolicyFactory.cpp
-    UIEvents/CompositionEvent.cpp
-    UIEvents/EventNames.cpp
     UIEvents/InputEvent.cpp
     UIEvents/InputTypes.cpp
     UIEvents/KeyboardEvent.cpp
     UIEvents/MouseEvent.cpp
     UIEvents/PointerTypes.cpp
-    UIEvents/Touch.cpp
     UIEvents/UIEvent.cpp
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
-    WebLocks/LockManager.cpp
-    WebAssembly/WebAssembly.cpp
     WebAuthentication/Ceremony.cpp
     WebAudio/AnalyserNode.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
@@ -509,16 +333,11 @@ set(SOURCES
     WebDriver/Actions.cpp
     WebDriver/BiDi/BiDi.cpp
     WebDriver/BiDi/BrowsingContext.cpp
-    WebDriver/BiDi/Input.cpp
     WebDriver/BiDi/Network.cpp
     WebDriver/BiDi/RemoteValue.cpp
-    WebDriver/BiDi/Script.cpp
+    WebDriver/Commands.cpp
     WebDriver/Contexts.cpp
-    WebDriver/ElementLocationStrategies.cpp
     WebDriver/ElementReference.cpp
-    WebDriver/ExecuteScript.cpp
-    WebDriver/InputSource.cpp
-    WebDriver/InputState.cpp
     WebDriver/JSON.cpp
     WebDriver/Screenshot.cpp
     WebDriver/UserPrompt.cpp
@@ -529,26 +348,24 @@ set(SOURCES
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/Promise.cpp
-    WebIDL/QuotaExceededError.cpp
-    WebRTC/RTCDataChannel.cpp
+    WebRTC/FrameSourceLog.cpp
+    WebRTC/HelperConnection.cpp
+    WebRTC/IncomingAudioReceiver.cpp
+    WebRTC/IncomingAudioThread.cpp
+    WebRTC/OutgoingAudioSender.cpp
+    WebRTC/PeerConnectionMedia.cpp
     WebRTC/RTCEncodedAudioFrame.cpp
     WebRTC/RTCEncodedVideoFrame.cpp
-    WebRTC/RTCError.cpp
-    WebRTC/RTCPeerConnection.cpp
-    WebRTC/RTCRtpCapabilities.cpp
     WebRTC/RTCRtpReceiver.cpp
     WebRTC/RTCRtpScriptTransform.cpp
     WebRTC/RTCRtpScriptTransformer.cpp
     WebRTC/RTCRtpSender.cpp
-    WebRTC/RTCRtpTransceiver.cpp
-    WebRTC/RTCSessionDescription.cpp
     WebRTC/RTCTransformEvent.cpp
-    WebRTC/WebRTCAgent.cpp
+    WebRTC/ReceivedMediaTiming.cpp
+    WebRTC/TransformedAudioSink.cpp
     WebSockets/WebSocket.cpp
-    WebVTT/VTTCue.cpp
     XHR/FormData.cpp
     XHR/XMLHttpRequest.cpp
-    XLink/AttributeNames.cpp
     XML/XMLParser.cpp
 )
 
@@ -561,21 +378,20 @@ generate_picture_in_picture_implementation()
 
 generate_web_extensions_implementation()
 
+compile_ipc(../../Services/WebRTCClient/ReceivedAudioReader.ipc ../../Services/WebRTCClient/ReceivedAudioReaderEndpoint.h)
+compile_ipc(../../Services/WebRTCClient/ReceivedAudioWriter.ipc ../../Services/WebRTCClient/ReceivedAudioWriterEndpoint.h)
+
 set(GENERATED_SOURCES
-    CSS/DefaultStyleSheetSource.cpp
+    ../../Services/WebRTCClient/ReceivedAudioReaderEndpoint.h
+    ../../Services/WebRTCClient/ReceivedAudioWriterEndpoint.h
     CSS/DescriptorID.cpp
-    CSS/Enums.cpp
+    CSS/Enums.h
     CSS/GeneratedCSSNumericFactoryMethods.idl
-    CSS/Keyword.cpp
-    CSS/MediaFeatureID.h
+    CSS/Keyword.h
     CSS/PropertyID.cpp
     CSS/PseudoClass.h
     CSS/PseudoElement.cpp
-    CSS/QuirksModeStyleSheetSource.cpp
     CSS/TransformFunctions.h
-    CSS/Units.cpp
-    MathML/MathMLStyleSheetSource.cpp
-    SVG/SVGStyleSheetSource.cpp
     HTML/MediaControlsDOM.cpp
     PictureInPicture/PictureInPicturePlayerDOM.cpp
     WebExtensions/ExtensionAPISurfaceScriptSource.cpp
@@ -589,7 +405,7 @@ target_sources(LibWeb PRIVATE $<TARGET_OBJECTS:LibJSObjects>)
 target_compile_definitions(LibWeb PRIVATE LibJS_EXPORTS)
 target_link_libraries(LibWeb PUBLIC LibCompositing LibFetch LibWebCommon LibJSHeaders)
 
-target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading LibWebRTCClient)
+target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibThreading)
 
 # libweb_rust writes the prefix of a node, and the id of its class in the cell header, before C++ constructs the node
 # over them with a constructor that leaves them as they are (see DOM::RustMadePrefix and GC::Cell's
@@ -600,8 +416,38 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(LibWeb PRIVATE -fno-lifetime-dse)
 endif()
 
-# The library's Rust code: the bindings crate, which depends on the LibJS runtime and on libweb_rust, so that one archive
-# holds all three and the runtime is in the process once. The runtime's features are LibJS's.
+# Compile-time parser for the four user-agent style sheets, emitting static Rust tables into the build directory
+# so renderer processes share them in read-only library pages without parsing at startup.
+build_rust_binary(
+    MANIFEST_PATH Rust/ua_stylesheet_compiler/Cargo.toml
+    CRATE_NAME ua_stylesheet_compiler
+    BINARY_NAME ua_stylesheet_compiler
+    OUTPUT_PATH_VAR UA_STYLESHEET_COMPILER_BINARY
+    # The host provides only the C++ symbols needed for parsing the user agent sheets.
+    WITHOUT_UNREACHED_CXX_SYMBOLS
+)
+set(PREPARSED_UA_STYLESHEETS_RS "${CMAKE_CURRENT_BINARY_DIR}/CSS/PreparsedUserAgentStyleSheets.rs")
+add_custom_command(
+    OUTPUT "${PREPARSED_UA_STYLESHEETS_RS}"
+    COMMAND "${UA_STYLESHEET_COMPILER_BINARY}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CSS/Default.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CSS/QuirksMode.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/MathML/Default.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/SVG/Default.css"
+        "${PREPARSED_UA_STYLESHEETS_RS}"
+    DEPENDS
+        "${UA_STYLESHEET_COMPILER_BINARY}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CSS/Default.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CSS/QuirksMode.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/MathML/Default.css"
+        "${CMAKE_CURRENT_SOURCE_DIR}/SVG/Default.css"
+    COMMENT "Pre-parsing user-agent style sheets"
+    VERBATIM
+)
+add_custom_target(generate_preparsed_ua_stylesheets DEPENDS "${PREPARSED_UA_STYLESHEETS_RS}")
+add_dependencies(ladybird_codegen_accumulator generate_preparsed_ua_stylesheets)
+
+# The bindings archive includes the LibJS runtime once, with LibJS's features.
 import_rust_crate(
     MANIFEST_PATH Bindings/Rust/Cargo.toml
     CRATE_NAME libweb_bindings_rust
@@ -611,7 +457,11 @@ import_rust_crate(
     # The copy of libgfx_rust in this crate, which TestRustCrateCopies reaches by name.
     KEEP_SYMBOLS ladybird_gfx_register_rust_crate_copy
     # The bindings of the interfaces implemented in Rust, which generating the bindings writes and the crate includes.
-    ENVIRONMENT "LIBWEB_RUST_BINDINGS=${CMAKE_CURRENT_BINARY_DIR}/Bindings/RustBindings.rs"
+    ENVIRONMENT
+        "LIBWEB_RUST_BINDINGS=${CMAKE_CURRENT_BINARY_DIR}/Bindings/RustBindings.rs"
+        "LIBWEB_PREPARSED_UA_STYLESHEETS=${PREPARSED_UA_STYLESHEETS_RS}"
+    # The build has to make the tables before it builds the crate, whichever target asks for the crate first.
+    GENERATED_SOURCES "${PREPARSED_UA_STYLESHEETS_RS}"
 )
 # Rust/ffi_headers runs the build script of libweb_rust to generate these headers.
 generate_rust_ffi_headers(
@@ -620,23 +470,35 @@ generate_rust_ffi_headers(
     FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
     FFI_HEADERS
         HTMLTokenizerRustFFI.h
+        Fetch/RustFFI.h
         MediaClient/RustFFI.h
+        MediaCapture/ScreenCaptureRustFFI.h
         HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h
-        SVG/ParserRustFFI.h
-        SelectorRustFFI.h
         StyleValueRustFFI.h
         ValueParserRustFFI.h
         ComputedValuesRustFFI.h
         StyleEngineRustFFI.h
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
-        Compositor/RenderClockRustFFI.h
+        Compositor/CompositorRustFFI.h
         Animations/RustFFI.h
         DOM/RustFFI.h
+        DOM/Attr.h
+        DOM/CDATASection.h
+        DOM/CharacterData.h
+        DOM/Comment.h
+        DOM/DocumentFragment.h
+        DOM/DocumentType.h
         DOM/NodeClassHeadersGenerated.h
         DOM/NodeClassesGenerated.h
+        DOM/ParentNode.h
+        DOM/ProcessingInstruction.h
+        DOM/ShadowRoot.h
+        DOM/Text.h
+        DOM/XMLDocument.h
+        HTML/FormAssociatedTextControlElement.h
         HTML/HTMLAnchorElement.h
         HTML/HTMLAreaElement.h
         HTML/HTMLAudioElement.h
@@ -644,6 +506,7 @@ generate_rust_ffi_headers(
         HTML/HTMLBaseElement.h
         HTML/HTMLBodyElement.h
         HTML/HTMLButtonElement.h
+        HTML/HTMLCanvasElement.h
         HTML/HTMLDListElement.h
         HTML/HTMLDataElement.h
         HTML/HTMLDataListElement.h
@@ -651,23 +514,34 @@ generate_rust_ffi_headers(
         HTML/HTMLDialogElement.h
         HTML/HTMLDirectoryElement.h
         HTML/HTMLDivElement.h
+        HTML/HTMLDocument.h
+        HTML/HTMLEmbedElement.h
+        HTML/HTMLElement.h
         HTML/HTMLFieldSetElement.h
         HTML/HTMLFontElement.h
         HTML/HTMLFormElement.h
+        HTML/HTMLFrameElement.h
         HTML/HTMLFrameSetElement.h
         HTML/HTMLHRElement.h
         HTML/HTMLHeadElement.h
         HTML/HTMLHeadingElement.h
+        HTML/HTMLHtmlElement.h
+        HTML/HTMLIFrameElement.h
+        HTML/HTMLImageElement.h
+        HTML/HTMLInputElement.h
         HTML/HTMLLIElement.h
         HTML/HTMLLabelElement.h
         HTML/HTMLLegendElement.h
+        HTML/HTMLLinkElement.h
         HTML/HTMLMapElement.h
         HTML/HTMLMarqueeElement.h
+        HTML/HTMLMediaElement.h
         HTML/HTMLMenuElement.h
         HTML/HTMLMetaElement.h
         HTML/HTMLMeterElement.h
         HTML/HTMLModElement.h
         HTML/HTMLOListElement.h
+        HTML/HTMLObjectElement.h
         HTML/HTMLOptGroupElement.h
         HTML/HTMLOptionElement.h
         HTML/HTMLOutputElement.h
@@ -683,6 +557,7 @@ generate_rust_ffi_headers(
         HTML/HTMLSlotElement.h
         HTML/HTMLSourceElement.h
         HTML/HTMLSpanElement.h
+        HTML/HTMLStyleElement.h
         HTML/HTMLSummaryElement.h
         HTML/HTMLTableCaptionElement.h
         HTML/HTMLTableCellElement.h
@@ -691,21 +566,29 @@ generate_rust_ffi_headers(
         HTML/HTMLTableRowElement.h
         HTML/HTMLTableSectionElement.h
         HTML/HTMLTemplateElement.h
+        HTML/HTMLTextAreaElement.h
         HTML/HTMLTimeElement.h
         HTML/HTMLTitleElement.h
+        HTML/HTMLTrackElement.h
         HTML/HTMLUListElement.h
         HTML/HTMLUnknownElement.h
+        HTML/HTMLVideoElement.h
+        HTML/NavigableContainer.h
         MathML/MathMLAnchorElement.h
+        MathML/MathMLElement.h
         MathML/MathMLMiElement.h
         MathML/MathMLMspaceElement.h
         SVG/SVGAElement.h
         SVG/SVGAnimateElement.h
         SVG/SVGAnimateMotionElement.h
         SVG/SVGAnimateTransformElement.h
+        SVG/SVGAnimationElement.h
+        SVG/SVGComponentTransferFunctionElement.h
         SVG/SVGDefsElement.h
         SVG/SVGCircleElement.h
         SVG/SVGClipPathElement.h
         SVG/SVGDescElement.h
+        SVG/SVGElement.h
         SVG/SVGEllipseElement.h
         SVG/SVGFEBlendElement.h
         SVG/SVGFEColorMatrixElement.h
@@ -722,6 +605,7 @@ generate_rust_ffi_headers(
         SVG/SVGFEFuncGElement.h
         SVG/SVGFEFuncRElement.h
         SVG/SVGFEGaussianBlurElement.h
+        SVG/SVGFEImageElement.h
         SVG/SVGFEMergeElement.h
         SVG/SVGFEMergeNodeElement.h
         SVG/SVGFEMorphologyElement.h
@@ -733,6 +617,10 @@ generate_rust_ffi_headers(
         SVG/SVGFilterElement.h
         SVG/SVGForeignObjectElement.h
         SVG/SVGGElement.h
+        SVG/SVGGeometryElement.h
+        SVG/SVGGradientElement.h
+        SVG/SVGGraphicsElement.h
+        SVG/SVGImageElement.h
         SVG/SVGLinearGradientElement.h
         SVG/SVGLineElement.h
         SVG/SVGMarkerElement.h
@@ -740,26 +628,37 @@ generate_rust_ffi_headers(
         SVG/SVGMetadataElement.h
         SVG/SVGMPathElement.h
         SVG/SVGPathElement.h
+        SVG/SVGPatternElement.h
         SVG/SVGPolygonElement.h
         SVG/SVGPolylineElement.h
         SVG/SVGRadialGradientElement.h
         SVG/SVGRectElement.h
+        SVG/SVGSVGElement.h
         SVG/SVGScriptElement.h
         SVG/SVGSetElement.h
         SVG/SVGStopElement.h
+        SVG/SVGStyleElement.h
         SVG/SVGSwitchElement.h
         SVG/SVGSymbolElement.h
+        SVG/SVGTextContentElement.h
+        SVG/SVGTextPositioningElement.h
         SVG/SVGTSpanElement.h
         SVG/SVGTextElement.h
         SVG/SVGTextPathElement.h
         SVG/SVGTitleElement.h
+        SVG/SVGUseElement.h
+        SVG/SVGViewElement.h
 )
 add_dependencies(LibWeb libweb_rust_ffi_headers-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Bindings/Rust/Cargo.toml CRATE_NAME libweb_bindings_rust)
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust)
+test_rust_crate(MANIFEST_PATH CSS/Syntax/Rust/Cargo.toml CRATE_NAME libweb_css_syntax IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH CSS/Parser/Rust/Cargo.toml CRATE_NAME libweb_css_parser IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH WebAudio/Rust/Cargo.toml CRATE_NAME libweb_webaudio IN libweb_bindings_rust)
+test_rust_crate(MANIFEST_PATH HTML/Parser/Rust/Cargo.toml CRATE_NAME libweb_html_tokenizer IN libweb_bindings_rust)
 
 target_link_libraries(LibWeb PRIVATE libweb_bindings_rust)
 get_target_property(_libweb_rust_lib libweb_bindings_rust IMPORTED_LOCATION)
@@ -794,4 +693,4 @@ endif()
 
 generate_js_bindings(LibWeb)
 # The bindings crate includes the Rust bindings that generating the bindings writes.
-add_dependencies(libweb_bindings_rust-build generate_bindings)
+add_dependencies(libweb_bindings_rust-build generate_bindings generate_preparsed_ua_stylesheets)

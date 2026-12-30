@@ -112,12 +112,14 @@ pub(super) fn describe(state: &RetainedState, node: StyleNodeID, name_of: &dyn F
 
 pub(super) fn pseudo_element_name(kind: u8) -> String {
     use super::super::publication::pseudo_kind::{
-        AFTER, BACKDROP, BEFORE, FIRST_LETTER, MARKER, SEARCH_TEXT, SEARCH_TEXT_CURRENT, SELECTION, SPELLING_ERROR,
+        AFTER, BACKDROP, BEFORE, FIRST_LETTER, FIRST_LINE, MARKER, SEARCH_TEXT, SEARCH_TEXT_CURRENT, SELECTION,
+        SPELLING_ERROR,
     };
     match kind {
         BEFORE => "::before".to_owned(),
         AFTER => "::after".to_owned(),
         FIRST_LETTER => "::first-letter".to_owned(),
+        FIRST_LINE => "::first-line".to_owned(),
         SELECTION => "::selection".to_owned(),
         SEARCH_TEXT => "::search-text".to_owned(),
         SEARCH_TEXT_CURRENT => "::search-text:current".to_owned(),
@@ -130,7 +132,7 @@ pub(super) fn pseudo_element_name(kind: u8) -> String {
 
 pub(super) fn pseudo_element_target_name(target: super::PseudoElementTarget) -> String {
     match target.is_custom_highlight() {
-        true => format!("::highlight() of atom {}", target.highlight_name.0),
+        true => format!("::highlight() of atom {}", target.name.0),
         false => pseudo_element_name(target.kind),
     }
 }
@@ -383,7 +385,10 @@ pub(super) fn differences_by_element(
         std::iter::successors(state.projection.inheritance_parent(node), |&ancestor| {
             state.projection.inheritance_parent(ancestor)
         })
-        .any(|ancestor| cold.get(ancestor).is_none_or(|record| !record.is_displayed()))
+        .any(|ancestor| {
+            cold.get(ancestor)
+                .is_none_or(|record| !state.displays_descendants(ancestor, record))
+        })
     };
     for node in state.projection.style_preorder(root) {
         match (live.get(node), cold.get(node)) {
@@ -453,8 +458,12 @@ pub(super) fn installed_differences(
         //     which no pass keeps current and the host installs none of. What the host holds for an
         //     element that is itself not displayed is what a read below it last sampled, and a read
         //     of it demands its style again.
-        let hidden = std::iter::successors(Some(node), |&ancestor| state.projection.inheritance_parent(ancestor))
-            .any(|ancestor| live.get(ancestor).is_none_or(|record| !record.is_displayed()));
+        let hidden = std::iter::successors(Some(node), |&ancestor| state.projection.inheritance_parent(ancestor)).any(
+            |ancestor| {
+                live.get(ancestor)
+                    .is_none_or(|record| !state.displays_descendants(ancestor, record))
+            },
+        );
         if hidden {
             continue;
         }

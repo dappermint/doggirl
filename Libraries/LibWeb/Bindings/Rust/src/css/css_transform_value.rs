@@ -13,14 +13,14 @@ use libweb_rust::typed_om::RetainedStyleValue;
 use super::css_style_value::{AnyCSSStyleValue, CSSStyleValue, PerformTypeCheck};
 use super::css_transform_component::{AnyCSSTransformComponent, create_dom_matrix};
 use super::typed_om;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::geometry::dom_matrix::DOMMatrix;
-use crate::geometry::dom_matrix_read_only::DOMMatrixReadOnly;
 use crate::geometry::matrix::Matrix4;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSTransformValue {
     style_value: CSSStyleValue,
     transforms: GcRefCell<Vec<AnyCSSTransformComponent>>,
@@ -28,11 +28,7 @@ pub(crate) struct CSSTransformValue {
 
 impl Wrappable for CSSTransformValue {}
 
-impl Inherits<CSSStyleValue> for CSSTransformValue {
-    fn parent(&self) -> &CSSStyleValue {
-        &self.style_value
-    }
-}
+inherits!(CSSTransformValue, CSSStyleValue, style_value);
 
 impl CSSTransformValue {
     pub(crate) fn create(vm: &Vm, transforms: &MarkedVec<'_, AnyCSSTransformComponent>) -> Ref<Self> {
@@ -62,10 +58,6 @@ impl CSSTransformValue {
 
         // 2. Return a new CSSTransformValue whose values to iterate over is transforms.
         Ok(Self::create(cx.vm(), &transforms))
-    }
-
-    pub(crate) fn style_value(&self) -> &CSSStyleValue {
-        &self.style_value
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-csstransformvalue-length
@@ -132,7 +124,6 @@ impl CSSTransformValue {
             // 1. Let funcMatrix be the DOMMatrix returned by calling toMatrix() on func.
             // AD-HOC: This can throw exceptions.
             let function_matrix = function.to_matrix(vm)?;
-            let function_matrix = <DOMMatrix as Inherits<DOMMatrixReadOnly>>::parent(&function_matrix);
 
             // 2. Set matrix to the result of multiplying matrix and the matrix represented by funcMatrix.
             matrix = matrix.multiplied(function_matrix.matrix());

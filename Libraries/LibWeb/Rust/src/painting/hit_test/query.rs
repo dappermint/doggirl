@@ -40,14 +40,19 @@ impl<'a> DepthSortingState<'a> {
         }
     }
 
-    fn sorting_contexts(&mut self) -> &SortingContexts {
-        self.sorting_contexts
-            .get_or_insert_with(|| self.tree.resolve_sorting_contexts())
+    fn sorting_contexts(&mut self) -> Option<&SortingContexts> {
+        if !self.world_transforms.has_sorting_contexts() {
+            return None;
+        }
+        Some(
+            self.sorting_contexts
+                .get_or_insert_with(|| self.tree.resolve_sorting_contexts()),
+        )
     }
 
     pub(super) fn group_for(&mut self, spatial: SpatialNodeIndex) -> Option<u32> {
-        let contexts = self.sorting_contexts();
-        if contexts.is_empty() || contexts.leaf_by_node[spatial.0 as usize] == NO_SORTING_CONTEXT {
+        let contexts = self.sorting_contexts()?;
+        if contexts.leaf_by_node[spatial.0 as usize] == NO_SORTING_CONTEXT {
             None
         } else {
             Some(
@@ -59,10 +64,7 @@ impl<'a> DepthSortingState<'a> {
     }
 
     pub(super) fn depth_key_for(&mut self, spatial: SpatialNodeIndex) -> Option<i64> {
-        let contexts = self.sorting_contexts();
-        if contexts.is_empty() {
-            return None;
-        }
+        let contexts = self.sorting_contexts()?;
         let leaf = contexts.leaf_by_node[spatial.0 as usize];
         if leaf == NO_SORTING_CONTEXT {
             return None;
@@ -89,17 +91,16 @@ pub(super) fn item_contains_point(
     layout_arena: &impl PaintRead,
     callbacks: &FfiHitTestQueryCallbacks,
     item: &HitTestItem,
-    local: FloatPoint,
+    page_point: FloatPoint,
 ) -> bool {
-    let local_point = to_css_point(local);
+    let FloatPoint { x, y } = page_point;
+    let page_point = PagePoint::new(to_css_point(page_point));
+    let rect = item.rect.on_page();
+    let rect_contains_point = || rect.contains_point(page_point.on_page());
     match item.kind {
-        HitTestItemKind::Box => {
-            item.rect.contains_point(local_point) && item.border_radii.contains(local_point, item.rect)
-        }
+        HitTestItemKind::Box => rect_contains_point() && item.border_radii.contains(page_point.on_page(), rect),
         HitTestItemKind::SvgPath => {
             // SVG paths test in float: their local units can map to many device pixels each.
-            let rect = item.rect;
-            let FloatPoint { x, y } = local;
             let in_rect = x >= rect.left().to_float()
                 && x < rect.right().to_float()
                 && y >= rect.top().to_float()
@@ -117,8 +118,8 @@ pub(super) fn item_contains_point(
                         .as_ref()
                         .is_some_and(|stroke| stroke.contains(path, x, y)))
         }
-        HitTestItemKind::TextFragment => item.rect.contains_point(local_point),
-        HitTestItemKind::EmptyEditable => item.rect.contains_point(local_point),
+        HitTestItemKind::TextFragment => rect_contains_point(),
+        HitTestItemKind::EmptyEditable => rect_contains_point(),
         HitTestItemKind::ChromeWidget => {
             if !layout_arena.paintable_row_is_populated(item.paintable) {
                 return false;
@@ -131,7 +132,7 @@ pub(super) fn item_contains_point(
             let rows = layout_arena;
             let chrome_geometry = ChromeGeometry::for_hit_test_query(rows, callbacks);
             match item.chrome_widget_kind {
-                1 => chrome_geometry.resizer_contains(node, local_point),
+                1 => chrome_geometry.resizer_contains(node, page_point),
                 2 | 3 => {
                     let direction = if item.chrome_widget_kind == 2 {
                         ScrollDirection::Horizontal
@@ -142,8 +143,8 @@ pub(super) fn item_contains_point(
                     // compositor grows a hovered scrollbar, which is hit tested here as it is before it grows.
                     !scrollbar_is_hidden(rows, node, direction)
                         && chrome_geometry
-                            .absolute_scrollbar_rect(node, direction, false)
-                            .is_some_and(|rect| rect.contains_point(local_point))
+                            .page_scrollbar_rect(node, direction, false)
+                            .is_some_and(|rect| rect.on_page().contains_point(page_point.on_page()))
                 }
                 _ => false,
             }

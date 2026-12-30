@@ -53,6 +53,14 @@ impl DisplayListChunkStores {
         self.state.lock().unwrap().clients.entry(client).or_default();
     }
 
+    pub fn clients(&self) -> Vec<WebContentClientId> {
+        self.state.lock().unwrap().clients.keys().copied().collect()
+    }
+
+    pub fn has_client(&self, client: WebContentClientId) -> bool {
+        self.state.lock().unwrap().clients.contains_key(&client)
+    }
+
     /// Forgets the chunks `client` sent, which is gone.
     pub fn forget_client(&self, client: WebContentClientId) {
         let chunks = self.state.lock().unwrap().clients.remove(&client);

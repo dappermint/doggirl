@@ -8,18 +8,14 @@
 
 //! PromiseRejectionEvent, https://html.spec.whatwg.org/multipage/webappapis.html#promiserejectionevent
 
-use core::cell::Cell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 /// The dictionary PromiseRejectionEventInit of HTML/PromiseRejectionEvent.idl.
 pub(crate) struct PromiseRejectionEventInit {
@@ -30,42 +26,32 @@ pub(crate) struct PromiseRejectionEventInit {
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#promiserejectionevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct PromiseRejectionEvent {
-    event: CppEvent,
+    event: Event,
     promise: StoredValue,
     reason: StoredValue,
     /// The realm of the wrapper world whose listeners alone the event is dispatched to, if it is for one world.
-    world_realm: Cell<Option<Gc<Realm>>>,
+    world_realm: RecordedCell<Option<Gc<Realm>>>,
 }
 
-impl Wrappable for PromiseRejectionEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(PromiseRejectionEvent, Event, event);
+
+impl Wrappable for PromiseRejectionEvent {}
 
 impl PromiseRejectionEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
         event_name: &Utf16String,
         event_init: PromiseRejectionEventInit,
     ) -> Ref<PromiseRejectionEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.parent.bubbles,
-            event_init.parent.cancelable,
-            event_init.parent.composed,
-        );
-        let object = allocate(vm, |_| PromiseRejectionEvent {
+        let event = Event::new::<PromiseRejectionEvent>(event_name, &event_init.parent);
+        allocate(vm, |_| PromiseRejectionEvent {
             event,
             promise: event_init.promise,
             reason: event_init.reason.unwrap_or(StoredValue::UNDEFINED),
-            world_realm: Cell::new(None),
-        });
-        object.event.set_owner(object);
-        object
+            world_realm: RecordedCell::new(None),
+        })
     }
 
     pub(crate) fn construct(
@@ -73,18 +59,14 @@ impl PromiseRejectionEvent {
         r#type: Utf16String,
         event_init_dict: PromiseRejectionEventInit,
     ) -> WebIdlResult<Ref<PromiseRejectionEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict))
     }
 
     /// Makes the event, which reports a rejection of a promise of the wrapper world of the realm, one that is
     /// dispatched only to the listeners of that world.
     pub(crate) fn set_for_world_of(&self, realm: Gc<Realm>) {
         self.world_realm.set(Some(realm));
-        self.event.set_for_one_world();
+        self.event.core().set_for_one_world();
     }
 
     /// The realm of the wrapper world whose listeners alone the event is dispatched to, if it is for one world.

@@ -4,15 +4,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::RefCell;
+use core::hash::BuildHasher;
 use core::ops::ControlFlow;
+
+use foldhash::fast::RandomState;
+use hashbrown::HashTable;
+use smallvec::SmallVec;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::property_key::PropertyKey;
 
@@ -23,480 +27,331 @@ pub struct PropertyMetadata {
     pub attributes: PropertyAttributes,
 }
 
-#[derive(Clone)]
-pub struct Entry {
-    pub property_key: PropertyKey,
-    pub offset: u32,
-    pub attributes: u16,
-    pub enum_index: u16,
-}
-
-impl Entry {
-    pub fn metadata(&self) -> PropertyMetadata {
-        PropertyMetadata {
-            offset: self.offset,
-            attributes: PropertyAttributes::new(self.attributes as u8),
-        }
-    }
-}
-
-/// The properties of the shapes along a chain of transitions, which share one array. A shape sees the entries whose
-/// enum index is below its property count. Entries are sorted by key identity bits, and the enum indices keep insertion order.
+/// Each shape sees a prefix of its descriptor array. Appending a property extends the prefix for the
+/// new shape without disturbing the old ones. A dictionary shape owns the whole array and can change it.
 #[repr(C)]
+#[derive(libgc_api::Trace)]
 pub struct DescriptorArray {
     header: CellHeader,
-    entries: GcRefCell<Vec<Entry>>,
-    entry_indices_by_enum_index: RefCell<Vec<u32>>,
-    hash_index: RefCell<Vec<u16>>,
+    entries: GcRefCell<PropertyTable>,
 }
 
 define_cell!(DescriptorArray, Other);
 
-// SAFETY: The keys of the entries are the only cells a descriptor array reaches.
-unsafe impl Trace for DescriptorArray {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // SAFETY: Nothing writes the entries while a collection traces them.
-        for entry in unsafe { self.entries.borrow_for_trace() } {
-            entry.property_key.trace(visitor);
+const LINEAR_SEARCH_LIMIT: usize = 16;
+
+/// Keys, attributes and the object's values have the same slot number. Only large tables need a hash
+/// index, and only dictionaries that have moved a property need to remember insertion order separately.
+#[derive(Clone, Default, libgc_api::Trace)]
+pub(super) struct PropertyTable {
+    keys: Vec<PropertyKey>,
+    #[gc(untraced)]
+    attributes: SmallVec<[PropertyAttributes; LINEAR_SEARCH_LIMIT]>,
+    /// A clear bit rules out the key for all shapes sharing this table. Deletion leaves the bit set
+    /// since another key may share it.
+    key_filter: u32,
+    #[gc(untraced)]
+    index: Option<Box<PropertyIndex>>,
+    #[gc(untraced)]
+    order: Option<Box<EnumerationOrder>>,
+    /// Delete transitions along the chain of shapes leading here.
+    delete_transition_count: u32,
+}
+
+#[derive(Clone)]
+struct PropertyIndex {
+    offsets: HashTable<u32>,
+    hasher: RandomState,
+}
+
+impl PropertyIndex {
+    fn new(keys: &Vec<PropertyKey>) -> Box<Self> {
+        let mut index = Self {
+            // Include space reserved for the rest of the keys when building an object in one go.
+            offsets: HashTable::with_capacity(keys.capacity()),
+            hasher: RandomState::default(),
+        };
+        for offset in 0..keys.len() as u32 {
+            index.insert(keys, offset);
         }
+        Box::new(index)
+    }
+
+    fn insert(&mut self, keys: &[PropertyKey], offset: u32) {
+        self.offsets
+            .insert_unique(self.hasher.hash_one(&keys[offset as usize]), offset, |&i| {
+                self.hasher.hash_one(&keys[i as usize])
+            });
     }
 }
 
-pub const MAX_DESCRIPTOR_COUNT: u32 = u16::MAX as u32 + 1;
-
-#[inline(always)]
-fn hash_slot(key_bits: usize, cap: usize) -> usize {
-    let mask = cap - 1;
-    let shift = 64 - cap.trailing_zeros();
-    ((key_bits as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize & mask
+fn key_bit(key: &PropertyKey) -> u32 {
+    // Mix the bits of both aligned pointers and inline strings before taking the high five bits.
+    let hash = (key.raw_bits() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    1 << (hash >> 59)
 }
 
-// PropertyKey equality is raw bit equality and Symbol is not movable, so raw_bits() stays invariant
-// for the lifetime of an entry and avoids hashing during binary search.
-#[inline]
-fn find(entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) -> Option<usize> {
-    let key_bits = property_key.raw_bits();
-    let len = entries.len();
-    if len <= 12 {
-        for (index, entry) in entries.iter().enumerate() {
-            let entry_bits = entry.property_key.raw_bits();
-            if entry_bits == key_bits {
-                if u32::from(entry.enum_index) < descriptor_count {
-                    return Some(index);
-                }
-            } else if entry_bits > key_bits {
-                return None;
+impl PropertyTable {
+    pub fn reserve(&mut self, capacity: usize) {
+        self.keys.reserve_exact(capacity);
+        self.attributes.reserve_exact(capacity);
+    }
+
+    pub fn keys(&self) -> &[PropertyKey] {
+        &self.keys
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.keys.shrink_to_fit();
+        self.attributes.shrink_to_fit();
+        if let Some(index) = &mut self.index {
+            index
+                .offsets
+                .shrink_to_fit(|&i| index.hasher.hash_one(&self.keys[i as usize]));
+        }
+    }
+
+    fn copy_prefix(&self, _: &DeferGc<'_>, count: u32, removed: Option<u32>) -> Self {
+        if count as usize == self.keys.len() && removed.is_none() {
+            return self.clone();
+        }
+        // Only dictionaries have a separate enumeration order, and they are copied in full.
+        debug_assert!(self.order.is_none());
+        let mut keys = self.keys[..count as usize].to_vec();
+        let mut attributes = SmallVec::from_slice(&self.attributes[..count as usize]);
+        if let Some(offset) = removed {
+            keys.remove(offset as usize);
+            attributes.remove(offset as usize);
+        }
+        Self {
+            index: (keys.len() > LINEAR_SEARCH_LIMIT).then(|| PropertyIndex::new(&keys)),
+            keys,
+            attributes,
+            key_filter: self.key_filter,
+            delete_transition_count: self.delete_transition_count + u32::from(removed.is_some()),
+            order: None,
+        }
+    }
+
+    fn metadata(&self, offset: u32) -> PropertyMetadata {
+        PropertyMetadata {
+            offset,
+            attributes: self.attributes[offset as usize],
+        }
+    }
+
+    #[inline]
+    pub fn find(&self, key: &PropertyKey) -> Option<u32> {
+        if self.key_filter & key_bit(key) == 0 {
+            return None;
+        }
+        if let Some(index) = &self.index {
+            return index
+                .offsets
+                .find(index.hasher.hash_one(key), |&offset| self.keys[offset as usize] == *key)
+                .copied();
+        }
+        self.keys
+            .iter()
+            .position(|candidate| candidate == key)
+            .map(|offset| offset as u32)
+    }
+
+    pub fn append(&mut self, key: PropertyKey, attributes: PropertyAttributes) -> u32 {
+        debug_assert!(self.find(&key).is_none());
+        let offset = self.keys.len();
+        assert!(offset < u32::MAX as usize);
+        let offset = offset as u32;
+        self.key_filter |= key_bit(&key);
+        self.keys.push(key);
+        self.attributes.push(attributes);
+        if let Some(index) = &mut self.index {
+            index.insert(&self.keys, offset);
+        } else if self.keys.len() > LINEAR_SEARCH_LIMIT {
+            self.index = Some(PropertyIndex::new(&self.keys));
+        }
+        if let Some(order) = &mut self.order {
+            order.append(offset);
+        }
+        offset
+    }
+
+    fn swap_remove(&mut self, offset: u32) {
+        let count = self.keys.len() as u32;
+        let last = count - 1;
+        if let Some(index) = &mut self.index {
+            let hash = index.hasher.hash_one(&self.keys[offset as usize]);
+            index
+                .offsets
+                .find_entry(hash, |&i| i == offset)
+                .expect("the property has an index")
+                .remove();
+            if offset != last {
+                let hash = index.hasher.hash_one(&self.keys[last as usize]);
+                *index
+                    .offsets
+                    .find_mut(hash, |&i| i == last)
+                    .expect("the last property has an index") = offset;
             }
         }
-        return None;
-    }
-
-    // Branchless lower-bound binary search to avoid branch mispredictions in hot Shape::lookup calls.
-    let mut base = 0usize;
-    let mut size = len;
-    while size > 1 {
-        let half = size >> 1;
-        let mid = base + half;
-        // SAFETY: `base + (size >> 1) < len` holds by loop invariant.
-        let mid_bits = unsafe { entries.get_unchecked(mid).property_key.raw_bits() };
-        base = if mid_bits < key_bits { mid } else { base };
-        size -= half;
-    }
-    // SAFETY: `len > 12`, so `base < len`.
-    let mut index = base + usize::from(unsafe { entries.get_unchecked(base).property_key.raw_bits() } < key_bits);
-    while index < len {
-        // SAFETY: `index < len`.
-        let entry = unsafe { entries.get_unchecked(index) };
-        if entry.property_key.raw_bits() != key_bits {
-            return None;
+        if offset != last && self.order.is_none() {
+            self.order = Some(Box::new(EnumerationOrder::new(count)));
         }
-        if u32::from(entry.enum_index) < descriptor_count {
-            return Some(index);
+        if let Some(order) = &mut self.order {
+            order.swap_remove(offset);
         }
-        index += 1;
+        self.keys.swap_remove(offset as usize);
+        self.attributes.swap_remove(offset as usize);
     }
-    None
-}
-
-fn set_entry(
-    entries: &mut Vec<Entry>,
-    entry_indices_by_enum_index: &mut Vec<u32>,
-    property_key: &PropertyKey,
-    metadata: PropertyMetadata,
-    enum_index: u32,
-) -> Option<usize> {
-    assert!(enum_index < MAX_DESCRIPTOR_COUNT);
-    let key_bits = property_key.raw_bits();
-    let mut insertion_index = entries.partition_point(|entry| entry.property_key.raw_bits() < key_bits);
-    while insertion_index < entries.len() && entries[insertion_index].property_key.raw_bits() == key_bits {
-        if u32::from(entries[insertion_index].enum_index) <= enum_index {
-            let entry = &mut entries[insertion_index];
-            entry.offset = metadata.offset;
-            entry.attributes = u16::from(metadata.attributes.bits());
-            return None;
-        }
-        insertion_index += 1;
-    }
-
-    let insertion_index_u32 = u32::try_from(insertion_index).expect("the insertion index fits in u32");
-    assert!(enum_index as usize == entry_indices_by_enum_index.len());
-    for entry_index in entry_indices_by_enum_index.iter_mut() {
-        if *entry_index >= insertion_index_u32 {
-            *entry_index += 1;
-        }
-    }
-    entries.insert(
-        insertion_index,
-        Entry {
-            property_key: property_key.clone(),
-            offset: metadata.offset,
-            attributes: u16::from(metadata.attributes.bits()),
-            enum_index: enum_index as u16,
-        },
-    );
-    entry_indices_by_enum_index.push(insertion_index_u32);
-    Some(insertion_index)
-}
-
-fn copy_prefix_parts(other_entries: &[Entry], other_indices: &[u32], descriptor_count: u32) -> (Vec<Entry>, Vec<u32>) {
-    if descriptor_count as usize == other_entries.len() {
-        return (other_entries.to_vec(), other_indices.to_vec());
-    }
-    let count = descriptor_count as usize;
-    let mut entries = Vec::with_capacity(count);
-    let mut entry_indices_by_enum_index = vec![0u32; count];
-    for entry in other_entries {
-        if u32::from(entry.enum_index) < descriptor_count {
-            let new_index = entries.len() as u32;
-            entry_indices_by_enum_index[usize::from(entry.enum_index)] = new_index;
-            entries.push(entry.clone());
-        }
-    }
-    debug_assert_eq!(entries.len(), count);
-    (entries, entry_indices_by_enum_index)
 }
 
 impl DescriptorArray {
-    fn from_parts(_: &DeferGc<'_>, entries: Vec<Entry>, entry_indices_by_enum_index: Vec<u32>) -> Self {
-        Self {
+    pub(super) fn create(vm: &Vm, build: impl FnOnce(&DeferGc<'_>) -> PropertyTable) -> Gc<Self> {
+        vm.heap().allocate(|defer_gc| Self {
             header: CellHeader::for_class(Self::CLASS),
-            entries: GcRefCell::new(entries),
-            entry_indices_by_enum_index: RefCell::new(entry_indices_by_enum_index),
-            hash_index: RefCell::new(Vec::new()),
+            entries: GcRefCell::new(build(defer_gc)),
+        })
+    }
+
+    pub fn copy(&self, vm: &Vm, count: u32) -> Gc<Self> {
+        Self::create(vm, |defer_gc| self.entries.borrow().copy_prefix(defer_gc, count, None))
+    }
+
+    /// Replacing a property repeatedly can keep arbitrarily many shapes and copies of their
+    /// descriptors alive without ever increasing the property count. Bound the number of delete
+    /// transitions on a path by the same limit as the number of properties.
+    pub fn try_copy_without(&self, vm: &Vm, count: u32, offset: u32) -> Option<Gc<Self>> {
+        if self.entries.borrow().delete_transition_count >= MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY {
+            return None;
         }
+        Some(Self::create(vm, |defer_gc| {
+            self.entries.borrow().copy_prefix(defer_gc, count, Some(offset))
+        }))
     }
 
-    pub fn create(vm: &Vm) -> Gc<DescriptorArray> {
-        vm.heap()
-            .allocate(|defer_gc| Self::from_parts(defer_gc, Vec::new(), Vec::new()))
-    }
-
-    /// Creates a descriptor array from entries given in insertion order in O(n log n) instead of repeated O(n) inserts.
-    pub fn create_from_insertion_order(
-        vm: &Vm,
-        count: usize,
-        mut fill: impl FnMut(&mut Vec<Entry>),
-    ) -> Gc<DescriptorArray> {
-        assert!(count <= MAX_DESCRIPTOR_COUNT as usize);
-        vm.heap().allocate(|defer_gc| {
-            let mut entries = Vec::with_capacity(count);
-            fill(&mut entries);
-            debug_assert_eq!(entries.len(), count);
-            entries.sort_unstable_by_key(|entry| (entry.property_key.raw_bits(), entry.enum_index));
-            let mut entry_indices_by_enum_index = vec![0u32; entries.len()];
-            for (index, entry) in entries.iter().enumerate() {
-                entry_indices_by_enum_index[usize::from(entry.enum_index)] = index as u32;
-            }
-            Self::from_parts(defer_gc, entries, entry_indices_by_enum_index)
-        })
-    }
-
-    /// The first `descriptor_count` properties of `other`, in its insertion order.
-    pub fn create_copy(vm: &Vm, other: &DescriptorArray, descriptor_count: u32) -> Gc<DescriptorArray> {
-        assert!(descriptor_count <= MAX_DESCRIPTOR_COUNT);
-        vm.heap().allocate(|defer_gc| {
-            let (entries, entry_indices_by_enum_index) = copy_prefix_parts(
-                &other.entries.borrow(),
-                &other.entry_indices_by_enum_index.borrow(),
-                descriptor_count,
-            );
-            Self::from_parts(defer_gc, entries, entry_indices_by_enum_index)
-        })
+    pub fn slots_are_in_insertion_order(&self) -> bool {
+        self.entries.borrow().order.is_none()
     }
 
     pub fn size(&self) -> u32 {
-        self.entries.borrow().len() as u32
-    }
-
-    #[cold]
-    fn build_hash_index(&self, entries: &[Entry]) {
-        let mut table = self.hash_index.borrow_mut();
-        if !table.is_empty() {
-            return;
-        }
-        let cap = (entries.len() * 2).next_power_of_two().max(32);
-        let mask = cap - 1;
-        table.resize(cap, u16::MAX);
-        for (i, entry) in entries.iter().enumerate() {
-            let mut slot = hash_slot(entry.property_key.raw_bits(), cap);
-            while table[slot] != u16::MAX {
-                slot = (slot + 1) & mask;
-            }
-            table[slot] = i as u16;
-        }
+        self.entries.borrow().keys.len() as u32
     }
 
     #[inline]
-    fn find_hashed(&self, entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) -> Option<usize> {
-        // SAFETY: Mutations only happen in set()/remove(), which clear or incrementally maintain hash_index and never
-        // re-enter lookup().
-        if unsafe { &*self.hash_index.as_ptr() }.is_empty() {
-            self.build_hash_index(entries);
-        }
-        let table = unsafe { &*self.hash_index.as_ptr() };
-        let key_bits = property_key.raw_bits();
-        let cap = table.len();
-        let mask = cap - 1;
-        let mut slot = hash_slot(key_bits, cap);
-        loop {
-            // SAFETY: `slot <= mask < table.len()`.
-            let entry_idx = unsafe { *table.get_unchecked(slot) };
-            if entry_idx == u16::MAX {
-                return None;
-            }
-            // SAFETY: Every valid index in `table` is `< entries.len()`.
-            let entry = unsafe { entries.get_unchecked(entry_idx as usize) };
-            if entry.property_key.raw_bits() == key_bits && u32::from(entry.enum_index) < descriptor_count {
-                return Some(entry_idx as usize);
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    #[inline]
-    pub fn lookup(&self, property_key: &PropertyKey, descriptor_count: u32) -> Option<PropertyMetadata> {
-        // SAFETY: The borrows that change the entries end within the methods of this array, which run
-        // no other code that could get here.
-        let entries = unsafe { &*self.entries.as_ptr() };
-        let len = entries.len();
-        let index = if len > 12 && len < u16::MAX as usize {
-            self.find_hashed(entries, property_key, descriptor_count)?
-        } else {
-            find(entries, property_key, descriptor_count)?
-        };
-        Some(entries[index].metadata())
-    }
-
-    /// Looks up `property_key` without lazily building `hash_index` (for callers that are about to mutate the array).
-    #[inline]
-    pub fn lookup_without_hash_index(
-        &self,
-        property_key: &PropertyKey,
-        descriptor_count: u32,
-    ) -> Option<PropertyMetadata> {
-        // SAFETY: As in `lookup()`.
-        let entries = unsafe { &*self.entries.as_ptr() };
-        let index = find(entries, property_key, descriptor_count)?;
-        Some(entries[index].metadata())
-    }
-
-    /// The key and the attributes of the property with the given enum index.
-    pub fn property_at_enum_index(&self, enum_index: u32) -> (PropertyKey, PropertyMetadata) {
+    pub fn lookup(&self, key: &PropertyKey, count: u32) -> Option<PropertyMetadata> {
         let entries = self.entries.borrow();
-        let entry = &entries[self.entry_indices_by_enum_index.borrow()[enum_index as usize] as usize];
-        (entry.property_key.clone(), entry.metadata())
+        let offset = entries.find(key)?;
+        (offset < count).then(|| entries.metadata(offset))
     }
 
-    /// Whether the property with the given enum index has the key and the attributes.
-    ///
-    /// OPTIMIZATION: Adding a property that some object of the shape already got comes through here, so it takes no
-    /// borrows of the cells.
-    #[inline(always)]
-    pub fn has_property_at_enum_index(
-        &self,
-        enum_index: u32,
-        property_key: &PropertyKey,
-        attributes: PropertyAttributes,
-    ) -> bool {
-        // SAFETY: The borrows that change the entries and the indices end within the methods of this array, which run
-        // no other code that could get here.
-        let (entries, entry_indices) =
-            unsafe { (&*self.entries.as_ptr(), &*self.entry_indices_by_enum_index.as_ptr()) };
-        let entry = &entries[entry_indices[enum_index as usize] as usize];
-        entry.property_key == *property_key && entry.metadata().attributes == attributes
+    pub fn property_at_enum_index(&self, index: u32) -> (PropertyKey, PropertyMetadata) {
+        let entries = self.entries.borrow();
+        debug_assert!(entries.order.is_none());
+        (entries.keys[index as usize].clone(), entries.metadata(index))
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn key_at_offset(&self, offset: u32) -> PropertyKey {
+        self.entries.borrow().keys[offset as usize].clone()
+    }
+
+    pub fn attributes_at_offset(&self, offset: u32) -> PropertyAttributes {
+        self.entries.borrow().attributes[offset as usize]
+    }
+
+    pub fn metadata_of_key_at_enum_index(&self, index: u32, key: &PropertyKey) -> Option<PropertyMetadata> {
+        let entries = self.entries.borrow();
+        debug_assert!(entries.order.is_none());
+        (entries.keys[index as usize] == *key).then(|| entries.metadata(index))
     }
 
     #[inline]
-    pub fn metadata_at_offset(&self, offset: u32, descriptor_count: u32) -> Option<PropertyMetadata> {
-        // SAFETY: The borrows that change the entries and the indices end within the methods of this array, which run
-        // no other code that could get here.
-        let (entries, entry_indices) =
-            unsafe { (&*self.entries.as_ptr(), &*self.entry_indices_by_enum_index.as_ptr()) };
-        let count = descriptor_count as usize;
-        if (offset as usize) < count {
-            let entry = &entries[entry_indices[offset as usize] as usize];
-            if entry.offset == offset {
-                return Some(entry.metadata());
-            }
-        }
-        for &entry_index in &entry_indices[..count] {
-            let entry = &entries[entry_index as usize];
-            if entry.offset == offset {
-                return Some(entry.metadata());
-            }
-        }
-        None
+    pub fn has_property_at_enum_index(&self, index: u32, key: &PropertyKey, attributes: PropertyAttributes) -> bool {
+        self.metadata_of_key_at_enum_index(index, key)
+            .is_some_and(|metadata| metadata.attributes == attributes)
     }
 
-    pub fn set(&self, vm: &Vm, property_key: &PropertyKey, metadata: PropertyMetadata, enum_index: u32) {
-        let (inserted, new_len) = {
-            let mut entries = self.entries.borrow_mut(vm);
-            let mut entry_indices = self.entry_indices_by_enum_index.borrow_mut();
-            let inserted = set_entry(&mut entries, &mut entry_indices, property_key, metadata, enum_index);
-            (inserted, entries.len())
-        };
-        let Some(insertion_index) = inserted else {
-            return;
-        };
-        let mut table = self.hash_index.borrow_mut();
-        if table.is_empty() {
-            return;
-        }
-        if new_len * 2 > table.len() || new_len >= u16::MAX as usize {
-            table.clear();
-            return;
-        }
-        let insertion_index_u16 = insertion_index as u16;
-        for slot in &mut *table {
-            if *slot != u16::MAX && *slot >= insertion_index_u16 {
-                *slot += 1;
-            }
-        }
-        let cap = table.len();
-        let mask = cap - 1;
-        let mut slot = hash_slot(property_key.raw_bits(), cap);
-        while table[slot] != u16::MAX {
-            slot = (slot + 1) & mask;
-        }
-        table[slot] = insertion_index_u16;
+    pub fn append(&self, vm: &Vm, key: &PropertyKey, attributes: PropertyAttributes) {
+        self.entries.borrow_mut(vm).append(key.clone(), attributes);
     }
 
-    pub fn set_attributes(
-        &self,
-        vm: &Vm,
-        property_key: &PropertyKey,
-        attributes: PropertyAttributes,
-        descriptor_count: u32,
-    ) {
+    pub fn set_attributes(&self, vm: &Vm, key: &PropertyKey, attributes: PropertyAttributes) {
         let mut entries = self.entries.borrow_mut(vm);
-        let index = find(&entries, property_key, descriptor_count).expect("the property has a descriptor");
-        entries[index].attributes = u16::from(attributes.bits());
+        let offset = entries.find(key).expect("the property has a descriptor");
+        entries.attributes[offset as usize] = attributes;
     }
 
-    pub fn remove(&self, vm: &Vm, property_key: &PropertyKey, descriptor_count: u32) {
-        self.hash_index.borrow_mut().clear();
-        let mut entries = self.entries.borrow_mut(vm);
-        let mut entry_indices_by_enum_index = self.entry_indices_by_enum_index.borrow_mut();
-        let index = find(&entries, property_key, descriptor_count).expect("the property has a descriptor");
-
-        let removed_offset = entries[index].offset;
-        let removed_enum_index = entries[index].enum_index;
-        entries.remove(index);
-        entry_indices_by_enum_index.remove(usize::from(removed_enum_index));
-        let index = index as u32;
-        for entry_index in entry_indices_by_enum_index.iter_mut() {
-            if *entry_index > index {
-                *entry_index -= 1;
-            }
-        }
-
-        for entry in entries.iter_mut() {
-            if u32::from(entry.enum_index) >= descriptor_count {
-                continue;
-            }
-            if entry.offset > removed_offset {
-                entry.offset -= 1;
-            }
-            if entry.enum_index > removed_enum_index {
-                entry.enum_index -= 1;
-            }
-        }
+    pub fn swap_remove(&self, vm: &Vm, offset: u32) {
+        self.entries.borrow_mut(vm).swap_remove(offset);
     }
 
-    /// Calls `callback` with the first `descriptor_count` properties in insertion order, until it breaks. The array
-    /// stays borrowed meanwhile, so the callback must not allocate or call anything that takes the VM.
     pub fn for_each_in_insertion_order(
         &self,
         mut callback: impl FnMut(&PropertyKey, PropertyMetadata) -> ControlFlow<()>,
-        descriptor_count: u32,
+        count: u32,
     ) {
         let entries = self.entries.borrow();
-        let entry_indices_by_enum_index = self.entry_indices_by_enum_index.borrow();
-        assert!(descriptor_count as usize <= entry_indices_by_enum_index.len());
-        for enum_index in 0..descriptor_count {
-            let entry = &entries[entry_indices_by_enum_index[enum_index as usize] as usize];
-            assert!(u32::from(entry.enum_index) == enum_index);
-            if callback(&entry.property_key, entry.metadata()).is_break() {
-                return;
+        let mut visit = |offset| callback(&entries.keys[offset as usize], entries.metadata(offset));
+        if let Some(order) = &entries.order {
+            debug_assert_eq!(count as usize, entries.keys.len());
+            for &offset in &order.offsets {
+                if offset != DELETED && visit(offset).is_break() {
+                    break;
+                }
+            }
+        } else {
+            for offset in 0..count {
+                if visit(offset).is_break() {
+                    break;
+                }
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Entry, PropertyMetadata, copy_prefix_parts, find, set_entry};
-    use crate::runtime::property_attributes::PropertyAttributes;
-    use crate::runtime::property_key::PropertyKey;
+const DELETED: u32 = u32::MAX;
 
-    #[test]
-    fn raw_bits_lookup_and_prefix_copy_preserve_order_and_visibility() {
-        let mut entries = Vec::<Entry>::new();
-        let mut indices = Vec::<u32>::new();
-        let keys: Vec<PropertyKey> = (0u32..24)
-            .map(|i| PropertyKey::from_number(u64::from(100 - i)))
-            .collect();
+/// After the first deletion that moves a slot, map enumeration indices to slots and vice versa.
+/// A deletion leaves a hole in the enumeration order, never in the keys or values.
+#[derive(Clone)]
+struct EnumerationOrder {
+    offsets: Vec<u32>,
+    indices: Vec<u32>,
+}
 
-        for (i, key) in keys.iter().enumerate() {
-            set_entry(
-                &mut entries,
-                &mut indices,
-                key,
-                PropertyMetadata {
-                    offset: i as u32,
-                    attributes: PropertyAttributes::new((i & 7) as u8),
-                },
-                i as u32,
-            );
+impl EnumerationOrder {
+    fn new(count: u32) -> Self {
+        let offsets: Vec<_> = (0..count).collect();
+        Self {
+            indices: offsets.clone(),
+            offsets,
         }
+    }
 
-        assert!(
-            entries
-                .windows(2)
-                .all(|w| w[0].property_key.raw_bits() <= w[1].property_key.raw_bits())
-        );
-        for (i, key) in keys.iter().enumerate() {
-            let found = find(&entries, key, 24).expect("entry present");
-            assert_eq!(entries[found].offset, i as u32);
-            assert_eq!(indices[i] as usize, found);
-            assert!(find(&entries, key, i as u32).is_none());
+    fn append(&mut self, offset: u32) {
+        if self.offsets.len() == u32::MAX as usize {
+            self.compact();
         }
+        self.indices.push(self.offsets.len() as u32);
+        self.offsets.push(offset);
+    }
 
-        let (prefix_entries, prefix_indices) = copy_prefix_parts(&entries, &indices, 10);
-        assert_eq!(prefix_entries.len(), 10);
-        assert_eq!(prefix_indices.len(), 10);
-        assert!(
-            prefix_entries
-                .windows(2)
-                .all(|w| w[0].property_key.raw_bits() <= w[1].property_key.raw_bits())
-        );
-        for (i, key) in keys.iter().enumerate() {
-            let expected = (i < 10).then_some(i as u32);
-            let actual = find(&prefix_entries, key, 10).map(|idx| prefix_entries[idx].offset);
-            assert_eq!(actual, expected);
-            if i < 10 {
-                assert_eq!(prefix_entries[prefix_indices[i] as usize].property_key, *key);
-            }
+    fn swap_remove(&mut self, offset: u32) {
+        let removed = self.indices.swap_remove(offset as usize);
+        self.offsets[removed as usize] = DELETED;
+        if let Some(&moved) = self.indices.get(offset as usize) {
+            self.offsets[moved as usize] = offset;
+        }
+        // Keep iteration proportional to the number of live properties even after repeated changes.
+        if self.offsets.len() / 2 >= self.indices.len() {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        self.offsets.retain(|&offset| offset != DELETED);
+        for (index, &offset) in self.offsets.iter().enumerate() {
+            self.indices[offset as usize] = index as u32;
         }
     }
 }

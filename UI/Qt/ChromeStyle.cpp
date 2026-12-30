@@ -87,13 +87,6 @@ QColor chrome_tab_strip_background(QPalette const& palette)
     return Theme::chrome(palette).strip;
 }
 
-// NB: The page never sits right against near-black chrome, so the sidebar beside it is the toolbar's color in the dark
-//     appearances.
-QColor chrome_sidebar_background(QPalette const& palette)
-{
-    return Theme::chrome(palette).sidebar;
-}
-
 QColor crash_reports_dot_color(QPalette const& palette)
 {
     return is_dark(palette) ? QColor(0xF2, 0xA3, 0x3A) : QColor(0xD9, 0x80, 0x0F);
@@ -142,7 +135,6 @@ QColor chrome_control_border(QPalette const&)
     return Theme::panel().separator;
 }
 
-// The active tab shares the color of the toolbar below it.
 QColor chrome_active_tab_surface(QPalette const& palette)
 {
     return Theme::chrome(palette).toolbar;
@@ -203,6 +195,18 @@ QFont chrome_title_font()
     return font;
 }
 
+// The font of the address field and of the titles of its suggestions.
+QFont address_field_font()
+{
+    auto font = QApplication::font();
+#if defined(AK_OS_WINDOWS)
+    // The interface font of Windows is 12 px tall by default, which is small for an address. Other browsers use 14 px.
+    if (auto point_size = font.pointSizeF(); point_size > 0)
+        font.setPointSizeF(point_size * 14 / 12);
+#endif
+    return font;
+}
+
 QColor chrome_destructive_hover()
 {
     return QColor(196, 43, 28);
@@ -247,46 +251,146 @@ QString panel_text_selection_style_sheet(QStringList const& selectors, QColor co
         Theme::panel_text_selection(QPalette::Inactive, text));
 }
 
+QString panel_button_style_sheet(QString const& selector, QString const& primary, int horizontal_padding)
+{
+    auto const& panel = Theme::panel();
+    auto contrast = Theme::has_increased_contrast();
+    // Reserve room for the focus border in the padding. A transparent border dims the edges.
+    auto border = contrast ? qformatted("1px solid {}", style_sheet_color(panel.text)) : QStringLiteral("none");
+    auto padding = contrast ? qformatted("0 {}px", horizontal_padding) : qformatted("1px {}px", horizontal_padding + 1);
+    auto hover = panel.control;
+    hover.setAlphaF((panel.control.alphaF() + panel.pressed.alphaF()) / 2);
+    auto sheet = qformatted(R"(
+{0} {{
+    color: {1};
+    background: {2};
+    border: {3};
+    border-radius: 7px;
+    min-height: 26px;
+    padding: {4};
+    font-size: 13px;
+}}
+
+{0}:hover {{
+    background: {5};
+}}
+
+{0}:pressed,
+{0}:checked {{
+    background: {6};
+}}
+
+{0}:focus {{
+    border: 1px solid {7};
+    padding: 0 {9}px;
+}}
+
+{0}:disabled {{
+    color: {8};
+    background: {2};
+}}
+)",
+        selector, style_sheet_color(panel.text), style_sheet_color(panel.control), border, padding,
+        style_sheet_color(hover), style_sheet_color(panel.pressed),
+        style_sheet_color(over(Theme::focus_edge(), panel.surface)), style_sheet_color(panel.muted), horizontal_padding);
+    if (primary.isEmpty())
+        return sheet;
+
+    auto fill = Theme::primary();
+    return sheet + qformatted(R"(
+{0}:enabled {{
+    color: white;
+    background: {1};
+    font-weight: 500;
+}}
+
+{0}:enabled:hover {{
+    background: {2};
+}}
+
+{0}:enabled:pressed {{
+    background: {3};
+}}
+)",
+               selector + primary, style_sheet_color(fill), style_sheet_color(fill.darker(110)), style_sheet_color(fill.darker(122)));
+}
+
+QString panel_field_style_sheet(QString const& selector)
+{
+    auto const& panel = Theme::panel();
+    auto edge = Theme::has_increased_contrast() ? panel.text : QColor(Qt::transparent);
+    return qformatted(R"(
+{0} {{
+    color: {1};
+    background: {2};
+    border: 1px solid {3};
+    border-radius: 7px;
+    min-height: 26px;
+    padding-left: 9px;
+    padding-right: 9px;
+    font-size: 13px;
+    placeholder-text-color: {4};
+}}
+
+{0}:focus {{
+    border-color: {5};
+}}
+
+{0}:disabled {{
+    color: {4};
+}}
+)",
+        selector, style_sheet_color(panel.text), style_sheet_color(panel.page), style_sheet_color(edge),
+        style_sheet_color(panel.muted), style_sheet_color(over(Theme::focus_edge(), panel.surface)));
+}
+
+static QString text_button_style_sheet(QString const& selector, QColor const& text)
+{
+    return qformatted(R"(
+{0} {{
+    color: {1};
+    background: transparent;
+    border: 0;
+    border-radius: 5px;
+    padding: 4px 6px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+{0}:enabled:hover {{
+    text-decoration: underline;
+}}
+
+{0}:disabled {{
+    color: {2};
+}}
+)",
+        selector, style_sheet_color(text), style_sheet_color(Theme::panel().muted));
+}
+
 QString menu_zoom_row_style_sheet()
 {
     auto const& panel = Theme::panel();
-    auto button_background = over(panel.control, panel.surface);
-
-    // NB: Menus drawn by Qt are drawn by the application style, so that their rows line up on one right edge, which the
-    //     style sheet cannot do. Only the widgets put into menus are styled here.
     return qformatted(R"(
 QWidget#LadybirdMenuZoomRow QLabel {{
     color: {0};
     background: transparent;
 }}
 
-QWidget#LadybirdMenuZoomRow QPushButton {{
-    color: {0};
-    background: {1};
-    border: 0;
-    border-radius: 6px;
-    min-width: 28px;
-    max-width: 28px;
-    min-height: 22px;
-    max-height: 22px;
+QPushButton#LadybirdMenuZoomButton {{
+    min-width: 26px;
+    max-width: 26px;
 }}
 
 QWidget#LadybirdMenuZoomRow QPushButton#LadybirdMenuZoomLevel {{
-    background: transparent;
     min-width: 48px;
     max-width: 48px;
-}}
-
-QWidget#LadybirdMenuZoomRow QPushButton:hover {{
-    background: {2};
-}}
-
-QWidget#LadybirdMenuZoomRow QPushButton:pressed {{
-    background: {3};
+    padding: 0;
 }}
 )",
-        style_sheet_color(panel.text), style_sheet_color(button_background), style_sheet_color(over(panel.pressed, panel.surface)),
-        style_sheet_color(over(panel.pressed, button_background)));
+               style_sheet_color(panel.text))
+        + panel_button_style_sheet("QPushButton#LadybirdMenuZoomButton", {}, 0)
+        + text_button_style_sheet("QPushButton#LadybirdMenuZoomLevel", panel.text);
 }
 
 QString toolbar_container_style_sheet(QPalette const& palette)
@@ -530,10 +634,10 @@ QString location_edit_style_sheet(QPalette const& palette)
     auto not_secure_background = style_sheet_color(chrome.warning_fill);
     auto not_secure_hover = style_sheet_color(warning_hover);
     auto not_secure_pressed = style_sheet_color(warning_pressed);
-    auto zoom_text = style_sheet_color(chrome.muted);
-    auto zoom_background = style_sheet_color(over(panel.control, surface_color));
-    auto zoom_hover = style_sheet_color(over(panel.pressed, surface_color));
-    auto zoom_pressed = style_sheet_color(over(panel.pressed, over(panel.control, surface_color)));
+    auto chip_text = style_sheet_color(chrome.muted);
+    auto chip_background = style_sheet_color(over(panel.control, surface_color));
+    auto chip_hover = style_sheet_color(over(panel.pressed, surface_color));
+    auto chip_pressed = style_sheet_color(over(panel.pressed, over(panel.control, surface_color)));
 
     return qformatted(R"(
 QLineEdit#LadybirdLocationEdit {{
@@ -601,23 +705,6 @@ QToolButton#LadybirdLocationIcon[notSecure="true"][panelOpen="true"] {{
     background: {10};
 }}
 
-QToolButton#LadybirdLocationZoomIndicator {{
-    color: {11};
-    background: {12};
-    border: 0;
-    border-radius: 5px;
-    padding: 0 8px;
-    font-size: 12px;
-}}
-
-QToolButton#LadybirdLocationZoomIndicator:hover {{
-    background: {13};
-}}
-
-QToolButton#LadybirdLocationZoomIndicator:pressed {{
-    background: {14};
-}}
-
 QToolButton#LadybirdInUseChip {{
     color: {11};
     background: {12};
@@ -631,7 +718,8 @@ QToolButton#LadybirdInUseChip:hover {{
     background: {13};
 }}
 
-QToolButton#LadybirdInUseChip:pressed {{
+QToolButton#LadybirdInUseChip:pressed,
+QToolButton#LadybirdInUseChip[panelOpen="true"] {{
     background: {14};
 }}
 
@@ -650,7 +738,7 @@ QLineEdit#LadybirdLocationEdit QToolButton {{
 }}
 )",
                surface, hover, border, focus_border, text, placeholder, hover_border,
-               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, zoom_text, zoom_background, zoom_hover, zoom_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
+               not_secure_text, not_secure_background, not_secure_hover, not_secure_pressed, chip_text, chip_background, chip_hover, chip_pressed, focus, LOCATION_EDIT_CORNER_RADIUS,
                style_sheet_color(chrome.hover), style_sheet_color(panel.pressed))
         + text_selection_style_sheet({ "QLineEdit#LadybirdLocationEdit" }, Theme::address_field_text_selection(palette, QPalette::Active),
             Theme::address_field_text_selection(palette, QPalette::Inactive));
@@ -709,33 +797,28 @@ QString find_in_page_style_sheet(QPalette const&)
     auto no_match_fill = Theme::is_dark() ? QColor(0x3a2225) : QColor(0xfde8e8);
     auto no_match_text = Theme::is_dark() ? QColor(0xff9a8f) : QColor(0xb3261e);
     return qformatted(R"(
-QWidget#LadybirdFindInPageField {{
-    background: {0};
-    border-radius: 7px;
-}}
-
 QWidget#LadybirdFindInPageField QLineEdit {{
-    color: {1};
+    color: {0};
     background: transparent;
     border: 0;
     padding: 0;
 }}
 
 QWidget#LadybirdFindInPageField[noResults="true"] {{
-    background: {5};
+    background: {4};
 }}
 
 QLabel#LadybirdFindInPageResult {{
-    color: {2};
+    color: {1};
     font-size: 12px;
 }}
 
 QLabel#LadybirdFindInPageResult[noResults="true"] {{
-    color: {8};
+    color: {7};
 }}
 
 QPushButton#LadybirdFindInPageButton {{
-    color: {3};
+    color: {2};
     background: transparent;
     border: 0;
     border-radius: 6px;
@@ -744,32 +827,36 @@ QPushButton#LadybirdFindInPageButton {{
 }}
 
 QPushButton#LadybirdFindInPageButton:hover {{
-    background: {4};
+    background: {3};
 }}
 
 QPushButton#LadybirdFindInPageButton:checked {{
     color: #ffffff;
-    background: {6};
+    background: {5};
 }}
 
 QFrame#LadybirdFindInPageSeparator {{
-    background: {7};
+    background: {6};
     border: 0;
 }}
 )",
-               style_sheet_color(panel.page), style_sheet_color(panel.text), style_sheet_color(panel.muted), style_sheet_color(panel.body),
+               style_sheet_color(panel.text), style_sheet_color(panel.muted), style_sheet_color(panel.body),
                style_sheet_color(panel.control), style_sheet_color(no_match_fill), style_sheet_color(Theme::accent_fill()),
                style_sheet_color(panel.separator), style_sheet_color(no_match_text))
+        + panel_field_style_sheet("QWidget#LadybirdFindInPageField")
         + panel_text_selection_style_sheet({ "QWidget#LadybirdFindInPageField QLineEdit" }, panel.text);
 }
 
 QString javascript_dialog_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    auto primary = Theme::primary();
     return qformatted(R"(
 QWidget#LadybirdJavaScriptDialogOverlay {{
     background: rgba(0, 0, 0, 56);
+}}
+
+QWidget#LadybirdJavaScriptDialogOverlay[dimsPage="false"] {{
+    background: transparent;
 }}
 
 QFrame#LadybirdJavaScriptDialogPanel {{
@@ -799,43 +886,11 @@ QLabel#LadybirdJavaScriptDialogMessage {{
     font-size: 13px;
 }}
 
-QFrame#LadybirdJavaScriptDialogPanel QLineEdit {{
-    color: {0};
-    background: {4};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 9px;
-}}
-
 QCheckBox#LadybirdJavaScriptDialogBlockFurtherDialogs {{
-    color: {8};
+    color: {4};
     background: transparent;
     font-size: 12px;
     spacing: 8px;
-}}
-
-QFrame#LadybirdJavaScriptDialogPanel QPushButton {{
-    color: {0};
-    background: {4};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 16px;
-}}
-
-QFrame#LadybirdJavaScriptDialogPanel QPushButton:pressed {{
-    background: {5};
-}}
-
-QFrame#LadybirdJavaScriptDialogPanel QPushButton:default {{
-    color: #ffffff;
-    background: {6};
-    font-weight: 500;
-}}
-
-QFrame#LadybirdJavaScriptDialogPanel QPushButton:default:pressed {{
-    background: {7};
 }}
 
 QFrame#LadybirdJavaScriptDialogPanel QScrollBar:vertical {{
@@ -860,149 +915,132 @@ QFrame#LadybirdJavaScriptDialogPanel QScrollBar::sub-page:vertical {{
     background: transparent;
 }}
 )",
-               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-               style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(primary), style_sheet_color(primary.darker(115)),
-               style_sheet_color(panel.body))
-        + panel_text_selection_style_sheet({ "QFrame#LadybirdJavaScriptDialogPanel QLineEdit" }, panel.text);
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted), style_sheet_color(panel.body))
+        + panel_text_selection_style_sheet({ "QFrame#LadybirdJavaScriptDialogPanel QLineEdit" }, panel.text)
+        + panel_field_style_sheet("QFrame#LadybirdJavaScriptDialogPanel QLineEdit")
+        + panel_button_style_sheet("QFrame#LadybirdJavaScriptDialogPanel QPushButton", ":default");
 }
 
-QString bookmark_dialog_style_sheet(QPalette const& palette)
+// The dialogs of the browser look like a permission prompt. A dialog has a primary button if it asks about something that
+// the user chose to do.
+QString card_dialog_style_sheet(QPalette const&)
 {
-    auto surface = style_sheet_color(chrome_surface(palette));
-    auto recessed = style_sheet_color(chrome_surface_recessed(palette));
-    auto hover = style_sheet_color(chrome_control_surface_hover(palette));
-    auto pressed = style_sheet_color(chrome_control_surface_pressed(palette));
-    auto control_border = style_sheet_color(chrome_control_border(palette));
-    auto accent = style_sheet_color(chrome_accent());
-    auto text = style_sheet_color(chrome_text(palette));
-
+    auto const& panel = Theme::panel();
     return qformatted(R"(
-QDialog#LadybirdBookmarkDialog {{
-    color: {6};
-    background: {0};
+QFrame#LadybirdCardDialog {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 12px;
 }}
 
-QDialog#LadybirdBookmarkDialog QLabel {{
-    color: {6};
+QFrame#LadybirdCardDialog QLabel {{
+    color: {3};
+    background: transparent;
+    border: 0;
+    font-size: 13px;
+}}
+
+QFrame#LadybirdCardDialog QLabel#LadybirdCardDialogTitle {{
+    color: {0};
+    font-size: 15px;
+    font-weight: 600;
+}}
+
+QFrame#LadybirdCardDialog QLabel#LadybirdCardDialogSubtitle {{
+    color: {4};
+    font-size: 12px;
+}}
+)",
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.body), style_sheet_color(panel.muted))
+        + panel_button_style_sheet("QFrame#LadybirdCardDialog QPushButton", "[primary=\"true\"]");
+}
+
+// What only the dialogs about extensions have, on top of the style of all dialogs.
+QString extension_dialog_style_sheet(QPalette const&)
+{
+    auto const& panel = Theme::panel();
+    return qformatted(R"(
+QFrame#LadybirdCardDialog QLabel#LadybirdExtensionDialogHeading {{
+    color: {0};
+    font-weight: 600;
+}}
+
+/* Breeze fills the rectangle behind the scroll bar, and the padding keeps that clear of the rounded corners. */
+QScrollArea#LadybirdExtensionDialogList {{
+    background: {3};
+    border: 1px solid {4};
+    border-radius: 8px;
+    padding: 3px;
+}}
+
+QScrollArea#LadybirdExtensionDialogList:focus {{
+    border-color: {5};
+}}
+
+QWidget#LadybirdExtensionDialogListViewport,
+QWidget#LadybirdExtensionDialogListContent {{
     background: transparent;
     border: 0;
 }}
 
-QDialog#LadybirdBookmarkDialog QLineEdit,
-QDialog#LadybirdBookmarkDialog QComboBox {{
-    color: {6};
-    background: {1};
-    border: 1px solid transparent;
-    border-radius: 7px;
-    min-height: 26px;
-    padding: 2px 9px;
-}}
-
-QDialog#LadybirdBookmarkDialog QLineEdit:focus,
-QDialog#LadybirdBookmarkDialog QComboBox:focus {{
-    border-color: {5};
-}}
-
-QDialog#LadybirdBookmarkDialog QComboBox {{
-    padding-right: 24px;
-    /* Use the list popup so its rows can be styled on macOS. */
-    combobox-popup: 0;
-}}
-
-QDialog#LadybirdBookmarkDialog QComboBox::drop-down {{
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 24px;
+QToolButton#LadybirdExtensionDialogToggle {{
+    color: {0};
+    background: transparent;
     border: 0;
+    /* The icon has clear room around it, which would indent it from the text above. */
+    margin-left: -4px;
+    padding: 0;
+    font-size: 13px;
+    font-weight: 500;
 }}
 
-QDialog#LadybirdBookmarkDialog QComboBox::down-arrow {{
-    image: none;
+QToolButton#LadybirdExtensionDialogToggle:hover,
+QToolButton#LadybirdExtensionDialogToggle:focus {{
+    text-decoration: underline;
 }}
 
-QDialog#LadybirdBookmarkDialog QComboBox QAbstractItemView {{
-    color: {6};
-    background: {0};
-    border: 1px solid {4};
-    border-radius: 8px;
-    padding: 4px;
-    outline: 0;
+QCheckBox#LadybirdExtensionDialogCheckBox {{
+    color: {1};
+    background: transparent;
+    font-size: 13px;
 }}
 
-QDialog#LadybirdBookmarkDialog QComboBox QAbstractItemView::item {{
-    min-height: 26px;
-    padding: 2px 9px;
-    border-radius: 6px;
+QScrollArea#LadybirdExtensionDialogList QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 1px 0;
 }}
 
-QDialog#LadybirdBookmarkDialog QComboBox QAbstractItemView::item:selected {{
-    color: {6};
+QScrollArea#LadybirdExtensionDialogList QScrollBar::handle:vertical {{
     background: {2};
+    border-radius: 4px;
+    min-height: 20px;
 }}
 
-QDialog#LadybirdBookmarkDialog QPushButton {{
-    color: {6};
-    background: {1};
-    border: 1px solid {4};
-    border-radius: 7px;
-    min-height: 26px;
-    min-width: 72px;
-    padding: 2px 12px;
+QScrollArea#LadybirdExtensionDialogList QScrollBar::add-line:vertical,
+QScrollArea#LadybirdExtensionDialogList QScrollBar::sub-line:vertical {{
+    height: 0;
 }}
 
-QDialog#LadybirdBookmarkDialog QPushButton:hover {{
-    background: {2};
-    border-color: {4};
-}}
-
-QDialog#LadybirdBookmarkDialog QPushButton:pressed {{
-    background: {3};
-    border-color: {4};
-}}
-
-QDialog#LadybirdBookmarkDialog QPushButton:default,
-QDialog#LadybirdBookmarkDialog QPushButton:focus {{
-    border-color: {5};
+QScrollArea#LadybirdExtensionDialogList QScrollBar::add-page:vertical,
+QScrollArea#LadybirdExtensionDialogList QScrollBar::sub-page:vertical {{
+    background: transparent;
 }}
 )",
-               surface, recessed, hover, pressed, control_border, accent, text)
-        + panel_text_selection_style_sheet({ "QDialog#LadybirdBookmarkDialog QLineEdit", "QDialog#LadybirdBookmarkDialog QComboBox" },
-            chrome_text(palette));
+        style_sheet_color(panel.text), style_sheet_color(panel.body), style_sheet_color(panel.muted), style_sheet_color(panel.page),
+        style_sheet_color(panel.separator), style_sheet_color(over(Theme::focus_edge(), panel.surface)));
 }
 
 QString report_review_style_sheet(QPalette const& palette)
 {
     auto recessed = style_sheet_color(chrome_surface_recessed(palette));
     auto control_border = style_sheet_color(chrome_control_border(palette));
-    auto accent = style_sheet_color(chrome_accent());
-    auto text = style_sheet_color(chrome_text(palette));
-    auto muted = style_sheet_color(chrome_muted_text(palette));
 
     return qformatted(R"(
-QWidget#LadybirdReportReview QLineEdit,
 QWidget#LadybirdReportReview QPlainTextEdit {{
-    color: {3};
-    background: {0};
-    border: 1px solid transparent;
-    border-radius: 7px;
-}}
-
-QWidget#LadybirdReportReview QLineEdit {{
-    min-height: 26px;
-    padding: 2px 9px;
-}}
-
-QWidget#LadybirdReportReview QPlainTextEdit {{
-    padding: 4px 5px;
-}}
-
-QWidget#LadybirdReportReview QLineEdit:focus,
-QWidget#LadybirdReportReview QPlainTextEdit:focus {{
-    border-color: {2};
-}}
-
-QWidget#LadybirdReportReview QLineEdit:disabled {{
-    color: {4};
+    padding-top: 5px;
+    padding-bottom: 5px;
 }}
 
 QWidget#LadybirdReportReview QFrame#ReportDetails {{
@@ -1012,22 +1050,25 @@ QWidget#LadybirdReportReview QFrame#ReportDetails {{
 }}
 
 QWidget#LadybirdReportReview QPushButton#WebCompatReportShowReportButton {{
-    color: {5};
+    color: {2};
     background: transparent;
     border: 0;
     padding: 0;
 }}
 
 QWidget#LadybirdReportReview QFrame#WebCompatReportFooterLine {{
-    background: {6};
+    background: {3};
     border: 0;
     min-height: 1px;
     max-height: 1px;
 }}
 )",
-               recessed, control_border, accent, text, muted, style_sheet_color(Theme::panel().link), style_sheet_color(Theme::panel().separator_soft))
+               recessed, control_border, style_sheet_color(Theme::panel().link), style_sheet_color(Theme::panel().separator_soft))
         + panel_text_selection_style_sheet({ "QWidget#LadybirdReportReview QLineEdit", "QWidget#LadybirdReportReview QPlainTextEdit" },
-            chrome_text(palette));
+            chrome_text(palette))
+        + panel_button_style_sheet("QWidget#LadybirdReportReview QPushButton[flat=\"false\"]", ":default")
+        + panel_field_style_sheet("QWidget#LadybirdReportReview QLineEdit")
+        + panel_field_style_sheet("QWidget#LadybirdReportReview QPlainTextEdit");
 }
 
 // Placeholders hint at what to write, so they stay readable rather than taking the platform's faintest text color.
@@ -1040,9 +1081,6 @@ QString devtools_banner_style_sheet(QPalette const& palette)
 {
     auto background = style_sheet_color(chrome_background(palette));
     auto border = style_sheet_color(chrome_border(palette));
-    auto control_border = style_sheet_color(chrome_control_border(palette));
-    auto hover = style_sheet_color(chrome_surface_hover(palette));
-    auto pressed = style_sheet_color(chrome_surface_pressed(palette));
     auto text = style_sheet_color(chrome_text(palette));
     auto link = style_sheet_color(Theme::panel().link);
 
@@ -1055,28 +1093,11 @@ QWidget#LadybirdDevToolsBanner {{
 QWidget#LadybirdDevToolsBanner QLabel,
 QWidget#LadybirdDevToolsBanner QPushButton {{
     background: transparent;
-    color: {5};
-}}
-
-QWidget#LadybirdDevToolsBanner QPushButton {{
-    border: 1px solid transparent;
-    border-radius: 7px;
-    min-height: 26px;
-    padding: 2px 9px;
-}}
-
-QWidget#LadybirdDevToolsBanner QPushButton:hover {{
-    background: {3};
-    border-color: {2};
-}}
-
-QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
-    background: {4};
-    border-color: {2};
+    color: {2};
 }}
 
 QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink {{
-    color: {6};
+    color: {3};
     border: 0;
     padding: 2px 3px;
 }}
@@ -1087,7 +1108,8 @@ QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink:pressed {{
     text-decoration: underline;
 }}
 )",
-        background, border, control_border, hover, pressed, text, link);
+               background, border, text, link)
+        + panel_button_style_sheet("QWidget#LadybirdDevToolsBanner QPushButton");
 }
 
 QString notification_bar_style_sheet(QPalette const& palette)
@@ -1097,19 +1119,6 @@ QString notification_bar_style_sheet(QPalette const& palette)
     return qformatted(R"(
 QWidget#LadybirdNotificationBar QLabel {{
     color: {0};
-}}
-
-QWidget#LadybirdNotificationBar QPushButton {{
-    color: {0};
-    background: transparent;
-    border: 0;
-    border-radius: 5px;
-    padding: 4px 6px;
-    font-weight: 500;
-}}
-
-QWidget#LadybirdNotificationBar QPushButton:hover {{
-    text-decoration: underline;
 }}
 
 QWidget#LadybirdNotificationBar QToolButton {{
@@ -1122,7 +1131,8 @@ QWidget#LadybirdNotificationBar QToolButton:hover {{
     background: {1};
 }}
 )",
-        style_sheet_color(chrome.text), style_sheet_color(chrome.hover));
+               style_sheet_color(chrome.text), style_sheet_color(chrome.hover))
+        + text_button_style_sheet("QWidget#LadybirdNotificationBar QPushButton", chrome.text);
 }
 
 QString tab_widget_style_sheet(QPalette const& palette)
@@ -1275,7 +1285,7 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
 #endif
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
-        style_sheet_color(chrome_sidebar_background(palette)));
+        style_sheet_color(chrome_background(palette)));
 }
 
 QString autocomplete_popup_style_sheet(QPalette const& palette)
@@ -1356,28 +1366,12 @@ QFrame#LadybirdPopoverSeparator {{
     border: 0;
 }}
 
-QPushButton#LadybirdPopoverHeaderButton {{
-    color: {0};
-    background: transparent;
-    border: 0;
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-
-QPushButton#LadybirdPopoverHeaderButton:hover,
 QPushButton#LadybirdPopoverRow:hover {{
     background: {6};
 }}
 
-QPushButton#LadybirdPopoverHeaderButton:pressed,
 QPushButton#LadybirdPopoverRow:pressed {{
     background: {8};
-}}
-
-QPushButton#LadybirdPopoverHeaderButton:disabled {{
-    color: {3};
 }}
 
 QPushButton#LadybirdPopoverRow {{
@@ -1404,15 +1398,15 @@ QToolButton#LadybirdDownloadAction:pressed {{
     background: {8};
 }}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(Theme::accent()),
-        style_sheet_color(panel.pressed));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
+               style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(Theme::accent()),
+               style_sheet_color(panel.pressed))
+        + text_button_style_sheet("QPushButton#LadybirdPopoverHeaderButton", panel.text);
 }
 
 QString message_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    auto primary = Theme::primary();
     return qformatted(R"(
 QFrame#LadybirdMessagePopover {{
     color: {0};
@@ -1430,47 +1424,91 @@ QLabel#LadybirdMessagePopoverBody {{
     color: {3};
     font-size: 12px;
 }}
-
-QPushButton#LadybirdMessagePopoverDismissButton {{
-    color: {0};
-    background: {4};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 14px;
-}}
-
-QPushButton#LadybirdMessagePopoverDismissButton:hover,
-QPushButton#LadybirdMessagePopoverDismissButton:pressed {{
-    background: {5};
-}}
-
-QPushButton#LadybirdMessagePopoverAcceptButton {{
-    color: #ffffff;
-    background: {6};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 14px;
-    font-weight: 500;
-}}
-
-QPushButton#LadybirdMessagePopoverAcceptButton:hover {{
-    background: {7};
-}}
-
-QPushButton#LadybirdMessagePopoverAcceptButton:pressed {{
-    background: {8};
-}}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted))
+        + panel_button_style_sheet("QFrame#LadybirdMessagePopover QPushButton", "#LadybirdMessagePopoverAcceptButton");
 }
 
-QString bookmark_popover_style_sheet(QPalette const&)
+// The fields to edit a bookmark or a folder, each below its label, in the bookmark popover and in the dialogs.
+QString bookmark_fields_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    auto primary = Theme::primary();
+    return qformatted(R"(
+QWidget#LadybirdBookmarkField QLabel {{
+    color: {3};
+    background: transparent;
+    font-size: 12px;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox {{
+    /* Use the list popup so its rows can be styled on macOS. */
+    combobox-popup: 0;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 24px;
+    border: 0;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox::down-arrow {{
+    image: none;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QAbstractItemView {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 8px;
+    padding: 4px;
+    outline: 0;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QAbstractItemView::item {{
+    min-height: 26px;
+    padding: 2px 9px;
+    border-radius: 6px;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QAbstractItemView::item:selected {{
+    color: {0};
+    background: {4};
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QScrollBar:vertical {{
+    background: transparent;
+    /* This includes the margin, which keeps the bar clear of the selected row. */
+    width: 12px;
+    margin: 0 0 0 4px;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QScrollBar::handle:vertical {{
+    background: {3};
+    border-radius: 4px;
+    min-height: 20px;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QScrollBar::add-line:vertical,
+QWidget#LadybirdBookmarkField QComboBox QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+
+QWidget#LadybirdBookmarkField QComboBox QScrollBar::add-page:vertical,
+QWidget#LadybirdBookmarkField QComboBox QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+)",
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted), style_sheet_color(panel.control))
+        + panel_text_selection_style_sheet({ "QWidget#LadybirdBookmarkField QLineEdit" }, panel.text)
+        + panel_field_style_sheet("QWidget#LadybirdBookmarkField QLineEdit")
+        + panel_button_style_sheet("QWidget#LadybirdBookmarkField QComboBox", {}, 9)
+        + QStringLiteral("QWidget#LadybirdBookmarkField QComboBox { padding-right: 24px; }");
+}
+
+QString bookmark_popover_style_sheet(QPalette const& palette)
+{
+    auto const& panel = Theme::panel();
     return qformatted(R"(
 QFrame#LadybirdBookmarkPopover {{
     color: {0};
@@ -1488,80 +1526,10 @@ QLabel#LadybirdBookmarkPopoverTitle {{
     font-size: 13px;
     font-weight: 600;
 }}
-
-QLabel#LadybirdBookmarkPopoverLabel {{
-    color: {3};
-    font-size: 12px;
-}}
-
-QLineEdit#LadybirdBookmarkPopoverName {{
-    color: {0};
-    background: {4};
-    border: 1px solid transparent;
-    border-radius: 7px;
-    min-height: 28px;
-    max-height: 28px;
-    padding: 0 8px;
-    font-size: 13px;
-}}
-
-QLineEdit#LadybirdBookmarkPopoverName:focus {{
-    border-color: {8};
-}}
-
-QComboBox#LadybirdBookmarkPopoverFolder {{
-    color: {0};
-    background: {5};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    max-height: 28px;
-    padding: 0 9px;
-    font-size: 13px;
-}}
-
-QComboBox#LadybirdBookmarkPopoverFolder::drop-down {{
-    border: 0;
-    width: 24px;
-}}
-
-QComboBox#LadybirdBookmarkPopoverFolder::down-arrow {{
-    image: none;
-}}
-
-QPushButton#LadybirdBookmarkPopoverRemove {{
-    color: {0};
-    background: {5};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 12px;
-    font-size: 13px;
-}}
-
-QPushButton#LadybirdBookmarkPopoverRemove:pressed {{
-    background: {9};
-}}
-
-QPushButton#LadybirdBookmarkPopoverDone {{
-    color: #ffffff;
-    background: {6};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 16px;
-    font-size: 13px;
-    font-weight: 500;
-}}
-
-QPushButton#LadybirdBookmarkPopoverDone:pressed {{
-    background: {7};
-}}
 )",
-               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-               style_sheet_color(panel.page), style_sheet_color(panel.control), style_sheet_color(primary), style_sheet_color(primary.darker(122)),
-               style_sheet_color(Theme::focus_edge()), style_sheet_color(panel.pressed))
-        + panel_text_selection_style_sheet({ "QLineEdit#LadybirdBookmarkPopoverName" }, panel.text);
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)))
+        + bookmark_fields_style_sheet(palette)
+        + panel_button_style_sheet("QFrame#LadybirdBookmarkPopover QPushButton", "#LadybirdBookmarkPopoverDone");
 }
 
 // A permission prompt looks like a message popover, its three answers stacked as equal secondary buttons, since the
@@ -1591,37 +1559,10 @@ QLabel#LadybirdPermissionPromptHint {{
     color: {4};
     font-size: 12px;
 }}
-
-QPushButton#LadybirdPermissionPromptAllowAlways,
-QPushButton#LadybirdPermissionPromptAllowOnce,
-QPushButton#LadybirdPermissionPromptBlock {{
-    color: {0};
-    background: {5};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 14px;
-    font-size: 13px;
-}}
-
-QPushButton#LadybirdPermissionPromptAllowAlways:hover,
-QPushButton#LadybirdPermissionPromptAllowOnce:hover,
-QPushButton#LadybirdPermissionPromptBlock:hover,
-QPushButton#LadybirdPermissionPromptAllowAlways:pressed,
-QPushButton#LadybirdPermissionPromptAllowOnce:pressed,
-QPushButton#LadybirdPermissionPromptBlock:pressed {{
-    background: {6};
-}}
-
-QPushButton#LadybirdPermissionPromptAllowAlways:focus,
-QPushButton#LadybirdPermissionPromptAllowOnce:focus,
-QPushButton#LadybirdPermissionPromptBlock:focus {{
-    border: 2px solid {7};
-    padding: 0 12px;
-}}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information),
-        style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information), style_sheet_color(panel.muted))
+        + panel_button_style_sheet("QFrame#LadybirdPermissionPrompt QPushButton")
+        + panel_button_style_sheet("QComboBox#LadybirdPermissionPromptDevicePicker");
 }
 
 // The passkey prompt is a message popover too. Its options are rows, as in a menu, and the one button that goes on with
@@ -1658,38 +1599,14 @@ QFrame#LadybirdPasskeyPrompt QLabel#LadybirdPasskeyPromptBody {{
 }}
 
 QFrame#LadybirdPasskeyPrompt QLabel#LadybirdPasskeyPromptError {{
-    color: {8};
+    color: {7};
     font-size: 12px;
 }}
 
 QFrame#LadybirdPasskeyPromptSeparator {{
-    background: {9};
+    background: {8};
     border: none;
     max-height: 1px;
-}}
-
-QFrame#LadybirdPasskeyPrompt QPushButton {{
-    color: {0};
-    background: {5};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 14px;
-    font-size: 13px;
-}}
-
-QFrame#LadybirdPasskeyPrompt QPushButton:hover,
-QFrame#LadybirdPasskeyPrompt QPushButton:pressed {{
-    background: {6};
-}}
-
-QFrame#LadybirdPasskeyPrompt QPushButton:focus {{
-    border: 2px solid {7};
-    padding: 0 12px;
-}}
-
-QFrame#LadybirdPasskeyPrompt QPushButton:disabled {{
-    color: {4};
 }}
 
 QFrame#LadybirdPasskeyPrompt QPushButton#LadybirdPasskeyPromptOption {{
@@ -1709,32 +1626,6 @@ QFrame#LadybirdPasskeyPrompt QPushButton#LadybirdPasskeyPromptOption:pressed {{
 }}
 
 QFrame#LadybirdPasskeyPrompt QPushButton#LadybirdPasskeyPromptOption:focus {{
-    padding: 0 8px;
-}}
-
-QFrame#LadybirdPasskeyPrompt QPushButton#LadybirdPasskeyPromptPrimary {{
-    color: white;
-    background: {10};
-    font-weight: 600;
-}}
-
-QFrame#LadybirdPasskeyPrompt QPushButton#LadybirdPasskeyPromptPrimary:disabled {{
-    color: {4};
-    background: {5};
-}}
-
-QFrame#LadybirdPasskeyPrompt QLineEdit {{
-    color: {0};
-    background: {11};
-    border: 1px solid {2};
-    border-radius: 7px;
-    min-height: 30px;
-    padding: 0 9px;
-    font-size: 13px;
-}}
-
-QFrame#LadybirdPasskeyPrompt QLineEdit:focus {{
-    border: 2px solid {7};
     padding: 0 8px;
 }}
 
@@ -1760,9 +1651,100 @@ QFrame#LadybirdPasskeyPrompt QScrollBar::sub-page:vertical {{
     background: transparent;
 }}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information),
-        style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()),
-        style_sheet_color(panel.warning), style_sheet_color(panel.separator_soft), style_sheet_color(Theme::accent_fill()), style_sheet_color(panel.page));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information), style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(panel.warning), style_sheet_color(panel.separator_soft))
+        + panel_button_style_sheet("QFrame#LadybirdPasskeyPrompt QPushButton", "#LadybirdPasskeyPromptPrimary")
+        + panel_field_style_sheet("QFrame#LadybirdPasskeyPrompt QLineEdit");
+}
+
+// The picker of what to share is a message popover too. Its screens and windows are rows under the heading of their kind,
+// and sharing the one that is selected is the primary action.
+QString display_source_picker_style_sheet(QPalette const&)
+{
+    auto const& panel = Theme::panel();
+    return qformatted(R"(
+QFrame#LadybirdDisplaySourcePicker {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 12px;
+}}
+
+QFrame#LadybirdDisplaySourcePicker QLabel {{
+    color: {0};
+    background: transparent;
+    border: none;
+    font-size: 13px;
+}}
+
+QFrame#LadybirdDisplaySourcePicker QLabel#LadybirdDisplaySourcePickerTitle {{
+    font-weight: 600;
+}}
+
+QFrame#LadybirdDisplaySourcePicker QLabel#LadybirdDisplaySourcePickerIcon {{
+    background: {3};
+    border-radius: 8px;
+}}
+
+QFrame#LadybirdDisplaySourcePicker QLabel#LadybirdDisplaySourcePickerEmpty {{
+    color: {4};
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList {{
+    color: {0};
+    background: transparent;
+    border: 0;
+    outline: 0;
+    font-size: 13px;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList::item {{
+    border-radius: 6px;
+    padding: 0 8px;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList::item:disabled {{
+    color: {4};
+    font-size: 12px;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList::item:hover {{
+    background: {5};
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList::item:selected {{
+    color: white;
+    background: {7};
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList:focus {{
+    border: 2px solid {6};
+    border-radius: 8px;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 0;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList QScrollBar::handle:vertical {{
+    background: {2};
+    border-radius: 4px;
+    min-height: 20px;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList QScrollBar::add-line:vertical,
+QListWidget#LadybirdDisplaySourcePickerList QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+
+QListWidget#LadybirdDisplaySourcePickerList QScrollBar::add-page:vertical,
+QListWidget#LadybirdDisplaySourcePickerList QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+)",
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.information), style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(Theme::focus_ring()), style_sheet_color(Theme::accent_fill()))
+        + panel_button_style_sheet("QFrame#LadybirdDisplaySourcePicker QPushButton", "#LadybirdDisplaySourcePickerShare");
 }
 
 // The instructions over a screenshot selection look like a message popover, with every action a secondary one.
@@ -1784,26 +1766,6 @@ QFrame#ScreenshotSelectionInstructions QLabel {{
     font-size: 13px;
 }}
 
-QFrame#ScreenshotSelectionInstructions QPushButton {{
-    color: {0};
-    background: {3};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    max-height: 28px;
-    padding: 0 12px;
-    font-size: 13px;
-}}
-
-QFrame#ScreenshotSelectionInstructions QPushButton:pressed {{
-    background: {4};
-}}
-
-QFrame#ScreenshotSelectionInstructions QPushButton:focus {{
-    border: 2px solid {5};
-    padding: 0 10px;
-}}
-
 QFrame#ScreenshotSelectionInstructions QPushButton#ScreenshotSelectionCancelButton {{
     background: transparent;
     border: 2px solid transparent;
@@ -1811,15 +1773,15 @@ QFrame#ScreenshotSelectionInstructions QPushButton#ScreenshotSelectionCancelButt
 }}
 
 QFrame#ScreenshotSelectionInstructions QPushButton#ScreenshotSelectionCancelButton:pressed {{
-    background: {4};
+    background: {3};
 }}
 
 QFrame#ScreenshotSelectionInstructions QPushButton#ScreenshotSelectionCancelButton:focus {{
-    border-color: {5};
+    border-color: {4};
 }}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.control),
-        style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.pressed), style_sheet_color(Theme::focus_ring()))
+        + panel_button_style_sheet("QFrame#ScreenshotSelectionInstructions QPushButton");
 }
 
 // The viewer darkens the whole tab whatever the theme, so its controls are light on dark like a photo viewer's.
@@ -1891,40 +1853,6 @@ QFrame#LadybirdPopoverSeparator {{
     border: 0;
 }}
 
-QPushButton#LadybirdPopoverValueButton {{
-    color: {0};
-    background: {6};
-    border: 0;
-    border-radius: 6px;
-    min-height: 24px;
-    max-height: 24px;
-    padding: 0 6px 0 9px;
-    font-size: 12px;
-}}
-
-QPushButton#LadybirdPopoverValueButton:hover,
-QPushButton#LadybirdPopoverValueButton:pressed {{
-    background: {7};
-}}
-
-QPushButton#LadybirdPopoverLink {{
-    color: {0};
-    background: transparent;
-    border: 0;
-    border-radius: 5px;
-    padding: 6px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-
-QPushButton#LadybirdPopoverLink:hover {{
-    text-decoration: underline;
-}}
-
-QPushButton#LadybirdPopoverLink:disabled {{
-    color: {3};
-}}
-
 QPushButton#LadybirdPopoverRow {{
     background: transparent;
     border: 0;
@@ -1947,8 +1875,9 @@ QToolButton#LadybirdPopoverIconButton {{
     border-radius: 6px;
 }}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted), style_sheet_color(panel.separator), style_sheet_color(panel.warning), style_sheet_color(panel.control), style_sheet_color(panel.pressed))
+        + panel_button_style_sheet("QPushButton#LadybirdPopoverValueButton", {}, 8)
+        + text_button_style_sheet("QPushButton#LadybirdPopoverLink", panel.text);
 }
 
 QString feedback_popover_style_sheet(QPalette const&)
@@ -2006,41 +1935,29 @@ QFrame#LadybirdAllTabsPopover {{
     border-radius: 12px;
 }}
 
-QLineEdit#LadybirdAllTabsSearch {{
-    color: {0};
-    background: {3};
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    max-height: 28px;
-    padding: 0 6px 0 2px;
-    font-size: 13px;
-}}
-
 QScrollArea#LadybirdAllTabsList, QScrollArea#LadybirdAllTabsList > QWidget {{
     background: transparent;
 }}
 
 QLabel#LadybirdAllTabsHeading {{
-    color: {4};
+    color: {3};
     background: transparent;
     font-size: 12px;
 }}
 
 QFrame#LadybirdPopoverSeparator {{
-    background: {5};
+    background: {4};
     border: 0;
 }}
 )",
-               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.control),
-               style_sheet_color(panel.muted), style_sheet_color(panel.separator))
-        + panel_text_selection_style_sheet({ "QLineEdit#LadybirdAllTabsSearch" }, panel.text);
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted), style_sheet_color(panel.separator))
+        + panel_text_selection_style_sheet({ "QLineEdit#LadybirdAllTabsSearch" }, panel.text)
+        + panel_field_style_sheet("QLineEdit#LadybirdAllTabsSearch");
 }
 
 QString zoom_popover_style_sheet(QPalette const&)
 {
     auto const& panel = Theme::panel();
-    auto button_background = over(panel.control, panel.surface);
 
     return qformatted(R"(
 QFrame#LadybirdZoomPopover {{
@@ -2056,37 +1973,10 @@ QLabel#LadybirdZoomLevel {{
     font-weight: 600;
 }}
 
-QPushButton#LadybirdZoomButton {{
-    background: {3};
-    border: 0;
-    border-radius: 7px;
-}}
-
-QPushButton#LadybirdZoomButton:hover {{
-    background: {4};
-}}
-
-QPushButton#LadybirdZoomButton:pressed {{
-    background: {5};
-}}
-
-QPushButton#LadybirdPopoverLink {{
-    color: {0};
-    background: transparent;
-    border: 0;
-    border-radius: 5px;
-    padding: 4px 6px;
-    font-size: 12px;
-    font-weight: 500;
-}}
-
-QPushButton#LadybirdPopoverLink:hover {{
-    text-decoration: underline;
-}}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)),
-        style_sheet_color(button_background), style_sheet_color(over(panel.pressed, panel.surface)),
-        style_sheet_color(over(panel.pressed, button_background)));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)))
+        + panel_button_style_sheet("QPushButton#LadybirdZoomButton", {}, 0)
+        + text_button_style_sheet("QPushButton#LadybirdPopoverLink", panel.text);
 }
 
 // Tooltips appear after half a second of hover. Once one has shown, the ones next to it appear at once for 1.5 s.
@@ -2181,6 +2071,41 @@ QRect menu_item_text_rect(QStyleOptionMenuItem const& item)
     return content;
 }
 
+// A list in a menu that has too many items to show them all. The menu is its background.
+QString menu_list_style_sheet()
+{
+    return qformatted(R"(
+QListView {{
+    background: transparent;
+    border: 0;
+}}
+
+QScrollBar:vertical {{
+    background: transparent;
+    /* This includes the margin, which keeps the bar clear of the highlighted item. */
+    width: 12px;
+    margin: 0 0 0 4px;
+}}
+
+QScrollBar::handle:vertical {{
+    background: {0};
+    border-radius: 4px;
+    min-height: 20px;
+}}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+)",
+        style_sheet_color(Theme::panel().muted));
+}
+
 static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter, bool underlines_mnemonics, bool elide_label)
 {
     auto const& panel = Theme::panel();
@@ -2260,6 +2185,20 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     painter.setPen(text_color);
     painter.drawText(content, text_flags | Qt::AlignLeft, label);
     painter.restore();
+}
+
+static bool is_in_ladybird_menu(QMenu const& menu)
+{
+    if (menu.objectName() == "LadybirdMenu")
+        return true;
+
+    // The menu bar shares these submenus, so only a parent in the open Ladybird menu counts.
+    for (auto* object : menu.menuAction()->associatedObjects()) {
+        auto* parent = qobject_cast<QMenu*>(object);
+        if (parent && parent->isVisible() && is_in_ladybird_menu(*parent))
+            return true;
+    }
+    return false;
 }
 
 class ApplicationStyle final : public QProxyStyle {
@@ -2345,8 +2284,12 @@ public:
             return TOOLTIP_DELAY_MS;
         if (hint == SH_ToolTip_FallAsleepDelay)
             return TOOLTIP_GRACE_PERIOD_MS;
-        if (hint == SH_MenuBar_AltKeyNavigation && show_menu_bar_option_available() && widget && widget->objectName() == "LadybirdMenuBar")
-            return true;
+        if (hint == SH_MenuBar_AltKeyNavigation) {
+            if (auto const* menu = qobject_cast<QMenu const*>(widget); menu && is_in_ladybird_menu(*menu))
+                return false;
+            if (show_menu_bar_option_available() && widget && widget->objectName() == "LadybirdMenuBar")
+                return true;
+        }
         if (hint == SH_Menu_Scrollable && is<WidthLimitedMenu>(widget))
             return true;
         if (hint == SH_Menu_SubMenuPopupDelay || hint == SH_Menu_SubMenuSloppyCloseTimeout)
@@ -2396,7 +2339,6 @@ QPushButton:pressed {{
 QString page_card_style_sheet()
 {
     auto const& panel = Theme::panel();
-    auto primary = Theme::primary();
     return qformatted(R"(
 QFrame#LadybirdPageCard {{
     color: {0};
@@ -2418,40 +2360,9 @@ QLabel#LadybirdPageCardTitle {{
 QLabel#LadybirdPageCardText {{
     color: {2};
 }}
-
-QFrame#LadybirdPageCard QPushButton {{
-    border: 0;
-    border-radius: 7px;
-    min-height: 28px;
-    padding: 0 14px;
-    font-size: 13px;
-}}
-
-QPushButton#LadybirdPageCardSecondaryButton {{
-    color: {0};
-    background: {3};
-}}
-
-QPushButton#LadybirdPageCardSecondaryButton:pressed {{
-    background: {4};
-}}
-
-QPushButton#LadybirdPageCardPrimaryButton {{
-    color: #ffffff;
-    background: {5};
-    font-weight: 500;
-}}
-
-QPushButton#LadybirdPageCardPrimaryButton:hover {{
-    background: {6};
-}}
-
-QPushButton#LadybirdPageCardPrimaryButton:pressed {{
-    background: {7};
-}}
 )",
-        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(panel.pressed),
-        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)));
+               style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(panel.muted))
+        + panel_button_style_sheet("QFrame#LadybirdPageCard QPushButton", "#LadybirdPageCardPrimaryButton");
 }
 
 // The update button has the shape of the toolbar's icon buttons, filled in the primary color to set it apart from them.
@@ -2459,6 +2370,8 @@ QPushButton#LadybirdPageCardPrimaryButton:pressed {{
 QString update_button_style_sheet(QMargins const& margins, int top_trailing_radius)
 {
     auto primary = Theme::primary();
+    auto disabled = primary;
+    disabled.setAlphaF(0.5f);
     return qformatted(R"(
 QPushButton#LadybirdUpdateButton {{
     color: #ffffff;
@@ -2482,8 +2395,12 @@ QPushButton#LadybirdUpdateButton:checked {{
 QPushButton#LadybirdUpdateButton:pressed {{
     background: {2};
 }}
+
+QPushButton#LadybirdUpdateButton:disabled {{
+    background: {8};
+}}
 )",
-        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), static_cast<int>(CONTROL_FRAME_RADIUS), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left());
+        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), static_cast<int>(CONTROL_FRAME_RADIUS), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left(), style_sheet_color(disabled));
 }
 
 static void paint_circular_control_frame(QPainter& painter, QRect const& rect, qreal device_pixel_ratio, QColor const& background, QColor const& border)

@@ -7,12 +7,12 @@
 
 //! StylePropertyMap, https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymap
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
+use libweb_rust::dom::bindings::InterfaceObjectRef;
 use libweb_rust::typed_om::{RetainedStyleValue, property_is_shorthand, property_map_rejects_value};
 
+use super::css_style_declaration::DeclaredDeclarations;
 use super::css_style_properties::CSSStyleProperties;
 use super::css_style_value::AnyCSSStyleValue;
 use super::style_property_map_read_only::{
@@ -20,14 +20,10 @@ use super::style_property_map_read_only::{
 };
 use super::typed_om::{comma_separated_style_value_list, parse_values, to_rust_string};
 use crate::bindings::conversions::UsvString;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits, interface_cell, interface_object_ref};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_style_value::PerformTypeCheck;
-
-unsafe extern "C" {
-    fn web_css_style_map_parse(declaration: *mut c_void, property_id: u16, css_text: usize) -> *const c_void;
-}
 
 #[derive(Clone, Trace)]
 pub(crate) enum CSSStyleValueOrUSVString {
@@ -43,16 +39,14 @@ fn any_have_non_matching_associated_property(property: &Utf16String, values: &[C
         value
             .style_value()
             .associated_property()
-            .is_some_and(|associated_property| associated_property != property)
+            .is_some_and(|associated_property| {
+                // NB: A shorthand can retain the alias it was read through for serialization.
+                //     Check the canonical property when the spellings differ.
+                associated_property != property
+                    && libweb_rust::typed_om::property_from_name(associated_property)
+                        .is_none_or(|(name, _)| &name != property)
+            })
     })
-}
-
-/// The value of the text according to the grammar of the property, parsed for the declaration if one is given.
-pub(crate) fn parse(declaration: *mut c_void, property_id: u16, css_text: Utf16String) -> Option<RetainedStyleValue> {
-    // SAFETY: The declaration is live or null, and this hands over a reference to the string.
-    let value = unsafe { web_css_style_map_parse(declaration, property_id, css_text.into_raw()) };
-    // SAFETY: C++ hands over a strong reference, if it parsed the value.
-    (!value.is_null()).then(|| unsafe { RetainedStyleValue::from_raw(value) })
 }
 
 fn is_custom_property(property: &Property) -> bool {
@@ -60,13 +54,14 @@ fn is_custom_property(property: &Property) -> bool {
 }
 
 fn is_list_valued(property: &Property) -> bool {
-    super::typed_om::property_is_list_valued(property.id)
+    libweb_rust::typed_om::property_is_list_valued(property.id)
 }
 
 // https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
 fn create_an_internal_representation(
     vm: &Vm,
     property: &Property,
+    destination_name: &Utf16String,
     value: &CSSStyleValueOrUSVString,
 ) -> WebIdlResult<RetainedStyleValue> {
     let property_name = to_rust_string(&property.name);
@@ -77,9 +72,15 @@ fn create_an_internal_representation(
             let internal_representation = css_style_value.create_an_internal_representation(
                 vm,
                 property.id,
-                &property.name,
+                destination_name,
                 PerformTypeCheck::Yes,
             )?;
+            // NB: The associated property is canonical, but an alias may accept a wider grammar.
+            if !internal_representation.shorthand_accepts_name(destination_name) {
+                return Err(Exception::type_error(
+                    "Shorthand value does not match the property's grammar",
+                ));
+            }
             // INTEROP: Custom properties, including registered ones, only accept CSSUnparsedValue objects and
             //          CSS-wide keywords.
             if is_custom_property(property)
@@ -96,10 +97,10 @@ fn create_an_internal_representation(
             // If value is a USVString,
             //     Parse a CSSStyleValue with property property, cssText value, and parseMultiple set to false, and
             //     return the result.
-            let values = parse_values(vm, property.name.clone(), css_text.clone().into_utf16_string())?;
+            let values = parse_values(vm, destination_name.clone(), css_text.clone().into_utf16_string())?;
             let result = values.get(0).expect("a parsed value has an iteration");
             // AD-HOC: Result is a CSSStyleValue but we want an internal representation, so... convert it again I guess?
-            result.create_an_internal_representation(vm, property.id, &property.name, PerformTypeCheck::Yes)?
+            result.create_an_internal_representation(vm, property.id, destination_name, PerformTypeCheck::Yes)?
         }
     };
 
@@ -116,7 +117,7 @@ fn create_an_internal_representation(
         // If value does not match the grammar of a list-valued property iteration of property, throw a TypeError.
         // NB: A property's component types do not establish that a numeric value alone matches its whole grammar.
         let serialized_value = internal_representation.serialize(SERIALIZATION_MODE_NORMAL);
-        if parse(core::ptr::null_mut(), property.id, serialized_value).is_none() {
+        if libweb_rust::typed_om::parse_value_for_property(property.id, &serialized_value).is_none() {
             return Err(Exception::type_error(
                 "Numeric value does not match the property's grammar",
             ));
@@ -132,7 +133,7 @@ fn create_an_internal_representation(
         )
     {
         let serialized_value = internal_representation.serialize(SERIALIZATION_MODE_NORMAL);
-        if let Some(items) = parse(core::ptr::null_mut(), property.id, serialized_value)
+        if let Some(items) = libweb_rust::typed_om::parse_value_for_property(property.id, &serialized_value)
             .and_then(|parsed_value| parsed_value.value_list_items())
             && let [item] = items.as_slice()
         {
@@ -150,7 +151,7 @@ fn create_an_internal_representation(
 }
 
 fn normalize_overflow_clip_margin_internal_representation(
-    declaration: *mut c_void,
+    declaration: &DeclaredDeclarations,
     property: &Property,
     value: RetainedStyleValue,
 ) -> WebIdlResult<RetainedStyleValue> {
@@ -176,12 +177,14 @@ fn normalize_overflow_clip_margin_internal_representation(
     // iteration of property, throw a TypeError.
     // NB: The serialization keeps the exact numbers, since it is parsed back into the value.
     let serialized_value = value.serialize(SERIALIZATION_MODE_NORMAL_FOR_REPARSE);
-    parse(declaration, property.id, serialized_value.clone()).ok_or_else(|| {
-        Exception::type_error(&format!(
-            "Property '{property_name}' does not accept the value '{}'",
-            to_rust_string(&serialized_value)
-        ))
-    })
+    declaration
+        .parse_value(property.id, &property.name, &serialized_value)
+        .ok_or_else(|| {
+            Exception::type_error(&format!(
+                "Property '{property_name}' does not accept the value '{}'",
+                to_rust_string(&serialized_value)
+            ))
+        })
 }
 
 /// AD-HOC: To match the behavior of our parser we should store values of list-valued longhands as lists even if there
@@ -206,8 +209,9 @@ fn should_wrap_value_in_list(property: &Property, value: &RetainedStyleValue) ->
 ///         either the keyword on its own, as for `box-shadow: none`, or a list with the identifier as its only item, as
 ///         for `container-name: foo`. So we parse it as a value of the property.
 fn parsed_identifier_value(
-    declaration: *mut c_void,
+    declaration: &DeclaredDeclarations,
     property: &Property,
+    destination_name: &Utf16String,
     value: &RetainedStyleValue,
 ) -> Option<RetainedStyleValue> {
     if is_custom_property(property) {
@@ -216,7 +220,11 @@ fn parsed_identifier_value(
     if !value.is_custom_ident() && !(value.is_keyword() && !value.is_css_wide_keyword()) {
         return None;
     }
-    parse(declaration, property.id, value.serialize(SERIALIZATION_MODE_NORMAL))
+    declaration.parse_value(
+        property.id,
+        destination_name,
+        &value.serialize(SERIALIZATION_MODE_NORMAL),
+    )
 }
 
 /// AD-HOC: Our parser represents the track sizes of grid-auto-columns and grid-auto-rows as a single track size list,
@@ -241,16 +249,19 @@ fn grid_track_size_list(property: &Property, values: &[RetainedStyleValue]) -> O
 
 // https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymap
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct StylePropertyMap {
     read_only: StylePropertyMapReadOnly,
 }
 
 impl Wrappable for StylePropertyMap {}
 
-impl Inherits<StylePropertyMapReadOnly> for StylePropertyMap {
-    fn parent(&self) -> &StylePropertyMapReadOnly {
-        &self.read_only
-    }
+inherits!(StylePropertyMap, StylePropertyMapReadOnly, read_only);
+
+/// A new StylePropertyMap of the declarations of the CSSStyleProperties, for libweb_rust.
+pub(crate) fn create_style_property_map(properties: InterfaceObjectRef) -> InterfaceObjectRef {
+    let vm = Vm::of_this_thread();
+    interface_object_ref(StylePropertyMap::create(vm, interface_cell(&properties).object()))
 }
 
 impl StylePropertyMap {
@@ -287,9 +298,8 @@ impl StylePropertyMap {
 
         // 1. If property is not a custom property name string, set property to property ASCII lowercased.
         // 2. If property is not a valid CSS property, throw a TypeError.
-        let property_name = property.into_utf16_string();
-        let property = Property::from_name(&property_name)?;
-        let name = to_rust_string(&property_name);
+        let property = Property::from_name(property.into_utf16_string())?;
+        let name = to_rust_string(&property.requested_name);
         let values = values.values();
 
         // 3. If property is a single-valued property and values has more than one item, throw a TypeError.
@@ -328,7 +338,15 @@ impl StylePropertyMap {
         //        https://github.com/w3c/css-houdini-drafts/issues/1157
 
         // 6. Let props be the value of this’s [[declarations]] internal slot.
-        let props = self.read_only.declaration();
+        let props = self.read_only.declared();
+
+        // INTEROP: Only single-value assignments accept the prefixed box keywords.
+        //          All three engines reject them in multi-value assignments and append().
+        let destination_name = if values.len() == 1 {
+            &property.requested_name
+        } else {
+            &property.name
+        };
 
         // 8. Let values to set be an empty list.
         let mut values_to_set = Vec::with_capacity(values.len());
@@ -337,7 +355,8 @@ impl StylePropertyMap {
         //    to values to set.
         for value in values.iter() {
             // AD-HOC: Step 5 is done here, see above.
-            let internal_representation = create_an_internal_representation(cx.vm(), &property, value)?;
+            let internal_representation =
+                create_an_internal_representation(cx.vm(), &property, destination_name, value)?;
             let internal_representation =
                 normalize_overflow_clip_margin_internal_representation(props, &property, internal_representation)?;
 
@@ -358,7 +377,7 @@ impl StylePropertyMap {
         // NOTE: The property is deleted then added back so that it gets put at the end of the ordered map, which gives
         //       the expected behavior in the face of shorthand properties.
         if let [value] = values_to_set.as_slice()
-            && let Some(parsed_value) = parsed_identifier_value(props, &property, value)
+            && let Some(parsed_value) = parsed_identifier_value(props, &property, destination_name, value)
         {
             return self.set_property_style_value(&property, parsed_value);
         }
@@ -370,7 +389,7 @@ impl StylePropertyMap {
         {
             return self.set_property_style_value(&property, value.clone());
         }
-        self.set_property_style_value(&property, comma_separated_style_value_list(values_to_set))
+        self.set_property_style_value(&property, comma_separated_style_value_list(values_to_set)?)
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-append
@@ -385,9 +404,8 @@ impl StylePropertyMap {
 
         // 1. If property is not a custom property name string, set property to property ASCII lowercased.
         // 2. If property is not a valid CSS property, throw a TypeError.
-        let property_name = property.into_utf16_string();
-        let property = Property::from_name(&property_name)?;
-        let name = to_rust_string(&property_name);
+        let property = Property::from_name(property.into_utf16_string())?;
+        let name = to_rust_string(&property.requested_name);
         let values = values.values();
 
         // 3. If property is not a list-valued property, throw a TypeError.
@@ -417,7 +435,13 @@ impl StylePropertyMap {
         // 6. Let props be the value of this’s [[declarations]] internal slot.
 
         // 7. If props[property] does not exist, set props[property] to an empty list.
-        let existing_value = self.read_only.declared_value(&property);
+        // NB: Append to the stored list, even if a layer needs a prefix when read back.
+        let existing_value = self
+            .read_only
+            .declared()
+            .block()
+            .cssom_declaration(property.id, &property.name)
+            .map(|(value, _)| value);
 
         // 8. If props[property] contains a var() reference, throw a TypeError.
         if existing_value.as_ref().is_some_and(RetainedStyleValue::is_unresolved) {
@@ -446,7 +470,7 @@ impl StylePropertyMap {
         //     returned value to temp values.
         for value in values.iter() {
             // AD-HOC: Step 5 is done here, see above.
-            let internal_representation = create_an_internal_representation(cx.vm(), &property, value)?;
+            let internal_representation = create_an_internal_representation(cx.vm(), &property, &property.name, value)?;
 
             if internal_representation.is_unresolved() {
                 return Err(Exception::type_error(
@@ -459,7 +483,7 @@ impl StylePropertyMap {
 
         // 11. Append the entries of temp values to props[property].
         // NB: StyleValues are immutable, so we create a new one instead.
-        self.set_property_style_value(&property, comma_separated_style_value_list(value_list))
+        self.set_property_style_value(&property, comma_separated_style_value_list(value_list)?)
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-delete
@@ -468,12 +492,10 @@ impl StylePropertyMap {
 
         // 1. If property is not a custom property name string, set property to property ASCII lowercased.
         // 2. If property is not a valid CSS property, throw a TypeError.
-        let property = Property::from_name(&property.into_utf16_string())?;
+        let property = Property::from_name(property.into_utf16_string())?;
 
         // 3. If this’s [[declarations]] internal slot contains property, remove it.
-        self.read_only
-            .declared()
-            .remove_declared_property(property.id, &property.name);
+        self.read_only.declared().remove_property(property.id, &property.name);
         Ok(())
     }
 

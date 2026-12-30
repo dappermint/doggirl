@@ -6,7 +6,10 @@
 
 //! Web Animations.
 
+pub(crate) mod animated_style_updates;
 pub(crate) mod animation;
+pub(crate) mod animation_effect;
+pub(crate) mod animation_frame;
 pub mod bindings_api;
 pub(crate) mod clock_plan;
 pub(crate) mod composite_order;
@@ -31,6 +34,7 @@ pub(crate) mod snapshot;
 pub(crate) mod throttling;
 pub(crate) mod timeline;
 pub(crate) mod timeline_host;
+pub(crate) mod timeline_source;
 pub(crate) mod timeline_state;
 pub(crate) mod transitions;
 pub(crate) mod weak_record_set;

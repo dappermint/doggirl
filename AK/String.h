@@ -35,7 +35,7 @@ class String : public Detail::StringBase {
     AK_MAKE_DEFAULT_MOVABLE(String);
 
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     // NOTE: For short strings, we avoid heap allocations by storing them in the data pointer slot.
     static constexpr size_t MAX_SHORT_STRING_BYTE_COUNT = Detail::MAX_SHORT_STRING_BYTE_COUNT;
@@ -138,7 +138,6 @@ public:
     ErrorOr<String> to_uppercase(Optional<StringView> const& locale = {}) const;
     ErrorOr<String> to_titlecase(Optional<StringView> const& locale = {}, TrailingCodePointTransformation trailing_code_point_transformation = TrailingCodePointTransformation::Lowercase) const;
     ErrorOr<String> to_casefold() const;
-    ErrorOr<String> to_fullwidth() const;
 
     [[nodiscard]] String to_ascii_lowercase() const;
     [[nodiscard]] String to_ascii_uppercase() const;

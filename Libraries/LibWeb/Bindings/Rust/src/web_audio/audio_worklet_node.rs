@@ -6,7 +6,6 @@
 
 #![allow(clippy::collapsible_if, reason = "preserve the C++ branch structure")]
 
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -15,27 +14,24 @@ use std::sync::Arc;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey, RecordedCell,
     TypedArrayBase, TypedArrayKind, Value, Vm, call, construct, create_typed_array,
 };
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::web_audio::rendering::audio_worklet_pipe::{
+use libweb_webaudio::rendering::audio_worklet_pipe::{
     AudioWorkletPipe, AudioWorkletPipeClient, Config, WorkletPipeState, ring_sizing_for_device_latency,
 };
-use libweb_rust::web_audio::rendering::audio_worklet_render_node::create_audio_worklet_render_node;
-use libweb_rust::web_audio::rendering::render_node::RenderAudioParam;
+use libweb_webaudio::rendering::audio_worklet_render_node::create_audio_worklet_render_node;
+use libweb_webaudio::rendering::render_node::RenderAudioParam;
 
 use super::audio_array::{float32_array_length, overwrite_float32_array};
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_param_map::AudioParamMap;
 use super::audio_worklet_global_scope::{AudioWorkletGlobalScope, PendingProcessorConstructionData};
 use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::interface::{
     cell_into_abi, implementation_if_wrapper, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks, wrap,
@@ -51,6 +47,7 @@ use crate::html::structured_serialize::{structured_deserialize_with_transfer, st
 
 // https://webaudio.github.io/web-audio-api/#AudioWorkletNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioWorkletNode {
     node: AudioNode,
 
@@ -62,16 +59,12 @@ pub(crate) struct AudioWorkletNode {
     parameter_names: Vec<Utf16String>, // descriptor order; keys for the `parameters` argument
     port: Ref<MessagePort>,
     scope: Gc<EmbedderCell<AudioWorkletGlobalScope>>,
-    processor: Cell<Option<Ref<AudioWorkletProcessor>>>,
+    processor: RecordedCell<Option<Ref<AudioWorkletProcessor>>>,
     #[gc(untraced)]
     pipe: RefCell<Option<Arc<AudioWorkletPipe>>>,
 }
 
-impl Inherits<AudioNode> for AudioWorkletNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(AudioWorkletNode, AudioNode, node);
 
 impl Wrappable for AudioWorkletNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -86,12 +79,6 @@ impl Wrappable for AudioWorkletNode {
             pipe.set_state(WorkletPipeState::ShutDown);
         }
         node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for AudioWorkletNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -178,9 +165,9 @@ impl AudioWorkletNode {
         // https://webaudio.github.io/web-audio-api/#configuring-channels-with-audioworkletnodeoptions
         // If both numberOfInputs and numberOfOutputs are zero, throw a NotSupportedError.
         if options.number_of_inputs == 0 && options.number_of_outputs == 0 {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"AudioWorkletNode must have at least one input or output"),
+                "AudioWorkletNode must have at least one input or output",
             ));
         }
 
@@ -188,16 +175,16 @@ impl AudioWorkletNode {
         // throw a NotSupportedError if any entry is zero or greater than the supported maximum.
         if let Some(output_channel_count) = &options.output_channel_count {
             if output_channel_count.len() != options.number_of_outputs as usize {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "IndexSizeError",
-                    Utf16String::from_ascii(b"outputChannelCount length must equal numberOfOutputs"),
+                    "outputChannelCount length must equal numberOfOutputs",
                 ));
             }
             for channel_count in output_channel_count {
                 if *channel_count == 0 || *channel_count > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "NotSupportedError",
-                        Utf16String::from_ascii(b"outputChannelCount entries must be between 1 and 32"),
+                        "outputChannelCount entries must be between 1 and 32",
                     ));
                 }
             }
@@ -219,18 +206,13 @@ impl AudioWorkletNode {
             parameter_names: descriptors.iter().map(|descriptor| descriptor.name.clone()).collect(),
             port: node_port,
             scope,
-            processor: Cell::new(None),
+            processor: RecordedCell::new(None),
             pipe: RefCell::new(None),
         });
         node.node.set_this(AnyAudioNode::AudioWorkletNode(node));
         node.node.event_target().set_owner(node);
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
 
         // 3. Let map be a new AudioParamMap; for each descriptor in the parameter descriptors, create an
         //    AudioParam and append it to map; apply parameterData overrides.
@@ -285,7 +267,7 @@ impl AudioWorkletNode {
         options_object
             .create_data_property(
                 vm,
-                &PropertyKey::from_utf8("numberOfInputs"),
+                const { &PropertyKey::from_constant_string("numberOfInputs") },
                 Value::from_f64(f64::from(options.number_of_inputs)),
                 None,
                 None,
@@ -294,7 +276,7 @@ impl AudioWorkletNode {
         options_object
             .create_data_property(
                 vm,
-                &PropertyKey::from_utf8("numberOfOutputs"),
+                const { &PropertyKey::from_constant_string("numberOfOutputs") },
                 Value::from_f64(f64::from(options.number_of_outputs)),
                 None,
                 None,
@@ -317,7 +299,7 @@ impl AudioWorkletNode {
             options_object
                 .create_data_property(
                     vm,
-                    &PropertyKey::from_utf8("outputChannelCount"),
+                    const { &PropertyKey::from_constant_string("outputChannelCount") },
                     Value::from_object(array),
                     None,
                     None,
@@ -339,7 +321,7 @@ impl AudioWorkletNode {
             options_object
                 .create_data_property(
                     vm,
-                    &PropertyKey::from_utf8("parameterData"),
+                    const { &PropertyKey::from_constant_string("parameterData") },
                     Value::from_object(data),
                     None,
                     None,
@@ -354,7 +336,7 @@ impl AudioWorkletNode {
         options_object
             .create_data_property(
                 vm,
-                &PropertyKey::from_utf8("processorOptions"),
+                const { &PropertyKey::from_constant_string("processorOptions") },
                 Value::from_object(processor_options),
                 None,
                 None,
@@ -646,23 +628,24 @@ impl AudioWorkletNode {
                         }
 
                         // 4.4.4.7. Let getResult be Get(O, "process").
-                        let process_value = match processor_object.get(vm, &PropertyKey::from_utf8("process")) {
-                            Ok(value) if value.is_function() => value,
-                            Ok(_) => {
-                                let error = vm
-                                    .throw_completion_with_message::<()>(
-                                        ErrorKind::TypeError,
-                                        "AudioWorkletProcessor.process must be a function".to_string(),
-                                    )
-                                    .unwrap_err();
-                                pump_error = Some(error.value());
-                                return;
-                            }
-                            Err(error) => {
-                                pump_error = Some(error.value());
-                                return;
-                            }
-                        };
+                        let process_value =
+                            match processor_object.get(vm, const { &PropertyKey::from_constant_string("process") }) {
+                                Ok(value) if value.is_function() => value,
+                                Ok(_) => {
+                                    let error = vm
+                                        .throw_completion_with_message::<()>(
+                                            ErrorKind::TypeError,
+                                            "AudioWorkletProcessor.process must be a function".to_string(),
+                                        )
+                                        .unwrap_err();
+                                    pump_error = Some(error.value());
+                                    return;
+                                }
+                                Err(error) => {
+                                    pump_error = Some(error.value());
+                                    return;
+                                }
+                            };
 
                         // 4.4.4.11. Set [[callable process]] to true.
                         processor.callable_process.set(true);

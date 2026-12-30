@@ -4,17 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
-
 use libgc_api::Trace;
 
-use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -35,6 +34,7 @@ define_cell!(
     Set,
     Object,
     extends: [Object],
+    finalize: finalize,
     external_memory_size: external_memory_size
 );
 
@@ -44,11 +44,9 @@ impl ExternalMemorySize for Set {
     }
 }
 
-impl Deref for Set {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
+impl Finalize for Set {
+    fn finalize(&self) {
+        Storage::release(&self.storage);
     }
 }
 
@@ -161,7 +159,7 @@ pub fn get_set_record(vm: &Vm, value: Value) -> ThrowCompletionOr<SetRecord> {
     let object = value.as_object();
 
     // 2. Let rawSize be ? Get(obj, "size").
-    let raw_size = object.get(vm, &vm.names.size)?;
+    let raw_size = object.get(vm, &NAMES.size)?;
 
     // 3. Let numSize be ? ToNumber(rawSize).
     let number_size = raw_size.to_number(vm)?;
@@ -181,7 +179,7 @@ pub fn get_set_record(vm: &Vm, value: Value) -> ThrowCompletionOr<SetRecord> {
     }
 
     // 8. Let has be ? Get(obj, "has").
-    let has = object.get(vm, &vm.names.has)?;
+    let has = object.get(vm, &NAMES.has)?;
 
     // 9. If IsCallable(has) is false, throw a TypeError exception.
     if !has.is_function() {
@@ -189,7 +187,7 @@ pub fn get_set_record(vm: &Vm, value: Value) -> ThrowCompletionOr<SetRecord> {
     }
 
     // 10. Let keys be ? Get(obj, "keys").
-    let keys = object.get(vm, &vm.names.keys)?;
+    let keys = object.get(vm, &NAMES.keys)?;
 
     // 11. If IsCallable(keys) is false, throw a TypeError exception.
     if !keys.is_function() {

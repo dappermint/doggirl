@@ -27,7 +27,8 @@ pub(crate) const MEET: u8 = 0;
 
 /// The value of the ‘viewBox’ attribute of `element`, where it is present and valid.
 pub(crate) fn view_box_attribute(element: Element<'_>) -> Option<FfiSvgViewBox> {
-    let [min_x, min_y, width, height] = parse_svg_view_box(attribute_in_no_namespace(element, "viewBox")?.units())?;
+    let [min_x, min_y, width, height] =
+        parse_svg_view_box(attribute_in_no_namespace(element, ak::fly_string_raw!("viewBox"))?.units())?;
     Some(FfiSvgViewBox {
         min_x,
         min_y,
@@ -39,7 +40,7 @@ pub(crate) fn view_box_attribute(element: Element<'_>) -> Option<FfiSvgViewBox> 
 /// The alignment and meet-or-slice value of the ‘preserveAspectRatio’ attribute of `element`, or those of its initial
 /// value, "xMidYMid meet", where it is not present or invalid.
 fn preserve_aspect_ratio_attribute(element: Element<'_>) -> (u8, u8) {
-    attribute_in_no_namespace(element, "preserveAspectRatio")
+    attribute_in_no_namespace(element, ak::fly_string_raw!("preserveAspectRatio"))
         .and_then(|value| parse_svg_preserve_aspect_ratio(value.units()))
         .unwrap_or((ALIGN_X_MID_Y_MID, MEET))
 }
@@ -68,30 +69,14 @@ pub(crate) fn write_view_box_facts(element: Element<'_>, facts: &mut SvgAttribut
         (ALIGN_X_MID_Y_MID, MEET)
     };
     // NB: The active view box of an <svg> also follows its active SVG view, which the element publishes itself.
-    if facts.is_fit_to_view_box && class_id != NodeClassId::SVGSVGElement {
-        let view_box = view_box_attribute(element);
-        facts.has_active_view_box = view_box.is_some();
-        facts.active_view_box = view_box.unwrap_or_default();
+    if facts.is_fit_to_view_box
+        && class_id != NodeClassId::SVGSVGElement
+        && let Some(view_box) = view_box_attribute(element)
+    {
+        let facts = facts.rarer_mut();
+        facts.has_active_view_box = true;
+        facts.active_view_box = view_box;
     }
-}
-
-/// Writes the value of the ‘viewBox’ attribute of `element` into `view_box`, and returns whether it is present and
-/// valid.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_view_box(element: &NodeCell, view_box: &mut FfiSvgViewBox) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let node = unsafe { Node::from_cell(element, &main_thread) };
-    let Some(parsed) = view_box_attribute(node.as_element().expect("a view box is an attribute of an element")) else {
-        return false;
-    };
-    *view_box = parsed;
-    true
 }
 
 /// The alignment and meet-or-slice value of the ‘preserveAspectRatio’ attribute of `element`, as the attribute parser

@@ -14,46 +14,32 @@
 //! Selection/Selection.cpp, whose Selection::Selection is a thin shell of the object for the C++ callers.
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use ak::Utf16String;
-use libjs_rust::api::Trace;
-use libweb_rust::dom::bindings::{RangeCell, RangeException, RangeInterface};
+use libjs_rust::api::{MarkedVec, Trace};
+use libweb_rust::dom::bindings::RangeCell;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::selection::caret_navigation::SelectionAlteration;
 use libweb_rust::selection::core::{
     self as selection_core, SELECTION_CORE_OFFSET, SelectionCore, SelectionDirection, SelectionError,
-    SelectionException, SelectionResult,
+    SelectionException, SelectionPoints, SelectionResult,
 };
 
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::dom_node::{DomNode, wrap_node, wrap_wrappable};
-use crate::bindings::dom_range::{DomRange, range_exception};
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, Wrapped, allocate, cell_into_abi};
+use crate::bindings::dom_node::{DomNode, wrap_node};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, Wrapped, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::abstract_range::cell_of_range;
 use crate::dom::node_iterator::node_of_wrapper;
+use crate::dom::range::{Range, range_exception};
+use crate::dom::static_range::StaticRange;
 
-unsafe extern "C" {
-    /// Writes the selected text of the text control the selection of the document is within to `text`, and answers
-    /// whether there is one. Otherwise, brings the layout up to date where `range_has_contents` holds.
-    fn web_selection_stringify_text_control_or_update_layout(
-        document: *mut c_void,
-        range_has_contents: bool,
-        text: &mut usize,
-    ) -> bool;
-    /// Steps 5 to 11 of modify(), which need the directionality of the focus and caret navigation.
-    fn web_selection_modify(selection: *mut c_void, move_selection: bool, direction: u8, granularity: u8);
-}
-
-/// What a method of a selection that the C++ callers call answers: none, or the exception it throws.
-#[repr(C)]
-pub(crate) struct SelectionOutcome {
-    exception: SelectionException,
-    range_exception: RangeException,
-    argument: u32,
+fn object_of_range(range: &RangeCell) -> Ref<Range> {
+    // SAFETY: The range of a selection is a live Range.
+    unsafe { cell_from_abi(core::ptr::from_ref(range).cast_mut().cast()) }
 }
 
 fn into_exception(error: SelectionError) -> Exception {
@@ -84,46 +70,22 @@ fn into_exception(error: SelectionError) -> Exception {
                 "InvalidNodeTypeError",
                 "Selection.selectAllChildren() with DocumentType node",
             ),
-            SelectionException::None | SelectionException::Range => {
-                unreachable!("an error is an exception")
-            }
         },
     };
-    Exception::Dom(name, Utf16String::from_utf8(message))
-}
-
-fn error_into_outcome(error: SelectionError) -> SelectionOutcome {
-    match error {
-        SelectionError::Selection(exception) => SelectionOutcome {
-            exception,
-            range_exception: RangeException::None,
-            argument: 0,
-        },
-        SelectionError::Range(range_exception, argument) => SelectionOutcome {
-            exception: SelectionException::Range,
-            range_exception,
-            argument,
-        },
-    }
+    Exception::dom(name, message)
 }
 
 fn into_webidl(result: SelectionResult) -> WebIdlResult<()> {
     result.map_err(into_exception)
 }
 
-fn into_outcome(result: SelectionResult) -> SelectionOutcome {
-    match result {
-        Ok(()) => SelectionOutcome {
-            exception: SelectionException::None,
-            range_exception: RangeException::None,
-            argument: 0,
-        },
-        Err(error) => error_into_outcome(error),
-    }
-}
-
 /// A boundary point, https://dom.spec.whatwg.org/#concept-range-bp, whose node the range or the caller keeps alive.
 type BoundaryPoint<'a> = (&'a NodeCell, u32);
+
+/// The dictionary GetComposedRangesOptions of Selection/Selection.idl.
+pub(crate) struct GetComposedRangesOptions<'vm> {
+    pub(crate) shadow_roots: MarkedVec<'vm, CppInterface>,
+}
 
 // https://w3c.github.io/selection-api/#selection-interface
 #[derive(Trace)]
@@ -138,14 +100,14 @@ const _: () = assert!(Wrapped::<Selection>::IMPLEMENTATION_OFFSET_IN_CELL == SEL
 impl Wrappable for Selection {}
 
 impl Selection {
-    fn anchor(&self) -> Option<BoundaryPoint<'_>> {
+    fn anchor(&self, points: SelectionPoints) -> Option<BoundaryPoint<'_>> {
         // SAFETY: The selection is live, and the bindings run on the main thread.
-        unsafe { selection_core::anchor(OnMainThreadByContract::new(), &self.core) }
+        unsafe { selection_core::anchor(OnMainThreadByContract::new(), &self.core, points) }
     }
 
-    fn focus(&self) -> Option<BoundaryPoint<'_>> {
+    fn focus(&self, points: SelectionPoints) -> Option<BoundaryPoint<'_>> {
         // SAFETY: The selection is live, and the bindings run on the main thread.
-        unsafe { selection_core::focus(OnMainThreadByContract::new(), &self.core) }
+        unsafe { selection_core::focus(OnMainThreadByContract::new(), &self.core, points) }
     }
 
     fn range_cell(&self) -> Option<&RangeCell> {
@@ -153,34 +115,38 @@ impl Selection {
         self.core.range().map(|range| unsafe { range.as_ref() })
     }
 
-    fn is_collapsed_steps(&self) -> bool {
+    fn is_collapsed_steps(&self, points: SelectionPoints) -> bool {
         // SAFETY: The selection is live, and the bindings run on the main thread.
-        unsafe { selection_core::is_collapsed(OnMainThreadByContract::new(), &self.core) }
+        unsafe { selection_core::is_collapsed(OnMainThreadByContract::new(), &self.core, points) }
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-anchornode
     pub(crate) fn anchor_node(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
-        Ok(self.anchor().map(|(node, _)| node_to_js(cx, node)))
+        Ok(self
+            .anchor(SelectionPoints::OfRange)
+            .map(|(node, _)| node_to_js(cx, node)))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-anchoroffset
     pub(crate) fn anchor_offset(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
-        Ok(self.anchor().map_or(0, |(_, offset)| offset))
+        Ok(self.anchor(SelectionPoints::OfRange).map_or(0, |(_, offset)| offset))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-focusnode
     pub(crate) fn focus_node(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
-        Ok(self.focus().map(|(node, _)| node_to_js(cx, node)))
+        Ok(self
+            .focus(SelectionPoints::OfRange)
+            .map(|(node, _)| node_to_js(cx, node)))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-focusoffset
     pub(crate) fn focus_offset(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
-        Ok(self.focus().map_or(0, |(_, offset)| offset))
+        Ok(self.focus(SelectionPoints::OfRange).map_or(0, |(_, offset)| offset))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-iscollapsed
     pub(crate) fn is_collapsed(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        Ok(self.is_collapsed_steps())
+        Ok(self.is_collapsed_steps(SelectionPoints::OfRange))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-rangecount
@@ -193,8 +159,7 @@ impl Selection {
         let Some(range) = self.range_cell() else {
             return Ok(Utf16String::from_utf8("None"));
         };
-        // SAFETY: The range is live.
-        if unsafe { libweb_rust::dom::bindings::range_collapsed(range) } {
+        if libweb_rust::dom::bindings::range_collapsed(range.core()) {
             return Ok(Utf16String::from_utf8("Caret"));
         }
         Ok(Utf16String::from_utf8("Range"))
@@ -212,7 +177,7 @@ impl Selection {
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-getrangeat
-    pub(crate) fn get_range_at(&self, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<CppInterface> {
+    pub(crate) fn get_range_at(&self, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Ref<Range>> {
         // The method must throw an IndexSizeError exception if index is not 0, or if this is empty or either focus or
         // anchor is not in the document tree.
         // SAFETY: The selection is live, and the bindings run on the main thread.
@@ -221,37 +186,31 @@ impl Selection {
         let range = match self.range_cell() {
             Some(range) if index == 0 && anchor_and_focus_are_in_document_tree => range,
             _ => {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "IndexSizeError",
-                    Utf16String::from_utf8("Selection.getRangeAt() on empty Selection or with invalid argument"),
+                    "Selection.getRangeAt() on empty Selection or with invalid argument",
                 ));
             }
         };
 
         // Otherwise, it must return a reference to (not a copy of) this's range.
-        // SAFETY: The selection keeps the range alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of a
-        //         Range.
-        Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, NonNull::from(range).cast())) })
+        Ok(object_of_range(range))
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-addrange
-    pub(crate) fn add_range(this: &Ref<Self>, cx: &BrandedCallContext<'_>, range: CppInterface) -> WebIdlResult<()> {
-        let range = DomRange::of_wrapper(&range.wrapper(), RangeInterface::Range)
-            .expect("the bindings converted the value to a Range");
-        selection_core::add_range(cx, &this.core, range.cell());
+    pub(crate) fn add_range(this: &Ref<Self>, cx: &BrandedCallContext<'_>, range: Ref<Range>) -> WebIdlResult<()> {
+        selection_core::add_range(cx, &this.core, cell_of_range(&range));
         Ok(())
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-removerange
-    pub(crate) fn remove_range(this: &Ref<Self>, cx: &BrandedCallContext<'_>, range: CppInterface) -> WebIdlResult<()> {
-        let range = DomRange::of_wrapper(&range.wrapper(), RangeInterface::Range)
-            .expect("the bindings converted the value to a Range");
-        if selection_core::remove_range(cx, &this.core, range.cell()) {
+    pub(crate) fn remove_range(this: &Ref<Self>, cx: &BrandedCallContext<'_>, range: Ref<Range>) -> WebIdlResult<()> {
+        if selection_core::remove_range(cx, &this.core, cell_of_range(&range)) {
             return Ok(());
         }
-        Err(Exception::Dom(
+        Err(Exception::dom(
             "NotFoundError",
-            Utf16String::from_utf8("Selection.removeRange() with invalid argument"),
+            "Selection.removeRange() with invalid argument",
         ))
     }
 
@@ -271,6 +230,28 @@ impl Selection {
         // The method must be an alias, and behave identically, to removeAllRanges().
         this.remove_all_ranges_steps();
         Ok(())
+    }
+
+    // https://w3c.github.io/selection-api/#dom-selection-getcomposedranges
+    pub(crate) fn get_composed_ranges<'vm>(
+        &self,
+        cx: &BrandedCallContext<'vm>,
+        options: GetComposedRangesOptions<'_>,
+    ) -> WebIdlResult<MarkedVec<'vm, Ref<StaticRange>>> {
+        let shadow_roots = options.shadow_roots.values();
+        // SAFETY: The options keep the shadow roots alive.
+        let shadow_roots: Vec<_> = shadow_roots
+            .iter()
+            .map(|shadow_root| unsafe { shadow_root.cell_ptr().cast::<NodeCell>().as_ref() })
+            .collect();
+
+        let ranges = MarkedVec::new(cx.vm());
+        // SAFETY: The selection and the shadow roots are live, and the StaticRange keeps the nodes before anything else
+        //         runs.
+        if let Some((start, end)) = unsafe { selection_core::composed_range_points(cx, &self.core, &shadow_roots) } {
+            ranges.push(StaticRange::create(cx.vm(), cx, start, end));
+        }
+        Ok(ranges)
     }
 
     fn collapse_steps(&self, node: Option<&NodeCell>, offset: u32) -> SelectionResult {
@@ -402,7 +383,7 @@ impl Selection {
         };
 
         // 4. If this selection is empty, abort these steps.
-        if this.core.is_empty() || this.focus().is_none() {
+        if this.core.is_empty() || this.focus(SelectionPoints::OfRange).is_none() {
             return Ok(());
         }
 
@@ -420,8 +401,13 @@ impl Selection {
             libweb_rust::selection::modifier::modify_character_visually(cx, &this.core, alteration, direction == 2);
             return Ok(());
         }
-        // SAFETY: The selection is live.
-        unsafe { web_selection_modify(cell_into_abi(*this), alter == 1, direction as u8, granularity as u8) };
+        libweb_rust::selection::modifier::modify_by_granularity(
+            cx,
+            &this.core,
+            alter == 1,
+            direction as u8,
+            granularity as u8,
+        );
         Ok(())
     }
 
@@ -432,9 +418,7 @@ impl Selection {
         let Some(range) = self.range_cell() else {
             return Ok(());
         };
-        // SAFETY: The selection keeps the range alive.
-        let range = unsafe { DomRange::from_cell(range) };
-        crate::dom::range::delete_contents(&range, cx)
+        Range::delete_contents(&object_of_range(range), cx)
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-containsnode
@@ -455,30 +439,8 @@ impl Selection {
 
     // https://w3c.github.io/selection-api/#dom-selection-stringifier
     fn stringify(&self) -> Utf16String {
-        let range = self.core.range();
-        // SAFETY: The selection keeps the range alive.
-        let range_has_contents =
-            range.is_some_and(|range| unsafe { !libweb_rust::dom::range::range_collapsed(range.as_ref()) });
-        // If the selection is within a textarea or input element, it must return the selected substring in its value.
-        let mut text = 0;
-        // SAFETY: The document is live, and C++ writes a string whose reference passes to the caller.
-        if unsafe {
-            web_selection_stringify_text_control_or_update_layout(
-                selection_core::document_cell(&self.core).as_ptr(),
-                range_has_contents,
-                &mut text,
-            )
-        } {
-            // SAFETY: As above.
-            return unsafe { Utf16String::from_raw_owned(text) };
-        }
-        match range {
-            // SAFETY: The selection keeps the range alive, and the bindings run on the main thread.
-            Some(range) if range_has_contents => unsafe {
-                selection_core::stringify_range(OnMainThreadByContract::new(), range.as_ref())
-            },
-            _ => Utf16String::default(),
-        }
+        // SAFETY: The bindings run on the main thread.
+        unsafe { selection_core::stringify(OnMainThreadByContract::new(), &self.core) }
     }
 
     // https://w3c.github.io/selection-api/#dom-selection-stringifier
@@ -489,7 +451,7 @@ impl Selection {
 
 fn node_to_js(cx: &BrandedCallContext<'_>, node: &NodeCell) -> CppInterface {
     // SAFETY: The range keeps the node alive, and the wrapper is a wrapper of a Node.
-    unsafe { CppInterface::from_wrapper(wrap_node(cx, DomNode::from_cell(node))) }
+    unsafe { CppInterface::from_wrapper(wrap_node(cx, DomNode::from(node))) }
 }
 
 fn null_or(node: Option<BoundaryPoint<'_>>) -> *mut c_void {
@@ -500,11 +462,6 @@ fn null_or(node: Option<BoundaryPoint<'_>>) -> *mut c_void {
 
 fn selection_of(selection: &InterfaceCell) -> Ref<Selection> {
     selection.object::<Selection>()
-}
-
-fn node_from_abi<'a>(node: *mut c_void) -> Option<&'a NodeCell> {
-    // SAFETY: C++ passes a live node, or null.
-    NonNull::new(node).map(|node| unsafe { node.cast::<NodeCell>().as_ref() })
 }
 
 /// A new selection of the document, which C++ creates as it initializes the document.
@@ -535,114 +492,55 @@ pub extern "C" fn web_selection_document(selection: &InterfaceCell) -> *mut c_vo
     selection_core::document_cell(&selection.implementation::<Selection>().core).as_ptr()
 }
 
-/// The node of the anchor of the selection, or null.
+/// The node of the anchor of what the user selected, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_selection_anchor_node(selection: &InterfaceCell) -> *mut c_void {
-    null_or(selection.implementation::<Selection>().anchor())
+    null_or(
+        selection
+            .implementation::<Selection>()
+            .anchor(SelectionPoints::Composed),
+    )
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_selection_anchor_offset(selection: &InterfaceCell) -> u32 {
     selection
         .implementation::<Selection>()
-        .anchor()
+        .anchor(SelectionPoints::Composed)
         .map_or(0, |(_, offset)| offset)
 }
 
-/// The node of the focus of the selection, or null.
+/// The node of the focus of what the user selected, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_selection_focus_node(selection: &InterfaceCell) -> *mut c_void {
-    null_or(selection.implementation::<Selection>().focus())
+    null_or(selection.implementation::<Selection>().focus(SelectionPoints::Composed))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_selection_focus_offset(selection: &InterfaceCell) -> u32 {
     selection
         .implementation::<Selection>()
-        .focus()
+        .focus(SelectionPoints::Composed)
         .map_or(0, |(_, offset)| offset)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_selection_is_collapsed(selection: &InterfaceCell) -> bool {
-    selection.implementation::<Selection>().is_collapsed_steps()
+    selection
+        .implementation::<Selection>()
+        .is_collapsed_steps(SelectionPoints::Composed)
 }
 
+/// collapse() with a node that `offset` is in.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_selection_remove_all_ranges(selection: &InterfaceCell) {
-    selection_of(selection).remove_all_ranges_steps();
-}
-
-/// collapse(), with a null node or not.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_collapse(
-    selection: &InterfaceCell,
-    node: *mut c_void,
-    offset: u32,
-) -> SelectionOutcome {
-    into_outcome(selection_of(selection).collapse_steps(node_from_abi(node), offset))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_set_base_and_extent(
-    selection: &InterfaceCell,
-    anchor_node: &NodeCell,
-    anchor_offset: u32,
-    focus_node: &NodeCell,
-    focus_offset: u32,
-) -> SelectionOutcome {
-    // SAFETY: C++ passes live nodes, on the main thread.
-    into_outcome(unsafe {
-        selection_core::set_base_and_extent(
-            OnMainThreadByContract::new(),
-            &selection_of(selection).core,
-            (anchor_node, anchor_offset),
-            (focus_node, focus_offset),
-        )
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_select_all_children(selection: &InterfaceCell, node: &NodeCell) -> SelectionOutcome {
-    // SAFETY: C++ passes a live node, on the main thread.
-    into_outcome(unsafe {
-        selection_core::select_all_children(OnMainThreadByContract::new(), &selection_of(selection).core, node)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_contains_node(
-    selection: &InterfaceCell,
-    node: &NodeCell,
-    allow_partial_containment: bool,
-) -> bool {
-    // SAFETY: C++ passes a live node, on the main thread.
-    unsafe {
-        selection_core::contains_node(
-            OnMainThreadByContract::new(),
-            &selection.implementation::<Selection>().core,
-            node,
-            allow_partial_containment,
-        )
+pub extern "C" fn web_selection_collapse(selection: &InterfaceCell, node: &NodeCell, offset: u32) {
+    if selection_of(selection).collapse_steps(Some(node), offset).is_err() {
+        unreachable!("the offset is in the node");
     }
-}
-
-/// The stringifier of the selection, as a string whose reference passes to C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_to_string(selection: &InterfaceCell) -> usize {
-    selection.implementation::<Selection>().stringify().into_raw()
 }
 
 /// The TextAffinity of the focus of the selection.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_selection_focus_affinity(selection: &InterfaceCell) -> u8 {
     selection.implementation::<Selection>().core.focus_affinity()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_selection_set_focus_affinity(selection: &InterfaceCell, affinity: u8) {
-    selection
-        .implementation::<Selection>()
-        .core
-        .set_focus_affinity(affinity);
 }

@@ -21,12 +21,15 @@ add_subdirectory(Rust)
 
 # The core of the parser, a pure Rust crate that keeps all the work data of a parse in a zone. Its unit tests run
 # without the rest of LibJS.
-test_rust_crate(MANIFEST_PATH Parser/Rust/Cargo.toml CRATE_NAME libjs_parser)
+test_rust_crate(MANIFEST_PATH Parser/Rust/Cargo.toml CRATE_NAME libjs_parser IN libjs_rust)
+test_rust_crate(MANIFEST_PATH ABI/Cargo.toml CRATE_NAME libjs_abi IN libjs_rust)
+# NB: Here rather than in LibGfx, which only builds with the GUI.
+test_rust_crate(MANIFEST_PATH ../LibCompress/Rust/Cargo.toml CRATE_NAME libcompress_rust IN libjs_rust)
 
 # The optimizing JIT's compiler, a pure Rust crate that only works on plain data. Its unit tests run without the rest of
 # LibJS.
 if (ENABLE_JS_JIT)
-    test_rust_crate(MANIFEST_PATH JIT/Rust/Cargo.toml CRATE_NAME libjs_jit)
+    test_rust_crate(MANIFEST_PATH JIT/Rust/Cargo.toml CRATE_NAME libjs_jit IN libjs_rust)
 endif()
 
 set(SOURCES
@@ -62,7 +65,7 @@ add_lagom_library_install_rules(LibJSHeaders ALIAS_NAME JSHeaders)
 add_library(LibJSObjects OBJECT ${SOURCES})
 ladybird_library_setup(LibJSObjects)
 target_link_libraries(LibJSObjects PUBLIC LibJSHeaders)
-target_link_libraries(LibJSObjects PRIVATE LibCore LibGC LibSyntax LibTextCodec)
+target_link_libraries(LibJSObjects PRIVATE LibCore LibGC LibTextCodec)
 target_compile_definitions(LibJSObjects PRIVATE LibJS_EXPORTS)
 set_target_properties(LibJSObjects PROPERTIES DEFINE_SYMBOL LibJS_EXPORTS)
 ladybird_generate_export_header(LibJSObjects js BASE_NAME LibJS)
@@ -80,7 +83,7 @@ if (LIBJS_FOLDED_INTO_LIBWEB)
     add_library(LibJSStandalone INTERFACE)
     target_link_libraries(LibJSStandalone INTERFACE
         $<TARGET_OBJECTS:LibJSObjects>
-        LibJSHeaders libjs_rust AK LibCore LibGC LibSyntax LibTextCodec
+        LibJSHeaders libjs_rust AK LibCore LibGC LibTextCodec
     )
     if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
         # The tool's copy of the runtime, with its Rust standard library, stays out of its dynamic symbol table, as the
@@ -94,7 +97,7 @@ else()
     ladybird_lib(LibJS js)
     set_target_properties(LibJS PROPERTIES LINKER_LANGUAGE CXX WINDOWS_EXPORT_ALL_SYMBOLS OFF)
     target_link_libraries(LibJS PUBLIC LibJSHeaders)
-    target_link_libraries(LibJS PRIVATE LibCore LibGC LibSyntax LibTextCodec)
+    target_link_libraries(LibJS PRIVATE LibCore LibGC LibTextCodec)
 
     if (NOT BUILD_SHARED_LIBS OR WIN32)
         target_link_libraries(LibJS PRIVATE libjs_rust)
@@ -130,7 +133,7 @@ function(import_js_runtime_program_crate)
     add_library(${ARG_CRATE_NAME}_libraries INTERFACE)
     target_link_libraries(${ARG_CRATE_NAME}_libraries INTERFACE
         $<TARGET_OBJECTS:LibJSObjects>
-        LibJSHeaders ${ARG_CRATE_NAME} AK LibCore LibGC LibSyntax LibTextCodec
+        LibJSHeaders ${ARG_CRATE_NAME} AK LibCore LibGC LibTextCodec
     )
     if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
         target_link_options(${ARG_CRATE_NAME}_libraries INTERFACE

@@ -18,28 +18,19 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/DOM/Attr.h>
-#include <LibWeb/DOM/Comment.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
-#include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/NamedNodeMap.h>
-#include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/QualifiedName.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/StyleElementBase.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLLinkElement.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
@@ -61,14 +52,13 @@
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::HTML {
-
-static DOM::Node& node_from_html_parser_ffi(size_t);
 
 template<typename Label>
 static void set_document_encoding(DOM::Document& document, Label label)
@@ -85,14 +75,13 @@ static Utf16String decode_html_parser_input(StringView input, StringView encodin
     return MUST(TextCodec::decode_to_utf16(input.bytes(), *decoder));
 }
 
-extern "C" void ladybird_html_parser_log_parse_error(void*, u8 const*, size_t);
+extern "C" void ladybird_html_parser_log_parse_error(u8 const*, size_t);
 extern "C" bool ladybird_html_parser_parse_errors_enabled();
 // NB: Rust passes and takes its RustFfiHtmlQuirksMode, which has the values of DOM::QuirksMode.
 static_assert(to_underlying(DOM::QuirksMode::No) == 0 && to_underlying(DOM::QuirksMode::Limited) == 1 && to_underlying(DOM::QuirksMode::Yes) == 2);
 extern "C" void ladybird_html_parser_set_document_quirks_mode(DOM::Document&, DOM::QuirksMode);
 extern "C" bool ladybird_html_parser_document_is_iframe_srcdoc_document(DOM::Document&);
-extern "C" void ladybird_html_parser_handle_element_popped(size_t);
-extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t, RustFfiHtmlShadowRootMode, RustFfiHtmlSlotAssignmentMode, bool, bool, bool, bool);
+extern "C" void ladybird_html_parser_handle_element_popped(DOM::Node&);
 
 namespace Parser {
 
@@ -115,7 +104,6 @@ void rust_html_parser_abort(HTMLParser const*, bool update_readiness);
 enum class HtmlParserFlag : u8 {
     Aborted,
     Stopped,
-    StreamingBodyIsExhausted,
 };
 bool rust_html_parser_flag(HTMLParser const*, HtmlParserFlag);
 void rust_html_parser_set_allow_declarative_shadow_roots(HTMLParser const*, bool);
@@ -136,11 +124,6 @@ void HTMLParser::run()
 void HTMLParser::run_and_record_source()
 {
     Parser::rust_html_parser_run_and_record_source(this);
-}
-
-bool HTMLParser::streaming_body_is_exhausted() const
-{
-    return Parser::rust_html_parser_flag(this, Parser::HtmlParserFlag::StreamingBodyIsExhausted);
 }
 
 void HTMLParser::set_allow_declarative_shadow_roots(AllowDeclarativeShadowRoots allow)
@@ -175,15 +158,6 @@ void HTMLParser::abort(UpdateReadiness update_readiness)
 }
 
 // The Document operations of "the end", which Rust/src/html/the_end.rs runs in the order the spec gives.
-enum class TheEndQuery : u8 {
-    IsFullyActive,
-    AnythingIsDelayingTheLoadEvent,
-    ForceLoadAtTop,
-    HasPendingTextDirectives,
-    PendingTextDirectiveScrollAllowed,
-    HasTextFragmentRanges,
-};
-
 enum class TheEndOperation : u8 {
     UpdateRenderingForReadiness,
     SetDOMInteractiveTimeIfZero,
@@ -191,27 +165,19 @@ enum class TheEndOperation : u8 {
     ReportFinishedLoading,
     NotifyOfReadiness,
     DiscardSpeculativePreloads,
+    StopSharingResponses,
     UpdateLayoutIfContainerIsRendered,
-    ScrollToTheFragment,
-    ScrollToTheFragmentAllowingTextDirectiveScroll,
     SetDOMContentLoadedEventStartTime,
     LogDOMContentLoadedStatsEvent,
     SetDOMContentLoadedEventEndTime,
     ReleaseServiceWorkerJobs,
     EnableClientMessageQueue,
     InvokeWebDriverBiDiDOMContentLoaded,
-    SetReadyForPostLoadTasks,
     SetLoadEventStartTime,
     LogLoadStatsEvent,
-    FireLoadEventAtWindow,
-    ClearPendingTextDirectives,
-    ScrollToTheElementFragmentAgainIfNothingScrolledSince,
     InvokeWebDriverBiDiLoadComplete,
-    ClearDuringLoadingNavigationId,
     SetLoadEventEndTime,
     SetPageShowing,
-    FirePageshow,
-    CompletelyFinishLoading,
     QueueNavigationTimingEntry,
     RunThePrintingSteps,
 };
@@ -228,9 +194,8 @@ void rust_html_the_end_run_progress_check(DOM::Document&, Platform::Timer&);
 void rust_html_the_end_run_task(DOM::Document&, Platform::Timer&, TheEndTask);
 void rust_html_the_end_timed_out(DOM::Document&);
 
-bool web_html_the_end_query(DOM::Document&, TheEndQuery);
+bool web_html_the_end_force_load_at_top(DOM::Document&);
 void web_html_the_end_run(DOM::Document&, TheEndOperation);
-DOM::Element* web_html_the_end_indicated_element(DOM::Document&);
 void web_html_the_end_fire_load_event_at_svg_element(SVG::SVGSVGElement&);
 void web_html_the_end_queue_task(DOM::Document&, Platform::Timer&, TheEndTask);
 void web_html_the_end_defer_progress_check(DOM::Document&, Platform::Timer&);
@@ -239,6 +204,9 @@ void web_html_the_end_stop_timeout(Platform::Timer&);
 
 // Defined in Bindings/Rust/src/html/preload_entry.rs.
 void web_html_discard_speculative_preloads(DOM::Document&);
+
+// Defined in Bindings/Rust/src/html/shared_responses.rs.
+void web_html_stop_sharing_responses(DOM::Document&);
 }
 
 HTMLParser::ParserlessCompletionToken HTMLParser::parserless_completion_token(DOM::Document const& document)
@@ -256,23 +224,9 @@ void HTMLParser::the_end(GC::Ref<DOM::Document> document, GC::Ptr<HTMLParser> pa
     rust_html_the_end(document, parser.ptr(), document->parser_generation());
 }
 
-bool web_html_the_end_query(DOM::Document& document, TheEndQuery query)
+bool web_html_the_end_force_load_at_top(DOM::Document& document)
 {
-    switch (query) {
-    case TheEndQuery::IsFullyActive:
-        return document.is_fully_active();
-    case TheEndQuery::AnythingIsDelayingTheLoadEvent:
-        return document.anything_is_delaying_the_load_event();
-    case TheEndQuery::ForceLoadAtTop:
-        return document.policy_container()->force_load_at_top;
-    case TheEndQuery::HasPendingTextDirectives:
-        return document.pending_text_directives().has_value() && !document.pending_text_directives()->is_empty();
-    case TheEndQuery::PendingTextDirectiveScrollAllowed:
-        return document.pending_text_directive_scroll_allowed();
-    case TheEndQuery::HasTextFragmentRanges:
-        return !document.text_fragment_ranges().is_empty();
-    }
-    VERIFY_NOT_REACHED();
+    return document.policy_container()->force_load_at_top;
 }
 
 static void log_document_stats_event(DOM::Document const& document, StringView name)
@@ -332,6 +286,9 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
     case TheEndOperation::DiscardSpeculativePreloads:
         web_html_discard_speculative_preloads(document);
         return;
+    case TheEndOperation::StopSharingResponses:
+        web_html_stop_sharing_responses(document);
+        return;
     case TheEndOperation::UpdateLayoutIfContainerIsRendered:
         if (auto navigable = document.navigable(); navigable && navigable->container()) {
             auto& container = *navigable->container();
@@ -339,12 +296,6 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
                 return;
         }
         document.update_layout(DOM::UpdateLayoutReason::DocumentReadinessComplete);
-        return;
-    case TheEndOperation::ScrollToTheFragment:
-        document.scroll_to_the_fragment();
-        return;
-    case TheEndOperation::ScrollToTheFragmentAllowingTextDirectiveScroll:
-        document.scroll_to_the_fragment(true);
         return;
     case TheEndOperation::SetDOMContentLoadedEventStartTime:
         document.load_timing_info().dom_content_loaded_event_start_time = current_high_resolution_time_of(document);
@@ -354,10 +305,10 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         return;
     case TheEndOperation::SetDOMContentLoadedEventEndTime:
         document.load_timing_info().dom_content_loaded_event_end_time = current_high_resolution_time_of(document);
+        WebExtensions::queue_idle_content_scripts(document);
         return;
     case TheEndOperation::ReleaseServiceWorkerJobs:
-        if (document.has_service_worker_jobs_waiting_for_dom_content_loaded())
-            document.page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(relevant_settings_object(document).id);
+        document.page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(relevant_settings_object(document).id());
         return;
     case TheEndOperation::EnableClientMessageQueue:
         ServiceWorker::enable_client_message_queue(relevant_settings_object(document));
@@ -369,43 +320,20 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         if (auto navigable = document.navigable())
             navigable->page().client().page_did_dispatch_dom_content_loaded(navigable->id(), document);
         return;
-    case TheEndOperation::SetReadyForPostLoadTasks:
-        document.set_ready_for_post_load_tasks(true);
-        return;
     case TheEndOperation::SetLoadEventStartTime:
         document.load_timing_info().load_event_start_time = current_high_resolution_time_of(relevant_window(document));
         return;
     case TheEndOperation::LogLoadStatsEvent:
         log_document_stats_event(document, "load"sv);
         return;
-    case TheEndOperation::FireLoadEventAtWindow: {
-        auto& window = relevant_window(document);
-        DOM::EventDispatcher::dispatch(window, DOM::Event::create(EventNames::load, current_high_resolution_time_of(window)), true);
-        return;
-    }
-    case TheEndOperation::ClearPendingTextDirectives:
-        document.clear_pending_text_directives();
-        return;
-    case TheEndOperation::ScrollToTheElementFragmentAgainIfNothingScrolledSince:
-        document.scroll_to_the_element_fragment_again_if_nothing_scrolled_since();
-        return;
     case TheEndOperation::InvokeWebDriverBiDiLoadComplete:
         invoke_webdriver_bidi_navigation_event(document, "browsingContext.load"sv);
-        return;
-    case TheEndOperation::ClearDuringLoadingNavigationId:
-        document.set_during_loading_navigation_id_for_webdriver_bidi({});
         return;
     case TheEndOperation::SetLoadEventEndTime:
         document.load_timing_info().load_event_end_time = current_high_resolution_time_of(relevant_window(document));
         return;
     case TheEndOperation::SetPageShowing:
         document.set_page_showing(true);
-        return;
-    case TheEndOperation::FirePageshow:
-        relevant_window(document).fire_a_page_transition_event(EventNames::pageshow, false);
-        return;
-    case TheEndOperation::CompletelyFinishLoading:
-        document.completely_finish_loading();
         return;
     case TheEndOperation::QueueNavigationTimingEntry:
         document.queue_navigation_timing_entry();
@@ -417,15 +345,9 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
     VERIFY_NOT_REACHED();
 }
 
-DOM::Element* web_html_the_end_indicated_element(DOM::Document& document)
-{
-    auto indicated_part = document.determine_the_indicated_part();
-    return indicated_part.has<DOM::Element*>() ? indicated_part.get<DOM::Element*>() : nullptr;
-}
-
 void web_html_the_end_fire_load_event_at_svg_element(SVG::SVGSVGElement& svg_element)
 {
-    svg_element.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(svg_element))));
+    svg_element.dispatch_event(DOM::Event::create(EventNames::load));
 }
 
 void web_html_the_end_queue_task(DOM::Document& document, Platform::Timer& timer, TheEndTask task)
@@ -458,56 +380,31 @@ void web_html_the_end_stop_timeout(Platform::Timer& timer)
     timer.stop();
 }
 
-void web_html_parser_did_create_element(DOM::Element& element, DOM::Document& document, bool parsing_fragment, bool has_disabled_attribute)
+void web_html_parser_did_create_media_element(HTMLMediaElement& element)
 {
-    // AD-HOC: Let <link> elements know which document they were originally parsed for.
-    //         This is used for the render-blocking logic.
-    if (auto* link_element = as_if<HTMLLinkElement>(element); link_element && !parsing_fragment) {
-        link_element->set_parser_document(HTMLParser::badge(), document);
-        link_element->set_was_enabled_when_created_by_parser(HTMLParser::badge(), !has_disabled_attribute);
-    }
-
-    // AD-HOC: Let style elements know which document they were originally parsed for.
-    //         This is used for the render-blocking logic.
-    if (auto* style_element = as_if<DOM::StyleElementBase>(element))
-        style_element->set_parser_document(HTMLParser::badge(), document);
-
     // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
     // When a media element is created by an HTML parser or XML parser, the user agent must set the element's
     // blocked-on-parser flag to true.
-    if (auto* media_element = as_if<HTMLMediaElement>(element))
-        media_element->set_blocked_on_parser();
-}
-
-void web_html_parser_set_had_duplicate_attribute(DOM::Element& element)
-{
-    // AD-HOC: See AD-HOC comment on Element.m_had_duplicate_attribute_during_tokenization about why this is done.
-    element.set_had_duplicate_attribute_during_tokenization(HTMLParser::badge());
+    set_media_blocked_on_parser(element);
 }
 
 // Called by Rust/src/html/fragment_fast_path.rs.
-extern "C" {
-void* web_html_fragment_fast_path_shared_element_data_cache(DOM::Document&);
-void web_html_fragment_fast_path_begin_document(DOM::Document&, RustFfiHtmlUtf16View source);
-}
+extern "C" void web_html_fragment_fast_path_begin_document(DOM::Document&);
 
-void* web_html_fragment_fast_path_shared_element_data_cache(DOM::Document& document)
-{
-    return document.shared_element_data_cache_for_parser();
-}
-
-void web_html_fragment_fast_path_begin_document(DOM::Document& document, RustFfiHtmlUtf16View source)
+void web_html_fragment_fast_path_begin_document(DOM::Document& document)
 {
     document.set_encoding("UTF-8"_utf16);
-    document.set_source(Utf16String::from_utf16(utf16_view_from_ffi(source)));
     document.set_quirks_mode(DOM::QuirksMode::Yes);
 }
 
-bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View input)
+bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16String const& input)
 {
     if (document.parser_cannot_change_the_mode())
         return false;
-    return Parser::rust_html_try_parse_document_fast(document, utf16_view_to_ffi(input));
+    if (!Parser::rust_html_try_parse_document_fast(document, utf16_view_to_ffi(input.utf16_view())))
+        return false;
+    document.set_source(input);
+    return true;
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
@@ -545,9 +442,9 @@ GC::Ref<HTMLParser> HTMLParser::create_from_byte_string(DOM::Document& document,
     return parser;
 }
 
-GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& document, Utf16View input, ParserScriptingMode scripting_mode, Utf16View encoding)
+GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& document, Utf16String const& input, ParserScriptingMode scripting_mode, Utf16View encoding)
 {
-    auto parser = create_parser(document, scripting_mode, Utf16String::from_utf16(input), EncodingConfidence::Irrelevant);
+    auto parser = create_parser(document, scripting_mode, input, EncodingConfidence::Irrelevant);
     set_document_encoding(document, encoding);
     return parser;
 }
@@ -558,22 +455,6 @@ static decltype(auto) with_view_code_units(Utf16View string, Callback callback)
     if (string.has_latin1_storage())
         return callback(string.latin1_span().data(), nullptr, string.length_in_code_units());
     return callback(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
-}
-
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
-// NB: libweb_rust runs the algorithm, see Rust/src/html/microsyntaxes.rs.
-RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input, double& unclamped_value)
-{
-    bool is_percentage = false;
-    double value = 0;
-    auto parsed = with_view_code_units(input, [&](u8 const* latin1, u16 const* utf16, size_t length) {
-        return DOM::RustFFI::rust_html_parse_dimension_value(latin1, utf16, length, &is_percentage, &value, &unclamped_value);
-    });
-    if (!parsed)
-        return nullptr;
-    if (is_percentage)
-        return CSS::PercentageStyleValue::create(CSS::Percentage(value));
-    return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-a-legacy-colour-value
@@ -593,15 +474,8 @@ Optional<Color> parse_legacy_color_value(Utf16View string)
 extern "C" {
 void web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
 void web_html_parser_perform_pre_progress_microtask_checkpoint();
-void web_html_parser_document_encoding(DOM::Document&, ReadonlyBytes& out_encoding);
-void web_html_parser_set_document_encoding(DOM::Document&, ReadonlyBytes encoding_name);
 void web_html_parser_set_document_source(DOM::Document&, FlatPtr source);
 void web_html_parser_defer_resume_check(HTMLParser&);
-}
-
-extern "C" void web_html_parser_did_run(DOM::Document& document)
-{
-    document.schedule_text_fragment_search_after_parser_progress(HTMLParser::badge());
 }
 
 extern "C" void web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty()
@@ -635,22 +509,12 @@ extern "C" void web_html_parser_defer_resume_check(HTMLParser& parser)
     }));
 }
 
-extern "C" void web_html_parser_document_encoding(DOM::Document& document, ReadonlyBytes& out_encoding)
-{
-    out_encoding = document.has_encoding() ? TextCodec::get_standardized_encoding(document.encoding().value()).value().bytes() : ReadonlyBytes {};
-}
-
-extern "C" void web_html_parser_set_document_encoding(DOM::Document& document, ReadonlyBytes encoding_name)
-{
-    document.set_encoding(Utf16String::from_ascii_without_validation(encoding_name));
-}
-
 extern "C" void web_html_parser_set_document_source(DOM::Document& document, FlatPtr source)
 {
     document.set_source(Utf16String::from_raw(source));
 }
 
-extern "C" void ladybird_html_parser_log_parse_error(void*, u8 const* message_ptr, size_t message_len)
+extern "C" void ladybird_html_parser_log_parse_error(u8 const* message_ptr, size_t message_len)
 {
     dbgln_if(HTML_PARSER_DEBUG, "Rust parser parse error: {}", ffi_string_view(message_ptr, message_len));
 }
@@ -658,12 +522,6 @@ extern "C" void ladybird_html_parser_log_parse_error(void*, u8 const* message_pt
 extern "C" bool ladybird_html_parser_parse_errors_enabled()
 {
     return HTML_PARSER_DEBUG;
-}
-
-static DOM::Node& node_from_html_parser_ffi(size_t node)
-{
-    VERIFY(node);
-    return *reinterpret_cast<DOM::Node*>(node);
 }
 
 extern "C" void ladybird_html_parser_set_document_quirks_mode(DOM::Document& document, DOM::QuirksMode mode)
@@ -682,57 +540,22 @@ extern "C" bool ladybird_html_parser_document_is_iframe_srcdoc_document(DOM::Doc
     return url_matches_about_srcdoc(document.url());
 }
 
-extern "C" void ladybird_html_parser_handle_element_popped(size_t element)
+extern "C" void ladybird_html_parser_handle_element_popped(DOM::Node& element)
 {
-    // https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
-    // When a style element is popped off the stack of open elements of an HTML parser or XML parser,
-    // the user agent must run the update a style block algorithm.
-    if (auto* style_element = as_if<DOM::StyleElementBase>(node_from_html_parser_ffi(element)))
-        style_element->did_pop_off_parser_stack_of_open_elements();
-
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
     // When an option element is popped off the stack of open elements of an HTML parser or XML parser,
     // the user agent must run maybe clone an option into selectedcontent given the option element.
     // AD-HOC: The Rust tree builder flushes buffered text before invoking this hook, so the option's content is
     // up-to-date before cloning.
-    if (auto* option_element = as_if<HTML::HTMLOptionElement>(node_from_html_parser_ffi(element)))
+    if (auto* option_element = as_if<HTML::HTMLOptionElement>(element))
         DOM::RustFFI::rust_html_option_maybe_clone_into_selectedcontent(option_element);
 
     // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
     // When a media element is popped off the stack of open elements of an HTML parser or XML parser, the user agent
     // must honor user preferences for automatic text track selection, populate the list of pending text tracks, and set
     // the element's blocked-on-parser flag to false.
-    if (auto* media_element = as_if<HTMLMediaElement>(node_from_html_parser_ffi(element)))
-        media_element->did_pop_off_parser_stack_of_open_elements();
-}
-
-extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t host, RustFfiHtmlShadowRootMode mode, RustFfiHtmlSlotAssignmentMode slot_assignment, bool clonable, bool serializable, bool delegates_focus, bool keep_custom_element_registry_null)
-{
-    auto& host_element = as<DOM::Element>(node_from_html_parser_ffi(host));
-    if (host_element.is_shadow_host())
-        return 0;
-
-    GC::Ptr<CustomElementRegistry> registry;
-    if (!keep_custom_element_registry_null)
-        registry = host_element.document().custom_element_registry();
-
-    auto result = host_element.attach_a_shadow_root(
-        mode == RustFfiHtmlShadowRootMode::Open ? Web::DOM::ShadowRootMode::Open : Web::DOM::ShadowRootMode::Closed,
-        clonable,
-        serializable,
-        delegates_focus,
-        slot_assignment == RustFfiHtmlSlotAssignmentMode::Manual ? Web::DOM::SlotAssignmentMode::Manual : Web::DOM::SlotAssignmentMode::Named,
-        registry);
-    if (result.is_error())
-        return 0;
-
-    auto shadow_root = host_element.shadow_root();
-    VERIFY(shadow_root);
-    shadow_root->set_declarative(true);
-    shadow_root->set_available_to_element_internals(true);
-    if (keep_custom_element_registry_null)
-        shadow_root->set_keep_custom_element_registry_null(true);
-    return reinterpret_cast<size_t>(shadow_root.ptr());
+    if (auto* media_element = as_if<HTMLMediaElement>(element))
+        media_element_did_pop_off_parser_stack_of_open_elements(*media_element);
 }
 
 }

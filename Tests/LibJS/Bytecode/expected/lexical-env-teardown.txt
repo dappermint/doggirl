@@ -63,7 +63,7 @@ block0:
   [   1] GetLexicalEnvironment dst:reg4
   [   3] InitializeLexicalBinding `outer`, src:Int32(1)
   [   8] NewObject dst:reg5
-  [   c] InitObjectLiteralProperty object:reg5, `x`, src:Int32(10), shape_cache_index:0, property_slot:0
+  [   c] InitObjectLiteralProperty object:reg5, `x`, src:Int32(10), shape_cache_index:0, property_offset:0, is_last:true
   [  15] EnterObjectEnvironment dst:reg6, object:reg5
   [  18] DynamicGetBinding value_feedback:0, dst:reg7, `x`
   [  20] DynamicGetBinding value_feedback:1, dst:reg8, `outer`
@@ -88,8 +88,8 @@ block0:
   [   7] Return value:outer~0
 
 
-forInTeardown$23c3e8bf lexical-env-teardown.js:28:9
-  Registers: 10
+forInTeardown$333f2b8c lexical-env-teardown.js:28:9
+  Registers: 9
   Blocks:    5
   Locals:    outer~0, k~1
   Constants:
@@ -104,29 +104,28 @@ block0:
   [   1] Mov dst:outer~0, src:Int32(4)
   [   4] Mov dst:k~1, src:<Empty>
   [   7] NewObject dst:reg6
-  [   b] InitObjectLiteralProperty object:reg6, `a`, src:Int32(1), shape_cache_index:0, property_slot:1
-  [  14] InitObjectLiteralProperty object:reg6, `b`, src:Int32(2), shape_cache_index:0, property_slot:0
+  [   b] InitObjectLiteralProperty object:reg6, `a`, src:Int32(1), shape_cache_index:0, property_offset:0, is_last:false
+  [  14] InitObjectLiteralProperty object:reg6, `b`, src:Int32(2), shape_cache_index:0, property_offset:1, is_last:true
   [  1d] Mov dst:reg5, src:reg6
   [  20] JumpNullish condition:reg5, true_target:block4, false_target:block1
 
 block1:
-  [  2a] GetObjectPropertyIterator dst_keys:reg7, dst_receiver:reg6, object:reg5
-  [  32] Mov dst:reg8, src:Int32(0)
+  [  2a] GetObjectPropertyIterator dst_keys:reg6, dst_receiver:reg5, object:reg5
+  [  32] Mov dst:reg7, src:Int32(0)
 
 block2:
-  [  35] ObjectPropertyIteratorNext dst_value:reg5, dst_done:reg9, receiver:reg6, keys:reg7, cursor:reg8
-  [  3b] JumpTrue condition:reg9, target:block4
+  [  35] ObjectPropertyIteratorNext dst_value:k~1, dst_done:reg8, receiver:reg5, keys:reg6, cursor:reg7
+  [  3b] JumpTrue condition:reg8, target:block4
 
 block3:
-  [  41] Mov dst:k~1, src:reg5
-  [  44] JumpLoop target:block2
+  [  41] JumpLoop target:block2
 
 block4:
-  [  49] Return value:outer~0
+  [  46] Return value:outer~0
 
 
 forOfTeardown$3c80c7b7 lexical-env-teardown.js:38:9
-  Registers: 10
+  Registers: 9
   Blocks:    5
   Locals:    outer~0, v~1
   Constants:
@@ -138,26 +137,25 @@ block0:
   [   1] Mov dst:outer~0, src:Int32(5)
   [   4] Mov dst:v~1, src:<Empty>
   [   7] NewPrimitiveArray dst:reg5, elements:[10, 20]
-  [  1d] GetIterator dst_iterator_object:reg6, dst_iterator_next:reg7, dst_iterator_done:reg8, iterable:reg5, mode:SyncAllowFastArray
+  [  1d] GetIterator dst_iterator_object:reg5, dst_iterator_next:reg6, dst_iterator_done:reg7, iterable:reg5, mode:SyncAllowFastArray, keyed_feedback:0
 
 block1:
-  [  25] IteratorNextUnpack dst_value:reg5, iterator_object:reg6, iterator_next:reg7, iterator_done:reg8
-  [  2a] JumpTrue condition:reg8, target:block4
+  [  27] IteratorNextUnpack dst_value:v~1, iterator_object:reg5, iterator_next:reg6, iterator_done:reg7, keyed_feedback:0
+  [  2e] JumpTrue condition:reg7, target:block4
 
 block2:
-  [  30] Mov dst:v~1, src:reg5
-  [  33] JumpLoop target:block1
+  [  34] JumpLoop target:block1
 
 block3:
-  [  38] Catch value_feedback:0, dst:reg9
-  [  3c] IteratorClose iterator_object:reg6, iterator_next:reg7, completion_value:reg9
-  [  43] Throw src:reg9
+  [  39] Catch value_feedback:0, dst:reg8
+  [  3d] IteratorClose iterator_object:reg5, iterator_next:reg6, exception:reg8
+  [  43] Throw src:reg8
 
 block4:
   [  45] Return value:outer~0
 
 Exception handlers:
-  [  30 ..   38] => handler block3
+  [  34 ..   39] => handler block3
 
 
 catchTeardown$9f1f1f50 lexical-env-teardown.js:48:9

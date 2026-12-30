@@ -27,28 +27,41 @@ impl PseudoSlot {
     pub(crate) const fn pseudo_element(kind: u8) -> Self {
         Self(kind)
     }
+
+    pub(crate) fn pseudo_kind(self) -> Option<u8> {
+        (self != Self::ELEMENT).then_some(self.0)
+    }
 }
 
 /// A style the main thread swaps in for an element or one of its pseudo-elements: the record the render side installed,
-/// or none where the pseudo-element no longer generates a box. The render side holds the record until the host took
-/// the swap, and the host counts a reference to the record as it stores it, so taking the swap is storing a pointer:
-/// the host asks nothing of the engine to read the record.
+/// or none where the pseudo-element no longer generates a box. The render side holds the record until the main
+/// thread took the swap, which counts a reference to the record as it stores it, so taking the swap is storing a
+/// pointer: the main thread asks nothing of the engine to read the record.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct StyleSwap {
-    style_node: u32,
+    pub(crate) style_node: u32,
     slot: PseudoSlot,
-    highlight_name: u32,
+    pub(crate) highlight_name: u32,
     record: *const Record,
 }
 
-// SAFETY: The pointer only borrows the immutable record the swap installs, which the render side holds until the host
-// took the swap.
+// SAFETY: The pointer only borrows the immutable record the swap installs, which the render side holds until the main
+// thread took the swap.
 unsafe impl Send for StyleSwap {}
 // SAFETY: As above; nothing writes through the pointer.
 unsafe impl Sync for StyleSwap {}
 
 impl StyleSwap {
+    pub(crate) fn pseudo_kind(&self) -> Option<u8> {
+        self.slot.pseudo_kind()
+    }
+
+    pub(crate) fn record(&self) -> Option<Arc<Record>> {
+        // SAFETY: The render side holds the record until the main thread took the swap, and it lives in an Arc.
+        unsafe { crate::css::style::bridge::retain_host_record(self.record.cast()) }
+    }
+
     fn new(
         state: &RetainedState,
         node: StyleNodeID,
@@ -91,15 +104,32 @@ pub(crate) struct StyleInstallation {
     pub(crate) effects: Vec<InstalledElementEffects>,
     pub(crate) document_damage: u32,
     /// The records the elements and their pseudo-elements move away from, which their moves and effects read, pinned
-    /// until the host ends the transaction.
+    /// until the main thread ends the transaction.
     pub(crate) pinned_records: Vec<u64>,
-    /// The elements taking their first style whose parent, its layout tree parent as well, takes its first style in
-    /// this installation too, in the order of their effects, each with the index of those and that parent.
-    first_styles_below_first_styles: Vec<(u32, StyleNodeID)>,
     /// The descendants whose styles the effects of hidden elements clear, in the order of those effects, which name
-    /// theirs. The host clears just these, rather than those its own tree has below each hidden element: a transaction
-    /// that flew decided them from the tree as it was sealed, which the writes made beside it may have moved since.
+    /// theirs. The main thread clears just these, rather than those its own tree has below each hidden element: a
+    /// transaction that flew decided them from the tree as it was sealed, which the writes made beside it may have moved
+    /// since.
     pub(crate) cleared_descendants: Vec<u32>,
+}
+
+/// The pins of one installation all last until the host finishes with it.
+/// Siblings often share a record, so remember a few pins to avoid holding and
+/// releasing the same record for every sibling. A collision just takes another pin.
+#[derive(Default)]
+pub(crate) struct RecentStylePins([u64; 32]);
+
+impl RecentStylePins {
+    pub(crate) fn pin(&mut self, record: u64, pins: &mut Vec<u64>, hold: impl FnOnce(u64)) {
+        debug_assert_ne!(record, 0);
+        let index = record as usize % self.0.len();
+        let recent = &mut self.0[index];
+        if *recent != record {
+            hold(record);
+            pins.push(record);
+            *recent = record;
+        }
+    }
 }
 
 impl StyleInstallation {
@@ -138,7 +168,7 @@ impl StyleInstallation {
                     PseudoSlot(kind) => {
                         let target = super::PseudoElementTarget {
                             kind,
-                            highlight_name: StyleAtomID(swap.highlight_name),
+                            name: StyleAtomID(swap.highlight_name),
                         };
                         state.set_held_pseudo_style_record(node, target, swap.style_record());
                     }
@@ -149,17 +179,20 @@ impl StyleInstallation {
             |cleared: usize| u32::try_from(cleared).expect("an installation's cleared descendants fit their index");
         self.cleared_descendants.clear();
         let mut next_swap = 0;
+        // Only clearing a subtree depends on which swaps have taken place already.
+        // Apply the swaps between two such effects together.
         for effects in &mut self.effects {
+            if !effects
+                .effects
+                .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
+            {
+                continue;
+            }
             let swaps_end = effects.swaps_end as usize;
             note_swaps(state, &self.swaps[next_swap..swaps_end.max(next_swap)]);
             next_swap = next_swap.max(swaps_end);
             effects.cleared_descendants_begin = index(self.cleared_descendants.len());
-            if effects
-                .effects
-                .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
-            {
-                state.clear_hidden_descendants(effects.node(), &mut self.cleared_descendants);
-            }
+            state.clear_hidden_descendants(effects.node(), &mut self.cleared_descendants);
             effects.cleared_descendants_end = index(self.cleared_descendants.len());
         }
         note_swaps(state, &self.swaps[next_swap..]);
@@ -181,18 +214,6 @@ impl StyleInstallation {
         self.keep_effects_with_host_work();
     }
 
-    /// Notes that the element whose effects the installation noted last takes its first style below `parent`, which
-    /// takes its first style too.
-    fn note_first_style_below_first_style(&mut self, parent: StyleNodeID) {
-        let index = u32::try_from(self.effects.len() - 1).expect("an installation's effects fit their index");
-        self.first_styles_below_first_styles.push((index, parent));
-    }
-
-    /// Takes the elements `note_first_style_below_first_style` noted.
-    pub(crate) fn take_first_styles_below_first_styles(&mut self) -> Vec<(u32, StyleNodeID)> {
-        std::mem::take(&mut self.first_styles_below_first_styles)
-    }
-
     /// Keeps the effects of only the elements the main thread has anything to do for beside swapping in their styles.
     pub(crate) fn keep_effects_with_host_work(&mut self) {
         self.effects.retain(InstalledElementEffects::has_host_work);
@@ -207,6 +228,14 @@ impl StyleInstallation {
             "every element with a style to swap in has effects"
         );
     }
+}
+
+/// An element moving from a previous record, in installation order. Only those elements need a damage comparison.
+struct ElementMove<'a> {
+    index: usize,
+    old: computed::FinalStyleRecordID,
+    new: &'a Arc<Record>,
+    damage: u32,
 }
 
 impl RetainedState {
@@ -236,55 +265,50 @@ impl RetainedState {
         id
     }
 
-    /// What moving each of `elements` from the record assigned it to the one `live` holds for it damages, on the threads
-    /// of the pool where many move. Installing an element reads only its own records, which none of this changes.
-    fn element_move_damages(&self, live: &Live, elements: &[StyleNodeID]) -> Vec<u32> {
+    /// Collect the elements that already have a record and compute the damage of their moves. Installing an
+    /// element reads only its own previous assignment. None of the installations before it changes that assignment.
+    fn element_moves<'a>(
+        &self,
+        live: &'a Live,
+        elements: &[(StyleNodeID, Option<StyleNodeID>)],
+    ) -> Vec<ElementMove<'a>> {
         const ELEMENTS_PER_TASK: usize = 64;
+        let mut moving: Vec<_> = elements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(node, _))| {
+                Some(ElementMove {
+                    index,
+                    old: self.computed_group_sets.assigned_style_record(node)?,
+                    new: live.demanded_record(node)?,
+                    damage: 0,
+                })
+            })
+            .collect();
         // Restyling a list often moves many elements between the same two records. Compare each pair
         // once per task, keeping elements whose boxes react differently to the same change apart.
-        let moves = || {
+        let compare = |chunk: &mut [ElementMove<'_>]| {
             #[expect(
                 clippy::mutable_key_type,
                 reason = "only the address of the new record enters the key"
             )]
             let mut damages = HashMap::default();
-            move |&(index, old, new): &(usize, computed::FinalStyleRecordID, &Arc<Record>)| {
-                let facts = self.element_damage_facts(elements[index], false);
-                *damages
-                    .entry(PointerKey::new(new, (old, facts)))
-                    .or_insert_with(|| self.element_record_damage_to(facts, old, new))
+            for entry in chunk {
+                let facts = self.element_damage_facts(elements[entry.index].0, false);
+                entry.damage = *damages
+                    .entry(PointerKey::new(entry.new, (entry.old, facts)))
+                    .or_insert_with(|| self.element_record_damage_to(facts, entry.old, entry.new));
             }
         };
-        // NB: An element's first style moves from nothing, which is every element of a page arriving.
-        let moving: Vec<_> = elements
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &node)| {
-                let old = self.computed_group_sets.assigned_style_record(node)?;
-                Some((index, old, live.demanded_record(node)?))
-            })
-            .collect();
-        let pool = self.style_layout_pool.as_ref().and_then(|pool| pool.started());
-        let answers: Vec<u32> = match pool.as_deref() {
-            Some(pool) if moving.len() > ELEMENTS_PER_TASK => {
-                use rayon::prelude::*;
-                pool.install(|| {
-                    moving
-                        .par_chunks(ELEMENTS_PER_TASK)
-                        .flat_map_iter(|chunk| chunk.iter().map(moves()))
-                        .collect()
-                })
-            }
-            _ => moving
-                .chunks(ELEMENTS_PER_TASK)
-                .flat_map(|chunk| chunk.iter().map(moves()))
-                .collect(),
-        };
-        let mut damages = vec![0; elements.len()];
-        for (&(index, ..), answer) in moving.iter().zip(answers) {
-            damages[index] = answer;
+        if moving.len() > ELEMENTS_PER_TASK
+            && let Some(pool) = self.style_layout_pool.as_ref().and_then(|pool| pool.started())
+        {
+            use rayon::prelude::*;
+            pool.install(|| moving.par_chunks_mut(ELEMENTS_PER_TASK).for_each(compare));
+        } else {
+            moving.chunks_mut(ELEMENTS_PER_TASK).for_each(compare);
         }
-        damages
+        moving
     }
 
     /// The rows installing the records `live` holds for the elements of `changed`, in tree order,
@@ -307,12 +331,20 @@ impl RetainedState {
         scratch.start(&self.projection);
         scratch.order(&self.projection, root, changed);
         let ordered = std::mem::take(&mut scratch.ordered);
-        let element_damages = self.element_move_damages(live, &ordered);
+        let mut moves = self.element_moves(live, &ordered).into_iter().peekable();
+        // Elements without a previous style usually need both a swap and
+        // effects. Leave room for them without counting on a swap for
+        // every restyle or walking the pseudo-elements ahead of time.
+        let first_styles = ordered.len() - moves.len();
+        installation.swaps.reserve(first_styles);
+        installation.effects.reserve(first_styles);
         let mut rows = Vec::with_capacity(ordered.len());
-        for (index, (&node, &element_damage)) in ordered.iter().zip(&element_damages).enumerate() {
+        let mut recent_effects = [(0, bridge::MainEffects::NONE); 32];
+        let mut recent_pins = RecentStylePins::default();
+        for (index, &(node, parent)) in ordered.iter().enumerate() {
             if let Some(ahead) = ordered
                 .get(index + super::records::RECORDS_AHEAD)
-                .and_then(|&ahead| live.demanded_record(ahead))
+                .and_then(|&(ahead, _)| live.demanded_record(ahead))
             {
                 ahead.prefetch();
             }
@@ -324,17 +356,27 @@ impl RetainedState {
             };
             let first_swap = installation.swaps.len();
             let records = &self.computed_group_sets;
-            let old_record = records
-                .assigned_style_record(node)
-                .unwrap_or(computed::FinalStyleRecordID::NONE);
+            let (old_record, element_damage) = moves
+                .next_if(|entry| entry.index == index)
+                .map_or((computed::FinalStyleRecordID::NONE, 0), |entry| {
+                    (entry.old, entry.damage)
+                });
+            debug_assert_eq!(
+                old_record,
+                records
+                    .assigned_style_record(node)
+                    .unwrap_or(computed::FinalStyleRecordID::NONE)
+            );
             let old = old_record.raw();
-            // The record of the parent an element inherits from is installed before its own.
-            let parent = self.projection.inheritance_parent(node);
+            // The parent is installed first. Its animation overlay shares the base record's environment.
+            debug_assert_eq!(parent, self.projection.inheritance_parent(node));
             let parent_environment = parent
-                .and_then(|parent| records.assigned_style_record(parent))
-                .and_then(|record| records.style_record_custom_property_environment(record.raw()))
+                .and_then(|parent| records.custom_property_environment_identity(parent))
                 .unwrap_or(0);
-            let parent_record = parent
+            // Only a store of the element's own needs comparison with the one its parent hands down.
+            let parent_record = record
+                .custom_properties()
+                .and(parent)
                 .and_then(|parent| live.demanded_record(parent))
                 .map(|record| &**record);
             let environment =
@@ -350,24 +392,17 @@ impl RetainedState {
             // The host clears the styles of the descendants of a display:none element, so an element
             // below one may hold no style on the main thread, as may one below an element that left
             // display:none in an earlier transaction of the style update.
-            let below_display_none = !self.held_style_records.contains(node)
-                || parent.is_some_and(|parent| self.hidden_before(parent, scratch));
+            let has_held_style = self.held_style_records.contains(node);
+            let below_display_none =
+                !has_held_style || parent.is_some_and(|parent| self.hidden_before(parent, scratch));
             scratch.note_hidden_before(node, below_display_none || self.record_is_display_none(old));
             let new_record = self.install_record(record, &mut scratch.installed);
-            // NB: Where the element installs a copy of the record, as in another custom property environment, the element
-            //     keeps what it installed, and its own goes: the composition of its animations lies over what it holds.
-            if let Some(installed) = self.computed_group_sets.installed_record(new_record)
-                && !Arc::ptr_eq(installed, computed_record)
-            {
-                scratch
-                    .adopted
-                    .push((node, Arc::as_ptr(computed_record) as usize, installed.clone()));
-            }
             // NB: Installing the record lets go of the element's animation overlay, which the host
             //     composes again over it. Where the overlay lies over this very record, the pass
             //     computed the element's children and pseudo-elements from the overlay, not from
             //     the record: what the host's composition moves is told from the overlay.
-            if self.computed_group_sets.composition_over_record(node, record).is_some()
+            if old_record.is_animation_overlay()
+                && self.computed_group_sets.composition_over_record(node, record).is_some()
                 && let Some(held) = self.hold_composition(node)
             {
                 scratch.released_compositions.push((node, held));
@@ -376,12 +411,22 @@ impl RetainedState {
             // of: an animation overlay no one else holds, as below an element that was display:none, would go with
             // it. It stays pinned until the host ends the transaction. A record the element keeps stays assigned.
             if old != 0 && old != new_record.raw() {
-                self.computed_group_sets.pin_style_record(old);
-                installation.pinned_records.push(old);
+                recent_pins.pin(old, &mut installation.pinned_records, |record| {
+                    self.computed_group_sets.pin_style_record(record);
+                });
             }
             // The installation is final: the main thread installs what the render side did, and nothing takes
             // it back.
-            self.assign_element_record(node, record, new_record);
+            let host_facts = self.projection.host_facts(node);
+            // A copy in another environment or fork replaces the computed record. The
+            // element composes its animations over the record it actually installed.
+            let adopted = self
+                .computed_group_sets
+                .assign_installed_record_and_read(node, new_record, |installed| {
+                    (!Arc::ptr_eq(installed, computed_record)).then(|| installed.clone())
+                });
+            let installed = adopted.as_ref().unwrap_or(computed_record);
+            self.note_element_record(node, record, new_record, host_facts.adjustment_facts);
             let reads = slot.boxless_pseudo_read_flags();
             let boxless_reads = |mask| reads & mask != 0;
             if boxless_reads(BoxlessPseudoReads::HOST_EFFECTS) {
@@ -402,15 +447,20 @@ impl RetainedState {
             let new = new_record.raw();
             // The main thread swaps in the record where it holds another one, or none, as below an element that was
             // display:none.
-            let main_holds_new = self.held_style_record(node) == Some(new) && !self.cleared_by_ancestor(node, scratch);
+            let main_holds_new =
+                has_held_style && self.held_style_record(node) == Some(new) && !self.cleared_by_ancestor(node, scratch);
             if !main_holds_new {
-                installation.swaps.push(StyleSwap::new(
-                    self,
-                    node,
-                    PseudoSlot::ELEMENT,
-                    StyleAtomID::NONE,
-                    new_record,
-                ));
+                // The element assignment holds this record until the host takes the swap.
+                debug_assert_eq!(
+                    self.computed_group_sets.host_record(new).map(Arc::as_ptr),
+                    Some(Arc::as_ptr(installed))
+                );
+                installation.swaps.push(StyleSwap {
+                    style_node: node.raw(),
+                    slot: PseudoSlot::ELEMENT,
+                    highlight_name: StyleAtomID::NONE.0,
+                    record: Arc::as_ptr(installed),
+                });
             }
             let record_damage = match old != 0 && old != new {
                 true => element_damage | bridge::FfiStyleInvalidationField::EngineComputed as u32,
@@ -418,9 +468,18 @@ impl RetainedState {
             };
             let plan_owed = plans_owed.binary_search(&node).is_ok();
             let composition_owed = compositions_owed.binary_search(&node).is_ok();
-            let owes_an_animation_plan = (plan_owed && self.record_declares_animations(new))
-                || self.row_owes_an_animation_plan(node, old, new, record);
-            let owes_a_transition_step = self.row_owes_a_transition_step(node, old_record, new_record);
+            let check_animation_work = || {
+                let plan = (plan_owed && self.record_declares_animations(new))
+                    || self.row_owes_an_animation_plan(node, old, new, record);
+                (plan, self.row_owes_a_transition_step(node, old_record, new_record))
+            };
+            let (owes_an_animation_plan, owes_a_transition_step) =
+                if self.can_skip_animation_checks(node, old_record, installed) {
+                    debug_assert_eq!(check_animation_work(), (false, false));
+                    (false, false)
+                } else {
+                    check_animation_work()
+                };
             // The host composes the record where the element has animations, or the row owes their plan
             // or the transition step, before it settles the element's pseudo-elements. It composes it too
             // where it composes over the record the element holds: the element is not yet associated
@@ -429,14 +488,12 @@ impl RetainedState {
             let composed_by_the_host = owes_an_animation_plan
                 || owes_a_transition_step
                 || old_record.is_animation_overlay()
-                || self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0;
+                || host_facts.adjustment_facts & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0;
             let mut pseudo_elements = super::main_effects::PseudoElementFacts::default();
             rows.push(PublishedStyleDeltaRecord {
                 style_node: node.raw(),
                 old_style_record: old,
                 new_style_record: new,
-                reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE | input_types::STYLE_REACTION_RECOMPUTE_STYLE,
-                inherited_style_groups: 0,
                 pseudo_kind: u8::MAX,
                 explicitly_inherited_groups: record.rare().reads.parent_reset_groups,
                 record_damage,
@@ -446,10 +503,13 @@ impl RetainedState {
             });
             // The pseudo-elements follow their element, the ones that no longer generate a box
             // with no record.
+            // A style read may have left the host holding a pseudo-element that generates no box.
+            // Check all three sources before skipping the per-kind lookups.
             let has_existing_pseudos = !self.computed_group_sets.has_no_pseudo_rows(node);
             let has_held_pseudos =
                 !self.held_pseudo_style_records.is_empty() && self.held_pseudo_style_records.contains_key(&node);
-            if !pseudo_element_records.is_empty() || has_existing_pseudos || has_held_pseudos {
+            let had_pseudo_elements = has_existing_pseudos || has_held_pseudos;
+            if !pseudo_element_records.is_empty() || had_pseudo_elements {
                 let main_holds_pseudo = |state: &Self, target: super::PseudoElementTarget| {
                     if !has_held_pseudos {
                         return 0;
@@ -460,7 +520,13 @@ impl RetainedState {
                         .and_then(|held| held.iter().find(|&&(held_target, _)| held_target == target))
                         .map_or(0, |&(_, record)| record)
                 };
+                // On the first installation only the incoming kinds can have work. A later
+                // installation must also handle old or host-held styles that went away.
+                let incoming = record.pseudo_element_styles().bits();
                 for kind in super::PSEUDO_ELEMENT_KINDS {
+                    if !had_pseudo_elements && incoming & (1 << kind) == 0 {
+                        continue;
+                    }
                     let old_pseudo_record = if has_existing_pseudos {
                         self.computed_group_sets
                             .pseudo_style_record(node, kind)
@@ -476,6 +542,7 @@ impl RetainedState {
                         Some((_, pseudo_record)) => {
                             // A pseudo-element's containers are its originating element's.
                             self.note_container_unit_reads(node, pseudo_record, true);
+                            self.prepare_position_try_random_bases(node, pseudo_record);
                             let pseudo_environment = self.pseudo_element_environment(
                                 node,
                                 pseudo_record,
@@ -489,8 +556,9 @@ impl RetainedState {
                             // The pseudo-element's move reads the record it moves from, which the assignment lets go
                             // of, as the element's does.
                             if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
-                                self.computed_group_sets.pin_style_record(old_pseudo);
-                                installation.pinned_records.push(old_pseudo);
+                                recent_pins.pin(old_pseudo, &mut installation.pinned_records, |record| {
+                                    self.computed_group_sets.pin_style_record(record);
+                                });
                             }
                             self.computed_group_sets
                                 .assign_installed_pseudo_record(node, kind, new_pseudo_record);
@@ -588,8 +656,6 @@ impl RetainedState {
                         style_node: node.raw(),
                         old_style_record: old_pseudo,
                         new_style_record: new_pseudo,
-                        reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE,
-                        inherited_style_groups: 0,
                         pseudo_kind: kind,
                         explicitly_inherited_groups: 0,
                         record_damage,
@@ -626,6 +692,7 @@ impl RetainedState {
                     let new_pseudo_record = match pseudo_element_records.iter().find(|(held, _)| *held == target) {
                         Some((_, pseudo_record)) => {
                             self.note_container_unit_reads(node, pseudo_record, true);
+                            self.prepare_position_try_random_bases(node, pseudo_record);
                             let pseudo_environment = self.pseudo_element_environment(
                                 node,
                                 pseudo_record,
@@ -637,8 +704,9 @@ impl RetainedState {
                                 &self.record_in_environment(pseudo_record, pseudo_environment);
                             let new_pseudo_record = self.install_record(pseudo_record, &mut scratch.installed);
                             if old_pseudo != 0 && old_pseudo != new_pseudo_record.raw() {
-                                self.computed_group_sets.pin_style_record(old_pseudo);
-                                installation.pinned_records.push(old_pseudo);
+                                recent_pins.pin(old_pseudo, &mut installation.pinned_records, |record| {
+                                    self.computed_group_sets.pin_style_record(record);
+                                });
                             }
                             self.computed_group_sets
                                 .assign_installed_pseudo_record_of(node, target, new_pseudo_record);
@@ -653,7 +721,7 @@ impl RetainedState {
                             self,
                             node,
                             PseudoSlot::pseudo_element(target.kind),
-                            target.highlight_name,
+                            target.name,
                             new_pseudo_record,
                         ));
                     }
@@ -676,17 +744,30 @@ impl RetainedState {
                     }
                 }
             }
+            let hidden_by_composition = live.hidden_by_composition.contains(&node) && self.record_is_display_none(new);
             if old != new
                 || !main_holds_new
+                || hidden_by_composition
                 || plan_owed
                 || composition_owed
                 || pseudo_elements.moved
                 || self.container_effects_for_host.get(&node).is_some()
             {
                 let sets = &self.computed_group_sets;
-                let old_view = sets.style_record_view(old).filter(|_| !below_display_none);
-                let new_view = sets.style_record_view(new).expect("an installed record is live");
+                let old_view = match old == 0 || below_display_none {
+                    true => None,
+                    false => sets.style_record_view(old),
+                };
+                let new_view = computed::StyleRecordView::of_host_record(installed);
+                // Elements sharing a record share its effects. Index by slot, but compare the
+                // entire identity including its generation. Only this installation reuses them.
+                let recent = &mut recent_effects[new as usize % 32];
+                if recent.0 != new {
+                    *recent = (new, super::main_effects::record_effects(new_view));
+                }
                 let facts = super::main_effects::InstallationFacts {
+                    host_facts,
+                    new_record_effects: recent.1,
                     composed_by_the_host,
                     owes_an_animation_plan,
                     owes_a_transition_step,
@@ -700,25 +781,32 @@ impl RetainedState {
                     pseudo_elements,
                 };
                 let first_style = facts.element_damage.is_none();
-                let effects = self.main_effects(node, old_view, new_view, facts);
+                let mut effects = self.main_effects(node, old_view, new_view, facts);
+                effects.effects = effects
+                    .effects
+                    .with(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS, hidden_by_composition);
                 if effects
                     .effects
                     .intersects(bridge::MainEffects::CLEAR_HIDDEN_DESCENDANTS)
                 {
                     scratch.note_effects_clear_hidden_descendants(node);
                 }
-                scratch.document_damage.push(effects.damage());
-                installation.note_element_effects(effects, first_swap);
                 if first_style {
                     scratch.note_first_style(node);
                     if let Some(parent) = parent.filter(|&parent| {
                         scratch.takes_first_style(parent) && self.projection.parent(node) == Some(parent)
                     }) {
-                        installation.note_first_style_below_first_style(parent);
+                        effects.first_style_parent = parent.raw();
                     }
                 }
+                installation.note_element_effects(effects, first_swap);
             }
             installation.end_element(node, first_swap);
+            if let Some(adopted) = adopted {
+                scratch
+                    .adopted
+                    .push((node, Arc::as_ptr(computed_record) as usize, adopted));
+            }
         }
         let pending = &mut self.size_container_queries.invalidated_starting_styles;
         if !pending.is_empty() {
@@ -731,9 +819,29 @@ impl RetainedState {
             }
         }
         scratch.ordered = ordered;
-        installation.document_damage =
-            super::super::style_invalidation::merged_damage(Some(0), scratch.document_damage.iter().copied());
+        installation.document_damage = super::super::style_invalidation::document_damage(
+            installation.effects.iter().map(InstalledElementEffects::damage),
+        );
         rows
+    }
+
+    /// Animation, timeline and transition declarations share a group. If it is unchanged,
+    /// one lookup of the previous record suffices for both checks. For an animation overlay
+    /// we still need the full checks against the underlying style.
+    fn can_skip_animation_checks(&self, node: StyleNodeID, old: computed::FinalStyleRecordID, new: &Record) -> bool {
+        use crate::css::table_group_builder::group_index::ANIMATION;
+        let facts = new.facts();
+        if facts.declares_css_animations()
+            || facts.declares_transitions()
+            || self.css_defined_animations.node_runs_a_css_animation(node)
+        {
+            return false;
+        }
+        old == computed::FinalStyleRecordID::NONE
+            || self.computed_group_sets.installed_record(old).is_some_and(|previous| {
+                !previous.facts().declares_transitions()
+                    && previous.payloads[ANIMATION].as_ptr() == new.payloads[ANIMATION].as_ptr()
+            })
     }
 
     pub(super) fn rechecks_starting_style(
@@ -801,20 +909,22 @@ impl RetainedState {
         self.decide_transition_step(node, underlying, moves_transition_declarations)
     }
 
-    /// Assign `node` the record `new_record` installs `record` as, which the main thread installs.
-    pub(super) fn assign_element_record(
+    /// Note the inputs of the record just assigned to `node`.
+    fn note_element_record(
         &mut self,
         node: StyleNodeID,
         record: &Record,
         new_record: computed::FinalStyleRecordID,
+        adjustment_facts: u32,
     ) {
-        self.computed_group_sets.assign_installed_record(node, new_record);
         // The containers the element's descendants ask about are the ones its new record describes.
-        self.set_element_container_query_inputs(node, new_record.raw());
+        let available = self.record_supports_size_queries(node, record);
+        self.size_container_queries.set_availability(node, available);
         // What its container-relative lengths read of the containers above it is the host's to
         // record, which restyles it when they resize.
         self.note_container_unit_reads(node, record, false);
-        if self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
+        self.prepare_position_try_random_bases(node, record);
+        if adjustment_facts & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
             self.prepare_root_font_metrics_from_record(new_record);
         }
     }
@@ -1116,6 +1226,20 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn temporary_pins_compare_the_full_style_record_identity() {
+        let mut recent = super::RecentStylePins::default();
+        let mut held = Vec::new();
+        let mut to_release = Vec::new();
+        let first = 1;
+        let next_generation = first + (1u64 << 32);
+        for record in [first, first, next_generation, next_generation, first] {
+            recent.pin(record, &mut to_release, |record| held.push(record));
+        }
+        assert_eq!(held, [first, next_generation, first]);
+        assert_eq!(to_release, held);
+    }
+
+    #[test]
     fn only_a_fieldset_rebuilds_its_content_box_for_the_same_alignment_change() {
         use super::super::super::bridge::{ElementBoxKind, MainEffects};
         use super::super::super::style_invalidation::main_effects_of_damage;
@@ -1144,14 +1268,86 @@ mod tests {
         for &node in children {
             state.computed_group_sets.assign_installed_record(node, installed);
         }
-        let damages = state.element_move_damages(state.live_style.as_ref().unwrap(), children);
+        let ordered = [nodes[1], nodes[2]].map(|node| (node, state.projection.inheritance_parent(node)));
+        let moves = state.element_moves(state.live_style.as_ref().unwrap(), &ordered);
         let rebuilds = |damage| {
             main_effects_of_damage(Some(damage), [])
                 .0
                 .intersects(MainEffects::REBUILD)
         };
-        assert!(!rebuilds(damages[0]));
-        assert!(rebuilds(damages[1]));
+        assert!(!rebuilds(moves[0].damage));
+        assert!(rebuilds(moves[1].damage));
+    }
+
+    #[test]
+    fn removing_timeline_and_transition_declarations_still_requires_animation_work() {
+        let (mut engine, nodes) = document_with_children(3);
+        let (root, timeline, transition) = (nodes[0], nodes[1], nodes[2]);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            sheet,
+            ".timeline { scroll-timeline-name: --progress } .transition { transition: opacity 1s }",
+        );
+        add_class(&mut engine, timeline, "timeline");
+        add_class(&mut engine, transition, "transition");
+        start_live(&mut engine, root);
+        engine.take_installation().note_held_by_the_host(&mut engine.retained);
+
+        remove_class(&mut engine, timeline, "timeline");
+        remove_class(&mut engine, transition, "transition");
+        let rows = engine.run_style_update(root);
+        assert!(
+            rows.iter()
+                .any(|row| row.style_node == timeline.raw() && row.owes_an_animation_plan)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.style_node == transition.raw() && row.owes_a_transition_step)
+        );
+    }
+
+    #[test]
+    fn first_pass_transition_baselines_keep_the_first_style_of_each_target() {
+        use crate::css::style::{TransitionBaseline, TransitionBaselines};
+
+        let (mut engine, nodes) = document_with_children(2);
+        let (root, child) = (nodes[0], nodes[1]);
+        start_live(&mut engine, root);
+        let record = live_record(&engine, root);
+        let baseline = |node: crate::css::style::tree::StyleNodeID,
+                        kind: u8,
+                        record: Option<&std::sync::Arc<super::super::records::Record>>| {
+            TransitionBaseline {
+                node,
+                pseudo_kind: kind,
+                before_change_style: record.cloned(),
+            }
+        };
+        let first = TransitionBaselines::of_first_pass(&[
+            baseline(root, u8::MAX, None),
+            baseline(child, 0, None),
+            baseline(child, u8::MAX, None),
+            baseline(child, 0, Some(&record)),
+            baseline(child, 2, Some(&record)),
+            baseline(child, 2, None),
+        ]);
+
+        engine.record_transition_baseline(root, u8::MAX, Some(record.clone()));
+        engine.record_first_pass_transition_baselines(&first);
+        engine.record_transition_baseline(child, u8::MAX, Some(record));
+        assert!(engine.transition_baseline(root, u8::MAX).unwrap().is_some());
+        assert!(engine.transition_baseline(child, u8::MAX).unwrap().is_none());
+        assert!(engine.transition_baseline(child, 0).unwrap().is_none());
+        assert!(engine.transition_baseline(child, 1).is_none());
+        assert!(engine.transition_baseline(child, 2).unwrap().is_some());
+
+        engine.release_transition_baselines();
+        engine.record_first_pass_transition_baselines(&first);
+        assert!(engine.transition_baseline(root, u8::MAX).unwrap().is_none());
+        engine.release_transition_baselines();
+        assert!(engine.transition_baseline(child, 0).is_none());
+        assert!(first.get(child, 0).is_some());
     }
 
     #[test]
@@ -1186,13 +1382,10 @@ mod tests {
         let record = engine.computed_group_sets.assigned_style_record(target).unwrap();
         assert!(engine.rechecks_starting_style(target, u8::MAX, record));
         engine.demand_installation(unrelated).unwrap().unwrap();
-        let mut rechecked = None;
-        engine.run_style_update(container, |rows| {
-            let row = rows.iter().find(|row| row.style_node == target.raw()).unwrap();
-            assert_eq!(row.old_style_record, row.new_style_record);
-            rechecked = Some(row.owes_a_transition_step);
-        });
-        assert_eq!(rechecked, Some(true));
+        let rows = engine.run_style_update(container);
+        let row = rows.iter().find(|row| row.style_node == target.raw()).unwrap();
+        assert_eq!(row.old_style_record, row.new_style_record);
+        assert!(row.owes_a_transition_step);
         assert!(engine.size_container_queries.invalidated_starting_styles.is_empty());
     }
 

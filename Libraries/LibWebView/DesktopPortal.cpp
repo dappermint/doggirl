@@ -10,6 +10,7 @@
 #include <AK/Vector.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/URL.h>
 #include <LibWebView/DBusEventLoopConnection.h>
@@ -55,6 +56,43 @@ Optional<PortalOwnerChange> portal_owner_change(DBusMessage& message)
     return PortalOwnerChange { old_owner, new_owner };
 }
 
+static bool is_unknown_object_error(DBusMessage& reply)
+{
+    return dbus_message_is_error(&reply, DBUS_ERROR_UNKNOWN_OBJECT)
+        || dbus_message_is_error(&reply, DBUS_ERROR_UNKNOWN_INTERFACE)
+        || dbus_message_is_error(&reply, DBUS_ERROR_UNKNOWN_METHOD);
+}
+
+void close_portal_request(DBusEventLoopConnection& connection, ByteString const& request_handle, Function<void()> on_gone)
+{
+    auto* message = dbus_message_new_method_call(portal_bus_name, request_handle.characters(), request_interface, "Close");
+    // A portal that went away took the request with it, so the bus needn't start another one for this.
+    dbus_message_set_auto_start(message, false);
+    auto did_reply_to_close = [&connection, request_handle, on_gone = move(on_gone)](DBusMessage& reply) mutable {
+        if (dbus_message_get_type(&reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+            on_gone();
+            return;
+        }
+        if (!is_unknown_object_error(reply))
+            return;
+        // The portal passes on the errors of the program that shows the dialog, so this one doesn't say which of the two
+        // doesn't know the request. The portal itself answers for the properties of its objects.
+        auto* message = dbus_message_new_method_call(portal_bus_name, request_handle.characters(), DBUS_INTERFACE_PROPERTIES, "GetAll");
+        dbus_message_set_auto_start(message, false);
+        char const* interface = request_interface;
+        dbus_message_append_args(message, DBUS_TYPE_STRING, &interface, DBUS_TYPE_INVALID);
+        (void)connection.send_with_reply(
+            message, [on_gone = move(on_gone)](DBusMessage& reply) {
+                if (is_unknown_object_error(reply))
+                    on_gone();
+            },
+            DBusEventLoopConnection::ReplyTimeLimit::None);
+        dbus_message_unref(message);
+    };
+    (void)connection.send_with_reply(message, move(did_reply_to_close), DBusEventLoopConnection::ReplyTimeLimit::None);
+    dbus_message_unref(message);
+}
+
 namespace {
 
 struct OpenURIRequest : public RefCounted<OpenURIRequest> {
@@ -68,6 +106,7 @@ struct OpenURIRequest : public RefCounted<OpenURIRequest> {
     };
     Vector<EarlyResponse> early_responses;
     Function<void(bool)> on_complete;
+    RefPtr<Core::Timer> time_limit;
     bool is_complete { false };
 };
 
@@ -89,6 +128,7 @@ static void complete(OpenURIRequest& request, bool taken)
     if (request.is_complete)
         return;
     request.is_complete = true;
+    request.time_limit->stop();
 
     // The connection can't be closed from its own filter or reply, and a callback that spins an event loop would close
     // it there, so the callback and the close both run after them.
@@ -97,6 +137,12 @@ static void complete(OpenURIRequest& request, bool taken)
         request->connection->close();
         live_requests().remove_first_matching([&](auto const& live_request) { return live_request.ptr() == request.ptr(); });
     });
+}
+
+static void close_unanswered(OpenURIRequest& request)
+{
+    // A request that the portal doesn't close goes on until its Response, or until the portal or the bus goes away.
+    close_portal_request(*request.connection, request.request_handle, [&request] { complete(request, true); });
 }
 
 static void append_string_option(DBusMessageIter& options, char const* key, ByteString const& value)
@@ -147,7 +193,7 @@ static DBusHandlerResult did_receive_message(DBusConnection*, DBusMessage* messa
     return DBUS_HANDLER_RESULT_HANDLED;
 }
 
-void open_uri_through_portal(URL::URL const& url, Optional<String> const& activation_token, Function<void(bool)> on_complete)
+void open_uri_through_portal(URL::URL const& url, Optional<String> const& activation_token, Function<void(bool)> on_complete, AK::Duration time_limit)
 {
     DBusError error;
     dbus_error_init(&error);
@@ -162,6 +208,9 @@ void open_uri_through_portal(URL::URL const& url, Optional<String> const& activa
     auto request = adopt_ref(*new OpenURIRequest);
     request->connection = DBusEventLoopConnection::adopt(connection);
     request->on_complete = move(on_complete);
+    // The request goes only once it's complete, and it stops its timer then.
+    request->time_limit = Core::Timer::create_single_shot(time_limit, [&request = *request] { close_unanswered(request); });
+    request->time_limit->start();
     live_requests().append(request);
 
     dbus_connection_add_filter(connection, did_receive_message, request.ptr(), nullptr);

@@ -21,10 +21,10 @@ use super::ir::{
 };
 use crate::CompileOptions;
 #[cfg(test)]
-use crate::frontend::layout::KnownLayoutConstant;
+use crate::ObjectFormat;
 #[cfg(test)]
-use crate::{Architecture, ObjectFormat};
-use crate::{CompileError, CompileStage};
+use crate::frontend::layout::KnownLayoutConstant;
+use crate::{Architecture, CompileError, CompileStage};
 
 fn finalize_function_for_target(
     mut function: AllocatedFunction,
@@ -41,10 +41,16 @@ fn finalize_function_for_target(
     // rather than being copied out of. Whole cold handlers use the same layout;
     // the emitter places both parts together in the cold region.
     let (hot, cold) = std::mem::take(&mut function.cfg).linearize_hot_and_cold(&layout);
-    let hot_instructions = finalize_instructions(hot, backend, &mut emit)?;
+    let mut hot_instructions = finalize_instructions(hot, backend, &mut emit)?;
     let mut cold_instructions = finalize_instructions(cold, backend, &mut emit)?;
 
     cold_instructions.extend(emit.cold);
+    if options.target.architecture == Architecture::Aarch64 {
+        for instructions in [&mut hot_instructions, &mut cold_instructions] {
+            super::aarch64::peephole::fold_copies_into_updates(instructions);
+            super::aarch64::peephole::fuse_bitfield_extracts(instructions);
+        }
+    }
     let assertion_traps = emit.assertion_traps;
     let machine = MachineFunction {
         id: function.id,
@@ -88,11 +94,14 @@ pub(crate) fn finalize_program(
         ));
     }
     let runtime = program.runtime;
-    let functions = program
+    let mut functions = program
         .functions
         .into_iter()
         .map(|function| finalize_function_for_target(function, &runtime, options))
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
+    if target.architecture == Architecture::Aarch64 {
+        super::aarch64::branch_range::expand_distant_bit_branches(&mut functions)?;
+    }
     let machine = MachineProgram {
         runtime,
         dispatch_handlers: program.dispatch_handlers,
@@ -392,6 +401,7 @@ fn finalize_instruction(
             backend.finalize_effective_address(emit, opcode, operands)?;
         }
         Operation::LoadVm => backend.finalize_vm_load(emit, operands),
+        Operation::AndCageOffsetMask => backend.finalize_cage_offset_mask(emit, operands),
         Operation::LoadProgramCounter => backend.finalize_program_counter_load(emit, operands),
         Operation::Call(kind) => finalize_call(backend, emit, kind, operands)?,
         Operation::Control(
@@ -430,6 +440,9 @@ fn finalize_instruction(
         }
         Operation::StorePairIndexed(width) => {
             backend.finalize_pair_store(emit, width, true, operands)?;
+        }
+        Operation::AllBitsBranch { width, condition } => {
+            backend.finalize_all_bits_branch(emit, width, condition, operands)?;
         }
         Operation::Or32Branch(condition) => {
             backend.finalize_or32_branch(emit, condition, operands)?;

@@ -9,38 +9,124 @@
 //!
 //! The registered observer lists of the nodes are libweb_rust's, see Rust/src/dom/mutation_observers.rs, which works
 //! out the observers that a mutation record reaches. An observer here holds its callback, its creation index, its node
-//! list and transient node set, which reference the nodes weakly, and its record queue. The surrounding agent's
-//! pending mutation observers and the mutation observer microtask stay with the agent, in DOM/MutationObserver.cpp.
+//! list and transient node set, which reference the nodes weakly, and its record queue. What the surrounding agent
+//! keeps for the observers and for the slots whose assignment changed is in [`MutationObserversOfAgent`].
 
-use core::cell::RefCell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
-use libweb_rust::dom::bindings::OnMainThread;
+use core::cell::{Cell, RefCell};
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::{Utf16FlyString, Utf16String, fly_string};
 use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
+use libweb_rust::dom::bindings::{self as dom_bindings, EVENT_INIT_BUBBLES, OnMainThread};
 use libweb_rust::dom::mutation_observers::{
-    InterestedObserver, MutationObserverCell, MutationRecordFacts, OBSERVE_ATTRIBUTE_OLD_VALUE, OBSERVE_ATTRIBUTES,
-    OBSERVE_CHARACTER_DATA, OBSERVE_CHARACTER_DATA_OLD_VALUE, OBSERVE_CHILD_LIST, OBSERVE_HAS_ATTRIBUTE_FILTER,
-    OBSERVE_SUBTREE, RegisteredObserversToRemove, has_registered_observer_of, remove_registered_observers_of,
-    set_registered_observer,
+    InterestedObserver, MutationObserverCell, MutationObserverHooks, MutationRecordType, NewMutationRecord,
+    OBSERVE_ATTRIBUTE_OLD_VALUE, OBSERVE_ATTRIBUTES, OBSERVE_CHARACTER_DATA, OBSERVE_CHARACTER_DATA_OLD_VALUE,
+    OBSERVE_CHILD_LIST, OBSERVE_HAS_ATTRIBUTE_FILTER, OBSERVE_SUBTREE, RegisteredObserversToRemove,
+    has_registered_observer_of, remove_registered_observers_of, set_registered_observer,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::node_ref::NodeRef;
 
 use super::mutation_record::{MutationRecord, MutationRecordInit};
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::node::node_of;
+use crate::dom::node_list::create_static_node_list;
+use crate::html::environments::agent_data;
+use crate::html::microtask_queue::queue_a_microtask_to_notify_mutation_observers;
 
-unsafe extern "C" {
-    /// The relevant agent's mutation observer counter, which the hook then increases by 1, see
-    /// DOM/MutationObserver.cpp.
-    fn web_mutation_observer_take_creation_index() -> u64;
+/// What a similar-origin window agent keeps for the mutation observers and the slots of its nodes.
+#[derive(Default, Trace)]
+pub(crate) struct MutationObserversOfAgent {
+    // https://dom.spec.whatwg.org/#mutation-observer-compound-microtask-queued-flag
+    // Each similar-origin window agent has a mutation observer microtask queued (a boolean), which is initially false.
+    mutation_observer_microtask_queued: Cell<bool>,
+
+    // https://dom.spec.whatwg.org/#mutation-observer-list
+    // Each similar-origin window agent also has pending mutation observers (a set of zero or more MutationObserver
+    // objects), which is initially empty.
+    pending_mutation_observers: GcRefCell<Vec<Ref<MutationObserver>>>,
+
+    // https://dom.spec.whatwg.org/#mutation-observer-counter
+    // Each similar-origin window agent also has a mutation observer counter (a number), which is initially 0.
+    mutation_observer_counter: Cell<u64>,
+
+    // https://dom.spec.whatwg.org/#signal-slot-list
+    // Each similar-origin window agent has signal slots (a set of slots), which is initially empty.
+    signal_slots: GcRefCell<Vec<CppCell>>,
+}
+
+impl MutationObserversOfAgent {
+    /// Appends the observer to the pending mutation observers.
+    fn append_pending_mutation_observer(&self, vm: &Vm, observer: Ref<MutationObserver>) {
+        let mut pending_mutation_observers = self.pending_mutation_observers.borrow_mut(vm);
+        let is_pending = pending_mutation_observers
+            .iter()
+            .any(|pending| pending.as_ptr() == observer.as_ptr());
+        if !is_pending {
+            pending_mutation_observers.push(observer);
+        }
+    }
+
+    // https://dom.spec.whatwg.org/#queue-a-mutation-observer-compound-microtask
+    fn queue_a_mutation_observer_microtask(&self, vm: &Vm) {
+        // 1. If the surrounding agent’s mutation observer microtask queued is true, then return.
+        // 2. Set the surrounding agent’s mutation observer microtask queued to true.
+        if self.mutation_observer_microtask_queued.replace(true) {
+            return;
+        }
+
+        // 3. Queue a microtask to notify mutation observers.
+        queue_a_microtask_to_notify_mutation_observers(vm);
+    }
+}
+
+// https://dom.spec.whatwg.org/#notify-mutation-observers
+pub(crate) fn notify_mutation_observers(vm: &Vm) {
+    let agent = agent_data(vm);
+    let surrounding_agent = &agent.mutation_observers;
+
+    // 1. Set the surrounding agent’s mutation observer microtask queued to false.
+    surrounding_agent.mutation_observer_microtask_queued.set(false);
+
+    // 2. Let notifyList be the result of sorting the surrounding agent’s pending mutation observers in ascending order,
+    //    with a being less than b if a’s creation index is less than b’s creation index.
+    // 3. Empty the surrounding agent’s pending mutation observers.
+    let notify_list = MarkedVec::new(vm);
+    {
+        let mut pending_mutation_observers = surrounding_agent.pending_mutation_observers.borrow_mut(vm);
+        pending_mutation_observers.sort_unstable_by_key(|observer| observer.creation_index);
+        for observer in pending_mutation_observers.drain(..) {
+            notify_list.push(observer);
+        }
+    }
+
+    // 4. Let signalSet be a clone of the surrounding agent’s signal slots.
+    // 5. Empty the surrounding agent’s signal slots.
+    let signal_set = MarkedVec::new(vm);
+    for slot in surrounding_agent.signal_slots.borrow_mut(vm).drain(..) {
+        signal_set.push(node_of(node_cell(&slot)));
+    }
+
+    // 6. For each mo of notifyList:
+    for observer in notify_list.values().iter().copied() {
+        MutationObserver::notify(observer, vm);
+    }
+
+    // 7. For each slot of signalSet, fire an event named slotchange, with its bubbles attribute set to true, at slot.
+    for slot in signal_set.values().iter() {
+        dom_bindings::fire_an_event(
+            on_main_thread(vm),
+            slot.cell(),
+            &fly_string!("slotchange"),
+            EVENT_INIT_BUBBLES,
+        );
+    }
 }
 
 // https://dom.spec.whatwg.org/#dictdef-mutationobserverinit
@@ -84,10 +170,17 @@ fn node_cell(node: &CppCell) -> &NodeCell {
     unsafe { &*node.as_ptr().cast_const().cast::<NodeCell>() }
 }
 
+/// The observer, as libweb_rust names it.
 fn observer_cell(observer: Ref<MutationObserver>) -> &'static MutationObserverCell {
     // SAFETY: The caller keeps the observer alive for as long as libweb_rust looks at the reference, which it only
     //         compresses.
     unsafe { &*observer.as_ptr().cast_const().cast::<MutationObserverCell>() }
+}
+
+/// The observer that libweb_rust names.
+fn observer_of(observer: &MutationObserverCell) -> Ref<MutationObserver> {
+    // SAFETY: The reference is that of a live MutationObserver, as observer_cell() made it.
+    unsafe { cell_from_abi(core::ptr::from_ref(observer).cast_mut().cast()) }
 }
 
 impl MutationObserver {
@@ -96,8 +189,10 @@ impl MutationObserver {
         // 1. Set this’s callback to callback.
         // 2. Set this’s creation index to this’s relevant agent’s mutation observer counter.
         // 3. Increase this’s relevant agent’s mutation observer counter by 1.
-        // SAFETY: The hook has no preconditions.
-        let creation_index = unsafe { web_mutation_observer_take_creation_index() };
+        // NB: MutationObserver is exposed only in windows, whose relevant agent is the one of the thread.
+        let counter = &agent_data(cx.vm()).mutation_observers.mutation_observer_counter;
+        let creation_index = counter.get();
+        counter.set(creation_index + 1);
         Ok(allocate(cx.vm(), |_| Self {
             callback,
             creation_index,
@@ -116,8 +211,7 @@ impl MutationObserver {
     ) -> WebIdlResult<()> {
         let target = DomNode::of_wrapper(&target.wrapper(), NodeClassId::Node)
             .expect("the bindings converted the value to a Node");
-        // SAFETY: The wrapper keeps the node alive.
-        let target = unsafe { CppCell::from_raw(core::ptr::from_ref(target.cell()).cast_mut().cast()) };
+        let target = CppCell::of_node(target.cell());
 
         // 1. If either options["attributeOldValue"] or options["attributeFilter"] exists, and options["attributes"] does not exist, then set options["attributes"] to true.
         if (options.attribute_old_value.is_some() || options.attribute_filter.is_some()) && options.attributes.is_none()
@@ -190,7 +284,6 @@ impl MutationObserver {
             .iter()
             .map(Utf16FlyString::from_utf16_string)
             .collect();
-        let attribute_filter: Vec<usize> = attribute_filter.iter().map(Utf16FlyString::raw_identity).collect();
         let observer = observer_cell(*this);
 
         // 7. Let registered be the registered observer in target’s registered observer list that is not a transient
@@ -215,31 +308,12 @@ impl MutationObserver {
             }
 
             // 2. Set registered’s options to options.
-            // SAFETY: The node and the observer are live, the filter's strings are held for the call, and this runs on
-            //         the main thread.
-            unsafe {
-                set_registered_observer(
-                    cx,
-                    node_cell(&target),
-                    observer,
-                    flags,
-                    ak::Span::new(&attribute_filter),
-                );
-            }
+            set_registered_observer(cx, node_cell(&target), observer, flags, attribute_filter);
         }
         // 9. Otherwise:
         else {
             // 1. Append a new registered observer whose observer is this and options is options to target’s registered observer list.
-            // SAFETY: As above.
-            unsafe {
-                set_registered_observer(
-                    cx,
-                    node_cell(&target),
-                    observer,
-                    flags,
-                    ak::Span::new(&attribute_filter),
-                );
-            }
+            set_registered_observer(cx, node_cell(&target), observer, flags, attribute_filter);
 
             // 2. Append a weak reference to target to this’s node list.
             this.node_list.borrow_mut().push(WeakCppCell::new(cx.vm(), &target));
@@ -316,122 +390,129 @@ impl MutationObserver {
         // NB: Taking the set above emptied it.
     }
 
-    fn invoke_callback(this: Ref<Self>, vm: &Vm, records: &MarkedVec<'_, Ref<MutationRecord>>) {
-        this.callback.invoke_and_report(vm, this, (records, this));
+    /// Steps 6.1 to 6.4 of notifying mutation observers, for the observer.
+    // https://dom.spec.whatwg.org/#notify-mutation-observers
+    fn notify(this: Ref<Self>, vm: &Vm) {
+        // 1. Let records be a clone of mo’s record queue.
+        // 2. Empty mo’s record queue.
+        let records = this.take_record_queue(vm);
+
+        // 3. Remove transient registered observers for mo.
+        Self::remove_transient_registered_observers(&this, on_main_thread(vm));
+
+        // 4. If records is not empty, then invoke mo’s callback with « records, mo » and "report", and with callback
+        //    this value mo.
+        if !records.is_empty() {
+            this.callback.invoke_and_report(vm, this, (&records, this));
+        }
     }
 }
 
-/// The creation index of the observer, which notifying the mutation observers sorts them by.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_mutation_observer_creation_index(observer: &InterfaceCell) -> u64 {
-    observer.implementation::<MutationObserver>().creation_index
-}
+/// What mutation observers do for the DOM algorithms.
+pub(crate) const HOOKS: MutationObserverHooks = MutationObserverHooks {
+    enqueue_mutation_records,
+    transient_registered_observer_added,
+    signal_a_slot_change,
+};
 
-/// Steps 6.1 to 6.4 of notifying mutation observers, for the observer, see DOM/MutationObserver.cpp.
-/// https://dom.spec.whatwg.org/#notify-mutation-observers
-#[unsafe(no_mangle)]
-pub extern "C" fn web_mutation_observer_notify(observer: &InterfaceCell) {
-    let vm = observer.vm();
-    let mutation_observer = observer.object::<MutationObserver>();
-
-    // 1. Let records be a clone of mo’s record queue.
-    // 2. Empty mo’s record queue.
-    let records = mutation_observer.take_record_queue(vm);
-
-    // 3. Remove transient registered observers for mo.
-    MutationObserver::remove_transient_registered_observers(&mutation_observer, on_main_thread(vm));
-
-    // 4. If records is not empty, then invoke mo’s callback with « records, mo » and "report", and with
-    //    callback this value mo.
-    if !records.is_empty() {
-        MutationObserver::invoke_callback(mutation_observer, vm, &records);
-    }
-}
-
-/// Steps 5.1 and 5.2 of queuing a mutation record, for each of the interested observers. The type is the raw word of
-/// an interned string, and the lists of added and removed nodes are NodeLists, which C++ makes.
+/// Steps 5 and 6 of queuing a mutation record, for the interested observers, of which there is one at least.
 /// https://dom.spec.whatwg.org/#queue-a-mutation-record
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments, reason = "the algorithm takes these arguments")]
-pub extern "C" fn web_mutation_observer_enqueue_records(
-    record_type: usize,
-    target: *mut c_void,
-    facts: &MutationRecordFacts,
-    added_nodes: *mut c_void,
-    removed_nodes: *mut c_void,
-    previous_sibling: *mut c_void,
-    next_sibling: *mut c_void,
-    interested_observers: ak::Span<'_, InterestedObserver>,
-) {
+fn enqueue_mutation_records(record: &NewMutationRecord<'_>, interested_observers: &[InterestedObserver<'_>]) {
     let vm = Vm::of_this_thread();
-    // SAFETY: C++ passes the raw word of a live interned string, and the raw words of the strings of the facts, which
-    //         the caller holds.
-    let (record_type, attribute_name, attribute_namespace, old_value) = unsafe {
-        (
-            Utf16FlyString::from_raw_borrowed(record_type),
-            (facts.name != 0).then(|| Utf16FlyString::from_raw_borrowed(facts.name)),
-            (facts.namespace_uri != 0).then(|| Utf16FlyString::from_raw_borrowed(facts.namespace_uri)),
-            (!facts.old_value_is_null).then(|| Utf16String::from_raw_borrowed(facts.old_value)),
-        )
+    let agent = agent_data(vm);
+    let surrounding_agent = &agent.mutation_observers;
+    let record_type = match record.record_type {
+        MutationRecordType::ChildList => fly_string!("childList"),
+        MutationRecordType::Attributes => fly_string!("attributes"),
+        MutationRecordType::CharacterData => fly_string!("characterData"),
     };
-    let cell = |cell: *mut c_void| {
-        // SAFETY: C++ passes live cells, which it roots for the call, or null.
-        NonNull::new(cell).map(|cell| unsafe { CppCell::from_raw(cell.as_ptr()) })
-    };
-    let (target, added_nodes, removed_nodes) = (
-        cell(target).expect("a record has a target"),
-        cell(added_nodes).expect("a record has added nodes"),
-        cell(removed_nodes).expect("a record has removed nodes"),
-    );
+    let of_node = |node: NodeRef| CppCell::of_node(node.cell());
+    let added_nodes = create_static_node_list(vm, record.added_nodes);
+    let removed_nodes = create_static_node_list(vm, record.removed_nodes);
 
     // 5. For each observer → mappedOldValue of interestedObservers:
-    for interested_observer in interested_observers.as_slice() {
-        // SAFETY: The registered observer lists keep the observers alive, and C++ defers collection for the call.
-        let observer = unsafe { cell_from_abi::<MutationObserver>(interested_observer.observer.cast_mut()) };
+    for interested_observer in interested_observers {
+        let observer = observer_of(interested_observer.observer);
 
         // 1. Let record be a new MutationRecord object with its type set to type, target set to target, attributeName
         //    set to name, attributeNamespace set to namespace, oldValue set to mappedOldValue, addedNodes set to
         //    addedNodes, removedNodes set to removedNodes, previousSibling set to previousSibling, and nextSibling
         //    set to nextSibling.
-        let record = allocate(vm, |_| {
+        let new_record = allocate(vm, |_| {
             MutationRecord::new(MutationRecordInit {
                 r#type: record_type.clone(),
-                target: target.clone(),
-                added_nodes: added_nodes.clone(),
-                removed_nodes: removed_nodes.clone(),
-                previous_sibling: cell(previous_sibling),
-                next_sibling: cell(next_sibling),
-                attribute_name: attribute_name.clone(),
-                attribute_namespace: attribute_namespace.clone(),
-                old_value: if interested_observer.mapped_old_value {
-                    old_value.clone()
-                } else {
-                    None
-                },
+                target: of_node(record.target),
+                added_nodes,
+                removed_nodes,
+                previous_sibling: record.previous_sibling.map(of_node),
+                next_sibling: record.next_sibling.map(of_node),
+                attribute_name: record.attribute_name.clone(),
+                attribute_namespace: record.attribute_namespace.clone(),
+                old_value: interested_observer
+                    .mapped_old_value
+                    .then(|| record.old_value.clone())
+                    .flatten(),
             })
         });
 
         // 2. Enqueue record to observer’s record queue.
-        observer.record_queue.borrow_mut(vm).push(record);
+        observer.record_queue.borrow_mut(vm).push(new_record);
+
+        // 3. Append observer to the surrounding agent’s pending mutation observers.
+        surrounding_agent.append_pending_mutation_observer(vm, observer);
     }
+
+    // 6. Queue a mutation observer microtask.
+    surrounding_agent.queue_a_mutation_observer_microtask(vm);
 }
 
-/// Step 6 of adding transient registered observers: appends a weak reference to the node to the observer's transient
-/// node set, unless it holds one already.
+/// Steps 1.6 to 1.8 of adding transient registered observers, for the observer of a new transient registered observer
+/// of the node.
 /// https://dom.spec.whatwg.org/#add-transient-registered-observers
-#[unsafe(no_mangle)]
-pub extern "C" fn web_mutation_observer_append_to_transient_node_set(observer: &InterfaceCell, node: *mut c_void) {
-    let vm = observer.vm();
-    // SAFETY: C++ passes a live node.
-    let node = unsafe { CppCell::from_raw(node) };
-    let observer = observer.implementation::<MutationObserver>();
-    let mut transient_node_set = observer.transient_node_set.borrow_mut();
-    if transient_node_set.iter().any(|transient_node| {
-        transient_node
-            .get()
-            .is_some_and(|transient_node| transient_node.as_ptr() == node.as_ptr())
-    }) {
-        return;
+fn transient_registered_observer_added(observer: &MutationObserverCell, node: &NodeCell) {
+    let vm = Vm::of_this_thread();
+    let observer = observer_of(observer);
+    let node = CppCell::of_node(node);
+
+    // 6. Append a weak reference to node to observer’s transient node set.
+    {
+        let mut transient_node_set = observer.transient_node_set.borrow_mut();
+        let is_in_set = transient_node_set.iter().any(|transient_node| {
+            transient_node
+                .get()
+                .is_some_and(|transient_node| transient_node.as_ptr() == node.as_ptr())
+        });
+        if !is_in_set {
+            transient_node_set.push(WeakCppCell::new(vm, &node));
+        }
     }
-    transient_node_set.push(WeakCppCell::new(vm, &node));
+
+    // 7. Append observer to the surrounding agent’s pending mutation observers.
+    let agent = agent_data(vm);
+    agent.mutation_observers.append_pending_mutation_observer(vm, observer);
+
+    // 8. Queue a mutation observer microtask.
+    agent.mutation_observers.queue_a_mutation_observer_microtask(vm);
+}
+
+/// https://dom.spec.whatwg.org/#signal-a-slot-change
+fn signal_a_slot_change(slot: &NodeCell) {
+    let vm = Vm::of_this_thread();
+    let agent = agent_data(vm);
+
+    // 1. Append slot to slot’s relevant agent’s signal slots.
+    // NB: The signal slots are a set, so a slot that is in it already stays where it is.
+    {
+        let slot = CppCell::of_node(slot);
+        let mut signal_slots = agent.mutation_observers.signal_slots.borrow_mut(vm);
+        if !signal_slots
+            .iter()
+            .any(|signal_slot| signal_slot.as_ptr() == slot.as_ptr())
+        {
+            signal_slots.push(slot);
+        }
+    }
+
+    // 2. Queue a mutation observer microtask.
+    agent.mutation_observers.queue_a_mutation_observer_microtask(vm);
 }

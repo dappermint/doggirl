@@ -12,15 +12,13 @@
 //! into a head segment that ends up in front of everything else.
 
 #[cfg(all(not(test), feature = "jit"))]
-use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::{AtomicU8, AtomicU16};
+use core::sync::atomic::{AtomicPtr, AtomicU8};
 use std::sync::Arc;
 
 use libjs_abi::ArgumentsKind;
 
 use crate::ast::DeclarationKind;
 use crate::ast::FunctionKind;
-use crate::ast::LocalType;
 use crate::ast::Name;
 use crate::ast::Resolution;
 use crate::ast::SyntaxTree;
@@ -28,11 +26,13 @@ use crate::bytecode::executable_data::ConstantValue;
 use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::bytecode::executable_data::ExecutableData;
 use crate::bytecode::executable_data::FunctionSfdMetadata;
+use crate::bytecode::executable_data::InstanceElements;
 use crate::bytecode::executable_data::LocalVariableMetadata;
 use crate::bytecode::executable_data::PendingClassBlueprint;
 use crate::bytecode::executable_data::PendingSharedFunctionData;
 use crate::bytecode::executable_data::PrecompiledFunction;
 use crate::bytecode::executable_data::RareExecutableData;
+use crate::bytecode::executable_data::TemplateStrings;
 use crate::bytecode::instruction::typed as op;
 use crate::bytecode::operand::*;
 use crate::bytecode::source_map::SourceOffset;
@@ -53,20 +53,41 @@ use super::EnclosingEnvironmentScope;
 use super::bindings::*;
 use super::context::Generator;
 use super::environment::LexicalBindingKind;
-use super::nodes::Identifier;
 use super::stream::Control;
 use super::stream::HeldRegisters;
 use super::stream::ScopeEnvironment;
 
+#[derive(Clone, Copy)]
+pub(super) enum Identifier {
+    Local {
+        name: Name,
+        slot: Operand,
+        is_const: bool,
+        initialized: bool,
+    },
+    Global(Name),
+    Environment {
+        name: Name,
+        initialized: bool,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Location {
-    Local(u32),
-    Argument(u32),
+    Slot(Operand),
     Environment,
-    Outer,
+    Outer {
+        is_global: bool,
+    },
     /// The arguments object of a function that reads only `arguments.length` and `arguments[key]` of it, which its frame
     /// answers without the object.
     Frame,
+}
+
+impl Location {
+    fn is_outer(self) -> bool {
+        matches!(self, Self::Outer { .. })
+    }
 }
 
 /// A binding of the function being generated, or what a free name means.
@@ -75,7 +96,6 @@ struct Binding {
     name: Name,
     location: Location,
     kind: Option<DeclarationKind>,
-    is_global: bool,
     /// The block that declares it.
     block: BlockId,
     /// The binding of the same name that this one hides.
@@ -97,7 +117,6 @@ impl Binding {
             name,
             location,
             kind,
-            is_global: false,
             block: BlockId::default(),
             shadowed: None,
             is_catch_parameter: false,
@@ -139,6 +158,8 @@ struct NestedFunction {
     name: Option<ak::Utf16FlyString>,
     /// If the function is the initializer of a field, what the field is called and whether that is a private name.
     class_field_initializer_name: Option<Box<(ak::Utf16String, bool)>>,
+    /// If the function is the constructor of a class, what it adds to `this`.
+    instance_elements: Option<Box<InstanceElements>>,
     /// What the function sees of environments if it is in the environment of a scope, which only it sees.
     environment: Option<Arc<EnclosingEnvironmentScope>>,
     /// Whether the function gets compiled along with the code around it.
@@ -389,7 +410,7 @@ impl CodeScope {
 
     pub(super) fn is_local(&mut self, name: Name) -> bool {
         self.binding_of(name)
-            .is_some_and(|id| matches!(self.binding(id).location, Location::Local(_) | Location::Argument(_)))
+            .is_some_and(|id| matches!(self.binding(id).location, Location::Slot(_)))
     }
 
     #[inline(always)]
@@ -397,7 +418,7 @@ impl CodeScope {
         self.locals.get(index as usize).is_some_and(|local| local.is_lexical)
     }
 
-    fn add_local(&mut self, name: Name, kind: BindingKind) -> u32 {
+    fn add_local(&mut self, name: Name, kind: BindingKind) -> Operand {
         let index = self.local_count();
         self.locals.push(LocalSlot {
             name,
@@ -405,14 +426,14 @@ impl CodeScope {
             is_lexical: kind != BindingKind::Plain,
             block_range: None,
         });
-        index
+        Operand::local(index)
     }
 
     fn add_scope_binding(&mut self, binding: ScopeBinding, shadowed: Option<BindingId>) -> BindingId {
         let location = if binding.is_captured {
             Location::Environment
         } else {
-            Location::Local(self.add_local(binding.name, binding.kind))
+            Location::Slot(self.add_local(binding.name, binding.kind))
         };
         // NB: Block functions are lexical declarations with plain local slots.
         let kind = match binding.kind {
@@ -472,9 +493,10 @@ impl CodeScope {
         let first_binding = self.block_starts.last().expect("a block is open").0 as usize;
         for binding in &self.bindings[first_binding..] {
             if binding.block == self.current_block
-                && let Location::Local(index) = binding.location
+                && let Location::Slot(slot) = binding.location
+                && slot.is_local()
             {
-                self.locals[index as usize].block_range = Some((start, end));
+                self.locals[slot.index() as usize].block_range = Some((start, end));
             }
         }
     }
@@ -496,11 +518,11 @@ impl CodeScope {
     }
 }
 
-/// Whether the function at a row with `flags` gets `this` from its environment, which the initializers of a class
+/// Whether the function at a row with `flags` gets `this` from its environment, which the static blocks of a class
 /// always do.
 fn this_comes_from_environment(flags: u32) -> bool {
     use function_flag::*;
-    flags & (SCOPE_THIS_FROM_ENVIRONMENT | INSIGHT_THIS_FROM_ENVIRONMENT | FIELD_INITIALIZER | STATIC_BLOCK) != 0
+    flags & (SCOPE_THIS_FROM_ENVIRONMENT | INSIGHT_THIS_FROM_ENVIRONMENT | STATIC_BLOCK) != 0
 }
 
 /// Reads a variable length integer of a summary.
@@ -708,7 +730,7 @@ impl Generator<'_> {
             let scope = &mut self.context.scope;
             let existing = scope
                 .binding_of(early.name)
-                .filter(|&binding| scope.binding(binding).location != Location::Outer);
+                .filter(|&binding| !scope.binding(binding).location.is_outer());
             match existing {
                 Some(parameter) if scope.binding(parameter).in_parameters => {
                     self.add_var_of_parameter(parameter, early.is_captured);
@@ -763,9 +785,9 @@ impl Generator<'_> {
             let scope = &mut generator.context.scope;
             let shadowed = scope.binding_of(binding.name);
             let id = scope.add_scope_binding(binding, shadowed);
-            if let Location::Local(index) = scope.binding(id).location {
+            if let Location::Slot(slot) = scope.binding(id).location {
                 let empty = generator.context.constants.add_empty();
-                generator.emit_mov(Operand::local(index), empty);
+                generator.emit_mov(slot, empty);
             }
         });
     }
@@ -782,20 +804,26 @@ impl Generator<'_> {
         }
     }
 
-    /// Creates the environment of a scope.
-    pub(super) fn enter_scope_environment(&mut self, bindings: ScopeBindings, is_catch: bool) -> ScopeEnvironment {
+    /// Creates an empty environment and makes it the running one.
+    fn open_scope_environment(&mut self, is_catch: bool) -> ScopeEnvironment {
         self.note_creates_environment();
         let parent = self.current_lexical_environment();
         let held = self.hold_registers();
         let register = self.held_register();
         self.create_lexical_environment(register, is_catch);
         self.context.scope.scope_environment_depth += 1;
+        ScopeEnvironment { register, parent, held }
+    }
+
+    /// Creates the environment of a scope.
+    pub(super) fn enter_scope_environment(&mut self, bindings: ScopeBindings, is_catch: bool) -> ScopeEnvironment {
+        let environment = self.open_scope_environment(is_catch);
         self.for_each_scope_binding(bindings, |generator, binding| {
             if binding.is_captured {
                 generator.create_lexical_variable(binding);
             }
         });
-        ScopeEnvironment { register, parent, held }
+        environment
     }
 
     pub(super) fn leave_scope_environment(&mut self, environment: ScopeEnvironment) {
@@ -814,7 +842,7 @@ impl Generator<'_> {
         let parent = self.current_lexical_environment();
         let register = self.held_register();
         self.put(op::EnterObjectEnvironment { dst: register, object });
-        self.push_dynamic_lexical_environment(register);
+        self.push_object_environment(register);
         let scope = &mut self.context.scope;
         scope.scope_environment_depth += 1;
         scope.with_depth += 1;
@@ -873,8 +901,7 @@ impl Generator<'_> {
     fn add_var_binding(&mut self, name: Name, is_captured: bool, parameter: Option<Binding>) -> BindingId {
         let initial_value = |generator: &mut Self| match parameter.map(|parameter| parameter.location) {
             None => generator.context.constants.add_undefined(),
-            Some(Location::Local(index)) => Operand::local(index),
-            Some(Location::Argument(index)) => Operand::argument(index),
+            Some(Location::Slot(slot)) => slot,
             Some(_) => {
                 let value = generator.temporary();
                 let identifier = generator.intern_identifier(name);
@@ -889,20 +916,21 @@ impl Generator<'_> {
                 self.in_head(|generator| {
                     let first_temporary = generator.next_temporary();
                     let value = initial_value(generator);
-                    emit_set_variable_binding(generator, identifier, value);
+                    let inner_depth = generator.context.scope.scope_environment_depth;
+                    generator.emit_set_variable(identifier, value, inner_depth);
                     generator.release_temporaries_from(first_temporary);
                 });
             }
             Location::Environment
         } else {
-            let index = self.context.scope.add_local(name, BindingKind::Plain);
+            let slot = self.context.scope.add_local(name, BindingKind::Plain);
             self.in_head(|generator| {
                 let first_temporary = generator.next_temporary();
                 let value = initial_value(generator);
-                generator.emit_mov(Operand::local(index), value);
+                generator.emit_mov(slot, value);
                 generator.release_temporaries_from(first_temporary);
             });
-            Location::Local(index)
+            Location::Slot(slot)
         };
         let scope = &mut self.context.scope;
         if let Some(parameter) = parameter
@@ -1017,7 +1045,7 @@ impl Generator<'_> {
             let location = if is_captured {
                 Location::Environment
             } else {
-                Location::Argument(u32_from_usize(index))
+                Location::Slot(Operand::argument(u32_from_usize(index)))
             };
             let scope = &mut self.context.scope;
             scope.parameters.push((name, !is_captured));
@@ -1110,7 +1138,7 @@ impl Generator<'_> {
             });
             Location::Environment
         } else {
-            Location::Argument(index)
+            Location::Slot(Operand::argument(index))
         };
         let scope = &mut self.context.scope;
         scope.parameters.push((name, !is_captured));
@@ -1139,9 +1167,9 @@ impl Generator<'_> {
             self.create_lexical_binding(identifier, LexicalBindingKind::Mutable);
             Location::Environment
         } else if let Some(index) = argument {
-            Location::Argument(index)
+            Location::Slot(Operand::argument(index))
         } else {
-            Location::Local(self.context.scope.add_local(name, BindingKind::Let))
+            Location::Slot(self.context.scope.add_local(name, BindingKind::Let))
         };
         let scope = &mut self.context.scope;
         if argument.is_some() {
@@ -1196,10 +1224,10 @@ impl Generator<'_> {
         let location = if is_captured {
             Location::Environment
         } else {
-            Location::Local(self.context.scope.add_local(name, BindingKind::Plain))
+            Location::Slot(self.context.scope.add_local(name, BindingKind::Plain))
         };
         let dst = match location {
-            Location::Local(index) => Some(Operand::local(index)),
+            Location::Slot(slot) => Some(slot),
             _ => None,
         };
         self.in_head(|generator| {
@@ -1261,7 +1289,7 @@ impl Generator<'_> {
                     || scope
                         .bindings
                         .iter()
-                        .any(|binding| matches!(binding.location, Location::Environment | Location::Outer))));
+                        .any(|binding| matches!(binding.location, Location::Environment | Location::Outer { .. }))));
         if needs_variable_environment {
             self.note_creates_environment();
             self.keeps_own_environments = true;
@@ -1303,12 +1331,8 @@ impl Generator<'_> {
                 return self.identifier_of(name);
             }
             if block == BlockId::default() {
-                return Identifier {
+                return Identifier::Environment {
                     name,
-                    local_type: None,
-                    local_index: 0,
-                    is_global: false,
-                    declaration_kind: Some(kind),
                     initialized: false,
                 };
             }
@@ -1319,7 +1343,7 @@ impl Generator<'_> {
         if let Some(index) = existing {
             let binding = self.context.scope.binding(index);
             // NB: This one got its place when the code around it started.
-            if binding.block == block && binding.location != Location::Outer && binding.kind == Some(kind) {
+            if binding.block == block && !binding.location.is_outer() && binding.kind == Some(kind) {
                 return self.identifier_of_binding(index);
             }
         }
@@ -1344,7 +1368,7 @@ impl Generator<'_> {
         while let Some(index) = next {
             let binding = self.context.scope.binding(index);
             if binding.block == BlockId::default() {
-                if binding.location != Location::Outer {
+                if !binding.location.is_outer() {
                     if binding.in_parameters {
                         let is_captured = self.next_binding_is_captured();
                         let var = self.add_var_of_parameter(index, is_captured);
@@ -1384,26 +1408,28 @@ impl Generator<'_> {
     }
 
     #[inline(always)]
-    fn identifier_of_binding(&mut self, id: BindingId) -> Identifier {
+    fn identifier_of_binding(&self, id: BindingId) -> Identifier {
         let scope = &self.context.scope;
         let binding = scope.binding(id);
-        let (local_type, local_index) = match binding.location {
-            Location::Local(index) => (Some(LocalType::Variable), index),
-            Location::Argument(index) => (Some(LocalType::Argument), index),
-            Location::Environment | Location::Outer => (None, 0),
-            Location::Frame => {
-                debug_assert!(false, "the frame only answers for arguments.length and arguments[key]");
-                (None, 0)
+        let name = binding.name;
+        let initialized = binding.kind == Some(DeclarationKind::Var)
+            || ((matches!(binding.location, Location::Slot(_)) || !scope.is_in_with())
+                && (binding.has_value_from_start || scope.is_initialized_at(id, scope.nested_functions.len())));
+        match binding.location {
+            Location::Slot(slot) => Identifier::Local {
+                name,
+                slot,
+                is_const: binding.kind == Some(DeclarationKind::Const),
+                initialized,
+            },
+            Location::Outer { is_global: true } if !scope.is_in_with() => Identifier::Global(name),
+            location => {
+                debug_assert!(
+                    location != Location::Frame,
+                    "the frame only answers for arguments.length and arguments[key]"
+                );
+                Identifier::Environment { name, initialized }
             }
-        };
-        Identifier {
-            name: binding.name,
-            local_type,
-            local_index,
-            is_global: binding.is_global,
-            declaration_kind: binding.kind,
-            initialized: (local_type.is_some() || !scope.is_in_with())
-                && (binding.has_value_from_start || scope.is_initialized_at(id, scope.nested_functions.len())),
         }
     }
 
@@ -1414,11 +1440,7 @@ impl Generator<'_> {
             Some(index) => index,
             None => self.resolve_free_name(name),
         };
-        let mut ident = self.identifier_of_binding(index);
-        if self.context.scope.with_depth != 0 {
-            ident.is_global = false;
-        }
-        ident
+        self.identifier_of_binding(index)
     }
 
     /// What a name means that nothing binds at the top level of a program.
@@ -1430,13 +1452,12 @@ impl Generator<'_> {
                 let identifier = self.intern_identifier(name);
                 !self.has_direct_eval()
                     && !self.tree.script.is_global_name_used_in_with(name)
-                    && self.binding_location_for_identifier(identifier).is_none()
+                    && !self.knows_binding_of_identifier(identifier)
             }
         };
-        self.context.scope.add_binding(Binding {
-            is_global,
-            ..Binding::new(name, Location::Outer, None)
-        })
+        self.context
+            .scope
+            .add_binding(Binding::new(name, Location::Outer { is_global }, None))
     }
 
     fn resolve_free_name(&mut self, name: Name) -> BindingId {
@@ -1457,10 +1478,12 @@ impl Generator<'_> {
         // NB: The name a function expression has for itself is in an environment that goes unnoticed from out there.
         let unshadowed =
             !outer.is_inside_scope_with_eval() && !self.is_own_function_name(name) && !self.has_direct_eval();
-        self.context.scope.add_binding(Binding {
+        let location = Location::Outer {
             is_global: unshadowed && outer.is_global(),
+        };
+        self.context.scope.add_binding(Binding {
             has_value_from_start: unshadowed && outer.is_initialized(),
-            ..Binding::new(name, Location::Outer, outer.declaration_kind())
+            ..Binding::new(name, location, outer.declaration_kind())
         })
     }
 
@@ -1499,15 +1522,16 @@ impl Generator<'_> {
         let index = self.register_nested_function(row, None);
         self.context.scope.nested_functions[index as usize].is_hoisted = true;
         self.in_head(|generator| {
-            if ident.local_type == Some(LocalType::Variable) {
-                generator.put_new_function(Operand::local(ident.local_index), index, None);
-            } else if ident.local_type == Some(LocalType::Argument) {
-                generator.put_new_function(Operand::argument(ident.local_index), index, None);
+            if let Identifier::Local { slot, .. } = ident {
+                generator.put_new_function(slot, index, None);
             } else {
+                let first_temporary = generator.next_temporary();
                 let function = generator.temporary();
                 generator.put_new_function(function, index, None);
                 let identifier = generator.intern_identifier(name);
-                emit_set_variable_binding(generator, identifier, function);
+                let inner_depth = generator.context.scope.scope_environment_depth;
+                generator.emit_set_variable(identifier, function, inner_depth);
+                generator.release_temporaries_from(first_temporary);
             }
         });
     }
@@ -1531,6 +1555,7 @@ impl Generator<'_> {
             row,
             name,
             class_field_initializer_name: None,
+            instance_elements: None,
             environment,
             is_eager,
             is_hoisted: false,
@@ -1585,7 +1610,7 @@ impl Generator<'_> {
             let scope = &mut self.context.scope;
             let binding = scope
                 .binding_of(name)
-                .filter(|&id| scope.binding(id).location != Location::Outer);
+                .filter(|&id| !scope.binding(id).location.is_outer());
             let Some(binding) = binding else {
                 if has_direct_eval {
                     let mut resolution = Resolution::default();
@@ -1651,20 +1676,15 @@ impl Generator<'_> {
 
     /// The function expression at `row`, which sees `name` as a binding of its own, in an environment only it sees.
     pub(super) fn value_of_named_function_at_row(&mut self, row: u32, name: Name) {
-        self.note_creates_environment();
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
-        let parent = self.current_lexical_environment();
-        let held = self.hold_registers();
-        let register = self.held_register();
-        self.create_lexical_environment(register, false);
-        self.context.scope.scope_environment_depth += 1;
+        let environment = self.open_scope_environment(false);
         let identifier = self.intern_identifier(name);
         self.create_lexical_binding(identifier, LexicalBindingKind::Immutable);
         let shared_function_data_index = self.register_nested_function(row, None);
         self.put_new_function(dst, shared_function_data_index, None);
         emit_initialize_lexical_binding(self, identifier, dst);
-        self.leave_scope_environment(ScopeEnvironment { register, parent, held });
+        self.leave_scope_environment(environment);
         self.push_value(dst, first_temporary);
     }
 
@@ -1678,9 +1698,9 @@ impl Generator<'_> {
 
     /// A function that a block declares, which exists from the start of the block, at `row` of the index. Only a later
     /// one of a name finds that the binding has a value.
-    pub(super) fn instantiate_function_of_block(&mut self, name: Name, row: u32, is_first_of_name: bool) {
-        let existing = self.context.scope.binding_of(name);
+    pub(super) fn instantiate_function_of_block(&mut self, name: Name, row: u32) {
         let scope = &mut self.context.scope;
+        let existing = scope.binding_of(name);
         let block = scope.current_block;
         let binding = match existing.filter(|&binding| scope.binding(binding).block == block) {
             Some(binding) => binding,
@@ -1693,10 +1713,11 @@ impl Generator<'_> {
                 existing,
             ),
         };
-        let ident = self.identifier_of_binding(binding);
+        let location = scope.binding(binding).location;
+        let is_first_of_name = !scope.is_initialized_at(binding, scope.nested_functions.len());
         let index = self.register_nested_function(row, None);
-        if ident.is_local() {
-            self.put_new_function(Operand::local(ident.local_index), index, None);
+        if let Location::Slot(slot) = location {
+            self.put_new_function(slot, index, None);
         } else {
             let dst = self.temporary();
             self.put_new_function(dst, index, None);
@@ -1762,7 +1783,7 @@ impl Generator<'_> {
         };
         let outer_binding = self.context.scope.binding(outer);
         if outer_binding.block != BlockId::default()
-            || outer_binding.location == Location::Outer
+            || outer_binding.location.is_outer()
             || outer_binding.is_parameter
             || !matches!(outer_binding.kind, Some(DeclarationKind::Var))
         {
@@ -1772,11 +1793,11 @@ impl Generator<'_> {
         self.value_of_identifier(inner_ident);
         let (value, _) = self.pop_operand();
         let outer_ident = self.identifier_of_binding(outer);
-        if outer_ident.is_local() {
+        if matches!(outer_ident, Identifier::Local { .. }) {
             self.store_declared(outer_ident, value, DeclarationKind::Var);
         } else {
             let identifier = self.intern_identifier(name);
-            emit_set_variable_binding(self, identifier, value);
+            self.emit_set_variable(identifier, value, 0);
         }
         self.end_of_statement();
     }
@@ -1799,16 +1820,22 @@ impl Generator<'_> {
         self.register_nested_function(row, None)
     }
 
+    pub(super) fn is_derived_constructor(&self) -> bool {
+        self.context.scope.flags & function_flag::DERIVED_CONSTRUCTOR != 0
+    }
+
+    /// The constructor at `row` of a class, which `NewClass` makes from its index.
+    pub(super) fn register_class_constructor(&mut self, row: u32, instance_elements: InstanceElements) -> u32 {
+        let index = self.register_nested_function(row, None);
+        self.context.scope.nested_functions[index as usize].instance_elements =
+            (!instance_elements.is_empty()).then(|| Box::new(instance_elements));
+        index
+    }
+
     /// The scope of a class starts, whose name is a binding of its own that everything in the class sees.
     pub(super) fn begin_class_scope(&mut self, name: Name) -> ScopeEnvironment {
-        self.note_creates_environment();
-        let parent = self.current_lexical_environment();
-        let held = self.hold_registers();
-        let register = self.held_register();
-        self.create_lexical_environment(register, false);
-        let scope = &mut self.context.scope;
-        scope.scope_environment_depth += 1;
-        scope.block_begin();
+        let environment = self.open_scope_environment(false);
+        self.context.scope.block_begin();
         let binding = ScopeBinding {
             name,
             kind: BindingKind::Const,
@@ -1818,7 +1845,6 @@ impl Generator<'_> {
         let scope = &mut self.context.scope;
         let shadowed = scope.binding_of(name);
         scope.add_scope_binding(binding, shadowed);
-        let environment = ScopeEnvironment { register, parent, held };
         self.push_control(Control::Block {
             environment: Some(environment),
         });
@@ -1867,8 +1893,18 @@ impl Generator<'_> {
         let variable_name_count = scope.locals.len() + scope.parameters.len();
         let other_tables_size = self.context.names.room_for_tables()
             + SliceBlock::room_for::<ak::Utf16FlyString>(variable_name_count)
-            + SliceBlock::room_for::<LocalVariableMetadata>(scope.locals.len());
+            + SliceBlock::room_for::<LocalVariableMetadata>(scope.locals.len())
+            + SliceBlock::room_for::<TemplateStrings>(self.template_strings.len());
         let (assembled, mut block) = self.finish_stream(other_tables_size);
+        let flags = self.context.scope.flags;
+        // A default derived constructor returns the object from super() directly.
+        // Another can fall off the end with undefined, in which case [[Construct]]
+        // returns the same object if the constructor has bound this.
+        let returns_object_from_super = flags & function_flag::DERIVED_CONSTRUCTOR != 0
+            && (flags & function_flag::DEFAULT_CONSTRUCTOR != 0
+                || (!self.tracks_completion()
+                    && assembled.exception_handlers.is_empty()
+                    && binds_this_before_falling_through(&assembled.bytecode)));
         // SAFETY: The slices and the block end up in an ExecutableData, which drops the slices first.
         let mut link_block = unsafe {
             SliceBlock::builder(
@@ -1885,6 +1921,7 @@ impl Generator<'_> {
             let is_eager = nested_function.is_eager;
             let name_override = nested_function.name.take();
             let field_name = nested_function.class_field_initializer_name.take();
+            let instance_elements = nested_function.instance_elements.take();
             let environment = nested_function
                 .environment
                 .take()
@@ -1901,6 +1938,7 @@ impl Generator<'_> {
                     name.unwrap_or_default(),
                     environment,
                     enclosing_code.as_ref().expect("a function is nested in this code"),
+                    instance_elements,
                 ),
                 class_field_initializer_name: field_name,
                 should_eager_compile: is_eager,
@@ -1935,6 +1973,9 @@ impl Generator<'_> {
                     }
                 }),
         );
+        let outer_binding_stores = &mut context.outer_binding_stores;
+        outer_binding_stores.sort_unstable_by_key(|(layout, index)| (Arc::as_ptr(layout).addr(), *index));
+        outer_binding_stores.dedup_by(|(a, a_index), (b, b_index)| a_index == b_index && Arc::ptr_eq(a, b));
         let class_blueprints = link_block.slice(std::mem::take(&mut self.class_blueprints).into_iter());
         ExecutableData {
             bytecode: assembled.bytecode,
@@ -1943,6 +1984,7 @@ impl Generator<'_> {
             number_of_arguments: assembled.number_of_arguments,
             is_strict: self.strict,
             rest_parameter_is_only_forwarded: assembled.rest_parameter_is_only_forwarded,
+            returns_object_from_super,
             cache_counts: self.cache_counts,
             identifier_table,
             variable_names,
@@ -1952,9 +1994,10 @@ impl Generator<'_> {
                 strict_ranges: assembled.strict_ranges,
                 string_table,
                 binding_names: assembled.binding_names,
-                template_object_cache_count: self.template_object_cache_count,
+                template_strings: block.slice(self.template_strings.drain(..)),
                 object_property_iterator_cache_count: self.object_property_iterator_cache_count,
                 environment_layouts: link_block.slice(context.environment_layouts.drain(..)),
+                outer_binding_stores: context.outer_binding_stores.drain(..).collect(),
             }
             .boxed_if_any(),
             property_key_table,
@@ -1964,8 +2007,8 @@ impl Generator<'_> {
             position_source: script.positions.clone(),
             tables: block.finish(),
             link_tables: link_block.finish(),
+            #[cfg(all(not(test), feature = "jit"))]
             jit_flags: AtomicU8::new(0),
-            cached_instruction_count: AtomicU16::new(0),
             #[cfg(all(not(test), feature = "jit"))]
             shared_jit_learning: AtomicPtr::new(core::ptr::null_mut()),
         }
@@ -1992,6 +2035,7 @@ impl Generator<'_> {
             metadata: FunctionSfdMetadata {
                 parameter_names,
                 uses_this: this_from_environment
+                    || self.instance_elements.is_some()
                     || flags & (function_flag::SCOPE_USES_THIS | function_flag::INSIGHT_USES_THIS) != 0,
                 this_value_needs_environment_resolution: this_from_environment,
                 function_environment_needed: scope.has_function_environment,
@@ -2000,6 +2044,27 @@ impl Generator<'_> {
             },
         }
     }
+}
+
+/// Without exception handlers, a binding in the first basic block must
+/// run on every normal path. An explicit return anywhere in the function
+/// still needs the derived constructor's return value checks.
+fn binds_this_before_falling_through(bytecode: &[u8]) -> bool {
+    use crate::bytecode::instruction::{OpCode, instruction_is_terminator_from_opcode, instruction_length_from_bytes};
+
+    let mut at = 0;
+    let mut binds_this = false;
+    while at < bytecode.len() {
+        let opcode = bytecode[at];
+        if opcode == OpCode::Return as u8 || (!binds_this && instruction_is_terminator_from_opcode(opcode)) {
+            return false;
+        }
+        if opcode == OpCode::BindThisFromSuperCall as u8 {
+            binds_this = true;
+        }
+        at += instruction_length_from_bytes(opcode, bytecode, at).expect("a valid instruction");
+    }
+    binds_this
 }
 
 /// Reads the part of a summary that says what the scopes in the code bind, which starts at `at` of `summary`, which is at

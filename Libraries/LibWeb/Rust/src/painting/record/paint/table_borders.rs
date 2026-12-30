@@ -14,6 +14,7 @@ use crate::layout::table_formatting_context;
 use crate::layout::used_values::{collapsed_border_part_after_line, collapsed_border_part_before_line};
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::record::PaintRecorder;
+use crate::painting::space::Space;
 use libgfx_rust::{Color, IntPoint, IntRect, LineStyle};
 use table_formatting_context::CollapsedBorderEdge;
 
@@ -139,10 +140,10 @@ fn device_rect<O: Observer>(
     bottom: CssPixels,
 ) -> Option<IntRect> {
     let converter = recorder.converter;
-    let x = converter.rounded_device_pixels(left);
-    let y = converter.rounded_device_pixels(top);
-    let width = converter.rounded_device_pixels(right) - x;
-    let height = converter.rounded_device_pixels(bottom) - y;
+    let x = converter.rounded_device_coordinate(left);
+    let y = converter.rounded_device_coordinate(top);
+    let width = converter.rounded_device_coordinate(right) - x;
+    let height = converter.rounded_device_coordinate(bottom) - y;
     (width > 0 && height > 0).then_some(IntRect { x, y, width, height })
 }
 
@@ -170,24 +171,20 @@ fn paint_edge<O: Observer>(recorder: &mut PaintRecorder<'_, O>, rect: IntRect, e
                 rect.width,
             ),
         };
-        recorder.recorder.draw_line(
-            from,
-            to,
-            edge.color,
-            thickness,
-            line_style,
-            Color::TRANSPARENT,
-            ForceDarkRole::Border,
-        );
+        recorder
+            .recorder
+            .draw_line(from, to, edge.color, thickness, line_style, ForceDarkRole::Border);
         return;
     }
     // FIXME: Support the remaining line styles instead of rendering them as solid.
     recorder.recorder.fill_rect(rect, edge.color, ForceDarkRole::Border);
 }
 
+/// The bounds of the collapsed borders of a table and the grid lines they are centered on, in `space`.
 pub(crate) fn collapsed_table_borders_bounds_and_grid_lines(
     arena: &impl GeometryRead,
     table_paintable: NodeSlotId,
+    space: Space,
 ) -> Option<(CssPixelRect, Vec<CssPixels>, Vec<CssPixels>)> {
     let borders = crate::painting::paintable_geometry::committed_collapsed_table_borders(arena, table_paintable)?;
     if borders.column_offsets.len() < 2 || borders.row_offsets.len() < 2 {
@@ -195,7 +192,9 @@ pub(crate) fn collapsed_table_borders_bounds_and_grid_lines(
     }
     // The grid lines, in CSS pixels: each border is centered on its grid line and its rectangle is only snapped to
     // device pixels once its extent is known (see device_rect).
-    let origin = crate::painting::paintable_geometry::absolute_rect(arena, table_paintable).location();
+    let origin = crate::painting::paintable_geometry::page_rect(arena, table_paintable)
+        .location()
+        .in_space(space);
     let xs: Vec<CssPixels> = borders.column_offsets.iter().map(|offset| origin.x + *offset).collect();
     let ys: Vec<CssPixels> = borders.row_offsets.iter().map(|offset| origin.y + *offset).collect();
     let widest_border = borders
@@ -237,7 +236,11 @@ pub(crate) fn paint_table_borders<O: Observer>(recorder: &mut PaintRecorder<'_, 
     debug_assert_eq!(borders.horizontal_edges.len(), (rows + 1) * columns);
     debug_assert_eq!(borders.vertical_edges.len(), (columns + 1) * rows);
 
-    let Some((_, xs, ys)) = collapsed_table_borders_bounds_and_grid_lines(recorder.source, table_paintable) else {
+    let Some((_, xs, ys)) = collapsed_table_borders_bounds_and_grid_lines(
+        recorder.source,
+        table_paintable,
+        recorder.space_inside(table_paintable),
+    ) else {
         return;
     };
     let horizontal_edges: Vec<Edge> = borders.horizontal_edges.iter().map(|edge| Edge::from(*edge)).collect();

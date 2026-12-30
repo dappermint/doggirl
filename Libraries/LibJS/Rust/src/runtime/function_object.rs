@@ -4,13 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
+use liballocator::Vector;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::Utf16String;
 use libjs_abi::Builtin;
 
 use crate::gc::class::{Class, define_cell, downcast_ref};
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 pub use crate::layout::function_object::FunctionObject;
@@ -18,6 +17,7 @@ use crate::layout::function_object::ecmascript_function_flags;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::class_field_definition::ClassElementName;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::Must;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
@@ -35,39 +35,7 @@ pub static FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
 define_cell!(FunctionObject, Object, extends: [Object], methods: FUNCTION_OBJECT_METHODS);
 
 // SAFETY: The builtin is a number; everything else is the Object's.
-unsafe impl Trace for FunctionObject {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
-
-impl Deref for FunctionObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
-
-/// Formats `<prefix> <fly_name>` as a `Utf16FlyString`, using a stack buffer for short ASCII names.
-pub(crate) fn format_prefixed_fly_name(prefix: &str, fly_name: &Utf16FlyString) -> Utf16FlyString {
-    if prefix.is_ascii()
-        && let Utf16View::Ascii(name_bytes) = Utf16View::of_fly_string(fly_name)
-        && prefix.len() + 1 + name_bytes.len() <= 64
-    {
-        let mut buf = [0u8; 64];
-        let p = prefix.len();
-        let total = p + 1 + name_bytes.len();
-        buf[..p].copy_from_slice(prefix.as_bytes());
-        buf[p] = b' ';
-        buf[p + 1..total].copy_from_slice(name_bytes);
-        return Utf16FlyString::from_utf8(core::str::from_utf8(&buf[..total]).expect("prefixed name is ASCII"));
-    }
-    let mut code_units: Vec<u16> = prefix.encode_utf16().collect();
-    code_units.push(u16::from(b' '));
-    Utf16View::of_fly_string(fly_name).append_to(&mut code_units);
-    to_utf16_fly_string(&Utf16String::from_utf16(&code_units))
-}
+libgc_api::trace_fields!(unsafe FunctionObject { base });
 
 impl FunctionObject {
     pub fn new_with_prototype(
@@ -159,7 +127,7 @@ impl FunctionObject {
                     None => Utf16String::default(),
                     // c. Else, set name to the string-concatenation of "[", description, and "]".
                     Some(description) => {
-                        let mut code_units: Vec<u16> = "[".encode_utf16().collect();
+                        let mut code_units: Vector<u16> = "[".encode_utf16().collect();
                         Utf16View::of_string(description).append_to(&mut code_units);
                         code_units.extend("]".encode_utf16());
                         Utf16String::from_utf16(&code_units)
@@ -186,7 +154,7 @@ impl FunctionObject {
         // 5. If prefix is present, then
         if let Some(prefix) = prefix {
             // a. Set name to the string-concatenation of prefix, the code unit 0x0020 (SPACE), and name.
-            let mut code_units: Vec<u16> = prefix.encode_utf16().collect();
+            let mut code_units: Vector<u16> = prefix.encode_utf16().collect();
             code_units.push(u16::from(b' '));
             Utf16View::of_string(&name).append_to(&mut code_units);
             name = Utf16String::from_utf16(&code_units);
@@ -205,7 +173,7 @@ impl FunctionObject {
     pub fn set_function_name(&self, vm: &Vm, name_arg: &ClassElementName, prefix: Option<&str>) {
         // 1. Assert: F is an extensible object that does not have a "name" own property.
         assert!(self.extensible());
-        assert!(!self.storage_has(&vm.names.name));
+        assert!(!self.storage_has(&NAMES.name));
 
         let name = self.make_function_name(vm, name_arg, prefix);
 
@@ -217,8 +185,7 @@ impl FunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.name, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.name, &mut descriptor).must();
 
         // 7. Return unused.
     }
@@ -230,7 +197,7 @@ impl FunctionObject {
 
         // 1. Assert: F is an extensible object that does not have a "length" own property.
         assert!(self.extensible());
-        assert!(!self.storage_has(&vm.names.length));
+        assert!(!self.storage_has(&NAMES.length));
 
         // 2. Perform ! DefinePropertyOrThrow(F, "length", PropertyDescriptor { [[Value]]: 𝔽(length), [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }).
         let mut descriptor = PropertyDescriptor {
@@ -240,8 +207,7 @@ impl FunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.length, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.length, &mut descriptor).must();
 
         // 3. Return unused.
     }

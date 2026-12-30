@@ -4,11 +4,12 @@ set(TEST_SOURCES
     LoadBundledFFmpeg.cpp
     TestCICP.cpp
     TestFFmpegAudioConverter.cpp
+    TestFFmpegHelpers.cpp
     TestVideoEncoder.cpp
     TestVideoFramePool.cpp
 )
 
-if (LINUX)
+if (LINUX AND NOT ANDROID)
     # Loads the bundled libavcodec in place of a system one, which needs it to be a shared library.
     find_library(LADYBIRD_BUNDLED_LIBAVCODEC NAMES ${AVCODEC_LIBRARIES} PATHS ${AVCODEC_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
     if (LADYBIRD_BUNDLED_LIBAVCODEC MATCHES "\\${CMAKE_SHARED_LIBRARY_SUFFIX}$")

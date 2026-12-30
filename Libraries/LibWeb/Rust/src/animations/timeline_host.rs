@@ -10,44 +10,24 @@
 use super::animation::AnimationCell;
 use super::document_animations::DocumentAnimations;
 use super::effect::EffectFlag;
-use super::ffi::{FfiKeepAlive, FfiScrollTimelineSource, HostEffectPerformer, run_procedure};
+use super::ffi::{FfiKeepAlive, HostEffectPerformer, run_procedure};
 use super::procedures::update_leaves_animation_as_it_is;
 use super::rendering_trace::note_rendering_trace_event;
-use super::throttling::can_skip_per_frame_animation_tick;
-use super::timeline::{ScrollTimelineBoxes, TimelineCell, TimelineHandle, TimelineKind, TimelineUpdate};
+use super::throttling::{can_skip_per_frame_animation_tick, is_held_in_skipped_contents};
+use super::timeline::{ScrollTimelineSource, TimelineCell, TimelineHandle, TimelineKind, TimelineUpdate};
+use super::timeline_source::{FoundBoxes, find_scroll_timeline_boxes, source_for_observation};
 use super::timing::{TimeValue, is_at_timeline_boundary};
-use crate::css::style::tree::StyleNodeID;
-use crate::layout::node_data::NodeSlotId;
-use crate::render_state::{BegunRead, DocumentHost};
+use crate::dom::cssom_view::forced_read;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-/// The now timestamp of a document, the task generation of its event loop, and the time a new document timeline of
-/// the document starts at: the timestamp of its last animation frame, or before it has one, the time navigation to it
-/// started.
+/// The now timestamp of a document, the task generation of its event loop, and the time navigation to it started.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FfiDocumentClock {
     pub now: f64,
     pub task_generation: u64,
-    pub timeline_start_time: f64,
-}
-
-/// The boxes a scroll timeline follows, as the host found them from its source in the render state of `host`'s
-/// document, which it reads in `read`: the box of the scroll container, if any, the viewport's where the source is the
-/// root element, its scroll node, where `has_scroll_node`, and the style node of the element whose box scrolls, or 0
-/// for the viewport. For a view timeline, the box of its subject, if any, and the style node by which a clock tick finds
-/// it, or 0 where the subject is a pseudo-element. `host` and `read` are null where the source has no box.
-#[repr(C)]
-pub struct FfiScrollTimelineBoxes {
-    pub host: *const DocumentHost,
-    pub read: *const BegunRead,
-    pub scroller: NodeSlotId,
-    pub has_scroll_node: bool,
-    pub scroll_node: super::timeline::ScrollNodeStableId,
-    pub scroller_style_node: u32,
-    pub subject: NodeSlotId,
-    pub subject_style_node: u32,
+    pub navigation_start_time: f64,
 }
 
 unsafe extern "C" {
@@ -55,17 +35,7 @@ unsafe extern "C" {
     fn web_animation_document_animations(document: NonNull<c_void>) -> NonNull<c_void>;
     /// The clock of the host's `DOM::Document` `document`.
     fn web_animation_document_clock(document: NonNull<c_void>) -> FfiDocumentClock;
-    /// Finds the boxes the scroll timeline of `source`, a view timeline's where `is_view`, follows, and calls `measure`
-    /// with `context` and them, while it reads the render state they are in.
-    fn web_animation_find_scroll_timeline_boxes(
-        source: &FfiScrollTimelineSource,
-        is_view: bool,
-        context: *mut c_void,
-        measure: unsafe extern "C" fn(context: *mut c_void, boxes: &FfiScrollTimelineBoxes),
-    );
-    /// The host's `DOM::Element` that is the source of the scroll timeline of `source`, as script observes it, a view
-    /// timeline's where `is_view`, or null.
-    fn web_animation_scroll_timeline_source(source: &FfiScrollTimelineSource, is_view: bool) -> *mut c_void;
+    fn web_animation_prepare_to_take_frame_in(document: NonNull<c_void>);
 }
 
 /// What the host's `DOM::Document` `document` knows of animations, which lives as long as the document.
@@ -79,6 +49,13 @@ pub(crate) unsafe fn document_animations<'a>(document: NonNull<c_void>) -> &'a m
             .cast::<DocumentAnimations>()
             .as_mut()
     }
+}
+
+/// Lets the event loop take the layout in flight of the document of `timeline` in, ahead of a script call that asks
+/// about the boxes of its animations' targets, which takes a frame in flight in.
+pub(crate) fn prepare_to_take_frame_in(timeline: &TimelineCell) {
+    // SAFETY: The document of a timeline that is observed is live.
+    unsafe { web_animation_prepare_to_take_frame_in(timeline.document()) };
 }
 
 fn document_clock(document: NonNull<c_void>) -> FfiDocumentClock {
@@ -140,6 +117,13 @@ fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHo
     }
     for animation in &animations {
         let is_associated = timeline.associated_animations().borrow().contains(animation);
+        if is_associated && is_held_in_skipped_contents(animation) {
+            // SAFETY: The document of a timeline that is updated is live, and the borrow ends here.
+            unsafe { document_animations(timeline.document()) }
+                .held_in_skipped_contents
+                .insert(animation);
+            continue;
+        }
         if is_associated {
             run_procedure(animation, host.perform, |procedures| {
                 procedures.update(boundary_changed);
@@ -151,64 +135,53 @@ fn update_associated_animations(timeline: &TimelineCell, host: &TimelineUpdateHo
     }
 }
 
-/// What measuring the boxes a scroll timeline follows hands back.
-struct LayoutUpdate<'a> {
-    timeline: &'a TimelineCell,
+/// Updates the current time of `timeline` from the boxes it follows, if its source has any, and its associated
+/// animations with it, unless that leaves it as it was where `only_if_stale`. Answers whether it updated it.
+fn update_from_boxes(
+    timeline: &TimelineCell,
+    found: Option<FoundBoxes>,
     task_generation: u64,
     only_if_stale: bool,
-    host: &'a TimelineUpdateHost<'a>,
-    updated: bool,
-}
-
-unsafe extern "C" fn update_from_boxes(context: *mut c_void, boxes: &FfiScrollTimelineBoxes) {
-    // SAFETY: The context is the update that asked the host to find the boxes.
-    let update = unsafe { &mut *context.cast::<LayoutUpdate<'_>>() };
-    let timeline = update.timeline;
-    let subject_style_node = StyleNodeID::from_raw(boxes.subject_style_node);
-    // SAFETY: The host hands a live document host and a read it began of its render state, or nulls.
-    let (scroller, subject) = match unsafe { (boxes.host.as_ref(), boxes.read.as_ref()) } {
-        (Some(host), Some(read)) => {
-            let found = ScrollTimelineBoxes {
-                scroller: boxes.scroller,
-                scroll_node: boxes.has_scroll_node.then_some(boxes.scroll_node),
-                scroller_style_node: boxes.scroller_style_node,
-                subject: boxes.subject,
-            };
+    host: &TimelineUpdateHost<'_>,
+) -> bool {
+    let subject_style_node = found.as_ref().and_then(|found| found.subject_style_node);
+    let (scroller, subject) = match found {
+        Some(found) => {
             let record = timeline.borrow();
             let scroll = record.scroll().expect("the host lays out scroll timelines");
-            host.ask(read, |state| {
+            found.host.ask(forced_read(), |state| {
                 let arena = state.arena_mut();
                 arena.settle_scrollable_overflow();
-                scroll.measure(arena, &found)
+                scroll.measure(arena, &found.boxes)
             })
         }
-        _ => (None, None),
+        None => (None, None),
     };
     let previous_sample = subject.is_some().then(|| timeline.sample());
-    update.updated = timeline.update_current_time(
+    timeline.update_current_time(
         TimelineUpdate::Layout {
             scroller: scroller.as_ref(),
             subject: subject.as_ref(),
             subject_style_node,
         },
-        update.task_generation,
-        update.only_if_stale,
+        task_generation,
+        only_if_stale,
         || {
             let boundary_changed = previous_sample.is_some_and(|previous| {
                 let current = timeline.sample();
                 previous.current_time == current.current_time
                     && is_at_timeline_boundary(Some(&previous)) != is_at_timeline_boundary(Some(&current))
             });
-            update_associated_animations(timeline, update.host, boundary_changed);
+            update_associated_animations(timeline, host, boundary_changed);
         },
-    );
+    )
 }
 
-/// The source of the scroll timeline `timeline` as the host names it, and whether it is a view timeline.
-fn host_source(timeline: &TimelineCell) -> (FfiScrollTimelineSource, bool) {
+/// The source of the scroll timeline `timeline`, and whether it is a view timeline.
+fn source_of(timeline: &TimelineCell) -> (ScrollTimelineSource, bool) {
     let record = timeline.borrow();
     let scroll = record.scroll().expect("a scroll timeline has a source");
-    (scroll.source.into(), scroll.view.is_some())
+    (scroll.source, scroll.view.is_some())
 }
 
 /// Updates the current time of the scroll timeline `timeline` from where the render state lays out the boxes it
@@ -219,21 +192,13 @@ pub(crate) fn update_current_time_from_layout(
     host: &TimelineUpdateHost<'_>,
 ) -> bool {
     let task_generation = document_clock(timeline.document()).task_generation;
-    let (source, is_view) = host_source(timeline);
-    let mut update = LayoutUpdate {
-        timeline,
-        task_generation,
-        only_if_stale,
-        host,
-        updated: false,
-    };
-    // NB: The host measures the boxes the timeline follows where the render state of the document whose viewport or
-    //     element the source propagates to lays them out.
-    // SAFETY: The host calls back synchronously with the update.
-    unsafe {
-        web_animation_find_scroll_timeline_boxes(&source, is_view, (&raw mut update).cast(), update_from_boxes);
-    }
-    update.updated
+    let (source, is_view) = source_of(timeline);
+    // NB: The boxes are measured where the render state of the document whose viewport or element the source
+    //     propagates to lays them out.
+    // SAFETY: Timelines are updated on the main thread, and the elements the source names are live while the timeline
+    //         is.
+    let found = unsafe { find_scroll_timeline_boxes(source, is_view) };
+    update_from_boxes(timeline, found, task_generation, only_if_stale, host)
 }
 
 /// Updates the current time of `timeline`: a document timeline's from the now timestamp `timestamp`, and a scroll
@@ -294,9 +259,10 @@ pub(crate) fn current_time_for_observation(timeline: &TimelineCell) -> Option<Ti
 
 /// The host's `DOM::Element` that is the source of the scroll timeline `timeline` as script observes it, or none.
 pub(crate) fn scroll_timeline_source(timeline: &TimelineCell) -> Option<NonNull<c_void>> {
-    let (source, is_view) = host_source(timeline);
-    // SAFETY: The elements the source names are live while the timeline's object is.
-    NonNull::new(unsafe { web_animation_scroll_timeline_source(&source, is_view) })
+    let (source, is_view) = source_of(timeline);
+    // SAFETY: Script observes the source on the main thread, and the elements the source names are live while the
+    //         timeline's object is.
+    unsafe { source_for_observation(source, is_view) }
 }
 
 /// Associates the new timeline `timeline` with its document, and gives it its first current time.
@@ -313,7 +279,11 @@ pub(crate) fn associate_new_timeline(timeline: &TimelineHandle) {
     let timestamp = match timeline.borrow().kind {
         // NB: The document hasn't processed an animation frame yet, we use the navigation start time, which is either
         //     the time that the previous document started to be unloaded or the creation time of the current document.
-        TimelineKind::Document { .. } => document_clock(timeline.document()).timeline_start_time,
+        TimelineKind::Document { .. } => {
+            // SAFETY: As above.
+            let last_frame_timestamp = unsafe { document_animations(timeline.document()) }.last_frame_timestamp;
+            last_frame_timestamp.unwrap_or_else(|| document_clock(timeline.document()).navigation_start_time)
+        }
         // NB: The passed timestamp is ignored for ScrollTimelines so we can just pass 0 here.
         TimelineKind::Scroll(_) => 0.0,
         TimelineKind::Internal { .. } => return,
@@ -394,8 +364,6 @@ impl DocumentAnimations {
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FfiTimelinesUpdate {
-    /// All of them, to the timestamp.
-    All,
     /// The scroll timelines, from the layout of their scrollers.
     ScrollTimelines,
     /// The scroll timelines whose scrollers' layout changed them since their last update.
@@ -403,8 +371,7 @@ pub enum FfiTimelinesUpdate {
 }
 
 /// Updates the current time of the timelines associated with a document whose animations are `animations`, as `update`
-/// has it, a document timeline's to the now timestamp `timestamp`, updating their associated animations through
-/// `host`, and answers whether that updated any.
+/// has it, updating their associated animations through `host`, and answers whether that updated any.
 ///
 /// # Safety
 /// `animations` must be what a live document knows of animations, which the update may reach.
@@ -412,7 +379,6 @@ pub enum FfiTimelinesUpdate {
 pub unsafe extern "C" fn animations_document_update_timelines(
     animations: *mut DocumentAnimations,
     update: FfiTimelinesUpdate,
-    timestamp: f64,
     host: &FfiTimelineAnimationsHost,
 ) -> bool {
     // NB: Updating a timeline can run script, which can associate new timelines with the document.
@@ -423,7 +389,6 @@ pub unsafe extern "C" fn animations_document_update_timelines(
         for timeline in &timelines {
             let is_scroll = timeline.borrow().scroll().is_some();
             updated |= match update {
-                FfiTimelinesUpdate::All => update_current_time(timeline, timestamp, false, host),
                 FfiTimelinesUpdate::ScrollTimelines if is_scroll => {
                     update_current_time_from_layout(timeline, false, host)
                 }
@@ -445,14 +410,28 @@ pub(crate) fn update_timelines_to_now(
     perform: HostEffectPerformer,
 ) {
     // SAFETY: The caller passes what a live document knows of animations, and the borrow ends here.
-    let timelines = unsafe { &*animations }.timelines.clone();
-    let Some(first) = timelines.first() else {
+    let Some(document) = unsafe { &*animations }
+        .timelines
+        .first()
+        .map(|timeline| timeline.document())
+    else {
         return;
     };
-    let now = document_clock(first.document()).now;
+    update_timelines_to(animations, document_clock(document).now, keep_alive, perform);
+}
+
+pub(crate) fn update_timelines_to(
+    animations: *mut DocumentAnimations,
+    timestamp: f64,
+    keep_alive: &dyn Fn(&AnimationCell),
+    perform: HostEffectPerformer,
+) {
+    // NB: Updating a timeline can run script, which can associate new timelines with the document.
+    // SAFETY: The caller passes what a live document knows of animations, and the borrow ends here.
+    let timelines = unsafe { &*animations }.timelines.clone();
     let host = TimelineUpdateHost { keep_alive, perform };
     for timeline in &timelines {
-        update_current_time(timeline, now, false, &host);
+        update_current_time(timeline, timestamp, false, &host);
     }
 }
 
@@ -514,20 +493,7 @@ mod ffi_test_stubs {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn web_animation_find_scroll_timeline_boxes(
-        _source: &FfiScrollTimelineSource,
-        _is_view: bool,
-        _context: *mut c_void,
-        _measure: unsafe extern "C" fn(context: *mut c_void, boxes: &FfiScrollTimelineBoxes),
-    ) {
-        unreachable!("the tests lay out no scroll timelines")
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_animation_scroll_timeline_source(
-        _source: &FfiScrollTimelineSource,
-        _is_view: bool,
-    ) -> *mut c_void {
-        unreachable!("the tests observe no scroll timeline sources")
+    extern "C" fn web_animation_prepare_to_take_frame_in(_document: NonNull<c_void>) {
+        unreachable!("the tests observe no document clocks")
     }
 }

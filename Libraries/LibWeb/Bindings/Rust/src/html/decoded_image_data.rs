@@ -12,9 +12,8 @@
 //! call, see libweb_rust's html::decoded_image. The image is one of three kinds:
 //!
 //! - A raster image whose frame the main thread keeps, whose policy is libweb_rust's html::bitmap_image.
-//! - An animated raster image, which the compositor moves through by itself under the id of its first frame. The
-//!   display lists draw that frame, so they stay the same as the image advances, and the main thread only starts and
-//!   stops the animation.
+//! - An animated raster image, which the compositor moves through by itself, see libweb_rust's html::animated_image. The
+//!   display lists stay the same as the image advances, and the main thread only starts and stops the animation.
 //! - An SVG image, whose document C++ lays out and records at the sizes the image is drawn at. What it rendered is kept
 //!   here, by size, until the document asks for a new frame.
 
@@ -24,18 +23,29 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use libcompositing_rust::css_pixels::CssPixels;
+use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libgc_api::WeakImpl;
 use libgc_api::capi::GCWeakImpl;
 use libgfx_rust::image_frame::ImageFrameHandle;
+use libimagedecoderclient_rust::client::DecodedImage;
+use libimagedecoderclient_rust::image::IntSize;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, ExternalMemorySize, Gc, Trace, Visitor, Vm};
+use libweb_rust::dom::bindings::{
+    OnMainThreadByContract, svg_element_has_active_view_box, svg_element_view_box_size, svg_image_forget_renderings,
+};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::html::animated_image::AnimatedImage;
 use libweb_rust::html::bitmap_image::{self, BitmapImage};
 use libweb_rust::html::decoded_image::{
-    AnimatedImageFactsForTesting, DECODED_IMAGE_DATA_FACTS_OFFSET, DecodedImageDataFacts, DecodedImageKind,
-    DocumentStateChange, ImageClients, VectorImagePaint, VectorNaturalSize, VectorSizing,
+    AnimatedImageFactsForTesting, DECODED_IMAGE_DATA_FACTS_OFFSET, DecodedImageDataFacts, DecodedImageDataRef,
+    DecodedImageKind, DocumentStateChange, ImageClients, VectorImagePaint, VectorSizing,
 };
+use libweb_rust::html::image_hooks::{FfiNaturalSize, FfiVectorImageKey};
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::promise::deferred_invoke;
+use crate::bindings::world::on_main_thread;
+use crate::dom::document::CppDocument;
 
 unsafe extern "C" {
     /// A new DOM::DocumentObserver of the document, which tells the cell when the document becomes active or inactive,
@@ -44,27 +54,13 @@ unsafe extern "C" {
         document: NonNull<c_void>,
         cell: NonNull<c_void>,
     ) -> NonNull<c_void>;
+    /// Gives the compositor of the document's page, if it has one, a channel of its own to the image decoder of the agent.
+    fn web_html_connect_compositor_to_image_decoder(document: *mut c_void);
     /// Whether the document of the DOM::DocumentObserver is fully active and visible.
     fn web_html_decoded_image_data_document_is_fully_active_and_visible(observer: NonNull<c_void>) -> bool;
-    /// Starts the animation of the frame with the id on the compositor host the WeakPtr<CompositorHost> names, if that is
-    /// still alive.
-    fn web_html_animated_image_start(compositor_host: NonNull<c_void>, frame_id: u64);
-    /// Stops the animation of the frame with the id.
-    fn web_html_animated_image_stop(compositor_host: NonNull<c_void>, frame_id: u64);
-    /// Removes the animation of the frame with the id from the compositor host the WeakPtr<CompositorHost> names, which
-    /// may be null, destroys the WeakPtr, and stops the decode of the animation unless the decoder that gave it has been
-    /// replaced since.
-    fn web_html_animated_image_destroy(
-        compositor_host: *mut c_void,
-        frame_id: u64,
-        session_id: i64,
-        image_decoder_client_generation: u64,
-    );
 
-    /// The sizing of the SVG image whose root element is `root`, from its style and its viewBox.
+    /// The sizing of the SVG image whose root element is `root`, from its style.
     fn web_svg_image_sizing(root: NonNull<c_void>, sizing: &mut VectorSizing);
-    /// Whether the root element of the SVG image has an active viewBox.
-    fn web_svg_image_has_active_view_box(root: NonNull<c_void>) -> bool;
     /// The host of the document of the SVG image, if it keeps a rendering of the image for the key already.
     fn web_svg_image_kept_rendering(
         root: NonNull<c_void>,
@@ -94,18 +90,6 @@ unsafe extern "C" {
         width: i32,
         height: i32,
     ) -> *mut c_void;
-    /// Classifies the image for force dark from a sample of its rendering for the key, unless `verdict` is one already,
-    /// tells the host of its document, and answers the verdict, or -1 where there is none.
-    fn web_svg_image_classify_for_force_dark(
-        root: NonNull<c_void>,
-        css_width: i32,
-        css_height: i32,
-        raster_scale: f32,
-        color_scheme: u8,
-        verdict: i8,
-    ) -> i8;
-    /// Has the host of the document of the SVG image forget the renderings it keeps.
-    fn web_svg_image_forget_renderings(root: NonNull<c_void>);
     /// Continues the animations of the document of the SVG image, which pause while it has no clients.
     fn web_svg_image_continue_animations(root: NonNull<c_void>);
     /// Tears down the layout tree of the document of an SVG image that dies.
@@ -114,45 +98,25 @@ unsafe extern "C" {
 
 /// What the cell holds for an animated raster image.
 struct AnimatedBitmap {
-    session_id: i64,
-    frame_count: u32,
-    loop_count: u32,
-    /// The frame that the display lists draw, whose pixels the compositor replaces as the image advances.
-    first_frame: ImageFrameHandle,
-    /// The first frame under an id of its own, for what wants the default image rather than the animation, such as
-    /// feImage.
-    default_frame: ImageFrameHandle,
-    image_decoder_client_generation: u64,
-    /// A WeakPtr<CompositorHost> that C++ allocated, which the image destroys, or none on a page with no compositor host,
-    /// such as that of an SVG image, which shows the first frame.
-    compositor_host: Option<NonNull<c_void>>,
+    /// What the facts name.
+    image: Rc<AnimatedImage>,
     document_observer: OnceCell<CppCell>,
     should_start_animation_on_client_registration: Cell<bool>,
 }
 
-/// A force dark verdict of an SVG image for a rendering of it.
-#[derive(Clone, Copy)]
-struct ForceDarkVerdict {
-    key: VectorImageKey,
-    should_invert: bool,
-}
-
-/// What an SVG image is rendered for.
-#[derive(Clone, Copy, PartialEq)]
-struct VectorImageKey {
-    css_width: CssPixels,
-    css_height: CssPixels,
-    raster_scale: f32,
+/// A frame an SVG image was rendered into.
+struct RenderedFrame {
+    size: (i32, i32),
     color_scheme: u8,
+    frame: ImageFrameHandle,
 }
 
 /// What the cell holds for an SVG image.
 struct Vector {
     /// The SVG::SVGSVGElement at the root of the image's document, which the facts name.
     root: CppCell,
-    natural_size: Cell<Option<VectorNaturalSize>>,
-    rendered_frames: RefCell<Vec<((i32, i32), ImageFrameHandle)>>,
-    force_dark_verdicts: RefCell<Vec<ForceDarkVerdict>>,
+    natural_size: Cell<Option<FfiNaturalSize>>,
+    rendered_frames: RefCell<Vec<RenderedFrame>>,
     /// The scheme the image's document answers `prefers-color-scheme` with: the used scheme of what last drew it.
     color_scheme: Cell<u8>,
     is_recording_display_list: Cell<bool>,
@@ -202,12 +166,12 @@ impl ExternalMemorySize for DecodedImageData {
     fn external_memory_size(&self) -> usize {
         match &self.content {
             Content::Bitmap(image) => image.external_memory_size(),
-            Content::AnimatedBitmap(animated) => animated.first_frame.size_in_bytes(),
+            Content::AnimatedBitmap(animated) => animated.image.external_memory_size(),
             Content::Vector(vector) => {
                 let frames = vector.rendered_frames.borrow();
                 frames.iter().fold(
-                    frames.capacity() * core::mem::size_of::<((i32, i32), ImageFrameHandle)>(),
-                    |size, (_, frame)| size.saturating_add(frame.size_in_bytes()),
+                    frames.capacity() * core::mem::size_of::<RenderedFrame>(),
+                    |size, rendered| size.saturating_add(rendered.frame.size_in_bytes()),
                 )
             }
         }
@@ -222,17 +186,7 @@ unsafe extern "C" fn finalize(cell: *mut c_void) {
     data.clients.clear();
     match &data.content {
         Content::Bitmap(image) => image.finalize(),
-        Content::AnimatedBitmap(animated) => {
-            // SAFETY: The image owns the WeakPtr, which nothing uses after this.
-            unsafe {
-                web_html_animated_image_destroy(
-                    animated.compositor_host.map_or(core::ptr::null_mut(), NonNull::as_ptr),
-                    animated.first_frame.id(),
-                    animated.session_id,
-                    animated.image_decoder_client_generation,
-                );
-            }
-        }
+        Content::AnimatedBitmap(_) => {}
         // SAFETY: The root element is intact while the cell is.
         Content::Vector(vector) => unsafe { web_svg_image_tear_down(vector.root.non_null()) },
     }
@@ -247,18 +201,6 @@ impl EmbedderValue for DecodedImageData {
 
 type DataRef = Gc<EmbedderCell<DecodedImageData>>;
 
-thread_local! {
-    static NEXT_VECTOR_CONTENT_IDENTITY: Cell<u64> = const { Cell::new(1) };
-}
-
-fn next_vector_content_identity() -> u64 {
-    NEXT_VECTOR_CONTENT_IDENTITY.with(|identity| {
-        let next = identity.get();
-        identity.set(next + 1);
-        next
-    })
-}
-
 fn facts(kind: DecodedImageKind, natural_size: (i32, i32), content: *const c_void) -> DecodedImageDataFacts {
     DecodedImageDataFacts {
         kind,
@@ -267,18 +209,6 @@ fn facts(kind: DecodedImageKind, natural_size: (i32, i32), content: *const c_voi
         natural_width: natural_size.0,
         natural_height: natural_size.1,
         content,
-        vector_content_identity: Cell::new(0),
-    }
-}
-
-impl VectorImageKey {
-    fn of(css_width: i32, css_height: i32, raster_scale: f32, color_scheme: u8) -> Self {
-        Self {
-            css_width: CssPixels::from_raw(css_width),
-            css_height: CssPixels::from_raw(css_height),
-            raster_scale,
-            color_scheme,
-        }
     }
 }
 
@@ -288,7 +218,7 @@ fn rounded(value: f32) -> i32 {
 }
 
 /// The size of the raster of an SVG image's rendering for the key, as its CSS size at its raster scale.
-fn raster_size_of(key: VectorImageKey) -> (i32, i32) {
+fn raster_size_of(key: FfiVectorImageKey) -> (i32, i32) {
     (
         rounded(key.css_width.to_float() * key.raster_scale).max(1),
         rounded(key.css_height.to_float() * key.raster_scale).max(1),
@@ -301,33 +231,41 @@ impl Vector {
     }
 
     // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
-    fn natural_size(&self) -> VectorNaturalSize {
+    fn natural_size(&self) -> FfiNaturalSize {
         if let Some(natural_size) = self.natural_size.get() {
             return natural_size;
         }
         let mut sizing = VectorSizing::default();
         // SAFETY: The root element is live.
         unsafe { web_svg_image_sizing(self.root(), &mut sizing) };
-        let mut natural_size = VectorNaturalSize {
-            has_width: sizing.has_width,
-            width: sizing.width,
-            has_height: sizing.has_height,
-            height: sizing.height,
-            ..VectorNaturalSize::default()
+        let width = sizing.has_width.then(|| CssPixels::from_raw(sizing.width));
+        let height = sizing.has_height.then(|| CssPixels::from_raw(sizing.height));
+        let zero = CssPixels::default();
+        let aspect_ratio = width
+            .zip(height)
+            .filter(|&(width, height)| width > zero && height > zero)
+            .or_else(|| {
+                // SAFETY: The root element is live, and the image is sized on the main thread.
+                let view_box = unsafe {
+                    svg_element_view_box_size(OnMainThreadByContract::new(), self.root().cast::<NodeCell>().as_ref())
+                };
+                view_box
+                    .map(|(width, height)| {
+                        (
+                            CssPixels::nearest_value_for(width),
+                            CssPixels::nearest_value_for(height),
+                        )
+                    })
+                    .filter(|&(width, height)| width != zero && height != zero)
+            });
+        let (aspect_ratio_numerator, aspect_ratio_denominator) = aspect_ratio.unwrap_or_default();
+        let natural_size = FfiNaturalSize {
+            width: width.into(),
+            height: height.into(),
+            has_aspect_ratio: aspect_ratio.is_some(),
+            aspect_ratio_numerator,
+            aspect_ratio_denominator,
         };
-        if sizing.has_width && sizing.has_height && sizing.width > 0 && sizing.height > 0 {
-            natural_size.has_aspect_ratio = true;
-            natural_size.aspect_ratio_numerator = sizing.width;
-            natural_size.aspect_ratio_denominator = sizing.height;
-        } else if sizing.has_view_box {
-            let view_box_width = CssPixels::nearest_value_for(sizing.view_box_width);
-            let view_box_height = CssPixels::nearest_value_for(sizing.view_box_height);
-            if view_box_width.raw_value() != 0 && view_box_height.raw_value() != 0 {
-                natural_size.has_aspect_ratio = true;
-                natural_size.aspect_ratio_numerator = view_box_width.raw_value();
-                natural_size.aspect_ratio_denominator = view_box_height.raw_value();
-            }
-        }
         // NB: The style flush of the sizing may clear this cache through a frame request, so the result is stored only
         //     after it.
         self.natural_size.set(Some(natural_size));
@@ -337,8 +275,8 @@ impl Vector {
     /// Has the image's document keep a rendering of the image for `key`, laid out at the key's CSS size and recorded at
     /// its CSS size times its raster scale, and answers the document's host, which keeps it, or null where the image has
     /// nothing to show.
-    fn render_at_scale(&self, key: VectorImageKey) -> *const c_void {
-        let VectorImageKey {
+    fn render_at_scale(&self, key: FfiVectorImageKey) -> *const c_void {
+        let FfiVectorImageKey {
             css_width,
             css_height,
             raster_scale,
@@ -363,7 +301,6 @@ impl Vector {
         let color_scheme_changed = self.color_scheme.get() != color_scheme;
         if color_scheme_changed {
             self.color_scheme.set(color_scheme);
-            self.rendered_frames.borrow_mut().clear();
             self.natural_size.set(None);
         }
 
@@ -385,59 +322,24 @@ impl Vector {
         host
     }
 
-    // Force dark classifies an SVG image as a whole, from a sample of its authored pixels, as it does a raster image: An
-    // image that comes out as an icon or line art is inverted as one picture, which keeps the contrast between its parts.
-    fn classify_for_force_dark(&self, key: VectorImageKey) {
-        let known = self
-            .force_dark_verdicts
-            .borrow()
-            .iter()
-            .find(|verdict| verdict.key == key)
-            .map(|verdict| verdict.should_invert);
-        // SAFETY: The root element is live.
-        let verdict = unsafe {
-            web_svg_image_classify_for_force_dark(
-                self.root(),
-                key.css_width.raw_value(),
-                key.css_height.raw_value(),
-                key.raster_scale,
-                key.color_scheme,
-                known.map_or(-1, i8::from),
-            )
-        };
-        if known.is_some() || verdict < 0 {
-            return;
-        }
-        // An image resized through many sizes would otherwise keep a verdict for each; a dropped one is worked out again.
-        const MAXIMUM_FORCE_DARK_VERDICTS: usize = 8;
-        let mut verdicts = self.force_dark_verdicts.borrow_mut();
-        if verdicts.len() >= MAXIMUM_FORCE_DARK_VERDICTS {
-            verdicts.remove(0);
-        }
-        verdicts.push(ForceDarkVerdict {
-            key,
-            should_invert: verdict != 0,
-        });
-    }
-
-    fn current_frame(&self, size: (i32, i32)) -> *const c_void {
+    fn current_frame(&self, size: (i32, i32), color_scheme: u8) -> *const c_void {
         if size.0 <= 0 || size.1 <= 0 {
             return core::ptr::null();
         }
-        if let Some((_, frame)) = self
+        if let Some(rendered) = self
             .rendered_frames
             .borrow()
             .iter()
-            .find(|(frame_size, _)| *frame_size == size)
+            .find(|rendered| rendered.size == size && rendered.color_scheme == color_scheme)
         {
-            return frame.as_raw();
+            return rendered.frame.as_raw();
         }
 
-        let key = VectorImageKey {
+        let key = FfiVectorImageKey {
             css_width: CssPixels::from_integer(i64::from(size.0)),
             css_height: CssPixels::from_integer(i64::from(size.1)),
             raster_scale: 1.0,
-            color_scheme: self.color_scheme.get(),
+            color_scheme,
         };
         let host = self.render_at_scale(key);
         if host.is_null() {
@@ -467,7 +369,11 @@ impl Vector {
         if frames.len() > 10 {
             frames.remove(0);
         }
-        frames.push((size, frame));
+        frames.push(RenderedFrame {
+            size,
+            color_scheme,
+            frame,
+        });
         raw
     }
 
@@ -494,9 +400,12 @@ impl Vector {
         // raster size and its recorded coordinates land on the raster's pixel grid exactly. Without one, the layout
         // viewport determines the content's proportions, so layout happens at the local size and only the raster
         // resolution follows the scale.
-        // SAFETY: The root element is live.
-        let (key, list_size) = if unsafe { web_svg_image_has_active_view_box(self.root()) } {
-            let key = VectorImageKey {
+        // SAFETY: The root element is live, and the image paints on the main thread.
+        let has_active_view_box = unsafe {
+            svg_element_has_active_view_box(OnMainThreadByContract::new(), self.root().cast::<NodeCell>().as_ref())
+        };
+        let (key, list_size) = if has_active_view_box {
+            let key = FfiVectorImageKey {
                 css_width: CssPixels::from_integer(i64::from(raster_size.0)),
                 css_height: CssPixels::from_integer(i64::from(raster_size.1)),
                 raster_scale: 1.0,
@@ -514,7 +423,7 @@ impl Vector {
             }
             let maximum_raster_scale = MAXIMUM_RASTER_DIMENSION as f32 / css_width.max(css_height).to_float();
             raster_scale = raster_scale.min(maximum_raster_scale);
-            let key = VectorImageKey {
+            let key = FfiVectorImageKey {
                 css_width,
                 css_height,
                 raster_scale,
@@ -536,37 +445,14 @@ impl Vector {
 }
 
 impl AnimatedBitmap {
-    fn start_animation(&self) {
-        if let Some(compositor_host) = self.compositor_host {
-            // SAFETY: The image owns the WeakPtr.
-            unsafe { web_html_animated_image_start(compositor_host, self.first_frame.id()) };
-        }
-    }
-
-    fn stop_animation(&self) {
-        if let Some(compositor_host) = self.compositor_host {
-            // SAFETY: The image owns the WeakPtr.
-            unsafe { web_html_animated_image_stop(compositor_host, self.first_frame.id()) };
-        }
-    }
-
-    fn start_animation_if_needed(&self, clients: &ImageClients) {
-        // NB: Animations should start when the first client is registered while the document is active and visible.
-        let Some(observer) = self.document_observer.get() else {
-            return;
-        };
-        // SAFETY: The observer is live.
-        if !clients.has_clients()
-            || !unsafe { web_html_decoded_image_data_document_is_fully_active_and_visible(observer.non_null()) }
-        {
-            return;
-        }
-        self.start_animation();
-    }
-
+    /// Has the animation start over if the image has clients and its document is active and visible, or stop.
     fn restart_animation(&self, clients: &ImageClients) {
-        self.stop_animation();
-        self.start_animation_if_needed(clients);
+        let is_animating = clients.has_clients()
+            && self.document_observer.get().is_some_and(|observer| {
+                // SAFETY: The observer is live.
+                unsafe { web_html_decoded_image_data_document_is_fully_active_and_visible(observer.non_null()) }
+            });
+        self.image.set_is_animating(is_animating);
     }
 }
 
@@ -579,10 +465,10 @@ impl DecodedImageData {
         match &self.content {
             Content::Bitmap(_) => {}
             Content::AnimatedBitmap(animated) => {
-                if !animated.should_start_animation_on_client_registration.replace(false) {
-                    return;
+                // NB: Animations should start when the first client is registered while the document is active and visible.
+                if animated.should_start_animation_on_client_registration.replace(false) {
+                    animated.restart_animation(&self.clients);
                 }
-                animated.start_animation_if_needed(&self.clients);
             }
             Content::Vector(vector) => {
                 // NB: Animations pause while the image has no clients, so continue them.
@@ -607,12 +493,10 @@ impl DecodedImageData {
             return;
         }
 
-        this.facts.vector_content_identity.set(next_vector_content_identity());
         vector.natural_size.set(None);
         vector.rendered_frames.borrow_mut().clear();
-        vector.force_dark_verdicts.borrow_mut().clear();
         // SAFETY: The root element is live.
-        unsafe { web_svg_image_forget_renderings(vector.root()) };
+        unsafe { svg_image_forget_renderings(on_main_thread(vm), vector.root().cast::<NodeCell>().as_ref()) };
 
         // NB: Frame requests arrive synchronously from the SVG document, possibly while a client document is in the
         //     middle of layout or paint; for example, a natural size query during intrinsic size measurement flushes
@@ -637,7 +521,9 @@ impl DecodedImageData {
         //               one continues the animation from where it would be if it had been running the whole time, and
         //               another restarts the animation. For now we restart the animation since that's simpler.
         match change {
-            DocumentStateChange::BecameInactive | DocumentStateChange::BecameHidden => animated.stop_animation(),
+            DocumentStateChange::BecameInactive | DocumentStateChange::BecameHidden => {
+                animated.image.set_is_animating(false);
+            }
             DocumentStateChange::BecameActive | DocumentStateChange::BecameVisible => {
                 if !self.clients.has_clients() {
                     animated.should_start_animation_on_client_registration.set(true);
@@ -655,110 +541,137 @@ fn lent(cell: &EmbedderCell<DecodedImageData>) -> (&Vm, DataRef) {
     (vm, Gc::from_ref(cell))
 }
 
-fn into_raw(data: DataRef) -> NonNull<c_void> {
-    NonNull::new(data.as_ptr().cast()).expect("a cell is not null")
+pub(crate) fn data_from_ref(image_data: DecodedImageDataRef) -> DataRef {
+    // SAFETY: The reference is to live image data.
+    unsafe { Gc::from_non_null(image_data.cell().cast()) }
 }
 
-/// New image data of a raster image that shows `frame`, the first of the `frame_count` frames the decoder gave, in the
-/// heap of `document`, see libweb_rust's bitmap_image::create().
+/// https://html.spec.whatwg.org/multipage/rendering.html#restart-the-animation
+pub(crate) fn restart_the_animation(image_data: DecodedImageDataRef) {
+    let data = data_from_ref(image_data);
+    if let Content::AnimatedBitmap(animated) = &data.content {
+        animated.restart_animation(&data.clients);
+    }
+}
+
+/// The natural size of an SVG image.
+pub(crate) fn vector_image_natural_size(image_data: DecodedImageDataRef) -> FfiNaturalSize {
+    data_from_ref(image_data).vector().natural_size()
+}
+
+/// See ImageHooks::render_vector_image.
+pub(crate) fn render_vector_image(image_data: DecodedImageDataRef, &key: &FfiVectorImageKey) -> *const c_void {
+    data_from_ref(image_data).vector().render_at_scale(key)
+}
+
+fn ref_to(data: DataRef) -> DecodedImageDataRef {
+    // SAFETY: The image data is live, on the main thread, which runs the bindings.
+    unsafe { DecodedImageDataRef::from_cell(data.as_non_null().cast()) }
+}
+
+/// New image data in the heap of `document` for what the decoder made of the encoded data, or None if its frame cannot be mapped.
 ///
-/// # Safety
-///
-/// `document` must be a live document, the frame must be live, the encoded data must be a C++ ByteBuffer that nothing
-/// reads after the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn web_rust_decoded_image_data_create_bitmap(
-    document: NonNull<c_void>,
-    frame: NonNull<c_void>,
-    frame_count: usize,
-    natural_width: i32,
-    natural_height: i32,
-    can_decode_at_reduced_sizes: bool,
-    encoded_data: *mut c_void,
-    encoded_data_size: usize,
-) -> NonNull<c_void> {
-    // SAFETY: Guaranteed by the caller.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(document.as_ptr()) };
-    let clients = Rc::new(ImageClients::default());
-    // SAFETY: Guaranteed by the caller.
-    let (image, natural_size) = unsafe {
-        bitmap_image::create(
-            Rc::clone(&clients),
-            frame.as_ptr(),
-            frame_count,
-            natural_width,
-            natural_height,
-            can_decode_at_reduced_sizes,
-            encoded_data,
-            encoded_data_size,
-        )
+/// A still image without its frame is decoded by the compositor once a display list draws it, at the size its draws need, or
+/// at the smallest size that still covers the ideal size, once script asks for that. It is decoded in this process once its
+/// pixels are read.
+pub(crate) fn create_from_decoded_image(
+    vm: &Vm,
+    document: &CppDocument,
+    image: DecodedImage,
+    encoded_data: AnonymousBuffer,
+    ideal_size: Option<IntSize>,
+) -> Option<DecodedImageDataRef> {
+    let first_frame = match image.first_frame {
+        Some(frame) => Some(ImageFrameHandle::receive(frame)?),
+        None => None,
     };
+    let is_animated = image.frame_durations.len() > 1;
+    // NB: The document of an SVG image is rasterized right away, so its images are drawn with frames at full size, and an
+    //     animated one with its first frame.
+    let is_drawn_by_compositor = !document.is_decoded_svg();
+    if is_drawn_by_compositor && (is_animated || first_frame.is_none()) {
+        // NB: The compositor would ask for the channel once it draws an image that it has to decode, when this thread may be
+        //     busy.
+        // SAFETY: The document is live.
+        unsafe { web_html_connect_compositor_to_image_decoder(document.as_ptr()) };
+    }
+
+    let clients = Rc::new(ImageClients::default());
+    if is_drawn_by_compositor && is_animated {
+        let image = AnimatedImage::new(first_frame?, &image.frame_durations, image.loop_count, encoded_data);
+        return Some(create_animated_bitmap(vm, document, clients, Rc::new(image)));
+    }
+
+    let mut natural_size = image.natural_size;
+    let mut can_decode_at_reduced_sizes = image.can_decode_at_reduced_sizes;
+    let mut reduction_denominator = 1;
+    if let Some(frame) = &first_frame {
+        // NB: The decoder parses untrusted data, so its word that the frame is a reduction of a larger image is only taken for a
+        //     size the frame could have been reduced to.
+        let frame_size = IntSize {
+            width: frame.width(),
+            height: frame.height(),
+        };
+        let reduction = (is_drawn_by_compositor && can_decode_at_reduced_sizes)
+            .then(|| natural_size.reduction_denominator_giving(frame_size))
+            .flatten();
+        can_decode_at_reduced_sizes = reduction.is_some();
+        reduction_denominator = reduction.unwrap_or(1);
+        if reduction.is_none() {
+            natural_size = frame_size;
+        }
+    } else if can_decode_at_reduced_sizes {
+        reduction_denominator = natural_size.reduction_denominator_covering(ideal_size);
+    }
+
+    let natural_size = (natural_size.width, natural_size.height);
+    let image = bitmap_image::create(
+        clients.clone(),
+        first_frame,
+        natural_size,
+        can_decode_at_reduced_sizes,
+        reduction_denominator,
+        is_drawn_by_compositor,
+        encoded_data,
+    );
     let facts = facts(DecodedImageKind::Bitmap, natural_size, Rc::as_ptr(&image).cast());
-    into_raw(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
+    Some(ref_to(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
         facts,
         clients,
         content: Content::Bitmap(image),
-    }))
+    })))
 }
 
-/// New image data of an animated raster image in the heap of `document`, which the compositor host that
-/// `compositor_host`, a WeakPtr<CompositorHost> allocated with new for the image to take over, or null, names animates
-/// under the id of `first_frame`. `default_frame` is that frame under an id of its own. Both frames are allocated with new
-/// for the image to take over.
-///
-/// # Safety
-///
-/// `document` must be a live document, the frames must be ones C++ hands over, `compositor_host` one C++ hands over or
-/// null, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn web_rust_decoded_image_data_create_animated_bitmap(
-    document: NonNull<c_void>,
-    session_id: i64,
-    frame_count: u32,
-    loop_count: u32,
-    first_frame: NonNull<c_void>,
-    default_frame: NonNull<c_void>,
-    image_decoder_client_generation: u64,
-    compositor_host: *mut c_void,
-) -> NonNull<c_void> {
-    // SAFETY: Guaranteed by the caller.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(document.as_ptr()) };
-    // SAFETY: Guaranteed by the caller.
-    let (first_frame, default_frame) = unsafe {
-        (
-            ImageFrameHandle::adopt(first_frame.as_ptr()),
-            ImageFrameHandle::adopt(default_frame.as_ptr()),
-        )
-    };
+fn create_animated_bitmap(
+    vm: &Vm,
+    document: &CppDocument,
+    clients: Rc<ImageClients>,
+    image: Rc<AnimatedImage>,
+) -> DecodedImageDataRef {
     let facts = facts(
         DecodedImageKind::AnimatedBitmap,
-        (first_frame.width(), first_frame.height()),
-        first_frame.as_raw(),
+        (image.first_frame().width(), image.first_frame().height()),
+        Rc::as_ptr(&image).cast(),
     );
     let data = DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
         facts,
-        clients: Rc::new(ImageClients::default()),
+        clients,
         content: Content::AnimatedBitmap(Box::new(AnimatedBitmap {
-            session_id,
-            frame_count,
-            loop_count,
-            first_frame,
-            default_frame,
-            image_decoder_client_generation,
-            compositor_host: NonNull::new(compositor_host),
+            image,
             document_observer: OnceCell::new(),
             should_start_animation_on_client_registration: Cell::new(true),
         })),
     });
-    let cell = into_raw(data);
+    let image_data = ref_to(data);
     // SAFETY: The document and the cell are live, and LibWeb returns a live DocumentObserver.
-    let observer = unsafe { CppCell::from_raw(web_html_decoded_image_data_observe_document(document, cell).as_ptr()) };
+    let observer = unsafe {
+        let document = document.as_cell().non_null();
+        CppCell::from_raw(web_html_decoded_image_data_observe_document(document, image_data.cell()).as_ptr())
+    };
     if let Content::AnimatedBitmap(animated) = &data.content {
         let _ = animated.document_observer.set(observer);
     }
-    cell
+    image_data
 }
 
 /// New image data of the SVG image whose document has `root`, an SVG::SVGSVGElement, at its root.
@@ -767,12 +680,11 @@ pub unsafe extern "C" fn web_rust_decoded_image_data_create_animated_bitmap(
 ///
 /// `root` must be a live element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_decoded_image_data_create_vector(root: NonNull<c_void>) -> NonNull<c_void> {
+pub unsafe extern "C" fn web_rust_decoded_image_data_create_vector(root: NonNull<c_void>) -> DecodedImageDataRef {
     // SAFETY: Guaranteed by the caller.
     let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(root.as_ptr()) };
     let facts = facts(DecodedImageKind::Vector, (0, 0), root.as_ptr());
-    facts.vector_content_identity.set(next_vector_content_identity());
-    into_raw(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
+    ref_to(DECODED_IMAGE_DATA_CLASS.allocate(vm, |_| DecodedImageData {
         facts,
         clients: Rc::new(ImageClients::default()),
         content: Content::Vector(Box::new(Vector {
@@ -780,7 +692,6 @@ pub unsafe extern "C" fn web_rust_decoded_image_data_create_vector(root: NonNull
             root: unsafe { CppCell::from_raw(root.as_ptr()) },
             natural_size: Cell::new(None),
             rendered_frames: RefCell::new(Vec::new()),
-            force_dark_verdicts: RefCell::new(Vec::new()),
             color_scheme: Cell::new(0),
             is_recording_display_list: Cell::new(false),
             has_pending_client_notification: Cell::new(false),
@@ -788,48 +699,28 @@ pub unsafe extern "C" fn web_rust_decoded_image_data_create_vector(root: NonNull
     }))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_set_is_cors_cross_origin(
-    cell: &EmbedderCell<DecodedImageData>,
-    value: bool,
-) {
-    let (_, data) = lent(cell);
-    data.facts.is_cors_cross_origin.set(value);
-}
-
-/// Registers the element `client` as a client of `image_data` where there is image data, and remembers in `registered`,
-/// which holds the raw GC::WeakImpl of the image data the element registered with or 0, what it registered with.
+/// See ImageHooks::register_client.
 ///
 /// # Safety
 ///
-/// `client` must be a live element, which unregisters with web_rust_image_client_unregister() before it dies.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_image_client_register(
-    client: NonNull<c_void>,
-    registered: &Cell<usize>,
-    image_data: Option<&EmbedderCell<DecodedImageData>>,
-) {
-    let Some(cell) = image_data else {
-        return;
-    };
+/// `client` must unregister with unregister_element() before it dies.
+pub(crate) unsafe fn register_element(client: &NodeCell, registered: &Cell<usize>, image_data: DecodedImageDataRef) {
     // SAFETY: The cell is live, and the call is made on the main thread, which owns its heap.
-    let weak = unsafe { WeakImpl::for_cell(NonNull::from(cell).cast()) };
+    let weak = unsafe { WeakImpl::for_cell(image_data.cell()) };
     let previous = registered.replace(weak.into_raw().as_ptr() as usize);
     if let Some(previous) = NonNull::new(previous as *mut GCWeakImpl) {
         // SAFETY: The slot owned the reference to the GC::WeakImpl it held.
         drop(unsafe { WeakImpl::from_raw(previous) });
     }
-    register_client(cell, client);
+    register_client(&data_from_ref(image_data), NonNull::from(client).cast());
 }
 
-/// Unregisters the element `client` from the image data it registered with as `registered` remembers, if that is still
-/// alive, and forgets it. An element unregisters from its finalizer, when its image data may have been collected.
+/// See ImageHooks::unregister_client.
 ///
 /// # Safety
 ///
 /// `client` must be the element that registered as `registered` remembers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_image_client_unregister(client: NonNull<c_void>, registered: &Cell<usize>) {
+pub(crate) unsafe fn unregister_element(client: &NodeCell, registered: &Cell<usize>) {
     let Some(raw) = NonNull::new(registered.replace(0) as *mut GCWeakImpl) else {
         return;
     };
@@ -837,10 +728,8 @@ pub unsafe extern "C" fn web_rust_image_client_unregister(client: NonNull<c_void
     let weak = unsafe { WeakImpl::from_raw(raw) };
     if let Some(cell) = weak.cell() {
         // SAFETY: The weak reference names a live cell of decoded image data.
-        unregister_client(
-            unsafe { cell.cast::<EmbedderCell<DecodedImageData>>().as_ref() },
-            client,
-        );
+        let image_data = unsafe { cell.cast::<EmbedderCell<DecodedImageData>>().as_ref() };
+        unregister_client(image_data, NonNull::from(client).cast());
     }
 }
 
@@ -858,15 +747,6 @@ pub(crate) fn unregister_client(cell: &EmbedderCell<DecodedImageData>, client: N
     data.update_has_clients();
 }
 
-/// https://html.spec.whatwg.org/multipage/rendering.html#restart-the-animation
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_restart_animation(cell: &EmbedderCell<DecodedImageData>) {
-    let (_, data) = lent(cell);
-    if let Content::AnimatedBitmap(animated) = &data.content {
-        animated.restart_animation(&data.clients);
-    }
-}
-
 /// Tells an animated image how its document changed.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_decoded_image_data_document_state_changed(
@@ -877,17 +757,16 @@ pub extern "C" fn web_rust_decoded_image_data_document_state_changed(
     data.document_state_changed(change);
 }
 
-/// The Gfx::DecodedImageFrame of the image's default image, which the image keeps alive, or null for an image that has
-/// to be rendered, see DecodedImageData::default_frame().
+/// The first Gfx::DecodedImageFrame of an animated raster image, which the image keeps alive, or null for another image.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_animated_default_frame(
+pub extern "C" fn web_rust_decoded_image_data_animated_first_frame(
     cell: &EmbedderCell<DecodedImageData>,
+    premultiply_alpha: bool,
 ) -> *const c_void {
     let (_, data) = lent(cell);
     match &data.content {
-        // FIXME: This should account for if the file specifies a default frame other than the first frame e.g. the
-        //        "static image" in APNG or the "primary image item" in AVIF.
-        Content::AnimatedBitmap(animated) => animated.default_frame.as_raw(),
+        Content::AnimatedBitmap(animated) if !premultiply_alpha => animated.image.unpremultiplied_first_frame(),
+        Content::AnimatedBitmap(animated) => animated.image.first_frame().as_raw(),
         _ => core::ptr::null(),
     }
 }
@@ -902,37 +781,27 @@ pub extern "C" fn web_rust_decoded_image_data_animated_facts_for_testing(
     let Content::AnimatedBitmap(animated) = &data.content else {
         return false;
     };
+    let (frame_count, loop_count) = animated.image.frame_count_and_loop_count();
     *facts = AnimatedImageFactsForTesting {
-        compositor_host: animated.compositor_host.map_or(core::ptr::null_mut(), NonNull::as_ptr),
-        frame_id: animated.first_frame.id(),
-        session_id: animated.session_id,
-        frame_count: animated.frame_count,
-        loop_count: animated.loop_count,
+        image: animated.image.image_as_raw(),
+        frame_count,
+        loop_count,
         client_count: data.clients.len(),
     };
     true
 }
 
-/// Writes the natural size of an SVG image to `natural_size`.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_vector_natural_size(
-    cell: &EmbedderCell<DecodedImageData>,
-    natural_size: &mut VectorNaturalSize,
-) {
-    let (_, data) = lent(cell);
-    *natural_size = data.vector().natural_size();
-}
-
-/// The Gfx::DecodedImageFrame of an SVG image rendered at the size, which the image keeps alive until it is next asked
-/// for a frame, or null.
+/// The Gfx::DecodedImageFrame of an SVG image rendered at the size in the color scheme, which the image keeps alive
+/// until it is next asked for a frame, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_decoded_image_data_vector_frame(
     cell: &EmbedderCell<DecodedImageData>,
     width: i32,
     height: i32,
+    color_scheme: u8,
 ) -> *const c_void {
     let (_, data) = lent(cell);
-    data.vector().current_frame((width, height))
+    data.vector().current_frame((width, height), color_scheme)
 }
 
 /// Writes how to paint an SVG image into a destination rectangle of the size, which the visual context chain shows at the
@@ -961,8 +830,7 @@ pub extern "C" fn web_rust_decoded_image_data_vector_image_paint(
 }
 
 /// Has the document of an SVG image keep a rendering of it for the key, and answers the document's host, which keeps it,
-/// or null where the image has nothing to show. Where `classifies_for_force_dark` is set, also has the host know how
-/// force dark treats the rendering.
+/// or null where the image has nothing to show.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_decoded_image_data_render_at_scale(
     cell: &EmbedderCell<DecodedImageData>,
@@ -970,16 +838,14 @@ pub extern "C" fn web_rust_decoded_image_data_render_at_scale(
     css_height: i32,
     raster_scale: f32,
     color_scheme: u8,
-    classifies_for_force_dark: bool,
 ) -> *const c_void {
     let (_, data) = lent(cell);
-    let vector = data.vector();
-    let key = VectorImageKey::of(css_width, css_height, raster_scale, color_scheme);
-    let host = vector.render_at_scale(key);
-    if !host.is_null() && classifies_for_force_dark {
-        vector.classify_for_force_dark(key);
-    }
-    host
+    data.vector().render_at_scale(FfiVectorImageKey {
+        css_width: CssPixels::from_raw(css_width),
+        css_height: CssPixels::from_raw(css_height),
+        raster_scale,
+        color_scheme,
+    })
 }
 
 /// Tells an SVG image that its document asked for a frame, so that what it rendered is out of date.

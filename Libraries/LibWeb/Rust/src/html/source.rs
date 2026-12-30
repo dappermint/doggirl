@@ -8,18 +8,18 @@
 //! The source element, https://html.spec.whatwg.org/multipage/embedded-content.html#the-source-element
 //!
 //! The steps of a source element that concern its parent: the media element whose resource selection algorithm it
-//! feeds, and the picture element whose img elements it gives image sources and dimensions to. The img elements keep
-//! their state in C++, which the steps reach through hooks::source_step().
+//! feeds, and the picture element whose img elements it gives image sources and dimensions to.
 
+use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::dom::element::as_element;
-use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::SourceStep;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::units_equal_ascii;
+use crate::html::html_image_element::dimension_attribute_source;
+use crate::html::image::update_the_image_data_for_relevant_mutation;
+use crate::html::image_hooks::IMAGE_CONTINUATION_RESTART_ANIMATIONS;
 use crate::html::media;
 use crate::html::media::NETWORK_EMPTY;
 use crate::html::media::media_core;
@@ -34,27 +34,27 @@ fn invoke_resource_selection_of_parent(main_thread: &mut MainThread<'_>, parent:
     };
     let has_src = {
         let element = as_element(main_thread, media_element);
-        has_attribute(element, "src")
+        has_attribute(element, ak::fly_string_raw!("src"))
     };
     if !has_src && media_core(&media_element).network_state.get() == NETWORK_EMPTY {
         media::select_resource(main_thread, media_element);
     }
 }
 
-fn is_picture(node: NodeRef) -> bool {
+pub(super) fn is_picture(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLPictureElement)
 }
 
 /// For each child of `picture`, where it is a picture element: if child is an img element, then counts this as a
 /// relevant mutation for child.
-fn count_relevant_mutation_for_images_of(main_thread: &mut MainThread<'_>, picture: Option<NodeRef>, source: NodeRef) {
+fn count_relevant_mutation_for_images_of(main_thread: &mut MainThread<'_>, picture: Option<NodeRef>) {
     let Some(picture) = picture.filter(|node| is_picture(*node)) else {
         return;
     };
     let mut child = picture.first_child();
     while let Some(node) = child {
         if node.class_id().is_a(NodeClassId::HTMLImageElement) {
-            hooks::source_step(main_thread, node, SourceStep::CountRelevantMutationForImage, source);
+            update_the_image_data_for_relevant_mutation(main_thread, node, IMAGE_CONTINUATION_RESTART_ANIMATIONS);
         }
         child = node.next_sibling();
     }
@@ -82,7 +82,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     // AD-HOC: The spec counts this however the source joins its parent, even when it's its picture or an ancestor that
     //         is inserted. Only count it for a source inserted into its picture, which relevant-mutations.html expects.
     if parent.is_some_and(is_picture) && !inserted_node.replace_is_source_in_picture(true) {
-        count_relevant_mutation_for_images_of(main_thread, parent, inserted_node);
+        count_relevant_mutation_for_images_of(main_thread, parent);
     }
 }
 
@@ -104,11 +104,11 @@ pub(crate) fn moving_steps(
         return;
     }
     moved_node.replace_is_source_in_picture(moved_node.parent().is_some_and(is_picture));
-    count_relevant_mutation_for_images_of(main_thread, Some(old_ancestor), moved_node);
+    count_relevant_mutation_for_images_of(main_thread, Some(old_ancestor));
 
     // NB: The img element may also have moved into a (new) picture parent; the "picture's children changed" mutation
     //     covers that for the new ancestor too.
-    count_relevant_mutation_for_images_of(main_thread, moved_node.parent(), moved_node);
+    count_relevant_mutation_for_images_of(main_thread, moved_node.parent());
 }
 
 /// The source HTML element removing steps, given removedNode, isSubtreeRoot, and oldAncestor.
@@ -124,7 +124,7 @@ pub(crate) fn removing_steps(
     //    children: if child is an img element, then count this as a relevant mutation for child.
     if is_subtree_root == IsSubtreeRoot::Yes {
         removed_node.replace_is_source_in_picture(false);
-        count_relevant_mutation_for_images_of(main_thread, Some(old_ancestor), removed_node);
+        count_relevant_mutation_for_images_of(main_thread, Some(old_ancestor));
     }
 }
 
@@ -139,12 +139,16 @@ pub(crate) fn attribute_change_steps(
     _old_value: Option<BorrowedString>,
     _value_changed: bool,
 ) {
-    let local_name = name.local_name().units();
-    let is_dimension = units_equal_ascii(local_name, "width") || units_equal_ascii(local_name, "height");
+    let local_name = name.local_name().raw_identity();
+    let is_dimension = local_name == ak::fly_string_raw!("width") || local_name == ak::fly_string_raw!("height");
     if !is_dimension
-        && !["srcset", "sizes", "media", "type"]
-            .iter()
-            .any(|attribute| units_equal_ascii(local_name, attribute))
+        && !matches!(
+            local_name,
+            ak::fly_string_raw!("srcset")
+                | ak::fly_string_raw!("sizes")
+                | ak::fly_string_raw!("media")
+                | ak::fly_string_raw!("type")
+        )
     {
         return;
     }
@@ -161,15 +165,10 @@ pub(crate) fn attribute_change_steps(
     while let Some(node) = sibling {
         if node.class_id().is_a(NodeClassId::HTMLImageElement) {
             // NB: An image whose dimension attribute source this is maps its width and height.
-            if is_dimension {
-                hooks::source_step(
-                    main_thread,
-                    node,
-                    SourceStep::RepublishImageDimensionsFromSource,
-                    element,
-                );
+            if is_dimension && dimension_attribute_source(node) == element {
+                republish_presentational_hints(main_thread, node);
             }
-            hooks::source_step(main_thread, node, SourceStep::CountRelevantMutationForImage, element);
+            update_the_image_data_for_relevant_mutation(main_thread, node, IMAGE_CONTINUATION_RESTART_ANIMATIONS);
         }
         sibling = node.next_sibling();
     }

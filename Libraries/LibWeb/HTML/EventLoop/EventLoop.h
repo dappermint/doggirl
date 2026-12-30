@@ -28,6 +28,12 @@ enum class FfiFlightBlocker : uint8_t;
 
 }
 
+namespace Web::DOM {
+
+enum class StyleLeftNothingToLayOut : u8;
+
+}
+
 namespace Web::HTML {
 
 // Where the event loop follows the pointer at rest: between two tasks, or as a rendering update begins, which brings
@@ -70,6 +76,14 @@ struct MicrotaskCheckpointState {
     u64 microtasks_run { 0 };
     // The size of the microtask queue, https://html.spec.whatwg.org/multipage/webappapis.html#microtask-queue
     u64 microtask_queue_size { 0 };
+    // NB: A microtask that runs in the middle of a task sets the currently running task back to null after it, so the
+    //     task is only the currently running one while no microtask has run since it started.
+    u64 microtasks_run_when_task_started { 0 };
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
+    // NB: That of the task that runs, which the microtasks of its checkpoint carry as well.
+    u32 timer_nesting_level { 0 };
+    // Whether the event loop has a currently running task, https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
+    bool has_currently_running_task { false };
 };
 
 class ForbidScript;
@@ -160,8 +174,6 @@ public:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
     Optional<TaskID> currently_running_task_id();
-    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
-    u32 timer_nesting_level_of_currently_running_task() const;
 
     u64 task_generation() const { return m_task_generation; }
 
@@ -198,6 +210,9 @@ public:
     void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
 
     [[nodiscard]] Vector<GC::Root<DOM::Document>> documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const;
+    // Lets go of what the hidden documents were laid out and painted with, see Document::release_rendering_while_hidden().
+    void release_rendering_of_hidden_documents();
+
     void add_stats(JsonObject&) const;
 
     Vector<GC::Root<HTML::Window>> same_loop_windows() const;
@@ -245,18 +260,36 @@ public:
     // Whether the layout of the rendering update in flight runs, or ran, beside the event loop.
     bool lays_out_rendering_update_in_flight() const;
     // Runs the steps of the rendering update whose style update flies, which take the transaction in.
-    void finish_rendering_update_in_flight();
-    // The serial number of the first rendering update that may gather a resize observation of `document` made now. A
-    // task beside a rendering update whose style and layout of the document have yet to run comes after the whole of it.
-    u64 first_rendering_update_to_gather_resize_observations_of(DOM::Document const&) const;
+    enum class LeavesWorkToNextUpdate : u8 {
+        No,
+        Yes,
+    };
+    LeavesWorkToNextUpdate finish_rendering_update_in_flight();
+    // Observes the intersections of `document` in the layout that flew in the rendering update in flight, before that
+    // layout takes in what script wrote beside it. What waits for the layout calls this first, where the document can be
+    // laid out. Where it does not, the update observes the layout with what the script wrote.
+    void observe_intersections_in_layout_in_flight_of(DOM::Document&);
+    // The serial number of the first rendering update that may observe the size or the intersection of a target that an
+    // observer of `document` starts to observe now. A task beside a rendering update whose style and layout of the
+    // document have yet to run comes after the whole of it.
+    u64 first_rendering_update_to_observe_targets_of(DOM::Document const&) const;
+    u64 first_rendering_update_to_observe_intersections_of(DOM::Document const&) const;
+    // Has the rendering update in flight observe intersections before `node`, which holds a target or a root of an
+    // observation, leaves the tree.
+    void prepare_to_disconnect(DOM::Node&);
+    void did_drain_style_update_beside_rendering_update(DOM::Document&);
     // Whether the rendering task lets the tasks behind it go first, for a document to finish loading.
     bool rendering_task_yields_to_document_loading() const;
+    // Whether the rendering task lets the tasks behind it go first, until the layout in flight has landed: the update it
+    // flies for observes intersections in it before any script of the next update runs.
+    bool rendering_task_yields_to_intersection_observations() const;
     // A rendering task that would find a rendering update not yet finished keeps its place in the queue until the update
     // has finished, rather than wait for it. One that finds a frame still in flight runs beside it.
     bool holds_rendering_opportunity() const;
+    bool rendering_task_yields_to_first_style_update() const;
     // Whether the tasks of `document` wait for the rendering update in flight: its steps after its style and layout
     // deliver to the document's script what comes before any of its tasks. A task of no document waits whenever the
-    // tasks of any document do, and an update with intersection observations to update holds every task.
+    // tasks of any document do, and an update that holds them for its intersection observations holds every task.
     bool holds_tasks_of(DOM::Document const*) const;
     // Whether the rendering update in flight holds back the tasks of `document`, as it does where no test holds it.
     bool rendering_update_in_flight_holds_tasks_of_for_testing(DOM::Document const&) const;
@@ -292,17 +325,22 @@ private:
     void finish_rendering_update(double update_start_time);
     void resume_rendering_update_in_flight();
     void finish_ended_rendering_update_in_flight();
-    bool finish_ended_rendering_update_as_its_layout_flew();
+    bool finish_ended_rendering_update_as_its_layout_flew(DOM::StyleLeftNothingToLayOut);
+    void run_reactions_that_waited_for_rendering_update();
+    void process_input_events_that_waited_for_rendering_update();
     void note_script_ran_beside_rendering_update_in_flight();
+    void take_in_style_written_beside_rendering_update(RenderingUpdateInFlight&);
+    bool end_rendering_update_after_first_style_update();
+    bool finish_rendering_update_before_writes_beside_it(DOM::StyleLeftNothingToLayOut);
     // Goes on with the rendering update in flight where it has landed, and presents the recordings that have landed.
     void take_finished_frames_in();
     void update_hovers_that_may_be_stale(HoverUpdatePoint);
     bool queue_hover_that_may_be_stale(LocalNavigable&);
     bool let_layout_of_rendering_update_fly();
+    void note_layout_of_rendering_update_flew(RenderingUpdateInFlight&);
     void note_clock_lanes(ClockAnimations);
 
     Type m_type { Type::Window };
-    u32 m_timer_nesting_level_for_microtasks { 0 };
 
     Vector<GC::Ref<GC::Function<void()>>> m_reached_step_1_tasks;
 
@@ -310,9 +348,6 @@ private:
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
     GC::Ptr<Task> m_currently_running_task { nullptr };
-    // NB: A microtask that runs in the middle of a task sets the currently running task back to null after it, so the
-    //     task is only the currently running one while no microtask has run since it started.
-    u64 m_microtasks_run_when_task_started { 0 };
     // NB: The id of the microtask that runs, which it gets when first asked.
     u64 m_microtask_with_id { 0 };
     TaskID m_microtask_id {};
@@ -351,6 +386,8 @@ private:
     bool m_running_synchronous_rendering_update { false };
     bool m_rendering_task_queued { false };
     bool m_input_events_task_queued { false };
+    // Whether that task came while a rendering update was in flight, and runs again once the update is over.
+    bool m_input_events_wait_for_rendering_update_in_flight { false };
     bool m_rendering_update_requested { false };
     MonotonicTime m_rendering_task_queued_time { MonotonicTime::now_coarse() };
 

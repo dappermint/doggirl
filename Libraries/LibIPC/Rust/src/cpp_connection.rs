@@ -15,9 +15,10 @@ use core::ffi::c_void;
 use core::marker::PhantomData;
 
 use crate::attachment::Attachment;
+use crate::reply::{CancellationCallback, ReplyTo};
 use crate::wire::{
-    Decode, DecodeError, Decoder, DispatchError, EncodeError, EncodedMessage, EndpointMessage, Misbehavior,
-    SyncMessage, decode_message_header,
+    Decode, DecodeError, Decoder, DispatchError, Encode, EncodeError, EncodedMessage, Encoder, EndpointMessage,
+    MessageHeader, Misbehavior, SyncMessage, decode_message_header,
 };
 
 /// A Mach port name and its disposition on Apple, a handle or socket and its kind on Windows, and a descriptor elsewhere:
@@ -121,6 +122,15 @@ impl RawAttachment {
     }
 }
 
+/// The bytes and the attachments of a value for C++ to decode, which takes the attachments over.
+pub fn encode_for_cpp(value: impl Encode) -> Result<(Vec<u8>, Vec<RawAttachment>), EncodeError> {
+    let mut encoder = Encoder::new();
+    encoder.encode_owned(value)?;
+    let (bytes, attachments) = encoder.finish();
+    let attachments = attachments.into_iter().map(RawAttachment::from_attachment);
+    Ok((bytes, attachments.collect()))
+}
+
 /// A message that a C++ connection received and hands over undecoded, with where what Rust makes of it goes:
 /// `IPC::FfiRawMessage`.
 #[repr(C)]
@@ -130,31 +140,7 @@ pub struct RawMessage<'a> {
     outcome: *mut c_void,
     respond: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>),
     did_misbehave: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
-}
-
-/// One reference to the immutable storage an `IPC::RawMessage` received.
-#[repr(C)]
-pub struct FfiReceivedMessageBytes {
-    bytes: ak::Span<'static, u8>,
-    owner: *mut c_void,
-    destroy: unsafe extern "C" fn(*mut c_void),
-}
-
-// SAFETY: C++ lends bytes for the lifetime of the owner. Its storage is immutable and atomically reference counted,
-// and the destruction callback may release the owner from any thread.
-unsafe impl Send for FfiReceivedMessageBytes {}
-
-impl FfiReceivedMessageBytes {
-    pub fn bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-}
-
-impl Drop for FfiReceivedMessageBytes {
-    fn drop(&mut self) {
-        // SAFETY: IPC::RawMessage::release_payload gave us this owner and the callback that releases it.
-        unsafe { (self.destroy)(self.owner) };
-    }
+    make_reply_poster: Option<unsafe extern "C" fn(*mut c_void) -> FfiThreadSafeMessagePoster>,
 }
 
 impl RawMessage<'_> {
@@ -166,7 +152,7 @@ impl RawMessage<'_> {
     /// The message must be one `IPC::RawMessage::hand_to_rust()` made, which is handed to a stub once.
     pub unsafe fn hand_to(
         self,
-        dispatch: impl FnOnce(&[u8], Vec<Attachment>) -> Result<Option<EncodedMessage>, DispatchError>,
+        dispatch: impl FnOnce(&[u8], Vec<Attachment>, ReplyTo) -> Result<Option<EncodedMessage>, DispatchError>,
     ) {
         // SAFETY: The C++ message hands over what each of its raw attachments names.
         let attachments = unsafe { RawAttachment::take_all(self.attachments.as_slice()) };
@@ -174,7 +160,17 @@ impl RawMessage<'_> {
             // SAFETY: The C++ message copies the text.
             unsafe { (self.did_misbehave)(self.outcome, ak::Span::new(what_the_peer_did.as_bytes())) };
         };
-        match dispatch(self.bytes_including_header.as_slice(), attachments) {
+        let bytes = self.bytes_including_header.as_slice();
+        let header = MessageHeader::read(bytes);
+        let reply_to = || match (self.make_reply_poster, &header) {
+            (Some(make_reply_poster), Some(header)) => {
+                // SAFETY: The C++ message hands over one reference to a poster of its connection.
+                let poster = unsafe { ThreadSafeMessagePoster::adopt(make_reply_poster(self.outcome)) };
+                ReplyTo::cpp(poster, header.request_id)
+            }
+            _ => ReplyTo::nobody(),
+        };
+        match dispatch(bytes, attachments, reply_to()) {
             Ok(None) => {}
             Ok(Some((bytes, attachments))) => {
                 let raw_attachments: Vec<RawAttachment> =
@@ -184,7 +180,12 @@ impl RawMessage<'_> {
             }
             Err(DispatchError::Decode(error)) => did_misbehave(&format!("Message does not decode: {error:?}")),
             Err(DispatchError::Misbehavior(Misbehavior(what_the_peer_did))) => did_misbehave(what_the_peer_did),
-            Err(DispatchError::EncodeResponse(error)) => panic!("The response to a message does not encode: {error:?}"),
+            Err(DispatchError::EncodeResponse(error)) => {
+                ak::warnln!("IPC: A response does not encode: {error:?}");
+                if let Some(header) = &header {
+                    reply_to().abandon(header.endpoint_magic);
+                }
+            }
         }
     }
 }
@@ -210,6 +211,14 @@ impl EncodedValue<'_> {
 pub struct FfiThreadSafeMessagePoster {
     poster_with_one_reference: *mut c_void,
     try_post: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>) -> bool,
+    set_cancellation_callback: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void),
+        unsafe extern "C" fn(*mut c_void),
+    ),
+    forget_cancellation_callback: unsafe extern "C" fn(*mut c_void, u64),
     r#ref: unsafe extern "C" fn(*mut c_void),
     unref: unsafe extern "C" fn(*mut c_void),
 }
@@ -237,9 +246,8 @@ const _: () = {
     assert!(size_of::<RawAttachment>() == 8);
     #[cfg(windows)]
     assert!(size_of::<RawAttachment>() == 16);
-    assert!(size_of::<RawMessage<'_>>() == 7 * size_of::<usize>());
-    assert!(size_of::<FfiReceivedMessageBytes>() == 4 * size_of::<usize>());
-    assert!(size_of::<FfiThreadSafeMessagePoster>() == 4 * size_of::<usize>());
+    assert!(size_of::<RawMessage<'_>>() == size_of::<[usize; 8]>());
+    assert!(size_of::<FfiThreadSafeMessagePoster>() == 6 * size_of::<usize>());
     assert!(size_of::<FfiConnection>() == 4 * size_of::<usize>());
 };
 
@@ -271,7 +279,7 @@ impl CppConnection {
             // SAFETY: send_sync() passes its sink of the response type, and C++ hands the response over once.
             unsafe {
                 let response_sink = &mut *response_sink.cast::<Option<R>>();
-                response.hand_to(|bytes, attachments| {
+                response.hand_to(|bytes, attachments, _| {
                     let mut decoder = Decoder::new(bytes, attachments);
                     let (magic, id) = decode_message_header(&mut decoder)?;
                     if magic != R::ENDPOINT_MAGIC || id != R::MESSAGE_ID {
@@ -344,11 +352,6 @@ impl ThreadSafeMessagePoster {
         Ok(self.try_post_encoded(&bytes, attachments))
     }
 
-    /// The `IPC::ThreadSafeMessagePoster` this holds a reference to, for C++ to post what it encodes through it.
-    pub fn as_cpp_poster(&self) -> *mut c_void {
-        self.0.poster_with_one_reference
-    }
-
     pub fn try_post_encoded(&self, bytes: &[u8], attachments: Vec<Attachment>) -> bool {
         let raw_attachments: Vec<RawAttachment> = attachments.into_iter().map(RawAttachment::from_attachment).collect();
         // SAFETY: This holds a reference to the poster, which copies the bytes and takes every attachment over.
@@ -359,6 +362,34 @@ impl ThreadSafeMessagePoster {
                 ak::Span::new(&raw_attachments),
             )
         }
+    }
+
+    pub(crate) fn set_cancellation_callback(&self, request_id: u64, callback: CancellationCallback) {
+        unsafe extern "C" fn run(context: *mut c_void) {
+            // SAFETY: The context is the callback below, which C++ runs once, before it destroys it.
+            let callback = unsafe { &mut *context.cast::<Option<CancellationCallback>>() };
+            callback.take().expect("a request is cancelled once")();
+        }
+        unsafe extern "C" fn destroy(context: *mut c_void) {
+            // SAFETY: C++ gives up the callback below.
+            drop(unsafe { Box::from_raw(context.cast::<Option<CancellationCallback>>()) });
+        }
+        let context = Box::into_raw(Box::new(Some(callback)));
+        // SAFETY: This holds a reference to the poster, which takes the callback over.
+        unsafe {
+            (self.0.set_cancellation_callback)(
+                self.0.poster_with_one_reference,
+                request_id,
+                context.cast(),
+                run,
+                destroy,
+            );
+        }
+    }
+
+    pub(crate) fn forget_cancellation_callback(&self, request_id: u64) {
+        // SAFETY: This holds a reference to the poster.
+        unsafe { (self.0.forget_cancellation_callback)(self.0.poster_with_one_reference, request_id) };
     }
 }
 

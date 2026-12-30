@@ -9,20 +9,18 @@
 //! ErrorEvent, https://html.spec.whatwg.org/multipage/webappapis.html#errorevent
 
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
-use core::cell::Cell;
 
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
-use crate::bindings::interface::{Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::{LentUtf16FlyString, LentUtf16String};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 /// The dictionary ErrorEventInit of HTML/ErrorEvent.idl.
 pub(crate) struct ErrorEventInit {
@@ -36,48 +34,34 @@ pub(crate) struct ErrorEventInit {
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#errorevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ErrorEvent {
-    event: CppEvent,
+    event: Event,
     message: Utf16String,
     filename: UsvString,
     lineno: u32,
     colno: u32,
     error: StoredValue,
     /// The realm of the wrapper world whose listeners alone the event is dispatched to, if it is for one world.
-    world_realm: Cell<Option<Gc<Realm>>>,
+    world_realm: RecordedCell<Option<Gc<Realm>>>,
 }
 
-impl Wrappable for ErrorEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(ErrorEvent, Event, event);
+
+impl Wrappable for ErrorEvent {}
 
 impl ErrorEvent {
-    pub(crate) fn create(
-        vm: &Vm,
-        time_stamp: f64,
-        event_name: &Utf16String,
-        event_init: ErrorEventInit,
-    ) -> Ref<ErrorEvent> {
-        let event = CppEvent::create_for_owner_at(
-            time_stamp,
-            event_name,
-            event_init.parent.bubbles,
-            event_init.parent.cancelable,
-            event_init.parent.composed,
-        );
-        let object = allocate(vm, |_| ErrorEvent {
+    pub(crate) fn create(vm: &Vm, event_name: &Utf16String, event_init: ErrorEventInit) -> Ref<ErrorEvent> {
+        let event = Event::new::<ErrorEvent>(event_name, &event_init.parent);
+        allocate(vm, |_| ErrorEvent {
             event,
             message: event_init.message,
             filename: event_init.filename,
             lineno: event_init.lineno,
             colno: event_init.colno,
             error: event_init.error.unwrap_or(StoredValue::UNDEFINED),
-            world_realm: Cell::new(None),
-        });
-        object.event.set_owner(object);
-        object
+            world_realm: RecordedCell::new(None),
+        })
     }
 
     pub(crate) fn construct(
@@ -85,23 +69,14 @@ impl ErrorEvent {
         r#type: Utf16String,
         event_init_dict: ErrorEventInit,
     ) -> WebIdlResult<Ref<ErrorEvent>> {
-        Ok(Self::create(
-            cx.vm(),
-            current_high_resolution_time(cx.realm()),
-            &r#type,
-            event_init_dict,
-        ))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict))
     }
 
     /// Makes the event, which reports an exception of script of the wrapper world of the realm, one that is dispatched
     /// only to the listeners of that world.
     pub(crate) fn set_for_world_of(&self, realm: Gc<Realm>) {
         self.world_realm.set(Some(realm));
-        self.event.set_for_one_world();
+        self.event.core().set_for_one_world();
     }
 
     /// The realm of the wrapper world whose listeners alone the event is dispatched to, if it is for one world.
@@ -146,10 +121,8 @@ impl ErrorEvent {
     }
 }
 
-/// The Event of a new trusted ErrorEvent in the realm, with the message, for the implementation to fire.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_error_event_create(
-    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     message: LentUtf16String<'_>,
 ) -> *mut c_void {
@@ -163,6 +136,6 @@ pub extern "C" fn web_rust_error_event_create(
         error: None,
     };
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = ErrorEvent::create(vm, time_stamp, &r#type, event_init);
-    event.event().as_ptr()
+    let event = ErrorEvent::create(vm, &r#type, event_init);
+    cell_into_abi(event)
 }

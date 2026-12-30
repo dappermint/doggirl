@@ -7,20 +7,29 @@
 #include "HeadlessTest.h"
 #include "PageServer.h"
 #include <AK/AnyOf.h>
+#include <AK/HashMap.h>
 #include <AK/LexicalPath.h>
 #include <AK/StringBuilder.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
+#include <LibCore/Promise.h>
+#include <LibCore/System.h>
 #include <LibCore/Timer.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebCommon/WebView/ConsoleOutput.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BlobURLStore.h>
 #include <LibWebView/CanonicalNavigation.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
@@ -60,6 +69,8 @@ public:
     NonnullOwnPtr<WebView::HeadlessWebView> create_view() const { return WebView::HeadlessWebView::create(m_theme, { 800, 600 }); }
 
     TestApplication& application() { return *m_application; }
+
+    ByteString const& directory() const { return m_environment.directory(); }
 
 private:
     Test::HeadlessTestEnvironment m_environment;
@@ -140,7 +151,7 @@ void press_to_start_external_navigation(Test::PageServer& server, WebView::Headl
 {
     load_page(view, server.url("127.0.0.1"sv, "/page"sv));
     IGNORE_USE_IN_ESCAPING_LAMBDA bool alerted = false;
-    view.on_request_alert = [&](auto const&) { alerted = true; };
+    view.on_request_alert = [&](auto const&, auto const&) { alerted = true; };
     mouse_down(view, { 400, 300 });
     spin_until("the page's alert"sv, [&] { return alerted; });
     view.on_request_alert = nullptr;
@@ -218,6 +229,33 @@ TEST_CASE(a_stop_for_a_navigation_that_another_replaced_leaves_the_other)
     EXPECT(!uncommitted_navigation_id(*view).has_value());
     EXPECT(!view->is_loading());
     EXPECT_EQ(view->url(), page_url);
+}
+
+TEST_CASE(a_reload_does_not_run_a_stopped_javascript_url_of_another_origin)
+{
+    TestFixture fixture { "TestStoppedJavaScriptURL"sv };
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = "<title>Page</title>"sv }; } };
+    auto view = fixture.create_view();
+    auto url = server.url("127.0.0.1"sv, "/"sv);
+    load_page(*view, url);
+
+    auto navigation = view->traversable().prepare_navigation(URL::Parser::basic_parse("javascript:document.title = 'Ran'"sv).release_value());
+    navigation.initiator_origin_snapshot = server.url("localhost"sv, "/"sv).origin();
+    navigation.user_involvement = Web::HTML::UserNavigationInvolvement::None;
+    view->traversable().begin_navigation(move(navigation), WebView::WebContentPage::UserAgent {});
+    EXPECT(view->traversable().has_uncommitted_navigation());
+    view->stop_loading();
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool ran = false;
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool reloaded = false;
+    view->on_title_change = [&](auto const& title) { ran |= title == "Ran"sv; };
+    view->on_load_finish = [&](auto const&) { reloaded = true; };
+    view->reload();
+    spin_until("the reload"sv, [&] { return ran || (reloaded && !view->is_loading()); });
+    view->on_title_change = nullptr;
+    view->on_load_finish = nullptr;
+    EXPECT(!ran);
+    EXPECT_EQ(view->url(), url);
 }
 
 TEST_CASE(a_stop_while_the_response_is_awaited_ends_the_navigation)
@@ -347,6 +385,38 @@ TEST_CASE(a_browser_navigation_during_a_cross_site_handoff_preserves_the_interme
     view->on_load_finish = nullptr;
 }
 
+TEST_CASE(a_browser_navigation_survives_an_earlier_commit_in_the_same_page)
+{
+    TestFixture fixture { "TestNavigationDuringCommit"sv };
+    Test::PageServer server { [](StringView path) {
+        return Test::PageResponse { .body = "<!DOCTYPE html>"sv, .hold = path == "/held"sv };
+    } };
+    auto destination = server.url("127.0.0.1"sv, "/held"sv);
+    for (auto const& intermediate : { URL::about_blank(), server.url("127.0.0.1"sv, "/intermediate"sv) }) {
+        auto view = fixture.create_view();
+        auto& traversable = view->traversable();
+        RefPtr<Core::Promise<Empty>> resume_history;
+        traversable.append_history_queue_steps([&](auto done) { resume_history = move(done); });
+        spin_until("the history queue pausing"sv, [&] { return !!resume_history; });
+
+        IGNORE_USE_IN_ESCAPING_LAMBDA Vector<URL::URL> commits;
+        view->on_top_level_navigation_commit = [&] { commits.append(traversable.active_document().creation_url()); };
+        view->load_from_browser_ui(intermediate);
+        spin_until("the first navigation being finalized"sv, [&] { return traversable.navigation_being_finalized(); });
+        view->load_from_browser_ui(destination);
+        spin_until("the second request"sv, [&] { return !server.held_requests_were_cancelled(); });
+
+        resume_history->resolve({});
+        spin_until("the first commit"sv, [&] { return !commits.is_empty(); });
+        server.send_held_responses();
+        spin_until("both navigations ending"sv, [&] {
+            return !traversable.ongoing_navigation_id().has_value() && !traversable.navigation_being_finalized();
+        });
+        view->on_top_level_navigation_commit = nullptr;
+        EXPECT_EQ(commits, (Vector { intermediate, destination }));
+    }
+}
+
 TEST_CASE(a_browser_navigation_before_a_cross_site_handoff_continues_after_it)
 {
     TestFixture fixture { "TestBrowserNavigationBeforeHandoff"sv };
@@ -373,6 +443,46 @@ TEST_CASE(a_browser_navigation_before_a_cross_site_handoff_continues_after_it)
 
     EXPECT_EQ(activated_urls, (Vector { b, a }));
     EXPECT_EQ(view->traversable().session_history().current_step(), step_of_a + 1);
+}
+
+TEST_CASE(a_navigation_waiting_for_a_handoff_keeps_its_revoked_blob)
+{
+    TestFixture fixture { "TestBlobNavigationDuringHandoff"sv };
+    Test::PageServer server { [](StringView path) {
+        if (path == "/a"sv)
+            return Test::PageResponse { .body = R"(<script>onpagehide = () => console.log("leaving A");</script>)"sv };
+        return Test::PageResponse { .body = "<title>B</title>"sv };
+    } };
+    auto view = fixture.create_view();
+    load_page(*view, server.url("127.0.0.1"sv, "/a"sv));
+
+    auto& store = *view->session().blob_url_store;
+    auto body = "<title>Blob</title>"sv;
+    auto data = MUST(Core::AnonymousBuffer::create_with_size(body.length()));
+    body.bytes().copy_to(Bytes { data.data<u8>(), data.size() });
+    auto origin = URL::Parser::basic_parse("http://a.test/"sv)->origin();
+    auto [url_in_store, token] = store.add_an_entry({ .object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = 0, .type = "text/html"_string, .data = move(data) }, .origin = origin, .environment_policy_container = {} }, origin, WeakPtr<WebView::WebContentClient> {});
+    auto url = URL::Parser::basic_parse(url_in_store.to_utf8()).release_value();
+    url.set_blob_url_entry(URL::BlobURLEntry { .object = URL::BlobURLEntry::Blob { .token = token, .object = nullptr }, .environment = { .origin = origin } });
+
+    // The caller's handle is the last one on the entry, and is dropped once the navigation is waiting.
+    auto handle = WebView::BlobURLHandle::for_url(&store, url);
+    store.remove_entries_added_by({ url_in_store }, WeakPtr<WebView::WebContentClient> {});
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool started = false;
+    view->on_console_message = [&](WebView::ConsoleOutput output) {
+        auto const* log = output.output.get_pointer<WebView::ConsoleLog>();
+        if (started || !log || log->arguments.size() != 1 || !log->arguments[0].is_string() || log->arguments[0].as_string() != "leaving A"sv)
+            return;
+        EXPECT(view->traversable().is_being_handed_over());
+        started = true;
+        view->load(view->traversable().prepare_navigation(url), WebView::WebContentPage::UserAgent {});
+        handle = {};
+    };
+    view->start_sending_console_output(true, false);
+    view->load_from_browser_ui(server.url("localhost"sv, "/b"sv));
+    spin_until("the blob loading"sv, [&] { return view->title() == "Blob"sv; });
+    view->on_console_message = nullptr;
 }
 
 TEST_CASE(a_stop_during_a_cross_site_handoff_cancels_a_waiting_browser_navigation)
@@ -453,4 +563,412 @@ TEST_CASE(a_stop_during_a_cross_site_handoff_cancels_a_browser_navigation_starte
 
     EXPECT_EQ(view->traversable().active_document().creation_url(), b);
     EXPECT_EQ(requests_for_c, 0u);
+}
+
+TEST_CASE(a_browser_navigation_reports_its_final_url_before_committing)
+{
+    TestFixture fixture { "TestBrowserSearch"sv };
+    Test::PageServer server { [](StringView path) {
+        if (path == "/redirect"sv)
+            return Test::PageResponse { .status = "302 Found"sv, .headers = "Location: /results\r\n"sv };
+        return Test::PageResponse { .body = "<title>Results</title>"sv };
+    } };
+    auto results = server.url("127.0.0.1"sv, "/results"sv);
+    auto redirect = server.url("127.0.0.1"sv, "/redirect"sv);
+    for (auto const& initial_url : { results, redirect }) {
+        IGNORE_USE_IN_ESCAPING_LAMBDA Optional<Utf16String> loading;
+        IGNORE_USE_IN_ESCAPING_LAMBDA Vector<URL::URL> displayed_urls;
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool committed = false;
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool finished = false;
+        auto view = fixture.create_view();
+        view->on_load_start = [&] { loading = view->traversable().tracked_load_navigation_id(); };
+        view->on_url_change = [&](auto const& url) {
+            EXPECT(!committed);
+            displayed_urls.append(url);
+        };
+        view->on_top_level_navigation_commit = [&] {
+            EXPECT(loading.has_value());
+            EXPECT_EQ(view->traversable().active_document_load().navigation_id, loading);
+            committed = true;
+        };
+        view->on_load_finish = [&](auto const&) { finished = true; };
+        view->load_from_browser_ui(initial_url);
+        spin_until("the browser navigation finishing"sv, [&] { return finished; });
+        EXPECT(committed);
+        if (initial_url == redirect)
+            EXPECT_EQ(displayed_urls, (Vector { redirect, results }));
+        else
+            EXPECT_EQ(displayed_urls, (Vector { results }));
+    }
+}
+
+TEST_CASE(only_a_pending_navigation_that_the_user_started_changes_the_displayed_url)
+{
+    TestFixture fixture { "TestDisplayedURL"sv };
+    IGNORE_USE_IN_ESCAPING_LAMBDA unsigned pending_requests = 0;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/pending"sv) {
+            ++pending_requests;
+            return Test::PageResponse { .hold = true };
+        }
+        return Test::PageResponse { .body = "<!DOCTYPE html><a style='position:fixed;inset:0' href='/pending'>link</a>"sv };
+    } };
+    auto page = server.url("127.0.0.1"sv, "/page"sv);
+    auto pending = server.url("127.0.0.1"sv, "/pending"sv);
+    auto view = fixture.create_view();
+    load_page(*view, page);
+
+    for (auto modifiers : { Web::UIEvents::Mod_None, static_cast<Web::UIEvents::KeyModifier>(Web::UIEvents::Mod_PlatformCtrl | Web::UIEvents::Mod_Alt) }) {
+        auto requests_before_click = pending_requests;
+        for (auto type : { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp }) {
+            view->enqueue_input_event(Web::MouseEvent {
+                .type = type,
+                .position = { 100, 100 },
+                .screen_position = { 100, 100 },
+                .button = Web::UIEvents::MouseButton::Primary,
+                .buttons = type == Web::MouseEvent::Type::MouseDown ? Web::UIEvents::MouseButton::Primary : Web::UIEvents::MouseButton::None,
+                .modifiers = modifiers,
+                .click_count = 1,
+                .browser_data = nullptr,
+            });
+        }
+        spin_until("the request for the link"sv, [&] { return pending_requests > requests_before_click; });
+        EXPECT_EQ(view->displayed_url(), page);
+    }
+
+    auto requests_before_load = pending_requests;
+    view->load_for_extension(pending);
+    spin_until("the request of an extension"sv, [&] { return pending_requests > requests_before_load; });
+    EXPECT_EQ(view->displayed_url(), page);
+
+    requests_before_load = pending_requests;
+    view->load_from_browser_ui(pending);
+    spin_until("the request of the browser's UI"sv, [&] { return pending_requests > requests_before_load; });
+    EXPECT_EQ(view->displayed_url(), pending);
+
+    auto new_tab = fixture.create_view();
+    new_tab->load(new_tab->traversable().prepare_navigation(pending), WebView::WebContentPage::UserAgent {});
+    EXPECT_EQ(new_tab->displayed_url(), pending);
+}
+
+TEST_CASE(a_page_that_holds_up_a_load_gets_its_url_displayed_again)
+{
+    TestFixture fixture { "TestDisplayedURLOfHeldUpLoad"sv };
+    ByteString page_body;
+    IGNORE_USE_IN_ESCAPING_LAMBDA unsigned pending_requests = 0;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/pending"sv) {
+            ++pending_requests;
+            return Test::PageResponse { .hold = true };
+        }
+        if (path == "/frame"sv)
+            return Test::PageResponse { .body = "<!DOCTYPE html><script>onmessage = () => { while (true); };</script>"sv };
+        return Test::PageResponse { .body = path == "/page"sv ? page_body.view() : "<!DOCTYPE html>"sv };
+    } };
+    auto page = server.url("localhost"sv, "/page"sv);
+    auto pending = server.url("127.0.0.1"sv, "/pending"sv);
+    auto frame = server.url("127.0.0.1"sv, "/frame"sv);
+
+    struct {
+        StringView script;
+        StringView next_host { "127.0.0.1"sv };
+        bool page_leaves_first { false };
+    } const pages[] = {
+        { "onbeforeunload = hang"sv },
+        { "onbeforeunload = () => { setTimeout(waitForServer); }"sv },
+        { "onpagehide = hang"sv },
+        { "onpagehide = hang"sv, "localhost"sv },
+        { "hangFrame()"sv, "localhost"sv },
+        { "onpagehide = hang"sv, "127.0.0.1"sv, true },
+    };
+    auto web_content_pids = [] {
+        Vector<pid_t> pids;
+        WebView::WebContentClient::for_each_client([&](auto& client) {
+            pids.append(client.pid());
+            return IterationDecision::Continue;
+        });
+        return pids;
+    };
+    auto close = [&](OwnPtr<WebView::HeadlessWebView> view) {
+        auto pids = web_content_pids();
+        view = nullptr;
+        for (auto pid : pids)
+            (void)Core::System::kill(pid, SIGKILL);
+    };
+    auto spin_for_three_seconds = [] {
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(3), [] { });
+        timer->start();
+        spin_until("three seconds"sv, [&] { return !timer->is_active(); });
+    };
+    for (auto const& [script, next_host, page_leaves_first] : pages) {
+        page_body = ByteString::formatted(R"HTML(<!DOCTYPE html><title>loading</title><iframe src="{}"></iframe><script>
+            const hang = () => {{ while (true); }};
+            const waitForServer = () => {{
+                const request = new XMLHttpRequest;
+                request.open("GET", "/pending", false);
+                request.send();
+            }};
+            const hangFrame = () => {{
+                frames[0].postMessage("hang", "*");
+                setTimeout(() => history.pushState(null, "", ""), 200);
+            }};
+            onload = () => {{
+                {};
+                setTimeout(() => {{ document.title = "ready"; }}, 500);
+            }};
+        </script>)HTML",
+            frame, script);
+        auto next = server.url(next_host, "/next"sv);
+        auto view = OwnPtr<WebView::HeadlessWebView> { fixture.create_view() };
+        load_page(*view, page);
+        spin_until("the page's script"sv, [&] { return view->title() == "ready"sv; });
+
+        if (page_leaves_first) {
+            view->run_javascript(MUST(String::formatted("location.href = '{}'", server.url("127.0.0.1"sv, "/other"sv))));
+            spin_until("the page being left"sv, [&] { return view->traversable().is_being_handed_over(); });
+        }
+        IGNORE_USE_IN_ESCAPING_LAMBDA URL::URL url_in_ui = next;
+        view->on_url_change = [&](auto const& url) { url_in_ui = url; };
+        view->load_from_browser_ui(next);
+        EXPECT_EQ(url_in_ui, next);
+        spin_until("the page's own URL"sv, [&] { return url_in_ui == page; });
+        EXPECT_EQ(view->displayed_url(), page);
+        EXPECT_EQ(view->url(), page);
+        close(move(view));
+    }
+
+    // A local file moves a new tab to another process, and takes over only once the time for the next load is up.
+    auto local_path = LexicalPath::join(MUST(FileSystem::real_path(fixture.directory())), "page.html"sv).string();
+    {
+        auto file = MUST(Core::File::open(local_path, Core::File::OpenMode::Write));
+        MUST(file->write_until_depleted("<!DOCTYPE html><script>while (true);</script>"sv));
+    }
+    auto local_page = URL::create_with_file_scheme(local_path).release_value();
+    auto new_tab = OwnPtr<WebView::HeadlessWebView> { fixture.create_view() };
+    new_tab->load_from_browser_ui(local_page);
+    spin_until("the page taking over the tab"sv, [&] { return new_tab->traversable().is_being_handed_over(); });
+    auto pids = web_content_pids();
+    for (auto pid : pids)
+        MUST(Core::System::kill(pid, SIGSTOP));
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto url_in_ui = server.url("127.0.0.1"sv, "/next"sv);
+    new_tab->on_url_change = [&](auto const& url) {
+        EXPECT_NE(url, URL::about_blank());
+        url_in_ui = url;
+    };
+    new_tab->load_from_browser_ui(url_in_ui);
+    spin_for_three_seconds();
+    for (auto pid : pids)
+        (void)Core::System::kill(pid, SIGCONT);
+    spin_until("the page"sv, [&] { return new_tab->url() == local_page; });
+    spin_until("the page's URL in the new tab"sv, [&] { return url_in_ui == local_page; });
+    EXPECT_EQ(new_tab->displayed_url(), local_page);
+    close(move(new_tab));
+
+    page_body = "<!DOCTYPE html>";
+    auto view = fixture.create_view();
+    load_page(*view, page);
+    auto requests_before_load = pending_requests;
+    view->load_from_browser_ui(pending);
+    spin_until("the request to the slow server"sv, [&] { return pending_requests > requests_before_load; });
+    spin_for_three_seconds();
+    EXPECT_EQ(view->displayed_url(), pending);
+}
+
+TEST_CASE(a_load_redirected_to_another_site_gets_the_url_of_the_page_displayed_again)
+{
+    TestFixture fixture { "TestDisplayedURLOfRedirectedLoad"sv };
+    IGNORE_USE_IN_ESCAPING_LAMBDA Vector<ByteString> requests;
+    IGNORE_USE_IN_ESCAPING_LAMBDA HashMap<ByteString, ByteString> redirects;
+    IGNORE_USE_IN_ESCAPING_LAMBDA ByteString held_redirect;
+    Test::PageServer server { [&](StringView path) {
+        requests.append(path);
+        if (path == "/pending"sv)
+            return Test::PageResponse { .hold = true };
+        if (auto headers = redirects.get(path); headers.has_value())
+            return Test::PageResponse { .status = "302 Found"sv, .headers = headers->view(), .hold = path == held_redirect };
+        return Test::PageResponse { .body = "<!DOCTYPE html>"sv };
+    } };
+    auto page = server.url("localhost"sv, "/page"sv);
+    auto entered = server.url("127.0.0.1"sv, "/entered"sv);
+    auto set_redirects = [&](std::initializer_list<URL::URL> urls) {
+        redirects.clear();
+        ByteString from = "/entered";
+        for (auto const& url : urls) {
+            redirects.set(from, ByteString::formatted("Location: {}\r\n", url));
+            from = url.serialize_path().to_byte_string();
+        }
+    };
+    auto other_site = [&](StringView path) { return server.url("localhost"sv, path); };
+    auto same_site = [&](StringView path) { return server.url("127.0.0.1"sv, path); };
+    auto spin_for = [](AK::Duration duration) {
+        auto timer = Core::Timer::create_single_shot(duration, [] { });
+        timer->start();
+        spin_until("the time"sv, [&] { return !timer->is_active(); });
+    };
+
+    auto view = fixture.create_view();
+    IGNORE_USE_IN_ESCAPING_LAMBDA Vector<URL::URL> displayed_urls;
+    auto enter_url = [&](StringView awaited_path) {
+        view->on_url_change = nullptr;
+        load_page(*view, page);
+        requests.clear();
+        displayed_urls.clear();
+        view->on_url_change = [&](auto const& url) {
+            if (displayed_urls.is_empty() || displayed_urls.last() != url)
+                displayed_urls.append(url);
+        };
+        view->load_from_browser_ui(entered);
+        spin_until("the last request"sv, [&] { return requests.contains_slow(awaited_path); });
+        EXPECT_EQ(view->displayed_url(), entered);
+    };
+
+    set_redirects({ other_site("/pending"sv) });
+    enter_url("/pending"sv);
+    spin_for(AK::Duration::from_seconds(3));
+    EXPECT_EQ(displayed_urls, (Vector { entered, page }));
+
+    set_redirects({ same_site("/pending"sv) });
+    enter_url("/pending"sv);
+    spin_for(AK::Duration::from_seconds(3));
+    EXPECT_EQ(displayed_urls, Vector { entered });
+
+    set_redirects({ other_site("/sign-in"sv), other_site("/signed-in"sv), same_site("/pending"sv) });
+    enter_url("/pending"sv);
+    spin_for(AK::Duration::from_seconds(3));
+    EXPECT_EQ(displayed_urls, Vector { entered });
+
+    held_redirect = "/sign-in";
+    set_redirects({ other_site("/sign-in"sv), other_site("/pending"sv) });
+    enter_url("/sign-in"sv);
+    spin_for(AK::Duration::from_milliseconds(1200));
+    EXPECT_EQ(displayed_urls, Vector { entered });
+    server.send_held_responses();
+    spin_until("the last request"sv, [&] { return requests.contains_slow("/pending"sv); });
+    spin_for(AK::Duration::from_milliseconds(1200));
+    EXPECT_EQ(displayed_urls, (Vector { entered, page }));
+
+    set_redirects({ other_site("/sign-in"sv), other_site("/pending"sv) });
+    enter_url("/sign-in"sv);
+    spin_until("the page's own URL"sv, [&] { return view->displayed_url() == page; });
+    server.send_held_responses();
+    spin_until("the last request"sv, [&] { return requests.contains_slow("/pending"sv); });
+    EXPECT_EQ(displayed_urls, (Vector { entered, page }));
+
+    set_redirects({ other_site("/sign-in"sv), same_site("/pending"sv) });
+    enter_url("/sign-in"sv);
+    spin_until("the page's own URL"sv, [&] { return view->displayed_url() == page; });
+    server.send_held_responses();
+    spin_until("the last request"sv, [&] { return requests.contains_slow("/pending"sv); });
+    EXPECT_EQ(displayed_urls, (Vector { entered, page, entered }));
+}
+
+TEST_CASE(a_load_of_an_extension_that_replaces_one_of_the_user_gets_the_url_of_the_page_displayed_again)
+{
+    TestFixture fixture { "TestDisplayedURLOfReplacedLoad"sv };
+    Test::PageServer server { [&](StringView path) {
+        return Test::PageResponse { .body = path == "/page"sv ? "<!DOCTYPE html><script>onpagehide = () => { while (true); };</script>"sv : "<!DOCTYPE html>"sv };
+    } };
+    auto page = server.url("localhost"sv, "/page"sv);
+    auto entered = server.url("127.0.0.1"sv, "/entered"sv);
+    auto view = OwnPtr<WebView::HeadlessWebView> { fixture.create_view() };
+    load_page(*view, page);
+    view->run_javascript(MUST(String::formatted("location.href = '{}'", server.url("127.0.0.1"sv, "/other"sv))));
+    spin_until("the page being left"sv, [&] { return view->traversable().is_being_handed_over(); });
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA URL::URL url_in_ui = entered;
+    view->on_url_change = [&](auto const& url) { url_in_ui = url; };
+    view->load_from_browser_ui(entered);
+    EXPECT_EQ(url_in_ui, entered);
+    view->load_for_extension(server.url("127.0.0.1"sv, "/extension"sv));
+    EXPECT_EQ(url_in_ui, page);
+
+    Vector<pid_t> pids;
+    WebView::WebContentClient::for_each_client([&](auto& client) {
+        pids.append(client.pid());
+        return IterationDecision::Continue;
+    });
+    view = nullptr;
+    for (auto pid : pids)
+        (void)Core::System::kill(pid, SIGKILL);
+}
+
+TEST_CASE(a_single_word_host_offer_needs_both_the_lookup_and_the_matching_commit)
+{
+    auto host = URL::Parser::basic_parse("http://db/"sv).value();
+    WebView::SingleWordHostLookup lookup;
+    auto first = lookup.start();
+    EXPECT(!lookup.did_resolve(first, host).has_value());
+    EXPECT(!lookup.did_commit(false).has_value());
+    EXPECT_EQ(lookup.did_commit(true), host);
+    EXPECT(!lookup.did_commit(true).has_value());
+
+    auto second = lookup.start();
+    EXPECT(!lookup.did_commit(true).has_value());
+    EXPECT(!lookup.did_resolve(first, host).has_value());
+    EXPECT_EQ(lookup.did_resolve(second, host), host);
+
+    auto third = lookup.start();
+    EXPECT(!lookup.did_resolve(third, host).has_value());
+    lookup.cancel();
+    EXPECT(!lookup.did_commit(true).has_value());
+    EXPECT(!lookup.did_resolve(third, host).has_value());
+    lookup.start();
+    EXPECT(!lookup.did_commit(true).has_value());
+}
+
+TEST_CASE(a_stop_ends_a_synchronous_request)
+{
+    TestFixture fixture { "TestStopDuringSynchronousRequest"sv };
+    struct Case {
+        bool stop_during_body { false };
+        bool connect_devtools { false };
+    };
+    for (auto const& test_case : { Case {}, Case { .connect_devtools = true }, Case { .stop_during_body = true, .connect_devtools = true } }) {
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool waiting = false;
+        Test::PageServer server { [&](StringView path) {
+            if (path == "/wait"sv) {
+                waiting = true;
+                if (test_case.stop_during_body)
+                    return Test::PageResponse { .body = "partial!"sv, .hold_last_byte = true };
+                return Test::PageResponse { .hold = true };
+            }
+            if (path == "/again"sv)
+                return Test::PageResponse { .body = "whole"sv };
+            return Test::PageResponse { .body = R"(<!DOCTYPE html>
+                <script>
+                    const request = new XMLHttpRequest();
+                    request.open("GET", "/wait", false);
+                    try {
+                        request.send();
+                        document.title = "sent";
+                    } catch (error) {
+                        const result = `${error.name} ${request.readyState} ${request.status}`;
+                        request.abort();
+                        request.open("GET", "/again", false);
+                        request.send();
+                        document.title = `${result} ${request.responseText}`;
+                    }
+                </script>)"sv };
+        } };
+        auto view = fixture.create_view();
+        // A page reports the bodies it receives only to DevTools, a part at a time.
+        IGNORE_USE_IN_ESCAPING_LAMBDA HashMap<u64, ByteBuffer> received_bodies;
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool received_part_of_body = false;
+        view->on_network_response_body_received = [&](auto request_id, auto const& data) {
+            auto& body = received_bodies.ensure(request_id);
+            body.append(data);
+            if (StringView { body.bytes() } == "partial"sv)
+                received_part_of_body = true;
+        };
+        if (test_case.connect_devtools)
+            view->did_connect_devtools_client();
+        auto url = server.url("127.0.0.1"sv, "/page"sv);
+        view->load_from_browser_ui(url);
+        spin_until("the synchronous request"sv, [&] { return waiting && view->traversable().active_document().creation_url() == url; });
+        if (test_case.stop_during_body)
+            spin_until("the start of the body"sv, [&] { return received_part_of_body; });
+        view->stop_loading();
+        spin_until("the end of the request"sv, [&] { return view->title() == "NetworkError 4 0 whole"_utf16; });
+        spin_until("the request's cancellation"sv, [&] { return server.held_requests_were_cancelled(); });
+    }
 }

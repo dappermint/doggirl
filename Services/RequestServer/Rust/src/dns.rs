@@ -217,8 +217,6 @@ enum Connection {
 /// A name that the system resolver is looking up for the resolver.
 struct SystemRequest {
     task: JoinHandle<()>,
-    /// The UI process's id for the lookup, if the UI process is making it.
-    remote_resolution_id: Option<u64>,
     /// Tells a lookup that is still waiting for a thread that it is no longer wanted.
     is_abandoned: Arc<AtomicBool>,
 }
@@ -280,6 +278,21 @@ mod system_resolver {
         message.to_string_lossy().into_owned()
     }
 
+    /// Some systems return EAI_NONAME for both missing names and missing address families.
+    /// Others use EAI_NODATA for the latter.
+    pub fn means_no_addresses(status: i32) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "openbsd"
+        ))]
+        if status == libc::EAI_NODATA {
+            return true;
+        }
+        status == libc::EAI_NONAME
+    }
+
     /// # Safety
     /// `entry` must point to a live entry of a list that the system resolver answered with.
     pub unsafe fn address_of(entry: *const addrinfo) -> Option<IpAddr> {
@@ -317,6 +330,11 @@ mod system_resolver {
         std::io::Error::from_raw_os_error(status).to_string()
     }
 
+    /// The name is missing or has no addresses in the requested family.
+    pub fn means_no_addresses(status: i32) -> bool {
+        status == WinSock::WSANO_DATA || status == WinSock::WSAHOST_NOT_FOUND
+    }
+
     /// # Safety
     /// `entry` must point to a live entry of a list that the system resolver answered with.
     pub unsafe fn address_of(entry: *const addrinfo) -> Option<IpAddr> {
@@ -337,9 +355,20 @@ mod system_resolver {
     }
 }
 
-/// Looks a name up with the system resolver, which blocks. Gives the addresses, and the canonical name that the aliases
-/// of the name lead to, if the system resolver told it.
-fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<(Vec<IpAddr>, Option<String>), String> {
+/// Has another thread look a name up that Windows answers by itself. The first lookup of a process loads the system
+/// resolver and connects to its service, which takes some 10 ms, while later ones of a cached name take less than 1 ms.
+#[cfg(windows)]
+pub fn prepare_system_resolver() {
+    // NB: Without the thread, the first lookup of a host prepares it.
+    let _ = std::thread::Builder::new()
+        .name("System resolver".to_owned())
+        .spawn(|| {
+            let _ = resolve_with_system_resolver("localhost", AddressFamily::V4);
+        });
+}
+
+/// Looks a name up with the system resolver, which blocks.
+fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<SystemResolution, String> {
     use system_resolver::{
         AF_INET, AF_INET6, AI_CANONNAME, SOCK_STREAM, address_of, addrinfo, freeaddrinfo, getaddrinfo,
     };
@@ -366,6 +395,10 @@ fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<(Ve
         )
     };
     if status != 0 {
+        // Cache empty answers but let callers retry failed lookups.
+        if system_resolver::means_no_addresses(status) {
+            return Ok((Vec::new(), None));
+        }
         return Err(system_resolver::error_string(status));
     }
 
@@ -502,13 +535,46 @@ pub async fn detect_server(server: &Rc<Server>, host: &str, port: u16, loopback_
 }
 
 impl Resolver {
+    pub async fn probe_host(
+        server: &Rc<Server>,
+        settings: &DnsSettings,
+        host: &str,
+        options: LookupOptions,
+    ) -> Option<Vec<IpAddr>> {
+        let mut bytes = [0u8; 16];
+        ak::fill_with_random(&mut bytes);
+        let name: String = bytes.iter().map(|byte| char::from(b'a' + byte % 26)).collect();
+        let resolver = Self::new(server, settings);
+        let link_local = libdns_rust::resolver::is_link_local_name(host);
+        {
+            let mut dns = resolver.resolver.borrow_mut();
+            if link_local || dns.matches_system_resolver_domain(host) {
+                let mut domains = settings.system_resolver_domains.clone();
+                domains.push(name.clone());
+                dns.set_system_resolver_domains(domains, Instant::now());
+            } else if dns.matches_system_resolver_domain(&name) {
+                return None;
+            }
+        }
+        let probe_options = LookupOptions {
+            query_aaaa_without_global_ipv6: link_local || options.query_aaaa_without_global_ipv6,
+            ..options
+        };
+        let (host, probe) = tokio::join!(resolver.lookup(host, options), resolver.lookup(&name, probe_options));
+        if !probe.ok()?.addresses().is_empty() {
+            return None;
+        }
+        Some(host.ok()?.addresses())
+    }
+
     /// Makes a resolver, which must be made and used inside a `tokio::task::LocalSet`.
     pub fn new(server: &Rc<Server>, settings: &DnsSettings) -> Rc<Self> {
         let mut resolver = libdns_rust::resolver::Resolver::new(
             Box::new(is_ipv6_globally_reachable),
             Box::new(|| {
                 let mut id = [0; 2];
-                getrandom::fill(&mut id).ok().map(|()| u16::from_ne_bytes(id))
+                ak::fill_with_random(&mut id);
+                Some(u16::from_ne_bytes(id))
             }),
         );
         resolver.set_server(settings.server(), Instant::now());
@@ -831,9 +897,13 @@ impl Resolver {
                 return result;
             }
         }
-        let result = easy.set_long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
-        if result != CURLE_OK {
-            return result;
+        // NB: On Windows, our SSL context callback has the connection trust what the system trusts, and asking libcurl
+        //     for the same would only have it parse all those certificates again for every connection.
+        if !cfg!(windows) {
+            let result = easy.set_long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+            if result != CURLE_OK {
+                return result;
+            }
         }
         tls::configure_tls_without_certificate_verification(easy)
     }
@@ -906,7 +976,7 @@ impl Resolver {
             // Share the pending connection instead of opening one per query.
             set_long(CURLOPT_PIPEWAIT, 1)?;
         }
-        set_string(CURLOPT_ACCEPT_ENCODING, "")?;
+        set_string(CURLOPT_ACCEPT_ENCODING, curl::accept_encoding())?;
 
         // RFC 8484, 4.1. The HTTP Request.
         // When using the POST method, the DNS query is included as the message body of the HTTP request, and the
@@ -1165,11 +1235,6 @@ impl Resolver {
         };
         system_request.is_abandoned.store(true, Ordering::Relaxed);
         system_request.task.abort();
-        if let Some(resolution_id) = system_request.remote_resolution_id
-            && let Some(server) = self.server.upgrade()
-        {
-            server.cancel_system_resolution(resolution_id);
-        }
     }
 
     fn resolve_with_system_resolver(&self, request: SystemRequestId, name: String, family: AddressFamily) {
@@ -1196,16 +1261,11 @@ impl Resolver {
 
         // The Linux sandbox denies the service the files that the system resolver reads, like /etc/resolv.conf, so the
         // UI process looks the name up there.
-        let mut remote_resolution_id = None;
         let task = if cfg!(target_os = "linux") {
-            let resolution = self
+            let receiver = self
                 .server
                 .upgrade()
                 .and_then(|server| server.resolve_with_system_resolver(&name, family == AddressFamily::V6));
-            let receiver = resolution.map(|(resolution_id, receiver)| {
-                remote_resolution_id = Some(resolution_id);
-                receiver
-            });
             tokio::task::spawn_local(async move {
                 let result = match receiver {
                     Some(receiver) => match receiver.await {
@@ -1231,14 +1291,9 @@ impl Resolver {
             })
         };
 
-        self.system_requests.borrow_mut().insert(
-            request,
-            SystemRequest {
-                task,
-                remote_resolution_id,
-                is_abandoned,
-            },
-        );
+        self.system_requests
+            .borrow_mut()
+            .insert(request, SystemRequest { task, is_abandoned });
     }
 }
 

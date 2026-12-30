@@ -81,14 +81,14 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             return self.matches_from(selector, None, node, context);
         }
         let target = selector.first_compound();
-        if targets_a_pseudo_element(&target) {
-            let Some(left) = left_of(selector) else {
+        if let Some(pseudo_element) = targeted_pseudo_element(&target) {
+            let Some(left) = left_of(target) else {
                 return Ok(false);
             };
             // The pseudo-classes written after an element-backed pseudo-element describe the element backing it,
             // which stands in the originating element's shadow tree.
-            match backed_pseudo_element_kind(&target) {
-                Some(kind) => {
+            match pseudo_element {
+                CompoundTarget::Backed { kind } => {
                     let Some(backing) = self.subject.tree().backing_element_of(node, kind) else {
                         return Ok(false);
                     };
@@ -98,9 +98,33 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                         }
                     }
                 }
-                // FIXME: The pseudo-classes written after a pseudo-element no element backs, which describe the
-                //        pseudo-element itself, but for the search text filters, which pick the entry.
-                None if target
+                // NB: The parser restricts these suffixes to logical combinations of empty lists,
+                //     so their result is independent of the originating element.
+                CompoundTarget::Transparent
+                    if !target.simple_selectors.after_first().is_empty()
+                        && selector
+                            .target_pseudo_element()
+                            .is_some_and(|kind| kind.only_allows_logical_pseudo_classes()) =>
+                {
+                    // https://drafts.csswg.org/selectors-4/#pseudo-element-states
+                    // NB: The shadow host's restrictions apply to the originating element, not to
+                    //     the logical pseudo-classes on the pseudo-element.
+                    let scope_shadow_root = self.bindings.scope_shadow_root.take();
+                    let matches = target
+                        .simple_selectors
+                        .after_first()
+                        .iter()
+                        .map(|simple| self.matches_simple_component(&simple, node, context))
+                        .find(|answer| !matches!(answer, Ok(true)))
+                        .unwrap_or(Ok(true));
+                    self.bindings.scope_shadow_root = scope_shadow_root;
+                    if !matches? {
+                        return Ok(false);
+                    }
+                }
+                // FIXME: Match other states of pseudo-elements without a backing element.
+                //        Search text filters have already selected the rule index entry.
+                _ if target
                     .simple_selectors
                     .after_first()
                     .iter()
@@ -108,7 +132,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 {
                     return Ok(false);
                 }
-                None => {}
+                _ => {}
             }
             return self.matches_chain_from(left, node, context);
         }
@@ -119,12 +143,19 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     /// targets was matched.
     fn matches_chain_from(&mut self, at: Selector<'_>, node: S::Node, context: MatchContext<'_>) -> Answer<S> {
         let target = at.first_compound();
-        let rest = left_of(at);
         if let Some(names) = part_names(&target) {
-            return self.matches_part(rest, &target, names, node, context);
+            return self.matches_part(left_of(target), &target, names, node, context);
         }
         if let Some(argument) = slotted_argument(&target) {
-            return self.matches_slotted(rest, argument, node, context);
+            // NB: Pseudo-classes after ::slotted() apply to the assigned element, not the slot.
+            for simple in target.simple_selectors.after_first().iter() {
+                if !matches!(simple, SimpleSelector::PseudoClass(_))
+                    || !self.matches_simple_component(&simple, node, context)?
+                {
+                    return Ok(false);
+                }
+            }
+            return self.matches_slotted(left_of(target), argument, node, context);
         }
         self.matches_from(at, None, node, context)
     }
@@ -152,9 +183,10 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         let tree = self.subject.tree();
         let scope_host = self.bindings.scope_shadow_root.and_then(|root| tree.host_of(root));
         let mentions_the_host = rest.is_some_and(|rest| {
-            rest.first_compound().simple_selectors.iter().any(|simple| {
-                matches!(simple, SimpleSelector::PseudoClass(pseudo_class) if pseudo_class.pseudo_class == PseudoClassType::Host)
-            })
+            rest.first_compound()
+                .simple_selectors
+                .iter()
+                .any(|simple| is_host_pseudo_class(&simple))
         });
         for level_host in self.subject.part_exposure_hosts(node) {
             let reaches_a_hosted_tree = tree.shadow_host_of(level_host) == scope_host;
@@ -425,7 +457,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 if self.matches_from(selector, None, node, context)? {
                     return Ok(true);
                 }
-            } else if !targets_a_pseudo_element(&selector.first_compound())
+            } else if targeted_pseudo_element(&selector.first_compound()).is_none()
                 && self.matches_selector(selector, node, context)?
             {
                 return Ok(true);
@@ -480,6 +512,9 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             || self.is_outside_the_default_namespace(&compound, is_subject, node, context)?
         {
             return Ok(Walk::RestartFromLaterSibling);
+        }
+        if compound.combinator == Combinator::None && leading.is_none() {
+            return Ok(Walk::Matched);
         }
         self.walk_left_of(compound.left(), leading, node, context)
     }
@@ -876,7 +911,6 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ) -> Answer<S> {
         // https://drafts.csswg.org/css-scoping/#host-element-in-tree
         // In the context of its shadow tree, the shadow host is featureless: only `:host` and the like match it.
-        // FIXME: `:host-context()`, which makes a compound match it.
         if let Some(shadow_root) = self.bindings.scope_shadow_root
             && self.subject.tree().shadow_root_of(node) == Some(shadow_root)
             && !self.bindings.matching_host_argument
@@ -916,10 +950,8 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             let answer = match view {
                 SimpleView::Id(name) => row_of(self).map(|row| self.has_id_in(row, name, context)),
                 SimpleView::Class(name) => row_of(self).map(|row| self.has_class_in(row, name, context)),
-                SimpleView::TagName(name) => match self.is_in_namespace_of(&name, node, context) {
-                    Ok(true) => row_of(self).map(|row| self.has_local_name_in(row, &name, context)),
-                    other => other,
-                },
+                SimpleView::Universal(name) => self.is_in_namespace_of(&name, node, context),
+                SimpleView::TagName(name) => self.has_tag_name(&name, context, &mut row_of),
                 SimpleView::PseudoClass {
                     kind,
                     is_search_text_filter,
@@ -941,16 +973,23 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         }
         if !deferred.is_empty() {
             for component in &deferred {
-                let simple = &component.decode();
-                match decided(simple) {
-                    DecodedTest::Run => {}
-                    DecodedTest::Holds => continue,
-                    DecodedTest::Unknown => {
-                        known = false;
-                        continue;
+                // Attribute tests neither name the scope nor contain a relative selector, so
+                // both matching and invalidation can test them directly.
+                let answer = if let Some(attribute) = component.attribute() {
+                    self.matches_attribute_component(&attribute, node, context)
+                } else {
+                    let simple = &component.decode();
+                    match decided(simple) {
+                        DecodedTest::Run => {}
+                        DecodedTest::Holds => continue,
+                        DecodedTest::Unknown => {
+                            known = false;
+                            continue;
+                        }
                     }
-                }
-                match self.matches_simple_component(simple, node, context) {
+                    self.matches_simple_component(simple, node, context)
+                };
+                match answer {
                     Ok(true) => {}
                     Ok(false) => return Ok(Some(false)),
                     Err(incomplete) if !goes_on_unknown => return Err(incomplete),
@@ -965,25 +1004,17 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     fn has_tag_name(
         &mut self,
         name: &crate::css::selector::QualifiedName,
-        node: S::Node,
         context: MatchContext<'_>,
+        row_of: impl FnOnce(&mut Self) -> Result<S::Row, S::Incomplete>,
     ) -> Answer<S> {
-        if !self.is_in_namespace_of(name, node, context)? {
+        let Ok(namespace) = context.namespaces.test_for(name.namespace_type, Some(name.namespace)) else {
+            return Ok(false);
+        };
+        let row = row_of(self)?;
+        let features = self.subject.features(row);
+        if namespace.is_some_and(|namespace| !features.namespace_is(namespace)) {
             return Ok(false);
         }
-        let row = self.subject.row(node)?;
-        Ok(self.has_local_name_in(row, name, context))
-    }
-
-    /// Whether the element whose facts `row` holds has the local name of the type selector `name`.
-    #[inline]
-    fn has_local_name_in(
-        &self,
-        row: S::Row,
-        name: &crate::css::selector::QualifiedName,
-        context: MatchContext<'_>,
-    ) -> bool {
-        let features = self.subject.features(row);
         // https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors
         let folds = !name.name_is_ascii_lowercase
             && !context.html_namespace.is_none()
@@ -992,7 +1023,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             true => crate::css::style::process_atoms().ascii_lowercase(name.name),
             false => name.name,
         };
-        features.local_name_is(local)
+        Ok(features.local_name_is(local))
     }
 
     /// https://dom.spec.whatwg.org/#concept-id
@@ -1023,7 +1054,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ) -> Answer<S> {
         match simple {
             SimpleSelector::Universal(name) => self.is_in_namespace_of(name, node, context),
-            SimpleSelector::TagName(name) => self.has_tag_name(name, node, context),
+            SimpleSelector::TagName(name) => self.has_tag_name(name, context, |this| this.subject.row(node)),
             SimpleSelector::Id(name) => {
                 let row = self.subject.row(node)?;
                 Ok(self.has_id_in(row, *name, context))
@@ -1049,7 +1080,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     }
 
     /// Whether the shadow host `node`, featureless in the tree whose selectors are matched, matches `compound`:
-    /// every simple selector in it is a `:host` its argument matches.
+    /// every simple selector in it is a `:host` or `:host-context()` its argument matches.
     ///
     /// https://drafts.csswg.org/css-scoping/#host-selector
     fn matches_featureless_host_components(
@@ -1106,6 +1137,13 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 }
                 continue;
             }
+            if pseudo_class.pseudo_class == PseudoClassType::HostContext {
+                if !self.matches_host_context(pseudo_class.argument_selector_list, node, context)? {
+                    return Ok(false);
+                }
+                names_the_host = true;
+                continue;
+            }
             if pseudo_class.pseudo_class != PseudoClassType::Host {
                 return Ok(false);
             }
@@ -1121,6 +1159,33 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             }
         }
         Ok(names_the_host)
+    }
+
+    /// https://drafts.csswg.org/css-shadow-1/#selectordef-host-context
+    fn matches_host_context(
+        &mut self,
+        arguments: SelectorListView<'_>,
+        host: S::Node,
+        context: MatchContext<'_>,
+    ) -> Answer<S> {
+        let tree = self.subject.tree();
+        let scope_shadow_root = self.bindings.scope_shadow_root;
+        let mut next_host = Some(host);
+        let mut answer = Ok(false);
+        while let Some(host) = next_host
+            && matches!(answer, Ok(false))
+        {
+            next_host = tree.shadow_host_of(host);
+            let shadow_root = next_host.and_then(|host| tree.shadow_root_of(host));
+            self.bindings.scope_shadow_root = shadow_root;
+            answer = std::iter::successors(Some(host), |&node| tree.live_parent(node))
+                .take_while(|&node| Some(node) != shadow_root)
+                .map(|node| self.matches_any(arguments, node, context))
+                .find(|answer| !matches!(answer, Ok(false)))
+                .unwrap_or(Ok(false));
+        }
+        self.bindings.scope_shadow_root = scope_shadow_root;
+        answer
     }
 
     /// Whether `node` is what `:scope` names: the bound scoping root, or else the root of its tree.
@@ -1254,6 +1319,11 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 let row = self.subject.row(node)?;
                 Ok(self.subject.directionality_is(row, keyword))
             }
+            Pc::HasText => {
+                Ok(self
+                    .subject
+                    .text_matches(node, pseudo_class.identifier_identity, pseudo_class.is_negated))
+            }
             Pc::State => {
                 let row = self.subject.row(node)?;
                 Ok(!pseudo_class.identifier_identity.is_none()
@@ -1301,6 +1371,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             // A search text filter picks the kind of search text match a `::search-text` styles, which the entry
             // carries, and constrains no element.
             Pc::Not | Pc::Current => Ok(true),
+            Pc::LibwebHtmlDocument => Ok(!context.html_namespace.is_none()),
             Pc::Root => Ok(self.subject.is_root(node)),
             Pc::Empty => {
                 self.subject.note_structural_read(node, StructuralRead::Emptiness);
@@ -1322,15 +1393,17 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ///
     /// https://drafts.csswg.org/selectors/#child-index
     fn matches_position(&mut self, position: Position<'_>, node: S::Node, context: MatchContext<'_>) -> Answer<S> {
+        let beyond_edge = position.step != 0 || position.offset != 1 || position.of.is_some();
         self.subject.note_structural_read(
             node,
             StructuralRead::Position {
                 from_end: position.from_end,
                 of_type: position.of_type,
-                beyond_edge: position.step != 0 || position.offset != 1 || position.of.is_some(),
+                beyond_edge,
             },
         );
-        if position.of.is_none() {
+        // For :first-child and :last-child the walk below checks just one link. Building an index visits every sibling.
+        if position.of.is_none() && (beyond_edge || position.of_type) {
             let remembered = super::selector::NthPosition {
                 step: position.step,
                 offset: position.offset,
@@ -1451,6 +1524,7 @@ fn is_bare_pseudo_class(kind: PseudoClassType, is_search_text_filter: bool) -> b
         || matches!(
             kind,
             Pc::Current
+                | Pc::LibwebHtmlDocument
                 | Pc::Root
                 | Pc::Empty
                 | Pc::FirstChild
@@ -1473,6 +1547,14 @@ enum DecodedTest {
     Unknown,
 }
 
+pub(crate) fn is_host_pseudo_class(simple: &SimpleSelector<'_>) -> bool {
+    matches!(
+        simple,
+        SimpleSelector::PseudoClass(pseudo_class)
+            if matches!(pseudo_class.pseudo_class, PseudoClassType::Host | PseudoClassType::HostContext)
+    )
+}
+
 /// A compound with no written type or universal selector has one implied unless it names the host.
 /// A default namespace constrains that implied selector too, except across trees and on the subject
 /// of a logical pseudo-class's argument.
@@ -1484,8 +1566,7 @@ fn has_implied_universal(compound: &CompoundRef<'_>) -> bool {
     };
     !written.iter().any(|simple| match simple {
         SimpleSelector::Universal(_) | SimpleSelector::TagName(_) => true,
-        SimpleSelector::PseudoClass(pseudo_class) => pseudo_class.pseudo_class == PseudoClassType::Host,
-        _ => false,
+        _ => is_host_pseudo_class(&simple),
     })
 }
 
@@ -1574,22 +1655,23 @@ fn scope_level_ranges(
     (0..0, 0..0)
 }
 
-/// The selector left of the first compound of `selector`, or none where that compound is the leftmost one written.
-fn left_of(selector: Selector<'_>) -> Option<Selector<'_>> {
-    selector
+/// The selector left of `compound`, or none where that compound is the leftmost one written.
+fn left_of(compound: CompoundRef<'_>) -> Option<Selector<'_>> {
+    compound
         .left()
         .map(|(_, left)| left)
         .filter(|left| !left.is_relative_anchor())
 }
 
-/// Whether a selector whose first compound in matching order, the one it ends in, is `last` targets a
-/// pseudo-element: that compound is one after a pseudo-element combinator, other than `::part()` or `::slotted()`.
-fn targets_a_pseudo_element(last: &CompoundRef<'_>) -> bool {
-    last.combinator == Combinator::PseudoElement
-        && matches!(
-            compound_target(last),
-            CompoundTarget::Transparent | CompoundTarget::Backed { .. }
-        )
+/// The pseudo-element targeted by the selector ending in `last`, other than `::part()` or `::slotted()`.
+fn targeted_pseudo_element<'a>(last: &CompoundRef<'a>) -> Option<CompoundTarget<'a>> {
+    if last.combinator != Combinator::PseudoElement {
+        return None;
+    }
+    match compound_target(last) {
+        target @ (CompoundTarget::Transparent | CompoundTarget::Backed { .. }) => Some(target),
+        _ => None,
+    }
 }
 
 /// What the pseudo-element a compound starts with, if any, makes the compound describe.
@@ -1658,9 +1740,9 @@ fn part_names<'a>(compound: &CompoundRef<'a>) -> Option<&'a [StyleAtomID]> {
         .then_some(names)
 }
 
-/// The argument of a compound that is `::slotted()` alone, after the compounds naming the slot.
+/// The argument of a compound that starts with `::slotted()`, after the compounds naming the slot.
 fn slotted_argument<'a>(compound: &CompoundRef<'a>) -> Option<Selector<'a>> {
-    if compound.combinator != Combinator::PseudoElement || compound.simple_selectors.len() != 1 {
+    if compound.combinator != Combinator::PseudoElement {
         return None;
     }
     match compound_target(compound) {
@@ -1712,11 +1794,6 @@ pub(crate) fn names_a_state(kind: PseudoClassType) -> bool {
     super::compiler::state_fact_for(kind).is_some()
 }
 
-/// The state of the element the pseudo-class `kind` tests, where it tests one.
-pub(crate) fn state_tested_by(kind: PseudoClassType) -> Option<super::input_types::StateFact> {
-    super::compiler::state_fact_for(kind)
-}
-
 /// Whether `simple` holds a `:has()`, in itself or in a list it takes.
 pub(crate) fn mentions_relative(simple: &SimpleSelector<'_>) -> bool {
     mentions(
@@ -1766,6 +1843,9 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ) -> Answer<S> {
         let context = entry.context(document);
         self.bindings.matched_scope_root = None;
+        if entry.selector.arena_has_text_selectors() && !self.subject.text_selector_allowed(node, entry.selector) {
+            return Ok(false);
+        }
         match entry.scope {
             Some(scope) => {
                 let names_the_scope = entry.selector.names_the_scope();
@@ -1785,6 +1865,9 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ) -> Answer<S> {
         let context = entry.context(document);
         self.bindings.matched_scope_root = None;
+        if entry.selector.arena_has_text_selectors() && !self.subject.text_selector_allowed(node, entry.selector) {
+            return Ok(false);
+        }
         Ok(self.walk_left_of(entry.selector.left(), None, node, context)? == Walk::Matched)
     }
 
@@ -1898,33 +1981,5 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 .map(|parent| tree.host_of(parent).unwrap_or(parent));
         }
         u32::MAX
-    }
-}
-
-/// https://drafts.csswg.org/css-namespaces/#css-qnames
-/// A qualified name with a prefix that has not been previously declared as a namespace prefix is invalid. The parser
-/// rejects such a selector, so one that reaches matching anyway matches nothing rather than every namespace.
-pub(crate) struct UndeclaredPrefix;
-
-impl crate::css::selector_arena::SheetNamespaces<'_> {
-    /// The namespace a qualified name constrains its subject to, none being the absence of one, where it constrains
-    /// it at all, or an error for a prefix the sheet never declared. The empty string is the namespace an element in no
-    /// namespace has, so declaring it names exactly those.
-    pub(crate) fn test_for(
-        self,
-        namespace_type: NamespaceType,
-        prefix: Option<StyleAtomID>,
-    ) -> Result<Option<StyleAtomID>, UndeclaredPrefix> {
-        Ok(match namespace_type {
-            // `*|x` names every namespace, so it constrains nothing.
-            NamespaceType::Any => None,
-            // `|x` names the absence of one.
-            NamespaceType::None => Some(StyleAtomID::NONE),
-            NamespaceType::Default => self.default,
-            NamespaceType::Named => prefix
-                .and_then(|prefix| self.namespace_of(prefix))
-                .ok_or(UndeclaredPrefix)?
-                .into(),
-        })
     }
 }

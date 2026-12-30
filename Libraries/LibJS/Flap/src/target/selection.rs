@@ -23,10 +23,25 @@ pub(crate) fn select_program(
     let functions = std::mem::take(&mut program.handlers)
         .into_iter()
         .map(|mut handler| -> Result<_, CompileError> {
+            // Constants have their values from here on, so more scales and displacements can be part of an address.
+            low_ir::optimize::fuse_scaled_addresses(&mut handler.instructions);
+            low_ir::optimize::select_register_additions(&mut handler.instructions);
+            low_ir::optimize::fold_effective_addresses(&mut handler.instructions);
+            low_ir::optimize::select_high_mask_comparisons(&mut handler.instructions);
+            low_ir::optimize::store_low_bits_directly(&mut handler.instructions);
+            low_ir::optimize::convert_boxed_integers_directly(&mut handler.instructions);
+            match architecture {
+                Architecture::X86_64 => low_ir::optimize::select_shifts_for_wide_masks(&mut handler.instructions),
+                Architecture::Aarch64 => low_ir::optimize::select_all_bits_branches(&mut handler.instructions),
+            }
             materialize_program_counter_reads(&mut handler.instructions)
                 .map_err(|message| selection_error(&handler.name, message))?;
-            if architecture == Architecture::X86_64 {
-                schedule_x86_relational_operand_loads(&mut handler.instructions);
+            match architecture {
+                Architecture::X86_64 => schedule_x86_relational_operand_loads(&mut handler.instructions),
+                Architecture::Aarch64 => low_ir::optimize::use_pinned_vm_in_addresses(
+                    &mut handler.instructions,
+                    super::registers::aarch64::X20,
+                ),
             }
             orient_commutative_updates(&mut handler.instructions);
             split_rematerializable_live_ranges_across_calls(&mut handler.instructions);

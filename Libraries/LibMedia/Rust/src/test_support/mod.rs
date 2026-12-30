@@ -24,8 +24,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+pub mod demuxed_frames;
 #[cfg(target_os = "macos")]
 pub mod io_surface;
+pub mod picture_feed;
 // The helpers that load test media into a stream and create its demuxer.
 pub mod streams;
 
@@ -41,6 +43,18 @@ pub fn test_media_path(path: &str) -> PathBuf {
 pub fn read_test_file(path: &str) -> Vec<u8> {
     let path = test_media_path(path);
     std::fs::read(&path).unwrap_or_else(|error| panic!("Reading {}: {error}", path.display()))
+}
+
+// For a test that cannot run without a hardware or system decoder that this machine lacks. Machines that must have
+// every such decoder set LADYBIRD_REQUIRE_SYSTEM_DECODERS, which makes this fail the test.
+pub fn skip_unless_decoders_are_required(reason: impl std::fmt::Display) {
+    let decoders_are_required =
+        std::env::var_os("LADYBIRD_REQUIRE_SYSTEM_DECODERS").is_some_and(|value| !value.is_empty());
+    assert!(
+        !decoders_are_required,
+        "{reason}, and LADYBIRD_REQUIRE_SYSTEM_DECODERS is set"
+    );
+    eprintln!("{reason}, skipping");
 }
 
 pub fn hexadecimal(bytes: &[u8]) -> String {

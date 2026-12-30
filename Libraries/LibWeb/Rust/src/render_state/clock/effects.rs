@@ -278,7 +278,7 @@ impl Lane {
         // Every tick samples over the record the host installed.
         let host_record = self.host_record(state, row);
         let arena = state.arena.arena();
-        let reference_box = crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), row);
+        let reference_box = crate::painting::ffi::committed_transform_reference_box_size(&arena.paintable_rows(), row);
         let bounds = SampleBounds {
             scroll_snaps,
             subtree_follows: inheriting.covers_subtree,
@@ -396,7 +396,7 @@ impl Lane {
                 continue;
             } else {
                 let (engine, arena) = state.engine_and_arena();
-                let reference_box = super::hover::transform_reference_box(arena, node);
+                let reference_box = super::hover::transform_reference_box_size(arena, node);
                 let shown = transitions
                     .sample(engine, elapsed, reference_box, scroll_snaps)
                     .and_then(|(sample, overlay)| {
@@ -511,7 +511,7 @@ impl Lane {
             let mut inherited = AnimatedOverlay::default();
             for &property in properties {
                 if let Some(entry) = overlay.get(property) {
-                    inherited.set_owned(property, entry.clone_value(), true, false);
+                    inherited.set_owned(property, entry.value.clone(), true, false);
                 }
             }
             match state
@@ -617,7 +617,7 @@ impl Lane {
                 let mut inherited = AnimatedOverlay::default();
                 for &property in &inherited_properties {
                     if let Some(entry) = overlay.get(property) {
-                        inherited.set_owned(property, entry.clone_value(), true, false);
+                        inherited.set_owned(property, entry.value.clone(), true, false);
                     }
                 }
                 let host_record = state.engine_ref().host_record(host_record).ok_or(NeedsHost)?.clone();

@@ -9,7 +9,7 @@ use crate::painting::record::trace::Observer;
 
 use crate::css::css_pixels::{CssPixelRect, CssPixelSize};
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
-use crate::painting::chrome_geometry::{ChromeGeometry, maximum_scroll_offset, minimum_scroll_offset};
+use crate::painting::chrome_geometry::{ChromeGeometry, scroll_offset_bounds};
 use crate::painting::display_list::commands::*;
 use crate::painting::ffi::ScrollDirection;
 use crate::painting::paintable_geometry;
@@ -105,7 +105,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if !self.records_per_box_wheel_hit_test_targets {
             return;
         }
-        if !self.is_visible(paintable) || !self.visible_for_hit_testing(paintable) {
+        if !self.visibility_is_visible(paintable) || !self.visible_for_hit_testing(paintable) {
             return;
         }
         let scale = self.inputs.device_pixels_per_css_pixel;
@@ -138,7 +138,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if self.inputs.uncaptured.has_blocking_wheel_event_region_covering_viewport {
             return;
         }
-        if !self.is_visible(paintable) || !self.visible_for_hit_testing(paintable) {
+        if !self.visibility_is_visible(paintable) || !self.visible_for_hit_testing(paintable) {
             return;
         }
         if !self
@@ -147,8 +147,10 @@ impl<O: Observer> PaintRecorder<'_, O> {
         {
             return;
         }
-        for border_box_rect in paintable_geometry::absolute_border_box_rects_of_fragments(self.source, paintable) {
-            let rect = css_rect_to_device_rect(border_box_rect, self.inputs.device_pixels_per_css_pixel);
+        let space = self.space_inside(paintable);
+        for border_box_rect in paintable_geometry::page_border_box_rects_of_fragments(self.source, paintable) {
+            let rect =
+                css_rect_to_device_rect(border_box_rect.in_space(space), self.inputs.device_pixels_per_css_pixel);
             if rect.is_empty() {
                 continue;
             }
@@ -159,8 +161,10 @@ impl<O: Observer> PaintRecorder<'_, O> {
     }
 
     fn record_main_thread_wheel_event_region(&mut self, paintable: NodeSlotId) {
-        for border_box_rect in paintable_geometry::absolute_border_box_rects_of_fragments(self.source, paintable) {
-            let rect = css_rect_to_device_rect(border_box_rect, self.inputs.device_pixels_per_css_pixel);
+        let space = self.space_inside(paintable);
+        for border_box_rect in paintable_geometry::page_border_box_rects_of_fragments(self.source, paintable) {
+            let rect =
+                css_rect_to_device_rect(border_box_rect.in_space(space), self.inputs.device_pixels_per_css_pixel);
             if rect.is_empty() {
                 continue;
             }
@@ -176,13 +180,16 @@ impl<O: Observer> PaintRecorder<'_, O> {
         ignores_pointer_input: bool,
     ) -> Option<CompositorScrollbar> {
         let chrome_geometry = ChromeGeometry::for_recording(self.source, self.inputs);
-        let scrollbar = chrome_geometry.compute_scrollbar_data(paintable, direction, false)?;
+        let space = self.space_inside(paintable);
+        let scrollbar = chrome_geometry.compute_scrollbar_data(paintable, direction, false, space)?;
         let expanded = chrome_geometry
-            .compute_scrollbar_data(paintable, direction, true)
+            .compute_scrollbar_data(paintable, direction, true, space)
             .expect("an enlarged scrollbar must exist when the regular scrollbar exists");
         let scale = self.inputs.device_pixels_per_css_pixel;
-        let min_scroll_offset = css_point_to_device_point(minimum_scroll_offset(self.source, paintable), scale);
-        let max_scroll_offset = css_point_to_device_point(maximum_scroll_offset(self.source, paintable), scale);
+        let (minimum_scroll_offset, maximum_scroll_offset) =
+            scroll_offset_bounds(self.source, paintable).unwrap_or_default();
+        let min_scroll_offset = css_point_to_device_point(minimum_scroll_offset, scale);
+        let max_scroll_offset = css_point_to_device_point(maximum_scroll_offset, scale);
         let vertical = direction == ScrollDirection::Vertical;
         Some(CompositorScrollbar {
             scroll_node_index: self.data(paintable).own_scroll_node_index,
@@ -226,6 +233,17 @@ impl<O: Observer> PaintRecorder<'_, O> {
         if let Some(scrollbar) = self.compositor_scrollbar_for(paintable, direction, ignores_pointer_input) {
             self.recorder.compositor_scrollbar(scrollbar);
         }
+    }
+
+    /// Whether [`Self::record_async_scrolling_metadata`] may record anything for the box, which it does for few boxes.
+    pub(crate) fn may_record_async_scrolling_metadata(&self, paintable: NodeSlotId) -> bool {
+        self.records_per_box_wheel_hit_test_targets
+            || self
+                .source
+                .node_has_dom_paint_fact(paintable, DomPaintFact::InsideBlockingWheelEventHandler)
+            || self
+                .source
+                .node_has_dom_paint_fact(paintable, DomPaintFact::NestedNavigableContainer)
     }
 
     pub(crate) fn record_async_scrolling_metadata(&mut self, paintable: NodeSlotId) {

@@ -8,16 +8,23 @@
 
 use crate::painting::record::trace::Observer;
 
+use crate::css::css_enums::{empty_cells, visibility};
 use crate::css::display::FfiDisplay;
-use crate::layout::node_data::NodeSlotId;
+use crate::fast_hash::FastMap;
+use crate::layout::LayoutNodeArena;
+use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
+use crate::layout::node_facts::NodeShape;
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::paint_order;
-use crate::painting::paint_read::PaintRead;
+use crate::painting::paint_read::{PaintRead, PaintRow};
 use crate::painting::paintable_geometry;
 use crate::painting::record::PaintRecorder;
+use crate::painting::record::change_ticks::RowPaintChange;
 use crate::painting::record::paint::background::paint_resolved_background;
-use crate::painting::record::paint::background_resolution::{BackgroundPaintInputs, resolve_background_layers};
+use crate::painting::record::paint::background_resolution::{
+    BackgroundPaintInputs, background_color_animation_effect, resolve_background_layers,
+};
 use crate::painting::style_queries;
 
 /// Whether a box with this display is a table part whose background is painted in the cells that originate in it:
@@ -27,6 +34,50 @@ pub(crate) fn paints_background_in_cells(display: FfiDisplay) -> bool {
         || display.is_table_row_group_kind()
         || display.is_table_column()
         || display.is_table_column_group()
+}
+
+/// https://drafts.csswg.org/css-tables-3/#drawing-cell-backgrounds
+fn cell_shows_backgrounds(arena: &impl PaintRead, cell: NodeSlotId) -> bool {
+    // Anonymous table-cells added by the missing cells fixup step do not render any of their backgrounds.
+    arena.node_flags_if_live(cell) & NodeFlag::IsMissingTableCell as u32 == 0
+        && arena
+            .node_style_if_live(cell)
+            .is_some_and(|style| style.visibility() == visibility::VISIBLE)
+        && !is_empty_cell_hidden_by_property(arena, cell)
+}
+
+/// https://www.w3.org/TR/CSS22/tables.html#empty-cells
+pub(crate) fn is_empty_cell_hidden_by_property(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena
+        .node_style_if_live(node)
+        .is_some_and(|style| style.empty_cells() == empty_cells::HIDE && style.display().is_table_cell())
+        && !paintable_geometry::committed_uses_collapsing_borders_model(arena, node)
+        && !has_content_of_cell(arena, node)
+}
+
+/// "Cells are empty unless they contain one or more of the following: floating content (including empty elements),
+/// in-flow content (including empty elements) other than white space that has been collapsed away by the 'white-space'
+/// property handling."
+fn has_content_of_cell(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    let has_text = arena
+        .committed_side_data(node)
+        .inline_content
+        .as_ref()
+        .is_some_and(|content| {
+            content
+                .fragments
+                .iter()
+                .any(|fragment| fragment.length_in_code_units() != 0)
+                || content.lines.iter().any(|line| line.forced_break.is_some())
+        });
+    has_text
+        || arena.children(node).any(|child| {
+            arena.node(child).is_some_and(|row| {
+                row.kind() != NodeKind::TextNode
+                    && !row.style().is_some_and(|style| style.is_absolutely_positioned())
+                    && (row.is_dom_backed() || row.generated_for() != 0 || has_content_of_cell(arena, child))
+            })
+        })
 }
 
 /// Paints the background of a table row, row group, column or column group.
@@ -45,7 +96,7 @@ pub(crate) fn paint_table_part_background<O: Observer>(recorder: &mut PaintRecor
     let Some(style) = layout_arena.node_style_if_live(paintable) else {
         return;
     };
-    let part_rect = paintable_geometry::absolute_border_box_rect(layout_arena, paintable);
+    let part_rect = recorder.border_box_rect(paintable);
     let resolved = resolve_background_layers(
         recorder,
         paintable,
@@ -60,13 +111,19 @@ pub(crate) fn paint_table_part_background<O: Observer>(recorder: &mut PaintRecor
     let mut inputs = BackgroundPaintInputs {
         part: crate::painting::visual_context::BackgroundPart::Box,
         resolved,
+        color_animation_effect: background_color_animation_effect(recorder, paintable),
         border_radii: BorderRadii::default(),
         image_rendering: style.image_rendering(),
         is_root_element: false,
         visible_device_rect: None,
+        style_on_line: None,
     };
-    for cell in originating_cells(layout_arena, paintable) {
-        let cell_rect = paintable_geometry::absolute_border_box_rect(layout_arena, cell);
+    let space = recorder.space_inside(paintable);
+    for cell in originating_cells(layout_arena, paintable, &mut recorder.cells_by_column) {
+        if !cell_shows_backgrounds(layout_arena, cell) {
+            continue;
+        }
+        let cell_rect = paintable_geometry::page_border_box_rect(layout_arena, cell).in_space(space);
         let cell_device_rect = recorder.converter.rounded_device_rect(cell_rect);
         inputs.part = crate::painting::visual_context::BackgroundPart::Cell(cell.index);
         inputs.visible_device_rect = Some(cell_device_rect);
@@ -77,8 +134,24 @@ pub(crate) fn paint_table_part_background<O: Observer>(recorder: &mut PaintRecor
     }
 }
 
-/// The cells that originate in a table row, row group, column or column group, in paint order.
-pub(crate) fn originating_cells(arena: &impl PaintRead, part: NodeSlotId) -> Vec<NodeSlotId> {
+/// The cells of each table asked about, by grid column. The tables must not change while this is in use.
+pub(crate) type CellsByColumn = FastMap<NodeSlotId, Vec<(u32, NodeSlotId)>>;
+
+fn cells_by_column_of_table(arena: &impl PaintRead, table: NodeSlotId) -> Vec<(u32, NodeSlotId)> {
+    let mut cells = Vec::new();
+    for_each_row_of_table(arena, table, |row| push_cells_of_row(arena, row, &mut cells));
+    let column_of = |cell| paintable_geometry::committed_table_column_range(arena, cell).0;
+    let mut cells: Vec<_> = cells.into_iter().map(|cell| (column_of(cell), cell)).collect();
+    cells.sort_by_key(|&(column, _)| column);
+    cells
+}
+
+/// The cells that originate in a table row, row group, column or column group.
+pub(crate) fn originating_cells(
+    arena: &impl PaintRead,
+    part: NodeSlotId,
+    cells_by_column: &mut CellsByColumn,
+) -> Vec<NodeSlotId> {
     let mut cells = Vec::new();
     let display = style_queries::display(arena, part);
     if display.is_table_row() {
@@ -92,22 +165,44 @@ pub(crate) fn originating_cells(arena: &impl PaintRead, part: NodeSlotId) -> Vec
     } else {
         // A cell originates in a column if the first grid column it occupies belongs to the column box.
         let (start, span) = paintable_geometry::committed_table_column_range(arena, part);
-        let Some(table) = table_box_of(arena, part) else {
+        let Some(table) = table_of_column(arena, part) else {
             return cells;
         };
-        for_each_row_of_table(arena, table, |row| {
-            paint_order::for_each_paint_child(arena, row, |cell| {
-                if !style_queries::display(arena, cell).is_table_cell() {
-                    return;
-                }
-                let (column, _) = paintable_geometry::committed_table_column_range(arena, cell);
-                if column >= start && column < start + span {
-                    cells.push(cell);
-                }
-            });
-        });
+        let table_cells = cells_by_column
+            .entry(table)
+            .or_insert_with(|| cells_by_column_of_table(arena, table));
+        let first_cell_from = |grid_column| table_cells.partition_point(|&(column, _)| column < grid_column);
+        let cells_of_part = &table_cells[first_cell_from(start)..first_cell_from(start + span)];
+        cells.extend(cells_of_part.iter().map(|&(_, cell)| cell));
     }
     cells
+}
+
+impl LayoutNodeArena {
+    pub(crate) fn note_backgrounds_behind_cell_changed(&mut self, node: NodeSlotId) {
+        let rows = self.paintable_rows();
+        if style_queries::display(&rows, node).is_table_cell()
+            && let Some(row) = paint_order::paint_parent(&rows, node)
+        {
+            self.note_backgrounds_in_cells_of_part_changed(row);
+        }
+    }
+
+    pub(crate) fn note_backgrounds_in_cells_of_part_changed(&mut self, part: NodeSlotId) {
+        let mut ancestor = Some(part);
+        while let Some(node) = ancestor {
+            let rows = self.paintable_rows();
+            let display = style_queries::display(&rows, node);
+            ancestor = paint_order::paint_parent(&rows, node);
+            if display.is_table_inside() {
+                self.note_paint_change_keeping_own_ink_overflow(node, RowPaintChange::ORDER);
+            }
+            if !paints_background_in_cells(display) {
+                return;
+            }
+            self.note_paint_change_keeping_own_ink_overflow(node, RowPaintChange::DRAWING);
+        }
+    }
 }
 
 fn push_cells_of_row(arena: &impl PaintRead, row: NodeSlotId, cells: &mut Vec<NodeSlotId>) {
@@ -135,8 +230,12 @@ fn for_each_row_of_table(arena: &impl PaintRead, table: NodeSlotId, mut callback
 }
 
 /// The table box that a column or column group box belongs to.
-fn table_box_of(arena: &impl PaintRead, part: NodeSlotId) -> Option<NodeSlotId> {
-    let mut ancestor = paint_order::paint_parent(arena, part);
+pub(crate) fn table_of_column(arena: &impl PaintRead, node: NodeSlotId) -> Option<NodeSlotId> {
+    let display = style_queries::display(arena, node);
+    if !display.is_table_column() && !display.is_table_column_group() {
+        return None;
+    }
+    let mut ancestor = paint_order::paint_parent(arena, node);
     while let Some(node) = ancestor {
         if style_queries::display(arena, node).is_table_inside() {
             return Some(node);

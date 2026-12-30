@@ -1,0 +1,12 @@
+initial: about:newtab, not_controllable
+observer: true, controlled_by_other_extensions
+new tab URL in manifest: true
+new tab setting: true, controlled_by_this_extension
+tab 1: Extension new tab
+tab 2: Extension new tab
+relative tab URL: true
+relative update URL: true
+new window: Extension new tab
+relative window URL: true
+other extension's window: Extension new tab
+restored: about:newtab, not_controllable

@@ -19,6 +19,7 @@ use crate::ir::BinaryOp;
 use crate::ir::Comparison;
 use crate::ir::NodeId;
 use crate::ir::value;
+use core::cmp::Ordering;
 
 /// The condition of an int32 comparison.
 pub(super) fn int32_condition(comparison: Comparison) -> Condition {
@@ -39,8 +40,8 @@ pub(super) fn int32_condition(comparison: Comparison) -> Condition {
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_check_int32(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let (input, output) = (self.input(node, 0), self.output(node));
-        self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, exit);
+        let (input, output, scratch) = (self.input(node, 0), self.output(node), self.pinned.scratch);
+        self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, scratch, exit);
         self.masm.move32(output, input);
     }
 
@@ -60,46 +61,42 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// Branches to `target` if either input of `node` is strictly equal to a value exactly when their bits are.
     pub(super) fn branch_if_identity_comparable(&mut self, node: NodeId, target: Label) {
-        let (scratch, temp) = (self.pinned.scratch, self.temp(node, 0));
+        let scratch = self.pinned.scratch;
         for input in 0..2 {
             let value = self.input(node, input);
-            self.masm.shr64_imm(scratch, value, 48);
-            // Objects and symbols only differ in the second lowest tag bit,
-            // undefined and null in the lowest.
-            self.masm.or32_imm(temp, scratch, 2);
+            self.masm.extract_high16_for_compare(scratch, value);
             self.masm
-                .branch32_imm(Condition::Equal, temp, i32::from(value::OBJECT_TAG | 2), target);
+                .branch_extracted_high16(Condition::Equal, scratch, value::OBJECT_TAG, target);
+            self.branch_on_nullish(Condition::Equal, value, target);
             self.masm
-                .branch32_imm(Condition::Equal, scratch, i32::from(value::BOOLEAN_TAG), target);
-            self.masm.or32_imm(temp, scratch, 1);
-            self.masm
-                .branch32_imm(Condition::Equal, temp, i32::from(value::NULL_TAG), target);
+                .branch_extracted_high16(Condition::Equal, scratch, value::SYMBOL_TAG, target);
+            self.branch_on_tag(Condition::Equal, value, value::BOOLEAN_TAG, scratch, target);
         }
     }
 
-    /// `dst` = the tagged value of the int32 in `int32`.
+    /// `dst` = the tagged value of the `Repr::Int32` value in `int32`.
     pub(super) fn emit_box_int32(&mut self, dst: Gpr, int32: Gpr) {
-        self.masm.move32(dst, int32);
-        self.masm.insert_high16(dst, value::INT32_TAG);
+        self.masm.set_high16(dst, int32, value::INT32_TAG);
     }
 
     /// `dst` = the tagged boolean of the 0 or 1 in `boolean`.
     pub(super) fn emit_box_bool(&mut self, dst: Gpr, boolean: Gpr) {
-        self.masm.move32(dst, boolean);
-        self.masm.insert_high16(dst, value::BOOLEAN_TAG);
+        self.masm.zero_extend32_with_high16(dst, boolean, value::BOOLEAN_TAG);
     }
 
     /// `dst` = the tagged value of the value of representation `repr` in
     /// register number `register` of either class.
     pub(super) fn emit_box_register(&mut self, dst: Gpr, register: u8, repr: Repr) {
         match super::register_of(register) {
+            super::Register::General(register) if repr == Repr::Int32 => self.emit_box_int32(dst, register),
             super::Register::General(register) => self.emit_box(dst, register, repr),
             super::Register::Float(register) => self.box_number(dst, register),
         }
     }
 
     /// `dst` = the tagged value of `value`, whose representation is `repr`.
-    /// `dst` may be `value`.
+    /// `dst` may be `value`. Only the low 32 bits of an int32 have to be those of a `Repr::Int32` value, since runtime
+    /// functions return int32 values with anything in the other ones.
     pub(super) fn emit_box(&mut self, dst: Gpr, value: Gpr, repr: Repr) {
         match repr {
             Repr::Tagged => {
@@ -107,7 +104,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     self.masm.move64(dst, value);
                 }
             }
-            Repr::Int32 => self.emit_box_int32(dst, value),
+            Repr::Int32 => self.masm.zero_extend32_with_high16(dst, value, value::INT32_TAG),
             Repr::Bool => self.emit_box_bool(dst, value),
             Repr::Float64 => {
                 let number = Self::lowering_fpr(0);
@@ -138,6 +135,17 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                         let exit = self.exit_site(node);
                         self.masm.branch_sub32_imm_overflow(output, lhs, imm as i32, exit);
                     }
+                    BinaryOp::Mul => {
+                        let exit = self.exit_site(node);
+                        let factor = imm.cast_signed();
+                        // A zero product is -0 if one operand is negative and the other one is zero.
+                        match factor.cmp(&0) {
+                            Ordering::Less => self.masm.branch32_imm(Condition::Equal, lhs, 0, exit),
+                            Ordering::Equal => self.masm.branch32_imm(Condition::LessThan, lhs, 0, exit),
+                            Ordering::Greater => {}
+                        }
+                        self.masm.branch_mul32_imm_overflow(output, lhs, factor, exit);
+                    }
                     BinaryOp::BitwiseAnd => self.masm.and32_imm(output, lhs, imm),
                     BinaryOp::BitwiseOr => self.masm.or32_imm(output, lhs, imm),
                     BinaryOp::BitwiseXor => self.masm.xor32_imm(output, lhs, imm),
@@ -149,9 +157,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                         self.masm.shr32_imm(output, lhs, (imm & 31) as u8);
                         self.masm.branch32_imm(Condition::LessThan, output, 0, exit);
                     }
-                    BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                        unreachable!("only additive, bitwise and shift operations take immediates")
-                    }
+                    BinaryOp::Div | BinaryOp::Mod => unreachable!("not lowered here"),
                 }
                 return;
             }
@@ -168,6 +174,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             BinaryOp::Mul => {
                 let exit = self.exit_site(node);
                 self.masm.branch_mul32_overflow(output, lhs, rhs, exit);
+                // Squaring an int32 cannot produce -0.
+                if lhs == rhs {
+                    return;
+                }
                 // A zero product is -0 if either operand is negative.
                 let nonzero = self.masm.new_label();
                 self.masm.branch_test32(Condition::NonZero, output, u32::MAX, nonzero);

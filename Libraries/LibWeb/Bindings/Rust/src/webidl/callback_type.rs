@@ -13,8 +13,8 @@ use libjs_rust::api::{NativeFunction, PropertyKey, Value};
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::dom_event::DomEvent;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::dom::event::AnyEvent;
 
 unsafe extern "C" {
     /// Runs the WebIDL::NativeCallbackSteps with the DOM::Event, or with null.
@@ -35,13 +35,13 @@ pub extern "C" fn web_webidl_create_native_callback(
         vm,
         CppCell::from_lent(steps),
         |vm, steps| {
-            let event = DomEvent::of_value(vm.argument(0)).map_or(core::ptr::null_mut(), |event| event.as_ptr());
+            let event = AnyEvent::of_value(vm.argument(0)).map_or(core::ptr::null_mut(), |event| event.as_ptr());
             // SAFETY: The function keeps the steps alive, and the argument keeps the event alive.
             unsafe { web_webidl_run_native_callback_steps(steps.as_ptr(), event) };
             Ok(Value::UNDEFINED)
         },
         0,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(settings_object.realm()),
         None,
         None,

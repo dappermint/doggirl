@@ -28,7 +28,9 @@ use crate::ir::Op;
 use crate::ir::ShapeCheck;
 use crate::snapshot::AccessorFunctionSnapshot;
 use crate::snapshot::CellId;
+use crate::snapshot::DirectCallTarget;
 use crate::snapshot::Intrinsic;
+use crate::snapshot::OptionalRow;
 use crate::snapshot::PropertyCacheEntrySnapshot;
 use crate::snapshot::PropertyCacheEntryType;
 use crate::snapshot::PropertyCacheKind;
@@ -46,6 +48,11 @@ pub(super) enum Holder {
         validity: CellId,
         valid: bool,
     },
+    /// In the object the access is on, which holds the value an accessor of
+    /// its prototype chain keeps there, while the `WatchpointSet` cell
+    /// `validity` is valid (and it was valid when the snapshot was taken if
+    /// `valid`).
+    ReceiverValue { validity: CellId, valid: bool },
 }
 
 /// What an access does where an entry applies.
@@ -99,9 +106,10 @@ pub(super) struct CacheEntry {
     pub prototype_property_inline_executable: Option<u32>,
     /// The target through which code may call the function
     /// `prototype_property` holds directly.
-    pub prototype_property_direct_call: Option<crate::snapshot::DirectCallTarget>,
+    pub prototype_property_direct_call: OptionalRow<DirectCallTarget>,
     /// The watchpoint set that stays valid while the prototype holds
-    /// `prototype_property`, if there is one.
+    /// `prototype_property`, or an accessor with `accessor_function`, if
+    /// there is one.
     pub prototype_property_watchpoint: Option<CellId>,
 }
 
@@ -117,6 +125,15 @@ impl CacheEntry {
             }),
             _ => None,
         };
+        // NB: An entry of the prototype chain without a prototype is for the
+        //     value an accessor of the chain keeps on the object.
+        let inherited_holder = || match (entry.prototype, entry.prototype_chain_validity) {
+            (None, Some(validity)) => Some(Holder::ReceiverValue {
+                validity,
+                valid: entry.prototype_chain_valid,
+            }),
+            _ => prototype_holder(),
+        };
         let (shape, action) = match entry.entry_type {
             PropertyCacheEntryType::GetOwnProperty if entry.prototype.is_none() => (
                 entry.shape?,
@@ -128,7 +145,7 @@ impl CacheEntry {
             PropertyCacheEntryType::GetPropertyInPrototypeChain => (
                 entry.shape?,
                 Action::Get {
-                    holder: prototype_holder()?,
+                    holder: inherited_holder()?,
                     offset: entry.property_offset,
                 },
             ),
@@ -205,12 +222,21 @@ impl CacheEntry {
     /// may call it there: in the receiver (no prototype) or in a prototype,
     /// at an offset. Setters are only called in prototypes.
     pub fn accessor_location(&self, part: AccessorPart) -> Option<(Option<CellId>, u32)> {
-        let prototype = |holder: Holder| match holder {
-            Holder::Receiver => None,
-            Holder::Prototype { prototype, .. } => Some(prototype),
-        };
         match (self.action, part) {
-            (Action::Get { holder, offset }, AccessorPart::Getter) => Some((prototype(holder), offset)),
+            (
+                Action::Get {
+                    holder: Holder::Receiver,
+                    offset,
+                },
+                AccessorPart::Getter,
+            ) => Some((None, offset)),
+            (
+                Action::Get {
+                    holder: Holder::Prototype { prototype, .. },
+                    offset,
+                },
+                AccessorPart::Getter,
+            ) => Some((Some(prototype), offset)),
             (
                 Action::Set {
                     holder: Holder::Prototype { prototype, .. },
@@ -223,12 +249,12 @@ impl CacheEntry {
     }
 
     /// Whether the entry calls the `part` of an accessor of a function the
-    /// compiler may inline.
+    /// compiler may inline or call directly.
     pub fn calls_accessor(&self, part: AccessorPart) -> bool {
         self.accessor_location(part).is_some()
             && self
                 .accessor_function
-                .is_some_and(|function| function.inline_executable.is_some())
+                .is_some_and(|function| function.inline_executable.is_some() || !function.direct_call.is_empty())
     }
 }
 

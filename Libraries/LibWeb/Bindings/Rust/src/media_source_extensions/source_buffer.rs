@@ -19,22 +19,26 @@ use std::rc::Rc;
 
 use ak::Utf16String;
 use ak::time::Duration;
-use libjs_rust::api::{Gc, Realm, Throw, Trace, Value, Vm};
+use libjs_rust::api::{Gc, Realm, RecordedCell, Throw, Trace, Value, Vm};
 use libmedia_rust::media_source_extensions::source_buffer_processor as processor;
 use libmedia_rust::track::Track;
-use libmediaclient_rust::ffi::FfiTrack;
 use libmediaclient_rust::remote_source_buffer::RemoteSourceBuffer;
+use libweb_rust::dom::bindings::{
+    HAVE_NOTHING, MediaObject, media_object, media_ready_state, media_source_metadata_available,
+    update_media_ready_state,
+};
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::conversions::BufferSource;
-use crate::bindings::dom_node::dom_exception;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, interface_cell};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard::string_to_code_points;
 use crate::html::audio_track::AudioTrack;
 use crate::html::audio_track_list::AudioTrackList;
+use crate::html::html_media_element;
 use crate::html::text_track::TextTrackKind;
 use crate::html::text_track_list::TextTrackList;
 use crate::html::time_ranges::{TimeRange, TimeRanges};
@@ -44,12 +48,9 @@ use crate::html::video_track_list::VideoTrackList;
 use crate::media_source_extensions::managed_source_buffer::ManagedSourceBuffer;
 use crate::media_source_extensions::media_source::{
     AnyMediaSource, EndOfStreamError, ReadyState, TrackListKind, create_text_track, media_element_track_list,
-    playback_manager_of, type_is_supported, web_media_source_media_element_add_track,
-    web_media_source_media_element_has_error, web_media_source_media_element_metadata_available,
-    web_media_source_media_element_update_ready_state, web_media_source_queue_media_element_track_event,
+    playback_manager_of, type_is_supported, web_media_source_queue_media_element_track_event,
 };
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 
 /// The parts of the state that the media server publishes for a SourceBuffer which it reads.
 #[derive(Clone, Copy)]
@@ -60,14 +61,6 @@ struct PublishedState {
     buffer_full: bool,
     highest_presentation_timestamp: f64,
     highest_end_time: f64,
-}
-
-unsafe extern "C" {
-    fn web_html_media_element_create_media_track(
-        media_element: *mut c_void,
-        kind: TrackListKind,
-        track: &FfiTrack<'_>,
-    ) -> *mut c_void;
 }
 
 // https://w3c.github.io/media-source/#dom-appendmode
@@ -302,11 +295,7 @@ impl SourceBufferEngine {
             if state.capacity_bytes == 0 {
                 return false;
             }
-            state
-                .buffered_bytes
-                .wrapping_sub(remote_source_buffer.evictable_bytes_lower_bound())
-                .wrapping_add(new_data_size as u64)
-                > state.capacity_bytes
+            remote_source_buffer.buffered_bytes_upper_bound_after_append(new_data_size) > state.capacity_bytes
         };
         if must_wait_for_eviction() {
             ak::dbgln!(
@@ -366,7 +355,7 @@ impl Deref for AnySourceBuffer {
             Self::SourceBuffer(source_buffer) => source_buffer,
             Self::ManagedSourceBuffer(source_buffer) => {
                 let source_buffer: &ManagedSourceBuffer = source_buffer;
-                source_buffer.parent()
+                source_buffer
             }
         }
     }
@@ -376,7 +365,7 @@ impl Deref for AnySourceBuffer {
 #[derive(Trace)]
 pub(crate) struct SourceBuffer {
     event_target: CppEventTarget,
-    this: Cell<Option<Ref<SourceBuffer>>>,
+    this: RecordedCell<Option<Ref<SourceBuffer>>>,
     media_source: AnyMediaSource,
     #[gc(untraced = "the engine holds no cells")]
     engine: OnceCell<SourceBufferEngine>,
@@ -434,12 +423,6 @@ impl Wrappable for SourceBuffer {
     }
 }
 
-impl GetTheParent for SourceBuffer {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// The TextTrackKind of a Media::Track::Kind, numbered as KIND_STRINGS in html/media_track.rs numbers them.
 fn media_track_kind_to_text_track_kind(kind: u8) -> TextTrackKind {
     match kind {
@@ -452,11 +435,11 @@ fn media_track_kind_to_text_track_kind(kind: u8) -> TextTrackKind {
 }
 
 fn source_buffer_removed_error() -> Exception {
-    dom_exception("InvalidStateError", "SourceBuffer has been removed")
+    Exception::dom("InvalidStateError", "SourceBuffer has been removed")
 }
 
 fn source_buffer_updating_error() -> Exception {
-    dom_exception("InvalidStateError", "SourceBuffer is updating")
+    Exception::dom("InvalidStateError", "SourceBuffer is updating")
 }
 
 impl SourceBuffer {
@@ -464,7 +447,7 @@ impl SourceBuffer {
     pub(crate) fn create(vm: &Vm, media_source: AnyMediaSource) -> Ref<Self> {
         let source_buffer = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             media_source,
             engine: OnceCell::new(),
             updating: Cell::new(false),
@@ -590,9 +573,9 @@ impl SourceBuffer {
         // 3. If the [[generate timestamps flag]] equals true and the new value equals "segments",
         //    then throw a TypeError exception and abort these steps.
         if self.published_state().generate_timestamps_flag && mode == AppendMode::Segments {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"Cannot set mode to 'segments' when generate timestamps flag is true",
-            )));
+            return Err(Exception::type_error(
+                "Cannot set mode to 'segments' when generate timestamps flag is true",
+            ));
         }
 
         // 4. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -606,7 +589,7 @@ impl SourceBuffer {
         // 5. If the [[append state]] equals PARSING_MEDIA_SEGMENT, then throw an InvalidStateError exception
         //    and abort these steps.
         if self.published_state().parsing_media_segment {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "Cannot change mode while parsing a media segment",
             ));
@@ -669,7 +652,7 @@ impl SourceBuffer {
         // 5. If the [[append state]] equals PARSING_MEDIA_SEGMENT, then throw an InvalidStateError exception and abort
         //    these steps.
         if self.published_state().parsing_media_segment {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "Cannot set timestampOffset while parsing a media segment",
             ));
@@ -723,9 +706,9 @@ impl SourceBuffer {
         // 3. If the new value is less than 0 or greater than or equal to appendWindowEnd then throw a TypeError exception
         //    and abort these steps.
         if append_window_start < 0.0 || append_window_start >= self.append_window_end.get() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"appendWindowStart must be at least 0 and less than appendWindowEnd",
-            )));
+            return Err(Exception::type_error(
+                "appendWindowStart must be at least 0 and less than appendWindowEnd",
+            ));
         }
 
         // 4. Update the attribute to the new value.
@@ -754,17 +737,15 @@ impl SourceBuffer {
 
         // 3. If the new value equals NaN, then throw a TypeError and abort these steps.
         if append_window_end.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"appendWindowEnd must not be NaN",
-            )));
+            return Err(Exception::type_error("appendWindowEnd must not be NaN"));
         }
 
         // 4. If the new value is less than or equal to appendWindowStart then throw a TypeError exception and abort these
         //    steps.
         if append_window_end <= self.append_window_start.get() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"appendWindowEnd must be greater than appendWindowStart",
-            )));
+            return Err(Exception::type_error(
+                "appendWindowEnd must be greater than appendWindowStart",
+            ));
         }
 
         // 5. Update the attribute to the new value.
@@ -789,14 +770,14 @@ impl SourceBuffer {
         }
 
         // FIXME: Support MediaSourceExtensions in workers.
-        let media_element = self.media_source.media_element_ptr();
-        if media_element.is_null() {
-            return Err(dom_exception("InvalidStateError", "Unsupported in workers"));
-        }
+        // SAFETY: The media element is live, where there is one.
+        let Some(media_element) = (unsafe { DomNode::from_ptr(self.media_source.media_element_ptr()) }) else {
+            return Err(Exception::dom("InvalidStateError", "Unsupported in workers"));
+        };
 
         // 2. If the updating attribute equals true, then throw an InvalidStateError exception and abort these steps.
         if self.updating.get() {
-            return Err(dom_exception("InvalidStateError", "SourceBuffer is already updating"));
+            return Err(Exception::dom("InvalidStateError", "SourceBuffer is already updating"));
         }
 
         // 3. Let recent element error be determined as follows:
@@ -808,12 +789,12 @@ impl SourceBuffer {
         //        but run on the Window HTMLMediaElement on any change to its error attribute and
         //        communicated by using [[port to worker]] implicit messages.
         //        If such a message has not yet been received, then let recent element error be false.
-        // SAFETY: The media element is live.
-        let recent_element_error = unsafe { web_media_source_media_element_has_error(media_element) };
+        let recent_element_error =
+            media_object(media_element.on_main_thread(), media_element.cell(), MediaObject::Error).is_some();
 
         // 4. If recent element error is true, then throw an InvalidStateError exception and abort these steps.
         if recent_element_error {
-            return Err(dom_exception("InvalidStateError", "Element has a recent error"));
+            return Err(Exception::dom("InvalidStateError", "Element has a recent error"));
         }
 
         // 5. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -829,15 +810,8 @@ impl SourceBuffer {
 
         // 7. If the [[buffer full flag]] equals true, then throw a QuotaExceededError exception and abort these steps.
         if self.published_state().buffer_full {
-            let fields = QuotaExceededErrorFields {
-                dom_exception: DOMExceptionFields {
-                    name: Utf16String::from_ascii(b"QuotaExceededError"),
-                    message: Utf16String::from_ascii(b"Buffer is full"),
-                },
-                quota: None,
-                requested: None,
-            };
-            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), &fields))).into());
+            let message = Utf16String::from_ascii(b"Buffer is full");
+            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), message))).into());
         }
 
         Ok(())
@@ -922,12 +896,12 @@ impl SourceBuffer {
         // 2. If the readyState attribute of the parent media source is not in the "open" state
         //    then throw an InvalidStateError exception and abort these steps.
         if self.media_source.ready_state_value() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 3. If the range removal algorithm is running, then throw an InvalidStateError exception and abort these steps.
         if self.range_removal_running.get() {
-            return Err(dom_exception("InvalidStateError", "SourceBuffer is removing a range"));
+            return Err(Exception::dom("InvalidStateError", "SourceBuffer is removing a range"));
         }
 
         // 4. If the updating attribute equals true, then run the following steps:
@@ -962,7 +936,7 @@ impl SourceBuffer {
     pub(crate) fn change_type(&self, cx: &BrandedCallContext<'_>, r#type: Utf16String) -> WebIdlResult<()> {
         // 1. If type is an empty string then throw a TypeError exception and abort these steps.
         if r#type.is_empty() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(b"Type cannot be empty")));
+            return Err(Exception::type_error("Type cannot be empty"));
         }
 
         // 2. If this object has been removed from the sourceBuffers attribute of the parent media source,
@@ -980,7 +954,7 @@ impl SourceBuffer {
         //    with the types specified (currently or previously) of SourceBuffer objects in the sourceBuffers
         //    attribute of the parent media source, then throw a NotSupportedError exception and abort these steps.
         if !type_is_supported(&r#type) {
-            return Err(dom_exception("NotSupportedError", "Type is not supported"));
+            return Err(Exception::dom("NotSupportedError", "Type is not supported"));
         }
 
         // 5. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -1036,24 +1010,18 @@ impl SourceBuffer {
         // 3. If duration equals NaN, then throw a TypeError exception and abort these steps.
         let duration = self.media_source.duration_value();
         if duration.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"MediaSource duration is NaN",
-            )));
+            return Err(Exception::type_error("MediaSource duration is NaN"));
         }
 
         // 4. If start is negative or greater than duration, then throw a TypeError exception and abort these steps.
         if start < 0.0 || start > duration {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"Removal range start is outside of the duration",
-            )));
+            return Err(Exception::type_error("Removal range start is outside of the duration"));
         }
 
         // 5. If end is less than or equal to start or end equals NaN, then throw a TypeError exception and abort
         //    these steps.
         if end <= start || end.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"Removal range end does not follow its start",
-            )));
+            return Err(Exception::type_error("Removal range end does not follow its start"));
         }
 
         // 6. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -1124,8 +1092,8 @@ impl SourceBuffer {
 
         // NB: Step 3.5 of the coded frame removal algorithm is completed here, once frames have been removed from
         //     every track buffer.
-        // SAFETY: The media element is live.
-        unsafe { web_media_source_media_element_update_ready_state(self.media_source.media_element()) };
+        let media_element = self.media_source.media_element_node();
+        update_media_ready_state(media_element.on_main_thread(), media_element.cell());
 
         self.range_removal_running.set(false);
 
@@ -1213,14 +1181,11 @@ impl SourceBuffer {
                     // FIXME: Post an internal `create track` message to [[port to main]] instead if the parent media source
                     //        was constructed in a DedicatedWorkerGlobalScope.
                     //        1. Let new audio track be a new AudioTrack object.
-                    // SAFETY: The media element is live, and C++ returns the live cell of a new AudioTrack.
-                    let new_audio_track = unsafe {
-                        cell_from_abi::<AudioTrack>(web_html_media_element_create_media_track(
-                            media_source.media_element(),
-                            TrackListKind::Audio,
-                            &FfiTrack::lend(&tracks.tracks(TrackListKind::Audio)[index]),
-                        ))
-                    };
+                    // SAFETY: The media element is live.
+                    let media_element = unsafe { DomNode::from_ptr(media_source.media_element()) }
+                        .expect("the parent media source is attached to a media element");
+                    let new_audio_track =
+                        AudioTrack::create(vm, &media_element, &tracks.tracks(TrackListKind::Audio)[index]);
 
                     //        2. Generate a unique ID and assign it to the id property on new audio track.
                     new_audio_track.base().set_id(media_source.next_track_id());
@@ -1250,21 +1215,17 @@ impl SourceBuffer {
 
                     //        6. Let media element be the media element that this SourceBuffer object's parent media source
                     //           is attached to.
-                    let media_element = media_source.media_element();
+                    // NB: The media element from step 5.1 is reused.
 
                     //        7. Add new audio track to the audioTracks attribute on media element.
                     // NOTE: This should trigger AudioTrackList [HTML] logic to queue a task to fire an event named
                     //       addtrack using TrackEvent with the track attribute initialized to new audio track, at the
                     //       AudioTrackList object referenced by the audioTracks attribute on media element.
+                    html_media_element::add_audio_track(vm, &media_element, new_audio_track);
                     // SAFETY: The media element and the track are live.
                     unsafe {
-                        web_media_source_media_element_add_track(
-                            media_element,
-                            TrackListKind::Audio,
-                            cell_into_abi(new_audio_track),
-                        );
                         web_media_source_queue_media_element_track_event(
-                            media_element,
+                            media_element.as_ptr(),
                             TrackListKind::Audio,
                             true,
                             cell_into_abi(new_audio_track),
@@ -1318,14 +1279,11 @@ impl SourceBuffer {
                     // FIXME: Post an internal `create track` message to [[port to main]] instead if the parent media source
                     //        was constructed in a DedicatedWorkerGlobalScope.
                     //        1. Let new video track be a new VideoTrack object.
-                    // SAFETY: The media element is live, and C++ returns the live cell of a new VideoTrack.
-                    let new_video_track = unsafe {
-                        cell_from_abi::<VideoTrack>(web_html_media_element_create_media_track(
-                            media_source.media_element(),
-                            TrackListKind::Video,
-                            &FfiTrack::lend(&tracks.tracks(TrackListKind::Video)[index]),
-                        ))
-                    };
+                    // SAFETY: The media element is live.
+                    let media_element = unsafe { DomNode::from_ptr(media_source.media_element()) }
+                        .expect("the parent media source is attached to a media element");
+                    let new_video_track =
+                        VideoTrack::create(vm, &media_element, &tracks.tracks(TrackListKind::Video)[index]);
 
                     //        2. Generate a unique ID and assign it to the id property on new video track.
                     new_video_track.base().set_id(media_source.next_track_id());
@@ -1355,21 +1313,17 @@ impl SourceBuffer {
 
                     //        6. Let media element be the media element that this SourceBuffer object's parent media source
                     //           is attached to.
-                    let media_element = media_source.media_element();
+                    // NB: The media element from step 5.1 is reused.
 
                     //        7. Add new video track to the videoTracks attribute on media element.
                     // NOTE: This should trigger VideoTrackList [HTML] logic to queue a task to fire an event named addtrack
                     //       using TrackEvent with the track attribute initialized to new video track, at the VideoTrackList
                     //       object referenced by the videoTracks attribute on media element.
+                    html_media_element::add_video_track(vm, &media_element, new_video_track);
                     // SAFETY: The media element and the track are live.
                     unsafe {
-                        web_media_source_media_element_add_track(
-                            media_element,
-                            TrackListKind::Video,
-                            cell_into_abi(new_video_track),
-                        );
                         web_media_source_queue_media_element_track_event(
-                            media_element,
+                            media_element.as_ptr(),
                             TrackListKind::Video,
                             true,
                             cell_into_abi(new_video_track),
@@ -1449,11 +1403,9 @@ impl SourceBuffer {
                     let media_element = media_source.media_element();
 
                     //        7. Add new text track to the textTracks attribute on media element.
-                    // SAFETY: The media element returns the live cell of its list of text tracks.
-                    let media_element_text_tracks = unsafe {
-                        InterfaceCell::from_raw(media_element_track_list(media_element, TrackListKind::Text))
-                    }
-                    .object::<TextTrackList>();
+                    let media_element_text_tracks =
+                        interface_cell(&media_element_track_list(media_element, TrackListKind::Text))
+                            .object::<TextTrackList>();
                     media_element_text_tracks.add_track(vm, new_text_track);
                     // NOTE: This should trigger TextTrackList [HTML] logic to queue a task to fire an event named addtrack
                     //       using TrackEvent with the track attribute initialized to new text track, at the TextTrackList
@@ -1501,7 +1453,8 @@ impl SourceBuffer {
         // AD-HOC: This is handled within SourceBufferProcessor, same as the above inner step 6.
 
         // FIXME: Mirror the following steps to the Window when workers are supported.
-        let media_element = media_source.media_element();
+        let media_element = media_source.media_element_node();
+        let cx = media_element.on_main_thread();
 
         // 7. If the active track flag equals true, then run the following steps:
         // AD-HOC: The spec lists step 8 after this one, but it is meant to be its only substep.
@@ -1512,8 +1465,7 @@ impl SourceBuffer {
             //        the HTMLMediaElement's readyState attribute to HAVE_METADATA.
             // NB: This step is handled by the unified readyState update method on HTMLMediaElement, based on conditions
             //     that Media Source Extensions requires.
-            // SAFETY: The media element is live.
-            unsafe { web_media_source_media_element_update_ready_state(media_element) };
+            update_media_ready_state(cx, media_element.cell());
         }
 
         // 9. If each object in sourceBuffers of the parent media source has [[first initialization segment received
@@ -1525,8 +1477,14 @@ impl SourceBuffer {
             .iter()
             .all(|source_buffer| source_buffer.first_initialization_segment_received.get());
         if all_source_buffers_received_first_initialization_segment {
-            // SAFETY: The media element is live.
-            unsafe { web_media_source_media_element_metadata_available(media_element) };
+            // If the HTMLMediaElement's readyState attribute is HAVE_NOTHING, then set the HTMLMediaElement's readyState
+            // attribute to HAVE_METADATA.
+            // NB: The media data processing steps for when "enough of the media data has been fetched to determine the
+            //     duration of the media resource, its dimensions, and other metadata" set the readyState, and also apply
+            //     to a media source.
+            if media_ready_state(cx, media_element.cell()) == u16::from(HAVE_NOTHING) {
+                media_source_metadata_available(cx, media_element.cell());
+            }
         }
     }
 
@@ -1544,12 +1502,11 @@ impl SourceBuffer {
 
     // https://w3c.github.io/media-source/#sourcebuffer-coded-frame-processing
     fn update_ready_state_and_duration_after_coded_frame_processing(&self, group_end_timestamp: f64) {
-        let media_element = self.media_source.media_element();
+        let media_element = self.media_source.media_element_node();
 
         // AD-HOC: Steps 2-4 (readyState transitions based on new coded frames) are covered by the unified
         //         readyState update method on HTMLMediaElement.
-        // SAFETY: The media element is live.
-        unsafe { web_media_source_media_element_update_ready_state(media_element) };
+        update_media_ready_state(media_element.on_main_thread(), media_element.cell());
 
         // 5. If the media segment contains data beyond the current duration, then run the duration change algorithm with
         //    new duration set to the maximum of the current duration and the group end timestamp.

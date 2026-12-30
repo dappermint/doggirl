@@ -5,7 +5,7 @@
  */
 
 use crate::layout::LayoutNodeArena;
-use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::node_facts::NodeShape;
 use crate::painting::node_painting;
 use crate::painting::paint_read::{PaintRead, PaintRow};
@@ -17,6 +17,10 @@ pub(crate) fn order_for_painting(arena: &impl PaintRead, slot: NodeSlotId) -> i3
     let Some(row) = arena.node(slot).filter(|row| row.is_flex_or_grid_item()) else {
         return 0;
     };
+    // A placeholder follows the editor for layout, but must paint before it so it doesn't cover the caret.
+    if row.dom_paint_facts() & DomPaintFact::Placeholder as u8 != 0 {
+        return -1;
+    }
     let Some(style) = row.style() else {
         return 0;
     };
@@ -125,6 +129,16 @@ fn first_paintable_in_layout_siblings(
 }
 
 pub(crate) fn first_paint_child(layout_arena: &impl PaintRead, slot: NodeSlotId) -> Option<NodeSlotId> {
+    // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    // Nothing in the contents of an element that skips them paints, even what a script had laid out to read it.
+    if layout_arena.node(slot).is_some_and(|row| row.skips_contents()) {
+        return None;
+    }
+    first_laid_out_child(layout_arena, slot)
+}
+
+/// The first child of `slot` that is laid out, whether it paints or is in skipped contents that a script had laid out.
+pub(crate) fn first_laid_out_child(layout_arena: &impl PaintRead, slot: NodeSlotId) -> Option<NodeSlotId> {
     if !layout_arena.paintable_row_is_populated(slot) {
         return None;
     }
@@ -162,12 +176,24 @@ pub(crate) fn next_paint_sibling_of_paint_child(
     }
 }
 
-pub(crate) fn for_each_paint_child(
+pub(crate) fn for_each_paint_child(layout_arena: &impl PaintRead, slot: NodeSlotId, callback: impl FnMut(NodeSlotId)) {
+    for_each_sibling_from(layout_arena, first_paint_child(layout_arena, slot), callback);
+}
+
+/// Calls `callback` for each child of `slot` that is laid out, see [`first_laid_out_child`].
+pub(crate) fn for_each_laid_out_child(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
+    callback: impl FnMut(NodeSlotId),
+) {
+    for_each_sibling_from(layout_arena, first_laid_out_child(layout_arena, slot), callback);
+}
+
+fn for_each_sibling_from(
+    layout_arena: &impl PaintRead,
+    mut child: Option<NodeSlotId>,
     mut callback: impl FnMut(NodeSlotId),
 ) {
-    let mut child = first_paint_child(layout_arena, slot);
     while let Some(current) = child {
         child = next_paint_sibling(layout_arena, current);
         callback(current);
@@ -182,6 +208,24 @@ pub(crate) fn for_each_in_paint_subtree(
     fn visit(layout_arena: &impl PaintRead, slot: NodeSlotId, callback: &mut impl FnMut(NodeSlotId)) {
         callback(slot);
         for_each_paint_child(layout_arena, slot, |child| {
+            visit(layout_arena, child, callback);
+        });
+    }
+
+    if layout_arena.paintable_row_is_populated(root) {
+        visit(layout_arena, root, &mut callback);
+    }
+}
+
+/// Calls `callback` for `root` and everything below it that has a visual context, see [`for_each_laid_out_child`].
+pub(crate) fn for_each_in_laid_out_subtree(
+    layout_arena: &impl PaintRead,
+    root: NodeSlotId,
+    mut callback: impl FnMut(NodeSlotId),
+) {
+    fn visit(layout_arena: &impl PaintRead, slot: NodeSlotId, callback: &mut impl FnMut(NodeSlotId)) {
+        callback(slot);
+        for_each_laid_out_child(layout_arena, slot, |child| {
             visit(layout_arena, child, callback);
         });
     }

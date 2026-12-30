@@ -538,6 +538,14 @@ impl Verifier<'_, '_> {
                         "{context}: input {index} is not the constant {bits:#x} of {repr:?}"
                     ));
                 }
+                if !matches!(
+                    lowering.inputs.get(index),
+                    InputConstraint::RegisterOrConstant | InputConstraint::ShiftAmount | InputConstraint::Anywhere
+                ) {
+                    self.error(format_args!(
+                        "{context}: input {index} is a constant, not in a register"
+                    ));
+                }
                 continue;
             }
             // NB: Slow path calls, and calls that store their operands, read
@@ -557,8 +565,11 @@ impl Verifier<'_, '_> {
 
         // A node may exit at any point after reading its inputs, including
         // after it wrote its temps and its output: exit values must survive both.
-        for temp in allocation.temps {
+        for (index, temp) in allocation.temps.iter().enumerate() {
             self.check_location(Location::Register(*temp), context);
+            if allocation.temps[..index].contains(temp) {
+                self.error(format_args!("{context}: temp r{temp} is there twice"));
+            }
             if allocation.inputs.contains(&Location::Register(*temp)) {
                 self.error(format_args!("{context}: temp r{temp} is also an input"));
             }
@@ -566,8 +577,7 @@ impl Verifier<'_, '_> {
         }
         let clobbered = match lowering.clobbers {
             Clobbers::CallerSaved => self.registers.caller_saved(),
-            Clobbers::Floats => self.registers.caller_saved_fprs(),
-            Clobbers::Nothing => super::RegisterMask::default(),
+            Clobbers::Unsaved | Clobbers::Nothing => super::RegisterMask::default(),
         };
         for register in clobbered.iter() {
             state.remove(Location::Register(register));
@@ -584,12 +594,17 @@ impl Verifier<'_, '_> {
             self.check_exit_values(state, node_id, context);
         }
 
-        // A helper that saves registers can lose any caller-saved GPR the allocation did not
+        // A helper that saves registers can lose any caller-saved register the allocation did not
         // mark as live across it. Inputs and exit values have already been read.
-        if lowering.clobbers == Clobbers::Floats {
+        if lowering.clobbers == Clobbers::Unsaved {
             for register in self.registers.caller_saved_gprs.iter() {
                 if !allocation.live_gprs.contains(crate::asm::Gpr(register)) {
                     state.remove(Location::Register(register));
+                }
+            }
+            for register in self.registers.caller_saved_fprs.iter() {
+                if !allocation.live_fprs.contains(crate::asm::Fpr(register)) {
+                    state.remove(Location::Register(register + super::FPR_BASE));
                 }
             }
         }

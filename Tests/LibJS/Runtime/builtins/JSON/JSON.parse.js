@@ -16,6 +16,28 @@ test("basic functionality", () => {
     });
 });
 
+test("JSON text from a concatenation, a substring, or a conversion", () => {
+    for (const word of ["abc", "café", "水".repeat(80)]) {
+        const text = '["' + word + '",1]';
+        const part = ("prefix" + text + "suffix").slice(6, -6);
+        expect(JSON.parse(text)).toEqual([word, 1]);
+        expect(JSON.parse(part, null)).toEqual([word, 1]);
+        expect(JSON.parse(part, (key, value) => value)).toEqual([word, 1]);
+    }
+
+    let calls = 0;
+    const input = {
+        toString() {
+            ++calls;
+            return JSON.parse('"[42]"');
+        },
+    };
+    expect(JSON.parse(input)).toEqual([42]);
+    expect(calls).toBe(1);
+    expect(() => JSON.parse(Symbol())).toThrow(TypeError);
+    expect(() => JSON.parse("\uFEFF{}")).toThrow(SyntaxError);
+});
+
 test("syntax errors", () => {
     [
         undefined,
@@ -312,6 +334,31 @@ test("special characters at every place in long strings", () => {
     }
 });
 
+test("Latin-1 strings and keys can widen at an escape", () => {
+    for (const length of [0, 7, 8, 15, 16, 31, 32, 63, 64, 127, 255, 256]) {
+        const prefix = "ÿ".repeat(length);
+        const source = prefix + 'é\\n\\"\\\\\\u00ff\\udfff\\u6c34\\t' + prefix;
+        const expected = prefix + 'é\n"\\ÿ\udfff水\t' + prefix;
+        const input = '{"' + source + '":"' + source + '","\\u0031":"é"}';
+        for (const suffix of ["ÿ", "水"]) {
+            const array = JSON.parse("[" + input + ',"' + suffix + '",' + input + "]");
+            expect(array[0][expected]).toBe(expected);
+            expect(array[0][1]).toBe("é");
+            expect(array[1]).toBe(suffix);
+            expect(array[2][expected]).toBe(expected);
+        }
+    }
+});
+
+test("escaped quotes and backslashes do not hide malformed strings", () => {
+    for (const length of [15, 31, 63, 64, 127]) {
+        const start = '"\\t' + "é".repeat(length);
+        for (const end of ['\\"', "\\\\", '\\\n"', '\\u00x1"', '\\u123"', '\\n\u001f"']) {
+            expect(() => JSON.parse(start + end)).toThrow(SyntaxError);
+        }
+    }
+});
+
 test("deeply nested text", () => {
     expect(JSON.parse("[".repeat(1000) + "]".repeat(1000))).toHaveLength(1);
     expect(() => JSON.parse('{"a":'.repeat(1000000) + "1" + "}".repeat(1000000))).toThrow(InternalError);
@@ -329,5 +376,14 @@ test("repeated string values with identical prefixes and suffixes", () => {
     for (let i = 0; i < 3; ++i) {
         expect(JSON.parse('"abcdefgh"')).toBe("abcdefgh");
         expect(JSON.parse(text)).toEqual(values);
+    }
+});
+
+test("long strings that differ away from both ends and the middle", () => {
+    for (const unit of ["x", "é", "水"]) {
+        const first = unit.repeat(12) + "a" + unit.repeat(48);
+        const second = unit.repeat(12) + "b" + unit.repeat(48);
+        const values = [first, second, first, second];
+        expect(JSON.parse(JSON.stringify(values))).toEqual(values);
     }
 });

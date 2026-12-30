@@ -16,6 +16,7 @@ pub struct DirectGetter {
     pub class: DirectGetterClass,
     pub field: DirectGetterField,
     pub wrappers: WrapperOffsets,
+    pub receiver_wrapper: Option<u32>,
 }
 
 /// The receiver must have the given host class, or an implementation in the given id range.
@@ -123,21 +124,28 @@ pub enum WrapperLink {
     /// Skip cells outside the given class by following their compressed pointer at `next`,
     /// or return null if there is no such link.
     OfClass { class: ClassIdRange, next: Option<u32> },
-    /// A pointer to storage containing a compressed pointer. Run the getter if either is missing.
-    Lazy { offset: u32 },
+    /// A pointer to storage containing a compressed pointer to a cell that holds its main world wrapper at `wrapper`.
+    /// Run the getter if any of them is missing.
+    Lazy { offset: u32, wrapper: u32 },
 }
 
-/// Indexed properties of the listed exact host classes. The embedder keeps a read-only
-/// view of either a single item or an array of compressed cell pointers. A stale generation,
-/// extra state or missing index requires ordinary lookup.
+/// Indexed properties of the listed exact host classes, whose implementations hold their main world wrappers.
+/// The embedder keeps a read-only view of either a single item or an array of compressed pointers to wrappables.
+/// A stale generation or a missing index requires ordinary lookup.
+/// The embedder vouches that an index at or past a current, known length has no own property on the wrapper. This
+/// holds for legacy platform objects, whose [[DefineOwnProperty]] at an array index fails or runs the indexed
+/// property setter, so a read there goes to the prototype chain.
+/// Compiled code then walks the prototypes the receiver's shape stores, so the classes have no hooks for
+/// [[GetPrototypeOf]], [[Get]] or [[HasProperty]], which registration asserts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectIndexedGetter {
     pub classes: &'static [u64],
     pub wrapper_implementation: u32,
-    pub wrappers: WrapperOffsets,
+    pub main_world_wrapper: u32,
+    /// How to find the wrapper of an item.
+    pub item_wrappers: WrapperOffsets,
     pub generation: u32,
     pub current_generation: u64,
-    pub extra_state: u32,
     pub length: u32,
     pub items: u32,
     /// When the array is absent, only a non-null entry at this exact index is usable.
@@ -146,11 +154,9 @@ pub struct DirectIndexedGetter {
     pub fixed: Option<FixedIndexedStorage>,
 }
 
-/// Implementations with this flag set own an immutable array of full cell pointers instead.
+/// Implementations with this flag set have an array that never changes, whatever its generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FixedIndexedStorage {
     pub flags: u32,
     pub mask: u8,
-    pub length: u32,
-    pub items: u32,
 }

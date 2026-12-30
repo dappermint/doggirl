@@ -5,26 +5,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::rendering::render_nodes::create_delay_render_node;
+use libweb_webaudio::rendering::render_nodes::create_delay_render_node;
 
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#DelayNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct DelayNode {
     node: AudioNode,
 
@@ -32,29 +27,7 @@ pub(crate) struct DelayNode {
     delay_time: Ref<AudioParam>,
 }
 
-impl Inherits<AudioNode> for DelayNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for DelayNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for DelayNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(DelayNode, AudioNode);
 
 pub(crate) struct DelayOptions {
     pub parent: AudioNodeOptions,
@@ -71,9 +44,9 @@ impl DelayNode {
             || options.max_delay_time >= MAXIMUM_DELAY_TIME_SECONDS
             || options.max_delay_time.is_nan()
         {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"Max delay time must be between 0 and 180 seconds exclusive"),
+                "Max delay time must be between 0 and 180 seconds exclusive",
             ));
         }
         Ok(())
@@ -112,15 +85,9 @@ impl DelayNode {
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#DelayNode
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
-
         // FIXME: Set tail-time to yes
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
         node.node.queue_render_node_creation(create_delay_render_node(
             node.node.node_id(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,

@@ -14,8 +14,8 @@ use libjs_rust::api::{MarkedVec, Trace, Vm};
 
 use super::speech_synthesis_voice::SpeechSynthesisVoice;
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 
 #[derive(Trace)]
@@ -33,18 +33,12 @@ impl Wrappable for SpeechSynthesis {
     }
 }
 
-impl GetTheParent for SpeechSynthesis {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the bindings call every method of an implementation for its WebIDL result, whether or not it can fail"
 )]
 impl SpeechSynthesis {
-    fn create(vm: &Vm) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm) -> Ref<Self> {
         let synthesis = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             pending: false,
@@ -87,10 +81,4 @@ impl SpeechSynthesis {
         voices.extend_from_slice(&self.voices);
         Ok(voices)
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_speech_synthesis_create() -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    cell_into_abi(SpeechSynthesis::create(vm))
 }

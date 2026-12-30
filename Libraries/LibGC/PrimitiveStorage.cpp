@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/BuiltinWrappers.h>
 #include <AK/Checked.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/System.h>
 #include <LibGC/PrimitiveStorage.h>
+#include <RustFFI.h>
+#include <stdlib.h>
 
 extern "C" {
 GC_API FlatPtr js_primitive_storage_cage_base = 0;
@@ -59,6 +62,25 @@ ErrorOr<void> PrimitiveStorage::ensure_cage()
     return m_allocator.ensure_cage();
 }
 
+// LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=<n> caps the cage at n GiB, rounded down to a power of two and up to the minimum, so
+// that tests can run with the smaller cage of a small address space.
+static size_t largest_cage_size()
+{
+    char const* env = getenv("LIBGC_PRIMITIVE_STORAGE_CAGE_GIB");
+    if (!env || !*env) {
+        // NB: The process reserves the cage early on. So in a small address space, the cage and its guard take no more
+        //     than 5/16 of it, unless the smallest cage does: The process heap, the cells, the compilers of every
+        //     thread and the stacks have to fit in the rest.
+        auto share = FFI::rust_gc_address_space_size() / 16 * 5;
+        auto cage_size = PrimitiveStorage::default_cage_size;
+        while (cage_size > PrimitiveStorage::minimum_cage_size && cage_size + PrimitiveStorage::cage_guard_size > share)
+            cage_size /= 2;
+        return cage_size;
+    }
+    auto gibibytes = clamp<u64>(strtoull(env, nullptr, 10), PrimitiveStorage::minimum_cage_size / GiB, PrimitiveStorage::default_cage_size / GiB);
+    return 1ull << (63 - count_leading_zeroes(gibibytes * GiB));
+}
+
 size_t PrimitiveStorage::Allocator::page_size()
 {
     return static_cast<size_t>(PAGE_SIZE);
@@ -75,10 +97,9 @@ ErrorOr<void> PrimitiveStorage::Allocator::ensure_cage()
     // Leave inaccessible memory after the logical cage, so that neither a
     // masked fixed-width access at the top edge nor a JIT access at a masked
     // offset plus a scaled 32-bit index can reach an unrelated mapping.
-    // NB: An address space too small for the whole cage, such as the 512 GiB of a 39-bit one, gets the largest cage that
-    //     fits, down to the minimum. Allocations stay below its size, but a corrupted offset, masked to the whole cage's
-    //     size, can reach past it, into an unrelated mapping.
-    for (size_t cage_size = PrimitiveStorage::default_cage_size;; cage_size /= 2) {
+    // NB: A small address space, such as the 512 GiB of a 39-bit one, gets a smaller cage, down to the minimum. Offsets
+    //     are masked with the size of the cage reserved, so the guard after it holds for every size.
+    for (size_t cage_size = largest_cage_size();; cage_size /= 2) {
         auto mapping = Core::System::reserve_address_space(cage_size + PrimitiveStorage::cage_guard_size, Core::System::MemoryTag::GarbageCollector);
         if (mapping.is_error()) {
             if (cage_size <= PrimitiveStorage::minimum_cage_size)
@@ -105,12 +126,13 @@ ErrorOr<PrimitiveStorage::Allocator::Allocation> PrimitiveStorage::Allocator::al
     auto size_class_index = small_size_class_index(size);
     VERIFY(size_class_index.has_value());
 
-    TRY(ensure_cage());
-
     auto slot_size = small_slot_size_for_class(*size_class_index);
     auto& slabs_with_free_slots = m_small_slabs_with_free_slots[*size_class_index];
-    if (slabs_with_free_slots.is_empty())
+    if (slabs_with_free_slots.is_empty()) {
+        // NB: The slabs are in the cage, so there is one if any slab has a free slot.
+        TRY(ensure_cage());
         return allocate_from_new_slab(*size_class_index, slot_size);
+    }
 
     auto slab_index = slabs_with_free_slots.last();
     auto& slab = m_small_slabs[*size_class_index][slab_index];
@@ -503,7 +525,7 @@ u8* PrimitiveStorage::Allocator::data(Allocation const& allocation, size_t byte_
 {
     VERIFY(m_cage_base);
     VERIFY(allocation.offset != invalid_offset);
-    return m_cage_base + PrimitiveStorage::mask_offset(allocation.offset + byte_offset);
+    return m_cage_base + ((allocation.offset + byte_offset) & (m_cage_size - 1));
 }
 
 ErrorOr<PrimitiveStorageHandle> PrimitiveStorage::try_allocate(size_t size, ZeroFillNewBytes zero_fill_new_bytes)

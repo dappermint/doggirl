@@ -10,17 +10,18 @@ use crate::layout::used_values;
 use crate::painting::display_list::commands::{ContextRef, SpatialNodeIndex};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
+#[repr(u16)]
 pub enum PaintableFlag {
     HasNonInvertibleCssTransform = 1 << 0,
     HorizontalScrollbarHidden = 1 << 1,
     VerticalScrollbarHidden = 1 << 2,
     InLaterContainingBlockFragment = 1 << 3,
     HasLaterBoxFragments = 1 << 4,
-    /// An SVG mask or clip path of the box covers no area, which leaves nothing of the box.
-    HiddenByEmptySvgMaskOrClip = 1 << 5,
+    HasSvgClipMask = 1 << 5,
     ScrollContainer = 1 << 6,
     OverlayPaintedAfterHoistedBoxes = 1 << 7,
+    EstablishesStackingContext = 1 << 8,
+    HasAccumulatedVisualContext = 1 << 9,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,21 +52,21 @@ pub struct FfiOverflowData {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(C)]
 pub struct PaintableData {
     pub containing_block: NodeSlotId,
     pub selection_state: u8,
     pub slot_generation: u8,
-    pub flags: u32,
-
-    pub establishes_stacking_context: bool,
-
+    pub flags: u16,
     pub own_scroll_node_index: SpatialNodeIndex,
     pub node_identity: i64,
-    pub has_accumulated_visual_context: bool,
     pub accumulated_visual_context: ContextRef,
     pub accumulated_visual_context_for_descendants: ContextRef,
+    /// The box that has the origin of the space that this one paints in: the box itself or an ancestor, or none for the
+    /// page's.
+    pub space_owner: NodeSlotId,
 }
+
+const _: () = assert!(size_of::<PaintableData>() == 48);
 
 impl Default for PaintableData {
     fn default() -> Self {
@@ -74,26 +75,29 @@ impl Default for PaintableData {
             selection_state: 0,
             slot_generation: 0,
             flags: 0,
-            establishes_stacking_context: false,
             own_scroll_node_index: SpatialNodeIndex::default(),
             node_identity: 0,
-            has_accumulated_visual_context: false,
             accumulated_visual_context: ContextRef::default(),
             accumulated_visual_context_for_descendants: ContextRef::default(),
+            space_owner: NodeSlotId::INVALID,
         }
     }
 }
 
 impl PaintableData {
     pub fn has_flag(&self, flag: PaintableFlag) -> bool {
-        self.flags & flag as u32 != 0
+        self.flags & flag as u16 != 0
+    }
+
+    pub fn establishes_stacking_context(&self) -> bool {
+        self.has_flag(PaintableFlag::EstablishesStackingContext)
     }
 
     pub fn set_flag(&mut self, flag: PaintableFlag, value: bool) {
         if value {
-            self.flags |= flag as u32;
+            self.flags |= flag as u16;
         } else {
-            self.flags &= !(flag as u32);
+            self.flags &= !(flag as u16);
         }
     }
 }
@@ -149,16 +153,6 @@ pub const SELECTION_STATE_END: u8 = 2;
 pub const SELECTION_STATE_START_AND_END: u8 = 3;
 pub const SELECTION_STATE_FULL: u8 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PaintableRowResetKind {
-    Recommitted = 0,
-    Cleared = 1,
-    Freed = 2,
-    /// The viewport's row, which the document is bound to, was recommitted.
-    ViewportRecommitted = 3,
-}
-
 pub use crate::layout::inline_content::{FragmentRecord, GlyphRunRecord, InlineBoxPieceRecord};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -195,28 +189,6 @@ impl InlineBoxPieceRecord {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct PaintableSideData {
-    // Invalidation also runs while paint geometry is borrowed. Keep this
-    // mutable cache state out of the plain-data row shared with C++.
-    pub(crate) overflow_style: Option<crate::painting::scrollable_overflow::OverflowStyle>,
-    // The filter a recommit cleared, kept so the next assignment can tell whether the box
-    // paints a different selection of fragments than before.
-    pub(crate) fragment_ownership_before_recommit:
-        Option<std::sync::Arc<crate::painting::fragment_ownership::FragmentOwnershipFilter>>,
-}
-
-impl PaintableSideData {
-    pub(crate) fn is_default(&self) -> bool {
-        // NB: Every field is named, so one added later has to say here what its default is.
-        let Self {
-            overflow_style,
-            fragment_ownership_before_recommit,
-        } = self;
-        overflow_style.is_none() && fragment_ownership_before_recommit.is_none()
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct CommittedBoxFragment {
     pub(crate) link: crate::layout::fragment_tree::FragmentLink,
@@ -230,8 +202,8 @@ pub(crate) struct CommittedBoxFragment {
 pub(crate) struct CommittedSideData {
     pub(crate) inline_content: Option<std::sync::Arc<crate::layout::inline_content::InlineContent>>,
     /// The bounds of the SVG filter the box references, as the visual context update resolved
-    /// them.
-    pub(crate) svg_filter_bounds: Option<used_values::FfiCssPixelRect>,
+    /// them. Boxed since few boxes reference an SVG filter, which keeps the row at 64 bytes.
+    pub(crate) svg_filter_bounds: Option<Box<used_values::FfiCssPixelRect>>,
     // Only meaningful while is_self_painting(); assigned by the containing block's
     // assign_fragment_ownership().
     pub(crate) fragment_ownership: Option<std::sync::Arc<crate::painting::fragment_ownership::FragmentOwnershipFilter>>,
@@ -241,6 +213,9 @@ pub(crate) struct CommittedSideData {
     pub(crate) box_fragments: Option<std::sync::Arc<Vec<CommittedBoxFragment>>>,
     pub(crate) hit_test_bounds_of_lines: Option<std::sync::Arc<[crate::painting::ink_overflow::HitTestBoundOfLine]>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CommittedSideData>() == 64);
 
 /// Rows are the same when they hold equal records; a shared record is compared only when the rows
 /// hold different allocations of it.
@@ -274,14 +249,6 @@ impl PartialEq for CommittedSideData {
 }
 
 impl CommittedSideData {
-    #[inline]
-    pub(crate) fn has_heap_payloads(&self) -> bool {
-        self.inline_content.is_some()
-            || self.fragment_ownership.is_some()
-            || self.box_fragments.is_some()
-            || self.hit_test_bounds_of_lines.is_some()
-    }
-
     pub(crate) fn prepared_order_inputs(&self) -> Option<crate::painting::paint_order_plan::PaintOrderInputs> {
         self.order_inputs.is_initialized().then_some(self.order_inputs)
     }
@@ -301,11 +268,16 @@ impl CommittedSideData {
             .as_ref()
             .map_or(&[], |content| content.glyph_ink_of_lines())
     }
-    /// For a line root, the indices of the fragments of `node` among its fragments, in fragment order.
-    pub(crate) fn fragment_indices_of(&self, node: NodeSlotId) -> &[u32] {
+    /// For a line root, hands `callback` the index of each fragment of `node` among its fragments, and the fragment, in
+    /// fragment order, until it answers false. Answers whether it went through them all.
+    pub(crate) fn for_each_fragment_of(
+        &self,
+        node: NodeSlotId,
+        callback: impl FnMut(u32, &FragmentRecord) -> bool,
+    ) -> bool {
         self.inline_content
             .as_ref()
-            .map_or(&[], |content| content.fragment_indices_of(node))
+            .is_none_or(|content| content.for_each_fragment_of(node, callback))
     }
     pub(crate) fn fragmentless_break_lines_of(&self, node: NodeSlotId) -> &[u32] {
         self.inline_content

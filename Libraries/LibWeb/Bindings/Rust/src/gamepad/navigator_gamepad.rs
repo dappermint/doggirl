@@ -13,11 +13,13 @@ use core::ffi::c_void;
 
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libweb_rust::dom::event_target::EventTargetCell;
 
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::Ref;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
+use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
 use crate::gamepad::gamepad::{Gamepad, GamepadDescription, GamepadState, current_high_resolution_time};
@@ -25,6 +27,7 @@ use crate::gamepad::gamepad_event::{GamepadEvent, GamepadEventInit};
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 
 unsafe extern "C" {
+    fn web_gamepad_check_for_connected_gamepads(window: *mut c_void);
     fn web_gamepad_did_start_using_gamepads(window: *mut c_void);
 }
 
@@ -70,15 +73,27 @@ pub(crate) fn navigator_gamepad(vm: &Vm, window: &CppWindow) -> NavigatorGamepad
 
 pub(crate) fn fire_a_gamepad_event(vm: &Vm, window: &CppWindow, event_name: &str, gamepad: Ref<Gamepad>) {
     let event_init = GamepadEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         gamepad: Some(gamepad),
     };
-    let event = GamepadEvent::create(vm, window.realm(), &Utf16String::from_utf8(event_name), event_init);
-    window.as_event_target().dispatch_event(event.event());
+    let event = GamepadEvent::create(vm, &Utf16String::from_utf8(event_name), event_init);
+    window.as_event_target().dispatch_event(event);
+}
+
+pub(crate) fn notify_page_that_window_listens_for_gamepad_events(window: &EventTargetCell) {
+    let cx = on_main_thread(Vm::of_this_thread());
+    let window = CppWindow::of_event_target(cx, window).expect("the event target is a Window");
+    let document = window.associated_document();
+    if document.navigable().is_none() {
+        return;
+    }
+
+    if !document.is_allowed_to_use_feature(PolicyControlledFeature::Gamepad) {
+        return;
+    }
+
+    // SAFETY: The Window is live.
+    unsafe { web_gamepad_did_start_using_gamepads(window.as_ptr()) };
 }
 
 pub(crate) struct NotAllowedToUseGamepads;
@@ -282,6 +297,11 @@ pub(crate) fn handle_gamepad_updated(vm: &Vm, window: &CppWindow, state: Gamepad
         gamepad.set_latest_state(update.state);
         Gamepad::update_gamepad_state(gamepad, vm);
     });
+}
+
+pub(crate) fn check_for_connected_gamepads(window: &CppWindow) {
+    // SAFETY: The Window is live.
+    unsafe { web_gamepad_check_for_connected_gamepads(window.as_ptr()) };
 }
 
 pub(crate) fn handle_gamepad_disconnected(vm: &Vm, window: &CppWindow, handle: u32) {

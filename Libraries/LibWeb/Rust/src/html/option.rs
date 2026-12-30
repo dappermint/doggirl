@@ -10,7 +10,7 @@
 //! dom/element_core.rs, which C++ reads inline, and its cached nearest ancestor select element in its payload, an
 //! OptionCore. The selectedness algorithms of its select element are in select.rs. The rendering of the options of a
 //! select element, its label sizer, its list box and its button, stays in C++, which the steps here reach through
-//! hooks::option_selectedness_changed() and hooks::select_step() where a select element has that rendering to update.
+//! hooks::select_step() where a select element has that rendering to update.
 //!
 //! NB: The steps here follow the spec text from before the select element was reworked for customizable select
 //!     elements, as the C++ code did: the selectedness setting algorithm keeps the option that was selected last
@@ -24,9 +24,12 @@ use core::sync::atomic::Ordering;
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::collection::CollectionAttributeType;
+use crate::dom::collection::collection_state_changed;
 use crate::dom::element::as_element;
 use crate::dom::element_core::OPTION_DIRTINESS;
 use crate::dom::element_core::OPTION_SELECTEDNESS;
@@ -34,9 +37,7 @@ use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
-use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
@@ -47,6 +48,7 @@ use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal;
 use crate::html::data_list;
+use crate::html::document_accessibility;
 use crate::html::form_owner::form_owner;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
@@ -54,8 +56,6 @@ use crate::html::select;
 use crate::html::select_rendering;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The state of an option element, which C++ reads in place, see HTML/HTMLOptionElementInlines.h.
 #[derive(Trace)]
@@ -135,7 +135,8 @@ pub(crate) fn set_selectedness(main_thread: &mut MainThread<'_>, option: NodeRef
         // An option's selectedness is what `:checked` tests on it, and `:unchecked` is its negation.
         record_element_state_changed(option, FfiStateFact::Checked, selected);
         record_element_state_changed(option, FfiStateFact::Unchecked, !selected);
-        hooks::option_selectedness_changed(main_thread, option);
+        collection_state_changed(main_thread, option, CollectionAttributeType::OptionSelectedness);
+        document_accessibility::invalidate_node(main_thread, option);
         if let Some(select) = cached_nearest_ancestor_select(option) {
             select::selected_option_count_changed(select, selected);
         }
@@ -346,7 +347,7 @@ pub(crate) fn set_text(main_thread: &mut MainThread<'_>, option: NodeRef, value:
 /// The label of `option`, the value of its label attribute where it is not the empty string, and its text otherwise.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-label
 pub(crate) fn display_label(main_thread: &MainThread<'_>, option: NodeRef) -> ak::Utf16String {
-    if let Some(label) = attribute_in_no_namespace(as_element(main_thread, option), "label")
+    if let Some(label) = attribute_in_no_namespace(as_element(main_thread, option), ak::fly_string_raw!("label"))
         && !label.is_empty()
     {
         return label.to_utf16_string();
@@ -356,7 +357,7 @@ pub(crate) fn display_label(main_thread: &MainThread<'_>, option: NodeRef) -> ak
 
 /// Whether the label of `option` is the empty string.
 fn display_label_is_empty(main_thread: &MainThread<'_>, option: NodeRef) -> bool {
-    if let Some(label) = attribute_in_no_namespace(as_element(main_thread, option), "label")
+    if let Some(label) = attribute_in_no_namespace(as_element(main_thread, option), ak::fly_string_raw!("label"))
         && !label.is_empty()
     {
         return false;
@@ -369,7 +370,7 @@ fn display_label_is_empty(main_thread: &MainThread<'_>, option: NodeRef) -> bool
 pub(crate) fn label(main_thread: &MainThread<'_>, option: NodeRef) -> ak::Utf16String {
     // The label IDL attribute, on getting, if there is a label content attribute, must return that attribute's value;
     // otherwise, it must return the element's label.
-    if let Some(label) = attribute_in_no_namespace(as_element(main_thread, option), "label") {
+    if let Some(label) = attribute_in_no_namespace(as_element(main_thread, option), ak::fly_string_raw!("label")) {
         return label.to_utf16_string();
     }
     text(main_thread, option)
@@ -379,7 +380,7 @@ pub(crate) fn label(main_thread: &MainThread<'_>, option: NodeRef) -> ak::Utf16S
 pub(crate) fn value(main_thread: &MainThread<'_>, option: NodeRef) -> ak::Utf16String {
     // The value of an option element is the value of the value content attribute, if there is one, or, if there is
     // not, the value of the element's text IDL attribute.
-    if let Some(value) = attribute_in_no_namespace(as_element(main_thread, option), "value") {
+    if let Some(value) = attribute_in_no_namespace(as_element(main_thread, option), ak::fly_string_raw!("value")) {
         return value.to_utf16_string();
     }
     text(main_thread, option)
@@ -387,7 +388,7 @@ pub(crate) fn value(main_thread: &MainThread<'_>, option: NodeRef) -> ak::Utf16S
 
 /// Whether the value of `option` is `value`, which saves making the value where it is its value attribute.
 pub(crate) fn value_equals(main_thread: &MainThread<'_>, option: NodeRef, value: &ak::Utf16String) -> bool {
-    if let Some(attribute) = attribute_in_no_namespace(as_element(main_thread, option), "value") {
+    if let Some(attribute) = attribute_in_no_namespace(as_element(main_thread, option), ak::fly_string_raw!("value")) {
         return units_equal(attribute.units(), value.as_units());
     }
     text(main_thread, option) == *value
@@ -407,7 +408,7 @@ pub(crate) fn is_disabled(main_thread: &MainThread<'_>, option: NodeRef) -> bool
     // An option element option is disabled if the following steps return true:
 
     // 1. If option's disabled attribute is present, then return true.
-    if has_attribute(as_element(main_thread, option), "disabled") {
+    if has_attribute(as_element(main_thread, option), ak::fly_string_raw!("disabled")) {
         return true;
     }
 
@@ -423,7 +424,7 @@ pub(crate) fn is_disabled(main_thread: &MainThread<'_>, option: NodeRef) -> bool
             // 2. If ancestor is an optgroup element, then return true if ancestor's disabled attribute is present;
             //    otherwise false.
             NodeClassId::HTMLOptGroupElement => {
-                return has_attribute(as_element(main_thread, current), "disabled");
+                return has_attribute(as_element(main_thread, current), ak::fly_string_raw!("disabled"));
             }
             _ => {}
         }
@@ -519,12 +520,11 @@ pub(crate) fn set_member(
     // NB: The label and value members are [ReflectSetter], whose setter steps set the content attribute of the same
     //     name to the given value.
     let local_name = match member {
-        OptionMember::Label => "label",
-        OptionMember::Value => "value",
+        OptionMember::Label => const { BorrowedString::constant("label") },
+        OptionMember::Value => const { BorrowedString::constant("value") },
         OptionMember::Text => return set_text(main_thread, option, &value),
     };
-    let local_name = ak::Utf16FlyString::from_utf8(local_name);
-    set_an_attribute_value(main_thread, option, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, option, local_name, value, None, None);
 }
 
 /// Has the rendering of the select elements of `option` show its new label, where they render it.
@@ -566,7 +566,8 @@ pub(crate) fn attribute_change_steps(
         b"selected" => {
             // https://html.spec.whatwg.org/multipage/form-elements.html#attr-option-selected
             // Whenever an option element option's selected attribute is added or removed:
-            let was_added = attribute_in_no_namespace(as_element(main_thread, option), "selected").is_some();
+            let was_added =
+                attribute_in_no_namespace(as_element(main_thread, option), ak::fly_string_raw!("selected")).is_some();
             if old_value.is_some() == was_added {
                 return;
             }
@@ -657,6 +658,7 @@ pub(crate) fn children_changed_steps(
     option: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     update_selection_label(main_thread, option);
 }
@@ -720,7 +722,7 @@ fn update_an_options_nearest_ancestor_select(main_thread: &mut MainThread<'_>, o
         // AD-HOC: Skipping the algorithm skips the validity update it ends with. But an option that isn't selected
         //         changes which option is the placeholder label option when it comes first in the list of options,
         //         and so whether a required select is suffering from being missing.
-        hooks::invalidate_style_after_validity_change(main_thread, new_select);
+        invalidate_after_validity_change(main_thread, new_select);
     }
 
     // 4. Set option's cached nearest ancestor select element to newSelect.
@@ -751,61 +753,4 @@ fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
         previous = last_child;
     }
     Some(previous)
-}
-
-/// The setter steps of the selected IDL attribute of `option`, for C++, which runs them as the user picks an option.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-selected
-///
-/// # Safety
-///
-/// The element must be a live option element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_set_selected(option: &NodeCell, selected: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
-    set_selected(&mut main_thread, option, selected);
-}
-
-/// What C++ asks of an option element, see rust_html_option_string().
-#[expect(dead_code, reason = "C++ constructs the variants")]
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionString {
-    /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-text
-    Text,
-    /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-label
-    IdlLabel,
-}
-
-/// The string `string` of `option`, as the raw word of a reference to it, which passes to the caller.
-///
-/// # Safety
-///
-/// The element must be a live option element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_string(option: &NodeCell, string: OptionString) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, option) = unsafe { main_thread_and_node(option) };
-    let string = match string {
-        OptionString::Text => text(&main_thread, option),
-        OptionString::IdlLabel => label(&main_thread, option),
-    };
-    string.into_raw()
-}
-
-/// Sets the text of `option` to the string whose raw word is `value`.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-text
-///
-/// # Safety
-///
-/// The element must be a live option element, `value` the raw word of a live string, and the call must be made on the
-/// main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_set_text(option: &NodeCell, value: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, option) = unsafe { main_thread_and_node(option) };
-    // SAFETY: The string is live for the call.
-    let value = unsafe { BorrowedString::from_raw(value) };
-    // SAFETY: The list lives for the call.
-    unsafe { with_rooted_node_list(|list| string_replace_all(&mut main_thread, option, value, list)) };
 }

@@ -5,7 +5,7 @@
  */
 
 //! Every field of a display list command, by name, with its value, as the display list dump lists them. The command
-//! structs list their fields once, for both their bytes and this, and a list that leaves out a field does not compile.
+//! structs list their fields for this, and a list that leaves out a field does not compile.
 
 use super::builder::read_command;
 use super::commands::*;
@@ -44,6 +44,7 @@ pub enum RecordFieldValue<'a> {
     Resource(ResourceKind, u64),
     Span(DisplayListDataSpan),
     GradientColorStops(DisplayListGradientColorStops),
+    PathPaint(PathPaint),
     Fields(&'a dyn RecordFields),
 }
 
@@ -58,23 +59,22 @@ pub trait RecordFields {
     fn visit_record_fields(&self, visit: &mut dyn FnMut(&'static str, RecordFieldValue<'_>, bool));
 }
 
-/// Lists the fields of a command struct, or of a struct a command holds, for both its bytes and its dump. A field whose
+/// Lists the fields of a command struct, or of a struct a command holds, for its dump. A field whose
 /// neutral value is not the one of its type names it after `=`.
 #[macro_export]
 macro_rules! display_list_record_fields {
     ($name:ident { $($field:ident $(= $neutral:expr)?),* $(,)? }) => {
-        $crate::ffi_bytes_fields!($name { $($field),* });
-
         impl $crate::display_list::record_fields::RecordFields for $name {
+            #[allow(unused_variables, reason = "a struct without fields has nothing to visit")]
             fn visit_record_fields(
                 &self,
                 visit: &mut dyn FnMut(&'static str, $crate::display_list::record_fields::RecordFieldValue<'_>, bool),
             ) {
-                let Self { $($field),* } = self;
+                let Self { $($field),* } = *self;
                 $(
                     visit(
                         stringify!($field),
-                        $crate::display_list::record_fields::RecordField::record_field_value($field),
+                        $crate::display_list::record_fields::RecordField::record_field_value(&$field),
                         $crate::display_list_field_holds_neutral_value!($field $(, $neutral)?),
                     );
                 )*
@@ -87,10 +87,10 @@ macro_rules! display_list_record_fields {
 #[macro_export]
 macro_rules! display_list_field_holds_neutral_value {
     ($field:ident) => {
-        $crate::display_list::record_fields::RecordField::holds_neutral_value($field)
+        $crate::display_list::record_fields::RecordField::holds_neutral_value(&$field)
     };
     ($field:ident, $neutral:expr) => {
-        *$field == $neutral
+        $field == $neutral
     };
 }
 
@@ -156,6 +156,7 @@ record_field_enum!(
     CapStyle,
     ClipMode,
     CompositingAndBlendingOperator,
+    FontSmoothing,
     InterpolationColorSpace,
     JoinStyle,
     LineStyle,
@@ -169,30 +170,20 @@ record_field_enum!(
     RectangularColorSpace,
     PolarColorSpace,
     HueInterpolationMethod,
-    PathPaintKind,
-    DisplayListPaintStyleType,
     DisplayListGradientSpreadMethod,
     Canvas2DPaintKind,
     Canvas2DPatternRepetition,
     Canvas2DColorSpace,
 );
 
-// The optional values hold their value or nothing, which is neutral.
-macro_rules! record_field_optional {
-    ($($type:ty),+ $(,)?) => {
-        $(impl RecordField for $type {
-            fn record_field_value(&self) -> RecordFieldValue<'_> {
-                let Self { value, has_value: _ } = self;
-                value.record_field_value()
-            }
-            fn holds_neutral_value(&self) -> bool {
-                !self.has_value
-            }
-        })+
-    };
+impl RecordField for PathPaint {
+    fn record_field_value(&self) -> RecordFieldValue<'_> {
+        RecordFieldValue::PathPaint(*self)
+    }
+    fn holds_neutral_value(&self) -> bool {
+        false
+    }
 }
-
-record_field_optional!(OptionalFloatRect, OptionalColor, OptionalU32, OptionalAffineTransform);
 
 impl RecordField for DisplayListGradientColorStops {
     fn record_field_value(&self) -> RecordFieldValue<'_> {
@@ -225,10 +216,9 @@ macro_rules! record_field_with_fields {
 
 record_field_with_fields!(
     GradientInterpolationMethod,
-    DisplayListGradientPaintStyle,
-    DisplayListPaintStyle,
     Repeat,
     TextShadowLayer,
+    Blend,
     Canvas2DPaint,
     Canvas2DShadow,
     Canvas2DCompositing,

@@ -12,7 +12,8 @@ use std::collections::VecDeque;
 use core::cell::Cell;
 
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, NativeFunction, PropertyKey, Trace, Value, Vm,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, NativeFunction, PropertyKey, RecordedCell,
+    Trace, Value, Vm,
 };
 
 use crate::bindings::interface::{Ref, with_temporary_execution_context_and_callbacks};
@@ -78,7 +79,7 @@ pub(crate) struct PipeTo {
     signal: GcRefCell<Option<Ref<AbortSignal>>>,
     #[gc(untraced)]
     signal_algorithm_id: Cell<Option<u64>>,
-    last_write_promise: Cell<Option<StoredPromise>>,
+    last_write_promise: RecordedCell<Option<StoredPromise>>,
     unwritten_chunks: GcRefCell<VecDeque<StoredValue>>,
     #[gc(untraced)]
     prevent_close: bool,
@@ -384,7 +385,8 @@ impl PipeTo {
         // 4. If signal is not undefined, remove abortAlgorithm from signal.
         let signal = *this.signal.borrow();
         if let Some(signal) = signal {
-            signal.remove_abort_algorithm(
+            AbortSignal::remove_abort_algorithm(
+                signal,
                 vm,
                 this.signal_algorithm_id
                     .get()
@@ -558,7 +560,7 @@ pub(crate) fn readable_stream_pipe_to(
         writer,
         signal: GcRefCell::new(None),
         signal_algorithm_id: Cell::new(None),
-        last_write_promise: Cell::new(None),
+        last_write_promise: RecordedCell::new(None),
         unwritten_chunks: GcRefCell::new(VecDeque::new()),
         prevent_close,
         prevent_abort,
@@ -594,13 +596,12 @@ pub(crate) fn readable_stream_pipe_to(
                 Ok(Value::UNDEFINED)
             },
             0,
-            &PropertyKey::from_utf8(""),
+            const { &PropertyKey::from_constant_string("") },
             Some(cx.realm()),
             None,
             None,
         );
-        let signal_id = signal
-            .add_abort_algorithm(vm, AbortAlgorithm::Rust(abort_algorithm))
+        let signal_id = AbortSignal::add_abort_algorithm(signal, vm, AbortAlgorithm::Rust(abort_algorithm))
             .expect("a signal that is not aborted takes algorithms");
         *this.signal.borrow_mut(vm) = Some(signal);
         this.signal_algorithm_id.set(Some(signal_id));

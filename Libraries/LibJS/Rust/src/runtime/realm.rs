@@ -12,7 +12,6 @@ use crate::gc::class::{Extends, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::embedder_cell::{EmbedderCell, EmbedderValue};
 use crate::gc::foreign::ForeignCellSlot;
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::execution_context::OwnedExecutionContext;
 use crate::interpreter::vm::Vm;
 use crate::layout::accessor::Accessor;
@@ -20,6 +19,7 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::environment::{DeclarativeEnvironment, GlobalEnvironment};
 use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::FunctionObject;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 pub use crate::layout::realm::Realm;
 use crate::random::XorShift128PlusRNG;
@@ -28,7 +28,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::global_object::{GlobalObject, set_default_global_bindings};
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::object::allocate_object;
-use crate::runtime::realm_watchpoints::{DefaultArrayPrototypeChain, WatchedCondition};
+use crate::runtime::realm_watchpoints::WatchedCondition;
 use crate::runtime::shape::Shape;
 use crate::runtime::weak_map::WeakMap;
 
@@ -50,59 +50,82 @@ pub struct RealmStorage {
     pub(crate) regexp_primordial_properties: WatchedCondition,
     /// Whether ArraySpeciesCreate makes plain arrays (see `runtime::realm_watchpoints`).
     pub(crate) array_species: WatchedCondition,
+    /// Whether SpeciesConstructor of a promise without an own constructor gives %Promise% (see
+    /// `runtime::realm_watchpoints`).
+    pub(crate) promise_species: WatchedCondition,
+    /// Whether %Promise.prototype%.then is the realm's builtin then (see `runtime::realm_watchpoints`).
+    pub(crate) promise_then: WatchedCondition,
     /// Whether %Array.prototype%[@@iterator] is %Array.prototype.values% (see `runtime::realm_watchpoints`).
     pub(crate) array_iterator_method: WatchedCondition,
     /// Whether %Array.prototype% and %Object.prototype% have no @@isConcatSpreadable (see
     /// `runtime::realm_watchpoints`).
     pub(crate) array_prototypes_without_is_concat_spreadable: WatchedCondition,
     /// Whether %Array.prototype% and %Object.prototype% have no indexed properties (see `runtime::realm_watchpoints`).
-    pub(crate) default_array_prototype_chain: DefaultArrayPrototypeChain,
+    pub(crate) default_array_prototype_chain: WatchedCondition,
     /// Whether ToPrimitive of a String object that inherits from %String.prototype% gives its [[StringData]] (see
     /// `runtime::realm_watchpoints`).
     pub(crate) string_objects_convert_to_their_string_data: WatchedCondition,
-    /// Cached pristine plain Object and empty Array instances used as byte templates by JIT snapshots, avoiding
-    /// fresh GC allocations on every compilation while staying traced for moving collections.
-    pub(crate) jit_object_template: Cell<Option<Gc<Object>>>,
-    pub(crate) jit_array_template: Cell<Option<Gc<Array>>>,
+    /// Pristine allocation templates for the JIT. Moving collections update the cached references.
+    pub(crate) jit_object_template: RecordedCell<Option<Gc<Object>>>,
+    pub(crate) jit_array_template: RecordedCell<Option<Gc<Array>>>,
+    /// Whether strings are iterated with the builtin String iterators (see `runtime::realm_watchpoints`).
+    pub(crate) string_iteration: WatchedCondition,
+    /// Whether Maps and Map iterators are iterated with the builtin Map iterators (see `runtime::realm_watchpoints`).
+    pub(crate) map_iteration: WatchedCondition,
+    /// Whether Sets and Set iterators are iterated with the builtin Set iterators (see `runtime::realm_watchpoints`).
+    pub(crate) set_iteration: WatchedCondition,
+    /// Whether array iterators are iterated as themselves (see `runtime::realm_watchpoints`).
+    pub(crate) array_iterator_iteration: WatchedCondition,
+    /// The builtin `next` of %ArrayIteratorPrototype%, which array iterators have while the realm's
+    /// `array_iterator_next_watchpoint_set` is valid (see `runtime::realm_watchpoints`).
+    pub(crate) array_iterator_builtin_next: RecordedCell<Option<Gc<FunctionObject>>>,
     /// The stack strings that the stack getter built for objects of the realm whose error data the objects of several
     /// realms share, keyed weakly by the object. The stack getter creates the map on the first such read (see
     /// `ErrorData::cached_string()`).
-    pub(crate) stack_strings_of_objects_with_shared_error_data: Cell<Option<Gc<WeakMap>>>,
+    pub(crate) stack_strings_of_objects_with_shared_error_data: RecordedCell<Option<Gc<WeakMap>>>,
     /// Whether this is the VM's empty realm, which nothing may fill (see `Vm::empty_realm()`).
     empty: bool,
 }
 
 define_cell!(Realm, Other);
 
-// SAFETY: Visits every cell a realm holds.
-unsafe impl Trace for Realm {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.intrinsics.trace(visitor);
-        self.global_object.trace(visitor);
-        self.global_environment.trace(visitor);
-        self.global_declarative_environment.trace(visitor);
-        self.host_defined.trace(visitor);
-        self.storage.embedder_data.trace(visitor);
-        self.storage.regexp_primordial_properties.trace(visitor);
-        self.storage.array_species.trace(visitor);
-        self.storage.array_iterator_method.trace(visitor);
-        self.storage
-            .array_prototypes_without_is_concat_spreadable
-            .trace(visitor);
-        self.storage.string_objects_convert_to_their_string_data.trace(visitor);
-        self.storage.jit_object_template.trace(visitor);
-        self.storage.jit_array_template.trace(visitor);
-        self.storage.default_array_prototype_chain.trace(visitor);
-        self.storage
-            .stack_strings_of_objects_with_shared_error_data
-            .trace(visitor);
-        // NB: JIT code reads the sets through these fields, so they are visited in place, where a collection that
-        //     moves the sets rewrites them.
-        self.array_iterator_next_watchpoint_set.trace(visitor);
-        self.array_iterator_return_watchpoint_set.trace(visitor);
-        self.unmapped_arguments_object_shape.trace(visitor);
-    }
-}
+// SAFETY: These are all the cells a realm holds.
+// NB: Every field is visited in place, so that a collection that moves a cell rewrites it where JIT code reads it.
+libgc_api::trace_fields!(unsafe Realm {
+    intrinsics,
+    global_object,
+    global_environment,
+    global_declarative_environment,
+    string_prototype,
+    host_defined,
+    array_iterator_next_watchpoint_set,
+    array_iterator_return_watchpoint_set,
+    storage;
+    untraced: header,
+    random_number_generator_state,
+});
+
+// SAFETY: Whether the realm is empty is no cell.
+libgc_api::trace_fields!(unsafe RealmStorage {
+    embedder_data,
+    regexp_primordial_properties,
+    array_species,
+    promise_species,
+    promise_then,
+    array_iterator_method,
+    array_prototypes_without_is_concat_spreadable,
+    string_objects_convert_to_their_string_data,
+    jit_object_template,
+    jit_array_template,
+    string_iteration,
+    map_iteration,
+    set_iteration,
+    array_iterator_iteration,
+    array_iterator_builtin_next,
+    default_array_prototype_chain,
+    stack_strings_of_objects_with_shared_error_data;
+    untraced: empty,
+});
 
 /// Accessors for the intrinsics CreateIntrinsics creates up front, which the object model asks the realm for.
 macro_rules! realm_intrinsic_accessors {
@@ -134,7 +157,6 @@ realm_intrinsic_accessors! {
         generator_function_shape: Shape,
         async_generator_function_shape: Shape,
         native_function_shape: Shape,
-        native_function_lazy_shape: Shape,
         unmapped_arguments_object_shape: Shape,
         mapped_arguments_object_shape: Shape,
         regexp_builtin_exec_array_shape: Shape,
@@ -185,15 +207,15 @@ impl Realm {
     fn allocate(vm: &Vm, storage: RealmStorage) -> Gc<Realm> {
         vm.heap().allocate(|_| Realm {
             header: CellHeader::for_class(Self::CLASS),
-            global_object: Cell::new(None),
-            global_declarative_environment: Cell::new(None),
-            global_environment: Cell::new(None),
-            intrinsics: Cell::new(None),
+            global_object: RecordedCell::new(None),
+            global_declarative_environment: RecordedCell::new(None),
+            global_environment: RecordedCell::new(None),
+            intrinsics: RecordedCell::new(None),
+            string_prototype: RecordedCell::new(None),
             host_defined: ForeignCellSlot::empty(),
-            array_iterator_next_watchpoint_set: Cell::new(None),
-            array_iterator_return_watchpoint_set: Cell::new(None),
+            array_iterator_next_watchpoint_set: RecordedCell::new(None),
+            array_iterator_return_watchpoint_set: RecordedCell::new(None),
             random_number_generator_state: Cell::new([0; 2]),
-            unmapped_arguments_object_shape: Cell::new(None),
             storage,
         })
     }
@@ -352,11 +374,6 @@ impl Realm {
         self.intrinsics.set(Some(intrinsics));
     }
 
-    pub(crate) fn set_unmapped_arguments_object_shape(&self, shape: Gc<Shape>) {
-        self.assert_not_empty();
-        self.unmapped_arguments_object_shape.set(Some(shape));
-    }
-
     pub fn global_object(&self) -> Gc<Object> {
         self.global_object.get().expect("the realm has a global object")
     }
@@ -417,7 +434,11 @@ impl Realm {
     }
 
     pub fn string_prototype(&self, vm: &Vm) -> Gc<Object> {
-        self.intrinsics().string_prototype(vm)
+        self.string_prototype.get().unwrap_or_else(|| {
+            let prototype = self.intrinsics().string_prototype(vm);
+            self.string_prototype.set(Some(prototype));
+            prototype
+        })
     }
 
     pub fn number_prototype(&self, vm: &Vm) -> Gc<Object> {

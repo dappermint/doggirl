@@ -6,82 +6,18 @@
 
 #pragma once
 
-#include <LibGC/WeakHashSet.h>
-#include <LibWeb/CSS/CustomPropertyData.h>
-#include <LibWeb/CSS/ParkedRandomBaseValues.h>
-#include <LibWeb/CSS/StylePropertyMap.h>
-#include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/HTML/CustomElements/CustomStateSet.h>
 
 namespace Web::DOM {
 
-struct Element::RareData
-    : Node::RareData
-    , SlottableMixin::RareData
-    , ARIA::ARIAMixin::RareData {
+struct Element::RareData : Node::RareData {
     AK_ALLOC_WITH_KMALLOC;
 
     virtual ~RareData() override;
     virtual void visit_edges(Cell::Visitor&) override;
 
-    GC::Ptr<CSS::StylePropertyMap> attribute_style_map;
-    GC::Ptr<DOMTokenList> class_list;
-    GC::Ptr<DOMTokenList> part_list;
-    mutable OwnPtr<PseudoElementData> pseudo_element_data;
-    CustomHighlightStyles custom_highlight_styles;
-    Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element;
-
-    // The presentational hints the element last published to its style engine, which only elements whose attributes
-    // map to hints have.
-    Vector<CSS::PresentationalHint> published_presentational_hint_properties;
-
-    // https://drafts.csswg.org/css-anchor-position-1/#implicit-anchor-element
-    GC::Weak<Element> implicit_anchor_element;
-    GC::WeakHashSet<Element> implicit_anchor_dependents;
-
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#states-set
-    GC::Ptr<HTML::CustomStateSet> custom_state_set;
-
-    // https://www.w3.org/TR/intersection-observer/#dom-element-registeredintersectionobservers-slot
-    // Element objects have an internal [[RegisteredIntersectionObservers]] slot, which is initialized to an empty list.
-    // NB: A cell of the Rust implementation of IntersectionObserver, which keeps the observers alive, or null.
-    GC::Ptr<GC::ForeignCell> registered_intersection_observers;
-
-    // https://drafts.csswg.org/resize-observer-1/#lifetime
-    // NB: An observer observing this element must stay alive, so the element holds it.
-    GC::Ptr<GC::ForeignCell> registered_resize_observers;
-
-    // https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemapcache-slot
-    // Every Element has a [[computedStyleMapCache]] internal slot, initially set to null, which caches the result of
-    // the computedStyleMap() method when it is first called.
-    GC::Ptr<CSS::StylePropertyMapReadOnly> computed_style_map_cache;
-
-    CSS::ParkedRandomBaseValues random_base_values_without_style_node;
-
-    // https://html.spec.whatwg.org/multipage/dom.html#dom-dataset-dev
-    GC::Ptr<HTML::DOMStringMap> dataset;
-
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
-    Utf16String cryptographic_nonce;
-
-    // The stamp Element::animation_style_generation() gives, or 0 while nothing has read one, see Element.cpp.
-    u64 animation_style_generation { 0 };
-
-    Optional<Utf16FlyString> name;
-
-    // https://w3c.github.io/webappsec-csp/#is-element-nonceable
-    // AD-HOC: We need to know the element had a duplicate attribute when it was created from the HTML parser.
-    //         However, there currently isn't any specified way to do this, so we store a flag on the token, which is
-    //         then passed down to here. This is used by Content Security Policy to disable the nonce attribute if this
-    //         flag is set.
-    bool had_duplicate_attribute_during_tokenization { false };
-
-    // https://drafts.csswg.org/css-contain/#proximity-to-the-viewport
-    ProximityToTheViewport proximity_to_the_viewport { ProximityToTheViewport::NotDetermined };
-
-    // https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
-    bool captured_in_a_view_transition { false };
+    // NB: libweb_rust defines this, and reads and writes it in place, see Rust/src/dom/element_core.rs.
+    RustFFI::ElementRareCore core {};
 };
 
 }

@@ -13,9 +13,13 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use ak::Utf16String;
 use encoding_rs::{Encoding, UTF_8};
+use libfetch_rust::infrastructure::http::request::{
+    CredentialsMode, Destination as RecordDestination, Mode, Referrer, RequestPolicyContainer, ServiceWorkersMode,
+};
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, ModuleRequest, ProgramType, Realm, Trace, Utf16View, Vm,
     utf16_formatted,
@@ -23,26 +27,30 @@ use libjs_rust::api::{
 use libtextcodec_rust::encoding_for_label;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
+use libweb_rust::domurl;
+use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, on_url, settings_object_argument,
 };
-use crate::bindings::global_object::global_object_is_window;
+use crate::bindings::global_object::{global_object_is_window, realm_window_associated_document};
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::realm_data::realm_data;
-use crate::domurl::url::parse_url;
+use crate::dom::document::CppDocument;
 use crate::fetch::fetching::{
     BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
 };
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::mime::legacy_extract_an_encoding;
-use crate::fetch::infrastructure::http::requests::{CppRequest, Destination, InitiatorType, ParserMetadata};
+use crate::fetch::infrastructure::http::requests::{
+    CppRequest, Destination, InfrastructureRequest, InitiatorType, ParserMetadata, destination_to_record, materialize,
+};
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
-use crate::fetch::infrastructure::http::responses::BodyBytes;
-use crate::fetch::request::{ReferrerPolicy, RequestCredentials, RequestMode, RequestPriority};
+use crate::fetch::infrastructure::http::responses::{BodyBytes, CppImmutableBytes, ImmutableBytes};
+use crate::fetch::request::{ReferrerPolicy, RequestCredentials, RequestPriority};
 use crate::fetch::response::is_ok_status;
 use crate::html::cors_setting_attribute::CORSSettingAttribute;
 use crate::html::environments::{add_module_to_resolved_module_set, module_type_allowed};
@@ -54,6 +62,8 @@ use crate::html::module_loading::{
     on_single_fetch_complete,
 };
 use crate::html::module_map::{ModuleLocationTuple, ModuleMapEntry, complete_fetch, module_script_in_module_map};
+use crate::html::policy_container::CppPolicyContainer;
+use crate::html::preload_entry::{PreloadEntryRef, PreloadKey, speculative_preload_entry};
 use crate::html::script_compilation::ScriptCompilation;
 use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::{
@@ -85,17 +95,9 @@ unsafe extern "C" {
     /// web_html_classic_worker_imported_script_has_response() is true for the cell.
     fn web_html_wait_for_classic_worker_imported_script(settings_object: *mut c_void, spin: bool, fetch: *mut c_void);
 
-    /// A potential-CORS request, which the caller gets a reference to.
-    fn web_html_create_potential_cors_request(
-        url: *const RustUrl,
-        has_destination: bool,
-        destination: Destination,
-        cors_attribute_state: CORSSettingAttribute,
-    ) -> *mut c_void;
-
-    /// Gives the request a copy of the policy container of the settings object without the Content Security Policy and
-    /// the integrity policies, and sets its service-workers mode to "none".
-    fn web_html_set_up_module_script_request_of_world_realm(request: *mut c_void, settings_object: *mut c_void);
+    /// A copy of the policy container of the settings object without the Content Security Policy and the integrity
+    /// policies, which the caller gets a reference to.
+    fn web_html_world_realm_module_script_policy_container(settings_object: *mut c_void) -> *mut c_void;
 
     /// The partition that a script compiled from the response is stored in, a string that the caller owns, if the rules
     /// of HTTP caching let a cache store the response, and the request has one.
@@ -105,8 +107,9 @@ unsafe extern "C" {
         partition: *mut usize,
     ) -> bool;
 
-    /// Compiles the script on the thread pool, and runs web_html_script_compiled() with it and the cell on this thread.
-    fn web_html_compile_script_on_thread_pool(compilation: *mut c_void, script: *mut c_void);
+    /// Compiles the script on the thread pool, and runs web_html_script_compiled() with it and the cell, that of an
+    /// OffThreadCompilation, on this thread.
+    fn web_html_compile_script_on_thread_pool(compilation: *mut c_void, off_thread_compilation: *mut c_void);
 
     /// Calls `on_url` with the base URL of the HTML::Script, if it has one.
     fn web_html_script_base_url(
@@ -266,6 +269,7 @@ fn perform_fetch_or_fetch(
     }
     let algorithms = FetchAlgorithms {
         body_intent,
+        process_response: None,
         process_response_consume_body: Some(process_response_consume_body),
     };
     Some(fetch(settings_object, request, &algorithms, use_parallel_queue))
@@ -287,18 +291,14 @@ fn compiled_script_cache_key(
     request: &CppRequest,
     url: &Url,
     response: &CppResponseView,
-) -> Option<(Utf16String, Utf16String, u64)> {
+) -> Option<(Utf16String, Utf16String)> {
     let mut partition = 0;
     // SAFETY: The request and the response are live, and LibWeb hands over the partition if it returns true.
     let partition = unsafe {
         web_html_compiled_script_cache_partition(request.as_ptr(), response.as_ptr(), &raw mut partition)
             .then(|| Utf16String::from_raw_owned(partition))
     }?;
-    Some((
-        partition,
-        Utf16String::from_utf8(url.serialize(ExcludeFragment::Yes)),
-        0,
-    ))
+    Some((partition, Utf16String::from_utf8(url.serialize(ExcludeFragment::Yes))))
 }
 
 /// A script that is created once its source text is compiled.
@@ -336,6 +336,125 @@ impl EmbedderValue for CompiledScript {
     const CLASS: &'static EmbedderClass<Self> = &COMPILED_SCRIPT_CLASS;
 }
 
+/// A compilation on the thread pool.
+#[derive(Trace)]
+struct OffThreadCompilation {
+    /// The script that is created once this compiled. A speculative compilation has none until a fetch asks for it.
+    script: GcRefCell<Option<Gc<EmbedderCell<CompiledScript>>>>,
+
+    /// The compilation, if it compiled before it had a script.
+    #[gc(untraced)]
+    compiled: RefCell<Option<Box<ScriptCompilation>>>,
+}
+
+static OFF_THREAD_COMPILATION_CLASS: EmbedderClass<OffThreadCompilation> =
+    EmbedderClass::new("HTMLOffThreadCompilation");
+
+impl EmbedderValue for OffThreadCompilation {
+    const CLASS: &'static EmbedderClass<Self> = &OFF_THREAD_COMPILATION_CLASS;
+}
+
+impl OffThreadCompilation {
+    fn start(
+        vm: &Vm,
+        compilation: Box<ScriptCompilation>,
+        script: Option<Gc<EmbedderCell<CompiledScript>>>,
+    ) -> Gc<EmbedderCell<Self>> {
+        let off_thread_compilation = OFF_THREAD_COMPILATION_CLASS.allocate(vm, |_| Self {
+            script: GcRefCell::new(script),
+            compiled: RefCell::new(None),
+        });
+        // SAFETY: LibWeb takes the compilation, and keeps the cell alive until it is compiled.
+        unsafe {
+            web_html_compile_script_on_thread_pool(
+                Box::into_raw(compilation).cast(),
+                off_thread_compilation.as_ptr().cast(),
+            );
+        }
+        off_thread_compilation
+    }
+
+    /// Creates the script from this, which has none yet, once it compiled.
+    fn create_script(&self, vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
+        match self.compiled.take() {
+            Some(compilation) => on_compiled(vm, compilation, script),
+            None => {
+                self.script.replace(Some(script));
+            }
+        }
+    }
+}
+
+/// The compilation of a classic script that the speculative HTML parser fetched, for the fetch of the normal parser.
+#[derive(Trace)]
+pub(crate) struct SpeculativeCompilation {
+    compilation: Gc<EmbedderCell<OffThreadCompilation>>,
+    /// The body and the encoding that the source text was decoded from.
+    #[gc(untraced)]
+    body_bytes: CppImmutableBytes,
+    #[gc(untraced)]
+    character_encoding: &'static Encoding,
+    /// The partition and the URL that the compiled script is stored under.
+    #[gc(untraced)]
+    cache_key: Option<(Utf16String, Utf16String)>,
+}
+
+static SPECULATIVE_COMPILATION_CLASS: EmbedderClass<SpeculativeCompilation> =
+    EmbedderClass::new("HTMLSpeculativeCompilation");
+
+impl EmbedderValue for SpeculativeCompilation {
+    const CLASS: &'static EmbedderClass<Self> = &SPECULATIVE_COMPILATION_CLASS;
+}
+
+impl SpeculativeCompilation {
+    /// Whether compiling the body in the encoding, to be stored under the cache key, would give the same.
+    fn is_of(
+        &self,
+        body_bytes: &[u8],
+        character_encoding: &'static Encoding,
+        cache_key: Option<&(Utf16String, Utf16String)>,
+    ) -> bool {
+        self.character_encoding == character_encoding
+            && self.cache_key.as_ref() == cache_key
+            && self.body_bytes.as_slice() == body_bytes
+    }
+}
+
+/// Starts compiling the response of a speculative fetch, whose fallback encoding is `character_encoding`, unless the
+/// cache of compiled scripts has it. The fetch of the normal parser decides everything else about the script.
+pub(crate) fn compile_a_speculatively_fetched_classic_script(
+    vm: &Vm,
+    request: &CppRequest,
+    character_encoding: &'static Encoding,
+    response: &CppResponseView,
+    body_bytes: &ImmutableBytes,
+) -> Option<Gc<EmbedderCell<SpeculativeCompilation>>> {
+    let described = response.describe_without_body();
+    let mime_type = extract_mime_type(&*described.unsafe_response().header_list.borrow());
+    let character_encoding = legacy_extract_an_encoding(mime_type.as_ref(), character_encoding);
+    let (source_text, _, _) = character_encoding.decode(body_bytes.as_slice());
+
+    let request_url = request.parsed_url();
+    let cache_key = compiled_script_cache_key(request, &request_url, &response.unsafe_response());
+    let compilation = ScriptCompilation::start(
+        Utf16String::from_utf8(request_url.as_str()),
+        Utf16String::from_utf8(&source_text),
+        ProgramType::Script,
+        1,
+        cache_key.clone(),
+    );
+    if !compilation.needs_compiling() {
+        return None;
+    }
+    let compilation = OffThreadCompilation::start(vm, compilation, None);
+    Some(SPECULATIVE_COMPILATION_CLASS.allocate(vm, |_| SpeculativeCompilation {
+        compilation,
+        body_bytes: CppImmutableBytes::from_lent(body_bytes),
+        character_encoding,
+        cache_key,
+    }))
+}
+
 /// Creates the script in a task of the settings object's global once its source text is compiled on the thread pool.
 fn compile_off_thread(vm: &Vm, compilation: Box<ScriptCompilation>, script: Gc<EmbedderCell<CompiledScript>>) {
     if !compilation.needs_compiling() {
@@ -343,8 +462,7 @@ fn compile_off_thread(vm: &Vm, compilation: Box<ScriptCompilation>, script: Gc<E
         return;
     }
 
-    // SAFETY: LibWeb takes the compilation, and keeps the cell alive until it is compiled.
-    unsafe { web_html_compile_script_on_thread_pool(Box::into_raw(compilation).cast(), script.as_ptr().cast()) };
+    OffThreadCompilation::start(vm, compilation, Some(script));
 }
 
 fn on_compiled(vm: &Vm, mut compilation: Box<ScriptCompilation>, script: Gc<EmbedderCell<CompiledScript>>) {
@@ -362,16 +480,29 @@ fn on_compiled(vm: &Vm, mut compilation: Box<ScriptCompilation>, script: Gc<Embe
     );
 }
 
-/// on_compiled(), for C++, which gives up the compilation.
+/// Runs once a compilation compiled on the thread pool, for C++, which gives up the compilation.
 ///
 /// # Safety
 ///
-/// `compilation` must be the compilation that compile_off_thread() handed over with `script`.
+/// `compilation` must be the compilation that OffThreadCompilation::start() handed over with `off_thread_compilation`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_script_compiled(script: NonNull<c_void>, compilation: *mut ScriptCompilation) {
+pub unsafe extern "C" fn web_html_script_compiled(
+    off_thread_compilation: NonNull<c_void>,
+    compilation: *mut ScriptCompilation,
+) {
     // SAFETY: Guaranteed by the caller, which keeps the cell alive.
-    let (compilation, script) = unsafe { (Box::from_raw(compilation), Gc::from_non_null(script.cast())) };
-    on_compiled(Vm::of_this_thread(), compilation, script);
+    let (compilation, off_thread_compilation) = unsafe {
+        (
+            Box::from_raw(compilation),
+            Gc::<EmbedderCell<OffThreadCompilation>>::from_non_null(off_thread_compilation.cast()),
+        )
+    };
+    match off_thread_compilation.script.replace(None) {
+        Some(script) => on_compiled(Vm::of_this_thread(), compilation, script),
+        None => {
+            off_thread_compilation.compiled.replace(Some(compilation));
+        }
+    }
 }
 
 fn create_compiled_script(vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
@@ -389,7 +520,7 @@ fn create_compiled_script(vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
                 script.base_url.clone(),
                 script.options.clone(),
                 *muted_errors,
-                false,
+                None,
             );
             OnFetchScriptComplete::Cpp(on_complete.clone()).run(vm, Some(&classic_script));
         }
@@ -419,31 +550,31 @@ fn utf8_decode(bytes: &[u8]) -> Utf16String {
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#set-up-the-classic-script-request
-fn set_up_the_classic_script_request(request: &CppRequest, options: &ScriptFetchOptions) {
+fn set_up_the_classic_script_request(request: &mut InfrastructureRequest, options: &ScriptFetchOptions) {
     // Set request's cryptographic nonce metadata to options's cryptographic nonce, its integrity metadata to options's
     // integrity metadata, its parser metadata to options's parser metadata, its referrer policy to options's referrer
     // policy, its render-blocking to options's render-blocking, and its priority to options's fetch priority.
-    request.set_cryptographic_nonce_metadata(&options.cryptographic_nonce);
-    request.set_integrity_metadata(&options.integrity_metadata);
-    request.set_parser_metadata(options.parser_metadata);
-    request.set_referrer_policy(options.referrer_policy as u8);
-    request.set_render_blocking(options.render_blocking);
-    request.set_priority(options.fetch_priority as u8);
+    request.cryptographic_nonce_metadata = options.cryptographic_nonce.clone();
+    request.integrity_metadata = options.integrity_metadata.clone();
+    request.parser_metadata = Some(options.parser_metadata);
+    request.referrer_policy = options.referrer_policy.to_record();
+    request.render_blocking = options.render_blocking;
+    request.priority = options.fetch_priority.to_record();
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#set-up-the-module-script-request
-pub(crate) fn set_up_the_module_script_request(request: &CppRequest, options: &ScriptFetchOptions) {
+pub(crate) fn set_up_the_module_script_request(request: &mut InfrastructureRequest, options: &ScriptFetchOptions) {
     // Set request's cryptographic nonce metadata to options's cryptographic nonce, its integrity metadata to options's
     // integrity metadata, its parser metadata to options's parser metadata, its credentials mode to options's credentials
     // mode, its referrer policy to options's referrer policy, its render-blocking to options's render-blocking, and its
     // priority to options's fetch priority.
-    request.set_cryptographic_nonce_metadata(&options.cryptographic_nonce);
-    request.set_integrity_metadata(&options.integrity_metadata);
-    request.set_parser_metadata(options.parser_metadata);
-    request.set_credentials_mode(options.credentials_mode as u8);
-    request.set_referrer_policy(options.referrer_policy as u8);
-    request.set_render_blocking(options.render_blocking);
-    request.set_priority(options.fetch_priority as u8);
+    request.cryptographic_nonce_metadata = options.cryptographic_nonce.clone();
+    request.integrity_metadata = options.integrity_metadata.clone();
+    request.parser_metadata = Some(options.parser_metadata);
+    request.credentials_mode = options.credentials_mode.to_record();
+    request.referrer_policy = options.referrer_policy.to_record();
+    request.render_blocking = options.render_blocking;
+    request.priority = options.fetch_priority.to_record();
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#get-the-descendant-script-fetch-options
@@ -656,7 +787,7 @@ fn resolve_an_imports_match(
             //    blocked since the afterPrefix portion could not be URL-parsed relative to the resolutionResult mapped
             //    to by the specifierKey prefix.
             // 7. Assert: url is a URL.
-            let Some(url) = parse_url(after_prefix, Some(resolution_result)) else {
+            let Some(url) = domurl::parse(after_prefix.as_units(), Some(resolution_result.as_url_ref()), None) else {
                 return Err(utf16_formatted(
                     "Could not resolve '{}' as the after prefix portion could not be URL-parsed.",
                     &[&normalized_specifier],
@@ -688,7 +819,7 @@ pub(crate) fn resolve_a_url_like_module_specifier(specifier: Utf16View<'_>, base
     let starts_with = |prefix: &'static [u8]| specifier.starts_with(Utf16View::Ascii(prefix));
     if starts_with(b"/") || starts_with(b"./") || starts_with(b"../") {
         // 1. Let url be the result of URL parsing specifier with baseURL.
-        let url = parse_url(specifier, Some(base_url));
+        let url = domurl::parse(specifier.as_units(), Some(base_url.as_url_ref()), None);
 
         // 2. If url is failure, then return null.
         let url = url?;
@@ -698,7 +829,7 @@ pub(crate) fn resolve_a_url_like_module_specifier(specifier: Utf16View<'_>, base
     }
 
     // 2. Let url be the result of URL parsing specifier (with no base URL).
-    let url = parse_url(specifier, None);
+    let url = domurl::parse(specifier.as_units(), None, None);
 
     // 3. If url is failure, then return null.
     let url = url?;
@@ -739,20 +870,37 @@ pub unsafe extern "C" fn web_html_resolve_a_module_integrity_metadata(
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#create-a-potential-cors-request
+/// NB: No caller of the bindings sets the same-origin fallback flag.
 pub(crate) fn create_a_potential_cors_request(
     url: &Url,
     destination: Option<Destination>,
     cors_attribute_state: CORSSettingAttribute,
-) -> CppRequest {
-    // SAFETY: The URL is lent for the call, and LibWeb hands over a reference to the request.
-    unsafe {
-        CppRequest::adopt(web_html_create_potential_cors_request(
-            &RustUrl::from_url(url),
-            destination.is_some(),
-            destination.unwrap_or(Destination::Audio),
-            cors_attribute_state,
-        ))
-    }
+) -> InfrastructureRequest {
+    // 1. Let mode be "no-cors" if corsAttributeState is No CORS, and "cors" otherwise.
+    let mode = if matches!(cors_attribute_state, CORSSettingAttribute::NoCORS) {
+        Mode::NoCors
+    } else {
+        Mode::Cors
+    };
+
+    // 2. If same-origin fallback flag is set and mode is "no-cors", set mode to "same-origin".
+
+    // 3. Let credentialsMode be "include".
+    // 4. If corsAttributeState is Anonymous, set credentialsMode to "same-origin".
+    let credentials_mode = if matches!(cors_attribute_state, CORSSettingAttribute::Anonymous) {
+        CredentialsMode::SameOrigin
+    } else {
+        CredentialsMode::Include
+    };
+
+    // 5. Return a new request whose URL is url, destination is destination, mode is mode, credentials mode is
+    //    credentialsMode, and whose use-URL-credentials flag is set.
+    let mut request = InfrastructureRequest::new(url.clone());
+    request.destination = destination.map(destination_to_record);
+    request.mode = mode;
+    request.credentials_mode = credentials_mode;
+    request.use_url_credentials = true;
+    request
 }
 
 #[derive(Trace)]
@@ -764,6 +912,8 @@ struct ClassicScriptFetch {
     options: ScriptFetchOptions,
     #[gc(untraced)]
     character_encoding: &'static Encoding,
+    /// The entry that offers this the response of a speculative fetch, if there is one.
+    speculative_preload_entry: Option<PreloadEntryRef>,
     on_complete: CppCell,
 }
 
@@ -778,16 +928,24 @@ fn fetch_a_classic_script(
     on_complete: CppCell,
 ) {
     // 1. Let request be the result of creating a potential-CORS request given url, "script", and CORS setting.
-    let request = create_a_potential_cors_request(url, Some(Destination::Script), cors_setting);
+    let mut request = create_a_potential_cors_request(url, Some(Destination::Script), cors_setting);
 
     // 2. Set request's client to settings object.
-    request.set_client(&FetchClient::SettingsObject(settings_object.clone()));
+    request.client = Some(FetchClient::SettingsObject(settings_object.clone()));
 
     // 3. Set request's initiator type to "script".
-    request.set_initiator_type(InitiatorType::Script);
+    request.initiator_type = Some(InitiatorType::Script);
 
     // 4. Set up the classic script request given request and options.
-    set_up_the_classic_script_request(&request, &options);
+    set_up_the_classic_script_request(&mut request, &options);
+
+    // NB: Fetching the request takes the entry out of the map.
+    let speculative_preload_entry = global_object_is_window(settings_object.global_object())
+        .then(|| realm_window_associated_document(settings_object.realm()))
+        // SAFETY: The Window keeps its associated document alive.
+        .map(|document| unsafe { CppDocument::from_raw(document) })
+        .and_then(|document| speculative_preload_entry(&document, &PreloadKey::create(&request)));
+    let request = materialize(&request);
 
     // 5. Fetch request with the following processResponseConsumeBody steps given response response and null, failure,
     //    or a byte sequence bodyBytes:
@@ -799,11 +957,13 @@ fn fetch_a_classic_script(
             settings_object: settings_object.clone(),
             options,
             character_encoding,
+            speculative_preload_entry,
             on_complete,
         },
     );
     let algorithms = FetchAlgorithms {
         body_intent: BodyIntent::ConsumeForCallback,
+        process_response: None,
         process_response_consume_body: Some(process_response_consume_body),
     };
     let controller = fetch(settings_object, &request, &algorithms, UseParallelQueue::No);
@@ -829,31 +989,29 @@ impl ProcessResponseConsumeBody for ClassicScriptFetch {
     fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // NB: Whether response was CORS-cross-origin must be determined before unwrapping it, since the internal
         //     response of an opaque filtered response is never CORS-cross-origin itself.
-        let response_was_cors_cross_origin = response.is_cors_cross_origin();
+        let described = response.describe();
+        let response_was_cors_cross_origin = described.is_cors_cross_origin();
 
         // 1. Set response to response's unsafe response.
         let response = response.unsafe_response();
+        let record = described.unsafe_response();
 
         // 2. If either of the following conditions are met:
         // - bodyBytes is null or failure; or
         // - response's status is not an ok status,
-        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status())) else {
+        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(record.status)) else {
             // then run onComplete given null, and abort these steps.
             OnFetchScriptComplete::Cpp(self.on_complete.clone()).run(vm, None);
             return;
         };
 
         // 3. Let potentialMIMETypeForEncoding be the result of extracting a MIME type given response's header list.
-        let potential_mime_type_for_encoding = response.extract_mime_type();
+        let potential_mime_type_for_encoding = extract_mime_type(&*record.header_list.borrow());
 
         // 4. Set character encoding to the result of legacy extracting an encoding given potentialMIMETypeForEncoding
         //    and character encoding.
         let character_encoding =
             legacy_extract_an_encoding(potential_mime_type_for_encoding.as_ref(), self.character_encoding);
-
-        // 5. Let source text be the result of decoding bodyBytes to Unicode, using character encoding as the fallback
-        //    encoding.
-        let (source_text, _, _) = character_encoding.decode(body_bytes);
 
         // 6. Let muted errors be true if response was CORS-cross-origin, and false otherwise.
         let muted_errors = response_was_cors_cross_origin;
@@ -865,24 +1023,41 @@ impl ProcessResponseConsumeBody for ClassicScriptFetch {
         //     redirected.
         let request_url = self.request.parsed_url();
         let filename = Utf16String::from_utf8(request_url.as_str());
-        let compilation = ScriptCompilation::start(
-            filename.clone(),
-            Utf16String::from_utf8(&source_text),
-            ProgramType::Script,
-            1,
-            compiled_script_cache_key(&self.request, &request_url, &response),
-        );
+        let cache_key = compiled_script_cache_key(&self.request, &request_url, &response);
         let script = COMPILED_SCRIPT_CLASS.allocate(vm, |_| CompiledScript {
             compilation: RefCell::new(None),
             settings_object: self.settings_object.clone(),
-            filename,
-            base_url: response.parsed_url().unwrap_or_default(),
+            filename: filename.clone(),
+            base_url: record.url().cloned().unwrap_or_default(),
             options: self.options.clone(),
             kind: CompiledScriptKind::Classic {
                 muted_errors,
                 on_complete: self.on_complete.clone(),
             },
         });
+
+        // OPTIMIZATION: The speculative HTML parser may have started to compile the script when it fetched the response.
+        if let Some(speculative) = self
+            .speculative_preload_entry
+            .and_then(|entry| entry.take_compilation())
+            && speculative.is_of(body_bytes, character_encoding, cache_key.as_ref())
+        {
+            speculative.compilation.create_script(vm, script);
+            return;
+        }
+
+        // 5. Let source text be the result of decoding bodyBytes to Unicode, using character encoding as the fallback
+        //    encoding.
+        // NB: This is out of order, as a script that compiled already needs no source text.
+        let (source_text, _, _) = character_encoding.decode(body_bytes);
+
+        let compilation = ScriptCompilation::start(
+            filename,
+            Utf16String::from_utf8(&source_text),
+            ProgramType::Script,
+            1,
+            cache_key,
+        );
         compile_off_thread(vm, compilation, script);
     }
 }
@@ -935,15 +1110,15 @@ fn fetch_a_classic_worker_script(
     // 1. Let request be a new request whose URL is url, client is fetchClient, destination is destination, initiator
     //    type is "other", mode is "same-origin", credentials mode is "same-origin", parser metadata is
     //    "not-parser-inserted", and whose use-URL-credentials flag is set.
-    let request = CppRequest::create();
-    request.set_url(url);
-    request.set_client(fetch_client);
-    request.set_destination(destination);
-    request.set_initiator_type(InitiatorType::Other);
-    request.set_mode(RequestMode::SameOrigin as u8);
-    request.set_credentials_mode(RequestCredentials::SameOrigin as u8);
-    request.set_parser_metadata(ParserMetadata::NotParserInserted);
-    request.set_use_url_credentials(true);
+    let mut request = InfrastructureRequest::new(url.clone());
+    request.client = Some(fetch_client.clone());
+    request.destination = Some(destination_to_record(destination));
+    request.initiator_type = Some(InitiatorType::Other);
+    request.mode = Mode::SameOrigin;
+    request.credentials_mode = CredentialsMode::SameOrigin;
+    request.parser_metadata = Some(ParserMetadata::NotParserInserted);
+    request.use_url_credentials = true;
+    let request = materialize(&request);
 
     // 2. If performFetch was given, run performFetch with request, true, and with processResponseConsumeBody as defined
     //    below.
@@ -972,12 +1147,13 @@ impl ProcessResponseConsumeBody for ClassicWorkerScriptFetch {
         let on_complete = OnFetchScriptComplete::Cpp(self.on_complete.clone());
 
         // 1. Set response to response's unsafe response.
-        let response = response.unsafe_response();
+        let described = response.describe();
+        let response = described.unsafe_response();
 
         // 2. If either of the following conditions are met:
         // - bodyBytes is null or failure; or
         // - response's status is not an ok status,
-        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status())) else {
+        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status)) else {
             // then run onComplete given null, and abort these steps.
             on_complete.run(vm, None);
             return;
@@ -986,11 +1162,11 @@ impl ProcessResponseConsumeBody for ClassicWorkerScriptFetch {
         // 3. If all of the following are true:
         // - response's URL's scheme is an HTTP(S) scheme; and
         // - the result of extracting a MIME type from response's header list is not a JavaScript MIME type,
-        let response_url = response.parsed_url();
+        let response_url = response.url().cloned();
         if let Some(response_url) = &response_url
             && matches!(response_url.scheme(), "http" | "https")
         {
-            let mime_type = response.extract_mime_type();
+            let mime_type = extract_mime_type(&*response.header_list.borrow());
             if !mime_type
                 .as_ref()
                 .is_some_and(|mime_type| mime_type.essence().is_javascript())
@@ -1077,7 +1253,7 @@ impl EmbedderValue for ClassicWorkerImportedScriptFetch {
 
 /// Returns the script, or none if the algorithm throws a "NetworkError" DOMException.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
-fn fetch_a_classic_worker_imported_script(
+pub(crate) fn fetch_a_classic_worker_imported_script(
     vm: &Vm,
     url: &Url,
     settings_object: &CppEnvironmentSettingsObject,
@@ -1092,13 +1268,13 @@ fn fetch_a_classic_worker_imported_script(
 
     // 3. Let request be a new request whose URL is url, client is settingsObject, destination is "script", initiator type
     //    is "other", parser metadata is "not-parser-inserted", and whose use-URL-credentials flag is set.
-    let request = CppRequest::create();
-    request.set_url(url);
-    request.set_client(&FetchClient::SettingsObject(settings_object.clone()));
-    request.set_destination(Destination::Script);
-    request.set_initiator_type(InitiatorType::Other);
-    request.set_parser_metadata(ParserMetadata::NotParserInserted);
-    request.set_use_url_credentials(true);
+    let mut request = InfrastructureRequest::new(url.clone());
+    request.client = Some(FetchClient::SettingsObject(settings_object.clone()));
+    request.destination = Some(RecordDestination::Script);
+    request.initiator_type = Some(InitiatorType::Other);
+    request.parser_metadata = Some(ParserMetadata::NotParserInserted);
+    request.use_url_credentials = true;
+    let request = materialize(&request);
 
     // 4. If performFetch was given, run performFetch with request, true, and with processResponseConsumeBody as defined
     //    below.
@@ -1132,10 +1308,11 @@ fn fetch_a_classic_worker_imported_script(
 
     // NB: Whether response was CORS-cross-origin must be determined before unwrapping it, since the internal response of
     //     an opaque filtered response is never CORS-cross-origin itself.
-    let response_was_cors_cross_origin = response.is_cors_cross_origin();
+    let described = response.describe();
+    let response_was_cors_cross_origin = described.is_cors_cross_origin();
 
     // 6. Set response to response's unsafe response.
-    let response = response.unsafe_response();
+    let response = described.unsafe_response();
 
     // 7. If any of the following are true:
     //    - bodyBytes is null or failure;
@@ -1143,9 +1320,8 @@ fn fetch_a_classic_worker_imported_script(
     //    - the result of extracting a MIME type from response's header list is not a JavaScript MIME type,
     //    then throw a "NetworkError" DOMException.
     let body_bytes = body_bytes?;
-    if !is_ok_status(response.status())
-        || !response
-            .extract_mime_type()
+    if !is_ok_status(response.status)
+        || !extract_mime_type(&*response.header_list.borrow())
             .is_some_and(|mime_type| mime_type.essence().is_javascript())
     {
         return None;
@@ -1165,7 +1341,7 @@ fn fetch_a_classic_worker_imported_script(
         Utf16String::from_utf8(url.as_str()),
         source_text,
         settings_object,
-        response.parsed_url().unwrap_or_default(),
+        response.url().cloned().unwrap_or_default(),
         ScriptFetchOptions::default(),
         muted_errors,
         1,
@@ -1192,29 +1368,6 @@ pub extern "C" fn web_html_classic_worker_imported_script_has_response(fetch: No
     // SAFETY: LibWeb passes the cell that fetch_a_classic_worker_imported_script() gave it, which is live.
     let fetch = unsafe { Gc::from_non_null(fetch.cast::<EmbedderCell<ClassicWorkerImportedScriptFetch>>()) };
     fetch.response.borrow().is_some()
-}
-
-/// Fetches a classic worker-imported script, for C++, which passes a perform the fetch hook or null. Returns null if the
-/// algorithm throws a "NetworkError" DOMException.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-imported-script
-///
-/// # Safety
-///
-/// `url` must be a valid URL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_fetch_a_classic_worker_imported_script(
-    url: &RustUrl,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    perform_fetch: Option<&LentCppCell<cpp_class::Cell>>,
-) -> *mut c_void {
-    fetch_a_classic_worker_imported_script(
-        settings_object.vm(),
-        // SAFETY: The caller lends a valid URL.
-        &unsafe { url.to_url() },
-        &CppEnvironmentSettingsObject::from_lent(settings_object),
-        perform_fetch.map(CppCell::from_lent).as_ref(),
-    )
-    .map_or(core::ptr::null_mut(), |script| script.as_ptr())
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
@@ -1382,17 +1535,19 @@ fn fetch_a_single_module_script(
 
     // 8. Let request be a new request whose URL is url, mode is "cors", referrer is referrer, and client is fetchClient.
     // NB: The referrer of a new request is "client".
-    let request = CppRequest::create();
-    request.set_url(&location.url);
-    request.set_mode(RequestMode::Cors as u8);
+    let mut request = InfrastructureRequest::new(location.url.clone());
+    request.mode = Mode::Cors;
     if let Some(referrer) = referrer {
-        request.set_referrer_url(referrer);
+        request.referrer = Referrer::Url(referrer.clone());
     }
-    request.set_client(fetch_client);
+    request.client = Some(fetch_client.clone());
 
     // 9. Set request's destination to the result of running the fetch destination from module type steps given
     //    destination and moduleType.
-    request.set_destination(fetch_destination_from_module_type(destination, &location.module_type));
+    request.destination = Some(destination_to_record(fetch_destination_from_module_type(
+        destination,
+        &location.module_type,
+    )));
 
     // 10. If destination is "worker", "sharedworker", or "serviceworker", and isTopLevel is true, then set request's mode
     //     to "same-origin".
@@ -1401,25 +1556,30 @@ fn fetch_a_single_module_script(
         Destination::Worker | Destination::SharedWorker | Destination::ServiceWorker
     ) && is_top_level
     {
-        request.set_mode(RequestMode::SameOrigin as u8);
+        request.mode = Mode::SameOrigin;
     }
 
     // 11. Set request's initiator type to "script".
-    request.set_initiator_type(InitiatorType::Script);
+    request.initiator_type = Some(InitiatorType::Script);
 
     // 12. Set up the module script request given request and options.
-    set_up_the_module_script_request(&request, &options);
+    set_up_the_module_script_request(&mut request, &options);
 
     // INTEROP: The page's policies do not govern the fetch of a module that script of a wrapper world other than the
     //          main one imports, as they do not govern what that script compiles: its request has a copy of the page's
     //          policy container without the Content Security Policy and the integrity policies. No service worker of the
     //          page handles the fetch either.
     if world_realm.is_some() {
-        // SAFETY: The request and the settings object are live.
-        unsafe {
-            web_html_set_up_module_script_request_of_world_realm(request.as_ptr(), settings_object.as_ptr());
-        }
+        // SAFETY: The settings object is live, and LibWeb hands over a reference to the policy container.
+        let policy_container = unsafe {
+            CppPolicyContainer::adopt(web_html_world_realm_module_script_policy_container(
+                settings_object.as_ptr(),
+            ))
+        };
+        request.policy_container = RequestPolicyContainer::PolicyContainer(Rc::new(policy_container));
+        request.service_workers_mode = ServiceWorkersMode::None;
     }
+    let request = materialize(&request);
 
     // 13. If performFetch was given, run performFetch with request, isTopLevel, and with processResponseConsumeBody as
     //     defined below.
@@ -1473,10 +1633,12 @@ impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
 
     /// Step 13 of https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+        let record = response.describe();
+
         // 1. If any of the following are true:
         //    - bodyBytes is null or failure; or
         //    - response's status is not an ok status,
-        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(response.status())) else {
+        let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(record.status)) else {
             // then:
             // 1. Let callbacks be moduleMap[(url, moduleType)].
             // 2. Remove moduleMap[(url, moduleType)].
@@ -1491,7 +1653,7 @@ impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
         let filename = Utf16String::from_utf8(url.as_str());
 
         // 2. Let mimeType be the result of extracting a MIME type from response's header list.
-        let mime_type = response.extract_mime_type();
+        let mime_type = extract_mime_type(&*record.header_list.borrow());
         let mime_type_essence = mime_type.as_ref().map(MimeType::essence);
 
         // 3. Let moduleScript be null.
@@ -1520,7 +1682,7 @@ impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
                 filename,
                 body_bytes,
                 &self.settings_object,
-                &response.parsed_url().unwrap_or_default(),
+                &record.url().cloned().unwrap_or_default(),
                 options,
                 self.world_realm,
             ));
@@ -1558,7 +1720,7 @@ impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
                     compilation: RefCell::new(None),
                     settings_object: self.settings_object.clone(),
                     filename,
-                    base_url: response.parsed_url().unwrap_or_default(),
+                    base_url: record.url().cloned().unwrap_or_default(),
                     options,
                     kind: CompiledScriptKind::Module {
                         module_map_realm: self.module_map_realm,
@@ -1717,6 +1879,7 @@ pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
     settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
     options: ScriptFetchOptions,
     source_line_number: usize,
+    from_document_source: bool,
     on_complete: &LentCppCell<cpp_class::Cell>,
 ) {
     let vm = settings_object.vm();
@@ -1733,7 +1896,7 @@ pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
         &unsafe { base_url.to_url() },
         options,
         source_line_number,
-        true,
+        from_document_source,
     );
 
     // 2. Fetch the descendants of and link script, given settingsObject, "script", and onComplete.
@@ -1766,7 +1929,7 @@ pub(crate) fn fetch_a_single_imported_module_script(
     //    because we only asked for "type" attributes in HostGetSupportedImportAttributes.
     assert!(
         module_request
-            .attributes
+            .attributes()
             .iter()
             .all(|attribute| attribute.key == "type")
     );

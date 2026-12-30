@@ -8,9 +8,9 @@
 
 use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
-use super::css_rule::{CSSRule, css_style_sheet, on_main_thread};
+use super::css_rule::{CSSRule, on_main_thread};
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
@@ -19,17 +19,14 @@ use libweb_rust::cssom::serialize_identifier;
 use std::rc::Rc;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSCounterStyleRule {
     rule: CSSRule,
 }
 
 impl_rule_wrappable!(CSSCounterStyleRule);
 
-impl Inherits<CSSRule> for CSSCounterStyleRule {
-    fn parent(&self) -> &CSSRule {
-        &self.rule
-    }
-}
+inherits!(CSSCounterStyleRule, CSSRule, rule);
 
 impl CSSCounterStyleRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -38,34 +35,26 @@ impl CSSCounterStyleRule {
         })
     }
 
-    pub(crate) fn rule(&self) -> &CSSRule {
-        &self.rule
-    }
-
     fn changed(&self) {
-        if let Some(sheet) = self.rule.parent_sheet() {
-            libweb_rust::sheet_input::counter_style_rule_changed(
-                on_main_thread(),
-                css_style_sheet(&sheet).native(),
-                self.rule.native_rule(),
-            );
+        if let Some(sheet) = self.parent_sheet() {
+            libweb_rust::sheet_input::counter_style_rule_changed(on_main_thread(), sheet.native(), self.native_rule());
         }
     }
 
     fn set_descriptor(&self, name: &str, value: &Utf16String) {
-        if self.rule.native_rule().set_counter_style_descriptor(name, value) {
+        if self.native_rule().set_counter_style_descriptor(name, value) {
             self.changed();
         }
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-name
     pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_name())
+        Ok(self.native_rule().counter_style_name())
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-name
     pub(crate) fn set_name(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
-        if self.rule.native_rule().set_counter_style_name(&value) {
+        if self.native_rule().set_counter_style_name(&value) {
             self.changed();
         }
         Ok(())
@@ -73,7 +62,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-system
     pub(crate) fn system(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("system"))
+        Ok(self.native_rule().counter_style_descriptor("system"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-system
@@ -84,7 +73,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-symbols
     pub(crate) fn symbols(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("symbols"))
+        Ok(self.native_rule().counter_style_descriptor("symbols"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-symbols
@@ -95,7 +84,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-additivesymbols
     pub(crate) fn additive_symbols(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("additive-symbols"))
+        Ok(self.native_rule().counter_style_descriptor("additive-symbols"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-additivesymbols
@@ -106,7 +95,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-negative
     pub(crate) fn negative(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("negative"))
+        Ok(self.native_rule().counter_style_descriptor("negative"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-negative
@@ -117,7 +106,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-prefix
     pub(crate) fn prefix(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("prefix"))
+        Ok(self.native_rule().counter_style_descriptor("prefix"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-prefix
@@ -128,7 +117,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-suffix
     pub(crate) fn suffix(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("suffix"))
+        Ok(self.native_rule().counter_style_descriptor("suffix"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-suffix
@@ -139,7 +128,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-range
     pub(crate) fn range(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("range"))
+        Ok(self.native_rule().counter_style_descriptor("range"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-range
@@ -150,7 +139,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-pad
     pub(crate) fn pad(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("pad"))
+        Ok(self.native_rule().counter_style_descriptor("pad"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-pad
@@ -161,7 +150,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-speakas
     pub(crate) fn speak_as(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("speak-as"))
+        Ok(self.native_rule().counter_style_descriptor("speak-as"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-speakas
@@ -172,7 +161,7 @@ impl CSSCounterStyleRule {
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-fallback
     pub(crate) fn fallback(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().counter_style_descriptor("fallback"))
+        Ok(self.native_rule().counter_style_descriptor("fallback"))
     }
 
     // https://drafts.csswg.org/css-counter-styles-3/#dom-csscounterstylerule-fallback
@@ -182,7 +171,7 @@ impl CSSCounterStyleRule {
     }
 
     pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
-        let native_rule = self.rule.native_rule();
+        let native_rule = self.native_rule();
         let mut text = RuleText::new("@counter-style ");
         text.push(&serialize_identifier(&native_rule.counter_style_name()));
         text.push_str(" {");

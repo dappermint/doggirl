@@ -34,7 +34,8 @@ use super::Locals;
 use super::STUB_CODE_LIMIT;
 use super::STUB_ZONE_LIMIT;
 use super::call::Field;
-use super::probes::MegamorphicKey;
+use super::call::NewMemory;
+use super::register_dump_counts;
 use super::target_registers;
 use crate::CompileFailure;
 use crate::asm::Address;
@@ -45,6 +46,7 @@ use crate::asm::GprSet;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
+use crate::asm::StoreAddress;
 use crate::bytecode::RESERVED_REGISTER_COUNT;
 use crate::bytecode::THIS_VALUE_REGISTER;
 use crate::code::JitStatus;
@@ -59,12 +61,6 @@ use crate::snapshot::Snapshot;
 use ak::ZoneMap;
 use ak::ZoneSet;
 
-/// Selects the caller's stack arguments after the receiver of a forwarded call.
-const STACK_ARGUMENTS_AFTER_RECEIVER: u64 = 1;
-/// Marker in `registers[2]` (`argument_count`) indicating a `CallWithArgumentArray`
-/// invocation whose boxed arguments array sits at the top of the caller's native stack.
-pub(super) const CALL_WITH_ARGUMENT_ARRAY_SENTINEL: u64 = 1u64 << 63;
-
 /// Where the stub keeps its inputs and what must survive calls into the
 /// runtime and the callee, relative to the stack pointer.
 mod local {
@@ -77,29 +73,11 @@ mod local {
     pub const ENVIRONMENT: u32 = 40;
     /// The callee's `this` from `prepare_call_environment`.
     pub const PREPARED_THIS: u32 = 48;
-    /// The callee's executable while its frame is built, then the frame.
-    pub const EXECUTABLE: u32 = 56;
+    /// The callee's frame.
+    pub const FRAME: u32 = 56;
     /// The new target of a construct.
     pub const NEW_TARGET: u32 = 64;
-    /// A boxed packed Array for `apply`, `STACK_ARGUMENTS_AFTER_RECEIVER` for `call`, or 0 for all caller stack arguments.
-    pub const ARG_SOURCE: u32 = 72;
-    /// Caller's `vm.current_realm` saved across cross-realm ECMAScript calls.
-    pub const CALLER_REALM: u32 = 80;
-    pub const SIZE: u32 = 96;
-}
-
-/// Returned in `M::RETURN_GPRS[0]` by accessor stubs when they decline before
-/// doing anything observable (`SlowPathControl` values are `-1` or `>= 0`).
-pub(super) const ACCESSOR_STUB_DECLINED: i64 = -2;
-
-/// Which stub `generate_stub()` generates.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StubKind {
-    Call,
-    Construct,
-    CallForwarding,
-    AccessorGet,
-    PutByValueSetter,
+    pub const SIZE: u32 = 80;
 }
 
 /// Generates the call stub, or nothing if the runtime lacks a helper it
@@ -111,59 +89,10 @@ pub fn generate_call_stub<M: PortableMacroAssembler>(
     if layout.object_flag_is_ecmascript_function == 0 || runtime.jit_call == 0 || runtime.finish_direct_call == 0 {
         return Ok(None);
     }
-    generate_stub::<M>(runtime, StubKind::Call).map(Some)
-}
-
-/// Generates the call forwarding stub for `Op::CallForwardingArguments`
-/// (`f.apply(thisArg, arguments)`), copying passed arguments directly from
-/// the caller frame into the callee frame.
-pub fn generate_call_forwarding_stub<M: PortableMacroAssembler>(
-    runtime: &RuntimeInfo,
-) -> Result<Option<Column<u8>>, CompileFailure> {
-    let layout = runtime.dynamic_calls;
-    if layout.object_flag_is_ecmascript_function == 0
-        || runtime.call_forwarding_arguments == 0
-        || runtime.finish_direct_call == 0
-    {
-        return Ok(None);
-    }
-    generate_stub::<M>(runtime, StubKind::CallForwarding).map(Some)
-}
-
-/// Generates the accessor get stub for `CallSlowPath(GetById)`, probing the
-/// site cache and VM keyed lookup cache for an accessor and calling its
-/// getter directly, returning `ACCESSOR_STUB_DECLINED` on miss or fallback.
-pub fn generate_get_by_id_accessor_stub<M: PortableMacroAssembler>(
-    runtime: &RuntimeInfo,
-) -> Result<Option<Column<u8>>, CompileFailure> {
-    let layout = runtime.dynamic_calls;
-    if layout.object_flag_is_ecmascript_function == 0
-        || runtime.finish_direct_call == 0
-        || runtime.layout.property_lookup_cache_entry_size == 0
-    {
-        return Ok(None);
-    }
-    generate_stub::<M>(runtime, StubKind::AccessorGet).map(Some)
-}
-
-/// Generates the prototype setter stub for `CallSlowPath(PutByValue)`,
-/// probing the VM keyed store cache read-only for a
-/// `ChangePropertyInPrototypeChain` accessor and calling its setter directly,
-/// returning `ACCESSOR_STUB_DECLINED` on miss or fallback.
-pub fn generate_put_by_value_setter_stub<M: PortableMacroAssembler>(
-    runtime: &RuntimeInfo,
-) -> Result<Option<Column<u8>>, CompileFailure> {
-    let layout = runtime.dynamic_calls;
-    if layout.object_flag_is_ecmascript_function == 0
-        || runtime.finish_direct_call == 0
-        || runtime.layout.keyed_store_cache_entries == 0
-        || runtime.layout.keyed_lookup_cache_prototype == 0
-        || runtime.layout.keyed_lookup_cache_prototype_chain_validity == 0
-        || runtime.layout.property_lookup_cache_entry_type_change_property_in_prototype_chain == 0
-    {
-        return Ok(None);
-    }
-    generate_stub::<M>(runtime, StubKind::PutByValueSetter).map(Some)
+    generate_stub::<M>(runtime, &Snapshot::new(), local::SIZE, |codegen| {
+        codegen.emit_call_stub(false)
+    })
+    .map(Some)
 }
 
 /// Generates the construct stub (see `Codegen::emit_call_stub()`), or
@@ -183,21 +112,26 @@ pub fn generate_construct_stub<M: PortableMacroAssembler>(
     {
         return Ok(None);
     }
-    generate_stub::<M>(runtime, StubKind::Construct).map(Some)
+    generate_stub::<M>(runtime, &Snapshot::new(), local::SIZE, |codegen| {
+        codegen.emit_call_stub(true)
+    })
+    .map(Some)
 }
 
-/// Generates the code of the call stub, construct stub, or call forwarding stub.
-fn generate_stub<M: PortableMacroAssembler>(
+/// Generates the code of a stub that `emit` emits, whose frame (if it sets one up) has `locals_size` bytes of locals.
+/// `snapshot` has the lists of `runtime` that the stub reads.
+pub(super) fn generate_stub<M: PortableMacroAssembler>(
     runtime: &RuntimeInfo,
-    kind: StubKind,
+    snapshot: &Snapshot,
+    locals_size: u32,
+    emit: impl FnOnce(&mut Codegen<'_, '_, M>) -> Result<(), CompileFailure>,
 ) -> Result<Column<u8>, CompileFailure> {
     // NB: A stub has no graph to build: the graph stays empty. The zone holds the lists of the code generator.
     let zone = ak::Zone::new(STUB_ZONE_LIMIT, c"JIT stub");
     let graph = Graph::new_in(&zone);
     let allocation = Allocation::new_in(&zone);
-    // NB: A stub is code for no executable. It reads no list of the runtime info.
-    let snapshot = Snapshot::new();
     let (_, pinned) = target_registers::<M>();
+    let (gpr_dump_count, fpr_dump_count) = register_dump_counts::<M>();
     let mut code = Column::new(STUB_CODE_LIMIT, c"JIT stub code");
     let mut masm = M::new(&mut code, &zone);
     let exit_stub = masm.new_label();
@@ -208,25 +142,25 @@ fn generate_stub<M: PortableMacroAssembler>(
             masm,
             graph: &graph,
             allocation: &allocation,
-            snapshot: &snapshot,
+            snapshot,
             work: &zone,
             decoded_instructions: ZoneMap::new_in(&zone),
             runtime,
             // NB: Stubs are shared by all code, and embed no cells.
             cell_encoding: super::cell_encoding(runtime),
-            embedded: zone.alloc(crate::relocation::EmbeddedCells::new_in(
+            embedded: zone.alloc(crate::relocation::EmbeddedCells::new(
                 &[],
                 super::cell_encoding(runtime),
-                &zone,
             )),
             stress: crate::snapshot::StressOptions::default(),
             pinned,
-            frame: M::frame(GprSet::EMPTY, FprSet::EMPTY, local::SIZE),
+            frame: M::frame(GprSet::EMPTY, FprSet::EMPTY, locals_size),
             locals: Locals::default(),
-            gpr_dump_count: 0,
-            fpr_dump_count: 0,
+            gpr_dump_count,
+            fpr_dump_count,
             block_labels: &[],
             landing_blocks: &[],
+            next_blocks: &[],
             exit_stub,
             resume,
             entry_resume: resume,
@@ -234,14 +168,15 @@ fn generate_stub<M: PortableMacroAssembler>(
             exit_interpreter,
             sites: ZoneVec::new_in(&zone),
             exit_site_stubs: ZoneVec::new_in(&zone),
-            annotations: ZoneVec::new_in(&zone),
+            annotations: None,
             block: BlockId(0),
-            deferred_cache_probes: ZoneVec::new_in(&zone),
-            deferred_vm_cache_probes: ZoneVec::new_in(&zone),
+            deferred_property_tests: ZoneVec::new_in(&zone),
             leave_arguments: ZoneVec::new_in(&zone),
             leave_stubs: ZoneVec::new_in(&zone),
             leave_frame: None,
             leave_tail: exit_stub,
+            slow_path_thunks: ZoneVec::new_in(&zone),
+            inline_frame_stubs: ZoneVec::new_in(&zone),
             frame_initialization_stub: None,
             slow_path_values: None,
             input_of_operand: ZoneMap::new_in(&zone),
@@ -254,20 +189,24 @@ fn generate_stub<M: PortableMacroAssembler>(
             spare_bytes: ZoneVec::new_in(&zone),
             invalidation_points: ZoneVec::new_in(&zone),
             fused_probe_failure: None,
+            fused_comparison: None,
             deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
-            deferred_storage_growths: ZoneVec::new_in(&zone),
             deferred_equality_calls: ZoneVec::new_in(&zone),
+            deferred_missing_elements: ZoneVec::new_in(&zone),
+            deferred_large_conversions: ZoneVec::new_in(&zone),
             absorbed_initializations: ZoneVec::new_in(&zone),
             inline_initializations: ZoneSet::new_in(&zone),
+            fresh_initializations: ZoneSet::new_in(&zone),
             // NB: The stub lowers no nodes.
             verify: false,
             emitting: None,
             requested_temps: &[],
             non_relinkable_reasons: 0,
+            required_executables: ak::ZoneBitSet::new_in(0, &zone),
             undeclared_saves_area_uses: core::cell::RefCell::new(ZoneVec::new_in(&zone)),
         };
-        codegen.emit_call_stub(kind)?;
+        emit(&mut codegen)?;
         let mut cells = crate::asm::NoCells::default();
         codegen.masm.finish(&mut cells).map_err(super::assembly_failure)?;
         if cells.held {
@@ -305,6 +244,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             cell,
         } = registers;
         let layout = self.runtime.dynamic_calls;
+        let heap_info = self.runtime.object_allocation;
         let scratch = self.pinned.scratch;
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
         let environment_local = self.stub_local(local::ENVIRONMENT);
@@ -332,32 +272,24 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let strict = self.masm.new_label();
         self.masm
             .branch_test64(Condition::NonZero, metadata, layout.metadata_strict, strict);
-        if layout.realm_global_environment != 0 && layout.global_environment_global_this != 0 {
-            let not_object = self.masm.new_label();
-            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, not_object);
-            self.masm.jump(strict);
-            self.masm.bind(not_object);
-            self.masm.branch_on_nullish(Condition::NotEqual, scratch, from_runtime);
-            self.emit_load_compressed_cell(
-                cell,
-                &Address::new(function, self.runtime.offsets.object_shape as i32),
-            );
-            self.emit_load_compressed_cell(cell, &Address::new(cell, layout.shape_realm as i32));
-            self.masm
-                .load64(cell, &Address::new(cell, layout.realm_global_environment as i32));
-            self.masm.branch_test64(Condition::Zero, cell, u64::MAX, from_runtime);
-            self.masm
-                .load64(cell, &Address::new(cell, layout.global_environment_global_this as i32));
-            self.masm.branch_test64(Condition::Zero, cell, u64::MAX, from_runtime);
-            self.box_cell_with_tag(scratch, cell, value::OBJECT_TAG);
-        } else {
-            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, from_runtime);
-        }
+        self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, cell, from_runtime);
         self.masm.bind(strict);
         self.masm.store64(&prepared_this, scratch);
         self.masm.bind(bound);
 
-        // Bump-allocate the environment from its size class's local run.
+        // Room before the next collection, and a cell from the local free list.
+        let heap = shared_data;
+        self.masm.move_imm64(heap, heap_info.heap);
+        self.masm
+            .load64(cell, &at(template, layout.call_environment_template_cell_size));
+        self.masm.load64(scratch, &at(heap, heap_info.heap_threshold_offset));
+        self.masm.sub64(scratch, scratch, cell);
+        self.masm.branch64_memory(
+            Condition::GreaterThan,
+            &at(heap, heap_info.heap_allocated_bytes_offset),
+            scratch,
+            from_runtime,
+        );
         self.masm
             .load64(scratch, &at(template, layout.call_environment_template_size_class));
         self.masm
@@ -365,7 +297,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move_imm64(cell, layout.function_environment_free_lists);
         self.masm
             .load64(scratch, &Address::indexed(cell, scratch, Scale::Eight, 0));
-        self.emit_pop_free_list_of(scratch, cell, shared_data, None, from_runtime);
+        let mut new_cell = self.emit_pop_free_list_of(scratch, cell, heap, from_runtime);
 
         // The environment, from the template's words and the call.
         for index in 0..layout.declarative_environment_words {
@@ -373,7 +305,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 scratch,
                 &at(template, layout.call_environment_template_words + 8 * index),
             );
-            self.masm.store64(&at(cell, 8 * index), scratch);
+            self.masm.store64(&new_cell.at(8 * index as i32), scratch);
         }
         let outside_the_cell = self.masm.new_label();
         self.masm.load32(
@@ -384,31 +316,33 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch_test64(Condition::Zero, scratch, u64::MAX, outside_the_cell);
         self.masm.add64(scratch, scratch, cell);
         self.masm
-            .store64(&at(cell, layout.function_environment_binding_values), scratch);
+            .store64(&new_cell.at(layout.function_environment_binding_values as i32), scratch);
         // The low bits describe the slots in order. A final one bit marks the end.
         let initialize = self.masm.new_label();
         let undefined = self.masm.new_label();
         let next = self.masm.new_label();
         self.masm
-            .load32(shared_data, &at(template, layout.call_environment_template_initial_values));
-        self.masm.bind(initialize);
-        self.masm.branch_test64(Condition::NonZero, shared_data, 1, undefined);
-        self.masm.store_imm64(&at(scratch, 0), value::EMPTY);
+            .load32(heap, &at(template, layout.call_environment_template_initial_values));
+        self.masm.bind_with_new_cell(initialize, &mut new_cell);
+        self.masm.branch_test64(Condition::NonZero, heap, 1, undefined);
+        self.masm.store_imm64(&new_cell.through(scratch).at(0), value::EMPTY);
         self.masm.jump(next);
-        self.masm.bind(undefined);
-        self.masm.store_imm64(&at(scratch, 0), value::UNDEFINED);
-        self.masm.bind(next);
+        self.masm.bind_with_new_cell(undefined, &mut new_cell);
+        self.masm
+            .store_imm64(&new_cell.through(scratch).at(0), value::UNDEFINED);
+        self.masm.bind_with_new_cell(next, &mut new_cell);
         self.masm.add64_imm(scratch, scratch, 8);
-        self.masm.shr64_imm(shared_data, shared_data, 1);
-        self.masm.branch64_imm(Condition::NotEqual, shared_data, 1, initialize);
-        self.masm.bind(outside_the_cell);
+        self.masm.shr64_imm(heap, heap, 1);
+        self.masm.branch64_imm(Condition::NotEqual, heap, 1, initialize);
+        self.masm.bind_with_new_cell(outside_the_cell, &mut new_cell);
         // NB: The outer environment is the callee's environment, which stays
         //     compressed on the way.
         self.masm.load32(
             scratch,
             &at(function, self.runtime.offsets.ecmascript_function_environment),
         );
-        self.masm.store32(&at(cell, layout.function_environment_outer), scratch);
+        self.masm
+            .store32(&new_cell.at(layout.function_environment_outer as i32), scratch);
         // The rest of a function environment, which only some callees need.
         let no_function_fields = self.masm.new_label();
         self.masm.load64(
@@ -422,36 +356,235 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 scratch,
                 &at(template, layout.call_environment_template_words + 8 * index),
             );
-            self.masm.store64(&at(cell, 8 * index), scratch);
+            self.masm.store64(&new_cell.at(8 * index as i32), scratch);
         }
         self.masm.shr64_imm(scratch, function, COMPRESSED_POINTER_SHIFT);
-        self.masm
-            .store32(&at(cell, layout.function_environment_function_object), scratch);
+        self.masm.store32(
+            &new_cell.at(layout.function_environment_function_object as i32),
+            scratch,
+        );
         let no_this = self.masm.new_label();
         self.masm
             .load64(scratch, &at(template, layout.call_environment_template_binds_this));
         self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, no_this);
         self.masm.load64(scratch, &prepared_this);
         self.masm
-            .store64(&at(cell, layout.function_environment_this_value), scratch);
+            .store64(&new_cell.at(layout.function_environment_this_value as i32), scratch);
         self.masm.bind(no_this);
         self.masm.bind(no_function_fields);
         self.masm.store64(&environment_local, cell);
+
+        // Count the cell like the heap does.
+        self.masm
+            .load64(template, &at(template, layout.call_environment_template_cell_size));
+        self.masm.move_imm64(heap, heap_info.heap);
+        let counter = StoreAddress::outside_heap(at(heap, heap_info.heap_allocated_bytes_offset));
+        self.masm.load64(scratch, &counter);
+        self.masm.add64(scratch, scratch, template);
+        self.masm.store64(&counter, scratch);
     }
 
-    fn stub_local(&self, offset: u32) -> Address {
-        self.frame.local(M::STACK_POINTER, offset)
+    pub(super) fn stub_local(&self, offset: u32) -> StoreAddress {
+        StoreAddress::outside_heap(self.frame.local(M::STACK_POINTER, offset))
     }
 
-    /// The call stub, construct stub, or call forwarding stub.
-    fn emit_call_stub(&mut self, kind: StubKind) -> Result<(), CompileFailure> {
-        let construct = kind == StubKind::Construct;
+    /// The address of the `index`th argument the stub's caller stored.
+    fn stub_argument(&self, index: crate::asm::Gpr) -> Address {
+        Address::indexed(
+            M::STACK_POINTER,
+            index,
+            Scale::Eight,
+            self.frame.caller_stack_offset as i32,
+        )
+    }
+
+    /// The call stub, or with `construct` the construct stub: called like
+    /// the call stub for a `CallConstruct` or `SuperCall` instruction, with
+    /// the new target in place of the `this` value (or the empty value for
+    /// the running frame's new.target), it makes constructs of ECMAScript
+    /// constructors the runtime allows (see `RuntimeInfo::construct_this`)
+    /// the same way, and lets the runtime push the constructor's frame for
+    /// the stub to enter (see `RuntimeInfo::prepare_construct`) or make the
+    /// construct otherwise.
+    fn emit_call_stub(&mut self, construct: bool) -> Result<(), CompileFailure> {
         let runtime = self.runtime;
         let offsets = runtime.offsets;
         let layout = runtime.dynamic_calls;
         let registers = M::ARGUMENT_GPRS;
         let [callee_value, this_argument, argument_count, pcs, dst] =
             [registers[0], registers[1], registers[2], registers[3], registers[4]];
+        let temp = registers[2];
+        let function_register = registers[4];
+        let receiver = registers[5];
+        let scratch = self.pinned.scratch;
+        let vm = self.pinned.vm;
+        let frame = self.pinned.frame;
+        let vm_field = |offset: u32| StoreAddress::outside_heap(Address::new(vm, offset as i32));
+
+        let slow = self.masm.new_label();
+        let leave = self.masm.new_label();
+
+        let machine_frame = self.frame;
+        self.masm.emit_prologue(&machine_frame);
+        for (offset, register) in [
+            (local::CALLEE, callee_value),
+            (local::THIS, this_argument),
+            (local::ARGUMENT_COUNT, argument_count),
+            (local::PCS, pcs),
+            (local::DST, dst),
+        ] {
+            let address = self.stub_local(offset);
+            self.masm.store64(&address, register);
+        }
+
+        // Stack traces show the caller at its call.
+        self.masm.store32(
+            &StoreAddress::outside_heap(Address::new(frame, offsets.execution_context_program_counter as i32)),
+            pcs,
+        );
+
+        // The callee must be an object.
+        self.branch_on_tag(Condition::NotEqual, callee_value, value::OBJECT_TAG, scratch, slow);
+        self.emit_unbox_cell(function_register, callee_value);
+
+        // NB: The target of a bound function is called from here again.
+        let call_function = self.masm.new_label();
+        self.masm.bind(call_function);
+        self.masm
+            .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
+
+        // Raw native functions are called in their lightweight frame.
+        let ecmascript_function = self.masm.new_label();
+        self.masm.branch_test32(
+            Condition::NonZero,
+            temp,
+            u32::from(layout.object_flag_is_ecmascript_function),
+            ecmascript_function,
+        );
+        if !construct && layout.object_flag_is_raw_native_function != 0 && runtime.raw_native_exception != 0 {
+            let not_native = self.masm.new_label();
+            self.masm.branch_test32(
+                Condition::Zero,
+                temp,
+                u32::from(layout.object_flag_is_raw_native_function),
+                not_native,
+            );
+            self.emit_stub_native_call(slow, leave)?;
+            self.masm.bind(not_native);
+        }
+
+        // Binding only a receiver leaves the argument list intact, so call the target like any other
+        // function, with that receiver. A fallback still reads the original call from the caller's frame.
+        if !construct && layout.bound_function_class != 0 {
+            self.emit_load_class(temp, function_register);
+            self.masm
+                .branch64_imm(Condition::NotEqual, temp, layout.bound_function_class as i64, slow);
+            self.masm.load32(
+                temp,
+                &Address::new(function_register, layout.bound_function_argument_count as i32),
+            );
+            self.masm.branch32_imm(Condition::NotEqual, temp, 0, slow);
+            self.masm.load64(
+                receiver,
+                &Address::new(function_register, layout.bound_function_this as i32),
+            );
+            self.emit_load_compressed_cell(
+                function_register,
+                &Address::new(function_register, layout.bound_function_target as i32),
+            );
+            let this_local = self.stub_local(local::THIS);
+            self.masm.store64(&this_local, receiver);
+            let callee_local = self.stub_local(local::CALLEE);
+            self.box_cell_with_tag(temp, function_register, value::OBJECT_TAG);
+            self.masm.store64(&callee_local, temp);
+            self.masm.jump(call_function);
+        } else {
+            self.masm.jump(slow);
+        }
+
+        // An ECMAScript function the interpreter's call fast path calls in an
+        // inline frame. One of another realm is called by the runtime, which
+        // changes the current realm.
+        self.masm.bind(ecmascript_function);
+        self.emit_load_compressed_cell(temp, &Address::new(function_register, offsets.object_shape as i32));
+        self.emit_load_compressed_cell(temp, &Address::new(temp, layout.shape_realm as i32));
+        self.masm
+            .branch64_memory(Condition::NotEqual, &vm_field(offsets.vm_current_realm), temp, slow);
+        self.emit_stub_load_function_data();
+        if construct {
+            return self.emit_stub_function_call(true, false, slow, leave);
+        }
+        let async_function = self.masm.new_label();
+        self.masm.branch_test64(
+            Condition::Zero,
+            receiver,
+            layout.metadata_can_inline_call,
+            async_function,
+        );
+        self.emit_stub_function_call(false, false, slow, leave)?;
+
+        // An async function is called the same way, in a frame that returns the function's promise to its caller.
+        self.masm.bind(async_function);
+        if layout.metadata_can_inline_async_call != 0 && runtime.finish_async_call != 0 {
+            self.masm
+                .branch_test64(Condition::Zero, receiver, layout.metadata_can_inline_async_call, slow);
+            self.emit_stub_function_call(false, true, slow, leave)?;
+        }
+
+        // Everything else takes the generic path.
+        self.masm.bind(slow);
+        let pcs_local = self.stub_local(local::PCS);
+        self.masm.move64(registers[0], vm);
+        self.masm.move64(registers[1], frame);
+        self.masm.load32(registers[2], &pcs_local);
+        self.masm.call_absolute(runtime.jit_call);
+
+        self.masm.bind(leave);
+        self.masm.emit_epilogue(&machine_frame);
+        self.masm.ret();
+        Ok(())
+    }
+
+    /// Loads what the stub reads from the shared data of the function in the function register (registers[4]): its
+    /// compressed executable into registers[0], and its call metadata into registers[5]. Clobbers registers[3].
+    fn emit_stub_load_function_data(&mut self) {
+        // NB: The executable is decoded once it is known not to be null, which it stays: the runtime compiles the
+        //     function again if a collection in it flushed the executable.
+        let layout = self.runtime.dynamic_calls;
+        let registers = M::ARGUMENT_GPRS;
+        let (executable_register, other, function_register, metadata) =
+            (registers[0], registers[3], registers[4], registers[5]);
+        self.emit_load_compressed_cell(
+            other,
+            &Address::new(function_register, layout.ecmascript_function_shared_data as i32),
+        );
+        self.masm.load32(
+            executable_register,
+            &Address::new(other, layout.shared_data_executable as i32),
+        );
+        self.masm.load64(
+            metadata,
+            &Address::new(other, layout.shared_data_asm_call_metadata as i32),
+        );
+    }
+
+    /// The part of the stub (see `emit_call_stub()`) that calls or, with `construct`, constructs the ECMAScript
+    /// function in the function register (registers[4]), of the current realm, whose data
+    /// `emit_stub_load_function_data()` loaded, in a frame it builds: jumps to `slow` before anything observable
+    /// happened for what the runtime does, and to `leave` with a control word in the first return register otherwise.
+    /// With `async_callee`, the function is an async one, whose frame returns the function's promise (see
+    /// `RuntimeOffsets::execution_context_returns_promise_to_caller`). A construct ends the stub.
+    fn emit_stub_function_call(
+        &mut self,
+        construct: bool,
+        async_callee: bool,
+        slow: Label,
+        leave: Label,
+    ) -> Result<(), CompileFailure> {
+        let runtime = self.runtime;
+        let offsets = runtime.offsets;
+        let layout = runtime.dynamic_calls;
+        let registers = M::ARGUMENT_GPRS;
         let executable_register = registers[0];
         let callee_frame = registers[1];
         let temp = registers[2];
@@ -461,420 +594,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let vm = self.pinned.vm;
         let frame = self.pinned.frame;
-        let vm_field = |offset: u32| Address::new(vm, offset as i32);
+        let vm_field = |offset: u32| StoreAddress::outside_heap(Address::new(vm, offset as i32));
         let slot = |index: u32| offsets.execution_context_slots + 8 * index;
 
-        let slow = self.masm.new_label();
-        let leave = self.masm.new_label();
-
-        let machine_frame = self.frame;
-        self.masm.emit_prologue(&machine_frame);
-        match kind {
-            StubKind::Call | StubKind::Construct | StubKind::CallForwarding => {
-                for (offset, register) in [
-                    (local::CALLEE, callee_value),
-                    (local::THIS, this_argument),
-                    (local::ARGUMENT_COUNT, argument_count),
-                    (local::PCS, pcs),
-                    (local::DST, dst),
-                ] {
-                    let address = self.stub_local(offset);
-                    self.masm.store64(&address, register);
-                }
-                if kind == StubKind::Call {
-                    let arg_source = self.stub_local(local::ARG_SOURCE);
-                    self.masm.store_imm64(&arg_source, 0);
-                }
-            }
-            StubKind::AccessorGet => {
-                for (offset, register) in [
-                    (local::THIS, registers[0]),
-                    (local::ARG_SOURCE, registers[2]),
-                    (local::PCS, registers[3]),
-                    (local::DST, registers[4]),
-                ] {
-                    let address = self.stub_local(offset);
-                    self.masm.store64(&address, register);
-                }
-                let arg_count = self.stub_local(local::ARGUMENT_COUNT);
-                self.masm.store_imm64(&arg_count, 0);
-            }
-            StubKind::PutByValueSetter => {
-                for (offset, register) in [
-                    (local::THIS, registers[0]),
-                    (local::ARG_SOURCE, registers[2]),
-                    (local::PCS, registers[3]),
-                    (local::DST, registers[4]),
-                ] {
-                    let address = self.stub_local(offset);
-                    self.masm.store64(&address, register);
-                }
-                let arg_count = self.stub_local(local::ARGUMENT_COUNT);
-                self.masm.store_imm64(&arg_count, 1);
-            }
-        }
-        if !construct {
-            self.masm.load64(scratch, &vm_field(offsets.vm_current_realm));
-            let caller_realm_local = self.stub_local(local::CALLER_REALM);
-            self.masm.store64(&caller_realm_local, scratch);
-        }
-
-        // Stack traces show the caller at its call.
-        self.masm.store32(
-            &Address::new(frame, offsets.execution_context_program_counter as i32),
-            pcs,
-        );
-
-        let unpack_argument_array =
-            (kind == StubKind::Call && runtime.layout.object_indexed_elements != 0).then(|| self.masm.new_label());
-        if let Some(unpack_argument_array) = unpack_argument_array {
-            self.masm.branch_test64(
-                Condition::NonZero,
-                argument_count,
-                CALL_WITH_ARGUMENT_ARRAY_SENTINEL,
-                unpack_argument_array,
-            );
-        }
-
-        match kind {
-            StubKind::Call | StubKind::Construct | StubKind::CallForwarding => {
-                // The callee must be an object.
-                self.masm.move64(temp, callee_value);
-                self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, slow);
-                self.emit_unbox_cell(function_register, temp);
-                self.masm
-                    .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
-            }
-            StubKind::AccessorGet => {
-                self.emit_accessor_get_probe(slow, leave);
-            }
-            StubKind::PutByValueSetter => {
-                self.emit_put_by_value_setter_probe(slow);
-            }
-        }
-
-        // Raw native functions use a lightweight frame. The call stub can forward `Function.prototype.call` and
-        // `Function.prototype.apply` with nullish or packed Array argArray straight to their targets, and unwrap
-        // zero-bound-arg `BoundFunction`s straight to their targets.
-        let ecmascript_function = self.masm.new_label();
-        let native_function_without_forwarding = self.masm.new_label();
-        let has_raw_native_fast_path =
-            !construct && layout.object_flag_is_raw_native_function != 0 && runtime.raw_native_exception != 0;
-        let can_forward = kind == StubKind::Call && has_raw_native_fast_path;
-        let apply_unwrap =
-            (can_forward && layout.apply_function_address != 0 && runtime.layout.object_indexed_elements != 0)
-                .then(|| self.masm.new_label());
-        let call_unwrap = (can_forward && layout.call_function_address != 0).then(|| self.masm.new_label());
-        let bound_unwrap = (can_forward
-            && layout.bound_function_no_args_class_bits != 0
-            && offsets.object_class_bits != 0
-            && runtime.object_flag_is_function != 0)
-            .then(|| self.masm.new_label());
-        self.masm.branch_test32(
-            Condition::NonZero,
-            temp,
-            u32::from(layout.object_flag_is_ecmascript_function),
-            ecmascript_function,
-        );
-        if has_raw_native_fast_path {
-            let not_raw_native = bound_unwrap.unwrap_or(slow);
-            self.masm.branch_test32(
-                Condition::Zero,
-                temp,
-                u32::from(layout.object_flag_is_raw_native_function),
-                not_raw_native,
-            );
-            if apply_unwrap.is_some() || call_unwrap.is_some() {
-                self.masm.load32(
-                    temp,
-                    &Address::new(function_register, layout.raw_native_function_index as i32),
-                );
-                self.masm.and32_imm(temp, temp, layout.native_function_table_index_mask);
-                self.masm.shl64_imm(
-                    temp,
-                    temp,
-                    u8::try_from(layout.native_function_table_entry_size.trailing_zeros()).unwrap_or(0),
-                );
-                self.masm.load64(scratch, &vm_field(layout.vm_native_function_table));
-                self.masm.load64(
-                    scratch,
-                    &Address::indexed(
-                        scratch,
-                        temp,
-                        Scale::One,
-                        layout.native_function_table_entry_function as i32,
-                    ),
-                );
-                if let Some(apply_unwrap) = apply_unwrap {
-                    self.masm.move_imm64(temp, layout.apply_function_address);
-                    self.masm.branch64(Condition::Equal, scratch, temp, apply_unwrap);
-                }
-                if let Some(call_unwrap) = call_unwrap {
-                    self.masm.move_imm64(temp, layout.call_function_address);
-                    self.masm.branch64(Condition::Equal, scratch, temp, call_unwrap);
-                }
-            }
-            self.masm.bind(native_function_without_forwarding);
-            self.emit_stub_native_call(kind, slow, leave)?;
-            if let Some(bound_unwrap) = bound_unwrap {
-                self.masm.bind(bound_unwrap);
-                let this_local = self.stub_local(local::THIS);
-                let callee_local = self.stub_local(local::CALLEE);
-                self.masm.branch_test32(
-                    Condition::Zero,
-                    temp,
-                    u32::from(runtime.object_flag_is_function),
-                    slow,
-                );
-                self.masm.load8(
-                    scratch,
-                    &Address::new(function_register, offsets.object_class_bits as i32),
-                );
-                self.masm.branch32_imm(
-                    Condition::NotEqual,
-                    scratch,
-                    i32::from(layout.bound_function_no_args_class_bits),
-                    slow,
-                );
-                self.masm.load64(
-                    other,
-                    &Address::new(function_register, layout.bound_function_this as i32),
-                );
-                self.emit_load_compressed_cell(
-                    function_register,
-                    &Address::new(function_register, layout.bound_function_target as i32),
-                );
-                self.box_cell_with_tag(scratch, function_register, value::OBJECT_TAG);
-                self.masm.store64(&callee_local, scratch);
-                self.masm.store64(&this_local, other);
-                self.masm
-                    .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
-                self.masm.branch_test32(
-                    Condition::NonZero,
-                    temp,
-                    u32::from(layout.object_flag_is_ecmascript_function),
-                    ecmascript_function,
-                );
-                self.masm.branch_test32(
-                    Condition::NonZero,
-                    temp,
-                    u32::from(layout.object_flag_is_raw_native_function),
-                    native_function_without_forwarding,
-                );
-                self.masm.jump(slow);
-            }
-            if apply_unwrap.is_some() || call_unwrap.is_some() {
-                let this_local = self.stub_local(local::THIS);
-                let argument_count_local = self.stub_local(local::ARGUMENT_COUNT);
-                let callee_local = self.stub_local(local::CALLEE);
-                let arg_source_local = self.stub_local(local::ARG_SOURCE);
-                let no_forwarded_arguments = self.masm.new_label();
-                let forwarded_arguments_ready = self.masm.new_label();
-
-                if let Some(apply_unwrap) = apply_unwrap {
-                    self.masm.bind(apply_unwrap);
-                    let rt_layout = runtime.layout;
-                    // The value passed as this is the function being called.
-                    self.masm.load64(function_register, &this_local);
-                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, slow);
-
-                    // The first two arguments are the target's receiver and argument array.
-                    self.masm.move_imm64(other, value::UNDEFINED);
-                    self.masm.load64(temp, &argument_count_local);
-                    self.masm
-                        .branch32_imm(Condition::Equal, temp, 0, no_forwarded_arguments);
-                    self.masm.load64(
-                        other,
-                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
-                    );
-                    self.masm
-                        .branch32_imm(Condition::Below, temp, 2, no_forwarded_arguments);
-                    self.masm.load64(
-                        receiver,
-                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32 + 8),
-                    );
-                    // Nullish argArray -> 0 arguments.
-                    self.masm
-                        .branch_on_nullish(Condition::Equal, receiver, no_forwarded_arguments);
-                    // Otherwise require a non-interfering packed Array (or untouched unmapped ArgumentsObject) with
-                    // length <= 64 and length <= capacity.
-                    self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
-                    self.emit_unbox_cell(temp, receiver);
-                    self.masm
-                        .load16(scratch, &Address::new(temp, offsets.object_flags as i32));
-                    self.masm.branch_test32(
-                        Condition::NonZero,
-                        scratch,
-                        u32::from(rt_layout.object_flag_may_interfere),
-                        slow,
-                    );
-                    let check_packed_elements = self.masm.new_label();
-                    if layout.realm_unmapped_arguments_object_shape != 0
-                        && offsets.vm_current_realm != 0
-                        && offsets.object_named_properties != 0
-                    {
-                        let not_array = self.masm.new_label();
-                        self.masm.branch_test32(
-                            Condition::Zero,
-                            scratch,
-                            u32::from(rt_layout.object_flag_has_magical_length),
-                            not_array,
-                        );
-                        self.masm.load32(
-                            callee_frame,
-                            &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
-                        );
-                        self.masm.jump(check_packed_elements);
-
-                        self.masm.bind(not_array);
-                        self.emit_load_compressed_cell(callee_frame, &Address::new(temp, offsets.object_shape as i32));
-                        self.masm.load64(scratch, &vm_field(offsets.vm_current_realm));
-                        self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, slow);
-                        self.masm.load64(
-                            scratch,
-                            &Address::new(scratch, layout.realm_unmapped_arguments_object_shape as i32),
-                        );
-                        self.masm.branch64(Condition::NotEqual, callee_frame, scratch, slow);
-
-                        self.masm.load64(
-                            callee_frame,
-                            &Address::new(temp, offsets.object_named_properties as i32),
-                        );
-                        self.masm.load64(callee_frame, &Address::new(callee_frame, 0));
-                        self.branch_on_tag(Condition::NotEqual, callee_frame, value::INT32_TAG, slow);
-                        self.masm.move32(callee_frame, callee_frame);
-                        self.masm.load32(
-                            scratch,
-                            &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
-                        );
-                        self.masm.branch32(Condition::Above, callee_frame, scratch, slow);
-                    } else {
-                        self.masm.branch_test32(
-                            Condition::Zero,
-                            scratch,
-                            u32::from(rt_layout.object_flag_has_magical_length),
-                            slow,
-                        );
-                        self.masm.load32(
-                            callee_frame,
-                            &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
-                        );
-                    }
-                    self.masm.bind(check_packed_elements);
-                    self.masm
-                        .branch32_imm(Condition::Equal, callee_frame, 0, no_forwarded_arguments);
-                    self.masm.branch32_imm(Condition::Above, callee_frame, 64, slow);
-                    self.masm.load8(
-                        scratch,
-                        &Address::new(temp, rt_layout.object_indexed_storage_kind as i32),
-                    );
-                    self.masm.branch32_imm(
-                        Condition::NotEqual,
-                        scratch,
-                        i32::from(rt_layout.indexed_storage_kind_packed),
-                        slow,
-                    );
-                    self.masm
-                        .load64(temp, &Address::new(temp, rt_layout.object_indexed_elements as i32));
-                    self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
-                    self.masm
-                        .load32(scratch, &Address::new(temp, rt_layout.indexed_elements_capacity));
-                    self.masm.branch32(Condition::Above, callee_frame, scratch, slow);
-                    self.masm.store64(&argument_count_local, callee_frame);
-                    self.masm.store64(&arg_source_local, receiver);
-                    self.masm.jump(forwarded_arguments_ready);
-                }
-
-                if let Some(call_unwrap) = call_unwrap {
-                    self.masm.bind(call_unwrap);
-                    self.masm.load64(function_register, &this_local);
-                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, slow);
-
-                    self.masm.move_imm64(other, value::UNDEFINED);
-                    self.masm.load64(temp, &argument_count_local);
-                    self.masm
-                        .branch32_imm(Condition::Equal, temp, 0, no_forwarded_arguments);
-                    self.masm.load64(
-                        other,
-                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
-                    );
-                    self.masm.sub32_imm(temp, temp, 1);
-                    self.masm
-                        .branch32_imm(Condition::Equal, temp, 0, no_forwarded_arguments);
-                    self.masm.store64(&argument_count_local, temp);
-                    self.masm.store_imm64(&arg_source_local, STACK_ARGUMENTS_AFTER_RECEIVER);
-                    self.masm.jump(forwarded_arguments_ready);
-                }
-
-                self.masm.bind(no_forwarded_arguments);
-                self.masm.store_imm64(&argument_count_local, 0);
-                self.masm.store_imm64(&arg_source_local, 0);
-
-                self.masm.bind(forwarded_arguments_ready);
-                self.masm.store64(&callee_local, function_register);
-                self.masm.store64(&this_local, other);
-                self.emit_unbox_cell(function_register, function_register);
-                self.masm
-                    .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
-                self.masm.branch_test32(
-                    Condition::NonZero,
-                    temp,
-                    u32::from(layout.object_flag_is_ecmascript_function),
-                    ecmascript_function,
-                );
-                self.masm.branch_test32(
-                    Condition::NonZero,
-                    temp,
-                    u32::from(layout.object_flag_is_raw_native_function),
-                    native_function_without_forwarding,
-                );
-                self.masm.jump(bound_unwrap.unwrap_or(slow));
-            }
-        } else {
-            self.masm.jump(slow);
-        }
-
-        // An ECMAScript function the interpreter's call fast path calls in an
-        // inline frame. For calls (not constructs), cross-realm callees switch
-        // `vm.current_realm` to the callee's realm and restore it on return,
-        // slow-path fallback, or interpreter finish.
-        self.masm.bind(ecmascript_function);
-        if construct {
-            self.emit_load_compressed_cell(temp, &Address::new(function_register, offsets.object_shape as i32));
-            self.emit_load_compressed_cell(temp, &Address::new(temp, layout.shape_realm as i32));
-            self.masm
-                .branch64_memory(Condition::NotEqual, &vm_field(offsets.vm_current_realm), temp, slow);
-        }
-        // NB: The executable is decoded once it is known not to be null,
-        //     which it stays: the runtime compiles the function again if a
-        //     collection in it flushed the executable.
-        let load_function_data = |codegen: &mut Self| {
-            codegen.emit_load_compressed_cell(
-                other,
-                &Address::new(function_register, layout.ecmascript_function_shared_data as i32),
-            );
-            codegen.masm.load32(
-                executable_register,
-                &Address::new(other, layout.shared_data_executable as i32),
-            );
-            codegen.masm.load64(
-                receiver,
-                &Address::new(other, layout.shared_data_asm_call_metadata as i32),
-            );
-        };
-        load_function_data(self);
-        if !construct {
-            self.masm
-                .branch_test64(Condition::Zero, receiver, layout.metadata_can_inline_call, slow);
-        }
         self.masm
             .branch_test32(Condition::Zero, executable_register, u32::MAX, slow);
         self.emit_decompress_cell(executable_register);
-        if !construct {
-            self.emit_load_compressed_cell(temp, &Address::new(function_register, offsets.object_shape as i32));
-            self.emit_load_compressed_cell(temp, &Address::new(temp, layout.shape_realm as i32));
-            self.masm.store64(&vm_field(offsets.vm_current_realm), temp);
-        }
         let environment_local = self.stub_local(local::ENVIRONMENT);
 
         // A construct gets its this value and new target from the runtime.
@@ -886,7 +611,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.branch_test64(
                 Condition::NonZero,
                 receiver,
-                layout.metadata_needs_environment_or_this_value_resolution,
+                layout.metadata_function_environment_needed,
                 slow,
             );
             let this_local = self.stub_local(local::THIS);
@@ -913,22 +638,21 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             let callee_local = self.stub_local(local::CALLEE);
             self.masm.load64(temp, &callee_local);
             self.emit_unbox_cell(function_register, temp);
-            load_function_data(self);
+            self.emit_stub_load_function_data();
             self.emit_decompress_cell(executable_register);
         } else {
-            // Callees that need a function environment or the resolution of
-            // their `this` value get both from the runtime before their frame
-            // is built.
+            // NB: An arrow that resolves `this` through its captured environment
+            //     can use that environment as is unless it needs bindings of its own.
             self.masm.store_imm64(&environment_local, 0);
             let resume = self.masm.new_label();
             if layout.prepare_call_environment != 0 {
                 self.masm.branch_test64(
                     Condition::Zero,
                     receiver,
-                    layout.metadata_needs_environment_or_this_value_resolution,
+                    layout.metadata_function_environment_needed,
                     resume,
                 );
-                if layout.shared_data_call_environment_template != 0 && layout.function_environment_free_lists != 0 {
+                if layout.shared_data_call_environment_template != 0 && runtime.object_allocation.heap != 0 {
                     let from_runtime = self.masm.new_label();
                     self.emit_stub_call_environment(
                         StubCallEnvironmentRegisters {
@@ -958,13 +682,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 let callee_local = self.stub_local(local::CALLEE);
                 self.masm.load64(temp, &callee_local);
                 self.emit_unbox_cell(function_register, temp);
-                load_function_data(self);
+                self.emit_stub_load_function_data();
                 self.emit_decompress_cell(executable_register);
             } else {
                 self.masm.branch_test64(
                     Condition::NonZero,
                     receiver,
-                    layout.metadata_needs_environment_or_this_value_resolution,
+                    layout.metadata_function_environment_needed,
                     slow,
                 );
             }
@@ -1009,27 +733,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 .branch_test64(Condition::NonZero, receiver, layout.metadata_strict, strict);
             let this_local = self.stub_local(local::THIS);
             self.masm.load64(receiver, &this_local);
-            if layout.realm_global_environment != 0 && layout.global_environment_global_this != 0 {
-                let not_object = self.masm.new_label();
-                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, not_object);
-                self.masm.jump(have_receiver);
-                self.masm.bind(not_object);
-                self.masm.branch_on_nullish(Condition::NotEqual, receiver, slow);
-                self.emit_load_compressed_cell(
-                    temp,
-                    &Address::new(function_register, offsets.object_shape as i32),
-                );
-                self.emit_load_compressed_cell(temp, &Address::new(temp, layout.shape_realm as i32));
-                self.masm
-                    .load64(temp, &Address::new(temp, layout.realm_global_environment as i32));
-                self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
-                self.masm
-                    .load64(temp, &Address::new(temp, layout.global_environment_global_this as i32));
-                self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
-                self.box_cell_with_tag(receiver, temp, value::OBJECT_TAG);
-            } else {
-                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
-            }
+            self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, temp, slow);
             self.masm.jump(have_receiver);
             self.masm.bind(strict);
             self.masm.load64(receiver, &this_local);
@@ -1051,12 +755,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load64(callee_frame, &vm_field(offsets.vm_interpreter_stack_top));
         self.masm.load_effective_address(
             scratch,
-            &Address::indexed(
-                callee_frame,
-                temp,
-                Scale::Eight,
-                offsets.execution_context_slots as i32,
-            ),
+            &Address::indexed(callee_frame, temp, Scale::Eight, offsets.execution_context_slots as i32),
         );
         self.masm.branch64_memory(
             Condition::Below,
@@ -1067,7 +766,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), scratch);
 
         // Fill in the frame like the interpreter's call fast path.
-        let field = |offset: u32| Address::new(callee_frame, offset as i32);
+        let field = |offset: u32| StoreAddress::outside_heap(Address::new(callee_frame, offset as i32));
         self.emit_function_fields(callee_frame, function_register, scratch);
         if !construct {
             let prepared_environment = self.masm.new_label();
@@ -1091,10 +790,31 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let mut constants = self.spare_fields.take();
         constants.clear();
         constants.extend(self.emit_stub_call_site_fields(callee_frame, scratch, true));
+        if async_callee {
+            for field in &mut *constants {
+                if field.0 == offsets.execution_context_caller_is_construct
+                    || field.0 == offsets.execution_context_returns_promise_to_caller
+                {
+                    field.2 = Field::Bits(1);
+                }
+            }
+            // NB: The runtime tells an await of the function from its return by this field.
+            constants.push((
+                offsets.execution_context_yield_continuation,
+                4,
+                Field::Bits(u64::from(layout.no_yield_continuation)),
+            ));
+        }
         for register in (0..RESERVED_REGISTER_COUNT).filter(|register| *register != THIS_VALUE_REGISTER) {
             constants.push((slot(register), 8, Field::Value(value::EMPTY)));
         }
-        self.emit_constant_fields_with_vector(callee_frame, scratch, &mut constants, Some(M::ARGUMENT_FPRS[0]), &[])?;
+        self.emit_constant_fields_with_vector(
+            NewMemory::Frame(callee_frame),
+            scratch,
+            &mut constants,
+            Some(M::ARGUMENT_FPRS[0]),
+            &[],
+        )?;
         self.spare_fields = constants;
         if construct {
             // The frame of a constructor has its new target, and that of a
@@ -1119,41 +839,35 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.sub32(temp, temp, formal_count);
         self.masm.load_effective_address(
             scratch,
-            &Address::indexed(
-                callee_frame,
-                temp,
-                Scale::Eight,
-                offsets.execution_context_slots as i32,
-            ),
+            &Address::indexed(callee_frame, temp, Scale::Eight, offsets.execution_context_slots as i32),
         );
-        let executable_local = self.stub_local(local::EXECUTABLE);
-        self.masm.store64(&executable_local, executable_register);
         self.masm.load64(temp, &argument_count_local);
-        self.emit_stub_copy_arguments(kind, scratch, temp, executable_register, receiver, function_register);
+        // NB: The frame has the function, whose register is free from here on.
+        self.emit_stub_copy_arguments(scratch, temp, function_register, receiver);
         // The formal parameters not passed, up to formal_count.
-        self.masm.sub32(formal_count, formal_count, temp);
         let fill = self.masm.new_label();
         let filled = self.masm.new_label();
-        self.masm.branch32_imm(Condition::Equal, formal_count, 0, filled);
+        self.masm.branch32(Condition::Equal, temp, formal_count, filled);
         self.masm.move_imm64(receiver, value::UNDEFINED);
         self.masm.bind(fill);
-        self.masm
-            .store64(&Address::indexed(scratch, temp, Scale::Eight, 0), receiver);
+        self.masm.store64(
+            &StoreAddress::outside_heap(Address::indexed(scratch, temp, Scale::Eight, 0)),
+            receiver,
+        );
         self.masm.add32_imm(temp, temp, 1);
-        self.masm.sub32_imm(formal_count, formal_count, 1);
-        self.masm.branch32_imm(Condition::NotEqual, formal_count, 0, fill);
+        self.masm.branch32(Condition::NotEqual, temp, formal_count, fill);
         self.masm.bind(filled);
-        self.masm.load64(other, &executable_local);
 
         // Enter the callee through its executable's entry in the JIT entry
         // table, with its frame (in callee_frame) as the second argument: its
         // JIT code, which makes the frame the running one when something else
         // may see it (see `Op::PublishFrame`), or else (also while a debugger
-        // is attached) an entry that has the interpreter run the frame. The
-        // frame's address replaces the executable in its local. A slot that
-        // does not belong to the executable enters through slot 0, which has
-        // the interpreter run the frame.
-        self.masm.store64(&executable_local, callee_frame);
+        // is attached) an entry that has the interpreter run the frame. A slot
+        // that does not belong to the executable enters through slot 0, which
+        // has the interpreter run the frame.
+        let frame_local = self.stub_local(local::FRAME);
+        self.masm.store64(&frame_local, callee_frame);
+        self.masm.move64(other, executable_register);
         if construct {
             self.emit_construct_stub_tail(slow, stack_overflow, leave);
             return Ok(());
@@ -1165,19 +879,23 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let not_returned = self.masm.new_label();
         self.masm
             .branch64_imm(Condition::NotEqual, status, JitStatus::Returned as i64, not_returned);
-        // NB: JIT code never returns the empty value.
-        self.emit_stub_store_result(kind, value_register, temp);
-        let caller_realm_local = self.stub_local(local::CALLER_REALM);
-        self.masm.load64(temp, &caller_realm_local);
-        self.masm.store64(&vm_field(offsets.vm_current_realm), temp);
-        self.masm.load64(temp, &executable_local);
-        self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), temp);
-        self.masm
-            .store64(&vm_field(offsets.vm_running_execution_context), frame);
-        self.masm
-            .add32_to_memory_imm(&vm_field(offsets.vm_execution_generation), 1);
-        self.emit_stub_continuation();
-        self.masm.jump(leave);
+        if async_callee {
+            // The runtime pops the frame of an async function, which returned or awaits the value.
+            self.masm.move64(registers[3], value_register);
+            self.masm.move64(registers[0], vm);
+            self.masm.move64(registers[1], frame);
+            self.masm.load64(registers[2], &frame_local);
+            self.masm.call_absolute(runtime.finish_async_call);
+            self.masm.jump(leave);
+        } else {
+            // NB: JIT code never returns the empty value.
+            self.masm.load64(temp, &frame_local);
+            self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), temp);
+            self.masm
+                .store64(&vm_field(offsets.vm_running_execution_context), frame);
+            self.emit_stub_store_result_and_continue(value_register, temp);
+            self.masm.jump(leave);
+        }
 
         // The callee's frame still runs: let the runtime finish the call.
         self.masm.bind(not_returned);
@@ -1189,106 +907,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.call_absolute(runtime.finish_direct_call);
         self.masm.jump(leave);
 
-        if let Some(unpack_argument_array) = unpack_argument_array {
-            self.masm.bind(unpack_argument_array);
-            let rt_layout = runtime.layout;
-            self.masm.load64(
-                receiver,
-                &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
-            );
-            self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
-            self.emit_unbox_cell(temp, receiver);
-            let required = u32::from(rt_layout.object_flag_has_magical_length);
-            let forbidden = u32::from(rt_layout.object_flag_may_interfere);
-            self.masm
-                .load16(scratch, &Address::new(temp, offsets.object_flags as i32));
-            self.masm.and32_imm(scratch, scratch, required | forbidden);
-            self.masm
-                .branch32_imm(Condition::NotEqual, scratch, required as i32, slow);
-            self.masm.load32(
-                callee_frame,
-                &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
-            );
-            let empty_arg_array = self.masm.new_label();
-            let arg_array_ready = self.masm.new_label();
-            self.masm
-                .branch32_imm(Condition::Equal, callee_frame, 0, empty_arg_array);
-            self.masm.branch32_imm(Condition::Above, callee_frame, 64, slow);
-            self.masm.load8(
-                scratch,
-                &Address::new(temp, rt_layout.object_indexed_storage_kind as i32),
-            );
-            self.masm.branch32_imm(
-                Condition::NotEqual,
-                scratch,
-                i32::from(rt_layout.indexed_storage_kind_packed),
-                slow,
-            );
-            self.masm
-                .load64(temp, &Address::new(temp, rt_layout.object_indexed_elements as i32));
-            self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
-            self.masm
-                .load32(scratch, &Address::new(temp, rt_layout.indexed_elements_capacity));
-            self.masm.branch32(Condition::Above, callee_frame, scratch, slow);
-            let argument_count_local = self.stub_local(local::ARGUMENT_COUNT);
-            let arg_source_local = self.stub_local(local::ARG_SOURCE);
-            self.masm.store64(&argument_count_local, callee_frame);
-            self.masm.store64(&arg_source_local, receiver);
-            self.masm.jump(arg_array_ready);
-
-            self.masm.bind(empty_arg_array);
-            self.masm.store_imm64(&argument_count_local, 0);
-            self.masm.store_imm64(&arg_source_local, 0);
-
-            self.masm.bind(arg_array_ready);
-            let callee_local = self.stub_local(local::CALLEE);
-            self.masm.load64(temp, &callee_local);
-            self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, slow);
-            self.emit_unbox_cell(function_register, temp);
-            self.masm
-                .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
-            self.masm.branch_test32(
-                Condition::NonZero,
-                temp,
-                u32::from(layout.object_flag_is_ecmascript_function),
-                ecmascript_function,
-            );
-            if has_raw_native_fast_path {
-                self.masm.branch_test32(
-                    Condition::NonZero,
-                    temp,
-                    u32::from(layout.object_flag_is_raw_native_function),
-                    native_function_without_forwarding,
-                );
-            }
-            self.masm.jump(bound_unwrap.unwrap_or(slow));
-        }
-
-        // Everything else takes the generic path.
-        self.masm.bind(slow);
-        self.masm.load64(temp, &caller_realm_local);
-        self.masm.store64(&vm_field(offsets.vm_current_realm), temp);
-        match kind {
-            StubKind::AccessorGet | StubKind::PutByValueSetter => {
-                self.masm.move_imm64(M::RETURN_GPRS[0], ACCESSOR_STUB_DECLINED as u64);
-            }
-            StubKind::CallForwarding => {
-                self.masm.move64(registers[0], vm);
-                self.masm.move64(registers[1], frame);
-                self.masm.load32(registers[2], &pcs_local);
-                self.masm.call_absolute(runtime.call_forwarding_arguments);
-            }
-            StubKind::Call | StubKind::Construct => {
-                self.masm.move64(registers[0], vm);
-                self.masm.move64(registers[1], frame);
-                self.masm.load32(registers[2], &pcs_local);
-                self.masm.call_absolute(runtime.jit_call);
-            }
-        }
-
-        self.masm.bind(leave);
-        self.masm.emit_epilogue(&machine_frame);
-        self.masm.ret();
         Ok(())
     }
 
@@ -1332,12 +950,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let runtime = self.runtime;
         let offsets = runtime.offsets;
         let registers = M::ARGUMENT_GPRS;
-        let (vm, frame) = (self.pinned.vm, self.pinned.frame);
-        let vm_field = |offset: u32| Address::new(vm, offset as i32);
+        let (vm, frame, scratch) = (self.pinned.vm, self.pinned.frame, self.pinned.scratch);
+        let vm_field = |offset: u32| StoreAddress::outside_heap(Address::new(vm, offset as i32));
         let [result, status] = [M::RETURN_GPRS[0], M::RETURN_GPRS[1]];
         let (temp, other) = (registers[3], registers[4]);
         let pcs_local = self.stub_local(local::PCS);
-        let frame_local = self.stub_local(local::EXECUTABLE);
+        let frame_local = self.stub_local(local::FRAME);
         let value_local = self.stub_local(local::PREPARED_THIS);
         let enter = self.masm.new_label();
 
@@ -1356,28 +974,25 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .branch64_imm(Condition::NotEqual, result, value::UNDEFINED as i64, returned_value);
         self.masm.load64(other, &value_local);
-        self.branch_on_tag(Condition::Equal, other, value::OBJECT_TAG, returned_value);
+        self.branch_on_tag(Condition::Equal, other, value::OBJECT_TAG, scratch, returned_value);
         self.masm
             .load64(result, &Address::new(temp, offsets.execution_context_this_value as i32));
         self.masm.bind(returned_value);
         self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), temp);
         self.masm
             .store64(&vm_field(offsets.vm_running_execution_context), frame);
-        self.masm
-            .add32_to_memory_imm(&vm_field(offsets.vm_execution_generation), 1);
 
         // 12. If Type(result.[[Value]]) is Object, return result.[[Value]].
         // 13. If kind is base, return thisArgument.
         // NB: The value from the runtime is thisArgument for a base constructor, and the empty value for a derived one.
         let have_result = self.masm.new_label();
-        self.branch_on_tag(Condition::Equal, result, value::OBJECT_TAG, have_result);
+        self.branch_on_tag(Condition::Equal, result, value::OBJECT_TAG, scratch, have_result);
         self.masm.load64(temp, &value_local);
         let error = self.masm.new_label();
-        self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, error);
+        self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, scratch, error);
         self.masm.move64(result, temp);
         self.masm.bind(have_result);
-        self.emit_stub_store_result(StubKind::Construct, result, temp);
-        self.emit_stub_continuation();
+        self.emit_stub_store_result_and_continue(result, temp);
         self.masm.jump(leave);
 
         // A derived constructor returned something other than an object.
@@ -1448,9 +1063,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         new_frame: crate::asm::Gpr,
         temp: crate::asm::Gpr,
         ecmascript: bool,
-    ) -> [super::call::ConstantField; 7] {
+    ) -> [super::call::ConstantField; 9] {
         let offsets = self.runtime.offsets;
-        let field = |offset: u32| Address::new(new_frame, offset as i32);
+        let field = |offset: u32| StoreAddress::outside_heap(Address::new(new_frame, offset as i32));
         let argument_count_local = self.stub_local(local::ARGUMENT_COUNT);
         self.masm.load32(temp, &argument_count_local);
         self.masm
@@ -1466,447 +1081,58 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.new_frame_constants(ecmascript)
     }
 
-    /// Copies the `count` arguments of the stub into `destination` (an address
-    /// in the new frame). Clobbers `index`, `value_register`, and `source_base`.
+    /// Copies the `count` arguments the stub's caller stored to
+    /// `destination` (an address of the new frame). Clobbers `index` and
+    /// `value_register`.
     fn emit_stub_copy_arguments(
         &mut self,
-        kind: StubKind,
         destination: crate::asm::Gpr,
         count: crate::asm::Gpr,
         index: crate::asm::Gpr,
         value_register: crate::asm::Gpr,
-        source_base: crate::asm::Gpr,
     ) {
-        if kind == StubKind::AccessorGet {
-            return;
-        }
-        if kind == StubKind::PutByValueSetter {
-            let source_local = self.stub_local(local::ARG_SOURCE);
-            self.masm.load64(value_register, &source_local);
-            self.masm.store64(&Address::new(destination, 0), value_register);
-            return;
-        }
-        let copied = self.masm.new_label();
-        self.masm.branch32_imm(Condition::Equal, count, 0, copied);
-        match kind {
-            StubKind::Call => {
-                let arg_source = self.stub_local(local::ARG_SOURCE);
-                let from_stack = self.masm.new_label();
-                let after_receiver =
-                    (self.runtime.dynamic_calls.call_function_address != 0).then(|| self.masm.new_label());
-                let have_source = self.masm.new_label();
-                self.masm.load64(source_base, &arg_source);
-                self.masm.branch64_imm(Condition::Equal, source_base, 0, from_stack);
-                if let Some(after_receiver) = after_receiver {
-                    self.masm.branch64_imm(
-                        Condition::Equal,
-                        source_base,
-                        STACK_ARGUMENTS_AFTER_RECEIVER as i64,
-                        after_receiver,
-                    );
-                }
-                self.emit_unbox_cell(source_base, source_base);
-                self.masm.load64(
-                    source_base,
-                    &Address::new(source_base, self.runtime.layout.object_indexed_elements as i32),
-                );
-                self.masm.jump(have_source);
-                if let Some(after_receiver) = after_receiver {
-                    self.masm.bind(after_receiver);
-                    self.masm.load_effective_address(
-                        source_base,
-                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32 + 8),
-                    );
-                    self.masm.jump(have_source);
-                }
-                self.masm.bind(from_stack);
-                self.masm.load_effective_address(
-                    source_base,
-                    &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
-                );
-                self.masm.bind(have_source);
-            }
-            StubKind::Construct => {
-                self.masm.load_effective_address(
-                    source_base,
-                    &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
-                );
-            }
-            StubKind::CallForwarding => {
-                let offsets = self.runtime.offsets;
-                self.masm.load32(
-                    source_base,
-                    &Address::new(self.pinned.frame, offsets.execution_context_slot_count as i32),
-                );
-                self.masm.load32(
-                    index,
-                    &Address::new(self.pinned.frame, offsets.execution_context_argument_count as i32),
-                );
-                self.masm.sub32(source_base, source_base, index);
-                self.masm.load_effective_address(
-                    source_base,
-                    &Address::indexed(
-                        self.pinned.frame,
-                        source_base,
-                        Scale::Eight,
-                        offsets.execution_context_slots as i32,
-                    ),
-                );
-            }
-            StubKind::AccessorGet | StubKind::PutByValueSetter => unreachable!(),
-        }
         self.masm.move_imm32(index, 0);
         let copy = self.masm.new_label();
+        let copied = self.masm.new_label();
+        self.masm.branch32(Condition::Equal, index, count, copied);
         self.masm.bind(copy);
-        self.masm
-            .load64(value_register, &Address::indexed(source_base, index, Scale::Eight, 0));
-        self.masm
-            .store64(&Address::indexed(destination, index, Scale::Eight, 0), value_register);
+        let source = self.stub_argument(index);
+        self.masm.load64(value_register, &source);
+        self.masm.store64(
+            &StoreAddress::outside_heap(Address::indexed(destination, index, Scale::Eight, 0)),
+            value_register,
+        );
         self.masm.add32_imm(index, index, 1);
         self.masm.branch32(Condition::NotEqual, index, count, copy);
         self.masm.bind(copied);
     }
 
-    /// Probes the site cache (`registers[1]`) and VM keyed lookup cache
-    /// (`local::ARG_SOURCE` name) for an accessor on `registers[0]` (`base`).
-    /// On hit with a non-null getter, stores boxed getter in `local::CALLEE`,
-    /// puts unboxed getter in `registers[4]` and its `object_flags` in
-    /// `registers[2]`. On null getter, stores `undefined`, sets continuation,
-    /// and jumps to `leave`. Otherwise jumps to `slow`.
-    fn emit_accessor_get_probe(&mut self, slow: Label, leave: Label) {
-        let offsets = self.runtime.offsets;
-        let layout = self.runtime.layout;
-        let registers = M::ARGUMENT_GPRS;
-        let object = registers[0];
-        let shape = registers[1];
-        let entry = registers[2];
-        let raw = registers[3];
-        let function_register = registers[4];
-        let scratch = self.pinned.scratch;
-
-        let found_site_entry = self.masm.new_label();
-        let try_vm_cache = self.masm.new_label();
-        let have_accessor = self.masm.new_label();
-        let null_getter = self.masm.new_label();
-
-        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, slow);
-        self.emit_unbox_cell(object, object);
-        self.masm.load64(entry, &Address::new(shape, 0));
-        self.emit_load_compressed_cell(shape, &Address::new(object, offsets.object_shape as i32));
-        self.masm.branch_test64(Condition::Zero, entry, u64::MAX, slow);
-        self.masm.move64(raw, entry);
-        self.masm
-            .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
-        self.branch_if_entry_matches(entry, shape, MegamorphicKey::Named, found_site_entry);
-
-        self.masm
-            .and64_imm(raw, raw, !layout.property_lookup_cache_data_pointer_mask);
-        let not_polymorphic = self.masm.new_label();
-        self.masm.branch64_imm(
-            Condition::NotEqual,
-            raw,
-            layout.property_lookup_cache_polymorphic_tag as i64,
-            not_polymorphic,
+    /// Stores the call's result into the calling frame's destination slot, and
+    /// puts a continuation at the call's next pc in the first return register.
+    /// Clobbers `temp`.
+    fn emit_stub_store_result_and_continue(&mut self, result: crate::asm::Gpr, temp: crate::asm::Gpr) {
+        let dst_local = self.stub_local(local::DST);
+        self.masm.load32(temp, &dst_local);
+        self.masm.store64(
+            &StoreAddress::outside_heap(Address::indexed(
+                self.pinned.frame,
+                temp,
+                Scale::Eight,
+                self.runtime.offsets.execution_context_slots as i32,
+            )),
+            result,
         );
-        for _ in 1..layout.property_lookup_cache_polymorphic_entry_count {
-            self.masm
-                .add64_imm(entry, entry, i64::from(layout.property_lookup_cache_entry_size));
-            self.branch_if_entry_matches(entry, shape, MegamorphicKey::Named, found_site_entry);
-        }
-        self.masm.jump(slow);
-
-        self.masm.bind(not_polymorphic);
-        self.masm.branch64_imm(
-            Condition::NotEqual,
-            raw,
-            layout.property_lookup_cache_megamorphic_tag as i64,
-            slow,
-        );
-        self.emit_megamorphic_cache_lookup(
-            shape,
-            entry,
-            MegamorphicKey::Named,
-            found_site_entry,
-            try_vm_cache,
-        );
-
-        // Matched an entry in the site cache.
-        self.masm.bind(found_site_entry);
-        let expected_dict = Address::new(entry, layout.property_lookup_cache_entry_dictionary_generation as i32);
-        self.branch_unless_dictionary_generation_is(shape, expected_dict, [shape, scratch], slow);
-        let site_type_ok = self.masm.new_label();
-        self.masm.load32(
-            scratch,
-            &Address::new(entry, layout.property_lookup_cache_entry_type as i32),
-        );
-        self.masm.branch32_imm(
-            Condition::Equal,
-            scratch,
-            layout.property_lookup_cache_entry_type_get_own_property as i32,
-            site_type_ok,
-        );
-        self.masm.branch32_imm(
-            Condition::NotEqual,
-            scratch,
-            layout.property_lookup_cache_entry_type_get_property_in_prototype_chain as i32,
-            slow,
-        );
-        self.masm.bind(site_type_ok);
-        let site_own = self.masm.new_label();
-        self.masm.load64(
-            raw,
-            &Address::new(entry, layout.property_lookup_cache_entry_prototype as i32),
-        );
-        self.masm.branch_test64(Condition::Zero, raw, u64::MAX, site_own);
-        self.masm.load64(
-            shape,
-            &Address::new(
-                entry,
-                layout.property_lookup_cache_entry_prototype_chain_validity as i32,
-            ),
-        );
-        self.masm.branch_test64(Condition::Zero, shape, u64::MAX, slow);
-        self.branch_unless_prototype_chain_valid(shape, slow);
-        self.masm.move64(object, raw);
-        self.masm.bind(site_own);
-        self.masm.load32(
-            scratch,
-            &Address::new(entry, layout.property_lookup_cache_entry_property_offset as i32),
-        );
-        self.masm
-            .load64(shape, &Address::new(object, offsets.object_named_properties as i32));
-        self.masm
-            .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-        self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, slow);
-        self.masm.jump(have_accessor);
-
-        // Megamorphic site miss: probe the VM keyed property lookup cache.
-        self.masm.bind(try_vm_cache);
-        if layout.keyed_lookup_cache_entries == 0
-            || layout.keyed_lookup_cache_prototype == 0
-            || layout.keyed_lookup_cache_prototype_chain_validity == 0
-        {
-            self.masm.jump(slow);
-        } else {
-            let name_local = self.stub_local(local::ARG_SOURCE);
-            self.masm.load64(raw, &name_local);
-            self.masm.branch_test64(Condition::Zero, raw, u64::MAX, slow);
-            let entry_size_log2 = layout.keyed_lookup_cache_entry_size.trailing_zeros();
-            let bits = layout.keyed_lookup_cache_index_bits;
-            self.masm.xor32(scratch, shape, raw);
-            self.masm.mul32_imm(
-                scratch,
-                scratch,
-                layout.property_lookup_cache_megamorphic_hash_multiplier,
-            );
-            self.masm
-                .shr32_imm(scratch, scratch, (32 - bits - entry_size_log2) as u8);
-            self.masm
-                .and32_imm(scratch, scratch, ((1u32 << bits) - 1) << entry_size_log2);
-            self.masm.move_imm64(entry, layout.keyed_lookup_cache_entries);
-            self.masm.add64(entry, entry, scratch);
-            self.masm.branch64_memory(
-                Condition::NotEqual,
-                &Address::new(entry, layout.keyed_lookup_cache_name as i32),
-                raw,
-                slow,
-            );
-            self.masm.branch64_memory(
-                Condition::NotEqual,
-                &Address::new(entry, layout.keyed_lookup_cache_shape as i32),
-                shape,
-                slow,
-            );
-            let expected = Address::new(entry, layout.keyed_lookup_cache_dictionary_generation as i32);
-            self.branch_unless_dictionary_generation_is(shape, expected, [shape, scratch], slow);
-            let vm_own = self.masm.new_label();
-            self.masm.load32(
-                scratch,
-                &Address::new(entry, layout.keyed_lookup_cache_entry_type as i32),
-            );
-            self.masm.branch32_imm(
-                Condition::Equal,
-                scratch,
-                layout.property_lookup_cache_entry_type_get_own_property as i32,
-                vm_own,
-            );
-            self.masm.branch32_imm(
-                Condition::NotEqual,
-                scratch,
-                layout.property_lookup_cache_entry_type_get_property_in_prototype_chain as i32,
-                slow,
-            );
-            self.masm.load64(
-                shape,
-                &Address::new(entry, layout.keyed_lookup_cache_prototype_chain_validity as i32),
-            );
-            self.masm.branch_test64(Condition::Zero, shape, u64::MAX, slow);
-            self.branch_unless_prototype_chain_valid(shape, slow);
-            self.masm
-                .load64(object, &Address::new(entry, layout.keyed_lookup_cache_prototype as i32));
-            self.masm.branch_test64(Condition::Zero, object, u64::MAX, slow);
-            self.masm.bind(vm_own);
-            self.masm.load32(
-                scratch,
-                &Address::new(entry, layout.keyed_lookup_cache_property_offset as i32),
-            );
-            self.masm
-                .load64(shape, &Address::new(object, offsets.object_named_properties as i32));
-            self.masm
-                .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-            self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, slow);
-        }
-
-        self.masm.bind(have_accessor);
-        self.emit_unbox_cell(entry, entry);
-        self.emit_load_compressed_cell_or_branch(
-            function_register,
-            &Address::new(entry, offsets.accessor_getter as i32),
-            null_getter,
-        );
-        self.box_cell_with_tag(entry, function_register, value::OBJECT_TAG);
-        let callee_local = self.stub_local(local::CALLEE);
-        self.masm.store64(&callee_local, entry);
-        self.masm
-            .load16(entry, &Address::new(function_register, offsets.object_flags as i32));
-        let dispatch = self.masm.new_label();
-        self.masm.jump(dispatch);
-
-        self.masm.bind(null_getter);
-        self.masm.move_imm64(entry, value::UNDEFINED);
-        self.emit_stub_store_result(StubKind::AccessorGet, entry, raw);
-        self.emit_stub_continuation();
-        self.masm.jump(leave);
-
-        self.masm.bind(dispatch);
-    }
-
-    /// Probes the VM keyed store cache read-only for a
-    /// `ChangePropertyInPrototypeChain` accessor on (`base` in `registers[0]`,
-    /// `key` in `registers[1]`). On hit with a non-null setter, stores boxed
-    /// setter in `local::CALLEE`, puts unboxed setter in `registers[4]` and its
-    /// `object_flags` in `registers[2]`. Otherwise jumps to `slow`.
-    fn emit_put_by_value_setter_probe(&mut self, slow: Label) {
-        let offsets = self.runtime.offsets;
-        let layout = self.runtime.layout;
-        let registers = M::ARGUMENT_GPRS;
-        let object = registers[0];
-        let shape = registers[1];
-        let entry = registers[2];
-        let name = registers[3];
-        let function_register = registers[4];
-        let scratch = self.pinned.scratch;
-
-        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, slow);
-        self.branch_on_tag(Condition::NotEqual, shape, value::STRING_TAG, slow);
-        self.emit_unbox_cell(name, shape);
-        self.masm
-            .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
-        self.masm.branch_test64(Condition::Zero, name, u64::MAX, slow);
-
-        self.emit_unbox_cell(object, object);
-        self.emit_load_compressed_cell(shape, &Address::new(object, offsets.object_shape as i32));
-
-        let entry_size_log2 = layout.keyed_lookup_cache_entry_size.trailing_zeros();
-        let bits = layout.keyed_lookup_cache_index_bits;
-        self.masm.xor32(scratch, shape, name);
-        self.masm.mul32_imm(
-            scratch,
-            scratch,
-            layout.property_lookup_cache_megamorphic_hash_multiplier,
-        );
-        self.masm
-            .shr32_imm(scratch, scratch, (32 - bits - entry_size_log2) as u8);
-        self.masm
-            .and32_imm(scratch, scratch, ((1u32 << bits) - 1) << entry_size_log2);
-        self.masm.move_imm64(entry, layout.keyed_store_cache_entries);
-        self.masm.add64(entry, entry, scratch);
-        self.masm.branch64_memory(
-            Condition::NotEqual,
-            &Address::new(entry, layout.keyed_lookup_cache_name as i32),
-            name,
-            slow,
-        );
-        self.masm.branch64_memory(
-            Condition::NotEqual,
-            &Address::new(entry, layout.keyed_lookup_cache_shape as i32),
-            shape,
-            slow,
-        );
-        let expected = Address::new(entry, layout.keyed_lookup_cache_dictionary_generation as i32);
-        self.branch_unless_dictionary_generation_is(shape, expected, [shape, scratch], slow);
-        self.masm.branch32_memory_imm(
-            Condition::NotEqual,
-            &Address::new(entry, layout.keyed_lookup_cache_entry_type as i32),
-            layout.property_lookup_cache_entry_type_change_property_in_prototype_chain as i32,
-            slow,
-        );
-        self.masm
-            .load64(object, &Address::new(entry, layout.keyed_lookup_cache_prototype as i32));
-        self.masm.branch_test64(Condition::Zero, object, u64::MAX, slow);
-        self.masm.load64(
-            shape,
-            &Address::new(entry, layout.keyed_lookup_cache_prototype_chain_validity as i32),
-        );
-        self.masm.branch_test64(Condition::Zero, shape, u64::MAX, slow);
-        self.branch_unless_prototype_chain_valid(shape, slow);
-        self.masm.load32(
-            scratch,
-            &Address::new(entry, layout.keyed_lookup_cache_property_offset as i32),
-        );
-        self.masm
-            .load64(shape, &Address::new(object, offsets.object_named_properties as i32));
-        self.masm
-            .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-        self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, slow);
-        self.emit_unbox_cell(entry, entry);
-        self.emit_load_compressed_cell_or_branch(
-            function_register,
-            &Address::new(entry, offsets.accessor_setter as i32),
-            slow,
-        );
-        self.box_cell_with_tag(entry, function_register, value::OBJECT_TAG);
-        let callee_local = self.stub_local(local::CALLEE);
-        self.masm.store64(&callee_local, entry);
-        self.masm
-            .load16(entry, &Address::new(function_register, offsets.object_flags as i32));
-    }
-
-    /// Stores the call's result into the calling frame's destination slot
-    /// (unless `kind == StubKind::PutByValueSetter`). Clobbers `temp`.
-    fn emit_stub_store_result(&mut self, kind: StubKind, result: crate::asm::Gpr, temp: crate::asm::Gpr) {
-        if kind != StubKind::PutByValueSetter {
-            let dst_local = self.stub_local(local::DST);
-            self.masm.load32(temp, &dst_local);
-            self.masm.store64(
-                &Address::indexed(
-                    self.pinned.frame,
-                    temp,
-                    Scale::Eight,
-                    self.runtime.offsets.execution_context_slots as i32,
-                ),
-                result,
-            );
-        }
         // Stack traces show the caller at its next instruction from now on.
         let next_pc = Address::new(M::STACK_POINTER, self.stub_local(local::PCS).displacement + 4);
         self.masm.load32(temp, &next_pc);
         self.masm.store32(
-            &Address::new(
+            &StoreAddress::outside_heap(Address::new(
                 self.pinned.frame,
                 self.runtime.offsets.execution_context_program_counter as i32,
-            ),
+            )),
             temp,
         );
-    }
-
-    /// Puts a continuation at the call's next pc in the first return
-    /// register.
-    fn emit_stub_continuation(&mut self) {
-        let control = M::RETURN_GPRS[0];
-        let next_pc = Address::new(M::STACK_POINTER, self.stub_local(local::PCS).displacement + 4);
-        self.masm.load32(control, &next_pc);
-        self.masm.or64_imm(control, control, super::CONTINUATION_BIT);
+        self.masm.or64_imm(M::RETURN_GPRS[0], temp, super::CONTINUATION_BIT);
     }
 
     /// Calls the raw native function in the function register (registers[4])
@@ -1914,7 +1140,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// stub's dynamic argument count. Jumps to `slow` before anything
     /// observable happened if the stacks are too full, and to `leave` with a
     /// control word in the first return register otherwise.
-    fn emit_stub_native_call(&mut self, kind: StubKind, slow: Label, leave: Label) -> Result<(), CompileFailure> {
+    fn emit_stub_native_call(&mut self, slow: Label, leave: Label) -> Result<(), CompileFailure> {
         let runtime = self.runtime;
         let offsets = runtime.offsets;
         let layout = runtime.dynamic_calls;
@@ -1927,9 +1153,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let vm = self.pinned.vm;
         let frame = self.pinned.frame;
-        let vm_field = |offset: u32| Address::new(vm, offset as i32);
-        let frame_field = |offset: u32| Address::new(frame, offset as i32);
-        let field = |offset: u32| Address::new(native_frame, offset as i32);
+        let vm_field = |offset: u32| StoreAddress::outside_heap(Address::new(vm, offset as i32));
+        let frame_field = |offset: u32| StoreAddress::outside_heap(Address::new(frame, offset as i32));
+        let field = |offset: u32| StoreAddress::outside_heap(Address::new(native_frame, offset as i32));
         let field_of = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
         self.emit_native_stack_check(slow);
@@ -1949,8 +1175,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 offsets.execution_context_slots as i32,
             ),
         );
-        self.masm.load64(other, &vm_field(offsets.vm_interpreter_stack_limit));
-        self.masm.branch64(Condition::Above, temp, other, slow);
+        self.masm.branch64_memory(
+            Condition::Below,
+            &vm_field(offsets.vm_interpreter_stack_limit),
+            temp,
+            slow,
+        );
         self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), temp);
 
         // Fill in the frame like the interpreter's call fast path.
@@ -1973,13 +1203,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         constants.clear();
         constants.extend(self.emit_stub_call_site_fields(native_frame, temp, false));
         constants.extend([(offsets.execution_context_executable, 8, Field::Cell(CellId::NULL))]);
-        self.emit_constant_fields_with_vector(native_frame, temp, &mut constants, Some(M::ARGUMENT_FPRS[0]), &[])?;
+        self.emit_constant_fields_with_vector(
+            NewMemory::Frame(native_frame),
+            temp,
+            &mut constants,
+            Some(M::ARGUMENT_FPRS[0]),
+            &[],
+        )?;
         self.spare_fields = constants;
         self.masm.load_effective_address(
             other,
             &Address::new(native_frame, offsets.execution_context_slots as i32),
         );
-        self.emit_stub_copy_arguments(kind, other, count, registers[0], temp, scratch);
+        self.emit_stub_copy_arguments(other, count, registers[0], temp);
         self.masm
             .store64(&vm_field(offsets.vm_running_execution_context), native_frame);
         // The function runs in its own realm, which may be another one. The
@@ -2030,8 +1266,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.store64(&vm_field(offsets.vm_interpreter_stack_top), temp);
         self.masm
             .store64(&vm_field(offsets.vm_running_execution_context), frame);
-        self.emit_stub_store_result(kind, value_register, temp);
-        self.emit_stub_continuation();
+        self.emit_stub_store_result_and_continue(value_register, temp);
         self.masm.jump(leave);
 
         // The runtime unwinds the frame of a native function that threw.

@@ -16,6 +16,9 @@ pub use instruction::*;
 /// exception, this value, return value and saved lexical environment.
 pub const RESERVED_REGISTER_COUNT: u32 = 5;
 
+/// The reserved register that only resumed generators read.
+pub const ACCUMULATOR_REGISTER: u32 = 0;
+
 /// The reserved register holding the exception a handler receives.
 pub const EXCEPTION_REGISTER: u32 = 1;
 
@@ -149,6 +152,41 @@ pub(crate) mod test_support {
         Operand::from_raw(12 + index)
     }
 
+    // The instructions below use the first arithmetic feedback of the executable.
+
+    pub fn add(dst: Operand, lhs: Operand, rhs: Operand) -> Instruction<'static> {
+        Instruction::Add {
+            arith_feedback: 0,
+            dst,
+            lhs,
+            rhs,
+        }
+    }
+
+    /// `dst = lhs ** rhs`, which has no fast path.
+    pub fn exp(dst: Operand, lhs: Operand, rhs: Operand) -> Instruction<'static> {
+        Instruction::Exp {
+            arith_feedback: 0,
+            dst,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn increment(dst: Operand) -> Instruction<'static> {
+        Instruction::Increment { arith_feedback: 0, dst }
+    }
+
+    pub fn jump_less_than(lhs: Operand, rhs: Operand, true_target: Label, false_target: Label) -> Instruction<'static> {
+        Instruction::JumpLessThan {
+            arith_feedback: 0,
+            lhs,
+            rhs,
+            true_target,
+            false_target,
+        }
+    }
+
     pub struct Program {
         pub bytes: Vec<u8>,
         /// Byte offset of each instruction.
@@ -172,25 +210,40 @@ pub(crate) mod test_support {
         assemble_with_handlers(build, &[])
     }
 
+    /// Encodes instructions that point at no other instruction.
+    pub fn assemble_without_labels(instructions: Vec<Instruction<'static>>) -> Program {
+        assemble(|_| instructions.clone())
+    }
+
+    /// A program that returns `r(5)`, which `instruction` writes.
+    pub fn assemble_returning_r5(instruction: Instruction<'static>) -> Program {
+        assemble_without_labels(vec![
+            Instruction::Enter,
+            instruction,
+            Instruction::Return { value: r(5) },
+        ])
+    }
+
     /// Like `assemble()`, with exception handlers given as instruction indices
     /// `(start, end, handler)`, where `end` is exclusive.
     pub fn assemble_with_handlers(
         build: impl Fn(&dyn Fn(usize) -> Label) -> Vec<Instruction<'static>>,
         handlers: &[(usize, usize, usize)],
     ) -> Program {
-        let mut offsets = Vec::new();
-        let mut offset = 0;
-        for instruction in build(&|_| Label(0)) {
-            offsets.push(offset);
-            offset += u32::try_from(instruction.encoded_size()).unwrap();
-        }
-        offsets.push(offset);
-
+        // Labels have a fixed width, so encoding with placeholder targets gives the final offsets.
         let mut bytes = Vec::new();
+        let mut offsets = vec![0];
+        for instruction in build(&|_| Label(0)) {
+            instruction.encode(&mut bytes);
+            offsets.push(u32::try_from(bytes.len()).unwrap());
+        }
+
+        let expected_length = bytes.len();
+        bytes.clear();
         for instruction in build(&|index| Label(offsets[index])) {
             instruction.encode(&mut bytes);
         }
-        assert_eq!(bytes.len(), offset as usize);
+        assert_eq!(bytes.len(), expected_length);
 
         let handlers = handlers
             .iter()

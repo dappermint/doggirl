@@ -59,8 +59,7 @@ GC_DEFINE_ALLOCATOR(TestPageClient);
 // NB: What script of a world sees of its WindowProxy is covered by Tests/LibWeb/Text/input/WrapperWorld/.
 TEST_CASE(per_world_windowproxy)
 {
-    Web::Platform::FontPlugin font_plugin(false);
-    Web::Platform::FontPlugin::install(font_plugin);
+    Web::Platform::FontPlugin::install(false);
 
     (void)Web::Bindings::create_a_window_for_testing();
 
@@ -75,13 +74,12 @@ TEST_CASE(per_world_windowproxy)
     auto window = document->window();
     auto main_proxy = browsing_context->window_proxy();
 
-    auto extension_world = GC::Heap::the().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension);
+    auto& extension_world = Web::Bindings::extension_world("extension"_utf16);
     auto extension_execution_context = GC::make_root(Web::Bindings::realm_execution_context_of_wrapper_world_for_window(*window, extension_world));
 
-    auto extension_proxy = browsing_context->window_proxy_for(*extension_world);
-    EXPECT(extension_proxy);
-    EXPECT(extension_proxy != main_proxy);
-    EXPECT(extension_proxy == browsing_context->window_proxy_for(*extension_world));
+    auto extension_proxy = main_proxy->window_proxy_for(extension_world);
+    EXPECT(extension_proxy.ptr() != main_proxy);
+    EXPECT(extension_proxy == main_proxy->window_proxy_for(extension_world));
     EXPECT(extension_proxy->window().ptr() == window.ptr());
 
     // NB: A Window has its principal realm before it becomes the [[Window]] of a WindowProxy, as a WindowProxy of a
@@ -89,5 +87,5 @@ TEST_CASE(per_world_windowproxy)
     auto replacement_window = GC::Ref { Web::Bindings::create_a_window_for_testing() };
     extension_proxy->set_window(replacement_window);
     EXPECT(extension_proxy->window().ptr() == replacement_window.ptr());
-    EXPECT(browsing_context->window_proxy_for(*extension_world) == extension_proxy);
+    EXPECT(main_proxy->window_proxy_for(extension_world) == extension_proxy);
 }

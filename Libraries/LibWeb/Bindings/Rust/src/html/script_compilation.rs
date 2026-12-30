@@ -16,46 +16,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
 
 use ak::{Utf16String, Utf16StringUnits};
-use libjs_rust::api::{EmbedderCompiledProgram, EmbedderProgram, ProgramType, SourceCode};
+use libjs_rust::api::{EmbedderCompiledProgram, EmbedderProgram, HintSource, ProgramType, SourceCode};
 
 use crate::bindings::lent_string::LentUtf16String;
 
 const COMPILED_SCRIPT_CACHE_SIZE_LIMIT: usize = 128 * 1024 * 1024;
 
-#[inline(always)]
-fn wymix(a: u64, b: u64) -> u64 {
-    let product = u128::from(a) * u128::from(b);
-    (product as u64) ^ ((product >> 64) as u64)
-}
-
-#[inline(always)]
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    let mut array = [0u8; 8];
-    array.copy_from_slice(&bytes[..8]);
-    u64::from_le_bytes(array)
-}
-
-fn fingerprint_secret() -> &'static [u64; 4] {
-    static SECRET: OnceLock<[u64; 4]> = OnceLock::new();
-    SECRET.get_or_init(|| {
-        let mut raw = [0u8; 32];
-        libcrypto_rust::fill_with_random(&mut raw).expect("the system provides random bytes");
-        [
-            read_u64_le(&raw[0..8]) | 1,
-            read_u64_le(&raw[8..16]) | 1,
-            read_u64_le(&raw[16..24]) | 1,
-            read_u64_le(&raw[24..32]) | 1,
-        ]
-    })
-}
-
 /// What tells the source text of an entry apart from other text, without keeping the text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
-    digest: [u8; 32],
+    sha256_digest: [u8; 32],
     length_in_code_units: usize,
     // NB: The same text in another storage width only misses the cache.
     is_wide: bool,
@@ -71,71 +43,10 @@ impl Fingerprint {
                 true,
             ),
         };
-        let secret = fingerprint_secret();
-        let byte_len = bytes.len() as u64;
-        let mut lane0 = secret[0] ^ if is_wide { 0x9e37_79b9_7f4a_7c15 } else { 0 };
-        let mut lane1 = secret[1] ^ byte_len;
-        let mut lane2 = secret[2];
-        let mut lane3 = secret[3];
-
-        let mut chunks64 = bytes.chunks_exact(64);
-        for chunk in &mut chunks64 {
-            lane0 = wymix(
-                read_u64_le(&chunk[0..8]) ^ secret[0],
-                read_u64_le(&chunk[8..16]) ^ lane0,
-            );
-            lane1 = wymix(
-                read_u64_le(&chunk[16..24]) ^ secret[1],
-                read_u64_le(&chunk[24..32]) ^ lane1,
-            );
-            lane2 = wymix(
-                read_u64_le(&chunk[32..40]) ^ secret[2],
-                read_u64_le(&chunk[40..48]) ^ lane2,
-            );
-            lane3 = wymix(
-                read_u64_le(&chunk[48..56]) ^ secret[3],
-                read_u64_le(&chunk[56..64]) ^ lane3,
-            );
-        }
-        let mut rem = chunks64.remainder();
-        while rem.len() >= 16 {
-            lane0 = wymix(read_u64_le(&rem[0..8]) ^ secret[0], read_u64_le(&rem[8..16]) ^ lane0);
-            lane1 = wymix(read_u64_le(&rem[8..16]) ^ secret[1], lane1);
-            rem = &rem[16..];
-        }
-        if rem.len() >= 8 {
-            lane2 = wymix(read_u64_le(&rem[0..8]) ^ secret[2], lane2);
-            rem = &rem[8..];
-        }
-        if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rem.len()].copy_from_slice(rem);
-            lane3 = wymix(u64::from_le_bytes(tail) ^ secret[3], lane3);
-        }
-
-        let mixed_even = lane0 ^ lane2;
-        let mixed_odd = lane1 ^ lane3;
-        let d0 = wymix(mixed_even ^ byte_len, mixed_odd ^ secret[0]);
-        let d1 = wymix(
-            mixed_odd
-                ^ if is_wide {
-                    0xbf58_476d_1ce4_e5b9
-                } else {
-                    0x94d0_49bb_1331_11eb
-                },
-            d0 ^ secret[3],
-        );
-        let d2 = wymix(lane0 ^ d1, lane1 ^ secret[1]);
-        let d3 = wymix(lane2 ^ d2, lane3 ^ secret[2]);
-
-        let mut digest = [0u8; 32];
-        digest[0..8].copy_from_slice(&d0.to_le_bytes());
-        digest[8..16].copy_from_slice(&d1.to_le_bytes());
-        digest[16..24].copy_from_slice(&d2.to_le_bytes());
-        digest[24..32].copy_from_slice(&d3.to_le_bytes());
-
+        let digest =
+            libcrypto_rust::sha_digest(libcrypto_rust::ShaHashKind::Sha256, bytes).expect("SHA-256 digests any input");
         Self {
-            digest,
+            sha256_digest: digest.try_into().expect("a SHA-256 digest has 32 bytes"),
             length_in_code_units: source_text.length_in_code_units(),
             is_wide,
         }
@@ -150,7 +61,8 @@ struct CacheKey {
     url_without_fragment: Vec<u16>,
     is_module: bool,
     line_number_offset: usize,
-    inline_source_hash: u64,
+    // Inline scripts can share a URL and line number. A hit still requires the entire fingerprint.
+    inline_source: Option<u64>,
 }
 
 impl CacheKey {
@@ -159,14 +71,13 @@ impl CacheKey {
         url_without_fragment: &Utf16String,
         is_module: bool,
         line_number_offset: usize,
-        inline_source_hash: u64,
     ) -> Self {
         Self {
             partition: partition.to_utf16().into_owned(),
             url_without_fragment: url_without_fragment.to_utf16().into_owned(),
             is_module,
             line_number_offset,
-            inline_source_hash,
+            inline_source: None,
         }
     }
 }
@@ -249,14 +160,9 @@ impl CompiledScriptCache {
             entry.release();
         }
 
-        // NB: The JIT hints of the program outlive its entry, and a program compiled from the same text in the same
-        //     partition finds them again, however large it is.
-        let partition: Vec<u8> = key.partition.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-        program.set_jit_hint_source(&partition, &fingerprint.digest);
-
         // NB: Do not pin multi-megabyte bundles in the cache; their top-level code and precompiled IIFE bytecode would
         //     otherwise stay alive even after the page finishes executing them and code flushing runs.
-        if program.memory_size() > COMPILED_SCRIPT_CACHE_SIZE_LIMIT {
+        if program.size_as_compiled() > COMPILED_SCRIPT_CACHE_SIZE_LIMIT {
             return;
         }
 
@@ -281,6 +187,8 @@ impl CompiledScriptCache {
         };
         entry.linked_source_codes.retain(|linked| linked.strong_count() > 0);
         entry.linked_source_codes.push(Rc::downgrade(source_code));
+        // NB: The entry was just linked, so it is never the one to go here, however much it has grown.
+        self.evict_until_within_limit(Some(key));
     }
 
     fn clear(&mut self) {
@@ -294,14 +202,16 @@ impl CompiledScriptCache {
     fn evict_until_within_limit(&mut self, about_to_be_linked: Option<&CacheKey>) {
         let can_evict = |key: &CacheKey| about_to_be_linked.is_none_or(|about_to_be_linked| key != about_to_be_linked);
 
-        let mut size: usize = self
-            .entries
-            .iter()
-            .filter(|(key, _)| can_evict(key))
-            .map(|(_, entry)| entry.program.memory_size())
-            .sum();
+        // NB: Programs can grow on another thread meanwhile, so this adds them up again for every eviction.
+        let size = |entries: &HashMap<CacheKey, Entry>| -> usize {
+            entries
+                .iter()
+                .filter(|(key, _)| can_evict(key))
+                .map(|(_, entry)| entry.program.memory_size())
+                .sum()
+        };
 
-        while size > COMPILED_SCRIPT_CACHE_SIZE_LIMIT {
+        while size(&self.entries) > COMPILED_SCRIPT_CACHE_SIZE_LIMIT {
             let mut victim: Option<(CacheKey, bool, u64)> = None;
             for (key, entry) in &mut self.entries {
                 if !can_evict(key) {
@@ -326,7 +236,6 @@ impl CompiledScriptCache {
             };
 
             let entry = self.entries.remove(&victim_key).expect("the victim is an entry");
-            size -= entry.program.memory_size();
             entry.release();
         }
     }
@@ -342,7 +251,7 @@ pub(crate) struct ScriptCompilation {
     /// that the source text came from.
     cache_key: Option<CacheKey>,
     program: Option<EmbedderProgram>,
-    /// The fingerprint of the source text, if it compiled off the main thread and has a cache key.
+    /// The source fingerprint if lookup already needed it, or the source successfully compiled with a cache key.
     fingerprint: Option<Fingerprint>,
     /// What the program came from, once the compilation finished on the main thread.
     source_code: Option<Rc<SourceCode>>,
@@ -359,17 +268,61 @@ impl ScriptCompilation {
         source_text: Utf16String,
         program_type: ProgramType,
         line_number_offset: usize,
-        cache_key: Option<(Utf16String, Utf16String, u64)>,
+        cache_key: Option<(Utf16String, Utf16String)>,
     ) -> Box<Self> {
-        let cache_key = cache_key.map(|(partition, url_without_fragment, inline_source_hash)| {
+        let cache_key = cache_key.map(|(partition, url_without_fragment)| {
             CacheKey::new(
                 &partition,
                 &url_without_fragment,
                 matches!(program_type, ProgramType::Module),
                 line_number_offset,
-                inline_source_hash,
             )
         });
+        Self::start_with_key(
+            source_filename,
+            source_text,
+            program_type,
+            line_number_offset,
+            cache_key,
+            None,
+        )
+    }
+
+    /// A script element has no fetch URL of its own. Distinguish its source from other scripts of the document,
+    /// including external scripts fetched from that same URL.
+    pub(super) fn start_inline(
+        source_filename: Utf16String,
+        source_text: Utf16String,
+        line_number_offset: usize,
+        partition: &Utf16String,
+        url: &Utf16String,
+    ) -> Box<Self> {
+        let fingerprint = Fingerprint::of(&source_text);
+        let mut key = CacheKey::new(partition, url, false, line_number_offset);
+        key.inline_source = Some(u64::from_le_bytes(
+            *fingerprint
+                .sha256_digest
+                .first_chunk()
+                .expect("a SHA-256 digest has at least eight bytes"),
+        ));
+        Self::start_with_key(
+            source_filename,
+            source_text,
+            ProgramType::Script,
+            line_number_offset,
+            Some(key),
+            Some(fingerprint),
+        )
+    }
+
+    fn start_with_key(
+        source_filename: Utf16String,
+        source_text: Utf16String,
+        program_type: ProgramType,
+        line_number_offset: usize,
+        cache_key: Option<CacheKey>,
+        fingerprint: Option<Fingerprint>,
+    ) -> Box<Self> {
         let mut compilation = Box::new(Self {
             source_filename,
             source_text,
@@ -377,17 +330,20 @@ impl ScriptCompilation {
             line_number_offset,
             cache_key,
             program: None,
-            fingerprint: None,
+            fingerprint,
             source_code: None,
         });
 
-        // NB: Text that the cache has no entry for is fingerprinted on the thread pool, beside its compilation.
+        // NB: Fetched text that the cache has no entry for is fingerprinted on the thread pool, beside its compilation.
         if let Some(cache_key) = &compilation.cache_key {
             let hit = CompiledScriptCache::with(|cache| {
                 if !cache.entries.contains_key(cache_key) {
                     return None;
                 }
-                cache.find(cache_key, &Fingerprint::of(&compilation.source_text))
+                let fingerprint = compilation
+                    .fingerprint
+                    .get_or_insert_with(|| Fingerprint::of(&compilation.source_text));
+                cache.find(cache_key, fingerprint)
             });
             if let Some(hit) = hit {
                 compilation.program = Some(EmbedderProgram::from_compiled(hit.program));
@@ -403,11 +359,32 @@ impl ScriptCompilation {
         self.program.is_none()
     }
 
-    pub(super) fn compile(&mut self) {
+    pub(crate) fn compile(&mut self) {
         assert!(self.needs_compiling(), "a compilation compiles once");
-        let program = EmbedderProgram::parse_and_compile(&self.source_text, self.program_type, self.line_number_offset);
-        if self.cache_key.is_some() && program.compiled().is_some() {
-            self.fingerprint = Some(Fingerprint::of(&self.source_text));
+        let partition_and_fingerprint = self.cache_key.as_ref().map(|key| {
+            let partition: Vec<u8> = key.partition.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            (
+                partition,
+                self.fingerprint
+                    .take()
+                    .unwrap_or_else(|| Fingerprint::of(&self.source_text)),
+            )
+        });
+        // NB: What the engine learned about a program outlives its entry in the cache, however large it is.
+        let hint_source = partition_and_fingerprint
+            .as_ref()
+            .map(|(partition, fingerprint)| HintSource {
+                partition,
+                content_fingerprint: &fingerprint.sha256_digest,
+            });
+        let program = EmbedderProgram::parse_and_compile(
+            &self.source_text,
+            self.program_type,
+            self.line_number_offset,
+            hint_source,
+        );
+        if program.compiled().is_some() {
+            self.fingerprint = partition_and_fingerprint.map(|(_, fingerprint)| fingerprint);
         }
         self.program = Some(program);
     }
@@ -461,12 +438,11 @@ impl ScriptCompilation {
         self.source_code = Some(source_code);
     }
 
-    /// The program, source code, and starting line number offset, once the compilation finished.
-    pub(crate) fn into_program(self) -> (EmbedderProgram, Rc<SourceCode>, usize) {
+    /// The program and the source code it came from, once the compilation finished.
+    pub(crate) fn into_program(self) -> (EmbedderProgram, Rc<SourceCode>) {
         (
             self.program.expect("a finished compilation has a program"),
             self.source_code.expect("a finished compilation has source code"),
-            self.line_number_offset,
         )
     }
 }
@@ -504,14 +480,12 @@ pub extern "C" fn web_html_compiled_script_cache_contains(
     url_without_fragment: LentUtf16String,
     is_module: bool,
     line_number_offset: usize,
-    inline_source_hash: u64,
 ) -> bool {
     let key = CacheKey::new(
         &partition.to_utf16_string(),
         &url_without_fragment.to_utf16_string(),
         is_module,
         line_number_offset,
-        inline_source_hash,
     );
     CompiledScriptCache::with(|cache| cache.entries.contains_key(&key))
 }

@@ -27,9 +27,9 @@ pub type CompileResult = Result<Compiled, CompileFailure>;
 /// How many results of compiles that nothing uses now keep their memory for the next compiles.
 const SPARE_RESULTS: usize = 64;
 
-/// How many snapshots that nothing uses now keep their memory for the next compiles. Nearly always, fewer snapshots
-/// than this wait for a compile at one time, so the memory of a snapshot seldom comes from the system or goes back
-/// there while compiles run.
+/// How many snapshots that nothing uses now keep their memory for the next compiles. Even while a large page loads,
+/// fewer snapshots than this wait for a compile at one time, so the memory of a snapshot seldom comes from the system
+/// or goes back there while compiles run.
 const SPARE_SNAPSHOTS: usize = 64;
 
 /// How many bytes of code and words of tables such a result keeps the memory for when a compile takes it: the first
@@ -51,7 +51,7 @@ pub struct SpareSnapshot {
 /// a compile into a result, and the thread of the VM that asked for the compile brings it back.
 struct Spare {
     snapshots: [Option<SpareSnapshot>; SPARE_SNAPSHOTS],
-    results: [Option<CompiledCode>; SPARE_RESULTS],
+    results: [Option<Box<CompiledCode>>; SPARE_RESULTS],
     /// How many compile threads had a task since they last were idle. The last of them to go idle gives the memory
     /// of the snapshots and of the results back to the system.
     active_thread_count: usize,
@@ -159,8 +159,9 @@ pub fn give_back_snapshot(mut snapshot: Box<Snapshot>, mut bytecode_owners: Vec<
 /// The code of a finished compile, on its way to where it is installed. The code and its tables are in memory that is
 /// no block of the heap (see `CompiledCode`), which serves a later compile once this is dropped.
 pub struct Compiled {
-    // NB: Only drop() takes the code.
-    code: Option<CompiledCode>,
+    // NB: Only drop() takes the code. The box keeps the lists of finished compiles small, as each result has many
+    //     fields.
+    code: Option<Box<CompiledCode>>,
 }
 
 impl Compiled {
@@ -171,7 +172,7 @@ impl Compiled {
                 code.trim(SPARE_CODE_BYTES, SPARE_TABLE_WORDS);
                 code
             }
-            None => CompiledCode::default(),
+            None => Box::default(),
         };
         Self { code: Some(code) }
     }

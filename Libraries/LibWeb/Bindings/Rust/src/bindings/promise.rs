@@ -13,12 +13,11 @@ use core::ptr::NonNull;
 use libjs_rust::api::ref_cell_for_trace;
 
 use libjs_rust::api::{
-    Array, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
+    Array, CellRoot, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
     PromiseCapability, PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call,
     new_promise_capability, safe_promise_resolve,
 };
 
-use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
@@ -35,9 +34,6 @@ pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
 unsafe extern "C" {
     fn web_bindings_deferred_invoke(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
 
-    /// Performs the steps of a wait for all, a GC::Function<void()>.
-    fn web_webidl_run_wait_for_all_steps(steps: *mut c_void);
-
     /// Queues a task on the task source, an HTML::Task::Source, that calls the steps with the cell, as
     /// HTML::queue_a_task() queues one without a document. The cell lives until then.
     fn web_bindings_queue_a_task(task_source: u8, cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
@@ -48,6 +44,7 @@ unsafe extern "C" {
     fn web_bindings_queue_a_global_task(
         global_settings_object: *mut c_void,
         task_source: u8,
+        priority: TaskPriority,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     ) -> u64;
@@ -71,6 +68,7 @@ pub(crate) enum TaskSource {
     DOMManipulation = 1,
     UserInteraction = 2,
     Networking = 3,
+    IdleTask = 5,
     PostedMessage = 6,
     TimerTask = 8,
     JavaScriptEngine = 9,
@@ -96,6 +94,14 @@ pub(crate) enum TaskSource {
 // SAFETY: A task source holds no cells.
 unsafe impl Trace for TaskSource {
     fn trace(&self, _: &mut Visitor) {}
+}
+
+/// The priority of a task, HTML::Task::Priority.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum TaskPriority {
+    Normal = 0,
+    Idle = 1,
 }
 
 /// A task that queue_a_global_task() queued, an HTML::TaskID.
@@ -261,6 +267,7 @@ pub(crate) type ReactionSteps<C> = fn(&BrandedCallContext<'_>, C, Value) -> WebI
 
 /// What a native function that runs steps given by a plain function captures: the state that the steps are given, and
 /// the steps, which the native function's behaviour itself cannot capture.
+#[derive(Clone)]
 pub(crate) struct NativeSteps<C, S> {
     pub(crate) captures: C,
     pub(crate) steps: S,
@@ -283,7 +290,7 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
     on_rejected: Option<ReactionSteps<C>>,
 ) -> WebIdlPromise {
     let realm = promise_realm(promise);
-    let name = PropertyKey::from_utf8("");
+    let name = const { PropertyKey::from_constant_string("") };
 
     // 1. Let onFulfilledSteps be the following steps given argument V:
     let on_fulfilled_steps = |vm: &Vm, function: &NativeSteps<(C, Gc<Realm>), Option<ReactionSteps<C>>>| {
@@ -371,19 +378,6 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
 
     // 8. Return newCapability.
     new_capability
-}
-
-/// Performs the steps upon fulfillment of the promise, https://webidl.spec.whatwg.org/#upon-fulfillment
-pub(crate) fn upon_fulfillment<C: Trace + Copy + 'static>(
-    vm: &Vm,
-    promise: WebIdlPromise,
-    captures: C,
-    steps: ReactionSteps<C>,
-) -> WebIdlPromise {
-    // 1. Return the result of reacting to promise:
-    //    - If promise was fulfilled with value v, then:
-    //      1. Perform steps with v.
-    react_to_promise(vm, promise, captures, Some(steps), None)
 }
 
 /// Performs the steps upon rejection of the promise, https://webidl.spec.whatwg.org/#upon-rejection
@@ -554,40 +548,6 @@ pub(crate) fn wait_for_all<C: Trace + Copy + 'static>(
     });
 }
 
-/// The success and failure steps of LibWeb's C++ code, GC::Function<void()> cells, which waiting for all of some
-/// promises performs.
-#[derive(Trace)]
-struct CppWaitForAllSteps {
-    success: CppCell,
-    failure: CppCell,
-}
-
-impl WaitForAllCallbacks for CppWaitForAllSteps {
-    fn success(&self, _: &Vm) {
-        // SAFETY: The steps are a live GC::Function<void()>.
-        unsafe { web_webidl_run_wait_for_all_steps(self.success.as_ptr()) };
-    }
-
-    fn failure(&self, _: &Vm, _: Value) {
-        // SAFETY: The steps are a live GC::Function<void()>.
-        unsafe { web_webidl_run_wait_for_all_steps(self.failure.as_ptr()) };
-    }
-}
-
-/// Waits for all of the promises, https://webidl.spec.whatwg.org/#wait-for-all, then performs the success steps or the
-/// failure steps of LibWeb's C++ code, which take neither the results nor the reason.
-pub(crate) fn wait_for_all_with_cpp_steps(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    promises: &[WebIdlPromise],
-    success: CppCell,
-    failure: CppCell,
-) {
-    wait_for_all_with_steps(vm, realm, promises, |_| {
-        WaitForAllSteps::Steps(Box::new(CppWaitForAllSteps { success, failure }))
-    });
-}
-
 // NB: The steps are made in the allocation of the state, which traces them, so that no collection can happen while
 //     only the heap memory of a box holds what they capture.
 fn wait_for_all_with_steps(
@@ -596,7 +556,7 @@ fn wait_for_all_with_steps(
     promises: &[WebIdlPromise],
     make_steps: impl FnOnce(&DeferGc<'_>) -> WaitForAllSteps,
 ) {
-    let name = PropertyKey::from_utf8("");
+    let name = const { PropertyKey::from_constant_string("") };
 
     // 1. Let fullfilledCount be 0.
     // 2. Let rejected be false.
@@ -707,7 +667,7 @@ pub(crate) fn queue_a_microtask<C: Trace + Copy + 'static>(vm: &Vm, realm: Gc<Re
             Ok(Value::UNDEFINED)
         },
         0,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
         None,
@@ -791,10 +751,23 @@ impl OnceSteps {
         }))
     }
 
+    pub(crate) fn rooted(self) -> RootedOnceSteps {
+        RootedOnceSteps(CellRoot::new(self.0))
+    }
+
     pub(crate) fn run(self, vm: &Vm) {
         // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
         self.0.0.borrow().as_ref().expect("deferred steps run once").run(vm);
         self.0.0.take();
+    }
+}
+
+/// Steps that something outside of the heap holds, and keeps alive until it runs them.
+pub(crate) struct RootedOnceSteps(CellRoot<EmbedderCell<PendingSteps>>);
+
+impl RootedOnceSteps {
+    pub(crate) fn run(self) {
+        OnceSteps(self.0.cell()).run(Vm::of_this_thread());
     }
 }
 
@@ -858,6 +831,18 @@ pub(crate) fn queue_a_global_task<C: Trace + Clone + 'static>(
     captures: C,
     steps: fn(&Vm, C),
 ) -> TaskId {
+    queue_a_global_task_with_priority(vm, global, task_source, TaskPriority::Normal, captures, steps)
+}
+
+/// Queues a global task as queue_a_global_task() does, with the priority.
+pub(crate) fn queue_a_global_task_with_priority<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    global: Gc<Object>,
+    task_source: TaskSource,
+    priority: TaskPriority,
+    captures: C,
+    steps: fn(&Vm, C),
+) -> TaskId {
     let cell = pending_steps(vm, captures, steps);
     let global_settings_object = relevant_settings_object(global);
     // SAFETY: The settings object and the cell are live.
@@ -865,6 +850,7 @@ pub(crate) fn queue_a_global_task<C: Trace + Clone + 'static>(
         web_bindings_queue_a_global_task(
             global_settings_object.as_ptr(),
             task_source as u8,
+            priority,
             cell,
             run_pending_steps,
         )
@@ -890,7 +876,15 @@ pub(crate) fn queue_an_element_task<C: Trace + Clone + 'static>(
     // 2. Queue a global task given source, global, and steps.
     let cell = pending_steps(vm, captures, steps);
     // SAFETY: The settings object and the cell are live.
-    unsafe { web_bindings_queue_a_global_task(global_settings_object, task_source as u8, cell, run_pending_steps) };
+    unsafe {
+        web_bindings_queue_a_global_task(
+            global_settings_object,
+            task_source as u8,
+            TaskPriority::Normal,
+            cell,
+            run_pending_steps,
+        )
+    };
 }
 
 /// Removes the tasks from the task queue of the event loop of the realm's agent.

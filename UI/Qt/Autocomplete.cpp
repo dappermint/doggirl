@@ -73,8 +73,10 @@ enum AutocompleteRole {
 
 static QFont autocomplete_title_font()
 {
-    QFont font = QApplication::font();
+    QFont font = ChromeStyle::address_field_font();
+#if !defined(AK_OS_WINDOWS)
     font.setPixelSize(13);
+#endif
     font.setWeight(QFont::Normal);
     return font;
 }
@@ -90,20 +92,20 @@ static void draw_autocomplete_text(QPainter& painter, QRect const& rect, QString
 {
     QFontMetrics font_metrics(font);
     auto input = ak_string_from_qstring(highlight_input);
-    // NB: Most of a matching suggestion is drawn in demibold. Elide at the heavier weight, or the end of the text and
-    //     its ellipsis would not fit in the rect.
+    // Most of a matching suggestion is drawn in bold. Elide at the heavier weight, or the end of the text and its
+    // ellipsis would not fit in the rect.
     auto elision_font = font;
     if (!WebView::autocomplete_match_ranges(input, ak_string_from_qstring(text)).is_empty())
-        elision_font.setWeight(QFont::DemiBold);
+        elision_font.setWeight(QFont::Bold);
     auto elided_text = QFontMetrics(elision_font).elidedText(text, Qt::ElideRight, rect.width());
     auto displayed_text = ak_string_from_qstring(elided_text);
 
     QList<QTextLayout::FormatRange> formats;
-    // The text you typed is drawn at the regular weight, and the rest of the suggestion stands out in demibold.
+    // The text you typed is drawn at the regular weight, and the rest of the suggestion stands out in bold.
     auto match_ranges = WebView::autocomplete_match_ranges(input, displayed_text);
     if (!match_ranges.is_empty()) {
         QTextCharFormat format;
-        format.setFontWeight(QFont::DemiBold);
+        format.setFontWeight(QFont::Bold);
         formats.append({ 0, static_cast<int>(elided_text.length()), move(format) });
     }
     for (auto const& range : match_ranges) {
@@ -273,6 +275,8 @@ public:
         auto icon_color = selected ? QColor(Qt::white) : panel.muted;
         if (source == WebView::AutocompleteSuggestionSource::Search || source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine)
             create_chrome_icon(ChromeIcon::Search, icon_color).paint(painter, icon_rect);
+        else if (source == WebView::AutocompleteSuggestionSource::Extension)
+            create_chrome_icon(ChromeIcon::Extensions, icon_color).paint(painter, icon_rect);
         else if (!favicon.isNull())
             favicon.paint(painter, icon_rect);
         else
@@ -286,7 +290,7 @@ public:
         auto available = max(0, right - x + 1);
         // NB: Measure the title at the heavier weight that most of a matching title is drawn in.
         auto measuring_font = title_font;
-        measuring_font.setWeight(QFont::DemiBold);
+        measuring_font.setWeight(QFont::Bold);
         auto title_width = min(available, QFontMetrics(measuring_font).horizontalAdvance(primary_text) + 2);
         // NB: The offer to choose a search engine does not show the query, so nothing in it is highlighted.
         auto title_highlight = source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine ? QString {} : highlight_input;

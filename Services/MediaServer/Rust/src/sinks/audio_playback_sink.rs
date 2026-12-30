@@ -324,6 +324,10 @@ impl OutputThreadData {
         let mut locker = self.lock();
         let data = &mut *locker;
 
+        if data.stream_state != StreamState::Playing {
+            return 0;
+        }
+
         let first_frame_to_play = data.next_frame_to_play;
         let mut samples_written: usize = 0;
         while samples_written < buffer.len() {
@@ -644,21 +648,23 @@ impl AudioPlaybackSink {
                 let stream = match result {
                     Ok(stream) => stream,
                     Err(error) => {
+                        sink.main_thread_data().started_creating_playback_stream = false;
                         sink.dispatch_audio_output_error(error);
                         return;
                     }
                 };
                 let sample_specification = stream.sample_specification();
-                sink.output_thread_data.lock().sample_specification = sample_specification;
                 let input = sink.output_thread_data.lock().input.clone();
                 if let Some(input) = &input
                     && let Err(error) = input.set_output_sample_specification(sample_specification)
                 {
+                    sink.main_thread_data().started_creating_playback_stream = false;
                     sink.dispatch_audio_output_error(error);
                     return;
                 }
                 {
                     let mut locker = sink.output_thread_data.lock();
+                    locker.sample_specification = sample_specification;
                     locker.playback_stream = Some(stream.clone());
                 }
                 let weak_self = Arc::downgrade(&sink);

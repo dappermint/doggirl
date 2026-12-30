@@ -8,18 +8,26 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 ak = { path = "../../../AK/Rust" }
+arrayvec = "0.7"
 encoding_rs = "0.8.44"
-getrandom = "0.4"
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
 libregex_compiler = { path = "../../LibRegex/Compiler/Rust" }
 libregex_rust = { path = "../../LibRegex/Rust" }
-libunicode_rust = { path = "../../LibUnicode/Rust", features = ["idna"] }
+libunicode_rust = { path = "../../LibUnicode/Rust" }
+memchr = "2"
 rustc-demangle = "0.1"
+simdutf8 = "0.1.5"
+wide = "1.8"
 
 [features]
 default = []
 allocator = ["dep:ladybird_allocator"]
 debug-validation-errors = []
 
+[dev-dependencies]
+idna = "1.1"
+
 [build-dependencies]
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+idna_adapter = { version = "1.2", features = ["compiled_data"] }
 ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }

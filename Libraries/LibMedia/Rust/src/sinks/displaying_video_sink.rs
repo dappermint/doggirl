@@ -491,6 +491,7 @@ impl State {
 
         let mut last_status = PipelineStatus::Pending;
         let mut seek_resolved_during_this_update = false;
+        let mut presented_frame_size = None;
         loop {
             let next_frame = match &self.next_frame {
                 Some(next_frame) => next_frame.clone(),
@@ -530,12 +531,6 @@ impl State {
                 continue;
             }
 
-            let frame_size = next_frame.size();
-            if frame_size != self.last_dispatched_size {
-                self.last_dispatched_size = frame_size;
-                self.effects.push(DisplayingVideoSinkEffect::Resize(frame_size));
-            }
-
             // Skip presenting frames that are late, unless we're resolving a seek. Seeks should always resolve with a
             // frame regardless of whether it is late.
             if !seek_resolved_during_this_update && current_time > next_frame.conservative_end() {
@@ -563,6 +558,7 @@ impl State {
                     }
                 }
             }
+            presented_frame_size = Some(next_frame.size());
             self.next_frame = None;
             last_passed_timestamp = Some(next_frame.timestamp());
             self.current_frame = Some(next_frame);
@@ -574,6 +570,13 @@ impl State {
                 passed_frame_count = passed_frame_count.wrapping_add(1);
             }
             last_passed_frame_was_late = false;
+        }
+
+        if let Some(frame_size) = presented_frame_size
+            && frame_size != self.last_dispatched_size
+        {
+            self.last_dispatched_size = frame_size;
+            self.effects.push(DisplayingVideoSinkEffect::Resize(frame_size));
         }
 
         if last_passed_frame_was_late {

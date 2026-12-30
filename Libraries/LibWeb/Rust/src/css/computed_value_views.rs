@@ -9,14 +9,12 @@
 //! resolves on demand from the stored computed representation, so readers
 //! need no intermediate decoded value.
 
-use crate::css::calc;
 use crate::css::computed_value_types::{
     AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues,
     ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind,
     ComputedStyleValueHandle, ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues,
-    InheritedSVGValues, InheritedTextLayoutFacts, InheritedTextValues, InheritedUIValues, MaskValues,
-    MiscInteractionValues, MiscLayoutValues, SVGResetValues, SizingValues, SurroundValues, TextResetValues,
-    TransformValues,
+    InheritedSVGValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
+    SVGResetValues, SizingValues, SurroundValues, TextResetValues, TransformValues,
 };
 use crate::css::computed_values::StyleBitField;
 use crate::css::css_enums::{direction, writing_mode};
@@ -26,16 +24,6 @@ use crate::css::style_value::StyleValueData;
 use crate::css::style_value::{CalculatedPayload, ContentPayload, CounterDefinitionsPayload};
 use crate::css::table_group_builder::group_index;
 use std::ffi::c_void;
-
-pub(crate) fn px_calc_resolution_context(percentage_basis: CssPixels) -> calc::FfiCalcResolutionContext {
-    calc::FfiCalcResolutionContext {
-        basis_kind: 3,
-        basis_value: percentage_basis.to_double(),
-        basis_unit: crate::css::style_compute::px_length_unit(),
-        length_resolution_context: std::ptr::null(),
-        element_facts: std::ptr::null(),
-    }
-}
 
 pub(crate) fn resolve_calc_to_px_without_rounding(calculated: *const c_void, percentage_basis: CssPixels) -> f64 {
     assert!(!calculated.is_null());
@@ -264,6 +252,49 @@ impl ComputedStyleValueHandle {
 }
 
 impl ComputedSize {
+    pub(crate) fn serialize(&self) -> String {
+        use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
+
+        let mut sink = TextSink::new();
+        // NB: A calc-size() keeps its whole function, whatever keyword its basis is.
+        if let Some(calc_size) = self.calc_size() {
+            serialize_style_value(&mut sink, calc_size, SerializationMode::Normal);
+            return sink.into_string();
+        }
+        match self.kind {
+            ComputedSizeKind::Auto => sink.push_ascii("auto"),
+            ComputedSizeKind::Calculated | ComputedSizeKind::Length | ComputedSizeKind::Percentage => {
+                // SAFETY: These computed size kinds retain a live style value.
+                let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
+                serialize_style_value(&mut sink, value, SerializationMode::Normal);
+            }
+            ComputedSizeKind::MinContent => sink.push_ascii("min-content"),
+            ComputedSizeKind::MaxContent => sink.push_ascii("max-content"),
+            ComputedSizeKind::Stretch => {
+                if self.value.pointer.is_null() {
+                    sink.push_ascii("stretch");
+                } else {
+                    // SAFETY: A stretch size that retains a value retains its live -webkit-fill-available keyword.
+                    let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
+                    serialize_style_value(&mut sink, value, SerializationMode::Normal);
+                }
+            }
+            ComputedSizeKind::FitContent => {
+                if self.value.pointer.is_null() {
+                    sink.push_ascii("fit-content");
+                } else {
+                    sink.push_ascii("fit-content(");
+                    // SAFETY: A non-keyword fit-content size retains its live argument value.
+                    let value = unsafe { &*self.value.pointer.cast::<StyleValueData>() };
+                    serialize_style_value(&mut sink, value, SerializationMode::Normal);
+                    sink.push_ascii(")");
+                }
+            }
+            ComputedSizeKind::None => sink.push_ascii("none"),
+        }
+        sink.into_string()
+    }
+
     pub(crate) fn is_auto(&self) -> bool {
         self.kind == ComputedSizeKind::Auto
     }
@@ -505,6 +536,9 @@ fn counter_definitions(handle: &ComputedStyleValueHandle) -> &[crate::css::style
 
 // https://drafts.csswg.org/css-contain-2/#containment-types
 pub(crate) fn containment_applies_to_principal_box(display: FfiDisplay) -> bool {
+    if display.is_contents() {
+        return false;
+    }
     if display.is_internal_table() && !display.is_table_cell() {
         return false;
     }
@@ -641,6 +675,8 @@ scalar_accessors! {
         contain_intrinsic_width_px: f64 => contain_intrinsic_width.length_px,
         contain_intrinsic_height_has_length: bool => contain_intrinsic_height.has_length,
         contain_intrinsic_height_px: f64 => contain_intrinsic_height.length_px,
+        contain_intrinsic_width_has_auto: bool => contain_intrinsic_width.has_auto,
+        contain_intrinsic_height_has_auto: bool => contain_intrinsic_height.has_auto,
         is_size_container: bool => is_size_container,
         is_inline_size_container: bool => is_inline_size_container,
         aspect_ratio_uses_natural_when_available: bool => aspect_ratio.use_natural_aspect_ratio_if_available,
@@ -674,8 +710,6 @@ scalar_accessors! {
         widows: u64 => widows,
         text_box_edge_over: u8 => text_box_edge.over,
         text_box_edge_under: u8 => text_box_edge.under,
-    }
-    inherited_text_facts: {
         text_justify: u8 => text_justify,
         line_break: u8 => line_break,
         letter_spacing: CssPixels => letter_spacing,
@@ -708,6 +742,8 @@ scalar_accessors! {
         align_items_is_last_baseline: bool => align_items_is_last_baseline,
         align_self_is_last_baseline: bool => align_self_is_last_baseline,
         align_content_is_last_baseline: bool => align_content_is_last_baseline,
+        justify_items_is_last_baseline: bool => justify_items_is_last_baseline,
+        justify_self_is_last_baseline: bool => justify_self_is_last_baseline,
         align_content: u8 => align_content,
         justify_content: u8 => justify_content,
         justify_items: u8 => justify_items,
@@ -764,6 +800,20 @@ reference_accessors! {
 }
 
 impl<'a> ComputedValuesView<'a> {
+    pub(crate) fn text_emphasis_style(self) -> &'a StyleValueData {
+        self.inherited_text()
+            .text_emphasis_style
+            .data()
+            .expect("computed text-emphasis-style has a style value")
+    }
+
+    pub(crate) fn text_emphasis_position(self) -> &'a StyleValueData {
+        self.inherited_text()
+            .text_emphasis_position
+            .data()
+            .expect("computed text-emphasis-position has a style value")
+    }
+
     pub(crate) fn block_ellipsis(self) -> &'a StyleValueData {
         self.inherited_text()
             .block_ellipsis
@@ -785,6 +835,12 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn record_groups(self) -> &'a StyleRecordGroups {
         self.0
+    }
+
+    /// Whether both records hold the same computed groups and bits, even when the custom properties
+    /// stored alongside those groups differ.
+    pub(crate) fn shares_all_groups_with(self, other: Self) -> bool {
+        self.0.0.current_color() == other.0.0.current_color() && self.0.0.holds_the_same_groups_as(&other.0.0)
     }
 
     #[inline]
@@ -888,6 +944,14 @@ impl<'a> ComputedValuesView<'a> {
         is_none(&content.counter_increment) && is_none(&content.counter_reset) && is_none(&content.counter_set)
     }
 
+    pub(crate) fn defines_list_item_counter(self) -> bool {
+        self.content().defines_list_item_counter()
+    }
+
+    pub(crate) fn shows_list_item_counter(self) -> bool {
+        self.content().shows_list_item_counter()
+    }
+
     /// Whether `content` is a bare keyword, which is what `normal` and `none` both spell.
     pub(crate) fn content_is_keyword(self) -> bool {
         matches!(
@@ -967,17 +1031,7 @@ impl<'a> ComputedValuesView<'a> {
             return false;
         };
         let values = values.as_slice();
-        values.len() == 1
-            && matches!(
-                values[0].optional_data(),
-                Some(
-                    StyleValueData::Image { .. }
-                        | StyleValueData::ImageSet { .. }
-                        | StyleValueData::LinearGradient { .. }
-                        | StyleValueData::ConicGradient { .. }
-                        | StyleValueData::RadialGradient { .. }
-                )
-            )
+        values.len() == 1 && values[0].optional_data().is_some_and(StyleValueData::is_image)
     }
 
     #[inline]
@@ -1112,6 +1166,23 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
+    pub(crate) fn text_combine_upright(self) -> u8 {
+        self.bit(StyleBitField::TextCombineUpright)
+    }
+
+    /// Whether text in this style is set as horizontal-in-vertical compositions.
+    // https://drafts.csswg.org/css-writing-modes-4/#text-combine-upright
+    // "This property only has an effect in vertical writing modes."
+    // NB: As in other engines, the sideways writing modes set no compositions, as they set text sideways.
+    pub(crate) fn combines_text_upright(self) -> bool {
+        self.text_combine_upright() == crate::css::css_enums::text_combine_upright::ALL
+            && matches!(
+                self.writing_mode(),
+                crate::css::css_enums::writing_mode::VERTICAL_RL | crate::css::css_enums::writing_mode::VERTICAL_LR
+            )
+    }
+
+    #[inline]
     fn bit(self, field: StyleBitField) -> u8 {
         self.0.0.style_bits().get(field)
     }
@@ -1207,22 +1278,16 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     /// Whether the style names an image its box paints only once the host loads it: one in its background, mask, border
-    /// image or list marker, but a gradient, which paints from the style alone.
+    /// image or list marker, but a gradient or a color, which paint from the style alone.
     pub(crate) fn names_loaded_images(self) -> bool {
         fn names_loaded_image(value: Option<&StyleValueData>) -> bool {
             match value {
-                None
-                | Some(
-                    StyleValueData::Keyword { .. }
-                    | StyleValueData::LinearGradient { .. }
-                    | StyleValueData::ConicGradient { .. }
-                    | StyleValueData::RadialGradient { .. },
-                ) => false,
+                None | Some(StyleValueData::Keyword { .. }) => false,
                 Some(StyleValueData::ValueList { values, .. }) => values
                     .as_slice()
                     .iter()
                     .any(|value| names_loaded_image(value.optional_data())),
-                Some(_) => true,
+                Some(value) => !value.is_generated_image(),
             }
         }
         [
@@ -1239,16 +1304,10 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `list-style-image` names an image, which a list marker then shows instead of its
     /// marker string.
     pub(crate) fn list_style_image_is_set(self) -> bool {
-        matches!(
-            self.inherited_list().list_style_image.data(),
-            Some(
-                StyleValueData::Image { .. }
-                    | StyleValueData::ImageSet { .. }
-                    | StyleValueData::LinearGradient { .. }
-                    | StyleValueData::ConicGradient { .. }
-                    | StyleValueData::RadialGradient { .. }
-            )
-        )
+        self.inherited_list()
+            .list_style_image
+            .data()
+            .is_some_and(StyleValueData::is_image)
     }
 
     #[inline]
@@ -1309,11 +1368,6 @@ impl<'a> ComputedValuesView<'a> {
     #[inline]
     pub(crate) fn animation(self) -> &'a AnimationValues {
         self.native_group(group_index::ANIMATION)
-    }
-
-    #[inline]
-    fn inherited_text_facts(self) -> &'a InheritedTextLayoutFacts {
-        self.native_group(group_index::INHERITED_TEXT)
     }
 
     pub(crate) fn is_floating(self) -> bool {
@@ -1515,8 +1569,13 @@ impl<'a> ComputedValuesView<'a> {
         self.inherited_text().text_wrap_style
     }
 
+    /// The text-autospace flags, see [`crate::css::computed_value_types::text_autospace`].
+    pub(crate) fn text_autospace(self) -> u8 {
+        self.inherited_text().text_autospace
+    }
+
     pub(crate) fn text_indent(self) -> LengthPercentageRef<'a> {
-        self.inherited_text_facts()
+        self.inherited_text()
             .text_indent
             .length_percentage
             .length_percentage()
@@ -1548,6 +1607,17 @@ impl<'a> ComputedValuesView<'a> {
             .clone()
     }
 
+    /// The first available font when `font_fill` was the last font fill. Painting asks for this one: a load can fill
+    /// a font in while a frame laid out without it is painted.
+    pub(crate) fn first_available_font_as_of(self, font_fill: u64) -> libgfx_rust::font::FontHandle {
+        self.font()
+            .frozen_font_list
+            .list()
+            .expect("painting read a font group that never received a frozen font list")
+            .first_available_font_as_of(font_fill)
+            .clone()
+    }
+
     pub(crate) fn line_height(self) -> CssPixels {
         self.font().line_height_used()
     }
@@ -1575,14 +1645,6 @@ impl<'a> ComputedValuesView<'a> {
         self.font()
             .frozen_font_list
             .list()
-            .expect("layout read a font group that never received a frozen font list")
-    }
-
-    /// A counted reference to the frozen cascade, for a render row that outlives this payload.
-    pub(crate) fn frozen_font_list_ref(self) -> std::sync::Arc<libgfx_rust::font::FrozenFontList> {
-        self.font()
-            .frozen_font_list
-            .to_arc()
             .expect("layout read a font group that never received a frozen font list")
     }
 

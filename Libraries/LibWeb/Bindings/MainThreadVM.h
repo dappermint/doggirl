@@ -7,8 +7,8 @@
 
 #pragma once
 
+#include <LibURL/Origin.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -16,8 +16,6 @@
 #include <LibWebCommon/HTML/WorkerTypes.h>
 
 namespace Web::Bindings {
-
-class HostDefined;
 
 // Sets up the agent of the current thread, with its VM, heap and event loop. Any thread that has none can host one,
 // but a process has one window agent at most. What belongs to the process, such as the plugins, is not set up by this.
@@ -53,22 +51,20 @@ WEB_API void clear_javascript_jit_hints();
 // Has the JavaScript engine of every thread of the process look up the system time zone again, once it changed.
 WEB_API void clear_javascript_system_time_zone_cache();
 
-// Creates a new realm in the agent of the current thread, whose global object is the wrapper of `global` in the realm.
-// Given a browsing context, the global this binding is the browsing context's WindowProxy object for the wrapper world,
-// or for the main world without one, which is created in the new realm if the browsing context has none yet. Without
-// a browsing context, it is the global object.
+// Creates a new realm in the agent of the current thread, whose global object is the wrapper of `global` in the realm,
+// and is the global this binding too.
 // NB: Returns the realm execution context of the new realm, in a cell that the Rust bindings create and trace, in
-//     Libraries/LibWeb/Bindings/Rust/src/html/environments.rs. Only they read it. The caller keeps it alive: the
-//     environment settings object of the realm, or else the owner of a realm of a wrapper world.
-WEB_API GC::Ref<GC::Cell> create_a_new_javascript_realm(HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, GC::Ref<Wrappable> global, GC::Ptr<HTML::BrowsingContext> = nullptr, GC::Ptr<WrapperWorld> = nullptr);
+//     Libraries/LibWeb/Bindings/Rust/src/html/environments.rs. Only they read it. The environment settings
+//     object of the realm keeps it alive.
+WEB_API GC::Ref<GC::Cell> create_a_new_javascript_realm(HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, GC::Ref<Wrappable> global);
 
 // The object that the global object of the realm of a realm execution context from create_a_new_javascript_realm()
 // wraps.
 WEB_API Wrappable& global_of_realm_execution_context(GC::Cell& realm_execution_context);
 
-// Sets the [[HostDefined]] field of the realm of a realm execution context from create_a_new_javascript_realm(), and
-// lets the wrapper world of the realm remember its global object as the wrapper of its global.
-WEB_API void set_host_defined_of_new_realm(GC::Cell& realm_execution_context, HostDefined&);
+// Sets the [[HostDefined]] field of the realm of a realm execution context from create_a_new_javascript_realm() to its
+// settings object, and lets the main world of the agent remember its global object as the wrapper of its global.
+WEB_API void set_host_defined_of_new_realm(GC::Cell& realm_execution_context, HTML::EnvironmentSettingsObject&);
 
 // Pushes a realm execution context from create_a_new_javascript_realm() onto the execution context stack. The caller
 // keeps it alive until it pops it off again.
@@ -78,11 +74,12 @@ WEB_API void push_realm_execution_context(GC::Cell& realm_execution_context);
 // The first call for the window and the world creates the realm, whose principal realm is the principal realm of the
 // window, and sets up the web interfaces of the window in it, which runs no script. The principal realm of the window
 // keeps the realm alive. See Bindings/Rust/src/bindings/world_realms.rs.
-WEB_API GC::Ref<GC::Cell> realm_execution_context_of_wrapper_world_for_window(HTML::Window&, WrapperWorld&);
+WEB_API GC::Ref<GC::Cell> realm_execution_context_of_wrapper_world_for_window(HTML::Window&, GC::ForeignCell& wrapper_world);
 
 // For tests and tools that do not need a full Document: sets up the window agent if there is none yet, creates a new
 // window, whose principal realm is backed by a Page and a window environment settings object, pushes the realm
-// execution context of the realm, which stays on the execution context stack, and returns the window.
-WEB_API HTML::Window& create_a_window_for_testing();
+// execution context of the realm, which stays on the execution context stack, and returns the window. The top-level
+// creation URL of the window is about:blank, so the top-level origin decides whether its realm is a secure context.
+WEB_API HTML::Window& create_a_window_for_testing(URL::Origin top_level_origin = URL::Origin::create_opaque());
 
 }

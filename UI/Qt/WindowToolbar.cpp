@@ -10,6 +10,7 @@
 #include <AK/AnyOf.h>
 #include <AK/GenericShorthands.h>
 #include <AK/kmalloc.h>
+#include <LibURL/InternalURLs.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/WebCompatReport.h>
@@ -729,15 +730,23 @@ static constexpr int TOOLBAR_LOCATION_EDIT_MARGIN = 6;
 // The address field's focus ring reaches 3 px past its edge. With the toolbar's spacing, this room also puts the
 // downloads button 6 px after the field.
 static constexpr int TOOLBAR_LOCATION_FOCUS_RING_ROOM = 4;
+static constexpr int TOOLBAR_UPDATE_BUTTON_MARGIN = TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
 static constexpr int UPDATE_POPOVER_WIDTH = 400;
 // The logomark is shorter than its tile, which only shows under the pointer.
 static constexpr int UPDATE_POPOVER_LADYBIRD_TILE_OVERLAP = 4;
+
+// A private window shows its own icon. Other windows show the tile that suits the theme.
+static QIcon update_popover_icon(WebView::IsPrivate is_private)
+{
+    if (is_private == WebView::IsPrivate::Yes)
+        return QIcon(":/Icons/ladybird-private.png");
+    return QIcon(Theme::is_dark() ? ":/Icons/ladybird-dark.png" : ":/Icons/ladybird.png");
+}
 // In the open sidebar, the navigation buttons have a row of their own, above the address field, and the toolbar's other
 // buttons sit in a footer at its bottom.
 static constexpr QSize SIDEBAR_NAVIGATION_BUTTON_SIZE { 26, 28 };
 // Back, forward and reload, and the home button when it is shown.
 static constexpr int NAVIGATION_BUTTON_COUNT = 3;
-static constexpr int SIDEBAR_FIELD_TOP_MARGIN = 4;
 static constexpr int SIDEBAR_FIELD_BOTTOM_MARGIN = 8;
 static constexpr int SIDEBAR_FOOTER_HEIGHT = 40;
 // NB: The container draws the line under the toolbar along its bottom edge, below the toolbar's full height.
@@ -793,14 +802,6 @@ public:
         update();
     }
 
-    void set_in_sidebar(bool in_sidebar)
-    {
-        if (m_in_sidebar == in_sidebar)
-            return;
-        m_in_sidebar = in_sidebar;
-        update();
-    }
-
     void set_suggestions_area(QWidget& suggestions_area) { m_suggestions_area = &suggestions_area; }
 
     void round_corners()
@@ -829,10 +830,9 @@ private:
     virtual void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
-        // At rest, the panel is the toolbar or the sidebar under the field.
         auto const& chrome = Theme::chrome(*this);
         if (!m_expanded) {
-            painter.fillRect(rect(), m_in_sidebar ? chrome.sidebar : chrome.toolbar);
+            painter.fillRect(rect(), chrome.toolbar);
             return;
         }
 #if defined(AK_OS_MACOS)
@@ -851,7 +851,6 @@ private:
     }
 
     bool m_expanded { false };
-    bool m_in_sidebar { false };
     QPointer<QWidget> m_shadow;
     QPointer<QWidget> m_suggestions_area;
 #if defined(USE_DIRECTX)
@@ -859,17 +858,21 @@ private:
 #endif
 };
 
-// NB: Window controls run to the window's edge. Without them, the address field ends the toolbar, and the room for its
-//     focus ring takes the place of some of the toolbar's margin.
-static int toolbar_left_margin(bool has_custom_window_controls)
+// Window controls run to the edge. Toolbar buttons have the same inset on either side.
+static constexpr int toolbar_edge_margin(bool has_custom_window_controls)
 {
     return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN;
 }
 
-static constexpr int toolbar_right_margin(bool has_custom_window_controls)
+// Without window controls before it, the Ladybird button in the sidebar slot starts the toolbar. The button's room for
+// its focus ring then takes part of the margin, as it does in the open sidebar, so that the button keeps its place.
+static constexpr int toolbar_leading_margin(bool window_controls_lead, bool sidebar_slot_is_shown)
 {
-    return has_custom_window_controls ? 0 : TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
+    if (window_controls_lead)
+        return toolbar_edge_margin(!use_native_macos_window_controls());
+    return sidebar_slot_is_shown ? TOOLBAR_HORIZONTAL_MARGIN - LADYBIRD_BUTTON_FOCUS_RING_ROOM : TOOLBAR_HORIZONTAL_MARGIN;
 }
+
 static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
 static constexpr size_t DOWNLOADS_POPOVER_FULLY_VISIBLE_ROWS = 3;
 static constexpr int DOWNLOAD_LINK_CLICK_GRACE_PERIOD_MS = 1000;
@@ -1342,10 +1345,10 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
     m_extensions_menu = new QMenu(m_extensions_button);
     QObject::connect(m_extensions_button, &QToolButton::clicked, this, [this] {
         // NB: The button is checked only while it is what the open popup hangs from, and a click then closes that.
-        auto anchors_open_popup = m_extension_popover && m_extension_popover->isVisible() && &extension_popup_anchor() == m_extensions_button;
+        auto anchors_open_popup = m_extension_popover && m_extension_popover->is_open() && &extension_popup_anchor() == m_extensions_button;
         m_extensions_button->setChecked(anchors_open_popup);
         if (anchors_open_popup) {
-            m_extension_popover->close();
+            m_extension_popover->dismiss();
             return;
         }
         show_extensions_menu();
@@ -1368,7 +1371,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
         m_update_button->setChecked(m_update_popover && m_update_popover->isVisible());
         Application::the().show_update_popover(browser_window());
     });
-    set_update_button_label(Application::the().update_button_label());
+    set_update_button(Application::the().update_button_label(), Application::the().is_update_button_enabled());
 
     // NB: The application's home and reload actions own the shortcuts, so the window and its View menu share one action for each.
     //     The window also stays shown while a page is full screen, which the toolbar doesn't.
@@ -1392,7 +1395,7 @@ WindowToolbar::WindowToolbar(WebView::IsPrivate is_private, QWidget* parent)
         auto const native_controls_width = NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + NATIVE_MACOS_WINDOW_CONTROLS_GAP;
         m_window_controls = create_window_controls_spacer(*m_toolbar, "LadybirdToolbarWindowControls", { native_controls_width, 38 });
     } else {
-        auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, { 38, 38 });
+        auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, window_control_button_size());
         m_window_controls = window_control_buttons.container;
         m_minimize_window_button = window_control_buttons.minimize;
         m_maximize_window_button = window_control_buttons.maximize;
@@ -1551,7 +1554,7 @@ void WindowToolbar::restore_trailing_sidebar_slot()
 int WindowToolbar::trailing_sidebar_slot_right_inset(bool window_controls_visible) const
 {
     auto has_trailing_controls = !use_native_macos_window_controls() && !m_window_controls_on_left && window_controls_visible;
-    auto inset = toolbar_right_margin(has_trailing_controls);
+    auto inset = toolbar_edge_margin(has_trailing_controls);
     if (has_trailing_controls)
         inset += m_window_controls->sizeHint().width() + m_window_controls_separator->width() + (2 * TOOLBAR_SPACING);
     return inset;
@@ -1563,7 +1566,7 @@ void WindowToolbar::lay_out_as_row()
 
     auto* toolbar_layout = new QHBoxLayout(m_toolbar);
     toolbar_layout->setSpacing(TOOLBAR_SPACING);
-    toolbar_layout->setContentsMargins(TOOLBAR_HORIZONTAL_MARGIN, 0, toolbar_right_margin(false), 0);
+    toolbar_layout->setContentsMargins(TOOLBAR_HORIZONTAL_MARGIN, 0, TOOLBAR_HORIZONTAL_MARGIN, 0);
 
     if (m_window_controls_on_left) {
         toolbar_layout->addWidget(m_window_controls, 0, Qt::AlignVCenter);
@@ -1603,7 +1606,7 @@ void WindowToolbar::lay_out_in_sidebar()
     auto* field_row = new QHBoxLayout;
     // NB: The field's container leaves room for its focus ring all around, which the row's margins make up for.
     auto ring_room = TOOLBAR_LOCATION_FOCUS_RING_ROOM;
-    field_row->setContentsMargins(m_sidebar_inset - ring_room, SIDEBAR_FIELD_TOP_MARGIN - ring_room, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
+    field_row->setContentsMargins(m_sidebar_inset - ring_room, 0, m_sidebar_inset - ring_room, SIDEBAR_FIELD_BOTTOM_MARGIN - ring_room);
     field_row->addWidget(&field_slot(), 1);
     toolbar_layout->addLayout(field_row);
     host_field_in_panel();
@@ -1721,12 +1724,12 @@ void WindowToolbar::update_field_panel()
             qApp->removeEventFilter(this);
     }
 
-    m_field_panel->set_in_sidebar(m_arrangement == ToolbarArrangement::Sidebar);
-
     // NB: The slot keeps the field's place in the toolbar.
     auto margins_at_rest = field_margins_at_rest();
     auto field_height = m_location_edit_container->sizeHint().height() - m_location_edit_layout->contentsMargins().top() - m_location_edit_layout->contentsMargins().bottom();
-    m_field_slot->setFixedHeight(field_height + margins_at_rest.top() + margins_at_rest.bottom());
+    // In the sidebar the focus ring extends into the space below the navigation buttons.
+    auto overlap = m_arrangement == ToolbarArrangement::Sidebar ? field_overlap_in_sidebar() : 0;
+    m_field_slot->setFixedHeight(field_height + margins_at_rest.top() + margins_at_rest.bottom() - overlap);
     if (!m_field_slot->isVisible()) {
         m_field_panel->hide();
         return;
@@ -1734,7 +1737,9 @@ void WindowToolbar::update_field_panel()
 
     auto& window = *m_field_panel->parentWidget();
     auto position = m_field_slot->mapTo(&window, QPoint());
+    position.ry() -= overlap;
     QSize size = m_field_slot->size();
+    size.rheight() += overlap;
     // NB: While the sidebar opens or closes, the slot reaches past its edge. The panel ends there, as the sidebar does
     //     not clip a native view that lies over it.
     QRect visible_rect(QPoint(), size);
@@ -1746,7 +1751,7 @@ void WindowToolbar::update_field_panel()
         size.setHeight(max(0, clipped.bottom() + 1 - position.y()));
     }
     if (expanded) {
-        auto field_rect = QRect(position, m_field_slot->size()).marginsRemoved(margins_at_rest);
+        auto field_rect = QRect(position, m_field_slot->size() + QSize(0, overlap)).marginsRemoved(margins_at_rest);
         position = field_rect.topLeft();
         auto wanted_width = m_arrangement == ToolbarArrangement::Sidebar ? FIELD_PANEL_WIDTH : FIELD_PANEL_MINIMUM_WIDTH;
         auto width = max(field_rect.width(), min(wanted_width, window.width() - position.x() - FIELD_PANEL_WINDOW_MARGIN));
@@ -1759,6 +1764,15 @@ void WindowToolbar::update_field_panel()
 
 bool WindowToolbar::eventFilter(QObject* watched, QEvent* event)
 {
+    if (watched == m_toolbar && event->type() == QEvent::LayoutRequest && m_arrangement == ToolbarArrangement::Row) {
+        auto margins = m_toolbar->layout()->contentsMargins();
+        auto right = toolbar_right_margin();
+        if (margins.right() != right) {
+            margins.setRight(right);
+            m_toolbar->layout()->setContentsMargins(margins);
+        }
+    }
+
     if (watched == m_update_button) {
         if (first_is_one_of(event->type(), QEvent::Move, QEvent::Resize, QEvent::Show))
             update_update_button_corner();
@@ -1847,7 +1861,7 @@ int WindowToolbar::height_in_sidebar() const
 {
     auto field_margins = m_location_edit_layout->contentsMargins();
     auto field_height = m_location_edit_container->sizeHint().height() - field_margins.top() - field_margins.bottom();
-    return SIDEBAR_FIELD_TOP_MARGIN + field_height + SIDEBAR_FIELD_BOTTOM_MARGIN;
+    return field_height + SIDEBAR_FIELD_BOTTOM_MARGIN;
 }
 
 void WindowToolbar::set_contents_opacity(qreal opacity)
@@ -1896,6 +1910,18 @@ int WindowToolbar::toolbar_height(bool)
     return browser_chrome_layout_policy().toolbar_height;
 }
 
+// The window controls fill the toolbar's height, so that they reach the top of the window as well as its side.
+QSize WindowToolbar::window_control_button_size()
+{
+    return { browser_chrome_layout_policy().toolbar_height, browser_chrome_layout_policy().toolbar_height };
+}
+
+// In the sidebar, the room for the address field's focus ring reaches this far into the row above the field.
+int WindowToolbar::field_overlap_in_sidebar()
+{
+    return TOOLBAR_LOCATION_FOCUS_RING_ROOM;
+}
+
 BrowserWindow& WindowToolbar::browser_window() const
 {
     return as<BrowserWindow>(*window());
@@ -1907,7 +1933,7 @@ void WindowToolbar::bind(Tab* tab)
         QObject::disconnect(m_tab, nullptr, this, nullptr);
     // The popup of an extension is part of the tab that it opened for, so it closes as another tab is shown.
     if (m_extension_popover && m_tab != tab)
-        m_extension_popover->close();
+        m_extension_popover->dismiss();
     m_tab = tab;
 
     // A tab that hasn't loaded has no page yet, so it is shown once it has one.
@@ -2028,6 +2054,31 @@ QToolButton* WindowToolbar::create_navigation_history_toolbar_button(QWidget& pa
     return button;
 }
 
+int WindowToolbar::toolbar_left_margin() const
+{
+    return toolbar_leading_margin(m_window_controls_visible && m_window_controls_on_left, !m_sidebar_slot->isHidden()) + m_leading_room;
+}
+
+int WindowToolbar::toolbar_right_margin() const
+{
+    if (!use_native_macos_window_controls() && m_window_controls_visible && !m_window_controls_on_left)
+        return 0;
+
+    // Only count the field's focus ring towards the outer margin when the field ends the row.
+    auto* layout = m_toolbar->layout();
+    for (int i = layout->count() - 1; i >= 0; --i) {
+        auto* item = layout->itemAt(i);
+        if (item->isEmpty())
+            continue;
+        if (item->widget() == m_update_button)
+            return TOOLBAR_UPDATE_BUTTON_MARGIN;
+        if (item->widget() == m_field_slot)
+            return TOOLBAR_HORIZONTAL_MARGIN - TOOLBAR_LOCATION_FOCUS_RING_ROOM;
+        break;
+    }
+    return TOOLBAR_HORIZONTAL_MARGIN;
+}
+
 void WindowToolbar::set_window_controls_visible(bool visible)
 {
     m_window_controls_visible = visible;
@@ -2041,7 +2092,7 @@ void WindowToolbar::set_window_controls_visible(bool visible)
     m_window_controls_separator->setVisible(has_custom_window_controls);
     m_window_controls->setVisible(has_native_window_controls || has_custom_window_controls);
     m_toolbar->setFixedHeight(toolbar_height(visible));
-    m_toolbar->layout()->setContentsMargins(toolbar_left_margin(has_custom_window_controls && m_window_controls_on_left), 0, toolbar_right_margin(has_custom_window_controls && !m_window_controls_on_left), 0);
+    m_toolbar->layout()->setContentsMargins(toolbar_left_margin(), 0, toolbar_right_margin(), 0);
     m_toolbar->layout()->invalidate();
 }
 
@@ -2052,15 +2103,14 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 {
     auto toolbar_spacing = m_toolbar->layout()->spacing();
     auto controls_lead = window_controls_visible && m_window_controls_on_left;
-    auto lead = toolbar_left_margin(!use_native_macos_window_controls() && controls_lead);
+    auto lead = toolbar_leading_margin(controls_lead, true);
     if (controls_lead) {
         lead += m_window_controls->sizeHint().expandedTo(m_window_controls->minimumSize()).width() + toolbar_spacing;
         if constexpr (!use_native_macos_window_controls())
             lead += m_window_controls_separator->width() + toolbar_spacing;
     }
-    // Custom window controls take the place of the leading margin, so the lead counts from the margin the toolbar has
-    // now.
-    lead -= toolbar_left_margin(!use_native_macos_window_controls() && m_window_controls_visible && m_window_controls_on_left);
+    // The leading margin depends on what starts the toolbar, so the lead counts from the margin the toolbar has now.
+    lead -= toolbar_left_margin() - m_leading_room;
 
     auto slot_width = m_sidebar_slot->layout()->sizeHint().width();
     auto slot_spacing = m_sidebar_slot->layout()->spacing();
@@ -2074,14 +2124,18 @@ int WindowToolbar::lead_beside_collapsed_sidebar(QWidget const& ladybird_buttons
 // While the sidebar opens or closes, the toolbar's contents keep clear of where the collapsed sidebar's buttons sit.
 void WindowToolbar::set_leading_room(int room)
 {
+    m_leading_room = room;
+    update_left_margin();
+}
+
+void WindowToolbar::update_left_margin()
+{
     if (m_arrangement == ToolbarArrangement::Sidebar)
         return;
-    auto has_custom_window_controls = !use_native_macos_window_controls() && m_window_controls_visible;
-    auto left_margin = toolbar_left_margin(has_custom_window_controls && m_window_controls_on_left) + room;
     auto margins = m_toolbar->layout()->contentsMargins();
-    if (margins.left() == left_margin)
+    if (margins.left() == toolbar_left_margin())
         return;
-    margins.setLeft(left_margin);
+    margins.setLeft(toolbar_left_margin());
     m_toolbar->layout()->setContentsMargins(margins);
     // NB: The toolbar moves along with the sidebar's edge at once, so its contents must too, or they lag a frame behind.
     m_toolbar->layout()->activate();
@@ -2089,6 +2143,8 @@ void WindowToolbar::set_leading_room(int room)
 
 void WindowToolbar::activate_layout()
 {
+    // The margin depends on whether the sidebar slot is shown.
+    update_left_margin();
     m_toolbar->layout()->activate();
 }
 
@@ -2204,8 +2260,10 @@ void WindowToolbar::update_chrome_style()
     if (m_extension_popover)
         m_extension_popover->update_chrome_style(palette());
     update_update_button_corner();
-    if (m_update_popover)
+    if (m_update_popover) {
+        m_update_popover->set_icon(update_popover_icon(m_is_private));
         m_update_popover->update_chrome_style(palette());
+    }
     m_is_updating_chrome_style = false;
 }
 
@@ -2278,6 +2336,12 @@ void WindowToolbar::update_feedback_button()
 
 // Each extension with a toolbar button that the user did not take off the toolbar has a button of its own. The
 // extensions button, which shows while any extension is loaded, has a menu of the others.
+// Whether the extension runs in a window, which it does in a private one only if the user allows it.
+static bool runs_in(WebView::IsPrivate is_private, Hub::ExtensionAction const& action)
+{
+    return is_private == WebView::IsPrivate::No || action.runs_in_private_windows;
+}
+
 void WindowToolbar::update_extensions_button()
 {
     auto const& actions = extension_actions();
@@ -2289,12 +2353,9 @@ void WindowToolbar::update_extensions_button()
             return action.extension_id == *m_extension_popover_extension_id && (!action.is_page_action || extension_action_state(action, tab_id).enabled);
         });
         if (!still_there)
-            m_extension_popover->close();
+            m_extension_popover->dismiss();
     }
 
-    // FIXME: Let the user allow an extension to run in private windows. Until then, none does, so the buttons of a
-    //        private window are disabled.
-    auto in_private_window = m_is_private == WebView::IsPrivate::Yes;
     auto activity = ChromeStyle::window_activity(*this);
     update_extensions_menu_rows(tab_id);
     Vector<Hub::ExtensionAction const*> pinned;
@@ -2306,7 +2367,7 @@ void WindowToolbar::update_extensions_button()
     }
     auto show_state = [&](QToolButton& button, Hub::ExtensionAction const& action) {
         auto const& state = extension_action_state(action, tab_id);
-        auto icon = icon_of_extension_action(state);
+        auto icon = icon_of_extension_action(state, Theme::chrome(*this).toolbar);
         if (icon.isNull())
             icon = create_chrome_icon(ChromeIcon::Extensions, Theme::chrome_palette(*this), activity, TOOLBAR_ICON_SIZE);
         // NB: A button that the extension disabled for the tab shows so, but stays enabled for its context menu.
@@ -2316,8 +2377,8 @@ void WindowToolbar::update_extensions_button()
         button.setToolTip(qstring_from_ak_string(state.title));
         button.setAccessibleName(qstring_from_ak_string(action.display_name));
         // NB: The button stays checked while the popup of its extension is open.
-        button.setChecked(m_extension_popover && m_extension_popover->isVisible() && m_extension_popover_extension_id == action.extension_id);
-        button.setEnabled(!in_private_window);
+        button.setChecked(m_extension_popover && m_extension_popover->is_open() && m_extension_popover_extension_id == action.extension_id);
+        button.setEnabled(runs_in(m_is_private, action));
     };
 
     // NB: The buttons that are there already show what changed, so that a button that the user presses is not replaced
@@ -2352,10 +2413,10 @@ void WindowToolbar::update_extensions_button()
         QObject::connect(button, &QToolButton::clicked, this, [this, button, extension_id = action.extension_id] {
             // NB: The Hub decides what the click does: it opens the popup that is in effect for the tab, or tells the
             //     extension of the click.
-            auto is_open = m_extension_popover && m_extension_popover->isVisible() && m_extension_popover_extension_id == extension_id;
+            auto is_open = m_extension_popover && m_extension_popover->is_open() && m_extension_popover_extension_id == extension_id;
             button->setChecked(is_open);
             if (is_open) {
-                m_extension_popover->close();
+                m_extension_popover->dismiss();
                 return;
             }
             click_extension_action(extension_id);
@@ -2370,15 +2431,10 @@ void WindowToolbar::update_extensions_button()
     m_extension_buttons_bar->setVisible(!m_extension_buttons.is_empty());
 }
 
-void WindowToolbar::click_extension_action(String const& extension_id)
+void WindowToolbar::click_extension_action(String const& extension_id, bool sidebar)
 {
     if (m_tab && m_tab->is_loaded())
-        HubConnection::the().async_extension_action_clicked(m_tab->view().view_id(), extension_id);
-}
-
-void WindowToolbar::open_extensions_page()
-{
-    browser_window().new_tab_from_url(URL::URL::about("extensions"sv), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        HubConnection::the().async_extension_action_clicked(m_tab->view().view_id(), extension_id, sidebar);
 }
 
 // NB: The menu belongs to the toolbar, as the buttons are made again whenever an extension changes, as when its icon is
@@ -2390,35 +2446,29 @@ void WindowToolbar::show_extension_button_menu(String const& extension_id)
     QObject::connect(menu->addAction("Remove from Toolbar"), &QAction::triggered, this, [extension_id] {
         HubConnection::the().async_set_extension_pinned(extension_id, false);
     });
-    QObject::connect(menu->addAction("Manage Extensions"), &QAction::triggered, this, [this] {
-        open_extensions_page();
-    });
-    // NB: As in other browsers, the browser has its own entry for the options page, so extensions do not add one. No
-    //     extension runs in private windows yet, so there is none there.
+    QObject::connect(menu->addAction("Manage Extensions"), &QAction::triggered, Application::the().open_extensions_action(), &QAction::trigger);
+    // NB: As in other browsers, the browser has its own entry for the options page, so extensions do not add one.
     auto has_options_page = any_of(extension_actions(), [&](auto const& action) {
-        return action.extension_id == extension_id && action.has_options_page;
+        return action.extension_id == extension_id && action.has_options_page && runs_in(m_is_private, action);
     });
-    if (has_options_page && m_is_private == WebView::IsPrivate::No && m_tab && m_tab->is_loaded()) {
+    if (has_options_page && m_tab && m_tab->is_loaded()) {
         QObject::connect(menu->addAction("Options"), &QAction::triggered, this, [this, extension_id] {
             if (m_tab && m_tab->is_loaded())
                 HubConnection::the().async_open_extension_options_page(m_tab->view().view_id(), extension_id);
         });
     }
-    // NB: The items that the extension made for the menu of its button come after those of the browser, in the menu
-    //     itself, as other browsers show them.
     if (m_tab && m_tab->is_loaded()) {
-        auto view_id = m_tab->view().view_id();
-        for (auto const& extension_menu : HubConnection::the().extension_button_menu_items(view_id, extension_id)) {
-            menu->addSeparator();
-            add_extension_menu_items(*menu, view_id, extension_menu.items);
-        }
+        auto& view = m_tab->view();
+        auto request_id = allocate_browser_menu_request_id();
+        auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ExtensionButtonMenuItems>(view.view_id(), request_id, extension_id);
+        add_extension_menus(*menu, view, ExtensionMenuLocation::Button, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
     }
     menu->popup(QCursor::pos());
 }
 
 static void show_extension_menu_row_state(QToolButton& open_button, Hub::ExtensionActionState const& state, bool can_open)
 {
-    open_button.setIcon(icon_of_extension_action(state));
+    open_button.setIcon(icon_of_extension_action(state, Theme::panel().surface));
     open_button.setToolTip(qstring_from_ak_string(state.title));
     open_button.setEnabled(can_open);
 }
@@ -2439,7 +2489,8 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
     open_button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     open_button->setObjectName("extensionMenuOpenButton");
     // NB: A button takes '&' as the start of a shortcut, so the name escapes it to show as written.
-    open_button->setText(escape_ampersands(qstring_from_ak_string(action.display_name)));
+    auto name = escape_ampersands(qstring_from_ak_string(action.display_name));
+    open_button->setText(action.is_sidebar ? QString("Toggle %1 Sidebar").arg(name) : name);
     show_extension_menu_row_state(*open_button, state, can_open);
     QObject::connect(open_button, &QToolButton::clicked, &menu, [&menu, on_open = move(on_open)] {
         menu.close();
@@ -2448,6 +2499,7 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
     layout->addWidget(open_button, 1);
 
     auto* pin_button = new QToolButton(row);
+    pin_button->setVisible(!action.is_sidebar);
     pin_button->setAutoRaise(true);
     pin_button->setText("Pin");
     pin_button->setToolTip("Pin to Toolbar");
@@ -2460,6 +2512,7 @@ static QWidgetAction* extension_menu_row(QMenu& menu, Hub::ExtensionAction const
 
     row_action->setDefaultWidget(row);
     row_action->setProperty("extensionId", qstring_from_ak_string(action.extension_id));
+    row_action->setProperty("sidebar", action.is_sidebar);
     return row_action;
 }
 
@@ -2468,7 +2521,6 @@ void WindowToolbar::update_extensions_menu_rows(Optional<u64> tab_id)
 {
     if (!m_extensions_menu->isVisible())
         return;
-    auto in_private_window = m_is_private == WebView::IsPrivate::Yes;
     for (auto* menu_action : m_extensions_menu->actions()) {
         auto* row_action = qobject_cast<QWidgetAction*>(menu_action);
         if (!row_action)
@@ -2478,10 +2530,10 @@ void WindowToolbar::update_extensions_menu_rows(Optional<u64> tab_id)
         if (!open_button)
             continue;
         for (auto const& action : extension_actions()) {
-            if (qstring_from_ak_string(action.extension_id) != extension_id)
+            if (qstring_from_ak_string(action.extension_id) != extension_id || row_action->property("sidebar").toBool() != action.is_sidebar)
                 continue;
             auto const& state = extension_action_state(action, tab_id);
-            show_extension_menu_row_state(*open_button, state, state.enabled && !in_private_window);
+            show_extension_menu_row_state(*open_button, state, state.enabled && runs_in(m_is_private, action));
         }
     }
 }
@@ -2489,8 +2541,7 @@ void WindowToolbar::update_extensions_menu_rows(Optional<u64> tab_id)
 void WindowToolbar::show_extensions_menu()
 {
     m_extensions_menu->clear();
-    auto in_private_window = m_is_private == WebView::IsPrivate::Yes;
-    if (in_private_window) {
+    if (m_is_private == WebView::IsPrivate::Yes && !any_of(extension_actions(), [](auto const& action) { return action.runs_in_private_windows; })) {
         auto* note = m_extensions_menu->addAction("Extensions are off in private windows");
         note->setEnabled(false);
         m_extensions_menu->addSeparator();
@@ -2503,17 +2554,22 @@ void WindowToolbar::show_extensions_menu()
         auto const& state = extension_action_state(action, tab_id);
         if (action.is_page_action && !state.enabled)
             continue;
-        auto can_open = state.enabled && !in_private_window;
-        auto open = [this, extension_id = action.extension_id] { click_extension_action(extension_id); };
+        auto can_open = state.enabled && runs_in(m_is_private, action);
+        auto open = [this, extension_id = action.extension_id, sidebar = action.is_sidebar] { click_extension_action(extension_id, sidebar); };
         auto pin = [extension_id = action.extension_id] { HubConnection::the().async_set_extension_pinned(extension_id, true); };
         m_extensions_menu->addAction(extension_menu_row(*m_extensions_menu, action, state, can_open, AK::move(open), AK::move(pin)));
         has_rows = true;
     }
     if (has_rows)
         m_extensions_menu->addSeparator();
-    QObject::connect(m_extensions_menu->addAction("Manage Extensions"), &QAction::triggered, this, [this] {
-        open_extensions_page();
-    });
+    QObject::connect(m_extensions_menu->addAction("Manage Extensions"), &QAction::triggered, Application::the().open_extensions_action(), &QAction::trigger);
+
+    // Ladybird has no separate Tools menu. Show the extensions' tools alongside their toolbar actions.
+    if (tab_id.has_value()) {
+        auto request_id = allocate_browser_menu_request_id();
+        auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewToolsMenuItems>(*tab_id, request_id);
+        add_extension_menus(*m_extensions_menu, m_tab->view(), ExtensionMenuLocation::Tools, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
+    }
 
     auto below = m_arrangement == ToolbarArrangement::Row;
     auto position = m_extensions_button->mapToGlobal(below ? m_extensions_button->rect().bottomLeft() : m_extensions_button->rect().topLeft());
@@ -2535,11 +2591,14 @@ QToolButton& WindowToolbar::extension_popup_anchor() const
     return *m_extensions_button;
 }
 
-// NB: The popup opens only for the tab that the window shows, as the user opened it there.
-void WindowToolbar::show_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size)
+// The popup opens only for the tab that the window shows, as the user opened it there. Its button shows that it is open
+// from here on, and another click closes it, though its page may take a while to have something to show.
+void WindowToolbar::open_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size)
 {
-    if (m_extension_popover)
+    if (m_extension_popover && m_extension_popover->isVisible())
         m_extension_popover->close_immediately();
+    else if (m_extension_popover)
+        m_extension_popover->dismiss();
 
     auto* popover = new ExtensionPopover(this, owner_view, view_id, extension_name);
     m_extension_popover = popover;
@@ -2549,6 +2608,7 @@ void WindowToolbar::show_extension_popup(RemoteView const& owner_view, u64 view_
             return;
         extension_popup_anchor().setChecked(visible);
     };
+    popover->button = [this]() -> QWidget const& { return extension_popup_anchor(); };
     popover->on_size_change = [this, popover] {
         if (popover->isVisible())
             move_popover_to_button(*popover, extension_popup_anchor());
@@ -2563,11 +2623,24 @@ void WindowToolbar::show_extension_popup(RemoteView const& owner_view, u64 view_
         auto width = screen ? screen->availableGeometry().width() : NumericLimits<int>::max();
         return QSize { width, room_for_popover_at_button(*popover, anchor) };
     };
+    popover->on_ready_to_show = [this, popover] {
+        // A popover that the user dismissed stays around for a moment.
+        if (!popover->is_open())
+            return;
+        // The user may have gone to another window since the click, which the popover would take the keyboard from.
+        if (!window()->isActiveWindow()) {
+            popover->dismiss();
+            return;
+        }
+        // NB: A Wayland compositor may not move a popup that is open, so the popover has to be in place as it is shown.
+        move_popover_to_button(*popover, extension_popup_anchor());
+        popover->show();
+        move_popover_to_button(*popover, extension_popup_anchor());
+        popover->raise();
+    };
     popover->set_page_size(page_size);
     popover->update_chrome_style(palette());
-    popover->show();
-    move_popover_to_button(*popover, extension_popup_anchor());
-    popover->raise();
+    extension_popup_anchor().setChecked(true);
 }
 
 void WindowToolbar::fit_feedback_popover()
@@ -2592,7 +2665,7 @@ void WindowToolbar::show_feedback_popover()
             browser_window().new_tab_from_url(Application::the().new_bug_report_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
         m_feedback_popover->on_review_crash_reports = [this] {
-            browser_window().new_tab_from_url(URL::URL::about("crashes"sv), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+            browser_window().new_tab_from_url(URL::about_crashes(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
         };
     }
 
@@ -2686,7 +2759,7 @@ void WindowToolbar::position_downloads_popover()
 void WindowToolbar::update_update_button_corner()
 {
     static constexpr int gap_above_button = (browser_chrome_layout_policy().toolbar_height - ChromeStyle::UPDATE_BUTTON_HEIGHT) / 2;
-    static constexpr int trailing_room_in_corner = gap_above_button - toolbar_right_margin(false);
+    static constexpr int trailing_room_in_corner = gap_above_button - TOOLBAR_UPDATE_BUTTON_MARGIN;
     if (m_update_button->isHidden())
         return;
 
@@ -2708,7 +2781,7 @@ void WindowToolbar::update_update_button_corner()
         m_update_button->setStyleSheet(style_sheet);
 }
 
-void WindowToolbar::set_update_button_label(Optional<QString> const& label)
+void WindowToolbar::set_update_button(Optional<QString> const& label, bool is_enabled)
 {
     if (m_update_popover)
         m_update_popover->close();
@@ -2717,6 +2790,7 @@ void WindowToolbar::set_update_button_label(Optional<QString> const& label)
         return;
     }
     m_update_button->setText(*label);
+    m_update_button->setEnabled(is_enabled);
     m_update_button->show();
 }
 
@@ -2727,9 +2801,9 @@ void WindowToolbar::show_update_popover(QString const& title, QString const& tex
 
 // A check that finds nothing to install has no update button to point at. Its result hangs from the Ladybird button
 // instead, whose menu has Check for Updates, and reaches over the chrome below it, where a page cannot draw.
-void WindowToolbar::show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss)
+void WindowToolbar::show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept)
 {
-    open_update_popover(browser_window().ladybird_button(), title, text, {}, AK::move(dismiss), { "OK", {} });
+    open_update_popover(browser_window().ladybird_button(), title, text, {}, AK::move(dismiss), AK::move(accept));
 }
 
 void WindowToolbar::open_update_popover(QWidget& anchor, QString const& title, QString const& text, Optional<MessagePopover::Action> link, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept)
@@ -2737,7 +2811,7 @@ void WindowToolbar::open_update_popover(QWidget& anchor, QString const& title, Q
     // NB: A popover that is still fading out is still a popup, which the new one would open as a child of on Wayland.
     if (m_update_popover)
         m_update_popover->close_immediately();
-    m_update_popover = new MessagePopover(this, UPDATE_POPOVER_WIDTH, title, text, AK::move(dismiss), AK::move(accept), QIcon(":/Icons/ladybird.png"), AK::move(link));
+    m_update_popover = new MessagePopover(this, UPDATE_POPOVER_WIDTH, title, text, AK::move(dismiss), AK::move(accept), update_popover_icon(m_is_private), AK::move(link));
     m_update_popover->setAttribute(Qt::WA_DeleteOnClose);
     m_update_popover->set_shows_arrow(true);
     m_update_popover->set_passes_scrolling_through(true);

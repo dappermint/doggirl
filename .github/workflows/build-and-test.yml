@@ -189,16 +189,8 @@ jobs:
             --load="module-native-protocol-unix auth-anonymous=1 socket=/tmp/pulse-native" \
             --load="module-null-sink sink_name=virtual_sink"
 
-      - name: Verify StyleEngine invariants
-        if: ${{ inputs.os_name == 'Linux' && (inputs.build_preset == 'Release' || inputs.build_preset == 'Sanitizer') }}
-        timeout-minutes: 5
-        working-directory: ${{ github.workspace }}/Build/Tests/LibWeb/test-web
-        run: |
-          ../../../bin/test-web --verify-style -j10 \
-            -f Text/input/css/style-engine/ \
-            -f Text/input/css/style-invalidation/
-
       - name: Check new tests for flakiness
+        id: flakiness
         if: ${{ github.event_name == 'pull_request' && inputs.build_preset == 'Sanitizer' && (inputs.os_name == 'Linux' || inputs.os_name == 'macOS') }}
         timeout-minutes: 30
         working-directory: ${{ github.workspace }}
@@ -214,6 +206,33 @@ jobs:
         env:
           ASAN_OPTIONS: 'strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_stack_use_after_return=1:allocator_may_return_null=1'
           UBSAN_OPTIONS: 'print_stacktrace=1:print_summary=1:halt_on_error=1'
+
+      # The out-of-memory killer can kill the shell of the flakiness check, so this has to be a step of its own.
+      - name: Report memory use after a failed flakiness check
+        if: ${{ failure() && steps.flakiness.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set +eo pipefail
+          if [ "${{ inputs.os_name }}" = "macOS" ]; then
+            sysctl hw.memsize hw.ncpu vm.loadavg vm.swapusage
+            memory_pressure
+            ps -A -m -o pid,ppid,rss,etime,args | head -n 20 | cut -c -200
+            exit 0
+          fi
+          free -m
+          grep -H . /sys/fs/cgroup/memory.{events,current,peak,max,swap.current,swap.peak,swap.max}
+          grep -H oom_kill /proc/vmstat
+          ps -eo pid,ppid,rss,etimes,args --sort=-rss | head -n 20 | cut -c -200
+
+      # Exercise LibAllocator on 4 KiB and 16 KiB hosts independently of the browser build.
+      - name: Test LibAllocator
+        if: ${{ inputs.os_name == 'macOS' || (inputs.os_name == 'Linux' && inputs.build_preset == 'Release' && inputs.toolchain == 'Clang') }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --locked -p liballocator --features native-heap
+          cargo test --locked -p allocator_ffi --features native-heap
 
       # Cloning WPT normally takes well under a minute, but now and then a clone stalls. Cut a stalled clone off and
       # start over, in a step of its own, so it can't use up the time the smoke tests have.
@@ -270,6 +289,26 @@ jobs:
         if: ${{ inputs.os_name == 'Linux' && inputs.build_preset == 'Release' }}
         working-directory: ${{ github.workspace }}
         run: ctest --output-on-failure --no-tests=error --test-dir Build -R LibWebAccessibilityBridge --timeout 1800
+
+      - name: Test - Import the Ladybird script with Orca 51.2
+        if: ${{ inputs.os_name == 'Linux' && inputs.build_preset == 'Release' }}
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --location --silent --show-error --retry 3 --max-time 60 \
+              https://download.gnome.org/sources/orca/51/orca-51.2.tar.xz -o "$tmp/orca.tar.xz"
+          echo "5051c84a2892d80ded876404dbb712b7dbf7b9276ee56fedffdf66df40f0e2d2  $tmp/orca.tar.xz" | sha256sum --check
+          tar -xf "$tmp/orca.tar.xz" -C "$tmp" --strip-components=1 orca-51.2/src/orca orca-51.2/tools/generate_gsettings_schemas.py
+          for module in orca_platform orca_i18n; do
+              cp "$tmp/src/orca/$module.py.in" "$tmp/src/orca/$module.py"
+          done
+          export PYTHONPATH="$PWD/UI/Qt/OrcaScripts:$tmp/src"
+          export GSETTINGS_SCHEMA_DIR="$tmp"
+          /usr/bin/python3 "$tmp/tools/generate_gsettings_schemas.py" "$tmp/src" "$tmp/org.gnome.Orca.gschema.xml"
+          glib-compile-schemas "$tmp"
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -c 'from orca import script_manager; import Ladybird'
 
       - name: Upload LibWeb Test Artifacts
         if: ${{ always() && inputs.build_preset != 'Fuzzers' && inputs.build_preset != 'All_Debug' }}

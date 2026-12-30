@@ -6,21 +6,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{
     ArrayBufferOrder, ErrorType, Throw, Trace, TypedArrayKind, Value, Vm, is_typed_array_out_of_bounds,
     make_typed_array_with_buffer_witness_record, typed_array_byte_length,
 };
+use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use crate::bindings::conversions::{ArrayBufferView, BufferSource};
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::subtle_crypto::SubtleCrypto;
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::webidl::quota_exceeded_error;
 
 #[derive(Trace)]
 pub(crate) struct Crypto {
@@ -34,6 +32,12 @@ impl Wrappable for Crypto {}
     reason = "the generated bindings can propagate exceptions from every getter"
 )]
 impl Crypto {
+    pub(crate) fn create(vm: &Vm) -> Ref<Self> {
+        allocate(vm, |_| Crypto {
+            subtle: allocate(vm, |_| SubtleCrypto),
+        })
+    }
+
     pub(crate) fn subtle(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SubtleCrypto>> {
         Ok(self.subtle)
     }
@@ -48,7 +52,10 @@ impl Crypto {
 
         // 1. If array is not an Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, or BigUint64Array, then throw a TypeMismatchError and terminate the algorithm.
         let type_mismatch_error = || {
-            Exception::Dom("TypeMismatchError", Utf16String::from_ascii(b"array must be one of Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, or BigUint64Array"))
+            Exception::dom(
+                "TypeMismatchError",
+                "array must be one of Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, or BigUint64Array",
+            )
         };
         let ArrayBufferView::TypedArray(typed_array) = array else {
             return Err(type_mismatch_error());
@@ -86,15 +93,8 @@ impl Crypto {
         // 2. Let byteLength be the byte length of array.
         // 3. If byteLength is greater than 65536, throw a QuotaExceededError and terminate the algorithm.
         if typed_array_byte_length(&typed_array_record) > 65536 {
-            let fields = QuotaExceededErrorFields {
-                dom_exception: DOMExceptionFields {
-                    name: Utf16String::from_ascii(b"QuotaExceededError"),
-                    message: Utf16String::from_ascii(b"array's byteLength may not be greater than 65536"),
-                },
-                quota: None,
-                requested: None,
-            };
-            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), &fields))).into());
+            let message = Utf16String::from_ascii(b"array's byteLength may not be greater than 65536");
+            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), message))).into());
         }
 
         // 4. Let bytes be a byte sequence of length byteLength.
@@ -113,52 +113,4 @@ impl Crypto {
     pub(crate) fn random_uuid(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(generate_random_uuid())
     }
-}
-
-// https://w3c.github.io/webcrypto/#dfn-generate-a-random-uuid
-pub(crate) fn generate_random_uuid() -> Utf16String {
-    // 1. Let bytes be a byte sequence of length 16.
-    let mut bytes = [0u8; 16];
-
-    // 2. Fill bytes with cryptographically secure random bytes.
-    libcrypto_rust::fill_with_random(&mut bytes).expect("OpenSSL produces random bytes");
-
-    // 3. Set the 4 most significant bits of bytes[6], which represent the UUID version, to 0100.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-
-    // 4. Set the 2 most significant bits of bytes[8], which represent the UUID variant, to 10.
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-
-    // 5. Return the string concatenation of «
-    //    hexadecimal representation of bytes[0], hexadecimal representation of bytes[1], hexadecimal representation of
-    //    bytes[2], hexadecimal representation of bytes[3],
-    //    "-",
-    //    hexadecimal representation of bytes[4], hexadecimal representation of bytes[5],
-    //    "-",
-    //    hexadecimal representation of bytes[6], hexadecimal representation of bytes[7],
-    //    "-",
-    //    hexadecimal representation of bytes[8], hexadecimal representation of bytes[9],
-    //    "-",
-    //    hexadecimal representation of bytes[10], hexadecimal representation of bytes[11], hexadecimal representation
-    //    of bytes[12], hexadecimal representation of bytes[13], hexadecimal representation of bytes[14], hexadecimal
-    //    representation of bytes[15]
-    //    ».
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut uuid = Vec::with_capacity(36);
-    for (index, byte) in bytes.into_iter().enumerate() {
-        if matches!(index, 4 | 6 | 8 | 10) {
-            uuid.push(b'-');
-        }
-        uuid.push(HEX_DIGITS[usize::from(byte >> 4)]);
-        uuid.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
-    }
-    Utf16String::from_ascii(&uuid)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_crypto_create() -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    cell_into_abi(allocate(vm, |_| Crypto {
-        subtle: allocate(vm, |_| SubtleCrypto),
-    }))
 }

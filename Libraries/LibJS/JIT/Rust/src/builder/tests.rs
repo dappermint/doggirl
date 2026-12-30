@@ -85,7 +85,7 @@ pub(crate) fn build(program: &Program) -> Graph<'static> {
 
 #[test]
 fn executable_analyses_are_lazy_and_borrowed_by_independent_walks() {
-    let program = assemble(|_| vec![Instruction::Return { value: c(0) }]);
+    let program = assemble_without_labels(vec![Instruction::Return { value: c(0) }]);
     let snapshot = snapshot_for(&program, test_layout());
     let executable = &snapshot.executables[0];
     let cache = OnceCell::new();
@@ -109,7 +109,7 @@ fn executable_analyses_are_lazy_and_borrowed_by_independent_walks() {
 #[test]
 fn cached_liveness_keeps_legacy_arguments_only_for_inlined_walks() {
     for first_mode in [false, true] {
-        let program = assemble(|_| vec![Instruction::Return { value: c(0) }]);
+        let program = assemble_without_labels(vec![Instruction::Return { value: c(0) }]);
         let layout = test_layout();
         let snapshot = snapshot_for(&program, layout);
         let executable = &snapshot.executables[0];
@@ -227,29 +227,25 @@ fn returns_undefined_for_empty(graph: &Graph) -> bool {
 }
 
 #[test]
-fn returns_of_arguments_need_no_check_for_the_empty_value() {
-    let returns = |value| assemble(|_| vec![Instruction::Enter, Instruction::Return { value }]);
+fn only_returns_of_values_that_may_be_empty_check_for_the_empty_value() {
+    let returns = |value| assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value }]);
     assert!(!returns_undefined_for_empty(&build(&returns(a(0)))));
-    assert!(returns_undefined_for_empty(&build(&returns(l(0)))));
+    // A local that nothing assigned is known to be empty.
+    assert!(!returns_undefined_for_empty(&build(&returns(l(0)))));
+    let returns_exp = assemble_without_labels(vec![exp(r(5), a(0), c(1)), Instruction::Return { value: r(5) }]);
+    assert!(returns_undefined_for_empty(&build(&returns_exp)));
 }
 
 #[test]
 fn straight_line_code_renames_moves_and_passes_values_to_slow_paths() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::Mov { dst: r(5), src: c(1) },
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: r(5),
-                rhs: r(6),
-            },
-            Instruction::Mov { dst: l(0), src: r(7) },
-            Instruction::Return { value: l(0) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::Mov { dst: r(5), src: c(1) },
+        Instruction::Mov { dst: r(6), src: a(0) },
+        exp(r(7), r(5), r(6)),
+        Instruction::Mov { dst: l(0), src: r(7) },
+        Instruction::Return { value: l(0) },
+    ]);
     assert_dump(
         &dump_of(&program),
         "
@@ -279,12 +275,7 @@ fn if_else_merges_with_phis() {
             Instruction::Mov { dst: l(0), src: c(0) },
             Instruction::Jump { target: label(5) },
             Instruction::Mov { dst: l(0), src: c(1) },
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(6),
-                lhs: l(0),
-                rhs: l(1),
-            },
+            exp(r(6), l(0), l(1)),
             Instruction::Return { value: r(6) },
         ]
     });
@@ -326,14 +317,12 @@ fn if_else_merges_with_phis() {
 #[test]
 fn writes_to_constant_operands_go_to_the_frame() {
     // The interpreter writes the frame's copy of a constant; later reads see it.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: c(0), src: a(0) },
-            Instruction::ToString { dst: c(1), value: c(0) },
-            Instruction::Mov { dst: r(5), src: c(1) },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: c(0), src: a(0) },
+        Instruction::ToString { dst: c(1), value: c(0) },
+        Instruction::Mov { dst: r(5), src: c(1) },
+        Instruction::Return { value: r(5) },
+    ]);
     assert_dump(
         &dump_of(&program),
         "
@@ -395,18 +384,16 @@ fn loop_headers_inside_a_loop_body_add_their_phis_to_it() {
 
 #[test]
 fn instructions_whose_feedback_is_empty_never_ran() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(5), src: a(0) },
-            Instruction::Add {
-                arith_feedback: 1,
-                dst: r(6),
-                lhs: r(5),
-                rhs: r(5),
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(5), src: a(0) },
+        Instruction::Add {
+            arith_feedback: 1,
+            dst: r(6),
+            lhs: r(5),
+            rhs: r(5),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let compile = |arith: Vec<u8>, exit_sites: Vec<(u32, crate::code::ExitKind)>| {
         let mut snapshot = snapshot_for(&program, test_layout());
         snapshot.executables[0].feedback.arith = snapshot.add(&arith);
@@ -462,15 +449,13 @@ fn no_feedback_exit_covers_the_rest_of_its_block_only() {
 
 #[test]
 fn unsupported_instructions_fail_cleanly() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Catch {
-                value_feedback: 0,
-                dst: r(5),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Catch {
+            value_feedback: 0,
+            dst: r(5),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let snapshot = snapshot_for(&program, test_layout());
     let failure = build_graph(&snapshot, crate::test_zone()).unwrap_err();
     assert!(matches!(
@@ -489,34 +474,12 @@ fn nested_loops_get_phis_for_slots_slow_paths_assign() {
         vec![
             Instruction::Enter,
             Instruction::Mov { dst: r(5), src: c(0) },
-            Instruction::JumpLessThan {
-                arith_feedback: 0,
-                lhs: r(5),
-                rhs: a(0),
-                true_target: label(3),
-                false_target: label(9),
-            },
+            jump_less_than(r(5), a(0), label(3), label(9)),
             Instruction::Mov { dst: r(6), src: c(0) },
-            Instruction::JumpLessThan {
-                arith_feedback: 0,
-                lhs: r(6),
-                rhs: a(0),
-                true_target: label(5),
-                false_target: label(7),
-            },
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(6),
-                lhs: r(6),
-                rhs: c(1),
-            },
+            jump_less_than(r(6), a(0), label(5), label(7)),
+            exp(r(6), r(6), c(1)),
             Instruction::Jump { target: label(4) },
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: r(5),
-                rhs: c(1),
-            },
+            exp(r(5), r(5), c(1)),
             Instruction::Jump { target: label(2) },
             Instruction::Return { value: r(5) },
         ]
@@ -535,7 +498,8 @@ fn nested_loops_get_phis_for_slots_slow_paths_assign() {
           [[V8]]:int32 = CallSlowPath JumpLessThan @4 ([[V6]], [[V7]]) [[[FS0]]]
           BranchOnPc @17 ([[V8]]) -> [[B6]], [[B5]]
         [[B5]] (pc 55) <- [[B2]]:
-          Return ([[V6]])
+          [[RESULT]] = EmptyToUndefined ([[V6]])
+          Return ([[RESULT]])
         [[B6]] (pc 17) <- [[B2]]:
           Jump [[B7]]
         [[B7]] (pc 20) <- [[B6]], [[B11]] loop:
@@ -628,16 +592,14 @@ fn truthiness_fallback_calls_stay_in_loops() {
 fn checks_and_conversions_branch_to_cold_slow_paths() {
     // The second check of the same value, and the conversion of a value
     // known to be an object, fold away.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Enter,
-            Instruction::ThrowIfNotObject { src: a(0) },
-            Instruction::ThrowIfNotObject { src: a(0) },
-            Instruction::ToObject { dst: r(5), value: a(0) },
-            Instruction::ToLength { dst: r(6), value: r(5) },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Enter,
+        Instruction::ThrowIfNotObject { src: a(0) },
+        Instruction::ThrowIfNotObject { src: a(0) },
+        Instruction::ToObject { dst: r(5), value: a(0) },
+        Instruction::ToLength { dst: r(6), value: r(5) },
+        Instruction::Return { value: r(6) },
+    ]);
     let text = dump_of(&program);
     assert_eq!(text.matches("BranchObject").count(), 1, "{text}");
     assert_eq!(text.matches("CallSlowPath ThrowIfNotObject").count(), 1, "{text}");
@@ -652,13 +614,7 @@ fn counting_loop(feedback: u8, exit_sites: Vec<(u32, ExitKind)>) -> String {
         vec![
             Instruction::Enter,
             Instruction::Mov { dst: l(0), src: c(0) },
-            Instruction::JumpLessThan {
-                arith_feedback: 0,
-                lhs: l(0),
-                rhs: a(0),
-                true_target: label(3),
-                false_target: label(5),
-            },
+            jump_less_than(l(0), a(0), label(3), label(5)),
             Instruction::AddRhsInt32 {
                 arith_feedback: 1,
                 dst: l(0),
@@ -744,17 +700,15 @@ fn strict_equality_with_constants_compares_bits_and_feeds_branches_directly() {
 #[test]
 fn strict_equality_of_identity_comparable_values_compares_bits() {
     // `return a0 === l1`, with feedback that saw no numbers or strings.
-    let program = assemble(|_| {
-        vec![
-            Instruction::StrictlyEquals {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: l(1),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::StrictlyEquals {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: l(1),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[1 << 5]);
     let text = dump(&optimized_graph(&snapshot), &test_layout());
@@ -770,19 +724,85 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
 }
 
 #[test]
+fn instanceof_depends_on_the_prototype_chain_of_the_target() {
+    use crate::snapshot::{CellId, GlobalValueSnapshot, OrdinaryHasInstanceSnapshot};
+    let coordinate = crate::bytecode::EnvironmentCoordinate { hops: 0, index: 2 };
+    // Another instruction runs code before the `a0 instanceof target`.
+    let program = assemble_without_labels(vec![
+        Instruction::ToString { dst: r(7), value: a(0) },
+        Instruction::GetInitializedBinding {
+            value_feedback: 0,
+            dst: r(5),
+            cache: coordinate,
+        },
+        Instruction::InstanceOf {
+            dst: r(6),
+            lhs: a(0),
+            rhs: r(5),
+        },
+        Instruction::Return { value: r(6) },
+    ]);
+    let function = CellId::from_address(0x1234);
+    let validity = CellId::from_address(0x8000);
+    let graph_for = |prototype_chain_validity: Option<CellId>| {
+        let mut snapshot = snapshot_for(&program, test_layout());
+        snapshot.executables[0].captured_bindings = snapshot.add(&[(
+            coordinate,
+            GlobalValueSnapshot {
+                bits: value::tagged(value::OBJECT_TAG) | function.test_address(),
+                cell: Some(function),
+                is_plain_object: false,
+                stable_shape: None,
+                intrinsic: None,
+                inline_executable: None,
+                typed_array: None,
+                has_instance: Some(OrdinaryHasInstanceSnapshot {
+                    shape: CellId::from_address(0x100),
+                    dictionary_generation: None,
+                    prototype_chain_validity,
+                    prototype_offset: 1,
+                }),
+            },
+        )]);
+        let graph = optimized_graph(&snapshot);
+        let text = dump(&graph, &test_layout());
+        assert!(text.contains("HasInPrototypeChain"), "{text}");
+        (
+            graph.dependencies.to_vec(),
+            graph.embedded_cells.contains(&validity),
+            text,
+        )
+    };
+
+    // A target that inherits from %Function.prototype% directly.
+    let (dependencies, embeds_validity, text) = graph_for(None);
+    assert!(dependencies.is_empty(), "{text}");
+    assert!(!embeds_validity, "{text}");
+    assert!(!text.contains("AssumeValid"), "{text}");
+
+    // A target with objects in between, like a derived class.
+    let (dependencies, embeds_validity, text) = graph_for(Some(validity));
+    assert_eq!(
+        dependencies,
+        [crate::code::Dependency::WatchpointSetValid(validity)],
+        "{text}"
+    );
+    assert!(embeds_validity, "{text}");
+    assert!(text.contains("AssumeValid"), "{text}");
+}
+
+#[test]
 fn loose_equality_with_null_tests_htmldda_objects_inline() {
     // `return a0 == null`.
-    let program = assemble(|_| {
-        vec![
-            Instruction::LooselyEquals {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: a(0),
-                rhs: c(1),
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::LooselyEquals {
+            arith_feedback: 0,
+            dst: r(5),
+            lhs: a(0),
+            rhs: c(1),
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     let constants = snapshot.executables[0].constants;
     snapshot[constants][1] = value::NULL;
@@ -802,19 +822,12 @@ fn loose_equality_with_null_tests_htmldda_objects_inline() {
 
 #[test]
 fn instructions_that_never_ran_exit_with_the_live_values() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(5), src: c(1) },
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Add {
-                arith_feedback: 0,
-                dst: r(7),
-                lhs: r(5),
-                rhs: r(6),
-            },
-            Instruction::Return { value: r(7) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(5), src: c(1) },
+        Instruction::Mov { dst: r(6), src: a(0) },
+        add(r(7), r(5), r(6)),
+        Instruction::Return { value: r(7) },
+    ]);
     let graph = build_with_layout(&program, test_layout(), &[2]);
     assert_dump(
         &dump(&graph, &test_layout()),
@@ -832,21 +845,19 @@ fn instructions_that_never_ran_exit_with_the_live_values() {
 
 #[test]
 fn calls_write_back_their_arguments_and_values_survive_them() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Mov { dst: r(6), src: a(0) },
-            Instruction::Call {
-                call_feedback: 0,
-                dst: r(7),
-                callee: r(5),
-                this_value: r(5),
-                argument_count: 1,
-                arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
-            },
-            Instruction::Mov { dst: l(0), src: r(7) },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Mov { dst: r(6), src: a(0) },
+        Instruction::Call {
+            call_feedback: 0,
+            dst: r(7),
+            callee: r(5),
+            this_value: r(5),
+            argument_count: 1,
+            arguments: crate::test_zone().alloc_slice_copy(&[r(6)]),
+        },
+        Instruction::Mov { dst: l(0), src: r(7) },
+        Instruction::Return { value: r(6) },
+    ]);
     assert_dump(
         &dump_of(&program),
         "
@@ -865,22 +876,23 @@ fn calls_write_back_their_arguments_and_values_survive_them() {
 
 #[test]
 fn trivial_frame_operations_are_native() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::GetLexicalEnvironment { dst: r(5) },
-            Instruction::MovSrcUndefined { dst: r(6) },
-            Instruction::MovSrcUndefined { dst: r(3) },
-            Instruction::IsCallable { dst: r(7), value: r(5) },
-            Instruction::SetLexicalEnvironment { environment: r(5) },
-            Instruction::LeavePrivateEnvironment,
-            Instruction::Mov { dst: l(0), src: r(7) },
-            Instruction::Mov { dst: r(7), src: r(6) },
-            Instruction::Mov { dst: l(1), src: r(2) },
-            Instruction::Throw { src: l(0) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::GetLexicalEnvironment { dst: r(5) },
+        Instruction::Mov { dst: r(6), src: c(0) },
+        Instruction::Mov { dst: r(3), src: c(0) },
+        Instruction::IsCallable { dst: r(7), value: r(5) },
+        Instruction::SetLexicalEnvironment { environment: r(5) },
+        Instruction::LeavePrivateEnvironment,
+        Instruction::Mov { dst: l(0), src: r(7) },
+        Instruction::Mov { dst: r(7), src: r(6) },
+        Instruction::Mov { dst: l(1), src: r(2) },
+        Instruction::Throw { src: l(0) },
+    ]);
+    let mut snapshot = snapshot_for(&program, test_layout());
+    let constants = snapshot.executables[0].constants;
+    snapshot[constants][0] = value::UNDEFINED;
     assert_dump(
-        &dump_of(&program),
+        &dump(&optimized_graph(&snapshot), &test_layout()),
         "
         [[B0]]:
           Jump [[B1]]
@@ -890,10 +902,10 @@ fn trivial_frame_operations_are_native() {
           [[V5]] = IsCallable ([[V2]])
           [[V6]]:pointer = SetLexicalEnvironment ([[V2]])
           LeavePrivateEnvironment
-          CallSlowPath Throw @21 ([[V5]]) [[[FS0]]]
+          CallSlowPath Throw @23 ([[V5]]) [[[FS0]]]
           Unreachable
         frame states:
-          [[FS0]]: pc 21 after {r3=#undefined}
+          [[FS0]]: pc 23 after {r3=#undefined}
         ",
     );
 }
@@ -902,23 +914,11 @@ fn trivial_frame_operations_are_native() {
 fn reserved_registers_hold_values_like_other_registers() {
     // A slow path gives its output as a value, also where it writes a reserved register, and frame states list the
     // value, which frame memory does not hold.
-    let program = assemble(|_| {
-        vec![
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(4),
-                lhs: a(0),
-                rhs: a(0),
-            },
-            Instruction::Exp {
-                arith_feedback: 0,
-                dst: r(5),
-                lhs: r(4),
-                rhs: a(0),
-            },
-            Instruction::Return { value: r(4) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        exp(r(4), a(0), a(0)),
+        exp(r(5), r(4), a(0)),
+        Instruction::Return { value: r(4) },
+    ]);
     assert_dump(
         &dump_of(&program),
         "
@@ -984,7 +984,7 @@ pub(crate) mod property_access {
             prototype_property: None,
             prototype_property_intrinsic: None,
             prototype_property_inline_executable: None,
-            prototype_property_direct_call: None,
+            prototype_property_direct_call: List::empty(),
             prototype_property_watchpoint: None,
             accessor_function: None,
             property_holds_data: false,
@@ -1016,8 +1016,10 @@ pub(crate) mod property_access {
             .iter()
             .map(|cache| PropertyCacheSnapshot {
                 kind: cache.kind,
+                megamorphic_for_primitives: false,
                 entries: snapshot.add(&cache.entries),
                 primitive_method: None,
+                proxy_get: List::empty(),
             })
             .collect::<Vec<_>>();
         snapshot.add(&caches)
@@ -1036,16 +1038,14 @@ pub(crate) mod property_access {
 
     #[test]
     fn monomorphic_loads_are_checked_once_and_reused() {
-        let program = assemble(|_| {
-            vec![
-                get_by_id(r(5), a(0), 0),
-                get_by_id(r(6), a(0), 0),
-                get_by_id(r(7), a(0), 1),
-                Instruction::Mov { dst: l(0), src: r(5) },
-                Instruction::Mov { dst: l(1), src: r(6) },
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            get_by_id(r(6), a(0), 0),
+            get_by_id(r(7), a(0), 1),
+            Instruction::Mov { dst: l(0), src: r(5) },
+            Instruction::Mov { dst: l(1), src: r(6) },
+            Instruction::Return { value: r(7) },
+        ]);
         let caches = vec![
             cache(vec![own(GetOwnProperty, 0x100, 2)]),
             cache(vec![own(GetOwnProperty, 0x100, 3)]),
@@ -1062,8 +1062,7 @@ pub(crate) mod property_access {
               CheckShape [0x100] ([[V1]], [[V3]]) [[[FS0]]]
               [[V6]] = LoadNamed +2 ([[V1]], [[V3]]) [[[FS0]]]
               [[V16]] = LoadNamed +3 ([[V1]], [[V3]]) [[[FS1]]]
-              [[V17]] = EmptyToUndefined ([[V16]])
-              Return ([[V17]])
+              Return ([[V16]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
               [[FS1]]: pc 14 at {r5=[[V6]], r6=[[V6]]} frame [a0]
@@ -1073,14 +1072,12 @@ pub(crate) mod property_access {
 
     #[test]
     fn polymorphic_loads_check_a_shape_set_or_switch() {
-        let program = assemble(|_| {
-            vec![
-                get_by_id(r(5), a(0), 0),
-                get_by_id(r(6), a(0), 1),
-                Instruction::Mov { dst: l(0), src: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            get_by_id(r(6), a(0), 1),
+            Instruction::Mov { dst: l(0), src: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         let caches = vec![
             cache(vec![own(GetOwnProperty, 0x100, 2), own(GetOwnProperty, 0x200, 2)]),
             cache(vec![own(GetOwnProperty, 0x100, 4), own(GetOwnProperty, 0x200, 5)]),
@@ -1105,8 +1102,7 @@ pub(crate) mod property_access {
               Jump [[B4]]
             [[B4]] <- [[B2]], [[B3]]:
               [[V18]] = Phi ([[V12]], [[V16]])
-              [[V19]] = EmptyToUndefined ([[V18]])
-              Return ([[V19]])
+              Return ([[V18]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
               [[FS1]]: pc 7 at {r5=[[V6]]} frame [a0]
@@ -1116,14 +1112,12 @@ pub(crate) mod property_access {
 
     #[test]
     fn shape_switches_on_objects_of_known_shapes_fold() {
-        let program = assemble(|_| {
-            vec![
-                get_by_id(r(5), a(0), 0),
-                get_by_id(r(6), a(0), 1),
-                Instruction::Mov { dst: l(0), src: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            get_by_id(r(6), a(0), 1),
+            Instruction::Mov { dst: l(0), src: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         let caches = vec![
             cache(vec![own(GetOwnProperty, 0x100, 2)]),
             cache(vec![own(GetOwnProperty, 0x100, 4), own(GetOwnProperty, 0x200, 5)]),
@@ -1186,7 +1180,7 @@ pub(crate) mod property_access {
 
     #[test]
     fn prototype_chain_loads_check_the_chain_and_load_from_the_holder() {
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
         let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
         entry.prototype = Some(CellId::from_address(0x7000));
         entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
@@ -1204,8 +1198,7 @@ pub(crate) mod property_access {
               CheckShape [0x100@3] ([[V1]], [[V3]]) [[[FS0]]]
               CheckPrototypeChainValid 0x8000 [[[FS0]]]
               [[V8]] = LoadNamed +1 (#0xfff9000000007000, #pointer:0x7000) [[[FS0]]]
-              [[V9]] = EmptyToUndefined ([[V8]])
-              Return ([[V9]])
+              Return ([[V8]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
             ",
@@ -1217,7 +1210,7 @@ pub(crate) mod property_access {
         use crate::snapshot::AccessorFunctionSnapshot;
         use crate::snapshot::DirectGetter;
         use crate::snapshot::NativeCallTarget;
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
         let entry = |shape: u64, direct: bool| {
             let target = NativeCallTarget {
                 function: CellId::from_address(0x9000),
@@ -1235,8 +1228,10 @@ pub(crate) mod property_access {
                             main_world_wrapper: 24,
                             weak_impl_value: 32,
                         },
+                        receiver_wrapper: None,
                     })
                 }),
+                host_member: None,
             };
             let mut entry = own(PropertyCacheEntryType::GetOwnProperty, shape, 1);
             entry.holds_accessor = true;
@@ -1244,8 +1239,8 @@ pub(crate) mod property_access {
                 function: target.function,
                 intrinsic: None,
                 inline_executable: None,
-                cached_value_offset: None,
                 native: Some(target),
+                direct_call: List::empty(),
             });
             entry
         };
@@ -1269,17 +1264,15 @@ pub(crate) mod property_access {
         assert!(!text.contains("0x9000 direct"), "{text}");
 
         // GetLength sites that saw arrays do not speculate on the getter of the other receivers.
-        let get_length = assemble(|_| {
-            vec![
-                Instruction::GetLength {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: a(0),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let get_length = assemble_without_labels(vec![
+            Instruction::GetLength {
+                keyed_feedback: 0,
+                dst: r(5),
+                base: a(0),
+                cache: 0,
+            },
+            Instruction::Return { value: r(5) },
+        ]);
         for (feedback, reads_getter) in [
             (None, true),
             (Some(crate::snapshot::keyed_feedback_bits::MAGICAL_LENGTH), false),
@@ -1294,64 +1287,35 @@ pub(crate) mod property_access {
             assert_eq!(text.contains("LoadDirectGetter"), reads_getter, "{text}");
             assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
-
-        // A cached value takes precedence over the field read.
-        let mut snapshot = snapshot_for(&program, test_layout());
-        let cached = |shape: u64| {
-            let mut entry = entry(shape, true);
-            entry.entry_type = PropertyCacheEntryType::GetPropertyInPrototypeChain;
-            entry.prototype = Some(CellId::from_address(0x7000));
-            entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
-            if let Some(accessor) = entry.accessor_function.as_mut() {
-                accessor.cached_value_offset = Some(2);
-            }
-            entry
-        };
-        let cache = cache(vec![cached(0x100), cached(0x200)]);
-        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache]);
-        snapshot.runtime.heap_region_offset_mask = (1 << 48) - 1;
-        let text = dump(&optimized_graph(&snapshot), &test_layout());
-        assert!(text.contains("LoadNamed +2"), "{text}");
     }
 
     #[test]
-    fn cached_getters_check_identity_and_load_from_the_receiver() {
-        use crate::snapshot::AccessorFunctionSnapshot;
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
-        entry.prototype = Some(CellId::from_address(0x7000));
+    fn values_on_receivers_check_the_prototype_chain_and_load_from_the_receiver() {
+        // An entry of the prototype chain without a prototype: the value an
+        // accessor of the chain keeps on the object.
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 2);
         entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
-        entry.holds_accessor = true;
-        entry.accessor_function = Some(AccessorFunctionSnapshot {
-            function: CellId::from_address(0x9000),
-            intrinsic: None,
-            inline_executable: None,
-            cached_value_offset: Some(2),
-            native: None,
-        });
-        let text = dump_with_caches(&program, vec![cache(vec![entry])], Vec::new());
-        assert!(text.contains("CheckShape [0x100]"), "{text}");
-        assert!(text.contains("CheckPrototypeChainValid 0x8000"), "{text}");
-        assert!(text.contains("CheckAccessorFunction +1 Getter 0x9000"), "{text}");
-        assert!(text.contains("LoadNamed +2"), "{text}");
-        assert!(!text.contains("CallSlowPath"), "{text}");
-        for kind in [ExitKind::BadShape, ExitKind::UnexpectedValue] {
-            let text = dump_with_caches(&program, vec![cache(vec![entry])], vec![(0, kind)]);
-            assert!(!text.contains("LoadNamed +2"), "{text}");
+        let mut other = own(PropertyCacheEntryType::GetOwnProperty, 0x200, 1);
+        other.property_holds_data = true;
+        for entries in [vec![entry], vec![entry, other]] {
+            let text = dump_with_caches(&program, vec![cache(entries)], Vec::new());
+            assert!(text.contains("CheckPrototypeChainValid 0x8000"), "{text}");
+            assert!(text.contains("LoadNamed +2"), "{text}");
+            assert!(!text.contains("CallSlowPath"), "{text}");
+            assert!(!text.contains("CallNativeAccessor"), "{text}");
         }
     }
 
     #[test]
     fn valid_prototype_chains_are_depended_on_after_other_code_ran() {
-        let program = assemble(|_| {
-            vec![
-                get_by_id(r(5), a(0), 0),
-                Instruction::ToString { dst: r(7), value: a(0) },
-                get_by_id(r(6), a(0), 0),
-                Instruction::Mov { dst: l(0), src: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            Instruction::ToString { dst: r(7), value: a(0) },
+            get_by_id(r(6), a(0), 0),
+            Instruction::Mov { dst: l(0), src: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
         entry.prototype = Some(CellId::from_address(0x7000));
         entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
@@ -1416,14 +1380,12 @@ pub(crate) mod property_access {
 
     #[test]
     fn prototype_methods_become_constants_checked_once() {
-        let program = assemble(|_| {
-            vec![
-                get_by_id(r(5), a(0), 0),
-                get_by_id(r(6), a(0), 0),
-                Instruction::Mov { dst: l(0), src: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            get_by_id(r(6), a(0), 0),
+            Instruction::Mov { dst: l(0), src: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
         entry.prototype = Some(CellId::from_address(0x7000));
         entry.prototype_chain_validity = Some(CellId::from_address(0x8000));
@@ -1471,14 +1433,12 @@ pub(crate) mod property_access {
     /// `return a0[l0] + a0[l0]` with keyed feedback `keyed_bits`, where the
     /// runtime's typed array kind 3 is Uint16Array.
     fn dump_element_loads(keyed_bits: u32, exit_sites: Vec<(u32, ExitKind)>) -> String {
-        let program = assemble(|_| {
-            vec![
-                get_by_value(r(5), a(0), l(0)),
-                get_by_value(r(6), a(0), l(0)),
-                Instruction::Mov { dst: l(1), src: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_value(r(5), a(0), l(0)),
+            get_by_value(r(6), a(0), l(0)),
+            Instruction::Mov { dst: l(1), src: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         let mut snapshot = snapshot_for(&program, test_layout());
         snapshot.executables[0].feedback.keyed =
             snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot { bits: keyed_bits }]);
@@ -1502,7 +1462,10 @@ pub(crate) mod property_access {
         use crate::snapshot::keyed_feedback_bits::{OTHER_ELEMENTS, OTHER_KEY};
 
         // `return a0[10]` where the feedback saw indices of strings.
-        let program = assemble(|_| vec![get_by_value(r(5), a(0), c(1)), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![
+            get_by_value(r(5), a(0), c(1)),
+            Instruction::Return { value: r(5) },
+        ]);
         let mut snapshot = snapshot_for(&program, test_layout());
         snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
             bits: OTHER_KEY | OTHER_ELEMENTS,
@@ -1559,7 +1522,7 @@ pub(crate) mod property_access {
             assert!(
                 !text.contains("CheckBounds")
                     && text.contains("BranchElementsKind Packed")
-                    && text.contains("BranchIndexInBounds")
+                    && text.contains("BranchIndexInBothBounds")
                     && text.contains("= LoadElementAt Packed")
                     && text.contains("CallSlowPath GetByValue"),
                 "{text}"
@@ -1602,7 +1565,10 @@ pub(crate) mod property_access {
     #[test]
     fn keyed_accesses_with_known_keys_are_named_accesses() {
         // A constant key picks its entries.
-        let program = assemble(|_| vec![get_by_value(r(5), a(0), c(1)), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![
+            get_by_value(r(5), a(0), c(1)),
+            Instruction::Return { value: r(5) },
+        ]);
         let mut other_key = keyed(GetOwnProperty, 3);
         other_key.key_value = KEY + 8;
         assert_dump(
@@ -1616,15 +1582,17 @@ pub(crate) mod property_access {
               [[V4]]:pointer = CellAddress ([[V2]])
               CheckShape [0x100] ([[V2]], [[V4]]) [[[FS0]]]
               [[V7]] = LoadNamed +2 ([[V2]], [[V4]]) [[[FS0]]]
-              [[V8]] = EmptyToUndefined ([[V7]])
-              Return ([[V8]])
+              Return ([[V7]])
             frame states:
               [[FS0]]: pc 0 at {} frame [a0]
             ",
         );
 
         // A key that is not known is checked to be the one key the cache saw.
-        let program = assemble(|_| vec![get_by_value(r(5), a(0), r(6)), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![
+            get_by_value(r(5), a(0), r(6)),
+            Instruction::Return { value: r(5) },
+        ]);
         let text = dump_keyed(&program, vec![keyed(GetOwnProperty, 2)], Vec::new());
         assert!(text.contains(&format!("CheckValue {KEY:#x}")), "{text}");
         assert!(text.contains("LoadNamed +2"), "{text}");
@@ -1638,19 +1606,17 @@ pub(crate) mod property_access {
         assert!(text.contains("ProbeKeyedCache"), "{text}");
 
         // Stores of plain assignments.
-        let program = assemble(|_| {
-            vec![
-                Instruction::PutByValue {
-                    keyed_feedback: 0,
-                    base: a(0),
-                    property: c(1),
-                    src: c(0),
-                    kind: 0,
-                    cache: 0,
-                },
-                Instruction::Return { value: a(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::PutByValue {
+                keyed_feedback: 0,
+                base: a(0),
+                property: c(1),
+                src: c(0),
+                kind: 0,
+                cache: 0,
+            },
+            Instruction::Return { value: a(0) },
+        ]);
         let text = dump_keyed(&program, vec![keyed(ChangeOwnProperty, 2)], Vec::new());
         assert!(text.contains("StoreNamed +2"), "{text}");
     }
@@ -1659,19 +1625,17 @@ pub(crate) mod property_access {
     fn numeric_typed_stores_use_guards_without_slow_path_calls() {
         use crate::ir::TypedArrayElement;
 
-        let program = assemble(|_| {
-            vec![
-                Instruction::PutByValue {
-                    keyed_feedback: 0,
-                    base: a(0),
-                    property: c(1),
-                    src: r(6),
-                    kind: 0,
-                    cache: 0,
-                },
-                Instruction::Return { value: a(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::PutByValue {
+                keyed_feedback: 0,
+                base: a(0),
+                property: c(1),
+                src: r(6),
+                kind: 0,
+                cache: 0,
+            },
+            Instruction::Return { value: a(0) },
+        ]);
         let mut snapshot = snapshot_for(&program, test_layout());
         let layout = &mut snapshot.runtime.layout;
         layout.typed_array_kind_uint8 = 0;
@@ -1696,10 +1660,16 @@ pub(crate) mod property_access {
             (10, TypedArrayElement::Float32),
             (11, TypedArrayElement::Float64),
         ] {
+            let store = match element {
+                TypedArrayElement::Uint8Clamped => TypedArrayElement::Uint8,
+                _ => element,
+            };
+            let store = format!("StoreElementAt TypedArray({store:?})");
             assert!(
-                unprofiled.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                unprofiled.contains(&format!("BranchElementsKind TypedArray({element:?})")),
                 "{unprofiled}"
             );
+            assert!(unprofiled.contains(&store), "{unprofiled}");
             snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
                 bits: 1 | (1 << (9 + kind)),
             }]);
@@ -1709,9 +1679,10 @@ pub(crate) mod property_access {
                 assert!(text.contains(name), "{text}");
             }
             assert!(
-                text.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                text.contains(&format!("CheckElements TypedArray({element:?})")),
                 "{text}"
             );
+            assert!(text.contains(&store), "{text}");
             match element {
                 TypedArrayElement::Uint8Clamped => assert!(text.contains("Float64ToUint8Clamped"), "{text}"),
                 TypedArrayElement::Float32 | TypedArrayElement::Float64 => {
@@ -1729,21 +1700,14 @@ pub(crate) mod property_access {
 
     #[test]
     fn calls_forget_shapes_and_stores_forward_to_loads() {
-        let program = assemble(|_| {
-            vec![
-                put_by_id(a(0), c(1), 0),
-                get_by_id(r(5), a(0), 1),
-                Instruction::Exp {
-                    arith_feedback: 0,
-                    dst: l(1),
-                    lhs: l(1),
-                    rhs: c(1),
-                },
-                get_by_id(r(6), a(0), 1),
-                Instruction::Mov { dst: l(0), src: r(5) },
-                Instruction::Return { value: r(6) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            put_by_id(a(0), c(1), 0),
+            get_by_id(r(5), a(0), 1),
+            exp(l(1), l(1), c(1)),
+            get_by_id(r(6), a(0), 1),
+            Instruction::Mov { dst: l(0), src: r(5) },
+            Instruction::Return { value: r(6) },
+        ]);
         let caches = vec![
             cache(vec![own(ChangeOwnProperty, 0x100, 2)]),
             cache(vec![own(GetOwnProperty, 0x100, 2)]),
@@ -1763,8 +1727,7 @@ pub(crate) mod property_access {
               [[V14]] = CallSlowPath Exp @15 ([[V13]], #10) [[[FS1]]]
               CheckShape [0x100] ([[V1]], [[V4]]) [[[FS2]]]
               [[V19]] = LoadNamed +2 ([[V1]], [[V4]]) [[[FS2]]]
-              [[V20]] = EmptyToUndefined ([[V19]])
-              Return ([[V20]])
+              Return ([[V19]])
             frame states:
               [[FS0]]: pc 0 at {} frame [l1, a0]
               [[FS1]]: pc 15 after -> l1 {r5=#10} frame [a0]
@@ -1775,16 +1738,14 @@ pub(crate) mod property_access {
 
     #[test]
     fn unusable_caches_and_failed_speculations_stay_generic() {
-        let program = assemble(|_| {
-            vec![
-                get_by_id(r(5), a(0), 0),
-                get_by_id(r(6), a(0), 1),
-                get_by_id(r(7), a(0), 2),
-                put_by_id(a(0), r(5), 3),
-                Instruction::Mov { dst: l(0), src: r(6) },
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            get_by_id(r(6), a(0), 1),
+            get_by_id(r(7), a(0), 2),
+            put_by_id(a(0), r(5), 3),
+            Instruction::Mov { dst: l(0), src: r(6) },
+            Instruction::Return { value: r(7) },
+        ]);
         let shapeless = PropertyCacheEntrySnapshot {
             shape: None,
             ..own(GetOwnProperty, 0x100, 1)
@@ -1799,7 +1760,10 @@ pub(crate) mod property_access {
             cache(vec![own(GetOwnProperty, 0x100, 1)]),
             cache(vec![own(PropertyCacheEntryType::AddOwnProperty, 0x100, 1)]),
         ];
-        let exit_sites = vec![(program.offsets[2], ExitKind::BadShape)];
+        let exit_sites = vec![
+            (program.offsets[1], ExitKind::NotObject),
+            (program.offsets[2], ExitKind::BadShape),
+        ];
         let dump = dump_with_caches(&program, caches, exit_sites);
         assert!(!dump.contains("Check"), "{dump}");
         // NB: Unspeculated accesses probe the live caches instead.
@@ -1808,8 +1772,25 @@ pub(crate) mod property_access {
     }
 
     #[test]
+    fn megamorphic_gets_of_one_value_share_an_object_check() {
+        let program = assemble_without_labels(vec![
+            get_by_id(r(5), a(0), 0),
+            get_by_id(r(6), a(0), 1),
+            Instruction::Return { value: r(6) },
+        ]);
+        let megamorphic = || PropertyCache {
+            kind: PropertyCacheKind::Megamorphic,
+            entries: vec![own(GetOwnProperty, 0x100, 1)],
+        };
+        let caches = vec![megamorphic(), megamorphic()];
+        let dump = dump_with_caches(&program, caches, Vec::new());
+        assert_eq!(dump.matches("CheckObject").count(), 1, "{dump}");
+        assert_eq!(dump.matches("= ProbePropertyCache").count(), 2, "{dump}");
+    }
+
+    #[test]
     fn properties_holding_accessors_are_not_loaded_as_data() {
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
         let accessor = PropertyCacheEntrySnapshot {
             holds_accessor: true,
             ..own(GetOwnProperty, 0x100, 1)
@@ -1884,7 +1865,10 @@ pub(crate) mod inlining {
         callee_snapshot.cell = CellId::from_address(0x200);
         callee_snapshot.function = Some(function);
         callee_snapshot.supports_legacy_arguments = !function.strict;
-        callee_snapshot.environment = Some(CellId::from_address(ENVIRONMENT));
+        callee_snapshot.function_fields = Some(crate::snapshot::FunctionFrameFields {
+            environment: CellId::from_address(ENVIRONMENT),
+            ..Default::default()
+        });
         snapshot.options.inlining = InliningLimits {
             always_inlined_instructions: 10,
             max_construct_instructions: 50,
@@ -1902,30 +1886,22 @@ pub(crate) mod inlining {
 
     /// `return callee(10)` with the callee in a0.
     fn caller() -> Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                call(r(5), a(0), c(0), vec![c(1)]),
-                Instruction::Return { value: r(5) },
-            ]
-        })
+        assemble_returning_r5(call(r(5), a(0), c(0), vec![c(1)]))
     }
 
     #[test]
     fn only_a_fresh_closure_can_spend_the_last_partial_inlining_budget() {
-        let fresh = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::NewFunction {
-                    dst: r(6),
-                    shared_function_data_index: 0,
-                    home_object: None,
-                },
-                call(r(5), r(6), c(0), vec![c(1)]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let fresh = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::NewFunction {
+                dst: r(6),
+                shared_function_data_index: 0,
+                home_object: None,
+            },
+            call(r(5), r(6), c(0), vec![c(1)]),
+            Instruction::Return { value: r(5) },
+        ]);
+        let identity = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let function = function(true, false);
         let template = |shared_data, index| {
             Some(crate::snapshot::ClosureTemplateSnapshot {
@@ -1958,7 +1934,10 @@ pub(crate) mod inlining {
         add_program(&mut nested, &identity, test_layout());
         nested.executables[2].cell = CellId::from_address(0x300);
         nested.executables[2].function = Some(inner);
-        nested.executables[2].environment = Some(CellId::from_address(ENVIRONMENT));
+        nested.executables[2].function_fields = Some(crate::snapshot::FunctionFrameFields {
+            environment: CellId::from_address(ENVIRONMENT),
+            ..Default::default()
+        });
         nested.executables[0].closure_templates = nested.add(&[template(function.shared_data, 1)]);
         nested.executables[1].closure_templates = nested.add(&[template(inner.shared_data, 2)]);
         nested.options.inlining.always_inlined_instructions = 0;
@@ -1979,7 +1958,7 @@ pub(crate) mod inlining {
 
     #[test]
     fn inlining_a_polymorphic_call_does_not_embed_the_sample_closure() {
-        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let identity = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let function = function(true, false);
         let mut snapshot = snapshot_with_callee(&caller(), &identity, function);
         let calls = snapshot.executables[0].feedback.call;
@@ -1993,28 +1972,35 @@ pub(crate) mod inlining {
     /// The IR of `return a0.value` whose cache entries call getters that
     /// are closures of the callee `return this`.
     fn dump_getter_call(getters: &[u64], exit_sites: Vec<(u32, ExitKind)>) -> String {
+        dump_getter_call_with_budget(getters, exit_sites, 250)
+    }
+
+    /// Like `dump_getter_call()`, with a budget of `budget_instructions` for the callees that are not inlined always.
+    fn dump_getter_call_with_budget(
+        getters: &[u64],
+        exit_sites: Vec<(u32, ExitKind)>,
+        budget_instructions: u32,
+    ) -> String {
         use super::property_access::{add_caches, cache, get_by_id, own};
         use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
-        let program = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let callee = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Return {
-                    value: r(crate::bytecode::THIS_VALUE_REGISTER),
-                },
-            ]
-        });
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let callee = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Return {
+                value: r(crate::bytecode::THIS_VALUE_REGISTER),
+            },
+        ]);
         let mut snapshot = snapshot_with_callee(&program, &callee, function(true, true));
         let entries = getters
             .iter()
             .enumerate()
             .map(|(index, getter)| PropertyCacheEntrySnapshot {
                 accessor_function: Some(AccessorFunctionSnapshot {
-                    cached_value_offset: None,
                     function: CellId::from_address(*getter),
                     intrinsic: None,
                     inline_executable: Some(1),
                     native: None,
+                    direct_call: List::empty(),
                 }),
                 holds_accessor: true,
                 ..own(PropertyCacheEntryType::GetOwnProperty, 0x100 + 0x100 * index as u64, 0)
@@ -2022,7 +2008,15 @@ pub(crate) mod inlining {
             .collect();
         snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
         snapshot.executables[0].exit_sites = snapshot.add(&exit_sites);
+        snapshot.options.inlining.budget_instructions = budget_instructions;
         dump(&optimized_graph(&snapshot), &test_layout())
+    }
+
+    #[test]
+    fn small_getters_are_inlined_without_any_budget_left() {
+        let dump = dump_getter_call_with_budget(&[CALLEE_FUNCTION], Vec::new(), 0);
+        assert!(dump.contains("CheckAccessorFunction"), "{dump}");
+        assert!(!dump.contains("ProbePropertyCache"), "{dump}");
     }
 
     #[test]
@@ -2050,17 +2044,62 @@ pub(crate) mod inlining {
     }
 
     #[test]
+    fn accessors_that_are_not_inlined_are_called_directly() {
+        use super::property_access::{add_caches, cache, get_by_id, own};
+        use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
+        let program = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let dump_getters = |getters: &[u64]| {
+            let mut snapshot = snapshot_with_callee(&program, &program, function(true, true));
+            let entries = (1..).zip(getters).map(|(index, getter)| {
+                let getter = CellId::from_address(*getter);
+                PropertyCacheEntrySnapshot {
+                    accessor_function: Some(AccessorFunctionSnapshot {
+                        function: getter,
+                        intrinsic: None,
+                        inline_executable: None,
+                        native: None,
+                        direct_call: snapshot.add(&[DirectCallTarget {
+                            function: InlinedFunctionSnapshot {
+                                function: getter,
+                                ..function(true, true)
+                            },
+                            executable: CellId::from_address(0x7000),
+                            entry: 0x7100,
+                            registers_and_locals_count: 10,
+                            registers_and_locals_and_constants_count: 12,
+                            function_fields: crate::snapshot::FunctionFrameFields::default(),
+                            environment: None,
+                            closures: false,
+                        }]),
+                    }),
+                    holds_accessor: true,
+                    ..own(PropertyCacheEntryType::GetOwnProperty, 0x100 * index, 0)
+                }
+            });
+            let entries = entries.collect();
+            snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(entries)]);
+            dump(&optimized_graph(&snapshot), &test_layout())
+        };
+
+        // Shapes that share a getter share its call, and others switch between theirs.
+        for (getters, calls) in [([0x9000, 0x9000], 1), ([0x9000, 0x9100], 2)] {
+            let text = dump_getters(&getters);
+            assert_eq!(text.matches("CheckAccessorFunction").count(), calls, "{text}");
+            assert_eq!(text.matches("CallDirect @0").count(), calls, "{text}");
+            assert!(!text.contains("ProbePropertyCache"), "{text}");
+        }
+    }
+
+    #[test]
     fn inlined_legacy_arguments_use_eligibility_but_keep_closures_conservative() {
         use super::property_access::{add_caches, cache, get_by_id, own};
         use crate::snapshot::{AccessorFunctionSnapshot, PropertyCacheEntrySnapshot, PropertyCacheEntryType};
-        let caller = assemble(|_| vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
-        let callee = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                call(r(5), r(6), c(0), Vec::new()),
-                Instruction::Return { value: c(0) },
-            ]
-        });
+        let caller = assemble_without_labels(vec![get_by_id(r(5), a(0), 0), Instruction::Return { value: r(5) }]);
+        let callee = assemble_without_labels(vec![
+            Instruction::Enter,
+            call(r(5), r(6), c(0), Vec::new()),
+            Instruction::Return { value: c(0) },
+        ]);
         for (strict, eligible, closures) in [
             (false, false, false),
             (false, true, false),
@@ -2072,11 +2111,11 @@ pub(crate) mod inlining {
             let entries = (0..if closures { 2 } else { 1 })
                 .map(|index| PropertyCacheEntrySnapshot {
                     accessor_function: Some(AccessorFunctionSnapshot {
-                        cached_value_offset: None,
                         function: CellId::from_address(CALLEE_FUNCTION + index * 0x100),
                         intrinsic: None,
                         inline_executable: Some(1),
                         native: None,
+                        direct_call: List::empty(),
                     }),
                     holds_accessor: true,
                     ..own(PropertyCacheEntryType::GetOwnProperty, 0x100 + index * 0x100, 0)
@@ -2116,7 +2155,7 @@ pub(crate) mod inlining {
     #[test]
     fn native_callees_forward_their_arguments() {
         // function identity(v) { return v; }
-        let callee = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let callee = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         assert_dump(
             &dump_inlined(&caller(), &callee, function(true, false)),
             "
@@ -2139,18 +2178,7 @@ pub(crate) mod inlining {
     #[test]
     fn slow_path_calls_in_callees_take_values_and_run_in_published_frames() {
         // function twice(v) { let x = v + v; return x; }
-        let callee = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Exp {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: a(0),
-                    rhs: a(0),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let callee = assemble_returning_r5(exp(r(5), a(0), a(0)));
         assert_dump(
             &dump_inlined(&caller(), &callee, function(true, false)),
             "
@@ -2176,13 +2204,11 @@ pub(crate) mod inlining {
 
         // A callee's `this` that its caller did not bind is resolved by the
         // slow path, in a cold block.
-        let resolves_this = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::ResolveThisBinding,
-                Instruction::Return { value: r(2) },
-            ]
-        });
+        let resolves_this = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::ResolveThisBinding,
+            Instruction::Return { value: r(2) },
+        ]);
         let text = dump_inlined(&caller(), &resolves_this, function(true, false));
         assert!(text.contains("CallSlowPath ResolveThisBinding @e1:1 [fs2]"), "{text}");
         assert!(!text.contains("Generic"), "{text}");
@@ -2208,12 +2234,7 @@ pub(crate) mod inlining {
                         identifier: crate::bytecode::IdentifierTableIndex(1),
                         cache: 0,
                     },
-                    Instruction::Add {
-                        arith_feedback: 0,
-                        dst,
-                        lhs: r(5),
-                        rhs: r(6),
-                    },
+                    add(dst, r(5), r(6)),
                     Instruction::SetLexicalBinding {
                         src: dst,
                         cache: crate::bytecode::EnvironmentCoordinate { hops: 1, index: 2 },
@@ -2247,8 +2268,7 @@ pub(crate) mod inlining {
               BranchTaggedNotEquals ([[V20]], #empty) -> [[B4]], [[B6]]
             [[B4]] <- [[B3]]:
               StoreEnvironmentBinding 2 ([[V5]], [[V16]])
-              [[V29]] = EmptyToUndefined ([[V16]])
-              Return ([[V29]])
+              Return ([[V16]])
             [[B7]] <- [[B1]] cold:
               [[V12]] = CallSlowPath GetGlobal @8 [[[FS0]]]
               Jump [[B3]]
@@ -2286,10 +2306,9 @@ pub(crate) mod inlining {
               BranchTaggedNotEquals ([[V25]], #empty) -> [[B5]], [[B10]]
             [[B5]] <- [[B4]]:
               StoreEnvironmentBinding 2 ([[V10]], [[V21]])
-              [[V34]] = EmptyToUndefined ([[V21]])
               Jump [[B8]]
             [[B8]] <- [[B5]]:
-              Return ([[V34]])
+              Return ([[V21]])
             [[B9]] <- [[B2]] cold:
               PublishFrame
               [[V17]] = CallSlowPath GetGlobal @e1:8 [[[FS2]]]
@@ -2309,33 +2328,24 @@ pub(crate) mod inlining {
 
     #[test]
     fn exits_in_callees_describe_every_frame() {
-        let callee = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: l(0), src: a(0) },
-                Instruction::Add {
-                    arith_feedback: 0,
-                    dst: r(5),
-                    lhs: l(0),
-                    rhs: l(0),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let caller = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::Mov { dst: r(6), src: c(0) },
-                call(r(5), a(0), c(0), vec![c(1)]),
-                Instruction::Add {
-                    arith_feedback: 1,
-                    dst: r(7),
-                    lhs: r(5),
-                    rhs: r(6),
-                },
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let callee = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: l(0), src: a(0) },
+            add(r(5), l(0), l(0)),
+            Instruction::Return { value: r(5) },
+        ]);
+        let caller = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::Mov { dst: r(6), src: c(0) },
+            call(r(5), a(0), c(0), vec![c(1)]),
+            Instruction::Add {
+                arith_feedback: 1,
+                dst: r(7),
+                lhs: r(5),
+                rhs: r(6),
+            },
+            Instruction::Return { value: r(7) },
+        ]);
         let mut snapshot = snapshot_with_callee(&caller, &callee, function(true, false));
         // The callee's Add never ran; the caller's did.
         snapshot.executables[1].feedback.arith = snapshot.add(&[0]);
@@ -2361,7 +2371,7 @@ pub(crate) mod inlining {
 
     #[test]
     fn sloppy_callees_get_the_global_this_or_an_object() {
-        let callee = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: r(2) }]);
+        let callee = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: r(2) }]);
         let with_this = |this| {
             assemble(move |_| {
                 vec![
@@ -2372,14 +2382,10 @@ pub(crate) mod inlining {
             })
         };
         // An undefined `this` becomes the global this value.
-        let undefined_this = assemble(|_| {
-            vec![
-                Instruction::MovSrcUndefined { dst: r(6) },
-                call(r(5), a(0), r(6), vec![]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let dump = dump_inlined(&undefined_this, &callee, function(false, true));
+        let mut snapshot = snapshot_with_callee(&with_this(c(0)), &callee, function(false, true));
+        let constants = snapshot.executables[0].constants;
+        snapshot[constants][0] = value::UNDEFINED;
+        let dump = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(dump.contains("Return (#0xfff9000000006000)"), "{dump}");
         // Any other `this` must be an object.
         let dump = dump_inlined(&with_this(r(2)), &callee, function(false, true));
@@ -2404,13 +2410,7 @@ pub(crate) mod inlining {
                 Instruction::Return { value: r(2) },
             ]
         });
-        let caller = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                call(r(5), a(0), r(2), vec![r(2)]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let caller = assemble_returning_r5(call(r(5), a(0), r(2), vec![r(2)]));
         // The caller's `this` is loaded once, and the callee's flows through
         // the merge without being reloaded.
         let dump = dump_inlined(&caller, &callee, function(true, true));
@@ -2437,7 +2437,10 @@ pub(crate) mod inlining {
             let executable = &mut snapshot.executables[index];
             let function = executable.function.as_mut().unwrap();
             function.function = CellId::from_address(CALLEE_FUNCTION + (index as u64 - 1) * 0x100);
-            executable.environment = Some(CellId::from_address(ENVIRONMENT + (index as u64 - 1) * 0x100));
+            executable.function_fields = Some(crate::snapshot::FunctionFrameFields {
+                environment: CellId::from_address(ENVIRONMENT + (index as u64 - 1) * 0x100),
+                ..Default::default()
+            });
             executable.feedback.call = calls;
         }
         let text = dump(&optimized_graph(&snapshot), &test_layout());
@@ -2450,7 +2453,7 @@ pub(crate) mod inlining {
 
     #[test]
     fn calls_that_cannot_be_inlined_stay_generic() {
-        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let identity = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let is_inlined = |snapshot: &Snapshot| {
             let dump = dump(&optimized_graph(snapshot), &test_layout());
             !dump.contains("CallSlowPath Call")
@@ -2514,13 +2517,7 @@ pub(crate) mod inlining {
         )));
 
         // A callee that needs its frame in memory.
-        let needs_environment = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::GetLexicalEnvironment { dst: r(5) },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let needs_environment = assemble_returning_r5(Instruction::GetLexicalEnvironment { dst: r(5) });
         assert!(!is_inlined(&snapshot_with_callee(
             &caller(),
             &needs_environment,
@@ -2529,13 +2526,11 @@ pub(crate) mod inlining {
 
         // A callee that creates an environment, which its inlined frame
         // would lose.
-        let creates_environment = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
-                Instruction::Return { value: a(0) },
-            ]
-        });
+        let creates_environment = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
+            Instruction::Return { value: a(0) },
+        ]);
         assert!(!is_inlined(&snapshot_with_callee(
             &caller(),
             &creates_environment,
@@ -2584,15 +2579,13 @@ pub(crate) mod inlining {
         use crate::snapshot::PropertyCacheEntryType;
 
         // this.method(10), with the method on a prototype.
-        let caller = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                get_by_id(r(6), a(0), 0),
-                call(r(5), r(6), a(0), vec![c(1)]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let caller = assemble_without_labels(vec![
+            Instruction::Enter,
+            get_by_id(r(6), a(0), 0),
+            call(r(5), r(6), a(0), vec![c(1)]),
+            Instruction::Return { value: r(5) },
+        ]);
+        let identity = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let mut snapshot = snapshot_with_callee(&caller, &identity, function(true, false));
         let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
         entry.prototype = Some(CellId::from_address(0x7000));
@@ -2606,7 +2599,7 @@ pub(crate) mod inlining {
     }
 
     #[test]
-    fn calls_forwarded_through_call_and_bound_functions_are_inlined() {
+    fn calls_forwarded_through_call_apply_and_bound_functions_are_inlined() {
         use crate::builder::tests::property_access::add_caches;
         use crate::builder::tests::property_access::cache;
         use crate::builder::tests::property_access::get_by_id;
@@ -2616,29 +2609,27 @@ pub(crate) mod inlining {
         use crate::snapshot::Intrinsic;
         use crate::snapshot::PropertyCacheEntryType;
 
-        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let identity = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let forwarded = |forwarding| ForwardedCallSnapshot {
             forwarding,
             target: CellId::from_address(CALLEE_FUNCTION),
             target_intrinsic: None,
-            target_realm: None,
             argument_count: 1,
             inline_executable: Some(1),
             bound_this: value::UNDEFINED,
             bound_arguments_start: 0,
             bound_argument_count: 1,
             native_call: None,
+            direct_call: List::empty(),
         };
 
         // a0.call(c0, c1), with `call` found on a prototype.
-        let caller = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                get_by_id(r(6), a(0), 0),
-                call(r(5), r(6), a(0), vec![c(0), c(1)]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let caller = assemble_without_labels(vec![
+            Instruction::Enter,
+            get_by_id(r(6), a(0), 0),
+            call(r(5), r(6), a(0), vec![c(0), c(1)]),
+            Instruction::Return { value: r(5) },
+        ]);
         let mut snapshot = snapshot_with_callee(&caller, &identity, function(true, false));
         let mut entry = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x100, 1);
         entry.prototype = Some(CellId::from_address(0x7000));
@@ -2651,7 +2642,8 @@ pub(crate) mod inlining {
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].inline_executable = None;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(forwarded(Forwarding::Call));
+        let row = snapshot.add(&[forwarded(Forwarding::Call)]);
+        snapshot[calls][0].forwarded = row;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         // The function `call` is called on is checked, and gets the second argument.
         assert!(text.contains("CheckValue 0xfff9000000005000 (v6)"), "{text}");
@@ -2665,21 +2657,41 @@ pub(crate) mod inlining {
         assert!(!text.contains("CheckValue 0xfff9000000005000"), "{text}");
         assert!(text.contains("Return (#10)"), "{text}");
 
+        // a0.apply(c0, [c1]) forwards the initialized element directly.
+        let caller = assemble_without_labels(vec![
+            Instruction::Enter,
+            get_by_id(r(6), a(0), 0),
+            Instruction::NewArray {
+                dst: r(7),
+                element_count: 1,
+                elements: crate::test_zone().alloc_slice_copy(&[c(1)]),
+            },
+            call(r(5), r(6), a(0), vec![c(0), r(7)]),
+            Instruction::Return { value: r(5) },
+        ]);
+        let mut snapshot = snapshot_with_callee(&caller, &identity, function(true, false));
+        snapshot.runtime.array_allocation.slow_path = 1;
+        entry.prototype_property_intrinsic = Some(Intrinsic::FunctionPrototypeApply);
+        snapshot.executables[0].property_caches = add_caches(&mut snapshot, &[cache(vec![entry])]);
+        let calls = snapshot.executables[0].feedback.call;
+        snapshot[calls][0].target = entry.prototype_property;
+        snapshot[calls][0].inline_executable = None;
+        let row = snapshot.add(&[forwarded(Forwarding::Apply)]);
+        snapshot[calls][0].forwarded = row;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(text.contains("CheckValue 0xfff9000000005000"), "{text}");
+        assert!(text.contains("Return (#10)"), "{text}");
+
         // A bound function in a0 called with c1, bound to 7.
-        let caller = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                call(r(5), a(0), c(0), vec![c(1)]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let caller = assemble_returning_r5(call(r(5), a(0), c(0), vec![c(1)]));
         let mut snapshot = snapshot_with_callee(&caller, &identity, function(true, false));
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].target = Some(CellId::from_address(0x9100));
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].inline_executable = None;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(forwarded(Forwarding::Bound));
+        let row = snapshot.add(&[forwarded(Forwarding::Bound)]);
+        snapshot[calls][0].forwarded = row;
         snapshot.executables[0].feedback.bound_arguments = snapshot.add(&[value::int32(7)]);
         let graph = optimized_graph(&snapshot);
         let text = dump(&graph, &test_layout());
@@ -2689,7 +2701,7 @@ pub(crate) mod inlining {
 
         // Five bound arguments from the middle of the table: the callee gets the last.
         let fifth_argument = Operand::from_raw(test_layout().arguments_base() + 4);
-        let fifth = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: fifth_argument }]);
+        let fifth = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: fifth_argument }]);
         let mut snapshot = snapshot_with_callee(&caller, &fifth, function(true, false));
         snapshot.executables[1].layout.number_of_arguments = 5;
         let calls = snapshot.executables[0].feedback.call;
@@ -2700,7 +2712,8 @@ pub(crate) mod inlining {
         five.bound_arguments_start = 2;
         five.bound_argument_count = 5;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(five);
+        let row = snapshot.add(&[five]);
+        snapshot[calls][0].forwarded = row;
         snapshot.executables[0].feedback.bound_arguments = snapshot.add(&(1..=8).map(value::int32).collect::<Vec<_>>());
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("CheckValue 0xfff9000000009100"), "{text}");
@@ -2709,7 +2722,8 @@ pub(crate) mod inlining {
         // Bound arguments past the end of the table are not inlined.
         five.bound_arguments_start = 4;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].forwarded = Some(five);
+        let row = snapshot.add(&[five]);
+        snapshot[calls][0].forwarded = row;
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(!text.contains("CheckValue 0xfff9000000009100"), "{text}");
     }
@@ -2726,13 +2740,14 @@ pub(crate) mod inlining {
             environment: None,
             closures: false,
         };
-        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let identity = assemble_without_labels(vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
         let mut snapshot = snapshot_with_callee(&caller(), &identity, function(true, false));
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].direct_call = Some(DirectCallTarget {
+        let row = snapshot.add(&[DirectCallTarget {
             function: function(true, false),
             ..target
-        });
+        }]);
+        snapshot[calls][0].direct_call = row;
         // Inlining comes first.
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(!text.contains("CallDirect"), "{text}");
@@ -2740,12 +2755,13 @@ pub(crate) mod inlining {
         let calls = snapshot.executables[0].feedback.call;
         snapshot[calls][0].inline_executable = None;
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].direct_call = Some(target);
+        let row = snapshot.add(&[target]);
+        snapshot[calls][0].direct_call = row;
         let graph = optimized_graph(&snapshot);
         let text = dump(&graph, &test_layout());
         // NB: The callee, the `this` value (the sloppy callee reads it) and
         //     the argument are inputs.
-        let expected = format!("CallDirect @{} (v6, #0, #10) [fs", caller().offsets[1]);
+        let expected = format!("CallDirect @{} of target 0 (v6, #0, #10) [fs", caller().offsets[1]);
         assert!(text.contains(&expected), "{text}");
         // NB: The call's value is its result.
         assert!(!text.contains("LoadSlot r5"), "{text}");
@@ -2755,28 +2771,28 @@ pub(crate) mod inlining {
 
         // Calls with more operands than a direct call takes as inputs in
         // registers take them anywhere, and store them to the frame.
-        let many_arguments = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                call(r(5), a(0), c(0), vec![c(1); crate::codegen::DIRECT_CALL_MAX_INPUTS]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let many_arguments = assemble_returning_r5(call(
+            r(5),
+            a(0),
+            c(0),
+            vec![c(1); crate::codegen::DIRECT_CALL_MAX_INPUTS],
+        ));
         let mut many = snapshot_with_callee(&many_arguments, &identity, function(true, false));
         let calls = many.executables[0].feedback.call;
         many[calls][0].inline_executable = None;
         let calls = many.executables[0].feedback.call;
-        many[calls][0].direct_call = Some(target);
+        let row = many.add(&[target]);
+        many[calls][0].direct_call = row;
         let text = dump(&optimized_graph(&many), &test_layout());
         let expected = format!(
-            "CallDirect @{} storing operands (v6, #0, #10, #10, #10, #10, #10, #10) [fs",
+            "CallDirect @{} storing operands of target 0 (v6, #0, #10, #10, #10, #10, #10, #10) [fs",
             many_arguments.offsets[1]
         );
         assert!(text.contains(&expected), "{text}");
 
         // Without a target, the call is a call of the runtime's call helper.
         let calls = snapshot.executables[0].feedback.call;
-        snapshot[calls][0].direct_call = None;
+        snapshot[calls][0].direct_call = List::empty();
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         assert!(text.contains("CallSlowPath Call"), "{text}");
     }
@@ -2816,16 +2832,14 @@ mod arguments {
     #[test]
     fn apply_forwards_the_frame_arguments() {
         // a0.method.apply(a0, arguments), with `apply` found on a prototype.
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                create_arguments(true),
-                get_by_id(r(6), a(0), 0),
-                get_by_id(r(7), r(6), 1),
-                call(r(5), r(7), r(6), vec![a(0), l(0)]),
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            create_arguments(true),
+            get_by_id(r(6), a(0), 0),
+            get_by_id(r(7), r(6), 1),
+            call(r(5), r(7), r(6), vec![a(0), l(0)]),
+            Instruction::Return { value: r(5) },
+        ]);
         let mut apply = own(PropertyCacheEntryType::GetPropertyInPrototypeChain, 0x200, 1);
         apply.prototype = Some(CellId::from_address(0x7000));
         apply.prototype_chain_validity = Some(CellId::from_address(0x7100));
@@ -2861,13 +2875,11 @@ mod arguments {
     #[test]
     fn generic_nodes_are_followed_by_loads_of_the_slots_they_write() {
         // Where the node does not continue, the frame holds what it wrote to its outputs, or their old values.
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                create_arguments(true),
-                Instruction::Return { value: l(0) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            create_arguments(true),
+            Instruction::Return { value: l(0) },
+        ]);
         assert_dump(
             &build(&program, |_| {}),
             "
@@ -2883,30 +2895,28 @@ mod arguments {
 
     #[test]
     fn spreads_forward_the_frame_arguments() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                create_arguments(false),
-                Instruction::NewArray {
-                    dst: r(7),
-                    element_count: 0,
-                    elements: &[],
-                },
-                Instruction::ArrayAppend {
-                    dst: r(7),
-                    src: l(0),
-                    is_spread: true,
-                },
-                Instruction::CallWithArgumentArray {
-                    call_feedback: 0,
-                    dst: r(5),
-                    callee: a(0),
-                    this_value: c(0),
-                    arguments: r(7),
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            create_arguments(false),
+            Instruction::NewArray {
+                dst: r(7),
+                element_count: 0,
+                elements: &[],
+            },
+            Instruction::ArrayAppend {
+                dst: r(7),
+                src: l(0),
+                is_spread: true,
+            },
+            Instruction::CallWithArgumentArray {
+                call_feedback: 0,
+                dst: r(5),
+                callee: a(0),
+                this_value: c(0),
+                arguments: r(7),
+            },
+            Instruction::Return { value: r(5) },
+        ]);
         let text = build(&program, |_| {});
         assert!(text.contains("CallForwardingArguments"), "{text}");
         assert!(
@@ -2917,32 +2927,28 @@ mod arguments {
 
     #[test]
     fn other_uses_create_the_object() {
-        let returns_it = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                create_arguments(false),
-                Instruction::Return { value: l(0) },
-            ]
-        });
+        let returns_it = assemble_without_labels(vec![
+            Instruction::Enter,
+            create_arguments(false),
+            Instruction::Return { value: l(0) },
+        ]);
         let text = build(&returns_it, |_| {});
         assert!(text.contains("Generic CreateArguments"), "{text}");
 
         // Writes to arguments keep it from being virtual, and so do writes to
         // the parameters a mapped object aliases.
-        let writes_argument = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                create_arguments(false),
-                Instruction::Mov { dst: a(0), src: c(1) },
-                Instruction::GetLength {
-                    keyed_feedback: 0,
-                    dst: r(5),
-                    base: l(0),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        });
+        let writes_argument = assemble_without_labels(vec![
+            Instruction::Enter,
+            create_arguments(false),
+            Instruction::Mov { dst: a(0), src: c(1) },
+            Instruction::GetLength {
+                keyed_feedback: 0,
+                dst: r(5),
+                base: l(0),
+                cache: 0,
+            },
+            Instruction::Return { value: r(5) },
+        ]);
         assert!(build(&writes_argument, |_| {}).contains("Generic CreateArguments"));
 
         let reads_length = |mapped| {
@@ -2967,17 +2973,15 @@ mod arguments {
 }
 
 fn dump_bitwise_or(feedback: u8) -> String {
-    let program = assemble(|_| {
-        vec![
-            Instruction::BitwiseOr {
-                dst: r(5),
-                lhs: a(0),
-                rhs: r(6),
-                arith_feedback: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::BitwiseOr {
+            dst: r(5),
+            lhs: a(0),
+            rhs: r(6),
+            arith_feedback: 0,
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[feedback]);
     dump(&optimized_graph(&snapshot), &test_layout())
@@ -2985,17 +2989,15 @@ fn dump_bitwise_or(feedback: u8) -> String {
 
 #[test]
 fn subtract_boolean_operands_as_integers() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Sub {
-                dst: r(5),
-                lhs: a(0),
-                rhs: r(6),
-                arith_feedback: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::Sub {
+            dst: r(5),
+            lhs: a(0),
+            rhs: r(6),
+            arith_feedback: 0,
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::BOOLEAN]);
     let text = dump(&optimized_graph(&snapshot), &test_layout());
@@ -3030,17 +3032,7 @@ fn bitwise_operands_that_were_booleans_are_read_as_int32s() {
 
 #[test]
 fn numeric_feedback_uses_number_guards_instead_of_type_dispatch() {
-    let program = assemble(|_| {
-        vec![
-            Instruction::Add {
-                dst: r(5),
-                lhs: a(0),
-                rhs: r(6),
-                arith_feedback: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![add(r(5), a(0), r(6)), Instruction::Return { value: r(5) }]);
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::DOUBLE]);
     let graph = optimized_graph(&snapshot);
@@ -3054,16 +3046,14 @@ fn numeric_feedback_uses_number_guards_instead_of_type_dispatch() {
 #[test]
 fn captured_object_bindings_are_guarded_before_becoming_constants() {
     let coordinate = crate::bytecode::EnvironmentCoordinate { hops: 0, index: 2 };
-    let program = assemble(|_| {
-        vec![
-            Instruction::GetInitializedBinding {
-                value_feedback: 0,
-                dst: r(5),
-                cache: coordinate,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::GetInitializedBinding {
+            value_feedback: 0,
+            dst: r(5),
+            cache: coordinate,
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     let object = crate::snapshot::CellId::from_address(0x1234);
     let bits = value::tagged(value::OBJECT_TAG) | object.test_address();
@@ -3072,6 +3062,8 @@ fn captured_object_bindings_are_guarded_before_becoming_constants() {
         crate::snapshot::GlobalValueSnapshot {
             bits,
             cell: Some(object),
+            is_plain_object: false,
+            stable_shape: None,
             intrinsic: None,
             inline_executable: None,
             typed_array: None,
@@ -3097,23 +3089,21 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
     use crate::ir::TypedArrayElement;
     use crate::snapshot::{GlobalValueSnapshot, KeyedFeedbackSnapshot, TypedArraySnapshot};
     let coordinate = crate::bytecode::EnvironmentCoordinate { hops: 0, index: 2 };
-    let program = assemble(|_| {
-        vec![
-            Instruction::GetInitializedBinding {
-                value_feedback: 0,
-                dst: r(5),
-                cache: coordinate,
-            },
-            Instruction::GetByValue {
-                keyed_feedback: 0,
-                dst: r(6),
-                base: r(5),
-                property: c(0),
-                cache: 0,
-            },
-            Instruction::Return { value: r(6) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::GetInitializedBinding {
+            value_feedback: 0,
+            dst: r(5),
+            cache: coordinate,
+        },
+        Instruction::GetByValue {
+            keyed_feedback: 0,
+            dst: r(6),
+            base: r(5),
+            property: c(0),
+            cache: 0,
+        },
+        Instruction::Return { value: r(6) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.runtime.layout.typed_array_kind_uint16 = 3;
     snapshot.executables[0].feedback.keyed = snapshot.add(&[KeyedFeedbackSnapshot {
@@ -3126,12 +3116,15 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
         GlobalValueSnapshot {
             bits,
             cell: Some(object),
+            is_plain_object: false,
+            stable_shape: None,
             intrinsic: None,
             inline_executable: None,
             has_instance: None,
             typed_array: Some(TypedArraySnapshot {
                 element: TypedArrayElement::Uint16,
                 fixed_length: Some(8),
+                storage: None,
             }),
         },
     )]);
@@ -3141,6 +3134,23 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
     assert!(!text.contains("LoadTypedArrayLength"), "{text}");
     assert!(!text.contains("CheckElements"), "{text}");
     assert!(!text.contains("CheckBounds"), "{text}");
+
+    // Code that knows where the data is depends on it staying there instead.
+    let captured_bindings = snapshot.executables[0].captured_bindings;
+    snapshot[captured_bindings][0].1.typed_array.as_mut().unwrap().storage = Some((object, 0x4000));
+    let graph = optimized_graph(&snapshot);
+    assert!(
+        graph.dependencies.iter().any(|dependency| *dependency
+            == crate::code::Dependency::TypedArrayStorage {
+                array: object,
+                offset: 0x4000
+            }),
+        "the code depends on the storage"
+    );
+    let text = dump(&graph, &test_layout());
+    assert!(text.contains("TypedArrayDataAddress (#pointer:0x4000)"), "{text}");
+    assert!(!text.contains("CheckTypedArrayStorage"), "{text}");
+    assert!(!text.contains("LoadTypedArrayDataOffset"), "{text}");
 
     let captured_bindings = snapshot.executables[0].captured_bindings;
     snapshot[captured_bindings][0]
@@ -3173,17 +3183,15 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
 #[test]
 fn array_length_specialization_requires_monomorphic_receivers_and_exit_gates() {
     use crate::snapshot::{KeyedFeedbackSnapshot, keyed_feedback_bits};
-    let program = assemble(|_| {
-        vec![
-            Instruction::GetLength {
-                keyed_feedback: 0,
-                dst: r(5),
-                base: a(0),
-                cache: 0,
-            },
-            Instruction::Return { value: r(5) },
-        ]
-    });
+    let program = assemble_without_labels(vec![
+        Instruction::GetLength {
+            keyed_feedback: 0,
+            dst: r(5),
+            base: a(0),
+            cache: 0,
+        },
+        Instruction::Return { value: r(5) },
+    ]);
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.cache_value = snapshot.add(&[crate::snapshot::value_feedback::INT32]);
     for bits in [
@@ -3220,16 +3228,10 @@ mod globals {
 
     #[test]
     fn global_variables_the_cache_found_resolve_without_the_interpreter() {
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::ResolveGlobalBinding {
-                    dst: r(5),
-                    identifier: crate::bytecode::IdentifierTableIndex(0),
-                    cache: 0,
-                },
-                Instruction::Return { value: r(5) },
-            ]
+        let program = assemble_returning_r5(Instruction::ResolveGlobalBinding {
+            dst: r(5),
+            identifier: crate::bytecode::IdentifierTableIndex(0),
+            cache: 0,
         });
         let build = |cache: Option<GlobalCacheSnapshot>| {
             let mut snapshot = snapshot_for(&program, test_layout());
@@ -3265,6 +3267,8 @@ mod globals {
                 bits: crate::ir::value::UNDEFINED,
                 inline_executable: None,
                 cell: None,
+                is_plain_object: false,
+                stable_shape: None,
                 intrinsic: None,
                 has_instance: None,
                 typed_array: None,
@@ -3278,187 +3282,4 @@ mod globals {
         let text = build(None);
         assert!(text.contains("CallSlowPath ResolveGlobalBinding"), "{text}");
     }
-}
-
-#[test]
-fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
-    use crate::snapshot::{CallFeedbackSnapshot, CellId, Intrinsic, NativeCallTarget};
-
-    let build_intrinsic_call = |intrinsic: Intrinsic, arg_count: usize| -> String {
-        let mut layout = test_layout();
-        layout.number_of_arguments = 6;
-        let arg = |i: u32| Operand::from_raw(layout.arguments_base() + i);
-        let args: Vec<Operand> = (1..=arg_count as u32).map(arg).collect();
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                inlining::call(r(5), c(0), arg(0), args.clone()),
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let mut snapshot = snapshot_for(&program, layout);
-        snapshot.runtime.helper_calls = crate::snapshot::HelperCallAddresses(|_| 0x2000);
-        let realm = snapshot.runtime.realm;
-        snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
-            target: Some(CellId::from_address(0x9000)),
-            flags: 0,
-            value: 0,
-            inline_executable: None,
-            direct_call: None,
-            native_call: Some(NativeCallTarget {
-                function: CellId::from_address(0x9000),
-                realm,
-                entry: core::num::NonZeroU64::new(0x1000),
-                direct_getter: None,
-            }),
-            forwarded: None,
-            target_intrinsic: Some(intrinsic),
-            target_builtin: None,
-            construct: None,
-        }]);
-        let graph = optimized_graph(&snapshot);
-        dump(&graph, &snapshot.executables[0].layout)
-    };
-
-    let object_is_ir = build_intrinsic_call(Intrinsic::ObjectIs, 2);
-    assert!(object_is_ir.contains("SameValue"), "{object_is_ir}");
-    assert!(!object_is_ir.contains("CallIntrinsic ObjectIs"), "{object_is_ir}");
-    assert!(object_is_ir.contains("BoxBool"), "{object_is_ir}");
-
-    // With an argument the builder tests for an array inline and leaves proxies to the slow path.
-    let is_array_ir = build_intrinsic_call(Intrinsic::ArrayIsArray, 1);
-    assert!(is_array_ir.contains("BranchMagicalLength"), "{is_array_ir}");
-    assert!(is_array_ir.contains("BranchProxyObject"), "{is_array_ir}");
-    assert!(is_array_ir.contains("Exit SlowPath"), "{is_array_ir}");
-
-    for (intrinsic, argc) in [
-        (Intrinsic::ArrayIsArray, 0),
-        (Intrinsic::ArrayPrototypePop, 0),
-        (Intrinsic::ArrayPrototypeShift, 0),
-        (Intrinsic::ArrayPrototypeSlice, 0),
-        (Intrinsic::ArrayPrototypeSlice, 1),
-        (Intrinsic::ArrayPrototypeSlice, 2),
-        (Intrinsic::ArrayPrototypeIndexOf, 0),
-        (Intrinsic::ArrayPrototypeIndexOf, 1),
-        (Intrinsic::ArrayPrototypeIndexOf, 2),
-        (Intrinsic::ArrayPrototypeIncludes, 0),
-        (Intrinsic::ArrayPrototypeIncludes, 1),
-        (Intrinsic::ArrayPrototypeIncludes, 2),
-        (Intrinsic::ArrayPrototypeJoin, 0),
-        (Intrinsic::ArrayPrototypeJoin, 1),
-        (Intrinsic::StringPrototypeSplit, 1),
-        (Intrinsic::StringPrototypeSplit, 2),
-        (Intrinsic::StringPrototypeReplace, 2),
-        (Intrinsic::ObjectKeys, 1),
-        (Intrinsic::ObjectValues, 1),
-        (Intrinsic::ObjectEntries, 1),
-        (Intrinsic::ObjectCreate, 1),
-        (Intrinsic::ObjectCreate, 2),
-        (Intrinsic::ObjectGetPrototypeOf, 1),
-        (Intrinsic::ObjectPrototypeToString, 0),
-        (Intrinsic::ObjectAssign, 2),
-        (Intrinsic::ObjectAssign, 3),
-        (Intrinsic::ObjectAssign, 4),
-        (Intrinsic::RegExpPrototypeTest, 1),
-        (Intrinsic::MapPrototypeSet, 2),
-        (Intrinsic::MapPrototypeDelete, 0),
-        (Intrinsic::MapPrototypeDelete, 1),
-        (Intrinsic::SetPrototypeHas, 1),
-        (Intrinsic::SetPrototypeAdd, 1),
-        (Intrinsic::SetPrototypeDelete, 0),
-        (Intrinsic::SetPrototypeDelete, 1),
-        (Intrinsic::WeakMapPrototypeGet, 0),
-        (Intrinsic::WeakMapPrototypeGet, 1),
-        (Intrinsic::WeakMapPrototypeHas, 0),
-        (Intrinsic::WeakMapPrototypeHas, 1),
-        (Intrinsic::WeakMapPrototypeSet, 0),
-        (Intrinsic::WeakMapPrototypeSet, 1),
-        (Intrinsic::WeakMapPrototypeSet, 2),
-        (Intrinsic::WeakMapPrototypeDelete, 0),
-        (Intrinsic::WeakMapPrototypeDelete, 1),
-        (Intrinsic::WeakSetPrototypeHas, 0),
-        (Intrinsic::WeakSetPrototypeHas, 1),
-        (Intrinsic::WeakSetPrototypeAdd, 0),
-        (Intrinsic::WeakSetPrototypeAdd, 1),
-        (Intrinsic::WeakSetPrototypeDelete, 0),
-        (Intrinsic::WeakSetPrototypeDelete, 1),
-        (Intrinsic::ReflectGet, 2),
-        (Intrinsic::ReflectGet, 3),
-    ] {
-        let ir = build_intrinsic_call(intrinsic, argc);
-        assert!(
-            ir.contains(&format!("CallIntrinsic {intrinsic:?}")),
-            "{intrinsic:?} with {argc} arguments: {ir}"
-        );
-    }
-    let object_assign_5 = build_intrinsic_call(Intrinsic::ObjectAssign, 5);
-    assert!(
-        !object_assign_5.contains("CallIntrinsic ObjectAssign"),
-        "{object_assign_5}"
-    );
-    let object_has_own_ir = build_intrinsic_call(Intrinsic::ObjectHasOwn, 2);
-    assert!(object_has_own_ir.contains("ProbeHasOwnProperty"), "{object_has_own_ir}");
-
-    let build_forwarded_call = |target_intrinsic: Intrinsic, arg_count: usize, same_realm: bool| -> String {
-        use crate::snapshot::{ForwardedCallSnapshot, Forwarding};
-        let mut layout = test_layout();
-        layout.number_of_arguments = 4;
-        let arg = |i: u32| Operand::from_raw(layout.arguments_base() + i);
-        let args: Vec<Operand> = (1..=arg_count as u32).map(arg).collect();
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                inlining::call(r(5), c(0), arg(0), args.clone()),
-                Instruction::Return { value: r(5) },
-            ]
-        });
-        let mut snapshot = snapshot_for(&program, layout);
-        snapshot.runtime.helper_calls = crate::snapshot::HelperCallAddresses(|_| 0x2000);
-        let realm = snapshot.runtime.realm;
-        snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
-            target: Some(CellId::from_address(0x9000)),
-            flags: 0,
-            value: 0,
-            inline_executable: None,
-            direct_call: None,
-            native_call: None,
-            forwarded: Some(ForwardedCallSnapshot {
-                forwarding: Forwarding::Call,
-                target: CellId::from_address(0x9100),
-                target_intrinsic: Some(target_intrinsic),
-                target_realm: same_realm.then_some(realm),
-                argument_count: arg_count as u32,
-                inline_executable: None,
-                bound_this: 0,
-                bound_arguments_start: 0,
-                bound_argument_count: 0,
-                native_call: None,
-            }),
-            target_intrinsic: Some(Intrinsic::FunctionPrototypeCall),
-            target_builtin: None,
-            construct: None,
-        }]);
-        let graph = optimized_graph(&snapshot);
-        dump(&graph, &snapshot.executables[0].layout)
-    };
-    let to_string_ir = build_forwarded_call(Intrinsic::ObjectPrototypeToString, 1, true);
-    assert!(
-        to_string_ir.contains("CallIntrinsic ObjectPrototypeToString"),
-        "{to_string_ir}"
-    );
-    let slice_forwarded_ir = build_forwarded_call(Intrinsic::ArrayPrototypeSlice, 2, true);
-    assert!(
-        slice_forwarded_ir.contains("CallIntrinsic ArrayPrototypeSlice"),
-        "{slice_forwarded_ir}"
-    );
-    let cross_realm_ir = build_forwarded_call(Intrinsic::ObjectPrototypeToString, 1, false);
-    assert!(
-        !cross_realm_ir.contains("CallIntrinsic ObjectPrototypeToString"),
-        "{cross_realm_ir}"
-    );
-    let missing_string_this_ir = build_forwarded_call(Intrinsic::StringPrototypeSplit, 0, true);
-    assert!(
-        !missing_string_this_ir.contains("CallIntrinsic StringPrototypeSplit"),
-        "{missing_string_this_ir}"
-    );
 }

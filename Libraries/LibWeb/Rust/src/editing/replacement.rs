@@ -10,11 +10,12 @@
 
 use core::ptr::NonNull;
 
-use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
+use ak::{Utf16String, Utf16StringUnits};
 
 use crate::css::property_metadata::property_id;
+use crate::css::style::redundant_inline_style::{InlineStyleRedundancy, inline_style_without_redundant_declarations};
 use crate::dom::editability::{editing_host, is_editable, is_editing_host};
-use crate::dom::hooks::{self, InlineStyleRedundancy};
+use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
@@ -1460,7 +1461,7 @@ fn remove_redundant_styles_from_inserted_content(
     main_thread: &mut MainThread<'_>,
     inserted_content: &mut InsertedContent<'_, '_>,
 ) {
-    let style = Utf16FlyString::from_utf8("style");
+    let style = ak::fly_string!("style");
     with_rooted_nodes(main_thread, |main_thread, styled_elements| {
         for current in connected(inserted_content.nodes).flat_map(NodeRef::inclusive_descendants) {
             if current.is_element() && has_attribute(main_thread, current, &style) {
@@ -1477,12 +1478,12 @@ fn remove_redundant_styles_from_inserted_content(
             if element.parent().is_none() {
                 continue;
             }
-            match hooks::inline_style_without_redundant_declarations(main_thread, element) {
-                InlineStyleRedundancy::Retained(None) => {}
-                InlineStyleRedundancy::Retained(Some(serialized_style)) => {
+            match inline_style_without_redundant_declarations(main_thread, element) {
+                InlineStyleRedundancy::None => {}
+                InlineStyleRedundancy::Some(serialized_style) => {
                     history::set_attribute_value(main_thread, element, &style, serialized_style);
                 }
-                InlineStyleRedundancy::AllRedundant => {
+                InlineStyleRedundancy::All => {
                     let should_unwrap = element.class_id().is_a(NodeClassId::HTMLSpanElement)
                         && attribute_count(element) == 1
                         && element.first_child().is_some();
@@ -1999,7 +2000,7 @@ fn replace_selection_with_inline_fragment(
         set_range_boundary(main_thread, range, insertion.boundary, StartOrEnd::Start);
         // SAFETY: The selection keeps its range alive.
         crate::dom::range::collapse(unsafe { range.as_ref() }.core(), true);
-        hooks::range_collapsed(main_thread, range);
+        crate::dom::range::boundary_points_set_in_owner_document(main_thread, range);
 
         inserted_content.insert_into_range(main_thread, range, fragment);
         remove_redundant_styles_from_inserted_content(main_thread, inserted_content);

@@ -9,6 +9,7 @@
 //! for compile jobs, the compile threads, installing the code, and entering and leaving it.
 
 pub mod allocation;
+pub mod big_int_operations;
 pub mod calls;
 pub mod code;
 pub mod compile_queue;
@@ -34,12 +35,18 @@ pub use crate::jit_options as options;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use ak::Column;
 use libgc_api::Trace;
+use libjs_jit::CompileFailure;
+use libjs_jit::asm::MacroAssembler;
+use libjs_jit::codegen;
+use libjs_jit::snapshot::RuntimeInfo;
 
 use crate::bytecode::executable::Executable;
+use crate::fast_hash::HashMap;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::visitor::Visitor;
@@ -110,9 +117,8 @@ fn outermost_frame_above(vm: &Vm, frame: NonNull<ExecutionContext>) -> Option<No
 }
 
 /// What calls of an executable without JIT code enter through its slot in the JIT entry table.
-pub fn not_compiled_call_entry() -> *const core::ffi::c_void {
-    libjs_runtime_macros::jit_function_address!(entry_exit::libjs_jit_not_compiled_call_entry)
-        as *const core::ffi::c_void
+pub fn not_compiled_call_entry() -> code::JitEntry {
+    entry_exit::libjs_jit_not_compiled_call_entry
 }
 
 /// Which interpreter handlers an executable's frames run with. Each tier's value is the index of its dispatch table
@@ -205,6 +211,8 @@ pub struct JitState {
     stress_invalidation_countdown: Cell<u32>,
     /// With the "coverage" option, how often each coverage key was counted.
     coverage: RefCell<BTreeMap<String, u64>>,
+    /// How often a runtime helper declined through `declined()` in helper_calls.rs (see `jit.helperDeclineCount()`).
+    helper_declines: Cell<u64>,
     /// The dispatch table of executables that warm up, see `InterpreterTier::WarmingUp`. Only built while the
     /// interpreter collects feedback.
     pub(crate) warming_up_dispatch_table: Option<Box<DispatchTable>>,
@@ -239,14 +247,10 @@ pub struct JitState {
     /// The call stub JIT code shares (see `libjs_jit::codegen::generate_call_stub()`), generated the first time a
     /// compile job needs it, if there is one.
     call_stub: OnceCell<Option<ExecutableMemory>>,
-    /// The call forwarding stub JIT code shares for `Op::CallForwardingArguments`.
-    call_forwarding_stub: OnceCell<Option<ExecutableMemory>>,
-    /// The accessor get stub JIT code shares for `CallSlowPath(GetById)`.
-    get_by_id_accessor_stub: OnceCell<Option<ExecutableMemory>>,
-    /// The prototype setter stub JIT code shares for `CallSlowPath(PutByValue)`.
-    put_by_value_setter_stub: OnceCell<Option<ExecutableMemory>>,
     /// The construct stub JIT code shares (see `libjs_jit::codegen::generate_construct_stub()`).
     construct_stub: OnceCell<Option<ExecutableMemory>>,
+    /// The stub JIT code dumps the registers with (see `libjs_jit::codegen::generate_register_dump_stub()`).
+    register_dump_stub: OnceCell<Option<ExecutableMemory>>,
     /// The installed code that depends on things staying as they are.
     pub(crate) dependents: dependencies::Dependents,
     /// The id the next installed code gets (see `JitCode::id()`).
@@ -255,6 +259,8 @@ pub struct JitState {
     pub(crate) htmldda_objects_exist: Cell<bool>,
     /// What the hints did, unless the "no-hints" option is given (see `hints`).
     pub(crate) hint_stats: hints::HintStats,
+    /// Identity of the VM whose runtime stubs and memory regions appear in compiled templates.
+    template_owner: std::sync::Arc<()>,
     /// Counters for cross-realm relinkable JIT templates (see `template`).
     pub(crate) template_stats: template::TemplateStats,
     /// Per-VM scratch caches for cross-realm template capture and relinking (cleared on every GC).
@@ -293,6 +299,7 @@ impl JitState {
             relocates_code: Cell::new(false),
             stress_invalidation_countdown,
             coverage: RefCell::default(),
+            helper_declines: Cell::new(0),
             warming_up_dispatch_table,
             unprofiled_dispatch_table,
             entry_table,
@@ -309,14 +316,13 @@ impl JitState {
             snapshot_scratch: RefCell::new(None),
             entry_trampoline: OnceCell::new(),
             call_stub: OnceCell::new(),
-            call_forwarding_stub: OnceCell::new(),
-            get_by_id_accessor_stub: OnceCell::new(),
-            put_by_value_setter_stub: OnceCell::new(),
             construct_stub: OnceCell::new(),
+            register_dump_stub: OnceCell::new(),
             dependents: dependencies::Dependents::default(),
             next_code_id: Cell::new(1),
             htmldda_objects_exist: Cell::new(false),
             hint_stats: hints::HintStats::default(),
+            template_owner: std::sync::Arc::new(()),
             template_stats: template::TemplateStats::default(),
             template_caches: RefCell::default(),
         }
@@ -456,6 +462,17 @@ impl JitState {
         self.count_coverage_key(&key.to_string());
     }
 
+    /// Counts a decline of a runtime helper of a builtin, after which JIT code calls the builtin.
+    #[cold]
+    pub(crate) fn count_helper_decline(&self) {
+        self.helper_declines.set(self.helper_declines.get() + 1);
+    }
+
+    /// How often a runtime helper of a builtin declined.
+    pub(crate) fn helper_decline_count(&self) -> u64 {
+        self.helper_declines.get()
+    }
+
     #[cold]
     #[inline(never)]
     fn count_coverage_key(&self, key: &str) {
@@ -530,6 +547,12 @@ impl JitState {
     pub(crate) fn add_job(&self, job: CompileJob, _defer_gc: &DeferGc<'_>) -> u64 {
         let id = self.next_job_id.get();
         self.next_job_id.set(id + 1);
+        let current = &job.executable.jit_state().queued_job_id;
+        assert_eq!(
+            current.replace(id),
+            0,
+            "an executable can wait for one compile at a time"
+        );
         self.jobs.borrow_mut().insert(id, job);
         id
     }
@@ -539,29 +562,42 @@ impl JitState {
         !self.jobs.borrow().is_empty()
     }
 
+    /// Whether a compile job for `executable` runs.
+    pub(crate) fn has_compile_job_of(&self, executable: &Executable) -> bool {
+        executable
+            .jit_state_if_created()
+            .is_some_and(|state| state.queued_job_id.get() != 0)
+    }
+
     /// Forgets every compile job, whose results are dropped when they finish.
     pub(crate) fn abandon_compile_jobs(&self) {
-        self.jobs.borrow_mut().clear();
+        for (_, job) in self.jobs.borrow_mut().drain() {
+            job.executable.jit_state().queued_job_id.set(0);
+        }
     }
 
     /// Forgets the compile job of `executable`, whose result is dropped when it finishes.
     pub(crate) fn abandon_compile_job_of(&self, executable: &Executable) {
-        self.jobs
-            .borrow_mut()
-            .retain(|_, job| !core::ptr::eq(job.executable.as_ptr(), executable));
+        if let Some(state) = executable.jit_state_if_created() {
+            let id = state.queued_job_id.replace(0);
+            if id != 0 {
+                self.jobs.borrow_mut().remove(&id);
+            }
+        }
     }
 
     pub(crate) fn take_job<'d>(&self, id: u64, defer_gc: &'d DeferGc<'_>) -> Option<Deferred<'d, CompileJob>> {
-        self.jobs.borrow_mut().remove(&id).map(|job| defer_gc.cover(job))
+        let job = self.jobs.borrow_mut().remove(&id)?;
+        job.executable.jit_state().queued_job_id.set(0);
+        Some(defer_gc.cover(job))
     }
 
     /// The entry trampoline (see `libjs_jit::codegen::generate_entry_trampoline()`).
-    pub(crate) fn entry_trampoline(&self, heap_region_base: u64) -> EntryTrampoline {
+    pub(crate) fn entry_trampoline(&self) -> EntryTrampoline {
         self.entry_trampoline
             .get_or_init(|| {
-                let code =
-                    libjs_jit::codegen::generate_entry_trampoline::<libjs_jit::asm::MacroAssembler>(heap_region_base)
-                        .expect("the entry trampoline can be generated");
+                let code = libjs_jit::codegen::generate_entry_trampoline::<libjs_jit::asm::MacroAssembler>()
+                    .expect("the entry trampoline can be generated");
                 // NB: On Windows, the trampoline goes first in a chunk of its own, whose unwind info then describes
                 //     its prologue: native code calls it, and keeps no frame pointer that a stack walk from the
                 //     prologue could take for the trampoline's.
@@ -584,61 +620,46 @@ impl JitState {
             .1
     }
 
-    /// Installs the five shared call/accessor/construct runtime stubs in one executable-memory allocation batch.
-    pub(crate) fn install_runtime_stubs(
+    /// The address of the call stub for code with this runtime info (whose call stub address is not set yet), or 0.
+    pub(crate) fn call_stub(&self, runtime: &RuntimeInfo) -> u64 {
+        self.stub(&self.call_stub, "call stub", || {
+            codegen::generate_call_stub::<MacroAssembler>(runtime)
+        })
+    }
+
+    /// The address of the construct stub for code with this runtime info, or 0.
+    pub(crate) fn construct_stub(&self, runtime: &RuntimeInfo) -> u64 {
+        self.stub(&self.construct_stub, "construct stub", || {
+            codegen::generate_construct_stub::<MacroAssembler>(runtime)
+        })
+    }
+
+    /// The address of the stub that exits of code with this runtime info dump the registers with.
+    pub(crate) fn register_dump_stub(&self, runtime: &RuntimeInfo) -> u64 {
+        self.stub(&self.register_dump_stub, "register dump stub", || {
+            codegen::generate_register_dump_stub::<MacroAssembler>(runtime).map(Some)
+        })
+    }
+
+    /// The address of the stub in `cell`, which `generate` generates the first time, or 0 if there is none.
+    fn stub(
         &self,
-        runtime: &libjs_jit::snapshot::RuntimeInfo,
-    ) -> (u64, u64, u64, u64, u64) {
-        let addr = |cell: &OnceCell<Option<ExecutableMemory>>| {
-            cell.get().and_then(Option::as_ref).map_or(0, |m| m.address() as u64)
-        };
-        if self.call_stub.get().is_some() {
-            return (
-                addr(&self.call_stub),
-                addr(&self.call_forwarding_stub),
-                addr(&self.get_by_id_accessor_stub),
-                addr(&self.put_by_value_setter_stub),
-                addr(&self.construct_stub),
-            );
-        }
-        let codes = [
-            libjs_jit::codegen::generate_call_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                .expect("the call stub compiles"),
-            libjs_jit::codegen::generate_call_forwarding_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                .expect("the call forwarding stub compiles"),
-            libjs_jit::codegen::generate_get_by_id_accessor_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                .expect("the get_by_id accessor stub compiles"),
-            libjs_jit::codegen::generate_put_by_value_setter_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                .expect("the put_by_value setter stub compiles"),
-            libjs_jit::codegen::generate_construct_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                .expect("the construct stub compiles"),
-        ];
-        let cells_and_names = [
-            (&self.call_stub, "call stub"),
-            (&self.call_forwarding_stub, "call forwarding stub"),
-            (&self.get_by_id_accessor_stub, "get_by_id accessor stub"),
-            (&self.put_by_value_setter_stub, "put_by_value setter stub"),
-            (&self.construct_stub, "construct stub"),
-        ];
-        let mut blocks = Vec::with_capacity(5);
-        let mut names = Vec::with_capacity(5);
-        for (code, &(_, name)) in codes.iter().zip(&cells_and_names) {
-            if let Some(code) = code.as_ref() {
-                blocks.push(executable_memory::CodeBlock::all(&code[..]));
-                names.push(name);
-            }
-        }
-        let memories = ExecutableMemory::allocate(&self.code_allocator, &blocks, &names, self.options.perf_map);
-        let mut mem_iter = memories.into_iter();
-        let mut addrs = [0u64; 5];
-        for (idx, (code, &(cell, _))) in codes.iter().zip(&cells_and_names).enumerate() {
-            let mem = if code.is_some() { mem_iter.next() } else { None };
-            if let Some(m) = mem.as_ref() {
-                addrs[idx] = m.address() as u64;
-            }
-            let _ = cell.set(mem);
-        }
-        (addrs[0], addrs[1], addrs[2], addrs[3], addrs[4])
+        cell: &OnceCell<Option<ExecutableMemory>>,
+        name: &str,
+        generate: impl FnOnce() -> Result<Option<Column<u8>>, CompileFailure>,
+    ) -> u64 {
+        cell.get_or_init(|| {
+            let code = generate().unwrap_or_else(|failure| panic!("the {name} compiles: {failure:?}"))?;
+            ExecutableMemory::allocate(
+                &self.code_allocator,
+                &[executable_memory::CodeBlock::all(&code[..])],
+                &[name],
+                self.options.perf_map,
+            )
+            .pop()
+        })
+        .as_ref()
+        .map_or(0, |memory| memory.address() as u64)
     }
 
     pub(crate) fn runtime_function_addresses(&self) -> &runtime_info::RuntimeFunctionAddresses {

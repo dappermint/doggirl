@@ -23,11 +23,13 @@
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebView/AuthenticationStore.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/FetchController.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/NavigationParams.h>
 #include <LibWebView/OngoingNavigation.h>
+#include <LibWebView/PageCoverHold.h>
 #include <LibWebView/ServiceWorkerNavigationBody.h>
 
 namespace WebView {
@@ -73,12 +75,21 @@ public:
     RefPtr<PartitionedRequestServerClient> response_body_client() const { return m_network_loader->client(); }
     // The RequestServer request the response body arrives through, once the navigation params name one.
     RefPtr<Requests::Request> response_body_request() const;
-    // The same-site context of the navigation's request, which a download of the response resumes with.
-    HTTP::Cookie::SameSiteContext same_site_context() const;
+    // The navigation's request, which a download of the response takes the context of its own requests from.
+    RefPtr<Web::Fetch::Infrastructure::Request const> request() const { return m_request; }
 
     // Stops creating the navigation params unless the completion steps have run. They do not run after it.
     Web::HTML::PendingSessionHistoryEntryDescriptor take_history_entry() { return move(m_population_request.history_entry); }
+    RefPtr<PageCoverHold> take_page_cover_hold() { return move(m_page_cover_hold); }
     void cancel();
+
+    // The URL that is being fetched, which is that of the last redirect so far.
+    Optional<URL::URL const&> url_being_fetched() const
+    {
+        if (!m_fetch_controller)
+            return {};
+        return m_current_url;
+    }
 
     // While the fetch waits for a response, a change of the navigable's ongoing navigation away from the request's
     // navigation stops it, and the completion steps run with null navigation params.
@@ -101,6 +112,11 @@ private:
     void report_violation_of_request(Web::ContentSecurityPolicy::RequestViolation const&);
     void report_transport_activity(Web::Fetch::Engine::Event::TransportActivity const&);
     void process_response(NonnullRefPtr<Web::Fetch::Infrastructure::Response const> const&, Web::Fetch::Engine::LocalBodyPresentation);
+    bool prompt_for_credentials();
+    void cancel_the_prompt_for_credentials();
+    Utf16String top_level_site_of_authentication_entries() const;
+    void fetch_with_credentials(ByteString const& realm, AuthenticationStore::Credentials);
+    void fetch_again_with_authentication_entry(AuthenticationStore::EntryId);
     NonnullRefPtr<Web::HTML::PolicyContainer> create_a_policy_container_from_a_fetch_response(Web::Fetch::Infrastructure::Response const&, bool environment_is_a_non_secure_context) const;
     void finish();
 
@@ -134,6 +150,12 @@ private:
     // The ids DevTools knows the navigation's RequestServer requests by.
     HashMap<Web::Fetch::Engine::TransportId, u64> m_devtools_request_ids;
     bool m_cancelled { false };
+    // Whether the response is one of a service worker that has no URL of the origin of the request.
+    bool m_service_worker_response_has_no_url { false };
+    bool m_is_prompting_for_credentials { false };
+    Optional<u64> m_authentication_request;
+    Optional<AuthenticationStore::EntryId> m_authentication_entry_of_the_prompt;
+    RefPtr<PageCoverHold> m_page_cover_hold;
 };
 
 }

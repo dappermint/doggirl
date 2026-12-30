@@ -13,6 +13,7 @@ from typing import TextIO
 from typing import Union
 
 from Generators.libweb_bindings.context import GenerationContext
+from Generators.libweb_bindings.property_keys import rust_property_key
 from Generators.libweb_bindings.rust_names import rust_identifier
 from Generators.libweb_bindings.rust_names import rust_local_name
 from Generators.libweb_bindings.rust_types import DECIMAL_LITERAL
@@ -25,10 +26,10 @@ from Generators.libweb_bindings.rust_types import cpp_interface
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
 from Generators.libweb_bindings.rust_types import dictionary_holds_sequence_of_cells
 from Generators.libweb_bindings.rust_types import dom_node_interface
-from Generators.libweb_bindings.rust_types import dom_range_interface
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
 from Generators.libweb_bindings.rust_types import is_callback_interface
+from Generators.libweb_bindings.rust_types import is_event_interface
 from Generators.libweb_bindings.rust_types import is_named_union
 from Generators.libweb_bindings.rust_types import is_promise_type
 from Generators.libweb_bindings.rust_types import is_record_of_cells
@@ -37,7 +38,6 @@ from Generators.libweb_bindings.rust_types import is_unnamed_union_of_cpp_interf
 from Generators.libweb_bindings.rust_types import is_window_proxy
 from Generators.libweb_bindings.rust_types import member_other_than_undefined
 from Generators.libweb_bindings.rust_types import node_class_name
-from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import resolved_dictionary
 from Generators.libweb_bindings.rust_types import runtime_union_type
 from Generators.libweb_bindings.rust_types import rust_any_interface_path
@@ -63,10 +63,7 @@ from Utils.webidl_parser import IDLUnionType
 from Utils.webidl_parser import Interface
 from Utils.webidl_parser import OperationParameter
 
-# NB: CSSOMString is a string type that an implementation chooses, https://drafts.csswg.org/cssom/#cssomstring-type,
-#     and it is a DOMString here, as it is in the C++ bindings.
-DOM_STRING_TYPES = ("CSSOMString", "DOMString")
-STRING_TYPES = ("ByteString", *DOM_STRING_TYPES, "USVString")
+STRING_TYPES = ("ByteString", "DOMString", "USVString")
 
 
 def buffer_source_rules(idl_type: IDLType, parameter_attributes: dict[str, str]) -> str:
@@ -88,6 +85,7 @@ def rust_to_idl_value(
     context: GenerationContext,
     what: str,
     keeps_cells_alive: bool = False,
+    uses_iterator_method: bool = False,
 ) -> str:
     """An expression of type ThrowCompletionOr<T> that converts the JS value to the IDL value. The identifier is the
     name of the parameter or member that the value is of, which the errors of some conversions name. The value can be
@@ -110,7 +108,7 @@ def rust_to_idl_value(
         string_members = [
             member_type
             for member_type in union_member_types(idl_type, context)
-            if member_type.name in DOM_STRING_TYPES and not member_type.nullable
+            if member_type.name == "DOMString" and not member_type.nullable
         ]
         if len(string_members) == 1 and not any(
             member_type.nullable or context.dictionary(member_type) is not None
@@ -140,7 +138,7 @@ def rust_to_idl_value(
             # 1. If V is null and the conversion is to an IDL type associated with the [LegacyNullToEmptyString]
             #    extended attribute, then return the DOMString value that represents the empty string.
             return f"if {value}.is_null() {{ Ok({variant}(Utf16String::default())) }} else {{ {conversion} }}"
-    if "LegacyNullToEmptyString" in attributes and (idl_type.nullable or name not in DOM_STRING_TYPES):
+    if "LegacyNullToEmptyString" in attributes and (idl_type.nullable or name != "DOMString"):
         raise UnsupportedByRustBindings(
             f"{what} has the type {idl_type} with [LegacyNullToEmptyString], which applies to DOMString only"
         )
@@ -159,9 +157,15 @@ def rust_to_idl_value(
     if isinstance(idl_type, IDLParameterizedType) and idl_type.name in ("sequence", "FrozenArray"):
         if keeps_cells_alive and is_sequence_of_cells(idl_type, context):
             element = rust_to_idl_value(idl_type.parameters[0], {}, "value", identifier, context, what)
-            return f"sequence_from_js(vm, {value}, MarkedVec::new(vm), |value| {element})"
-        element = rust_sequence_element_to_idl_value(idl_type, identifier, context, what)
-        return f"sequence_from_js(vm, {value}, Vec::new(), |value| {element})"
+            storage = "MarkedVec::new(vm)"
+        else:
+            element = rust_sequence_element_to_idl_value(idl_type, identifier, context, what)
+            storage = "Vec::new()"
+        # 14. If i = d and method is not undefined, then
+        if uses_iterator_method:
+            # 4. Append to values the result of creating a sequence of type T from V and method.
+            return f"sequence_from_iterable(vm, {value}, method, {storage}, |value| {element})"
+        return f"sequence_from_js(vm, {value}, {storage}, |value| {element})"
     if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "record":
         if keeps_cells_alive and is_record_of_cells(idl_type, context):
             key = rust_to_idl_value(idl_type.parameters[0], {}, "key", identifier, context, what)
@@ -176,7 +180,7 @@ def rust_to_idl_value(
         raise UnsupportedByRustBindings(
             f"{what} has the type {idl_type}, which the Rust bindings do not convert to yet"
         )
-    if name in DOM_STRING_TYPES:
+    if name == "DOMString":
         if "LegacyNullToEmptyString" in attributes:
             return f"to_dom_string_treating_null_as_empty(vm, {value})"
         return f"to_dom_string(vm, {value})"
@@ -249,11 +253,6 @@ def rust_to_idl_value(
     interface = dom_node_interface(idl_type, context)
     if interface is not None:
         return f'to_dom_node(vm, {value}, NodeClassId::{node_class_name(interface, context)}, "{interface.name}")'
-    interface = dom_range_interface(idl_type, context)
-    if interface is not None:
-        return (
-            f'to_dom_range(vm, {value}, RangeInterface::{range_interface_name(interface, context)}, "{interface.name}")'
-        )
     interface = cpp_interface(idl_type, context)
     if interface is not None:
         return f'to_cpp_interface(vm, {value}, {cpp_interface_name_constant(interface)}, "{interface.name}")'
@@ -334,7 +333,7 @@ class UnionMembers:
     shared_array_buffer_type: Optional[IDLType] = None
     array_buffer_view_type: Optional[IDLType] = None
     typed_array_types: List[IDLType] = field(default_factory=list)
-    enumeration_types: List[IDLType] = field(default_factory=list)
+    enumeration_type: Optional[IDLType] = None
     # The interfaces, implemented in either language, in the order of the union.
     interface_types: List[IDLType] = field(default_factory=list)
     callback_function_type: Optional[IDLType] = None
@@ -342,7 +341,7 @@ class UnionMembers:
     @property
     def names_numeric_argument(self) -> bool:
         return (
-            bool(self.enumeration_types)
+            self.enumeration_type is not None
             and self.numeric_type is not None
             and self.numeric_type.name
             in (
@@ -375,8 +374,8 @@ def union_members_by_kind(union_type: IDLUnionType, context: GenerationContext, 
             members.numeric_type = member_type
         elif member_type.name == "boolean" and members.boolean_type is None:
             members.boolean_type = member_type
-        elif context.enumeration(member_type) is not None:
-            members.enumeration_types.append(member_type)
+        elif context.enumeration(member_type) is not None and members.enumeration_type is None:
+            members.enumeration_type = member_type
         elif member_type.name in TYPED_ARRAY_NAMES:
             members.typed_array_types.append(member_type)
         elif (
@@ -404,6 +403,8 @@ def union_members_by_kind(union_type: IDLUnionType, context: GenerationContext, 
                 f"{what} has the union type {union_type}, and the Rust bindings do not convert a JS value to a "
                 f"union with the member {member_type} yet"
             )
+    if members.string_type is not None and members.enumeration_type is not None:
+        raise UnsupportedByRustBindings(f"{what} has indistinguishable string members in {union_type}")
     return members
 
 
@@ -428,7 +429,7 @@ def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: 
     if idl_type_name == "USVString":
         return f'UsvString::from_ascii(b"{string}")'
     if idl_type_name == "ByteString":
-        return f'ByteString::from_bytes(b"{string}".to_vec())'
+        return f'ByteString::from_bytes(b"{string}")'
     return f'Utf16String::from_ascii(b"{string}")'
 
 
@@ -489,7 +490,7 @@ def rust_default_value(
         string_literal = None if string_type is None else rust_string_literal(default_value, string_type.name, what)
         if string_type is not None and string_literal is not None:
             return f"{union_path}::{rust_union_variant(string_type)}({string_literal})"
-        for enumeration_type in union_members.enumeration_types:
+        if (enumeration_type := union_members.enumeration_type) is not None:
             enumeration = context.enumeration(enumeration_type)
             assert enumeration is not None
             if default_value is not None and default_value[1:-1] in enumeration.values:
@@ -528,7 +529,6 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     one that does not match the members of the dictionary does not compile."""
     path = rust_dictionary_path(dictionary, context)
     holds_sequence_of_cells = dictionary_holds_sequence_of_cells(dictionary, context)
-    keys = []
     conversions = []
     empty_fields = []
     parent_field = []
@@ -549,10 +549,6 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     for member in dictionary.members:
         what = f"{dictionary.name}.{member.name}"
         local = rust_local_name(member.name)
-        key = f"{rust_identifier(member.name).removeprefix('r#').rstrip('_').upper()}_KEY"
-        keys.append(
-            f'            static {key}: LazyLock<PropertyKey> = LazyLock::new(|| PropertyKey::from_utf8("{member.name}"));\n'
-        )
         conversion = rust_to_idl_value(
             member.type,
             member.extended_attributes,
@@ -578,7 +574,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
             present = f"Some({conversion}?)"
             empty_fields.append(f"{rust_identifier(member.name)}: None")
         conversions.append(
-            f"""            let {local} = match dictionary_member(vm, object, &{key})? {{
+            f"""            let {local} = match dictionary_member(vm, object, {rust_property_key(member.name)})? {{
                 Some(member) => {present},
                 None => {missing},
             }};
@@ -607,7 +603,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     /// whose struct keeps the sequences of its members alive for as long as the reference to the VM lives.
     impl<'vm> {path}<'vm> {{
         pub(crate) fn from_js(vm: &'vm Vm, value: Value) -> ThrowCompletionOr<Self> {{
-{"".join(keys)}            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
+            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
 {parent_conversion}{"".join(conversions)}            Ok(Self {{ {fields} }})
         }}
 {empty}    }}
@@ -619,7 +615,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     /// The conversion of a JS value to the dictionary {dictionary.name}, https://webidl.spec.whatwg.org/#js-dictionary
     impl FromJs for {path} {{
         fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
-{"".join(keys)}            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
+            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
 {parent_conversion}{"".join(conversions)}            Ok(Self {{ {fields} }})
         }}
     }}
@@ -647,13 +643,28 @@ def write_enumeration_from_js(out: TextIO, context: GenerationContext, enumerati
     )
     out.write(
         f"""
-    /// The conversion of a JS value to the enumeration {enumeration.name},
-    /// https://webidl.spec.whatwg.org/#js-enumeration
-    impl FromJs for {rust_enumeration_path(enumeration, context)} {{
-        fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
-            Ok(match to_enumeration_value(vm, value, "{enumeration.name}", &[{values}])? {{
-{arms}                _ => unreachable!("the value is one of the values of the enumeration"),
+    impl Enumeration for {rust_enumeration_path(enumeration, context)} {{
+        fn from_string(s: &Utf16String) -> Option<Self> {{
+            let index = crate::bindings::conversions::enumeration_index(s, &[{values}])?;
+            Some(match index {{
+{arms}                _ => unreachable!("index is within the enumeration values"),
             }})
+        }}
+    }}
+
+    impl FromJs for {rust_enumeration_path(enumeration, context)} {{
+        // https://webidl.spec.whatwg.org/#js-to-enumeration
+        fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
+            // 1. Let S be the result of calling ? ToString(V).
+            let s = value.to_utf16_string(vm)?;
+
+            // 2. If S is not one of E’s enumeration values, then throw a TypeError.
+            let Some(value) = <Self as Enumeration>::from_string(&s) else {{
+                return vm.throw_completion(ErrorKind::TypeError, ErrorType::InvalidEnumerationValue, &[&s, &"{enumeration.name}"]);
+            }};
+
+            // 3. Return the enumeration value of type E that is equal to S.
+            Ok(value)
         }}
     }}
 """
@@ -664,6 +675,7 @@ def write_any_interface_from_js(out: TextIO, interface: Interface, context: Gene
     """The conversion of a JS value to the enum of an object of an interface that others inherit from,
     rust_any_interface_path(), whose variant is the interface of the object."""
     interface_path = rust_interface_path(interface)
+    any_interface_path = rust_any_interface_path(interface)
     arms = "".join(
         f"""                if let Some(object) = implementation_if::<{rust_interface_path(implementing)}>(value.as_object()) {{
                     return Ok(Self::{implementing.name}(object));
@@ -671,17 +683,21 @@ def write_any_interface_from_js(out: TextIO, interface: Interface, context: Gene
 """
         for implementing in [interface] + inheriting_interfaces(interface, context)
     )
+    arms += """                unreachable!("a wrapper of the interface wraps an object of it or of an interface that inherits from it");
+"""
+    if is_event_interface(interface, context):
+        arms = f"""                return Ok({any_interface_path}::of_wrapper(value.as_object()));
+"""
     out.write(
         f"""
     /// The conversion of a JS value to an object of the interface {interface.name} or of one that inherits from it,
     /// https://webidl.spec.whatwg.org/#js-interface
-    impl FromJs for {rust_any_interface_path(interface)} {{
+    impl FromJs for {any_interface_path} {{
         fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
             // 1. If V implements I, then return the IDL interface type value that represents a reference to that
             //    platform object.
             if value.is_object() && is_host_instance_of(&value.as_object(), <{interface_path} as Interface>::wrapper_class()) {{
-{arms}                unreachable!("a wrapper of the interface wraps an object of it or of an interface that inherits from it");
-            }}
+{arms}            }}
             // 2. Throw a TypeError.
             vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"{interface.name}"])
         }}
@@ -698,7 +714,7 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
     members = union_members_by_kind(union_type, context, what)
     holds_sequence_of_cells = union_holds_sequence_of_cells(union_type, context)
     dictionary_type = members.dictionary_type
-    string_type = members.string_type
+    string_type = members.string_type or members.enumeration_type
     array_buffer_type = members.array_buffer_type
     shared_array_buffer_type = members.shared_array_buffer_type
     array_buffer_view_type = members.array_buffer_view_type
@@ -747,8 +763,6 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
                 )
                 continue
             interface = context.interfaces[interface_type.name]
-            if dom_range_interface(interface_type, context) is not None:
-                raise UnsupportedByRustBindings(f"{union_type} holds a range, which the Rust bindings do not convert")
             if dom_node_interface(interface_type, context) is not None:
                 steps.append(
                     f"""                if let Some(node) = DomNode::of_wrapper(&value.as_object(), NodeClassId::{node_class_name(interface, context)}) {{
@@ -986,23 +1000,6 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
             }}
 """
         )
-    if members.enumeration_types:
-        steps.append(
-            "            if value.is_string() {\n                let enumeration_string = to_dom_string(vm, value)?;\n"
-        )
-        for enumeration_type in members.enumeration_types:
-            enumeration = context.enumeration(enumeration_type)
-            assert enumeration is not None
-            path_to_enumeration = rust_enumeration_path(enumeration, context)
-            for enumeration_value in enumeration.values:
-                variant = rust_enumeration_variant(enumeration_value, enumeration)
-                steps.append(
-                    f'''                if enumeration_string == Utf16String::from_ascii(b"{enumeration_value}") {{
-                    return Ok(Self::{rust_union_variant(enumeration_type)}({path_to_enumeration}::{variant}));
-                }}
-'''
-                )
-        steps.append("            }\n")
     if string_type is not None:
         conversion = rust_to_idl_value(string_type, {}, "value", "value", context, what)
         steps.append(

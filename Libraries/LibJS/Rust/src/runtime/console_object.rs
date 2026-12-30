@@ -4,21 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
-use ak::Utf16FlyString;
-
 use crate::console::Console;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::console_object_prototype::ConsoleObjectPrototype;
-use crate::runtime::native_function::raw_native;
+use crate::runtime::native_function::{RawNativeFunctionPointer, raw_native};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -27,13 +24,16 @@ use crate::runtime::realm::Realm;
 #[derive(libgc_api::Trace)]
 pub struct ConsoleObject {
     base: Object,
-    console: Cell<Option<Gc<Console>>>,
+    console: RecordedCell<Option<Gc<Console>>>,
 }
 
 define_object_class!(ConsoleObject, extends: [Object], methods: {
     initialize: ConsoleObject::initialize,
     ..ORDINARY_OBJECT_METHODS
 });
+
+/// console.assert, which JIT code skips where its condition is truthy: it does nothing then.
+pub(crate) static ASSERT_FUNCTION: RawNativeFunctionPointer = raw_native!(ConsoleObject::assert_);
 
 fn create_console_prototype(vm: &Vm, realm: Gc<Realm>) -> Gc<ConsoleObjectPrototype> {
     ConsoleObjectPrototype::create(vm, realm)
@@ -56,7 +56,7 @@ impl ConsoleObject {
                 Some(prototype.upcast()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            console: Cell::new(None),
+            console: RecordedCell::new(None),
         })
     }
 
@@ -66,12 +66,12 @@ impl ConsoleObject {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let this: &ConsoleObject = cast_ref(object);
-        let names = &vm.names;
+        let names = &NAMES;
         this.console.set(Some(Console::create(vm, realm)));
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE);
         let define =
             |name: &PropertyKey, function| object.define_native_function(vm, realm, name, function, 0, attr, None);
-        define(&names.assert, raw_native!(ConsoleObject::assert_));
+        define(&names.assert, ASSERT_FUNCTION);
         define(&names.clear, raw_native!(ConsoleObject::clear));
         define(&names.debug, raw_native!(ConsoleObject::debug));
         define(&names.error, raw_native!(ConsoleObject::error));
@@ -96,15 +96,7 @@ impl ConsoleObject {
         define(&names.profileEnd, raw_native!(ConsoleObject::do_nothing));
         define(&names.timeStamp, raw_native!(ConsoleObject::do_nothing));
 
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("console"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "console");
     }
 
     // 1.1.1. assert(condition, ...data), https://console.spec.whatwg.org/#assert

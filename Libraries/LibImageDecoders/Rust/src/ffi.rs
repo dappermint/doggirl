@@ -4,46 +4,87 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
+use crate::image_decoder::{DecodeError, GainMap, OpenImage, catch_panic_or};
+use ak::Span;
+use libimagedecoderclient_rust::frame::DecodedImageFrame;
+use libimagedecoderclient_rust::image::IntSize;
+use libipc_rust::cpp_connection::{RawAttachment, encode_for_cpp};
+use std::ffi::c_void;
+use std::sync::Arc;
 
-pub(crate) fn catch_panic_or<F: FnOnce() -> R, R>(fallback: R, f: F) -> R {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(result) => result,
-        Err(payload) => {
-            if let Some(message) = payload.downcast_ref::<&str>() {
-                ak::warnln!("Rust panic at image decoder FFI boundary: {message}");
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                ak::warnln!("Rust panic at image decoder FFI boundary: {message}");
-            } else {
-                ak::warnln!("Rust panic at image decoder FFI boundary");
-            }
-            fallback
-        }
-    }
+#[repr(C)]
+pub struct ImageDescription {
+    pub size: IntSize,
+    pub frame_count: usize,
+    pub loop_count: u32,
+}
+
+/// Opens an image file and describes it, or returns null.
+///
+/// # Safety
+/// - `description` must be valid for writes.
+/// - An image that is returned must be closed with `image_rust_close`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn image_rust_open(data: Span<'_, u8>, description: *mut ImageDescription) -> *mut OpenImage {
+    let Ok(image) = OpenImage::open(&Arc::new(data.as_slice().to_vec())) else {
+        return std::ptr::null_mut();
+    };
+    let image_description = ImageDescription {
+        size: image.size,
+        frame_count: image.frame_durations.len(),
+        loop_count: image.loop_count,
+    };
+    // SAFETY: The caller guarantees that the pointer is valid.
+    unsafe { description.write(image_description) };
+    Box::into_raw(Box::new(image))
 }
 
 /// # Safety
-/// `bytes` must be null or valid for `len` bytes.
-pub(crate) unsafe fn bytes_from_raw<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
-    if len == 0 {
-        return Some(&[]);
-    }
-    if bytes.is_null() {
-        ak::warnln!("bytes_from_raw: null pointer with non-zero length {len}");
-        return None;
-    }
-
-    // SAFETY: The caller guarantees that `bytes` is valid for `len` bytes.
-    Some(unsafe { ak::slice_from_raw_parts(bytes, len) })
+/// `image` must be an open image.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn image_rust_frame_duration(image: *const OpenImage, index: usize) -> u32 {
+    // SAFETY: The caller guarantees that the pointer is valid.
+    let image = unsafe { &*image };
+    image.frame_durations.get(index).copied().unwrap_or(0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::catch_panic_or;
+/// Decodes a frame, along with the gain map that a still image can have, and calls `take` with it in the form that a
+/// `Gfx::DecodedImageFrame` goes over IPC in, whose raw attachments are handed over. Does not call it for a frame that cannot
+/// be decoded.
+///
+/// # Safety
+/// `image` must be an open image, and `take` must take the context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn image_rust_frame(
+    image: *mut OpenImage,
+    index: usize,
+    context: *mut c_void,
+    take: unsafe extern "C" fn(context: *mut c_void, bytes: Span<'_, u8>, attachments: Span<'_, RawAttachment>),
+) {
+    // SAFETY: The caller guarantees that the pointer is valid.
+    let image = unsafe { &mut *image };
+    let Ok(frame) = decode_frame(image, index) else {
+        return;
+    };
+    let Ok((bytes, attachments)) = encode_for_cpp(frame) else {
+        return;
+    };
+    // SAFETY: The caller guarantees that the callback takes the context, and it takes the attachments over.
+    unsafe { take(context, Span::new(&bytes), Span::new(&attachments)) };
+}
 
-    #[test]
-    fn panic_at_ffi_boundary_is_contained() {
-        assert!(!catch_panic_or(false, || panic!("expected test panic")));
-    }
+fn decode_frame(image: &mut OpenImage, index: usize) -> Result<DecodedImageFrame, DecodeError> {
+    Ok(DecodedImageFrame {
+        pixels: image.frame(index, None)?.share(image.color_space.clone()),
+        gain_map: image.gain_map(None).map(GainMap::share),
+    })
+}
+
+/// # Safety
+/// `image` must be an open image, which nothing uses afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn image_rust_close(image: *mut OpenImage) {
+    // SAFETY: The caller hands over an image that `image_rust_open` returned.
+    let image = unsafe { Box::from_raw(image) };
+    catch_panic_or((), || drop(image));
 }

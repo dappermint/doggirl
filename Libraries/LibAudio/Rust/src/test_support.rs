@@ -4,16 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::client_connection::ClientConnection;
+use crate::client_connection::{AudioServerEnd, ClientConnection};
 use crate::playback_group_id::PlaybackGroupId;
 use crate::playback_stream::AudioDataRequestCallback;
-use ak::error::{Error, ErrorOr};
 use ak::time::{Duration, MonotonicTime};
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libcore_rust::core_event_loop::OwnedCoreEventLoop;
 use libcore_rust::event_loop_handle::ThreadBound;
 use libipc_rust::TransportHandle;
-use libipc_rust::transport::{Transport, TransportCallback};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -22,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use libipc_rust::transport_handle_ffi::{FfiTransportHandle, with_transport_handle_for_cpp};
 
-// The process has one transport factory and one connection to the AudioServer, so the tests that use them run one at a
+// The process has one server connector and one connection to the AudioServer, so the tests that use them run one at a
 // time.
 static PROCESS_CONNECTION_USERS: Mutex<()> = Mutex::new(());
 
@@ -121,26 +119,22 @@ struct SinkFixtureState {
     connections_requested: usize,
     accepting_connections: bool,
     holds_connection_requests: bool,
-    held_connection_requests: Vec<TransportCallback>,
+    held_connection_requests: Vec<AudioServerEnd>,
 }
 
 impl SinkFixtureState {
-    fn connect(&mut self) -> ErrorOr<Transport> {
+    fn connect(&mut self, client: AudioServerEnd) {
         if !self.accepting_connections {
-            return Err(Error::from_string_literal(
-                "The fixture is no longer accepting connections",
-            ));
+            return;
         }
-        let (client_transport, server_handle) = Transport::create_paired()?;
         let server = self
             .server_fixture
-            .connect(TransportHandle(server_handle), self.connections_requested as i32);
+            .connect(client.into(), self.connections_requested as i32);
         self.servers.push(server);
-        Ok(client_transport)
     }
 }
 
-// A mixer on a fake device whose server connections are handed out through the process-wide transport factory, the
+// A mixer on a fake device whose server connections are handed out through the process-wide server connector, the
 // way a sink in MediaServer reaches the AudioServer. Each request gets a fresh server end on the same mixer. Its event
 // loop is that of the calling thread, which the test pumps.
 pub struct RemoteSinkFixture {
@@ -163,23 +157,17 @@ impl RemoteSinkFixture {
             holds_connection_requests: false,
             held_connection_requests: Vec::new(),
         })));
-        ClientConnection::set_transport_factory(
+        ClientConnection::set_server_connector(
             &event_loop.handle(),
             Some(Box::new({
                 let state = state.clone();
-                move |callback: TransportCallback| {
-                    let transport = {
-                        let mut state = state.get().borrow_mut();
-                        state.connections_requested += 1;
-                        if state.holds_connection_requests {
-                            state.held_connection_requests.push(callback);
-                            None
-                        } else {
-                            Some((state.connect(), callback))
-                        }
-                    };
-                    if let Some((transport, callback)) = transport {
-                        callback(transport);
+                move |client| {
+                    let mut state = state.get().borrow_mut();
+                    state.connections_requested += 1;
+                    if state.holds_connection_requests {
+                        state.held_connection_requests.push(client);
+                    } else {
+                        state.connect(client);
                     }
                 }
             })),
@@ -215,7 +203,7 @@ impl RemoteSinkFixture {
         self.with_state(|state| state.holds_connection_requests = holds_connection_requests);
     }
 
-    // Serves a client that reaches the fixture without its transport factory.
+    // Serves a client that reaches the fixture without its server connector.
     pub fn connect_server(&self, handle: TransportHandle, client_id: i32) {
         self.with_state(|state| {
             let server = state.server_fixture.connect(handle, client_id);
@@ -224,16 +212,11 @@ impl RemoteSinkFixture {
     }
 
     pub fn answer_held_connection_requests(&self) {
-        let answers = self.with_state(|state| {
-            let requests = std::mem::take(&mut state.held_connection_requests);
-            requests
-                .into_iter()
-                .map(|request| (state.connect(), request))
-                .collect::<Vec<_>>()
+        self.with_state(|state| {
+            for client in std::mem::take(&mut state.held_connection_requests) {
+                state.connect(client);
+            }
         });
-        for (transport, request) in answers {
-            request(transport);
-        }
     }
 
     // Lets go of every server end, each of which closes once nothing else holds it.
@@ -359,41 +342,41 @@ impl AudioServerFixture {
     }
 
     pub fn set_group_authorization(&self, group: PlaybackGroupId, authorized: bool) {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_fixture_set_group_authorization(self.pointer(), group.value(), authorized) };
     }
 
     pub fn has_clients(&self) -> bool {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_fixture_has_clients(self.pointer()) }
     }
 
     pub fn active_client_count(&self) -> usize {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_fixture_active_client_count(self.pointer()) }
     }
 
     // Each server that is still held hears that the mixer lost its device.
     pub fn forward_device_loss_to_servers(&self) {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_fixture_forward_device_loss_to_servers(self.pointer()) };
     }
 
     // Counts the devices the mixer has opened.
     pub fn device_generation(&self) -> u64 {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_device_generation(self.pointer()) }
     }
 
     pub fn device_is_playing(&self) -> bool {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_device_is_playing(self.pointer()) }
     }
 
     // One device callback worth of output. The device must exist.
     pub fn render(&self, frame_count: usize) -> Vec<f32> {
         let mut buffer = vec![0.0; frame_count * Self::CHANNEL_COUNT];
-        // SAFETY: The fixture is alive, and the buffer has room for the frames.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, and the buffer has room for the frames.
         let written = unsafe { ladybird_audio_test_device_render(self.pointer(), frame_count, buffer.as_mut_ptr()) };
         assert_eq!(written, buffer.len());
         buffer
@@ -401,7 +384,7 @@ impl AudioServerFixture {
 
     // The device goes away, the way a PulseAudio stream does when its daemon restarts.
     pub fn lose_device_output(&self) {
-        // SAFETY: The fixture is alive.
+        // SAFETY: `self.fixture` holds an `Rc` of the fixture, which only the last holder's Drop destroys.
         unsafe { ladybird_audio_test_device_lose_output(self.pointer()) };
     }
 
@@ -409,7 +392,7 @@ impl AudioServerFixture {
     pub fn connect(&self, handle: TransportHandle, client_id: i32) -> AudioServerConnection {
         let mut server = std::ptr::null_mut();
         with_transport_handle_for_cpp(handle, |handle| {
-            // SAFETY: The fixture is alive, and the server takes over the end of the connection that it is handed.
+            // SAFETY: `self.fixture` holds the fixture, and the server takes over the connection end it is handed.
             server = unsafe { ladybird_audio_test_server_connect(self.pointer(), handle, client_id) };
         });
         AudioServerConnection {
@@ -427,18 +410,18 @@ pub struct AudioServerConnection {
 
 impl AudioServerConnection {
     pub fn has_died(&self) -> bool {
-        // SAFETY: The server's handle is alive.
+        // SAFETY: `self` owns the server handle, which only Drop destroys.
         unsafe { ladybird_audio_test_server_has_died(self.server.as_ptr()) }
     }
 
     // Lets go of the server, which closes the connection once nothing else holds it.
     pub fn close(&self) {
-        // SAFETY: The server's handle is alive.
+        // SAFETY: `self` owns the server handle, which only Drop destroys.
         unsafe { ladybird_audio_test_server_close(self.server.as_ptr()) };
     }
 
     pub fn is_destroyed(&self) -> bool {
-        // SAFETY: The server's handle is alive.
+        // SAFETY: `self` owns the server handle, which only Drop destroys.
         unsafe { ladybird_audio_test_server_is_destroyed(self.server.as_ptr()) }
     }
 }
@@ -446,7 +429,7 @@ impl AudioServerConnection {
 impl Drop for AudioServerConnection {
     fn drop(&mut self) {
         let _ = &self.fixture;
-        // SAFETY: The handle is alive, and so is the fixture it belongs to.
+        // SAFETY: `self` owns the server handle, and `self.fixture` keeps the fixture until after this call.
         unsafe { ladybird_audio_test_server_destroy(self.server.as_ptr()) };
     }
 }
@@ -469,27 +452,27 @@ impl CppConsumerRing {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        // SAFETY: The ring is alive.
+        // SAFETY: `self` owns the ring, which only Drop destroys.
         unsafe { ladybird_audio_test_ring_sample_rate(self.ring.as_ptr()) }
     }
 
     pub fn channel_count(&self) -> u32 {
-        // SAFETY: The ring is alive.
+        // SAFETY: `self` owns the ring, which only Drop destroys.
         unsafe { ladybird_audio_test_ring_channel_count(self.ring.as_ptr()) }
     }
 
     pub fn frame_capacity(&self) -> usize {
-        // SAFETY: The ring is alive.
+        // SAFETY: `self` owns the ring, which only Drop destroys.
         unsafe { ladybird_audio_test_ring_frame_capacity(self.ring.as_ptr()) }
     }
 
     pub fn frames_available(&self) -> usize {
-        // SAFETY: The ring is alive.
+        // SAFETY: `self` owns the ring, which only Drop destroys.
         unsafe { ladybird_audio_test_ring_frames_available(self.ring.as_ptr()) }
     }
 
     pub fn try_pop(&self, interleaved_samples: &mut [f32]) -> usize {
-        // SAFETY: The ring is alive, and the samples are its to write until it returns.
+        // SAFETY: `self` owns the ring until Drop, and the samples are the callee's to write until it returns.
         unsafe {
             ladybird_audio_test_ring_try_pop(
                 self.ring.as_ptr(),
@@ -500,12 +483,12 @@ impl CppConsumerRing {
     }
 
     pub fn discard_all(&self) {
-        // SAFETY: The ring is alive.
+        // SAFETY: `self` owns the ring, which only Drop destroys.
         unsafe { ladybird_audio_test_ring_discard_all(self.ring.as_ptr()) };
     }
 
     pub fn publish_consumption(&self, played_at_ns: i64, playing: bool) {
-        // SAFETY: The ring is alive.
+        // SAFETY: `self` owns the ring, which only Drop destroys.
         unsafe { ladybird_audio_test_ring_publish_consumption(self.ring.as_ptr(), played_at_ns, playing) };
     }
 }
@@ -524,13 +507,13 @@ impl Drop for RemoteSinkFixture {
     fn drop(&mut self) {
         self.set_accepting_connections(false);
         self.answer_held_connection_requests();
-        ClientConnection::set_transport_factory(&self.event_loop.handle(), None);
+        ClientConnection::set_server_connector(&self.event_loop.handle(), None);
         // The servers and the client go before the loop does.
         self.clear_servers();
         let every_server_is_gone = self.pump_until(|| {
             self.with_state(|state| state.closed_servers.iter().all(AudioServerConnection::is_destroyed))
         });
-        let the_client_is_gone = self.pump_until(|| ClientConnection::acquire().is_err());
+        let the_client_is_gone = self.pump_until(|| ClientConnection::established().is_none());
         self.with_state(|state| state.closed_servers.clear());
         if !std::thread::panicking() {
             assert!(every_server_is_gone);

@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::connection::{Arrival, Connection, DispatchStatus, Dispatcher};
 use crate::transport::{Transport, lock};
-use crate::wire::Endpoint;
+use crate::transport_handle::TransportHandle;
+use crate::wire::{Endpoint, MessageHeader};
 
 enum SlotState<Local: Endpoint, Peer: Endpoint> {
     Idle(Dispatcher<Local, Peer>),
@@ -47,6 +48,15 @@ impl<Local: Endpoint, Peer: Endpoint> DispatcherSlot<Local, Peer> {
         (connection, slot)
     }
 
+    /// As `connect()`, for the end of a channel that this process was handed.
+    pub fn take_up(
+        end: Local::End,
+        request_dispatch: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<(Arc<Connection<Local, Peer>>, Self)> {
+        let handle: TransportHandle = end.into();
+        Ok(Self::connect(Transport::from_handle(handle.0)?, request_dispatch))
+    }
+
     /// Hands the handler the messages that had arrived when this was called, in order, and tells it that the peer is
     /// gone once none can come after them. Messages that arrive meanwhile are left for the dispatch this asks for.
     /// Does nothing while another dispatch of the slot is under way, which asks for one in its place.
@@ -83,13 +93,16 @@ impl<Local: Endpoint, Peer: Endpoint> DispatcherSlot<Local, Peer> {
             slot: self,
             dispatcher,
             remaining,
+            leaves_messages: false,
         }
     }
 
     /// Closes the connection, as `Connection::close()` does. A dispatch that is under way hands out nothing more.
+    /// Ends the unanswered requests of both sides here on the dispatch thread before returning.
     pub fn close(&self) {
         self.connection.close();
         let state = std::mem::replace(&mut *lock(&self.state), SlotState::Closed);
+        self.connection.end_unanswered_requests();
         drop(state);
     }
 }
@@ -107,9 +120,20 @@ pub struct ArrivedMessages<'slot, Local: Endpoint, Peer: Endpoint> {
     // None if another dispatch had the dispatcher, or the slot was closed.
     dispatcher: Option<Dispatcher<Local, Peer>>,
     remaining: Arrival,
+    leaves_messages: bool,
 }
 
 impl<Local: Endpoint, Peer: Endpoint> ArrivedMessages<'_, Local, Peer> {
+    /// The header of the message that `dispatch_next()` hands out next, if there is one.
+    pub fn next_header(&self) -> Option<MessageHeader> {
+        self.dispatcher.as_ref()?.header_of_next_taken_message()
+    }
+
+    /// Leaves the messages that remain, without asking for a dispatch that takes them. The caller has one made.
+    pub fn leave_messages(&mut self) {
+        self.leaves_messages = true;
+    }
+
     /// Hands the handler the next message, and tells it that the peer is gone after the last one, if it is. False
     /// once nothing is left for this dispatch to hand out.
     pub fn dispatch_next(&mut self, handler: &mut Local::Handler) -> bool {
@@ -148,7 +172,7 @@ impl<Local: Endpoint, Peer: Endpoint> Drop for ArrivedMessages<'_, Local, Peer> 
         let needs_another_dispatch = dispatcher.has_more_to_dispatch();
         *state = SlotState::Idle(dispatcher);
         drop(state);
-        if needs_another_dispatch {
+        if needs_another_dispatch && !self.leaves_messages {
             (self.slot.request_dispatch)();
         }
     }

@@ -6,14 +6,16 @@
 
 #pragma once
 
-#include <UI/Qt/BookmarkStore.h>
+#include <AK/Weakable.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/WebUIPage.h>
 
 namespace Ladybird {
 
 class BookmarksPage final
     : public WebUIPage
-    , public BookmarkStoreObserver {
+    , public WebView::BookmarkStoreObserver
+    , public Weakable<BookmarksPage> {
 public:
     explicit BookmarksPage(u64 web_ui_id);
 
@@ -23,7 +25,8 @@ private:
     virtual void bookmarks_changed() override;
 
     void load_bookmarks();
-    void move_item(JsonValue const&);
+    void move_items(JsonValue const&);
+    void delete_items(JsonValue const&);
     void new_folder(JsonValue const&);
     void import_bookmarks(JsonValue const&);
     void export_bookmarks(JsonValue const&);

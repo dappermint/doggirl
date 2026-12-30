@@ -9,9 +9,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
-use libweb_rust::web_audio::audio_param_timeline::{AudioParamTimeline, InsertResult};
-use libweb_rust::web_audio::rendering::render_node::RenderAudioParam;
+use libjs_rust::api::{RecordedCell, Trace, Vm};
+use libweb_webaudio::audio_param_timeline::{AudioParamTimeline, InsertResult};
+use libweb_webaudio::rendering::render_node::RenderAudioParam;
 
 use super::audio_node::AnyAudioNode;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
@@ -20,7 +20,7 @@ use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::render_node::AutomationRate;
+pub(crate) use libweb_webaudio::rendering::render_node::AutomationRate;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -36,7 +36,7 @@ pub(crate) struct AudioParam {
 
     // An AudioParam is a facet of the AudioNode that exposes it, so holding on to the parameter keeps that node, and
     // with it the node's render node and automation, alive.
-    owner: Cell<Option<AnyAudioNode>>,
+    owner: RecordedCell<Option<AnyAudioNode>>,
     #[gc(untraced)]
     timeline: Arc<AudioParamTimeline>,
     #[gc(untraced)]
@@ -92,7 +92,7 @@ impl AudioParam {
             ));
             Self {
                 context,
-                owner: Cell::new(owner),
+                owner: RecordedCell::new(owner),
                 timeline,
                 render_param,
                 default_value,
@@ -159,10 +159,7 @@ impl AudioParam {
         automation_rate: AutomationRate,
     ) -> WebIdlResult<()> {
         if automation_rate != self.automation_rate.get() && self.fixed_automation_rate == FixedAutomationRate::Yes {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Automation rate cannot be changed"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "Automation rate cannot be changed"));
         }
         self.automation_rate.set(automation_rate);
         self.render_param.set_automation_rate(automation_rate);

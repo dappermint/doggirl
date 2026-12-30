@@ -1,0 +1,40 @@
+missing: undefined
+set: undefined
+undefined value: true
+tab: {"list":[1,false]}
+get with optional slot: {"list":[1,false]}
+without slice: [{"list":[1,false]},null]
+window with optional slot: window
+window: window
+other extension: undefined
+overwritten: null
+stored JSON: {"value":null}
+setTabValue non-finite ID: A non-finite number cannot be sent
+setWindowValue non-finite ID: A non-finite number cannot be sent
+remove again: undefined
+removed: undefined
+empty key: 42
+unchanged: window
+removed from window: undefined
+invalid window: true
+invalid key: true
+missing value: true
+other tab: undefined
+duplicate in onCreated: 123
+edited duplicate: 456
+other extension in duplicate: {"value":"other"}
+original: 123
+while saving: 123
+closed tab: true
+after closing original: 456
+removed before closing: undefined
+added before closing: last edit
+other extension after reopening: {"value":"other"}
+duplicate while saved: 234
+muted by same extension: true
+loaded again: 234
+after forgetting: 456
+while saving window: first
+closed window: true
+reopened window: changed
+other extension in reopened window: second

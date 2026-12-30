@@ -281,17 +281,19 @@ impl TestChannel {
 }
 
 // An edge asked for before its handle is registered waits for the registration, and is created when the host reports
-// one.
+// the registration of its handle.
 #[test]
 fn pending_video_edges_wait_for_their_handle_to_be_registered() {
     let manager = TestPlaybackManager::create();
     let mut channel = TestChannel::create(&manager);
 
     let unregistered_handle = allocate_video_sink_handle();
+    let other_unregistered_handle = allocate_video_sink_handle();
     channel.client.create_edge(unregistered_handle).unwrap();
-    assert!(channel.spin_until(|channel| channel.server.state.pending_edge_handles_by_edge_id.len() == 1));
-    channel.server.retry_pending_video_edges();
-    assert_eq!(channel.server.state.pending_edge_handles_by_edge_id.len(), 1);
+    channel.client.create_edge(other_unregistered_handle).unwrap();
+    assert!(channel.spin_until(|channel| channel.server.state.pending_edge_ids_by_handle.len() == 2));
+    channel.server.retry_pending_video_edge(unregistered_handle);
+    assert_eq!(channel.server.state.pending_edge_ids_by_handle.len(), 2);
     assert!(channel.ready_sinks.is_empty());
 
     manager.state.lock().unwrap().tracks.insert(
@@ -302,10 +304,44 @@ fn pending_video_edges_wait_for_their_handle_to_be_registered() {
             video_sink: None,
         },
     );
-    channel.server.retry_pending_video_edges();
-    assert!(channel.server.state.pending_edge_handles_by_edge_id.is_empty());
+    channel.server.retry_pending_video_edge(other_unregistered_handle);
+    assert_eq!(channel.server.state.pending_edge_ids_by_handle.len(), 2);
+    channel.server.retry_pending_video_edge(unregistered_handle);
+    assert_eq!(
+        channel
+            .server
+            .state
+            .pending_edge_ids_by_handle
+            .keys()
+            .collect::<Vec<_>>(),
+        [&other_unregistered_handle]
+    );
+    assert_eq!(channel.server.state.pending_edge_handles_by_edge_id.len(), 1);
     assert!(channel.spin_until(|channel| channel.ready_sinks.contains_key(&unregistered_handle)));
     assert!(manager.track_is_enabled(unregistered_handle));
+    assert!(!channel.ready_sinks.contains_key(&other_unregistered_handle));
+}
+
+#[test]
+fn pending_video_edges_are_not_created_after_the_connection_dies() {
+    let manager = TestPlaybackManager::create();
+    let mut channel = TestChannel::create(&manager);
+
+    let unregistered_handle = allocate_video_sink_handle();
+    channel.client.create_edge(unregistered_handle).unwrap();
+    assert!(channel.spin_until(|channel| channel.server.state.pending_edge_ids_by_handle.len() == 1));
+    channel.server.shutdown();
+
+    manager.state.lock().unwrap().tracks.insert(
+        unregistered_handle,
+        TestVideoTrack {
+            producer: ScriptedVideoProducer::create(),
+            ticking: VideoSinkTicking::Undecided,
+            video_sink: None,
+        },
+    );
+    channel.server.retry_pending_video_edge(unregistered_handle);
+    assert!(!manager.track_is_enabled(unregistered_handle));
 }
 
 // Frames cross the channel to the sink that shows them, the sink's size and status come back to the pump under the
@@ -356,6 +392,18 @@ fn video_presentation_channel_lends_frames_and_takes_them_back() {
     std::thread::spawn(move || drop(sink)).join().unwrap();
     assert!(channel.spin_until(|channel| { channel.server.state.released_edge_pumps_with_lent_frames.is_empty() }));
     assert!(!pump.has_lent_frames());
+}
+
+#[test]
+fn a_dropped_video_presentation_server_releases_its_edges() {
+    let manager = TestPlaybackManager::create();
+    let (handle, _) = manager.reserve_video_sink_handle();
+    let mut channel = TestChannel::create(&manager);
+    channel.client.create_edge(handle).unwrap();
+    assert!(channel.spin_until(|_| manager.track_is_enabled(handle)));
+
+    drop(channel);
+    assert!(!manager.track_is_enabled(handle));
 }
 
 // A peer that asks for an edge under an ID or for a handle that has one already loses its connection, which releases
@@ -416,6 +464,33 @@ fn video_presentation_server_closes_the_connection_of_a_peer_that_repeats_an_edg
         assert!(!manager.track_is_enabled(other_handle));
         assert!(server.state.shared.edge_states.lock().unwrap().is_empty());
     }
+}
+
+struct VideoEdgesThatCannotBeCreated;
+
+impl PlaybackManagerVideoEdges for VideoEdgesThatCannotBeCreated {
+    fn has_video_sink_handle(&self, _: VideoSinkHandle) -> bool {
+        true
+    }
+
+    fn create_video_edge(&self, _: VideoSinkHandle, _: Delegates) -> ErrorOr<RemoteVideoEdge> {
+        Err(Error::from_string_literal("Unable to start the pump"))
+    }
+
+    fn attach_video_edge(&self, _: VideoSinkHandle, _: &Arc<RemoteVideoSink>) {}
+
+    fn release_video_edge(&self, _: VideoSinkHandle, _: &Arc<RemoteVideoSink>) {}
+}
+
+#[test]
+#[should_panic(expected = "the edge of a registered video sink handle is created")]
+fn a_video_edge_that_cannot_be_created_is_fatal() {
+    let mut channel = TestChannel::create_for(
+        ManuallyPumpedEventLoop::create(),
+        Box::new(VideoEdgesThatCannotBeCreated),
+    );
+    channel.client.create_edge(allocate_video_sink_handle()).unwrap();
+    channel.spin_until(|_| false);
 }
 
 #[cfg(cpp_media_libraries)]

@@ -15,8 +15,9 @@ use crate::asm::DoubleCondition;
 use crate::asm::Gpr;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
+use crate::asm::StoreAddress;
+use crate::codegen::CodeAnnotation;
 use crate::codegen::Codegen;
-use crate::codegen::InputValue;
 use crate::ir::BinaryOp;
 use crate::ir::Comparison;
 use crate::ir::Float64Function;
@@ -37,25 +38,28 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// values.
     pub(in crate::codegen) fn emit_check_number(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let (input, output) = (self.input(node, 0), self.float_output(node));
-        let (int32, double, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.branch_on_tag(Condition::Equal, input, value::INT32_TAG, int32);
-        self.masm.branch_on_non_double_bits(Condition::NotEqual, input, double);
-        self.branch_on_tag(Condition::NotEqual, input, value::BASE_TAG, exit);
-        self.masm.bind(double);
+        let (input, output, scratch) = (self.input(node, 0), self.float_output(node), self.pinned.scratch);
+        let (not_int32, done) = (self.masm.new_label(), self.masm.new_label());
+        // NB: Every value but the doubles is a NaN as a double, and only one NaN is a value itself. Doubles come first,
+        //     with a single taken branch, since most numbers that are not known to be int32 are doubles.
         self.masm.move_gpr_to_double(output, input);
-        self.masm.jump(done);
-        self.masm.bind(int32);
+        self.masm.branch_double(DoubleCondition::Ordered, output, output, done);
+        self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, scratch, not_int32);
         self.masm.convert_int32_to_double(output, input);
+        self.masm.jump(done);
+        self.masm.bind(not_int32);
+        self.branch_on_tag(Condition::NotEqual, input, value::BASE_TAG, scratch, exit);
         self.masm.bind(done);
     }
 
     /// Jumps to `yes` if the tagged `value` is a double, falling through
     /// otherwise.
     pub(in crate::codegen) fn emit_double_test(&mut self, value: Gpr, yes: Label) {
+        let scratch = self.pinned.scratch;
+        self.extract_tag(scratch, value);
         // NB: Canonical NaN has the tag bits other values have set.
-        self.masm.branch_on_non_double_bits(Condition::NotEqual, value, yes);
-        self.branch_on_tag(Condition::Equal, value, value::BASE_TAG, yes);
+        self.branch_on_extracted_tag(Condition::Equal, scratch, value::BASE_TAG, yes);
+        self.branch_on_base_tag_bits(Condition::NotEqual, scratch, yes);
     }
 
     /// `BoxFloat64`: the tagged number of a double.
@@ -64,10 +68,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.box_number(output, input);
     }
 
-    /// `Float64Unary`: `op` of a double. Floor and ceil are machine
-    /// instructions. Round rounds up from the floor for fractions of at
+    /// `Float64Unary`: `op` of a double. Floor, ceil and trunc are machine
+    /// instructions, fround converts to a float and back, and f16round
+    /// rounds to a half. Round rounds up from the floor for fractions of at
     /// least a half, and a zero result of it has the sign of the input,
-    /// which makes -0 where `Math` does.
+    /// which makes -0 where `Math` does. Sign compares the input with zero.
     pub(in crate::codegen) fn emit_float64_unary(&mut self, node: NodeId, op: Float64UnaryOp) {
         let (input, output) = (self.float_input(node, 0), self.float_output(node));
         match op {
@@ -76,6 +81,28 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             Float64UnaryOp::Sqrt => self.masm.sqrt_double(output, input),
             Float64UnaryOp::Floor => self.masm.floor_double(output, input),
             Float64UnaryOp::Ceil => self.masm.ceil_double(output, input),
+            Float64UnaryOp::Trunc => self.masm.trunc_double(output, input),
+            Float64UnaryOp::Fround => self.masm.round_double_to_float(output, input),
+            Float64UnaryOp::F16round => self.masm.round_double_to_half(output, input),
+            Float64UnaryOp::Sign => {
+                let zero = Self::lowering_fpr(0);
+                let (negative, done) = (self.masm.new_label(), self.masm.new_label());
+                self.masm.move_double_imm(zero, 0.0);
+                self.masm.move_double(output, input);
+                // NB: NaN and the zeros are their own sign, which the output
+                //     holds already. The output is written again only after
+                //     the last read of the input, so they may share a
+                //     register.
+                self.masm
+                    .branch_double(DoubleCondition::EqualOrUnordered, input, zero, done);
+                self.masm
+                    .branch_double(DoubleCondition::LessThan, input, zero, negative);
+                self.masm.move_double_imm(output, 1.0);
+                self.masm.jump(done);
+                self.masm.bind(negative);
+                self.masm.move_double_imm(output, -1.0);
+                self.masm.bind(done);
+            }
             Float64UnaryOp::Round => {
                 let (fraction, constant) = (Self::lowering_fpr(0), Self::lowering_fpr(1));
                 let (rounded, done) = (self.masm.new_label(), self.masm.new_label());
@@ -102,9 +129,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// `CallFloat64Function`: calls the runtime's function of doubles. The
-    /// registers C calls take doubles in (and return the first in) are
-    /// lowering registers, which hold no values. `Random` draws its number
-    /// in the code (see `emit_math_random()`).
+    /// registers C calls take their first doubles in (and return the first
+    /// in) are lowering registers, which hold no values. A fourth argument
+    /// register may hold an input, so it is written after every other input
+    /// was read. `Random` draws its number in the code (see
+    /// `emit_math_random()`).
     pub(in crate::codegen) fn emit_call_float64_function(
         &mut self,
         node: NodeId,
@@ -120,7 +149,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
         for index in 0..function.argument_count() {
             let argument = M::ARGUMENT_FPRS[index];
-            assert_eq!(argument, Self::lowering_fpr(index));
+            assert!(index + 1 == function.argument_count() || argument == Self::lowering_fpr(index));
             let input = self.float_input(node, index);
             self.masm.move_double(argument, input);
         }
@@ -159,7 +188,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         // NB: The function is not needed from here on, so its register is free.
         let temp = function;
-        self.masm.store64(&Address::new(realm, state), high);
+        self.masm
+            .store64(&StoreAddress::without_cells(Address::new(realm, state)), high);
         self.masm.add64(sum, high, low);
         self.masm.shl64_imm(temp, low, 23);
         self.masm.xor64(low, low, temp);
@@ -168,7 +198,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.shr64_imm(temp, high, 5);
         self.masm.xor64(temp, temp, high);
         self.masm.xor64(low, low, temp);
-        self.masm.store64(&Address::new(realm, state + 8), low);
+        self.masm
+            .store64(&StoreAddress::without_cells(Address::new(realm, state + 8)), low);
         self.masm.add64(sum, sum, low);
         // NB: The number is the low 53 bits, scaled to be less than 1.
         self.masm.shl64_imm(sum, sum, 11);
@@ -209,34 +240,36 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// `Float64ToInt32`: ToInt32 of a double. Doubles in the int64 range
-    /// truncate to an int64 whose low half it is. For the others, x - floor(x
-    /// / 2^32) * 2^32 is exact (they are integers, and every step is), and in
-    /// that range; it is NaN for NaN and the infinities, whose truncation has
-    /// a zero low half.
+    /// truncate to an int64 whose low half it is.
     pub(in crate::codegen) fn emit_float64_to_int32(&mut self, node: NodeId) {
         let (input, output) = (self.float_input(node, 0), self.output(node));
-        if self.masm.js_truncate_double_to_int32(output, input) {
-            return;
+        let large = self.masm.new_label();
+        if self.masm.branch_double_to_int32_modular(output, input, large) {
+            let done = self.masm.new_label();
+            self.masm.bind(done);
+            self.deferred_large_conversions.push((node, large, done));
         }
-        let (large, done) = (self.masm.new_label(), self.masm.new_label());
-        // NB: Truncations out of range result in the smallest or (on some
-        //     targets) the largest int64.
-        self.masm.truncate_double_to_int64(output, input);
-        self.masm.branch64_imm(Condition::Equal, output, i64::MIN, large);
-        self.masm.branch64_imm(Condition::Equal, output, i64::MAX, large);
-        self.masm.move32(output, output);
-        self.masm.jump(done);
-        self.masm.bind(large);
-        let (multiple, constant) = (Self::lowering_fpr(0), Self::lowering_fpr(1));
-        self.masm.move_double_imm(constant, 2f64.powi(-32));
-        self.masm.mul_double(multiple, input, constant);
-        self.masm.floor_double(multiple, multiple);
-        self.masm.move_double_imm(constant, 2f64.powi(32));
-        self.masm.mul_double(multiple, multiple, constant);
-        self.masm.sub_double(multiple, input, multiple);
-        self.masm.truncate_double_to_int64(output, multiple);
-        self.masm.move32(output, output);
-        self.masm.bind(done);
+    }
+
+    /// The conversions of doubles out of the int64 range, for which x - floor(x
+    /// / 2^32) * 2^32 is exact (they are integers, and every step is), and in
+    /// [0, 2^32). NaN and infinities truncate to a number whose low half is 0.
+    pub(in crate::codegen) fn emit_deferred_large_conversions(&mut self) {
+        for (node, large, done) in self.deferred_large_conversions.take() {
+            self.annotate(CodeAnnotation::Deferred(node));
+            self.masm.bind(large);
+            let (input, output) = (self.float_input(node, 0), self.output(node));
+            let (multiple, constant) = (Self::lowering_fpr(0), Self::lowering_fpr(1));
+            self.masm.move_double_imm(constant, 2f64.powi(-32));
+            self.masm.mul_double(multiple, input, constant);
+            self.masm.floor_double(multiple, multiple);
+            self.masm.move_double_imm(constant, 2f64.powi(32));
+            self.masm.mul_double(multiple, multiple, constant);
+            self.masm.sub_double(multiple, input, multiple);
+            self.masm.truncate_double_to_int64(output, multiple);
+            self.masm.move32(output, output);
+            self.masm.jump(done);
+        }
     }
 
     /// ToUint8Clamp ( argument ), https://tc39.es/ecma262/#sec-touint8clamp
@@ -276,16 +309,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(increment);
         self.masm.add32_imm(output, output, 1);
         self.masm.bind(done);
-    }
-
-    /// `Uint32ShiftRight`: the bits of the unsigned result of `>>>`, which
-    /// shifts by the low five bits of the amount.
-    pub(in crate::codegen) fn emit_uint32_shift_right(&mut self, node: NodeId) {
-        let (lhs, output) = (self.input(node, 0), self.output(node));
-        match self.input_value(node, 1) {
-            InputValue::Register(amount) => self.masm.shr32(output, lhs, amount),
-            InputValue::Constant(bits) => self.masm.shr32_imm(output, lhs, (bits & 31) as u8),
-        }
     }
 
     /// `Uint32ToFloat64`: the double of the bits of an int32, as an unsigned

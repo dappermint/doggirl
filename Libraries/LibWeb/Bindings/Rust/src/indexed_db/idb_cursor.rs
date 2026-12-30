@@ -12,11 +12,10 @@ use std::rc::Rc;
 use core::cell::{Cell, RefCell};
 use core::ops::Deref;
 
-use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Realm, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::{Gc, GcRefCell, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Vm};
 
 use crate::bindings::conversions::ToJs;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
+use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
@@ -24,9 +23,7 @@ use crate::html::structured_serialize::structured_serialize_for_storage;
 use crate::indexed_db::idb_cursor_with_value::IDBCursorWithValue;
 use crate::indexed_db::idb_index::IDBIndex;
 use crate::indexed_db::idb_key_range::IDBKeyRange;
-use crate::indexed_db::idb_object_store::{
-    IDBObjectStore, data_error, invalid_state_error, request_of, transaction_inactive_error,
-};
+use crate::indexed_db::idb_object_store::{IDBObjectStore, request_of};
 use crate::indexed_db::idb_request::{AnyIDBRequest, IDBRequest, IDBRequestSource};
 use crate::indexed_db::idb_transaction::IDBTransaction;
 use crate::indexed_db::internal::algorithms::{
@@ -94,7 +91,7 @@ pub(crate) struct IDBCursor {
     // A cursor has a key and a value which represent the key and the value of the last iterated record.
     #[gc(untraced)]
     key: RefCell<Option<Rc<Key>>>,
-    value: Cell<Option<StoredValue>>,
+    value: RecordedCell<Option<StoredValue>>,
 
     // A cursor has a position within its range.
     #[gc(untraced)]
@@ -118,7 +115,7 @@ pub(crate) struct IDBCursor {
     range: Ref<IDBKeyRange>,
 
     // A cursor has a request, which is the request used to open the cursor.
-    request: Cell<Option<Ref<IDBRequest>>>,
+    request: RecordedCell<Option<Ref<IDBRequest>>>,
 
     // A cursor also has a key only flag, that indicates whether the cursor’s value is exposed via the API.
     key_only: bool,
@@ -127,7 +124,7 @@ pub(crate) struct IDBCursor {
     cached_primary_key_value: GcRefCell<CachedKeyValue>,
 
     // NB: The cursor as the interface it was created as, for the members of IDBCursor to return and pass on.
-    this: Cell<Option<AnyIDBCursor>>,
+    this: RecordedCell<Option<AnyIDBCursor>>,
 
     #[gc(untraced)]
     remote_id: Cell<u64>,
@@ -135,7 +132,7 @@ pub(crate) struct IDBCursor {
     // NB: What an iteration found, which the cursor takes on just before its request's success event fires.
     #[gc(untraced)]
     found: RefCell<Option<Option<IteratedRecord>>>,
-    found_value: Cell<Option<StoredValue>>,
+    found_value: RecordedCell<Option<StoredValue>>,
 }
 
 impl Wrappable for IDBCursor {}
@@ -153,7 +150,7 @@ impl IDBCursor {
         key_only: bool,
     ) -> Self {
         Self {
-            value: Cell::new(value.map(StoredValue::from)),
+            value: RecordedCell::new(value.map(StoredValue::from)),
             position: RefCell::new(position),
             object_store_position: RefCell::new(None),
             direction,
@@ -161,7 +158,7 @@ impl IDBCursor {
             key: RefCell::new(key),
             source_handle,
             range,
-            request: Cell::new(None),
+            request: RecordedCell::new(None),
             key_only,
             cached_key_value: GcRefCell::new(CachedKeyValue {
                 key: None,
@@ -171,10 +168,10 @@ impl IDBCursor {
                 key: None,
                 value: StoredValue::UNDEFINED,
             }),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             remote_id: Cell::new(0),
             found: RefCell::new(None),
-            found_value: Cell::new(None),
+            found_value: RecordedCell::new(None),
         }
     }
 
@@ -221,10 +218,7 @@ impl IDBCursor {
     }
 
     pub(crate) fn realm(&self) -> Gc<Realm> {
-        match self.source_handle {
-            CursorSourceHandle::ObjectStore(object_store) => object_store.realm(),
-            CursorSourceHandle::Index(index) => index.realm(),
-        }
+        self.source_handle.realm()
     }
 
     pub(crate) fn position(&self) -> Option<Rc<Key>> {
@@ -403,29 +397,44 @@ impl IDBCursor {
         Ok(value.load(cx))
     }
 
-    pub(crate) fn is_source_or_object_store_deleted(&self) -> bool {
-        match self.source_handle {
-            CursorSourceHandle::ObjectStore(object_store) => object_store.store().is_deleted(),
-            CursorSourceHandle::Index(index) => index.index().is_deleted() || index.index().object_store().is_deleted(),
+    /// Throws if the source or the effective object store has been deleted.
+    fn check_that_source_exists(&self) -> WebIdlResult<()> {
+        if !self.source_handle.source().is_deleted() {
+            return Ok(());
         }
+        Err(Exception::dom(
+            "InvalidStateError",
+            "Source or its object store has been deleted",
+        ))
+    }
+
+    /// Throws if the got value flag is false, which `action` says the purpose of.
+    fn check_that_it_got_a_value(&self, action: &str) -> WebIdlResult<()> {
+        if self.got_value.get() {
+            return Ok(());
+        }
+        Err(Exception::dom(
+            "InvalidStateError",
+            &format!("Cursor is active or EOL while {action}"),
+        ))
     }
 
     // https://w3c.github.io/IndexedDB/#cursor-transaction
     pub(crate) fn transaction_object(&self) -> Ref<IDBTransaction> {
         // A cursor has a transaction, which is the transaction from the cursor’s source handle.
-        match self.source_handle {
-            CursorSourceHandle::ObjectStore(object_store) => object_store.transaction_object(),
-            CursorSourceHandle::Index(index) => index.transaction_object(),
-        }
+        self.source_handle.transaction()
     }
 
     // https://w3c.github.io/IndexedDB/#cursor-source
     pub(crate) fn internal_source(&self) -> RecordSource {
         // A cursor has a source, which is an index or an object store from the cursor’s source handle.
-        match self.source_handle {
-            CursorSourceHandle::ObjectStore(object_store) => RecordSource::ObjectStore(object_store.store()),
-            CursorSourceHandle::Index(index) => RecordSource::Index(index.index()),
-        }
+        self.source_handle.source()
+    }
+
+    fn check_that_the_cursor_can_continue(&self) -> WebIdlResult<()> {
+        self.transaction_object().check_that_it_is_active("continuing cursor")?;
+        self.check_that_source_exists()?;
+        self.check_that_it_got_a_value("continuing")
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-continue
@@ -439,24 +448,10 @@ impl IDBCursor {
         let realm = self.realm();
         with_call_context(vm, realm, |realm_cx| {
             // 1. Let transaction be this's transaction.
-            let transaction = self.transaction_object();
-
             // 2. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while continuing cursor",
-                ));
-            }
-
             // 3. If this’s source or effective object store has been deleted, throw an "InvalidStateError" DOMException.
-            if self.is_source_or_object_store_deleted() {
-                return Err(invalid_state_error("Source or its object store has been deleted"));
-            }
-
             // 4. If this's got value flag is false, indicating that the cursor is being iterated or has iterated past its end, throw an "InvalidStateError" DOMException.
-            if !self.got_value.get() {
-                return Err(invalid_state_error("Cursor is active or EOL while continuing"));
-            }
+            self.check_that_the_cursor_can_continue()?;
 
             // 5. If key is given, then:
             let mut key_value: Option<Rc<Key>> = None;
@@ -478,7 +473,10 @@ impl IDBCursor {
                 if is_less_than_or_equal_to
                     && (self.direction == IDBCursorDirection::Next || self.direction == IDBCursorDirection::Nextunique)
                 {
-                    return Err(data_error("Key is less than or equal to cursor's position"));
+                    return Err(Exception::dom(
+                        "DataError",
+                        "Key is less than or equal to cursor's position",
+                    ));
                 }
 
                 // 5. If key is greater than or equal to this's position and this's direction is "prev" or "prevunique", then throw a "DataError" DOMException.
@@ -486,9 +484,15 @@ impl IDBCursor {
                 if is_greater_than_or_equal_to
                     && (self.direction == IDBCursorDirection::Prev || self.direction == IDBCursorDirection::Prevunique)
                 {
-                    return Err(data_error("Key is greater than or equal to cursor's position"));
+                    return Err(Exception::dom(
+                        "DataError",
+                        "Key is greater than or equal to cursor's position",
+                    ));
                 }
             }
+
+            // AD-HOC: Converting the key can run script, which can abort the transaction or continue the cursor.
+            self.check_that_the_cursor_can_continue()?;
 
             // 6. Set this's got value flag to false.
             self.got_value.set(false);
@@ -518,7 +522,7 @@ impl IDBCursor {
                 operation,
                 conversion,
                 Some(AnyIDBRequest::IDBRequest(request)),
-            );
+            )?;
 
             Ok(())
         })
@@ -547,21 +551,13 @@ impl IDBCursor {
         let transaction = self.transaction_object();
 
         // 3. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        if !transaction.is_active() {
-            return Err(transaction_inactive_error(
-                "Transaction is not active while advancing cursor",
-            ));
-        }
+        transaction.check_that_it_is_active("advancing cursor")?;
 
         // 4. If this’s source or effective object store has been deleted, throw an "InvalidStateError" DOMException.
-        if self.is_source_or_object_store_deleted() {
-            return Err(invalid_state_error("Source or its object store has been deleted"));
-        }
+        self.check_that_source_exists()?;
 
         // 5. If this’s got value flag is false, indicating that the cursor is being iterated or has iterated past its end, throw an "InvalidStateError" DOMException.
-        if !self.got_value.get() {
-            return Err(invalid_state_error("Cursor is active or EOL while advancing"));
-        }
+        self.check_that_it_got_a_value("advancing")?;
 
         // 6. Set this’s got value flag to false.
         self.got_value.set(false);
@@ -591,7 +587,7 @@ impl IDBCursor {
             operation,
             conversion,
             Some(AnyIDBRequest::IDBRequest(request)),
-        );
+        )?;
 
         Ok(())
     }
@@ -611,37 +607,26 @@ impl IDBCursor {
             let transaction = self.transaction_object();
 
             // 2. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while continuing cursor",
-                ));
-            }
+            transaction.check_that_it_is_active("continuing cursor")?;
 
             // 3. If this’s source or effective object store has been deleted, throw an "InvalidStateError" DOMException.
-            if self.is_source_or_object_store_deleted() {
-                return Err(invalid_state_error("Source or its object store has been deleted"));
-            }
+            self.check_that_source_exists()?;
 
             // 4. If this’s source is not an index throw an "InvalidAccessError" DOMException.
             if !matches!(self.source_handle, CursorSourceHandle::Index(_)) {
-                return Err(Exception::Dom(
-                    "InvalidAccessError",
-                    Utf16String::from_utf8("Cursor source is not an index"),
-                ));
+                return Err(Exception::dom("InvalidAccessError", "Cursor source is not an index"));
             }
 
             // 5. If this’s direction is not "next" or "prev", throw an "InvalidAccessError" DOMException.
             if self.direction != IDBCursorDirection::Next && self.direction != IDBCursorDirection::Prev {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "InvalidAccessError",
-                    Utf16String::from_utf8("Cursor direction is not next or prev"),
+                    "Cursor direction is not next or prev",
                 ));
             }
 
             // 6. If this’s got value flag is false, indicating that the cursor is being iterated or has iterated past its end, throw an "InvalidStateError" DOMException.
-            if !self.got_value.get() {
-                return Err(invalid_state_error("Cursor is active or EOL while continuing"));
-            }
+            self.check_that_it_got_a_value("continuing")?;
 
             // 7. Let r be the result of converting a value to a key with key. Rethrow any exceptions.
             let mut r = convert_a_value_to_a_key(realm_cx, key_param, None)?;
@@ -672,12 +657,12 @@ impl IDBCursor {
 
             // 13. If key is less than this’s position and this’s direction is "next", throw a "DataError" DOMException.
             if Key::less_than(&key, &position) && self.direction == IDBCursorDirection::Next {
-                return Err(data_error("Key is less than cursor's position"));
+                return Err(Exception::dom("DataError", "Key is less than cursor's position"));
             }
 
             // 14. If key is greater than this’s position and this’s direction is "prev", throw a "DataError" DOMException.
             if Key::greater_than(&key, &position) && self.direction == IDBCursorDirection::Prev {
-                return Err(data_error("Key is greater than cursor's position"));
+                return Err(Exception::dom("DataError", "Key is greater than cursor's position"));
             }
 
             // 15. If key is equal to this’s position and primaryKey is less than or equal to this’s object store position and this’s direction is "next", throw a "DataError" DOMException.
@@ -686,7 +671,7 @@ impl IDBCursor {
                     || Key::equals(&primary_key, &object_store_position))
                 && self.direction == IDBCursorDirection::Next
             {
-                return Err(data_error("Key is equal to cursor's position"));
+                return Err(Exception::dom("DataError", "Key is equal to cursor's position"));
             }
 
             // 16. If key is equal to this’s position and primaryKey is greater than or equal to this’s object store position and this’s direction is "prev", throw a "DataError" DOMException.
@@ -695,8 +680,11 @@ impl IDBCursor {
                     || Key::equals(&primary_key, &object_store_position))
                 && self.direction == IDBCursorDirection::Prev
             {
-                return Err(data_error("Key is equal to cursor's position"));
+                return Err(Exception::dom("DataError", "Key is equal to cursor's position"));
             }
+
+            // AD-HOC: Converting the keys can run script, which can abort the transaction or continue the cursor.
+            self.check_that_the_cursor_can_continue()?;
 
             // 17. Set this’s got value flag to false.
             self.got_value.set(false);
@@ -726,7 +714,7 @@ impl IDBCursor {
                 operation,
                 conversion,
                 Some(AnyIDBRequest::IDBRequest(request)),
-            );
+            )?;
 
             Ok(())
         })
@@ -760,33 +748,20 @@ impl IDBCursor {
             let transaction = self.transaction_object();
 
             // 2. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while updating cursor",
-                ));
-            }
+            transaction.check_that_it_is_active("updating cursor")?;
 
             // 3. If transaction is a read-only transaction, throw a "ReadOnlyError" DOMException.
-            if transaction.is_readonly() {
-                return Err(Exception::Dom(
-                    "ReadOnlyError",
-                    Utf16String::from_utf8("Transaction is read-only while updating cursor"),
-                ));
-            }
+            transaction.check_that_it_can_write("updating cursor")?;
 
             // 4. If this’s source or effective object store has been deleted, throw an "InvalidStateError" DOMException.
-            if self.is_source_or_object_store_deleted() {
-                return Err(invalid_state_error("Source or its object store has been deleted"));
-            }
+            self.check_that_source_exists()?;
 
             // 5. If this’s got value flag is false, indicating that the cursor is being iterated or has iterated past its end, throw an "InvalidStateError" DOMException.
-            if !self.got_value.get() {
-                return Err(invalid_state_error("Cursor is active or EOL while updating"));
-            }
+            self.check_that_it_got_a_value("updating")?;
 
             // 6. If this’s key only flag is true, throw an "InvalidStateError" DOMException.
             if self.key_only {
-                return Err(invalid_state_error("Cursor is key-only while updating"));
+                return Err(Exception::dom("InvalidStateError", "Cursor is key-only while updating"));
             }
 
             // 7. Let targetRealm be a user-agent defined Realm.
@@ -810,11 +785,11 @@ impl IDBCursor {
 
                 // 2. If kpk is failure, invalid, or not equal to this’s effective key, throw a "DataError" DOMException.
                 let Ok(kpk_value) = kpk else {
-                    return Err(data_error("Key path is invalid"));
+                    return Err(Exception::dom("DataError", "Key path is invalid"));
                 };
 
                 if kpk_value.is_invalid() {
-                    return Err(data_error("Key path is invalid"));
+                    return Err(Exception::dom("DataError", "Key path is invalid"));
                 }
 
                 if !Key::equals(
@@ -823,7 +798,7 @@ impl IDBCursor {
                         .effective_key()
                         .expect("a cursor with a value has an effective key"),
                 ) {
-                    return Err(data_error("Key path is not equal to effective key"));
+                    return Err(Exception::dom("DataError", "Key path is not equal to effective key"));
                 }
             }
 
@@ -853,13 +828,14 @@ impl IDBCursor {
             let conversion = key_conversion(vm, cx.realm());
 
             // 11. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-            Ok(request_of(asynchronously_execute_a_remote_request(
+            asynchronously_execute_a_remote_request(
                 vm,
                 IDBRequestSource::Cursor(self.this()),
                 operation,
                 conversion,
                 None,
-            )))
+            )
+            .map(request_of)
         })
     }
 
@@ -871,33 +847,20 @@ impl IDBCursor {
         let transaction = self.transaction_object();
 
         // 2. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        if !transaction.is_active() {
-            return Err(transaction_inactive_error(
-                "Transaction is not active while deleting cursor",
-            ));
-        }
+        transaction.check_that_it_is_active("deleting cursor")?;
 
         // 3. If transaction is a read-only transaction, throw a "ReadOnlyError" DOMException.
-        if transaction.is_readonly() {
-            return Err(Exception::Dom(
-                "ReadOnlyError",
-                Utf16String::from_utf8("Transaction is read-only while deleting cursor"),
-            ));
-        }
+        transaction.check_that_it_can_write("deleting cursor")?;
 
         // 4. If this’s source or effective object store has been deleted, throw an "InvalidStateError" DOMException.
-        if self.is_source_or_object_store_deleted() {
-            return Err(invalid_state_error("Source or its object store has been deleted"));
-        }
+        self.check_that_source_exists()?;
 
         // 5. If this’s got value flag is false, indicating that the cursor is being iterated or has iterated past its end, throw an "InvalidStateError" DOMException.
-        if !self.got_value.get() {
-            return Err(invalid_state_error("Cursor is active or EOL while deleting"));
-        }
+        self.check_that_it_got_a_value("deleting")?;
 
         // 6. If this’s key only flag is true, throw an "InvalidStateError" DOMException.
         if self.key_only {
-            return Err(invalid_state_error("Cursor is key-only while deleting"));
+            return Err(Exception::dom("InvalidStateError", "Cursor is key-only while deleting"));
         }
 
         // 7. Let operation be an algorithm to run delete records from an object store with this’s effective object store and this’s effective key.
@@ -911,13 +874,8 @@ impl IDBCursor {
         let conversion = undefined_conversion(vm);
 
         // 8. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-        Ok(request_of(asynchronously_execute_a_remote_request(
-            vm,
-            IDBRequestSource::Cursor(self.this()),
-            operation,
-            conversion,
-            None,
-        )))
+        asynchronously_execute_a_remote_request(vm, IDBRequestSource::Cursor(self.this()), operation, conversion, None)
+            .map(request_of)
     }
 }
 
@@ -935,7 +893,7 @@ impl Deref for AnyIDBCursor {
             Self::IDBCursor(cursor) => cursor,
             Self::IDBCursorWithValue(cursor) => {
                 let cursor: &IDBCursorWithValue = cursor;
-                cursor.parent()
+                cursor
             }
         }
     }

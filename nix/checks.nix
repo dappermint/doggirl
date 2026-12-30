@@ -145,6 +145,7 @@ let
       verticalTabsExpandOnHover = true;
       verticalTabsPosition = "left";
       verticalTabsExpandedWidth = 260;
+      extensionSidePanelWidth = 320;
       everythingInSidebar = false;
       discardHiddenTabsAfterMinutes = 60;
       tabProcesses = "perSite";
@@ -587,6 +588,7 @@ in
         }
         assert settings["tabs"]["horizontalTabSize"] == "medium"
         assert settings["tabs"]["verticalTabsExpandedWidth"] == 260
+        assert settings["tabs"]["extensionSidePanelWidth"] == 320
         assert settings["tabs"]["tabProcesses"] == "perSite"
         assert settings["tabs"]["keepSpareWebContentProcess"] is True
         assert settings["searchEngine"]["engine"] == "SearXNG"

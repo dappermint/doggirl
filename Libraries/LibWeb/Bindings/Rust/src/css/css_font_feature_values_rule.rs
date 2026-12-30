@@ -9,21 +9,18 @@
 use super::css_font_feature_values_map::CSSFontFeatureValuesMap;
 use super::css_rule::impl_rule_wrappable;
 use super::css_rule::{AnyCSSRule, CSSRule, RuleText};
+use super::font_computer::font_computer_of_sheet;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
-use core::ffi::c_void;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::FontFeatureValuesRuleKind;
 use libweb_rust::NativeRule;
 use libweb_rust::cssom::{FONT_FEATURE_VALUES_KINDS, serialize_identifier, serialize_string_value};
+use libweb_rust::fonts::families_with_font_values;
 use std::rc::Rc;
-
-unsafe extern "C" {
-    fn web_css_font_feature_values_rule_clear_caches(rule: *mut c_void);
-}
 
 /// https://infra.spec.whatwg.org/#ascii-whitespace
 fn is_ascii_whitespace(unit: u16) -> bool {
@@ -31,6 +28,7 @@ fn is_ascii_whitespace(unit: u16) -> bool {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSFontFeatureValuesRule {
     rule: CSSRule,
     /// The CSSFontFeatureValuesMaps of the rule, by the kind of its feature values.
@@ -39,11 +37,7 @@ pub(crate) struct CSSFontFeatureValuesRule {
 
 impl_rule_wrappable!(CSSFontFeatureValuesRule);
 
-impl Inherits<CSSRule> for CSSFontFeatureValuesRule {
-    fn parent(&self) -> &CSSRule {
-        &self.rule
-    }
-}
+inherits!(CSSFontFeatureValuesRule, CSSRule, rule);
 
 impl CSSFontFeatureValuesRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -53,14 +47,14 @@ impl CSSFontFeatureValuesRule {
         })
     }
 
-    pub(crate) fn rule(&self) -> &CSSRule {
-        &self.rule
-    }
-
     /// Drops what the fonts of the document cached from the values of the rule.
     pub(crate) fn clear_caches(&self) {
-        // SAFETY: The cell is that of this object, which is live.
-        unsafe { web_css_font_feature_values_rule_clear_caches(self.rule.object().cell()) };
+        let vm = Vm::of_this_thread();
+        if let Some(sheet) = self.parent_sheet()
+            && let Some(font_computer) = font_computer_of_sheet(vm, sheet.native())
+        {
+            font_computer.forget_font_feature_values_of(vm, &families_with_font_values(self.native_rule()));
+        }
     }
 
     fn map(&self, cx: &BrandedCallContext<'_>, kind: FontFeatureValuesRuleKind) -> Ref<CSSFontFeatureValuesMap> {
@@ -68,7 +62,7 @@ impl CSSFontFeatureValuesRule {
         if let Some(map) = self.maps.borrow()[index] {
             return map;
         }
-        let AnyCSSRule::CSSFontFeatureValuesRule(rule) = self.rule.object() else {
+        let AnyCSSRule::CSSFontFeatureValuesRule(rule) = self.object() else {
             unreachable!("this rule is a CSSFontFeatureValuesRule");
         };
         let map = CSSFontFeatureValuesMap::create(cx.vm(), kind, rule);
@@ -78,13 +72,7 @@ impl CSSFontFeatureValuesRule {
 
     fn serialized_font_family(&self) -> Utf16String {
         let mut text = RuleText::default();
-        for (index, family) in self
-            .rule
-            .native_rule()
-            .font_feature_values_families()
-            .iter()
-            .enumerate()
-        {
+        for (index, family) in self.native_rule().font_feature_values_families().iter().enumerate() {
             if index != 0 {
                 text.push_str(", ");
             }
@@ -121,7 +109,7 @@ impl CSSFontFeatureValuesRule {
                 Utf16String::from_utf16(&family[start..end])
             })
             .collect();
-        self.rule.native_rule().set_font_feature_values_families(families);
+        self.native_rule().set_font_feature_values_families(families);
         Ok(())
     }
 
@@ -165,7 +153,7 @@ impl CSSFontFeatureValuesRule {
         text.push(&self.serialized_font_family());
         text.push_str(" {");
         for (kind, at_rule_name) in FONT_FEATURE_VALUES_KINDS {
-            let entries = self.rule.native_rule().font_feature_values_entries(kind);
+            let entries = self.native_rule().font_feature_values_entries(kind);
             if entries.is_empty() {
                 continue;
             }

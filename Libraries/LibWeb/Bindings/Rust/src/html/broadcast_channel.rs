@@ -19,7 +19,7 @@ use libjs_rust::api::{
 use liburl_rust::origin::Origin;
 
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::global_object::{
     relevant_global_object, window_from_global_object, worker_global_scope_from_global_object,
 };
@@ -31,14 +31,10 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::html::message_event::{MessageEvent, MessageEventInit};
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::{structured_deserialize_message, structured_serialize_for_message};
+use crate::html::window_or_worker_global_scope::global_scope_objects;
 use crate::storage_api::storage_key::{StorageKey, obtain_a_storage_key_for_non_storage_purposes};
 
 unsafe extern "C" {
-    fn web_html_broadcast_channel_set_strongly_referenced(
-        settings_object: *mut c_void,
-        event_target: *mut c_void,
-        strongly_referenced: bool,
-    );
     fn web_html_broadcast_channel_post_message_to_other_processes(
         settings_object: *mut c_void,
         channel_name: usize,
@@ -93,12 +89,6 @@ impl Wrappable for BroadcastChannel {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for BroadcastChannel {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -201,14 +191,18 @@ impl BroadcastChannel {
         let strongly_referenced = !self.closed_flag.get()
             && (self.event_target.has_event_listener("message")
                 || self.event_target.has_event_listener("messageerror"));
-        let settings_object = settings_object_of_realm(Vm::of_this_thread(), self.realm);
-        // SAFETY: The settings object and the EventTarget are live.
-        unsafe {
-            web_html_broadcast_channel_set_strongly_referenced(
-                settings_object.as_ptr(),
-                self.event_target.as_ptr(),
-                strongly_referenced,
-            );
+        let vm = Vm::of_this_thread();
+        let objects = global_scope_objects(vm, settings_object_of_realm(vm, self.realm).realm());
+        let mut channels = objects.strongly_referenced_broadcast_channels.borrow_mut(vm);
+        let position = channels
+            .iter()
+            .position(|channel| channel.as_ptr() == self.event_target.as_ptr());
+        match (strongly_referenced, position) {
+            (true, None) => channels.push(self.event_target.clone()),
+            (false, Some(position)) => {
+                channels.swap_remove(position);
+            }
+            _ => {}
         }
     }
 
@@ -225,9 +219,9 @@ impl BroadcastChannel {
 
         // 2. If this's closed flag is true, then throw an "InvalidStateError" DOMException.
         if this.closed_flag.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"BroadcastChannel.postMessage() on a closed channel"),
+                "BroadcastChannel.postMessage() on a closed channel",
             ));
         }
 
@@ -319,12 +313,11 @@ impl BroadcastChannel {
                 //    origin initialized to sourceOrigin, and then abort these steps.
                 let event = MessageEvent::create(
                     vm,
-                    target_realm,
                     &Utf16String::from_utf8("messageerror"),
                     MessageEventInit::new(vm),
                     Some(message.source_origin.clone()),
                 );
-                destination.event_target.dispatch_event(event.event());
+                destination.event_target.dispatch_event(event);
                 return;
             };
 
@@ -334,12 +327,11 @@ impl BroadcastChannel {
             event_init.data = data.into();
             let event = MessageEvent::create(
                 vm,
-                target_realm,
                 &Utf16String::from_utf8("message"),
                 event_init,
                 Some(message.source_origin.clone()),
             );
-            destination.event_target.dispatch_event(event.event());
+            destination.event_target.dispatch_event(event);
         });
     }
 

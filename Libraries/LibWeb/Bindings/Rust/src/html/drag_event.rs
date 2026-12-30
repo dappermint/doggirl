@@ -7,20 +7,21 @@
 
 //! DragEvent, https://html.spec.whatwg.org/multipage/dnd.html#the-dragevent-interface
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::event::EventKind;
 
 use super::data_transfer::DataTransfer;
 use super::drag_data_store::{DragDataStore, Mode};
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEvent, UIEventKind};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::EventInterface;
+use crate::dom::event::inherits_event;
 use crate::ui_events::mouse_event::{MouseEvent, MouseEventData, MouseEventInit};
+use crate::ui_events::ui_event::UIEvent;
 
 /// The dictionary DragEventInit of HTML/DragEvent.idl.
 pub(crate) struct DragEventInit {
@@ -29,39 +30,34 @@ pub(crate) struct DragEventInit {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct DragEvent {
     mouse_event: MouseEvent,
     data_transfer: Option<Ref<DataTransfer>>,
     data_drag_store_was_changed: bool,
 }
 
-impl Inherits<MouseEvent> for DragEvent {
-    fn parent(&self) -> &MouseEvent {
-        &self.mouse_event
-    }
-}
+inherits_event!(DragEvent, MouseEvent, mouse_event);
 
-impl Wrappable for DragEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.mouse_event.cpp_parent()
-    }
-}
+impl Wrappable for DragEvent {}
 
 impl DragEvent {
     fn create(
         vm: &Vm,
-        event: CppEvent,
-        mouse_data: MouseEventData,
+        mouse_event: MouseEvent,
         data_transfer: Option<Ref<DataTransfer>>,
         data_drag_store_was_changed: bool,
     ) -> Ref<Self> {
-        let owner = allocate(vm, |_| Self {
-            mouse_event: MouseEvent::new(event, mouse_data, false),
+        allocate(vm, |_| Self {
+            mouse_event,
             data_transfer,
             data_drag_store_was_changed,
-        });
-        MouseEvent::set_owner(owner, &owner.mouse_event);
-        owner
+        })
+    }
+
+    pub(crate) fn create_for_create_event(vm: &Vm) -> Ref<Self> {
+        let ui_event = UIEvent::new_for_create_event::<Self>(EventKind::MouseEvent);
+        Self::create(vm, MouseEvent::new(ui_event, MouseEventData::default()), None, false)
     }
 
     pub(crate) fn construct(
@@ -70,18 +66,10 @@ impl DragEvent {
         init: DragEventInit,
     ) -> WebIdlResult<Ref<Self>> {
         let mouse = &init.parent;
-        let event = mouse.create_event(cx.realm(), &name, UIEventKind::MouseEvent);
-        Ok(Self::create(
-            cx.vm(),
-            event,
-            MouseEvent::data_from_init(mouse),
-            init.data_transfer,
-            false,
-        ))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        self.mouse_event.event()
+        let mouse_event = mouse.create_event::<Self>(&name, EventKind::MouseEvent);
+        let object = Self::create(cx.vm(), mouse_event, init.data_transfer, false);
+        object.event().set_related_target_to_wrapped(mouse.related_target);
+        Ok(object)
     }
 
     pub(crate) fn data_transfer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DataTransfer>>> {
@@ -93,24 +81,18 @@ impl DragEvent {
     }
 }
 
-/// Makes the RustUIEvent the DragEvent of Document.createEvent("dragevent"), which has no data transfer.
-pub(crate) fn initialize_drag_event_for_create_event(vm: &Vm, event: CppEvent) {
-    DragEvent::create(vm, event, MouseEventData::default(), None, false);
-}
-
 impl DragEvent {
-    /// Steps 1 and 4 to 10 of firing a DND event: the DragEvent that owns `event`, with a DataTransfer associated with
-    /// `store`. https://html.spec.whatwg.org/multipage/dnd.html#fire-a-dnd-event
+    /// Steps 1 and 4 to 10 of firing a DND event: a DragEvent that starts with `mouse_event`, with a DataTransfer
+    /// associated with `store`. https://html.spec.whatwg.org/multipage/dnd.html#fire-a-dnd-event
     pub(super) fn create_for_drag_data_store(
         vm: &Vm,
-        event: CppEvent,
-        mouse_data: MouseEventData,
+        mouse_event: MouseEvent,
         store: &Rc<DragDataStore>,
         current_drag_operation: &Utf16FlyString,
     ) -> Ref<Self> {
         // 1. Let dataDragStoreWasChanged be false.
         let mut data_drag_store_was_changed = false;
-        let name = event.r#type();
+        let name = Utf16String::from(mouse_event.event().core().r#type());
         let is_drag_start = name == "dragstart";
         let is_drop = name == "drop";
 
@@ -134,7 +116,7 @@ impl DragEvent {
         //    the current drag operation if e is drop or dragend; and to a value based on the effectAllowed attribute's
         //    value and the drag-and-drop source, as given by the following table, otherwise (i.e. if e is dragenter or dragover):
         let effect = if is_drag_start || name == "drag" || name == "dragleave" {
-            Utf16FlyString::from_utf8("none")
+            ak::fly_string!("none")
         } else if is_drop || name == "dragend" {
             current_drag_operation.clone()
         } else {
@@ -170,7 +152,7 @@ impl DragEvent {
         // 9. Let event be the result of creating an event using DragEvent.
         // 10. Initialize event's type attribute to e, its bubbles attribute to true, its view attribute to window, its
         //     relatedTarget attribute to related target, and its dataTransfer attribute to dataTransfer.
-        Self::create(vm, event, mouse_data, Some(data_transfer), data_drag_store_was_changed)
+        Self::create(vm, mouse_event, Some(data_transfer), data_drag_store_was_changed)
     }
 
     /// Steps 13 to 15 of firing a DND event, after the event was dispatched.
@@ -233,7 +215,7 @@ impl DragEvent {
         if permitted {
             drop_effect
         } else {
-            Utf16FlyString::from_utf8("none")
+            ak::fly_string!("none")
         }
     }
 }

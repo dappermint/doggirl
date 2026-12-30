@@ -7,21 +7,16 @@
 //! The members of the Node interface that switch on the interface a node implements, and the algorithms they share.
 //! https://dom.spec.whatwg.org/#interface-node
 
+use crate::dom::entry_node::EntryNode;
+use core::cell::UnsafeCell;
+
 use super::attr::attr_value;
 use super::attr::set_an_existing_attribute_value;
+use super::bindings::html_uppercased_qualified_name;
 use super::character_data::replace_data;
-use super::event_target::WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER;
 use super::hooks::HookException;
 use super::node::NodeCell;
 use super::node::heap_region_base_copy;
-use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
-use super::node_class::NodeClassId;
-use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
-use super::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
-use super::node_core::DOCUMENT_OBSERVES_CHARACTER_DATA;
-use super::node_core::DOCUMENT_OBSERVES_CHILD_LIST;
-use super::node_core::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY;
-use super::node_core::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
 use super::node_core::NodeType;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
@@ -35,7 +30,113 @@ use super::tree_version::bump_dom_tree_version;
 use crate::editing::algorithms::is_character_data;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
+/// The names nodeName answers for the nodes of the types that have one name each, which the getter hands out as C++
+/// handed out its interned strings, rather than making a string for each call. Made on first use.
+struct ConstantNodeNames(UnsafeCell<Option<[ak::Utf16String; 5]>>);
+
+// SAFETY: Only the main thread, which alone has nodes, reads or writes the names.
+unsafe impl Sync for ConstantNodeNames {}
+
+static CONSTANT_NODE_NAMES: ConstantNodeNames = ConstantNodeNames(UnsafeCell::new(None));
+
+/// A name of CONSTANT_NODE_NAMES.
+#[derive(Clone, Copy)]
+enum ConstantNodeName {
+    Text,
+    CdataSection,
+    Comment,
+    Document,
+    DocumentFragment,
+}
+
+fn constant_node_name(_main_thread: &MainThread<'_>, name: ConstantNodeName) -> ak::Utf16String {
+    // SAFETY: Only the main thread, which the token stands for, uses the names, and nothing borrows them across this.
+    let names = unsafe { &mut *CONSTANT_NODE_NAMES.0.get() }.get_or_insert_with(|| {
+        ["#text", "#cdata-section", "#comment", "#document", "#document-fragment"]
+            .map(|name| ak::Utf16String::from_ascii(name.as_bytes()))
+    });
+    names[name as usize].clone()
+}
+
+/// https://dom.spec.whatwg.org/#dom-node-nodename
+#[inline(always)]
+pub(super) fn node_name(main_thread: &MainThread<'_>, node: NodeRef) -> ak::Utf16String {
+    // The nodeName getter steps are to return the first matching statement, switching on the interface this
+    // implements:
+    match node.node_type() {
+        // Element
+        //     Its HTML-uppercased qualified name.
+        NodeType::ELEMENT_NODE => html_uppercased_qualified_name(node).into(),
+        // Attr
+        //     Its qualified name.
+        NodeType::ATTRIBUTE_NODE => node
+            .attr_core()
+            .expect("an Attr node has an Attr core")
+            .qualified_name()
+            .parts()
+            .as_string()
+            .to_fly_string()
+            .into(),
+        // An exclusive Text node
+        //     "#text".
+        NodeType::TEXT_NODE => constant_node_name(main_thread, ConstantNodeName::Text),
+        // CDATASection
+        //     "#cdata-section".
+        NodeType::CDATA_SECTION_NODE => constant_node_name(main_thread, ConstantNodeName::CdataSection),
+        // ProcessingInstruction
+        //     Its target.
+        NodeType::PROCESSING_INSTRUCTION_NODE => node
+            .processing_instruction_core()
+            .expect("the node is a processing instruction")
+            .target()
+            .to_fly_string()
+            .into(),
+        // Comment
+        //     "#comment".
+        NodeType::COMMENT_NODE => constant_node_name(main_thread, ConstantNodeName::Comment),
+        // Document
+        //     "#document".
+        NodeType::DOCUMENT_NODE => constant_node_name(main_thread, ConstantNodeName::Document),
+        // DocumentType
+        //     Its name.
+        NodeType::DOCUMENT_TYPE_NODE => node
+            .document_type_core()
+            .expect("the node is a doctype")
+            .name()
+            .to_fly_string()
+            .into(),
+        // DocumentFragment
+        //     "#document-fragment".
+        NodeType::DOCUMENT_FRAGMENT_NODE => constant_node_name(main_thread, ConstantNodeName::DocumentFragment),
+        _ => unreachable!("a node has one of the types of the interfaces that inherit from Node"),
+    }
+}
+
+/// The raw word of a reference to the result of the nodeName getter on the node, which passes to the caller.
+/// https://dom.spec.whatwg.org/#dom-node-nodename
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_node_name(node: EntryNode<'_>) -> usize {
+    let (main_thread, node) = node.enter();
+    node_name(&main_thread, node).into_raw()
+}
+
+/// The raw word of a reference to the public ID of the doctype `node`, which passes to the caller.
+/// https://dom.spec.whatwg.org/#concept-doctype-publicid
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_type_public_id(node: EntryNode<'_>) -> usize {
+    let (_, node) = node.enter();
+    let core = node.document_type_core().expect("the node is a doctype");
+    core.public_id().to_utf16_string().into_raw()
+}
+
+/// The raw word of a reference to the system ID of the doctype `node`, which passes to the caller.
+/// https://dom.spec.whatwg.org/#concept-doctype-systemid
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_type_system_id(node: EntryNode<'_>) -> usize {
+    let (_, node) = node.enter();
+    let core = node.document_type_core().expect("the node is a doctype");
+    core.system_id().to_utf16_string().into_raw()
+}
 
 /// The data of the CharacterData node `node`, as a reference of its own to it.
 #[inline(always)]
@@ -75,7 +176,7 @@ pub(crate) fn string_replace_all(
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-textcontent
-pub(super) fn text_content(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<ak::Utf16String> {
+pub(crate) fn text_content(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<ak::Utf16String> {
     // The textContent getter steps are to return the following, switching on the interface this implements:
     match node.node_type() {
         // DocumentFragment
@@ -102,52 +203,6 @@ pub(super) fn text_content(main_thread: &mut MainThread<'_>, node: NodeRef) -> O
     }
 }
 
-/// Whether `set_text_content` on `node` with non-empty `value` can replace its sole `Text` child's data in place
-/// without any observable difference from `string_replace_all`.
-#[inline]
-fn sole_replaceable_text_child(node: NodeRef, value: BorrowedString) -> Option<NodeRef> {
-    if node.node_type() != NodeType::ELEMENT_NODE || value.units().is_empty() {
-        return None;
-    }
-    let child = node.first_child()?;
-    if child.next_sibling().is_some() || child.class_id() != NodeClassId::Text {
-        return None;
-    }
-    if node.class_id().steps() & NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS != 0 || node.shadow_root().is_some() {
-        return None;
-    }
-    let doc_core = node.document_core();
-    if doc_core.flags()
-        & (DOCUMENT_OBSERVES_CHILD_LIST
-            | DOCUMENT_OBSERVES_CHARACTER_DATA
-            | DOCUMENT_HAS_MUTATION_LISTENER
-            | DOCUMENT_HAS_EDITING_HISTORY)
-        != 0
-    {
-        return None;
-    }
-    if doc_core.style_flags()
-        & (DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY | DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT)
-        != 0
-    {
-        return None;
-    }
-    if !doc_core.live_ranges().is_empty() || !doc_core.node_iterators().is_empty() {
-        return None;
-    }
-    if child.core().has_registered_observers() || !child.rare_data().is_null() || child.node_directory_slot().get() != 0
-    {
-        return None;
-    }
-    // SAFETY: `child` is a live Text node.
-    let prefix = child.wrappable_prefix();
-    // SAFETY: `child` is a live Wrappable.
-    if unsafe { prefix.main_world_wrapper().is_some() || prefix.has_preservation_flag(WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER) } {
-        return None;
-    }
-    Some(child)
-}
-
 /// https://dom.spec.whatwg.org/#dom-node-textcontent
 ///
 /// Answers false where setting the value of an Attr node threw, whose exception `exception` then holds. Can run script.
@@ -170,14 +225,7 @@ pub(super) fn set_text_content(
             if node.first_child().is_none() && value.units().is_empty() {
                 return true;
             }
-            // OPTIMIZATION: When an element's sole child is an unreferenced Text node and nothing can observe
-            //               node replacement vs in-place data replacement, update the existing Text node directly
-            //               to avoid Text allocation, DOM unlink/relink, and layout/style node teardown.
-            if let Some(child) = sole_replaceable_text_child(node, value) {
-                replace_all_data(main_thread, child, value);
-            } else {
-                string_replace_all(main_thread, node, value, list);
-            }
+            string_replace_all(main_thread, node, value, list);
         }
         // Attr
         //     Set an existing attribute value with this and the given value.
@@ -241,14 +289,9 @@ pub extern "C" fn rust_dom_heap_region_base_copy() -> *mut usize {
 /// The raw word of a reference to the result of the textContent getter on the node, which passes to the caller, or 0
 /// for null.
 /// https://dom.spec.whatwg.org/#dom-node-textcontent
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_text_content(node: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_text_content(node: EntryNode<'_>) -> usize {
+    let (mut main_thread, node) = node.enter();
     text_content(&mut main_thread, node).map_or(0, ak::Utf16String::into_raw)
 }
 
@@ -263,13 +306,12 @@ pub unsafe extern "C" fn rust_dom_text_content(node: &NodeCell) -> usize {
 /// made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_set_text_content(
-    node: &NodeCell,
+    node: EntryNode<'_>,
     value: usize,
     list: &RootedNodeListCore,
     exception: &mut HookException,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+    let (mut main_thread, node) = node.enter();
     let empty = ak::Utf16String::default();
     // SAFETY: The string is live for the call.
     let value = unsafe { string_or_empty(value, &empty) };
@@ -281,14 +323,9 @@ pub unsafe extern "C" fn rust_dom_set_text_content(
 /// The raw word of a reference to the result of the nodeValue getter on the node, which passes to the caller, or 0 for
 /// null.
 /// https://dom.spec.whatwg.org/#dom-node-nodevalue
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_node_value(node: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_node_value(node: EntryNode<'_>) -> usize {
+    let (mut main_thread, node) = node.enter();
     node_value(&mut main_thread, node).map_or(0, ak::Utf16String::into_raw)
 }
 
@@ -323,34 +360,11 @@ pub(super) fn set_node_value(
     }
 }
 
-/// String replace all with the string whose raw word is `string` within `parent`, for DOM::Node.
-/// https://dom.spec.whatwg.org/#string-replace-all
-///
-/// # Safety
-///
-/// The node must be live, `string` the raw word of a live string, `list` the core of an empty DOM::RootedNodeList that
-/// lives for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_string_replace_all(parent: &NodeCell, string: usize, list: &RootedNodeListCore) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, parent) = unsafe { main_thread_and_node(parent) };
-    // SAFETY: The string is live for the call.
-    let string = unsafe { BorrowedString::from_raw(string) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    string_replace_all(&mut main_thread, parent, string, &mut list);
-}
-
 /// The length of the node.
 /// https://dom.spec.whatwg.org/#concept-node-length
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_node_length(node: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_node_length(node: EntryNode<'_>) -> usize {
+    let (main_thread, node) = node.enter();
     node.read(&main_thread).length()
 }
 
@@ -361,9 +375,8 @@ pub unsafe extern "C" fn rust_dom_node_length(node: &NodeCell) -> usize {
 ///
 /// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_owner_document(node: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
+pub unsafe extern "C" fn rust_dom_owner_document(node: EntryNode<'_>) -> Option<&NodeCell> {
+    let (_, node) = node.enter();
     // The ownerDocument getter steps are to return null, if this is a document; otherwise this’s node document.
     if node.node_type() == NodeType::DOCUMENT_NODE {
         return None;

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::partial_relayout::PlannedBoundary;
 use super::*;
 use rayon::prelude::*;
 use std::sync::LazyLock;
@@ -43,13 +44,13 @@ static FORK_SETTINGS: LazyLock<ForkSettings> = LazyLock::new(|| {
 
 /// Whether layout forks its runs however few boxes they hold: where `LIBWEB_VERIFY_LAYOUT_FORKS` asks for it, or where the
 /// document forces parallel layout (see [`LayoutNodeArena::forces_parallel_layout`]).
-fn forces_forks(pass: &LayoutPass<'_>) -> bool {
+pub(super) fn forces_forks(pass: &LayoutPass<'_>) -> bool {
     FORK_SETTINGS.forces_forks || pass.arena().forces_parallel_layout()
 }
 
 const BOXES_COUNTED_PER_JOB: usize = 16;
 const MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD: usize = 64;
-const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
+pub(super) const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
 
 /// Whether the siblings starting at `first` could supply enough jobs for a fork.
 pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {
@@ -58,57 +59,103 @@ pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {
         && (!pass.next_sibling(first).is_invalid() || forces_forks(pass))
 }
 
+pub(super) fn can_fork_runs(pass: &LayoutPass<'_>) -> bool {
+    pass.forks_runs()
+        && match FORK_SETTINGS.mode {
+            ForkMode::Sequential => false,
+            ForkMode::ReversedOnCallingThread => true,
+            ForkMode::OnStyleLayoutThreads => {
+                rayon::current_thread_index().is_some() || style_layout_pool(pass).is_some()
+            }
+        }
+}
+
 pub(crate) fn fork_candidates<T: Copy>(
     pass: &LayoutPass<'_>,
     items: impl IntoIterator<Item = T>,
     root_of: impl Fn(T) -> Node,
 ) -> Vec<T> {
-    let settings = &*FORK_SETTINGS;
-    let on_style_layout_thread = rayon::current_thread_index().is_some();
-    if matches!(settings.mode, ForkMode::Sequential)
-        || !pass.forks_runs()
-        || (matches!(settings.mode, ForkMode::OnStyleLayoutThreads)
-            && !on_style_layout_thread
-            && style_layout_pool(pass).is_none())
-    {
+    if !can_fork_runs(pass) {
         return Vec::new();
     }
+    let on_style_layout_thread = rayon::current_thread_index().is_some();
     let arena = pass.arena();
-    let mut candidates = Vec::new();
+    let candidates: Vec<_> = items
+        .into_iter()
+        .filter(|&item| !arena.data(root_of(item)).first_child.get().is_invalid())
+        .collect();
+    if forces_forks(pass) {
+        return candidates;
+    }
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+
+    // Only count until we have enough work for a fork. When starting
+    // outside the pool we also accept a few large jobs if each supplies
+    // its share of the threshold. Give them that budget on the first walk.
+    let (threshold, limit) = if on_style_layout_thread {
+        (MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD, BOXES_COUNTED_PER_JOB)
+    } else {
+        let threshold = MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS;
+        (
+            threshold,
+            BOXES_COUNTED_PER_JOB.max(threshold.div_ceil(candidates.len())),
+        )
+    };
     let mut boxes = 0;
     let mut sizeable_jobs = 0;
-    for item in items {
-        let root = root_of(item);
-        if arena.data(root).first_child.get().is_invalid() {
-            continue;
-        }
-        let counted = boxes_in_subtree_up_to(arena, root, BOXES_COUNTED_PER_JOB);
+    for &item in &candidates {
+        let counted = work_in_subtree_up_to(arena, root_of(item), limit);
         boxes += counted;
         sizeable_jobs += usize::from(counted >= BOXES_COUNTED_PER_JOB);
-        candidates.push(item);
+        if boxes >= threshold || (on_style_layout_thread && sizeable_jobs >= 2) {
+            return candidates;
+        }
     }
-    if !on_style_layout_thread && sizeable_jobs >= 2 && boxes < MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS {
-        let limit = MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS.div_ceil(candidates.len());
-        boxes = candidates
-            .iter()
-            .map(|&item| boxes_in_subtree_up_to(arena, root_of(item), limit))
-            .sum();
+    Vec::new()
+}
+
+/// Whether the boundaries of a partial relayout have enough to lay out for a fork. Most boxes under a boundary are
+/// often clean, and layout reuses what it knows about them. Passing one by takes a small part of the time of laying one
+/// out.
+pub(super) fn boundaries_have_enough_work_to_fork(pass: &LayoutPass<'_>, boundaries: &[PlannedBoundary]) -> bool {
+    const CLEAN_BOXES_PER_DIRTY_BOX: usize = 16;
+    const ENOUGH_WORK: usize = MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS * CLEAN_BOXES_PER_DIRTY_BOX;
+
+    if !can_fork_runs(pass) {
+        return false;
     }
-    let worth_forking = forces_forks(pass)
-        || (candidates.len() >= 2
-            && if on_style_layout_thread {
-                sizeable_jobs >= 2 || boxes >= MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD
+    if forces_forks(pass) {
+        return true;
+    }
+    if boundaries.len() < 2 {
+        return false;
+    }
+    let arena = pass.arena();
+    let mut work = 0;
+    for boundary in boundaries {
+        let root = boundary.root();
+        let mut current = Some(root);
+        while let Some(node) = current {
+            // NB: The ancestors of a dirty box are dirty up to the boundary, so there is none under a clean box.
+            current = if arena.node_needs_layout_update(node) {
+                work += CLEAN_BOXES_PER_DIRTY_BOX;
+                arena.next_node_in_layout_subtree_in_pre_order(root, node)
             } else {
-                boxes >= MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS
-            });
-    if !worth_forking {
-        candidates.clear();
+                work += 1;
+                arena.next_node_after_layout_subtree_in_pre_order(root, node)
+            };
+            if work >= ENOUGH_WORK {
+                return true;
+            }
+        }
     }
-    candidates
+    false
 }
 
 pub(crate) fn lay_out_shapes_ahead(pass: &LayoutPass<'_>, shapes: Vec<formatting_context::ChildRunShape>) {
-    let _ = lay_out_in_parallel(
+    let _ = lay_out_speculatively_in_parallel(
         pass,
         shapes,
         |shape| shape.node,
@@ -118,17 +165,71 @@ pub(crate) fn lay_out_shapes_ahead(pass: &LayoutPass<'_>, shapes: Vec<formatting
     );
 }
 
-pub(crate) struct ForkedTask<R> {
-    pub(crate) result: R,
-    pub(crate) host_findings: run_state::HostFindings,
-}
-
-pub(crate) fn lay_out_in_parallel<J: Send, R: Send>(
+/// Keep a speculative task's findings local. Only a run whose result gets
+/// used will report its own findings, through the run or fragment it keeps.
+pub(super) fn lay_out_speculatively_in_parallel<J: Send, R: Send>(
     pass: &LayoutPass<'_>,
     jobs: Vec<J>,
     root_of: impl Fn(&J) -> Node + Sync,
     run: impl Fn(LayoutPass<'_>, J) -> R + Sync,
-) -> Result<Vec<ForkedTask<R>>, Vec<J>> {
+) -> Result<Vec<R>, Vec<J>> {
+    lay_out_in_parallel(pass, jobs, root_of, |pass, job| {
+        let findings = run_state::HostFindingsSink::default();
+        run(pass.noting_host_findings_in(&findings), job)
+    })
+}
+
+/// Only overlap placement with an independent run when the thread doing
+/// the placement is outside the pool. Leave nested forks to the jobs.
+pub(super) fn pool_for_sibling_during_placement(pass: &LayoutPass<'_>) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    if FORK_SETTINGS.mode != ForkMode::OnStyleLayoutThreads || rayon::current_thread_index().is_some() {
+        return None;
+    }
+    style_layout_pool(pass).filter(|pool| pool.current_num_threads() > 1)
+}
+
+/// The walk can write the subtrees of the siblings up to, but excluding,
+/// the independent run. Both sides can read the rows of common ancestors.
+/// Join before even probing the cache of the sibling laid out here.
+pub(super) fn while_laying_out_sibling<R>(
+    pool: &rayon::ThreadPool,
+    pass: LayoutPass<'_>,
+    first: Node,
+    later: formatting_context::ChildRunShape,
+    walk: impl FnOnce() -> R,
+) -> R {
+    let stop = later.node;
+    pool.in_place_scope(|scope| {
+        scope.spawn(move |_| {
+            with_subtree_lease(
+                || SubtreeLease::of(pass.arena(), stop),
+                || {
+                    let findings = run_state::HostFindingsSink::default();
+                    formatting_context::lay_out_shape_for_its_result(
+                        pass.on_this_thread().noting_host_findings_in(&findings),
+                        later,
+                    );
+                },
+            );
+        });
+        with_subtree_lease(
+            || SubtreeLease {
+                label_past_subtree: pass.arena().node_pre_order_label(stop),
+                ..SubtreeLease::of(pass.arena(), first)
+            },
+            walk,
+        )
+    })
+}
+
+/// Run each task on its own thread's pass. The task chooses whether
+/// to keep the findings it collects for its caller.
+pub(super) fn lay_out_in_parallel<J: Send, R: Send>(
+    pass: &LayoutPass<'_>,
+    jobs: Vec<J>,
+    root_of: impl Fn(&J) -> Node + Sync,
+    run: impl Fn(LayoutPass<'_>, J) -> R + Sync,
+) -> Result<Vec<R>, Vec<J>> {
     let settings = &*FORK_SETTINGS;
     if matches!(settings.mode, ForkMode::Sequential)
         || !pass.forks_runs()
@@ -139,14 +240,13 @@ pub(crate) fn lay_out_in_parallel<J: Send, R: Send>(
     }
     let pass = *pass;
     let run_task = |job: J| {
-        let host_findings = run_state::HostFindingsSink::default();
-        let lease = SubtreeLease::of(pass.arena(), root_of(&job));
-        let result = lease.while_held(settings.verifies_subtree_leases, || {
-            run(pass.on_this_thread().noting_host_findings_in(&host_findings), job)
-        });
-        ForkedTask {
-            result,
-            host_findings: host_findings.take(),
+        let lease = settings
+            .verifies_subtree_leases
+            .then(|| SubtreeLease::of(pass.arena(), root_of(&job)));
+        let run_job = || run(pass.on_this_thread(), job);
+        match lease {
+            Some(lease) => lease.while_held(run_job),
+            None => run_job(),
         }
     };
     match settings.mode {
@@ -174,18 +274,6 @@ pub(crate) fn lay_out_in_parallel<J: Send, R: Send>(
     }
 }
 
-/// Whether a layout tree build may split its walk into jobs for the style layout threads: not when
-/// `LIBWEB_LAYOUT_THREADS=1` asks for every job on the calling thread, nor when the threads are not running.
-pub(crate) fn tree_build_forks_jobs(engine: &crate::css::style::RetainedState) -> bool {
-    match FORK_SETTINGS.mode {
-        ForkMode::Sequential => false,
-        ForkMode::ReversedOnCallingThread => true,
-        ForkMode::OnStyleLayoutThreads => {
-            rayon::current_thread_index().is_some() || engine.started_style_layout_pool().is_some()
-        }
-    }
-}
-
 /// How many elements a layout tree build plans afresh at least before its jobs run on more than one thread.
 // NB: Handing jobs to the threads of the pool and waiting for them costs a few hundred microseconds, more than a build
 //     of fewer elements saves by running on several: a build of 3000 elements takes as long or longer on the pool as
@@ -193,28 +281,33 @@ pub(crate) fn tree_build_forks_jobs(engine: &crate::css::style::RetainedState) -
 //     the document is: a small change of a big document plans few elements.
 const MIN_ELEMENTS_FOR_PARALLEL_TREE_BUILD: usize = 4096;
 
-/// How many threads the jobs of a layout tree build that plans `planned_elements` elements afresh may run on, at any
-/// size for `forced`, where the document forces parallel layout. See [`planned_elements_up_to_parallel_threshold`].
+/// How many threads a layout tree build may use. Count the elements the walk will plan afresh only
+/// if their number can decide whether to fork. The document's element slots bound any such count.
 pub(crate) fn tree_build_thread_count(
     engine: &crate::css::style::RetainedState,
-    planned_elements: usize,
     forced: bool,
+    planned_elements: impl FnOnce() -> usize,
 ) -> usize {
     match FORK_SETTINGS.mode {
-        ForkMode::Sequential => 1,
-        ForkMode::ReversedOnCallingThread => 4,
-        ForkMode::OnStyleLayoutThreads if !forced && !plans_enough_for_parallel_tree_build(planned_elements) => 1,
-        ForkMode::OnStyleLayoutThreads => {
-            if rayon::current_thread_index().is_some() {
-                rayon::current_num_threads()
-            } else {
-                // NB: The thread that starts the build runs jobs too, once its walk is done.
-                engine
-                    .started_style_layout_pool()
-                    .map_or(1, |pool| pool.current_num_threads() + 1)
-            }
-        }
+        ForkMode::Sequential => return 1,
+        ForkMode::ReversedOnCallingThread => return 4,
+        ForkMode::OnStyleLayoutThreads => {}
     }
+    if !forced && !plans_enough_for_parallel_tree_build(engine.element_slot_count()) {
+        return 1;
+    }
+    let threads = if rayon::current_thread_index().is_some() {
+        rayon::current_num_threads()
+    } else {
+        // NB: The thread that starts the build runs jobs too, once its walk is done.
+        engine
+            .started_style_layout_pool()
+            .map_or(1, |pool| pool.current_num_threads() + 1)
+    };
+    if threads > 1 && !forced && !plans_enough_for_parallel_tree_build(planned_elements()) {
+        return 1;
+    }
+    threads
 }
 
 fn plans_enough_for_parallel_tree_build(planned_elements: usize) -> bool {
@@ -310,13 +403,22 @@ fn style_layout_pool(pass: &LayoutPass<'_>) -> Option<std::sync::Arc<rayon::Thre
         .with_style_store(crate::css::style::RetainedState::started_style_layout_pool)
 }
 
-fn boxes_in_subtree_up_to(arena: &LayoutNodeArena, root: Node, limit: usize) -> usize {
+/// About how much work laying out the subtree of `root` is, in boxes, counting no further than `limit`. Long text takes
+/// as much time as many boxes.
+pub(super) fn work_in_subtree_up_to(arena: &LayoutNodeArena, root: Node, limit: usize) -> usize {
+    const CODE_UNITS_PER_BOX: usize = 64;
+
     let mut counted = 0;
     let mut current = Some(root);
     while let Some(node) = current {
         counted += 1;
+        if node_facts::kind_is_text(arena.data(node).kind.get())
+            && let Some(content) = arena.text_content(node)
+        {
+            counted += content.text.len() / CODE_UNITS_PER_BOX;
+        }
         if counted >= limit {
-            break;
+            return limit;
         }
         current = arena.next_node_in_layout_subtree_in_pre_order(root, node);
     }
@@ -341,6 +443,14 @@ thread_local! {
     static SUBTREE_LEASE_OF_THIS_THREAD: std::cell::Cell<Option<SubtreeLease>> = const { std::cell::Cell::new(None) };
 }
 
+fn with_subtree_lease<R>(lease: impl FnOnce() -> SubtreeLease, run: impl FnOnce() -> R) -> R {
+    if FORK_SETTINGS.verifies_subtree_leases {
+        lease().while_held(run)
+    } else {
+        run()
+    }
+}
+
 impl SubtreeLease {
     fn of(arena: &LayoutNodeArena, root: Node) -> Self {
         Self {
@@ -351,10 +461,7 @@ impl SubtreeLease {
         }
     }
 
-    fn while_held<R>(self, verifies: bool, run: impl FnOnce() -> R) -> R {
-        if !verifies {
-            return run();
-        }
+    fn while_held<R>(self, run: impl FnOnce() -> R) -> R {
         let enclosing = SUBTREE_LEASE_OF_THIS_THREAD.replace(Some(self));
         let result = run();
         SUBTREE_LEASE_OF_THIS_THREAD.set(enclosing);

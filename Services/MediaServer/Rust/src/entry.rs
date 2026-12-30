@@ -41,14 +41,12 @@ fn initialize(mach_server_name: &str) -> Result<(), String> {
     );
 
     // Every playback stream opens through the AudioServer; this process never reaches a device itself.
-    ClientConnection::set_transport_factory(
+    ClientConnection::set_server_connector(
         &event_loop,
-        Some(Box::new(|callback: TransportCallback| {
-            let Some(controller) = find_controller() else {
-                callback(Err(Error::from_string_literal("The Browser's connection is gone")));
-                return;
-            };
-            controller.request_audio_server_transport(callback);
+        Some(Box::new(|client| {
+            if let Some(controller) = find_controller() {
+                controller.connect_to_audio_server(client);
+            }
         })),
     );
     RemoteVideoDecoder::set_server_broker(
@@ -65,6 +63,11 @@ fn initialize(mach_server_name: &str) -> Result<(), String> {
                 controller.report_unresponsive_video_decoder_server();
             }
         })),
+        Some(Box::new(|callback| {
+            if let Some(controller) = find_controller() {
+                controller.request_video_decoder_capabilities(callback);
+            }
+        })),
     );
     Ok(())
 }
@@ -79,6 +82,7 @@ pub extern "C" fn media_server_initialize(mach_server_name: ak::Span<'_, u8>) ->
             Ok(()) => 0,
             Err(error) => {
                 ak::warnln!("MediaServer: {error}");
+                ak::report_main_returned_error(&error);
                 1
             }
         }

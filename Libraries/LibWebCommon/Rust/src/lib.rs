@@ -17,8 +17,11 @@ mod rust_panic;
 mod ffi_test_stubs;
 
 pub mod fetch;
+pub mod high_resolution_time;
 pub mod html;
 pub mod indexed_db;
 pub mod infra;
+pub mod loader;
 pub mod mime_sniff;
+pub mod referrer_policy;
 pub mod web_extensions;

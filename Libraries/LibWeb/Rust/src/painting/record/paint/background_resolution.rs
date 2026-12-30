@@ -19,12 +19,14 @@ use crate::painting::host::{FfiLayerImageList, RootBackgroundSource};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::FfiPixelBox;
 use crate::painting::paintable_geometry::{
-    absolute_border_box_rect, absolute_padding_box_rect, committed_border_box_edges, committed_padding,
-    committed_uses_collapsing_borders_model,
+    committed_border_box_edges, committed_padding, committed_uses_collapsing_borders_model, page_border_box_rect,
+    page_padding_box_rect,
 };
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::background::{BackgroundBox, background_box_for};
+use crate::painting::space::{PagePoint, PageRect, Space};
 use crate::painting::style_queries;
+use crate::painting::visual_context::EffectNodeIndex;
 use crate::painting::visual_context::node_values::{
     border_radii_data, mix_blend_mode_to_compositing_and_blending_operator,
 };
@@ -62,6 +64,12 @@ struct ComputedLayer<'a> {
     size: ComputedLayerSize<'a>,
     blend_mode: u8,
     mask_composite: u8,
+    // Whether a mask layer's image masks by its luminance rather than its alpha.
+    mask_luminance: bool,
+    // Whether a mask layer has mask-mode: match-source, which masks by the mask-type of an SVG mask it names.
+    mask_mode_matches_source: bool,
+    // Whether a mask layer names an SVG mask by URL, in a box with more than one mask layer.
+    names_svg_mask: bool,
 }
 
 pub(crate) struct ResolvedBackgroundLayer<'a> {
@@ -77,6 +85,9 @@ pub(crate) struct ResolvedBackgroundLayer<'a> {
     pub repeat_y: u8,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
     pub mask_composite: Option<CompositingAndBlendingOperator>,
+    pub mask_luminance: bool,
+    /// The box of the SVG mask that the layer paints, rather than an image.
+    pub svg_mask: Option<NodeSlotId>,
 }
 
 pub(crate) struct ResolvedBackground<'a> {
@@ -111,10 +122,13 @@ impl ResolvedBackground<'_> {
 pub(crate) struct BackgroundPaintInputs<'a> {
     pub part: crate::painting::visual_context::BackgroundPart,
     pub resolved: ResolvedBackground<'a>,
+    pub color_animation_effect: Option<EffectNodeIndex>,
     pub border_radii: crate::painting::border_radii::BorderRadii,
     pub image_rendering: u8,
     pub is_root_element: bool,
     pub visible_device_rect: Option<libgfx_rust::IntRect>,
+    /// The style whose colors the gradients take, where that isn't the one the box holds.
+    pub style_on_line: Option<ComputedValuesView<'a>>,
 }
 
 fn mask_composite_to_compositing_and_blending_operator(compositing_operator: u8) -> CompositingAndBlendingOperator {
@@ -267,7 +281,7 @@ pub(crate) struct BackgroundPaintSource<'a> {
     pub layer_image_facts_owner: NodeSlotId,
     pub background_color: libgfx_rust::Color,
     pub background_color_clip: u8,
-    pub background_rect: CssPixelRect,
+    pub background_rect: PageRect,
     pub border_radii: BorderRadii,
     pub image_rendering: u8,
     pub is_root_element: bool,
@@ -288,7 +302,7 @@ pub(crate) fn background_paint_source_from_style_and_geometry(
 
     // https://drafts.csswg.org/css-backgrounds/#root-background
     if style_queries::node_is_root_element(layout_arena, slot) {
-        let background_rect = absolute_border_box_rect(layout_arena, slot);
+        let background_rect = page_border_box_rect(layout_arena, slot);
         if !root_background_source.use_body_background_properties {
             return Some(BackgroundPaintSource {
                 layers_style_if_live: Some(style),
@@ -331,9 +345,9 @@ pub(crate) fn background_paint_source_from_style_and_geometry(
     // https://www.w3.org/TR/CSS22/tables.html#collapsing-borders
     let background_rect =
         if style_queries::has_css_borders(style) || committed_uses_collapsing_borders_model(layout_arena, slot) {
-            absolute_border_box_rect(layout_arena, slot)
+            page_border_box_rect(layout_arena, slot)
         } else {
-            absolute_padding_box_rect(layout_arena, slot)
+            page_padding_box_rect(layout_arena, slot)
         };
     Some(BackgroundPaintSource {
         layers_style_if_live: Some(style),
@@ -448,7 +462,7 @@ fn samples_inside(viewport: CssPixelRect, rect: CssPixelRect, radii: BorderRadii
 }
 
 pub(crate) fn background_samples(arena: &impl PaintRead, id: NodeSlotId, viewport: CssPixelRect) -> (u64, u64) {
-    use crate::painting::paintable_geometry::first_fragment_border_box_rect;
+    use crate::painting::paintable_geometry::page_first_fragment_border_box_rect;
     use crate::painting::visual_context::node_values::overflow_clip;
 
     if !arena.paintable_row_is_populated(id) {
@@ -458,7 +472,7 @@ pub(crate) fn background_samples(arena: &impl PaintRead, id: NodeSlotId, viewpor
         return (0, 0);
     };
     let border_box = BackgroundBox {
-        rect: first_fragment_border_box_rect(arena, id),
+        rect: page_first_fragment_border_box_rect(arena, id).on_page(),
         radii: border_radii_data(style, arena, id),
     };
     let padding = committed_padding(arena, id);
@@ -481,7 +495,7 @@ pub(crate) fn background_samples(arena: &impl PaintRead, id: NodeSlotId, viewpor
     let mut visible = color | images;
     let mut container = arena.node_containing_block_if_live(id);
     while let Some(block) = container.filter(|slot| visible != 0 && arena.paintable_row_is_populated(*slot)) {
-        if let Some((rect, radii)) = overflow_clip(arena, block) {
+        if let Some((rect, radii)) = overflow_clip(arena, block, Space::PAGE) {
             visible &= samples_inside(viewport, rect, radii);
         }
         container = arena.node_containing_block_if_live(block);
@@ -533,6 +547,9 @@ fn computed_background_layers(style: ComputedValuesView<'_>, facts_owner: NodeSl
             repeat_y: *repeat_y,
             size: computed_layer_size(cycled(&size_items, index)),
             mask_composite: css_enums::compositing_operator::ADD,
+            mask_luminance: false,
+            mask_mode_matches_source: false,
+            names_svg_mask: false,
         });
     }
     layers
@@ -577,6 +594,8 @@ fn computed_mask_layers(style: ComputedValuesView<'_>, facts_owner: NodeSlotId) 
     let position_items = items(&mask.mask_position);
     let repeat_items = items(&mask.mask_repeat);
     let size_items = items(&mask.mask_size);
+    let mode_items = items(&mask.mask_mode);
+    let names_svg_masks = style_queries::is_multi_layer_mask_with_url(mask);
 
     let mut layers = Vec::with_capacity(image_items.len());
     for (index, image_item) in image_items.iter().enumerate() {
@@ -605,6 +624,12 @@ fn computed_mask_layers(style: ComputedValuesView<'_>, facts_owner: NodeSlotId) 
             size: computed_layer_size(cycled(&size_items, index)),
             mask_composite: css_enums::keyword_to_compositing_operator(keyword_of(cycled(&composite_items, index)))
                 .expect("computed mask-composite holds a compositing keyword"),
+            // https://drafts.fxtf.org/css-masking-1/#the-mask-mode
+            // match-source: If the <mask-reference> of the mask-image property is of type <image>, the alpha values
+            // of the mask layer image should be used as the mask values.
+            mask_luminance: keyword_of(cycled(&mode_items, index)) == css_enums::keyword::LUMINANCE,
+            mask_mode_matches_source: keyword_of(cycled(&mode_items, index)) == css_enums::keyword::MATCH_SOURCE,
+            names_svg_mask: names_svg_masks && matches!(image_item, StyleValueData::Url { .. }),
         });
     }
     layers
@@ -632,6 +657,7 @@ fn resolve_layers<'a, O: Observer>(
     zoom: f32,
 ) -> ResolvedBackground<'a> {
     use css_enums::{background_attachment, repetition};
+    let space = recorder.space_inside(paintable);
     let border_box = BackgroundBox {
         rect: border_rect,
         radii: border_radii,
@@ -651,7 +677,7 @@ fn resolve_layers<'a, O: Observer>(
     // A mask reference that is an empty image (zero width or zero height), that fails to download, is not a reference
     // to an mask element, is non-existent, or that cannot be displayed (e.g. because it is not in a supported image
     // format) still counts as an image layer of transparent black.
-    for layer in layers {
+    for (layer_index, layer) in layers.into_iter().enumerate() {
         let is_mask = matches!(layer_type, LayerType::Mask);
         let blend_mode = mix_blend_mode_to_compositing_and_blending_operator(layer.blend_mode);
         let mask_composite = is_mask.then(|| mask_composite_to_compositing_and_blending_operator(layer.mask_composite));
@@ -672,10 +698,45 @@ fn resolve_layers<'a, O: Observer>(
                 repeat_y: repetition::NO_REPEAT,
                 compositing_and_blending_operator: blend_mode,
                 mask_composite,
+                mask_luminance: false,
+                svg_mask: None,
             });
         };
 
         let Some(mut image) = layer.image else {
+            // https://drafts.fxtf.org/css-masking-1/#the-mask-image
+            // A <mask-source> is a reference to a mask element, which paints as the mask layer image.
+            if let Some(index) = layer.names_svg_mask.then_some(layer_index)
+                && let Some(mask_box) =
+                    crate::painting::svg_masking::css_mask_layer_box(recorder.source, paintable, index)
+            {
+                // https://drafts.fxtf.org/css-masking-1/#the-mask-mode
+                // match-source: If the <mask-reference> of the mask-image property is of type <mask-source>, the value
+                // specified by the referenced mask element's mask-type property must be used.
+                let mask_luminance = layer.mask_luminance
+                    || (layer.mask_mode_matches_source
+                        && matches!(
+                            crate::painting::svg_masking::mask_type_kind(recorder.source, mask_box),
+                            libgfx_rust::MaskKind::Luminance
+                        ));
+                resolved_layers.push(ResolvedBackgroundLayer {
+                    image: None,
+                    attachment: 0,
+                    clip: layer.clip,
+                    clip_follows_corners: layer.clip_follows_corners,
+                    position_x: CssPixels::from_raw(0),
+                    position_y: CssPixels::from_raw(0),
+                    background_positioning_area: CssPixelRect::default(),
+                    image_rect: CssPixelRect::default(),
+                    repeat_x: repetition::NO_REPEAT,
+                    repeat_y: repetition::NO_REPEAT,
+                    compositing_and_blending_operator: blend_mode,
+                    mask_composite,
+                    mask_luminance,
+                    svg_mask: Some(mask_box),
+                });
+                continue;
+            }
             transparent_mask_layer(&mut resolved_layers);
             continue;
         };
@@ -704,8 +765,9 @@ fn resolve_layers<'a, O: Observer>(
             && recorder.source.node_kind_if_live(paintable) != Some(crate::layout::node_data::NodeKind::Viewport)
             && crate::painting::style_queries::is_scroll_container(recorder.source, paintable)
             && let Some(scrollable_area) =
-                crate::painting::paintable_geometry::scrollable_overflow_rect(recorder.source, paintable)
+                crate::painting::paintable_geometry::page_scrollable_overflow_rect(recorder.source, paintable)
         {
+            let scrollable_area = scrollable_area.in_space(space);
             let padding_box =
                 background_box_for(css_enums::background_box::PADDING_BOX, border_box, padding, border).rect;
             background_positioning_area = CssPixelRect::new(
@@ -726,10 +788,9 @@ fn resolve_layers<'a, O: Observer>(
                 paintable,
             )
         {
-            background_positioning_area = CssPixelRect::from_location_and_size(
-                crate::css::css_pixels::CssPixelPoint::default(),
-                recorder.inputs.css_viewport_rect.size(),
-            );
+            background_positioning_area =
+                PageRect::from_location_and_size(PagePoint::default(), recorder.inputs.css_viewport_rect.size())
+                    .in_space(space);
         }
 
         let mut specified_width = None;
@@ -874,6 +935,8 @@ fn resolve_layers<'a, O: Observer>(
             repeat_y: layer.repeat_y,
             compositing_and_blending_operator: blend_mode,
             mask_composite,
+            mask_luminance: layer.mask_luminance,
+            svg_mask: None,
         });
     }
 
@@ -909,9 +972,7 @@ fn layer_image_intrinsics<'a, O: Observer>(
     image: &LayerImageSource<'a>,
 ) -> LayerImageIntrinsics<'a> {
     match image.value {
-        StyleValueData::LinearGradient { .. }
-        | StyleValueData::ConicGradient { .. }
-        | StyleValueData::RadialGradient { .. } => LayerImageIntrinsics {
+        generated if generated.is_generated_image() => LayerImageIntrinsics {
             is_paintable: true,
             natural: SizeWithAspectRatio {
                 width: None,
@@ -989,6 +1050,20 @@ pub(crate) fn resolve_mask_layers<'a, O: Observer>(
     )
 }
 
+pub(super) fn background_color_animation_effect<O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
+) -> Option<EffectNodeIndex> {
+    recorder
+        .source
+        .node_has_compositor_animation_frame(
+            paintable,
+            crate::layout::node_data::CompositorAnimationFrameKind::BackgroundColor,
+        )
+        .then_some(recorder.recorder.accumulated_visual_context().effect)
+        .filter(|effect| !effect.is_none())
+}
+
 pub(crate) fn has_background_to_paint(
     arena: &impl PaintRead,
     paintable: NodeSlotId,
@@ -1007,7 +1082,10 @@ pub(crate) fn has_background_to_paint(
                 crate::layout::node_data::CompositorAnimationFrameKind::BackgroundColor,
             )
             || style_queries::background_layers_have_image(style)
-    })
+    }) || arena
+        .first_line_styles()
+        .get(&paintable)
+        .is_some_and(|style| libgfx_rust::Color(style.style().background_color()).alpha() != 0)
 }
 
 /// The root element paints its background over the whole canvas itself, unless it's hidden, transformed, or sticky — in
@@ -1037,12 +1115,12 @@ pub(crate) fn root_background_canvas_rect(
     arena: &impl PaintRead,
     root: NodeSlotId,
     viewport_rect: CssPixelRect,
-) -> CssPixelRect {
-    let mut rect = viewport_rect;
+) -> PageRect {
+    let mut rect = PageRect::new(viewport_rect);
     // NB: The overflow of the viewport box, not of the root: a box positioned against the initial containing block
     //     is overflow of the viewport alone, and the compositor scrolls to it without a new recording.
     let viewport = arena.node_parent_if_live(root).unwrap_or(root);
-    if let Some(overflow_rect) = crate::painting::paintable_geometry::scrollable_overflow_rect(arena, viewport) {
+    if let Some(overflow_rect) = crate::painting::paintable_geometry::page_scrollable_overflow_rect(arena, viewport) {
         rect.unite(overflow_rect);
     }
     rect
@@ -1072,7 +1150,7 @@ pub(crate) fn resolve_background_for_paint<'a, O: Observer>(
             source.layer_image_facts_owner,
             source.background_color,
             source.background_color_clip,
-            source.background_rect,
+            source.background_rect.in_space(recorder.space_inside(paintable)),
             source.border_radii,
             None,
         ),
@@ -1090,16 +1168,19 @@ pub(crate) fn resolve_background_for_paint<'a, O: Observer>(
         },
     };
     if source.is_root_element {
-        let canvas_rect = root_background_canvas_rect(recorder.source, paintable, recorder.inputs.css_viewport_rect);
+        let canvas_rect = root_background_canvas_rect(recorder.source, paintable, recorder.inputs.css_viewport_rect)
+            .in_space(recorder.space_inside(paintable));
         resolved.background_rect.unite(canvas_rect);
         resolved.color_box.rect.unite(canvas_rect);
     }
     Some(BackgroundPaintInputs {
         part: crate::painting::visual_context::BackgroundPart::Box,
         resolved,
+        color_animation_effect: background_color_animation_effect(recorder, paintable),
         border_radii: source.border_radii,
         image_rendering: source.image_rendering,
         is_root_element: source.is_root_element,
         visible_device_rect: None,
+        style_on_line: None,
     })
 }

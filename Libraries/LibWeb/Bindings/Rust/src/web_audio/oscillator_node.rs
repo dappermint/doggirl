@@ -7,32 +7,27 @@
  */
 
 use std::cell::Cell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
-use libjs_rust::api::Trace;
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetOscillatorWaveform};
-use libweb_rust::web_audio::rendering::render_nodes::create_oscillator_render_node;
+use libjs_rust::api::{RecordedCell, Trace};
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetOscillatorWaveform};
+use libweb_webaudio::rendering::render_nodes::create_oscillator_render_node;
 
-use super::audio_node::{
-    AnyAudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_scheduled_source_node::AudioScheduledSourceNode;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use super::periodic_wave::PeriodicWave;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::node_message::OscillatorType;
+pub(crate) use libweb_webaudio::rendering::node_message::OscillatorType;
 
 // https://webaudio.github.io/web-audio-api/#OscillatorNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct OscillatorNode {
     node: AudioScheduledSourceNode,
 
@@ -45,32 +40,10 @@ pub(crate) struct OscillatorNode {
 
     // https://webaudio.github.io/web-audio-api/#dom-oscillatornode-detune
     detune: Ref<AudioParam>,
-    periodic_wave: Cell<Option<Ref<PeriodicWave>>>,
+    periodic_wave: RecordedCell<Option<Ref<PeriodicWave>>>,
 }
 
-impl Inherits<AudioScheduledSourceNode> for OscillatorNode {
-    fn parent(&self) -> &AudioScheduledSourceNode {
-        &self.node
-    }
-}
-
-impl Wrappable for OscillatorNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.parent().finalize_node();
-    }
-}
-
-impl GetTheParent for OscillatorNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(OscillatorNode, AudioScheduledSourceNode);
 
 pub(crate) struct OscillatorOptions {
     pub parent: AudioNodeOptions,
@@ -84,11 +57,10 @@ impl OscillatorNode {
     fn queue_waveform_update(&self) {
         let periodic_wave = self.periodic_wave.get().map(|wave| wave.render_data());
         self.node
-            .parent()
             .context_value()
             .queue_control_message(ControlMessage::NodeMessage(NodeMessage::SetOscillatorWaveform(
                 SetOscillatorWaveform {
-                    node_id: self.node.parent().node_id(),
+                    node_id: self.node.node_id(),
                     r#type: self.r#type.get(),
                     periodic_wave,
                 },
@@ -123,10 +95,10 @@ impl OscillatorNode {
                 AutomationRate::ARate,
                 FixedAutomationRate::No,
             ),
-            periodic_wave: Cell::new(None),
+            periodic_wave: RecordedCell::new(None),
         });
-        node.node.parent().set_this(AnyAudioNode::OscillatorNode(node));
-        node.node.parent().event_target().set_owner(node);
+        node.node.set_this(AnyAudioNode::OscillatorNode(node));
+        node.node.event_target().set_owner(node);
         node.frequency.set_owner(AnyAudioNode::OscillatorNode(node));
         node.detune.set_owner(AnyAudioNode::OscillatorNode(node));
         if options.r#type == OscillatorType::Custom {
@@ -135,33 +107,24 @@ impl OscillatorNode {
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#OscillatorNode
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
-
         // FIXME: Set tail-time to no
         node.node
-            .parent()
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
-        node.node
-            .parent()
-            .queue_render_node_creation(create_oscillator_render_node(
-                node.node.parent().node_id(),
-                BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
-                Arc::clone(node.frequency.render_param()),
-                Arc::clone(node.detune.render_param()),
-            ));
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
+        node.node.queue_render_node_creation(create_oscillator_render_node(
+            node.node.node_id(),
+            BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
+            Arc::clone(node.frequency.render_param()),
+            Arc::clone(node.detune.render_param()),
+        ));
         node.queue_waveform_update();
         Ok(node)
     }
 
     pub(crate) fn validate_options(options: &OscillatorOptions) -> WebIdlResult<()> {
         if options.r#type == OscillatorType::Custom && options.periodic_wave.is_none() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Oscillator node type 'custom' requires PeriodicWave to be provided"),
+                "Oscillator node type 'custom' requires PeriodicWave to be provided",
             ));
         }
         Ok(())
@@ -185,9 +148,9 @@ impl OscillatorNode {
     // https://webaudio.github.io/web-audio-api/#dom-oscillatornode-type
     pub(crate) fn set_type(&self, _: &BrandedCallContext<'_>, r#type: OscillatorType) -> WebIdlResult<()> {
         if r#type == OscillatorType::Custom && self.r#type.get() != OscillatorType::Custom {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Oscillator node type cannot be changed to 'custom'"),
+                "Oscillator node type cannot be changed to 'custom'",
             ));
         }
 

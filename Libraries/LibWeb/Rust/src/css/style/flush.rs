@@ -118,25 +118,12 @@ impl StyleEngine {
         clock.enter(Counter::TransactionRemainderMicroseconds, &self.retained.counters);
         rows
     }
-}
 
-impl StyleEngine {
-    pub(crate) fn run_style_update_collecting(&mut self, root: StyleNodeID) -> Vec<PublishedStyleDeltaRecord> {
+    pub fn run_style_update(&mut self, root: StyleNodeID) -> Vec<PublishedStyleDeltaRecord> {
         let mut clock = TransactionClock::new();
         let rows = self.run_style_update_with_clock(root, &mut clock);
         // Include transaction-local destruction.
         clock.finish(&self.retained.counters);
         rows
-    }
-
-    #[cfg(test)]
-    pub fn run_style_update(&mut self, root: StyleNodeID, mut emit: impl FnMut(&[PublishedStyleDeltaRecord])) {
-        let mut clock = TransactionClock::new();
-        let rows = self.run_style_update_with_clock(root, &mut clock);
-        if !rows.is_empty() {
-            emit(&rows);
-        }
-        // Include transaction-local destruction.
-        clock.finish(&self.retained.counters);
     }
 }

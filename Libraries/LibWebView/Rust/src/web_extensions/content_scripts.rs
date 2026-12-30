@@ -41,22 +41,48 @@ pub fn matcher_of(entry: &ContentScriptEntry) -> Result<ContentScriptMatcher, St
         include_globs: entry.include_globs.as_deref().map(strings),
         exclude_globs: entry.exclude_globs.as_deref().map(strings),
         all_frames: entry.all_frames,
-        match_about_blank: entry.match_about_blank,
+        match_about_blank: entry.match_about_blank || entry.match_origin_as_fallback,
     })
     .map_err(|error| error.to_string())
 }
 
 /// The matchers of the entries of content_scripts.
 pub struct ContentScripts {
-    /// The matcher of each entry, in the order of the manifest.
-    matchers: Vec<Option<ContentScriptMatcher>>,
+    /// The matchers of each entry, in the order of the manifest. An entry goes into the documents of each of them.
+    matchers: Vec<Vec<ContentScriptMatcher>>,
 }
 
 impl ContentScripts {
     pub fn new<'a>(entries: impl IntoIterator<Item = &'a ContentScriptEntry>) -> Self {
         // NB: The manifest checked that every match pattern and glob is valid, so each entry has a matcher.
-        let matchers = entries.into_iter().map(|entry| matcher_of(entry).ok()).collect();
+        let matchers = entries
+            .into_iter()
+            .map(|entry| matcher_of(entry).into_iter().collect())
+            .collect();
         Self { matchers }
+    }
+
+    /// The matchers of the scripts of Manifest V3's userScripts. Unlike a content script, a user script goes into a
+    /// document that either its matches or its include_globs match.
+    pub fn of_user_scripts<'a>(entries: impl IntoIterator<Item = &'a ContentScriptEntry>) -> Self {
+        let matchers_of = |entry: &ContentScriptEntry| {
+            let by_matches = ContentScriptEntry {
+                include_globs: None,
+                ..entry.clone()
+            };
+            let by_globs = entry.include_globs.is_some().then(|| ContentScriptEntry {
+                matches: vec!["<all_urls>".to_owned()],
+                ..entry.clone()
+            });
+            [Some(by_matches), by_globs]
+                .iter()
+                .flatten()
+                .filter_map(|entry| matcher_of(entry).ok())
+                .collect()
+        };
+        Self {
+            matchers: entries.into_iter().map(matchers_of).collect(),
+        }
     }
 
     /// Calls `on_file` for each file of the content scripts that goes into the document with the URL, with the world that
@@ -67,12 +93,17 @@ impl ContentScripts {
         content_scripts: &'a [ContentScript],
         url: &str,
         principal_url: Option<&str>,
+        fallback_url: Option<&str>,
         is_top_level: bool,
         mut on_file: impl FnMut(ContentScriptInjection, ContentScriptWorld, &'a ContentScriptFile),
     ) {
         let matching = self.matching_entries(url, principal_url, is_top_level);
-        for (script, matches) in content_scripts.iter().zip(matching) {
-            if !matches {
+        let matching_fallback =
+            fallback_url.map(|fallback_url| self.matching_entries(fallback_url, None, is_top_level));
+        for (index, (script, matches)) in content_scripts.iter().zip(matching).enumerate() {
+            let matches_fallback = script.entry.match_origin_as_fallback
+                && matching_fallback.as_ref().is_some_and(|matching| matching[index]);
+            if !matches && !matches_fallback {
                 continue;
             }
             for file in &script.css {
@@ -109,7 +140,7 @@ impl ContentScripts {
         };
         self.matchers
             .iter()
-            .map(|matcher| matcher.as_ref().is_some_and(|matcher| matcher.matches(&document)))
+            .map(|matchers| matchers.iter().any(|matcher| matcher.matches(&document)))
             .collect()
     }
 }
@@ -132,6 +163,7 @@ mod tests {
             scripts,
             url,
             principal_url,
+            None,
             is_top_level,
             |kind, world, file| match world {
                 ContentScriptWorld::Isolated => files.push(format!("{kind:?} {}", file.path)),
@@ -212,6 +244,30 @@ mod tests {
         ] {
             assert!(files_of(&scripts(), url, None, true).is_empty(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_origin_to_fall_back_on_takes_no_blank_matching_away() {
+        let scripts = scripts();
+        let files = |principal_url, fallback_url, is_top_level| {
+            let mut files = Vec::new();
+            ContentScripts::new(scripts.iter().map(|script| &script.entry)).for_each_file_of_document(
+                &scripts,
+                "about:blank",
+                principal_url,
+                fallback_url,
+                is_top_level,
+                |_, _, file| files.push(file.path.as_str()),
+            );
+            files
+        };
+        assert_eq!(files(None, None, true), ["all.js"]);
+        assert_eq!(files(None, Some("https://b.example/"), true), ["all.js"]);
+        assert_eq!(files(Some("https://a.example/page"), None, false), ["all.js"]);
+        assert_eq!(
+            files(Some("https://a.example/page"), Some("https://a.example/"), false),
+            ["all.js"]
+        );
     }
 
     #[test]

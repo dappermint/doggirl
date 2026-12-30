@@ -8,9 +8,6 @@
 //! what a generating function needs of it right then: nothing here builds a view of a whole node, and the small structs
 //! are the fields of one tag, which are gone again once inlined.
 
-use crate::ast::ClassMethodKind;
-use crate::ast::DeclarationKind;
-use crate::ast::LocalType;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
 use crate::parser::literals;
@@ -19,6 +16,7 @@ pub(super) use crate::parser::literals::StringLiteralText;
 use crate::parser::literals::has_escape_sequence;
 use crate::utf16::Utf16View;
 use ak::Utf16String;
+use libjs_abi::ClassElementKind;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::tag;
 
@@ -59,28 +57,32 @@ impl<'t> NodeList<'t> {
     }
 }
 
-/// An identifier with what scope analysis found out about it.
 #[derive(Clone, Copy)]
-pub(super) struct Identifier {
-    pub(super) name: Name,
-    pub(super) local_type: Option<LocalType>,
-    pub(super) local_index: u32,
-    pub(super) is_global: bool,
-    pub(super) declaration_kind: Option<DeclarationKind>,
-    /// Whether the declaration has already initialized the binding at this use.
-    pub(super) initialized: bool,
+pub(super) enum Property {
+    Member(Name),
+    Index,
+    SuperMember(Name),
+    SuperIndex,
+    PrivateMember(Name),
 }
 
-impl Identifier {
-    /// Whether the binding can be read or assigned without a TDZ check.
+impl Property {
     #[inline(always)]
-    pub(super) fn is_known_initialized(&self) -> bool {
-        self.initialized || self.declaration_kind == Some(DeclarationKind::Var)
-    }
-
-    #[inline(always)]
-    pub(super) fn is_local(&self) -> bool {
-        self.local_type.is_some()
+    pub(super) fn of_row(row_tag: u8, b: u32) -> Option<Self> {
+        match row_tag {
+            tag::MEMBER | tag::OPT_MEMBER | tag::OPT_MEMBER_CALLEE | tag::MEMBER_CALLEE..=tag::MEMBER_DELETE => {
+                Some(Self::Member(Name(b)))
+            }
+            tag::INDEX | tag::OPT_INDEX | tag::OPT_INDEX_CALLEE | tag::INDEX_CALLEE..=tag::INDEX_DELETE => {
+                Some(Self::Index)
+            }
+            tag::SUPER_MEMBER | tag::SUPER_MEMBER_CALLEE..=tag::SUPER_MEMBER_DELETE => Some(Self::SuperMember(Name(b))),
+            tag::SUPER_INDEX | tag::SUPER_INDEX_CALLEE..=tag::SUPER_INDEX_DELETE => Some(Self::SuperIndex),
+            tag::PRIVATE_MEMBER
+            | tag::OPT_PRIVATE_MEMBER
+            | tag::PRIVATE_MEMBER_CALLEE..=tag::PRIVATE_MEMBER_READ_TARGET => Some(Self::PrivateMember(Name(b))),
+            _ => None,
+        }
     }
 }
 
@@ -131,32 +133,13 @@ impl ClassElementKey {
 
 /// A class element, with `static` taken off.
 #[derive(Clone, Copy)]
-pub(super) enum ClassElementData {
-    Method {
-        key: ClassElementKey,
-        function: NodeId,
-        kind: ClassMethodKind,
-        is_static: bool,
-    },
-    Field {
-        key: ClassElementKey,
-        initializer: Option<NodeId>,
-        /// The field itself, which the function that evaluates `initializer` goes by.
-        field: NodeId,
-        is_static: bool,
-    },
-    StaticInitializer {
-        block: NodeId,
-    },
-}
-
-impl ClassElementData {
-    pub(super) fn key(self) -> Option<ClassElementKey> {
-        match self {
-            Self::Method { key, .. } | Self::Field { key, .. } => Some(key),
-            Self::StaticInitializer { .. } => None,
-        }
-    }
+pub(super) struct ClassElementData {
+    pub(super) kind: ClassElementKind,
+    pub(super) is_static: bool,
+    pub(super) key: Option<ClassElementKey>,
+    /// The node whose `b` is the row of the function of the element.
+    pub(super) function: Option<NodeId>,
+    pub(super) initializer: Option<NodeId>,
 }
 
 #[derive(Clone, Copy)]
@@ -326,30 +309,28 @@ impl SyntaxTree<'_> {
         };
         let (a, b) = (NodeId(self.node_a(inner)), self.node_b(inner));
         let inner_tag = self.node_tag(inner);
-        match inner_tag {
-            tag::CLASS_FIELD | tag::COMPUTED_CLASS_FIELD => ClassElementData::Field {
-                key: self.class_element_key(a, inner_tag == tag::COMPUTED_CLASS_FIELD),
-                initializer: (b != 0).then(|| self.expression_a(NodeId(b))),
-                field: inner,
-                is_static,
+        let kind = match inner_tag {
+            tag::CLASS_FIELD | tag::COMPUTED_CLASS_FIELD => ClassElementKind::Field,
+            tag::CLASS_STATIC_BLOCK => ClassElementKind::StaticInitializer,
+            tag::GETTER | tag::COMPUTED_GETTER => ClassElementKind::Getter,
+            tag::SETTER | tag::COMPUTED_SETTER => ClassElementKind::Setter,
+            _ => ClassElementKind::Method,
+        };
+        let is_computed = matches!(
+            inner_tag,
+            tag::COMPUTED_CLASS_FIELD | tag::COMPUTED_METHOD | tag::COMPUTED_GETTER | tag::COMPUTED_SETTER
+        );
+        let field_initializer = (kind == ClassElementKind::Field && b != 0).then_some(NodeId(b));
+        ClassElementData {
+            kind,
+            is_static: is_static || kind == ClassElementKind::StaticInitializer,
+            key: (kind != ClassElementKind::StaticInitializer).then(|| self.class_element_key(a, is_computed)),
+            function: match kind {
+                ClassElementKind::Field => field_initializer,
+                ClassElementKind::StaticInitializer => Some(inner),
+                _ => Some(self.skip_parens(NodeId(b))),
             },
-            tag::CLASS_STATIC_BLOCK => ClassElementData::StaticInitializer { block: inner },
-            other => ClassElementData::Method {
-                key: self.class_element_key(
-                    a,
-                    matches!(
-                        other,
-                        tag::COMPUTED_METHOD | tag::COMPUTED_GETTER | tag::COMPUTED_SETTER
-                    ),
-                ),
-                function: self.skip_parens(NodeId(b)),
-                kind: match other {
-                    tag::GETTER | tag::COMPUTED_GETTER => ClassMethodKind::Getter,
-                    tag::SETTER | tag::COMPUTED_SETTER => ClassMethodKind::Setter,
-                    _ => ClassMethodKind::Method,
-                },
-                is_static,
-            },
+            initializer: field_initializer.map(|initializer| self.expression_a(initializer)),
         }
     }
 

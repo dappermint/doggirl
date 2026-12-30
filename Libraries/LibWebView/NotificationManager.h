@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/HashMap.h>
+#include <AK/JsonObject.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
@@ -14,6 +16,7 @@
 #include <AK/WeakPtr.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/Bitmap.h>
+#include <LibIPC/Reply.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
@@ -40,7 +43,7 @@ public:
     static constexpr int icon_maximum_side = 128;
 
     // The origin is the top-level origin of the document the notification came from, as the UI process knows it.
-    void show(WebContentPage&, u64 page_notification_id, Web::HTML::CrossProcessId document_id, URL::Origin top_level_origin, Web::NotificationsAPI::NotificationData, RefPtr<Gfx::Bitmap const> icon);
+    void show(WebContentPage&, u64 page_notification_id, Web::HTML::CrossProcessId document_id, URL::Origin top_level_origin, Web::NotificationsAPI::NotificationData, RefPtr<Gfx::Bitmap const> icon, IPC::Reply<bool>);
     void close(WebContentPage&, u64 page_notification_id);
     // The page's document is gone: The notification stays up, and a click on it opens the site in a new tab.
     void abandon(WebContentPage&, u64 page_notification_id);
@@ -48,6 +51,9 @@ public:
     void page_did_close(WebContentPage&);
     // Drops everything a page's tests left behind: its live notifications and the clicks it owes an answer for.
     void reset_page_for_testing(WebContentPage&);
+
+    void handle_extension_request(Extension const&, Web::PageId, StringView function, String const& request_json, ExtensionAPIReply);
+    void close_extension_notifications(Extension const&);
 
     NotificationBackend& backend();
     void set_backend(NonnullOwnPtr<NotificationBackend>);
@@ -64,6 +70,7 @@ private:
         RefPtr<WebContentPage> page;
         Web::PageId page_id;
         u64 page_notification_id { 0 };
+        Optional<IPC::Reply<bool>> show_reply;
         Web::HTML::CrossProcessId document_id;
         URL::Origin origin;
         // What a click opens once the page is gone.
@@ -75,11 +82,25 @@ private:
         IsPrivate is_private { IsPrivate::No };
     };
 
+    // An extension notification belongs to the loaded extension, independent of the page that created it.
+    struct ExtensionRecord {
+        NonnullRefPtr<Extension const> owner;
+        String id;
+        JsonObject options;
+        Web::NotificationsAPI::NotificationData data;
+        RefPtr<Gfx::Bitmap const> icon;
+
+        void apply(JsonObject const& request);
+
+        void fire(String event, Optional<bool> by_user = {}) const;
+    };
+
     NotificationManager() = default;
 
     void install_backend_callbacks();
     Optional<size_t> index_of(u64 id) const;
     Optional<size_t> index_of(WebContentPage const&, u64 page_notification_id) const;
+    void close_extension_notification(u64 id);
     void close_record_from_browser(size_t index);
     void report_closed(Record const&, bool by_user);
 
@@ -95,6 +116,7 @@ private:
     };
 
     OwnPtr<NotificationBackend> m_backend;
+    OrderedHashMap<u64, ExtensionRecord> m_extension_notifications;
     Vector<Record> m_records;
     Vector<PendingClickReply> m_clicks_awaiting_reply;
     u64 m_next_id { 1 };

@@ -11,7 +11,7 @@ use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
 use super::css_style_properties::CSSStyleProperties;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
@@ -20,17 +20,14 @@ use libweb_rust::typed_om::serialize_a_number;
 use std::rc::Rc;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSKeyframeRule {
     rule: CSSRule,
 }
 
 impl_rule_wrappable!(CSSKeyframeRule);
 
-impl Inherits<CSSRule> for CSSKeyframeRule {
-    fn parent(&self) -> &CSSRule {
-        &self.rule
-    }
-}
+inherits!(CSSKeyframeRule, CSSRule, rule);
 
 impl CSSKeyframeRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -39,17 +36,17 @@ impl CSSKeyframeRule {
         })
     }
 
-    pub(crate) fn rule(&self) -> &CSSRule {
-        &self.rule
-    }
-
     fn serialized_key_text(&self) -> Utf16String {
         let mut text = String::new();
-        for (index, key) in self.rule.native_rule().keyframe_keys().iter().enumerate() {
+        for (index, key) in self.native_rule().keyframe_keys().iter().enumerate() {
             if index != 0 {
                 text.push_str(", ");
             }
-            serialize_a_number(&mut text, *key);
+            if let Some(range_name) = key.range_name() {
+                text.push_str(range_name);
+                text.push(' ');
+            }
+            serialize_a_number(&mut text, key.percentage);
             text.push('%');
         }
         Utf16String::from_utf8(&text)
@@ -68,14 +65,14 @@ impl CSSKeyframeRule {
 
     // https://drafts.csswg.org/css-animations/#dom-csskeyframerule-style
     pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSStyleProperties>> {
-        Ok(self.rule.declarations_object(cx))
+        Ok(self.declarations_object(cx.vm(), CSSStyleProperties::create_for_rule))
     }
 
     pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
         let mut text = RuleText::default();
         text.push(&self.serialized_key_text());
         text.push_str(" { ");
-        text.push(&self.rule.serialized_declarations());
+        text.push(&self.serialized_declarations());
         text.push_str(" }");
         text.finish()
     }

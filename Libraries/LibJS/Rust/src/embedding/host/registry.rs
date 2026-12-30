@@ -12,8 +12,9 @@
 
 use core::cell::Cell;
 use libjs_abi::direct_getter::DirectIndexedGetter;
+use libjs_abi::host_member::HostMember;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use crate::embedding::host::host_array::{HostArray, derive_host_array_class};
 use crate::embedding::host::host_function::{HostFunction, derive_host_function_class};
@@ -25,6 +26,19 @@ use crate::interpreter::vm::Vm;
 use crate::layout::host_class::{
     JS_HOST_CLASS_ARRAY, JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_MODULE, JS_HOST_CLASS_OBJECT, JSHostClass,
 };
+
+/// The members that the embedder registered, by the address of their native functions.
+struct HostMembersByNative {
+    /// The address of the list the embedder registered.
+    list: usize,
+    /// The members and the addresses of their native functions, in the order of those addresses.
+    by_native: Box<[(usize, &'static HostMember)]>,
+}
+
+/// OPTIMIZATION: A snapshot for the JIT looks up each native function that it records, most of which are no member, so
+///               the lookup is a binary search rather than a walk of the list. The process sorts the list once, for all
+///               its VMs.
+static HOST_MEMBERS_BY_NATIVE: OnceLock<HostMembersByNative> = OnceLock::new();
 
 /// What the VM derived for a host class table.
 #[derive(Clone, Copy)]
@@ -40,27 +54,19 @@ const HOST_CLASS_CACHE_SIZE: usize = 256;
 #[derive(Clone, Copy)]
 struct HostClassCacheEntry {
     table_identity: usize,
-    class: *const Class,
+    class: &'static Class,
     allocator: Option<RuntimeClassAllocator>,
-}
-
-impl HostClassCacheEntry {
-    const EMPTY: Self = Self {
-        table_identity: 0,
-        class: core::ptr::null(),
-        allocator: None,
-    };
 }
 
 /// Direct-mapped fast cache in front of `HostClassRegistry` to avoid hashing and RefCell borrows on hot wrapper creation.
 pub struct HostClassFastCache {
-    entries: Box<[Cell<HostClassCacheEntry>; HOST_CLASS_CACHE_SIZE]>,
+    entries: Box<[Cell<Option<HostClassCacheEntry>>; HOST_CLASS_CACHE_SIZE]>,
 }
 
 impl Default for HostClassFastCache {
     fn default() -> Self {
         Self {
-            entries: Box::new([const { Cell::new(HostClassCacheEntry::EMPTY) }; HOST_CLASS_CACHE_SIZE]),
+            entries: Box::new([const { Cell::new(None) }; HOST_CLASS_CACHE_SIZE]),
         }
     }
 }
@@ -73,33 +79,23 @@ impl HostClassFastCache {
 
     #[inline(always)]
     fn get(&self, identity: usize) -> Option<(&'static Class, RuntimeClassAllocator)> {
-        let entry = self.entries[Self::slot(identity)].get();
-        if entry.table_identity == identity
-            && let Some(allocator) = entry.allocator
-        {
-            // SAFETY: `class` was stored from a `&'static Class` when inserting into this cache.
-            return Some((unsafe { &*entry.class }, allocator));
-        }
-        None
+        let entry = self.entries[Self::slot(identity)].get()?;
+        (entry.table_identity == identity).then_some((entry.class, entry.allocator?))
     }
 
     #[inline(always)]
     fn get_class(&self, identity: usize) -> Option<&'static Class> {
-        let entry = self.entries[Self::slot(identity)].get();
-        if entry.table_identity == identity && !entry.class.is_null() {
-            // SAFETY: `class` was stored from a `&'static Class` when inserting into this cache.
-            return Some(unsafe { &*entry.class });
-        }
-        None
+        let entry = self.entries[Self::slot(identity)].get()?;
+        (entry.table_identity == identity).then_some(entry.class)
     }
 
     #[inline(always)]
     fn set(&self, identity: usize, class: &'static Class, allocator: Option<RuntimeClassAllocator>) {
-        self.entries[Self::slot(identity)].set(HostClassCacheEntry {
+        self.entries[Self::slot(identity)].set(Some(HostClassCacheEntry {
             table_identity: identity,
             class,
             allocator,
-        });
+        }));
     }
 }
 
@@ -108,17 +104,69 @@ impl HostClassFastCache {
 pub struct HostClassRegistry {
     classes: HashMap<usize, RegisteredHostClass, foldhash::fast::RandomState>,
     direct_indexed_getter: Option<&'static DirectIndexedGetter>,
+    /// The members of the host interfaces that have entries, by the address of their native functions, in the order of
+    /// those addresses.
+    host_members: &'static [(usize, &'static HostMember)],
 }
 
 impl HostClassRegistry {
     /// The embedder registers the layout before the VM runs script.
     pub fn set_direct_indexed_getter(&mut self, getter: &'static DirectIndexedGetter) {
         assert!(self.direct_indexed_getter.is_none() && !getter.classes.is_empty());
+        for &class in getter.classes {
+            // SAFETY: The classes of a DirectIndexedGetter are the addresses of static host class tables.
+            let table = unsafe { &*(class as usize as *const JSHostClass) };
+            assert!(
+                table.kind == JS_HOST_CLASS_OBJECT,
+                "a direct indexed getter reads host objects"
+            );
+            let hooks = table.host_object_hooks();
+            assert!(
+                hooks.get_prototype_of.is_none() && hooks.get.is_none() && hooks.has_property.is_none(),
+                "compiled code walks the stored prototype chain of a direct indexed getter's receiver"
+            );
+        }
         self.direct_indexed_getter = Some(getter);
     }
 
     pub(crate) fn direct_indexed_getter(&self) -> Option<&'static DirectIndexedGetter> {
         self.direct_indexed_getter
+    }
+
+    /// The embedder registers the members with entries before the VM runs script. Every VM of the process registers the
+    /// same list.
+    pub fn set_host_members(&mut self, members: &'static [&'static HostMember]) {
+        assert!(self.host_members.is_empty());
+        let registered = HOST_MEMBERS_BY_NATIVE.get_or_init(|| {
+            let mut by_native: Vec<_> = members
+                .iter()
+                .map(|&member| (member.native().address() as usize, member))
+                .collect();
+            by_native.sort_unstable_by_key(|&(native, _)| native);
+            assert!(
+                by_native.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                "each member has its own native"
+            );
+            HostMembersByNative {
+                list: members.as_ptr() as usize,
+                by_native: by_native.into_boxed_slice(),
+            }
+        });
+        assert_eq!(
+            registered.list,
+            members.as_ptr() as usize,
+            "every VM registers the same members"
+        );
+        self.host_members = &registered.by_native;
+    }
+
+    /// The member whose native function is `native`, if it has an entry.
+    pub fn host_member(&self, native: *const ()) -> Option<&'static HostMember> {
+        let index = self
+            .host_members
+            .binary_search_by_key(&(native as usize), |&(address, _)| address)
+            .ok()?;
+        Some(self.host_members[index].1)
     }
 }
 

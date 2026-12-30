@@ -10,32 +10,30 @@
 //! The steps that fill a document that is being loaded,
 //! https://html.spec.whatwg.org/multipage/document-lifecycle.html#loading-documents
 
+use crate::dom::entry_node::EntryNode;
 use encoding_rs::Encoding;
 
 use super::bindings;
+use super::document::set_ready_for_post_load_tasks;
 use super::element_factory::create_element_in_html_namespace;
 use super::node::NodeCell;
+use super::node_core::DocumentLifecycleFlag;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
 use super::remove::remove_all_children;
 use crate::encoding_detection::get_an_xml_encoding;
+use crate::encoding_detection::prescan_for_utf16_xml_declaration;
 use crate::encoding_detection::run_bom_sniff;
 use crate::encoding_detection::standardized_encoding;
 use crate::encoding_sniffing::sniff_encoding_of_document;
+use crate::html::document_activation::completely_finish_loading;
 use crate::html::parser;
 use crate::html::xml_parser::XmlScriptingSupport;
 use crate::html::xml_parser::parse_document;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
-
-unsafe extern "C" {
-    /// Completely finishes loading `document`, unless the end steps of a parser still do.
-    fn web_dom_document_finish_loading_xml_error_document(document: &NodeCell);
-}
 
 fn create_element(main_thread: &mut MainThread<'_>, document: NodeRef, local_name: &str) -> NodeRef {
     create_element_in_html_namespace(main_thread, document, &ak::Utf16FlyString::from_utf8(local_name))
@@ -68,9 +66,8 @@ fn populate_with_html_head_and_body(main_thread: &mut MainThread<'_>, document: 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_populate_with_html_head_and_body(document: &NodeCell) {
-    // SAFETY: The document is live, and this is called on the main thread.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_document_populate_with_html_head_and_body(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     populate_with_html_head_and_body(&mut main_thread, document);
 }
 
@@ -84,8 +81,27 @@ fn convert_to_xml_error_document(main_thread: &mut MainThread<'_>, document: Nod
     remove_all_children(main_thread, document, false);
     append(main_thread, document, html_element);
 
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_finish_loading_xml_error_document(document.cell()) };
+    finish_loading_xml_error_document(main_thread, document);
+}
+
+fn finish_loading_xml_error_document(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    let core = document.document_core();
+    if core.is_ready_for_post_load_tasks() {
+        return;
+    }
+
+    // NB: The XML parser stops parsing at an error the way it does at the end of its input, so the end steps it started
+    //     may still be running. They completely finish loading the document, and doing it here too would fire a second
+    //     load event at the document's container.
+    if core.parser_end_state().get().is_some() {
+        return;
+    }
+
+    if !core.has_lifecycle_flag(DocumentLifecycleFlag::IsCompletelyLoaded) {
+        completely_finish_loading(main_thread, document);
+    }
+
+    set_ready_for_post_load_tasks(document, true);
 }
 
 /// https://www.rfc-editor.org/rfc/rfc7303#section-3.2
@@ -93,6 +109,8 @@ pub fn determine_xml_encoding(data: &[u8], content_encoding: Option<&[u8]>) -> &
     // NB: A BOM takes precedence over the transport charset, followed by the XML declaration.
     run_bom_sniff(data)
         .or_else(|| content_encoding.and_then(standardized_encoding))
+        // INTEROP: Chromium and WebKit recognize a UTF-16 '<?x' prefix even without a byte order mark.
+        .or_else(|| prescan_for_utf16_xml_declaration(data))
         .or_else(|| get_an_xml_encoding(data))
         // https://www.w3.org/TR/xml/#charencoding
         // [...] it is a fatal error [...] for an entity which begins with neither a Byte Order Mark nor an encoding
@@ -117,16 +135,16 @@ pub fn decode_xml(data: &[u8], encoding: &str) -> Option<String> {
 /// whether it is well-formed.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_build_xml_document(
-    document: &NodeCell,
+    document: EntryNode<'_>,
     data: ak::Span<'_, u8>,
     content_encoding: ak::Span<'_, u8>,
     scripting_support: XmlScriptingSupport,
 ) -> bool {
-    // SAFETY: The document is live, and this is called on the main thread.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    let (mut main_thread, document) = document.enter();
     let data = data.as_slice();
     // NB: No encoding has the empty string as a label.
     let encoding = determine_xml_encoding(data, Some(content_encoding.as_slice()));
+    parser::set_document_encoding(document, encoding);
     let Some(source) = decode_xml(data, encoding) else {
         convert_to_xml_error_document(
             &mut main_thread,

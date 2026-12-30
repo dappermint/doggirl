@@ -39,22 +39,13 @@ impl ContextState {
                 &self.scroll_state_snapshot,
             );
         }
-        // The key may scroll a box around the one it started at, so the page is the one of the box it scrolls. With no
-        // box left to scroll, only the visual viewport can move, so the page is the viewport's.
-        if key_step.is_page_step {
-            let scrollport_height = match target_scroll_node_index {
-                Some(index) => self
-                    .async_scroll_tree
-                    .scroll_node_for_index(index)
-                    .map(|node| node.scrollport_rect.height),
-                None => Some(self.async_scrolling_viewport_rect.height),
-            };
-            if let Some(height) = scrollport_height {
-                let distance = page_step_for_scrollport_height(height as f32, &self.async_scroll_tree);
-                if distance.is_finite() && distance > 0.0 {
-                    key_step.delta.y = distance.copysign(key_step.delta.y);
-                }
-            }
+        // The snapshot supplies the viewport's step for a pan with no scroll node. Otherwise the key may reach
+        // an ancestor of its target, so use the step of the box that actually scrolls.
+        if key_step.is_page_step
+            && let Some(index) = target_scroll_node_index
+        {
+            let node = self.async_scroll_tree.scroll_node_for_index(index)?;
+            key_step.delta.y = node.page_step.y.copysign(key_step.delta.y);
         }
         Some(KeyScroll {
             step: key_step,
@@ -146,7 +137,7 @@ impl ContextState {
         for running_animation in &self.smooth_scroll_animations {
             if running_animation.stable_node_id == stable_node_id
                 && running_animation.is_user_scroll
-                && running_animation.animation.kind() == ScrollAnimationKind::SmoothScroll
+                && running_animation.animation.kind() == ScrollAnimationKind::Keyboard
             {
                 scroll_in_flight_destination = Some(running_animation.animation.destination_offset());
             }
@@ -159,6 +150,7 @@ impl ContextState {
             target_scroll_node_index,
             self.async_scroll_tree.css_pixels_from_device_offset(delta),
             key_step.snap_selection_intent,
+            key_step.is_page_step,
             css_scroll_in_flight_destination,
             now,
         ) {
@@ -211,11 +203,11 @@ impl ContextState {
             let animation = &self.smooth_scroll_animations[index];
             if animation.stable_node_id != stable_node_id
                 || !animation.is_user_scroll
-                || animation.animation.kind() != ScrollAnimationKind::SmoothScroll
+                || animation.animation.kind() != ScrollAnimationKind::Keyboard
             {
                 continue;
             }
-            self.retarget_user_scroll(index, destination, now);
+            self.retarget_user_scroll(index, destination);
             self.smooth_scroll_animations[index].heads_to_end_of_scroll_range = scrolls_to_extent;
             let operation_id = self.smooth_scroll_animations[index].operation_id;
             self.report_started_user_scroll(
@@ -223,7 +215,7 @@ impl ContextState {
                 stable_node_id,
                 step_start,
                 destination,
-                ScrollAnimationKind::SmoothScroll,
+                ScrollAnimationKind::Keyboard,
                 scrolls_to_extent,
             );
             return result_of_pan(self.async_scrolling_viewport_rect);
@@ -233,12 +225,9 @@ impl ContextState {
         self.smooth_scroll_animations.push(ActiveSmoothScrollAnimation {
             stable_node_id,
             operation_id,
-            animation: self.user_scroll_animation(
-                current_offset.unwrap(),
-                destination,
-                ScrollAnimationKind::SmoothScroll,
-            ),
+            animation: self.user_scroll_animation(current_offset.unwrap(), destination, ScrollAnimationKind::Keyboard),
             started_at: now,
+            last_sampled_at: now,
             is_user_scroll: true,
             heads_to_end_of_scroll_range: scrolls_to_extent,
         });
@@ -247,7 +236,7 @@ impl ContextState {
             stable_node_id,
             step_start,
             destination,
-            ScrollAnimationKind::SmoothScroll,
+            ScrollAnimationKind::Keyboard,
             scrolls_to_extent,
         );
         result_of_pan(self.async_scrolling_viewport_rect)
@@ -257,8 +246,7 @@ impl ContextState {
         let mut snapshot = self.scroll_state_snapshot.clone();
         for running_animation in &self.smooth_scroll_animations {
             // A key continues a keyboard animation, but takes over other animations from the presented offset.
-            if !running_animation.is_user_scroll
-                || running_animation.animation.kind() != ScrollAnimationKind::SmoothScroll
+            if !running_animation.is_user_scroll || running_animation.animation.kind() != ScrollAnimationKind::Keyboard
             {
                 continue;
             }
@@ -313,6 +301,31 @@ impl ContextState {
             self.note_pointer_position(None);
         }
         self.handle_mouse_event_at(event, position, now)
+    }
+
+    /// The UI sent the context a press of the primary button, which begins another drag of the pointer.
+    pub fn note_press_of_primary_button(&mut self, input_event_id: u64) {
+        self.pointer_drag = PointerDrag {
+            press: input_event_id,
+            latest_move: None,
+        };
+    }
+
+    /// The UI sent the context a mouse move of the pointer to the position with the primary button held.
+    pub fn note_pointer_dragged_to(&mut self, position: FloatPoint, input_event_id: u64) {
+        self.pointer_drag.latest_move = Some((input_event_id, position));
+    }
+
+    /// Whether the input event with the ID is of the latest drag of the pointer, and not of one before it.
+    pub fn is_of_latest_pointer_drag(&self, input_event_id: u64) -> bool {
+        input_event_id != 0 && input_event_id >= self.pointer_drag.press
+    }
+
+    /// Where the latest drag moved the pointer to, as of the mouse move with the ID or a newer one, if the mouse move is
+    /// of that drag and the context saw it.
+    pub fn position_of_pointer_drag_as_of(&self, input_event_id: u64) -> Option<FloatPoint> {
+        let (latest_input_event_id, position) = self.pointer_drag.latest_move?;
+        (self.is_of_latest_pointer_drag(input_event_id) && latest_input_event_id >= input_event_id).then_some(position)
     }
 
     /// Where the pointer is in this context's device pixels, as the mouse event the context takes or hands on says, or

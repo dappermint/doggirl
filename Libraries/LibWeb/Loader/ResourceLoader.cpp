@@ -22,6 +22,7 @@
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
+#include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibHTTP/HSTSPreloadData.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
@@ -39,9 +40,10 @@
 namespace Web {
 
 extern "C" {
-// Called by Bindings/Rust/src/html/html_link_element.rs.
+// Called by Bindings/Rust/src/loader/resource_loader.rs.
+bool web_loader_may_make_speculative_request();
 void web_loader_prefetch_dns(DOM::Document&, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
-void web_loader_preconnect(DOM::Document*, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
+void web_loader_preconnect(DOM::Document*, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url, bool use_credentials);
 }
 
 // The callbacks of a load that RequestServer does not serve, shared by each way the load can end.
@@ -102,12 +104,30 @@ void ResourceLoader::shut_down()
     resource_loader() = nullptr;
 }
 
+void ResourceLoader::finish_websockets()
+{
+    if (!m_websocket_finishing_deadline.has_value())
+        m_websocket_finishing_deadline = MonotonicTime::now() + WEBSOCKET_FINISHING_TIME_LIMIT;
+    for (auto& [_, client] : m_site_request_clients) {
+        if (client)
+            client->finish_websockets(*m_websocket_finishing_deadline);
+    }
+    if (m_request_client)
+        m_request_client->finish_websockets(*m_websocket_finishing_deadline);
+}
+
 void ResourceLoader::stop_all_requests()
 {
+    finish_websockets();
+
     // NB: A stopped request removes itself from the set.
     auto active_requests = m_active_requests;
     for (auto const& request : active_requests)
         request->stop();
+
+    // Releasing a client queues its unanswered lookups. Drain those callbacks while the agent's heap is alive.
+    m_site_request_clients.clear();
+    m_request_client = nullptr;
 }
 
 bool ResourceLoader::is_initialized()
@@ -230,6 +250,11 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
         request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
 }
 
+bool web_loader_may_make_speculative_request()
+{
+    return ResourceLoader::may_make_speculative_request();
+}
+
 void web_loader_prefetch_dns(DOM::Document& document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
 {
     if (!ResourceLoader::is_initialized())
@@ -241,7 +266,7 @@ void web_loader_prefetch_dns(DOM::Document& document, URL::FFI::RustUrl const* r
     ResourceLoader::the().prefetch_dns(document, url, source_url);
 }
 
-void web_loader_preconnect(DOM::Document* document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
+void web_loader_preconnect(DOM::Document* document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url, bool use_credentials)
 {
     if (!ResourceLoader::is_initialized())
         return;
@@ -249,10 +274,10 @@ void web_loader_preconnect(DOM::Document* document, URL::FFI::RustUrl const* rus
     url.set_from_rust(*rust_url);
     URL::URL source_url;
     source_url.set_from_rust(*rust_source_url);
-    ResourceLoader::the().preconnect(document, url, source_url);
+    ResourceLoader::the().preconnect(document, url, source_url, use_credentials ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No);
 }
 
-void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const& url, URL::URL const& source_url)
+void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const& url, URL::URL const& source_url, HTTP::Cookie::IncludeCredentials include_credentials)
 {
     if (url.scheme().is_one_of("file"sv, "data"sv) || URL::is_extension_scheme(url.scheme()))
         return;
@@ -270,7 +295,7 @@ void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const&
 
     // FIXME: We could put this request in a queue until the client connection is re-established.
     if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
-        request_client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection);
+        request_client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection, include_credentials);
 }
 
 String network_error_description(Requests::NetworkError network_error)
@@ -287,7 +312,7 @@ static ByteString sanitized_url_for_logging(URL::URL const& url)
 
 bool ResourceLoader::is_preloaded_hsts_host(String const& host)
 {
-    return HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase());
+    return HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(HTTP::HSTS::canonicalize_domain_name(host));
 }
 
 void ResourceLoader::look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, String const& host, Function<void(bool is_known)> on_answer)
@@ -298,6 +323,32 @@ void ResourceLoader::look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey>
         return;
     }
     request_client->look_up_known_hsts_host(host, move(on_answer));
+}
+
+void ResourceLoader::look_up_authentication_entry(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer)
+{
+    auto request_client = request_client_for(network_isolation_key);
+    if (!request_client) {
+        Core::deferred_invoke([on_answer = move(on_answer)] { on_answer({}); });
+        return;
+    }
+    request_client->look_up_authentication_entry(url, network_isolation_key, realm, move(on_answer));
+}
+
+Function<void()> ResourceLoader::prompt_for_credentials(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete)
+{
+    auto request_client = request_client_for(network_isolation_key);
+    if (!request_client) {
+        Core::deferred_invoke([on_complete = move(on_complete)] { on_complete({}); });
+        return [] { };
+    }
+    return request_client->prompt_for_credentials(url, network_isolation_key, realm, page_id, move(on_complete));
+}
+
+void ResourceLoader::store_url_credentials(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, URL::URL const& url, ByteString const& realm)
+{
+    if (auto request_client = request_client_for(network_isolation_key))
+        request_client->store_url_credentials(url, network_isolation_key, realm);
 }
 
 static void log_request_start(Fetch::Engine::NetworkLoadRequest const& request)
@@ -417,7 +468,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         auto maybe_is_valid_directory = Core::Directory::is_valid_directory(handle);
         if (!maybe_is_valid_directory.is_error() && maybe_is_valid_directory.value()) {
-            auto maybe_response = load_file_directory_page(url);
+            auto maybe_response = load_file_directory_page(url.file_path());
             if (maybe_response.is_error()) {
                 auto const message = ByteString::formatted("{}", maybe_response.error());
                 on_error(message);
@@ -453,7 +504,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         FileLoadResult load_result {
             .data = maybe_data.value().bytes(),
-            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().size(), st_or_error.value().st_mtime),
+            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().bytes(), st_or_error.value().st_mtime),
         };
         on_file(load_result);
     });
@@ -663,7 +714,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
         : Requests::RequestClient::CacheMissNotification::No;
     auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
     auto headers = request.headers().with_normalized_values();
-    auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication());
+    auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id());
     if (!protocol_request) {
         log_failure(request, "Failed to initiate load"sv);
         return nullptr;

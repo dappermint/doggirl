@@ -25,6 +25,10 @@
 //! exited there, so a speculation that fails costs one exit, and keeps the
 //! other checks moving.
 //!
+//! Some checks make no value: that the code is still valid, and that a
+//! prototype chain is. What relies on them does not depend on them as an
+//! input, so where one stays in the loop, no load after it moves.
+//!
 //! If every ordinary element store goes through the same elements check,
 //! a guard there can also let loads of other arrays move out of the loop.
 //! The store exits before touching an object one of those loads read.
@@ -32,11 +36,11 @@
 use ak::Zone;
 use ak::ZoneVec;
 
-use super::dominators::CachedDominators;
-use super::dominators::Dominators;
-use super::dominators::Loop;
+use super::dominators::{Dominators, Loop};
 use super::edit;
 use crate::code::ExitKind;
+use crate::codegen::lowering_info::Clobbers;
+use crate::codegen::lowering_info::lowering_info;
 use crate::ir::Block;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
@@ -162,10 +166,6 @@ fn store_guard(graph: &Graph, loop_: &Loop, block_of: &[Option<usize>]) -> Optio
                 continue;
             }
             match data.op {
-                // NB: Typed arrays write their buffer, never ordinary indexed storage.
-                Op::StoreElementAt {
-                    kind: ElementsKind::TypedArray(_),
-                } => continue,
                 Op::StoreElementAt { .. } | Op::CallStoreHoleyElement => {}
                 _ => return None,
             }
@@ -251,7 +251,7 @@ fn read_object(graph: &Graph, node: NodeId) -> Option<NodeId> {
     Some(graph.unrefined(object))
 }
 
-pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut CachedDominators) -> bool {
+pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
     // NB: Loops have a back edge from a later block or the block itself.
     let has_loops = graph.blocks.iter().enumerate().any(|(index, block)| {
         block
@@ -260,26 +260,20 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
             .any(|predecessor| predecessor.index() >= index)
     });
     if !has_loops {
-        return false;
+        return;
     }
-    let added_preheaders = {
-        let dom = dominators.get_or_compute(graph);
-        add_preheaders(graph, dom, work)
-    };
-    let dominators = if added_preheaders {
+    dominators.ensure_numbered(graph);
+    if add_preheaders(graph, dominators, work) {
         // NB: The phis of headers that merged their entries in a preheader
         //     only take the value the preheader brings where the loop leaves
         //     it as it is, which is then invariant in the loop.
         edit::remove_trivial_phis(graph, work);
-        dominators.recompute(graph)
-    } else {
-        dominators.get_or_compute(graph)
-    };
+        dominators.compute(graph);
+    }
     let loops = dominators.loops(graph);
     if loops.is_empty() {
-        return added_preheaders;
+        return;
     }
-    let mut changed = added_preheaders;
     let mut block_of = ZoneVec::from_elem_in(None, graph.nodes.len(), work);
     let mut hoisted = ZoneVec::new_in(work);
     let mut body = ZoneVec::new_in(work);
@@ -318,13 +312,23 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
         let header_state = graph.block(loop_.header).start_frame_state;
         let mut exit_state: Option<Option<FrameStateId>> = None;
         hoisted.clear();
+        let mut keeps_guard = false;
         for block in loop_.blocks.iter() {
             let block_id = BlockId::from_index(block);
             let runs_every_iteration = dominators.runs_every_iteration(block_id, &loop_.back_edge_sources);
             let is_cold = graph.block(block_id).is_cold;
+            let before = hoisted.len();
             body.assign(&graph.block(block_id).body);
+            let remove_hoisted = |graph: &mut Graph, block_of: &[Option<usize>]| {
+                graph.blocks[block]
+                    .body
+                    .retain(|node| block_of[node.index()] == Some(block));
+            };
             for node in body.iter().copied() {
+                // NB: Hoisting below unsets this for the guards that move.
+                let kept_guard_before = keeps_guard;
                 let data = graph.node(node);
+                keeps_guard |= data.op.info().guards_later_loads;
                 let mut properties = data.op.properties();
                 // OPTIMIZATION: Nothing writes these slots, so their loads leave even loops that call, like the
                 //               reloads the builder puts at loop headers (see `GraphBuilder::merge()`).
@@ -342,21 +346,10 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
                 //     iterations skip, stay there rather than run whenever the
                 //     loop is entered.
                 let rarely_runs = is_cold || (matches!(data.op, Op::ToBoolean) && !runs_every_iteration);
-                let may_call = properties.is_call
-                    || matches!(
-                        data.op,
-                        Op::SameValue
-                            | Op::StrictlyEquals { .. }
-                            | Op::StringsEqual { .. }
-                            | Op::StringEqualsValue { .. }
-                    );
-                let movable = !matches!(data.op, Op::Refine { .. })
-                    && !(may_call && rarely_runs)
-                    && !properties.can_lazy_exit
-                    && !properties.allocates
-                    && properties.writes.is_empty()
-                    && !properties.runs_code;
-                if !invariant_inputs || !movable {
+                let may_call = lowering_info(data).clobbers != Clobbers::Nothing;
+                let movable =
+                    !matches!(data.op, Op::Refine { .. }) && !(may_call && rarely_runs) && properties.has_no_effects();
+                if !invariant_inputs || !movable || (kept_guard_before && !properties.reads.is_empty()) {
                     continue;
                 }
                 let mut needs_guard = None;
@@ -388,6 +381,10 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
                         continue;
                     }
                     let state = *exit_state.get_or_insert_with(|| {
+                        // frame_state_entering checks for definitions still in the header.
+                        if block_id == loop_.header && hoisted.len() != before {
+                            remove_hoisted(graph, &block_of);
+                        }
                         let state = edit::frame_state_entering(graph, loop_.header, preheader, work)?;
                         Some(graph.add_frame_state(state))
                     });
@@ -399,21 +396,21 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
                         graph.speculatively_hoisted.push(node);
                     }
                 }
-                graph.blocks[block].body.retain(|other| *other != node);
                 block_of[node.index()] = Some(preheader.index());
                 if let Some(object) = needs_guard {
                     guarded.push(object);
                 }
                 hoisted.push(node);
+                keeps_guard = kept_guard_before;
+            }
+            // Remove the hoisted nodes together so moving many nodes stays linear.
+            if hoisted.len() != before {
+                remove_hoisted(graph, &block_of);
             }
         }
-        if !hoisted.is_empty() {
-            changed = true;
-            graph.blocks[preheader.index()].body.extend_from_slice(&hoisted);
-        }
+        graph.blocks[preheader.index()].body.extend_from_slice(&hoisted);
         if let Some(guard) = guard {
             for &object in &guarded {
-                changed = true;
                 let check = graph.add_node(Node {
                     op: Op::CheckNoAlias,
                     inputs: graph.list(&[object, guard.target]),
@@ -425,5 +422,4 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
             }
         }
     }
-    changed
 }

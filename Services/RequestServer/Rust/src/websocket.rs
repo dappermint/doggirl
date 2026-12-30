@@ -8,16 +8,18 @@
 //! the protocol over libcurl's connection.
 
 use core::ffi::{c_char, c_int, c_long, c_void};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
-use libcore_rust::anonymous_buffer::SharedMemoryHandle;
 use libhttp_rust::cookie::parse_cookie;
 use libhttp_rust::header::Header;
 use libhttp_rust::proxy::Proxy;
-use libipc_rust::wire::ByteString;
+use libipc_rust::Misbehavior;
+use libipc_rust::wire::{ByteString, EndpointMessage};
 use liburl_rust::Url;
-use libwebsocket_rust::{CLOSING_HANDSHAKE_TIMEOUT, CloseStatusCode, ConnectionInfo, Event, Message, ReadyState};
+use libwebsocket_rust::{CLOSING_HANDSHAKE_TIMEOUT, ConnectionInfo, Event, FRAGMENT_OVERHEAD, ReadyState};
 use tokio::io::Interest;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -27,13 +29,13 @@ use crate::client::Client;
 use crate::curl::{self, Easy, Multi, StringList};
 use crate::curl_sys::*;
 use crate::ipc_types::{
-    Core_AnonymousBuffer, HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSiteContext, HTTP_Header,
+    HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSiteContext, HTTP_Header, RequestServer_WebSocketFragment,
     Requests_NetworkError, URL_URL, request_client, request_server_control_client,
 };
 use crate::request::{
     WebRequestDecision, curl_code_to_network_error, port_or_default, to_wire_cookie, url_without_credentials,
 };
-use crate::server::{Server, Transfer};
+use crate::server::{FinishingWebSocketReservation, Server, Transfer, WebSocketSite};
 use crate::socket::{Socket, WatchedSocket};
 use crate::tls;
 use crate::websocket_web_request::{
@@ -41,6 +43,19 @@ use crate::websocket_web_request::{
 };
 
 const CONNECT_TIMEOUT_IN_SECONDS: c_long = 90;
+
+/// How long a WebSocket has to send the rest once its client can't wait for that.
+// NB: This is shorter than the time after which the UI process ends a RequestServer that has no clients.
+const FINISHING_TIME_LIMIT: Duration = Duration::from_secs(50);
+
+/// More than the pongs and the Close frame that wait to be written take up.
+const MAXIMUM_UNWRITTEN_CONTROL_FRAMES_SIZE: usize = 4096;
+
+/// What a header of the opening handshake counts for on top of its text.
+const HANDSHAKE_HEADER_OVERHEAD: usize = 128;
+
+/// How much is written at a time. Over TLS, a write that blocks doesn't report any progress until all of it is written.
+const MAXIMUM_WRITE_SIZE: usize = 256 * 1024;
 
 /// The values of the Set-Cookie headers among the headers.
 fn set_cookies_of(headers: &[Header]) -> Vec<Vec<u8>> {
@@ -51,9 +66,23 @@ fn set_cookies_of(headers: &[Header]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A message of at least this many bytes goes to the client through shared memory, since a single IPC message can't
-/// carry more than `libipc_rust::MAX_MESSAGE_PAYLOAD_SIZE`.
-pub const SHARED_MEMORY_THRESHOLD: usize = 16 * 1024 * 1024;
+/// How much of the messages from the server may wait for the client to take it. Nothing more is read from the
+/// connection until then, so it's the server that waits for a client that falls behind.
+// NB: The client reports what it took once that's Requests::WebSocket::REPORTED_SIZE, which has to be well below this.
+pub const MAXIMUM_UNTAKEN_SIZE: u64 = 1024 * 1024;
+/// What a part of a message counts for on top of its data, so that empty messages count too.
+pub const PART_OVERHEAD: u64 = 64;
+
+/// How much is read from the connection at a time, which a part of a message can't be larger than.
+// NB: On Linux, an IPC message over 64 KiB goes through shared memory of its own, which can fail to be created. So this
+//     leaves room for the rest of the message.
+const READ_SIZE: usize = 60 * 1024;
+
+enum ReadProgress {
+    GotData,
+    HasToWait,
+    ConnectionIsOver,
+}
 
 /// What the cookies set by the answer to an opening handshake are stored with.
 pub struct CookieContext {
@@ -80,13 +109,14 @@ pub struct OpenParameters {
     pub cookie_context: Option<CookieContext>,
     /// What the webRequest listeners of extensions see of the WebSocket, unless the browser itself opens it.
     pub web_request: Option<WebSocketWebRequest>,
+    pub site: Option<WebSocketSite>,
 }
 
 pub struct WebSocket {
     id: u64,
     /// The client and page that the connection's bytes are attributed to in the performance monitor.
     performance_origin: (i32, u64),
-    client: Weak<Client>,
+    client: RefCell<Weak<Client>>,
     server: Rc<Server>,
     multi: Rc<Multi>,
     easy: RefCell<Option<Rc<Easy>>>,
@@ -94,17 +124,28 @@ pub struct WebSocket {
 
     protocol: RefCell<libwebsocket_rust::WebSocket>,
     /// Bytes from the protocol that libcurl has not accepted yet.
-    pending_write: RefCell<Vec<u8>>,
-    /// Wakes the I/O task when `pending_write` has bytes that libcurl did not accept right away.
-    has_more_to_write: Rc<Notify>,
+    pending_write: RefCell<VecDeque<u8>>,
+    /// The data of the messages that the client was sent and hasn't taken yet, and the overhead of each part.
+    untaken_size: Cell<u64>,
+    /// Whether writing to the connection has failed. What the server sent before is still read.
+    write_has_failed: Cell<bool>,
+    /// Wakes the I/O task when `pending_write` has bytes that libcurl did not accept right away, and when the task may
+    /// read again.
+    has_more_io: Rc<Notify>,
     /// The server's response to the opening handshake, up to the end of its headers.
     handshake_response: RefCell<Vec<u8>>,
-    cookie_context: Option<CookieContext>,
-    /// The request to store the cookies that the server's answer set, and the socket that the connection goes on with
-    /// once they are stored.
-    cookie_storage: RefCell<Option<(u64, Socket)>>,
+    /// How much libcurl keeps of the opening handshake: the URL four times, the headers of the request twice, and those
+    /// of the response once.
+    handshake_size: Cell<u64>,
+    cookie_context: RefCell<Option<CookieContext>>,
+    cookie_storage: RefCell<Option<Socket>>,
     io_task: RefCell<Option<JoinHandle<()>>>,
     closing_handshake_timer: RefCell<Option<JoinHandle<()>>>,
+    site: Option<WebSocketSite>,
+    /// Present once the client can't wait any longer for its messages to be sent.
+    finishing_reservation: RefCell<Option<FinishingWebSocketReservation>>,
+    finishing_timer: RefCell<Option<JoinHandle<()>>>,
+    gives_up_once_written: Cell<bool>,
     web_request: RefCell<Option<WebSocketWebRequest>>,
     /// The headers of the server's response to the opening handshake, as the webRequest listeners of extensions see
     /// them.
@@ -117,101 +158,6 @@ pub struct WebSocket {
 
 fn join(values: &[Vec<u8>]) -> Vec<u8> {
     values.join(&b","[..])
-}
-
-/// Shared memory that is mapped here until this goes away.
-// NB: Only Linux reads and writes the file behind shared memory by offset. Elsewhere it has to be mapped.
-#[cfg(all(unix, not(target_os = "linux")))]
-struct SharedMemoryMapping {
-    address: *mut core::ffi::c_void,
-    size: usize,
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-impl SharedMemoryMapping {
-    /// Maps the first `size` bytes of a file, which must be at least that long.
-    fn map(file: &std::fs::File, size: usize, protection: core::ffi::c_int) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd;
-
-        // NB: Touching a page past the end of the file through the mapping would kill the process.
-        if file.metadata()?.len() < size as u64 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        // SAFETY: This maps a file that is open, and lets the system choose where.
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                protection,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self { address, size })
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-impl Drop for SharedMemoryMapping {
-    fn drop(&mut self) {
-        // SAFETY: This owns the mapping, which nothing uses afterwards.
-        unsafe { libc::munmap(self.address, self.size) };
-    }
-}
-
-/// Copies the bytes into new shared memory, in the form that a `Core::AnonymousBuffer` is sent over IPC.
-#[cfg(unix)]
-fn anonymous_buffer_with(bytes: &[u8]) -> std::io::Result<Core_AnonymousBuffer> {
-    // NB: The receiver seals the size of the memory where the system supports it, so it is not sealed here.
-    let file = std::fs::File::from(libipc_rust::create_anonymous_file()?);
-    file.set_len(bytes.len() as u64)?;
-    #[cfg(target_os = "linux")]
-    std::os::unix::fs::FileExt::write_all_at(&file, bytes, 0)?;
-    #[cfg(not(target_os = "linux"))]
-    if !bytes.is_empty() {
-        let mapping = SharedMemoryMapping::map(&file, bytes.len(), libc::PROT_READ | libc::PROT_WRITE)?;
-        // SAFETY: The mapping has room for the bytes, and cannot overlap them, as it is new.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.address.cast::<u8>(), bytes.len()) };
-    }
-    Ok(Core_AnonymousBuffer {
-        shared_memory: Some((bytes.len() as u64, file.into())),
-    })
-}
-
-/// Copies the bytes into new shared memory, in the form that a `Core::AnonymousBuffer` is sent over IPC.
-#[cfg(windows)]
-fn anonymous_buffer_with(bytes: &[u8]) -> std::io::Result<Core_AnonymousBuffer> {
-    Ok(Core_AnonymousBuffer {
-        shared_memory: Some((
-            bytes.len() as u64,
-            std::fs::File::from(libipc_rust::copy_payload_to_section(bytes)?).into(),
-        )),
-    })
-}
-
-/// Copies the first `size` bytes out of shared memory that a client sent.
-pub fn copy_from_shared_memory(shared_memory: SharedMemoryHandle, size: usize) -> std::io::Result<Vec<u8>> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut data = vec![0; size];
-        std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(shared_memory), &mut data, 0)?;
-        Ok(data)
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mapping = SharedMemoryMapping::map(&std::fs::File::from(shared_memory), size, libc::PROT_READ)?;
-        // SAFETY: The mapping has `size` readable bytes until it goes away, which is after they are copied.
-        Ok(unsafe { ak::slice_from_raw_parts(mapping.address.cast::<u8>().cast_const(), size) }.to_vec())
-    }
-    #[cfg(windows)]
-    libipc_rust::copy_payload_from_section(shared_memory.into(), size)
 }
 
 impl WebSocket {
@@ -228,6 +174,7 @@ impl WebSocket {
             resolve_entry,
             cookie_context,
             web_request,
+            site,
         } = parameters;
 
         let host = url.serialized_host().unwrap_or_default().to_owned();
@@ -243,22 +190,36 @@ impl WebSocket {
         connection_info.extensions.clone_from(&extensions);
         connection_info.headers.clone_from(&headers);
 
+        let request_headers_size: usize = headers
+            .iter()
+            .map(|header| header.name.len() + header.value.len())
+            .chain([&origin].into_iter().chain(&protocols).chain(&extensions).map(Vec::len))
+            .map(|size| size + HANDSHAKE_HEADER_OVERHEAD)
+            .sum();
+
         let websocket = Rc::new_cyclic(|this| Self {
             id,
             performance_origin: (client.id, originating_page_id),
-            client: Rc::downgrade(client),
+            client: RefCell::new(Rc::downgrade(client)),
             server: server.clone(),
             multi: client.websocket_multi.clone(),
             easy: RefCell::default(),
             aia_collector: AiaCollector::new(client.is_private, host.clone(), port),
             protocol: RefCell::new(libwebsocket_rust::WebSocket::new(connection_info)),
             pending_write: RefCell::default(),
-            has_more_to_write: Rc::default(),
+            untaken_size: Cell::default(),
+            write_has_failed: Cell::default(),
+            has_more_io: Rc::default(),
             handshake_response: RefCell::default(),
-            cookie_context,
+            handshake_size: Cell::new((4 * url.as_str().len() + 2 * request_headers_size) as u64),
+            cookie_context: RefCell::new(cookie_context),
             cookie_storage: RefCell::default(),
             io_task: RefCell::default(),
             closing_handshake_timer: RefCell::default(),
+            site,
+            finishing_reservation: RefCell::default(),
+            finishing_timer: RefCell::default(),
+            gives_up_once_written: Cell::new(false),
             web_request: RefCell::new(web_request),
             web_request_response_headers: RefCell::default(),
             web_request_response: RefCell::default(),
@@ -301,7 +262,7 @@ impl WebSocket {
         );
 
         if let Some(certificate_path) = &server.options.certificate_path {
-            set_string(CURLOPT_CAINFO, certificate_path.to_bytes());
+            tls::trust_root_certificates_in(&easy, certificate_path);
         }
         if tls::configure_certificate_verification(&easy, &websocket.aia_collector) != CURLE_OK {
             websocket.fail_later();
@@ -315,8 +276,8 @@ impl WebSocket {
         }
         // NB: libcurl sends this key instead of generating one, so that the protocol can check the server's response
         //     against it.
-        let key = websocket.protocol.borrow_mut().opening_handshake_key().to_owned();
-        curl_headers.append(format!("Sec-WebSocket-Key: {key}"));
+        let key = websocket.protocol.borrow_mut().opening_handshake_key();
+        curl_headers.append([b"Sec-WebSocket-Key: ", key.as_slice()].concat());
         for header in &headers {
             // NB: A header given here replaces the one libcurl would send, and the client must not be able to
             //     override the handshake headers.
@@ -370,14 +331,98 @@ impl WebSocket {
         self.protocol.borrow().ready_state()
     }
 
-    pub fn send(&self, message: &Message) {
-        self.protocol.borrow_mut().send(message);
+    pub fn has_room_for_fragment(&self, size: usize) -> bool {
+        self.protocol.borrow().has_room_for_fragment(size)
+    }
+
+    pub fn send(&self, data: &[u8], is_text: bool, is_final_fragment: bool) {
+        self.protocol.borrow_mut().send(data, is_text, is_final_fragment);
         self.pump();
     }
 
     pub fn close(&self, code: u16, reason: &[u8]) {
         self.stop_web_request();
         self.protocol.borrow_mut().close(code, reason);
+        self.pump();
+    }
+
+    /// Sends all that the client still has to send, however much is yet to be written, and closes. Without room for
+    /// that, this does nothing.
+    pub fn send_rest_and_close(&self, fragments: Vec<RequestServer_WebSocketFragment>, code: u16, reason: &[u8]) {
+        let size = fragments
+            .iter()
+            .map(|fragment| fragment.data.len() as u64 + FRAGMENT_OVERHEAD)
+            .sum();
+        if !self.finish(size) {
+            return;
+        }
+        for fragment in fragments {
+            self.protocol
+                .borrow_mut()
+                .send(&fragment.data, fragment.is_text, fragment.is_final);
+        }
+        self.close(code, reason);
+    }
+
+    fn is_finishing(&self) -> bool {
+        self.finishing_reservation.borrow().is_some()
+    }
+
+    /// Takes a share of the memory for what is still to be written, and for this much that comes on top of it, and
+    /// limits how long the connection goes on from now. Returns false if there is no room.
+    pub fn finish(&self, unsent_size: u64) -> bool {
+        if self.is_finishing() {
+            return true;
+        }
+        let unwritten_size = self.protocol.borrow().unwritten_message_size();
+        let size = unwritten_size
+            .saturating_add(unsent_size)
+            .saturating_add(self.handshake_size.get());
+        let reservation = self.server.reserve_for_finishing_websocket(self.site.clone(), size);
+        if reservation.is_none() {
+            return false;
+        }
+        *self.finishing_reservation.borrow_mut() = reservation;
+
+        let this = self.this.clone();
+        *self.finishing_timer.borrow_mut() = Some(tokio::task::spawn_local(async move {
+            tokio::time::sleep(FINISHING_TIME_LIMIT).await;
+            if let Some(this) = this.upgrade() {
+                // NB: Giving up aborts the stored timer, which is this very task.
+                drop(this.finishing_timer.borrow_mut().take());
+                this.give_up();
+            }
+        }));
+        true
+    }
+
+    /// Goes on only until everything is written, and then ends.
+    pub fn did_lose_client(&self) {
+        *self.client.borrow_mut() = Weak::new();
+        self.stop_web_request();
+        // NB: Nobody is left to take what the server sent, or still sends.
+        self.untaken_size.set(0);
+        self.has_more_io.notify_one();
+        // NB: A client that ends in an orderly way closes its WebSockets. Otherwise, messages may be missing, and the
+        //     server must not take what it got for all of them.
+        self.gives_up_once_written.set(self.ready_state() == ReadyState::Open);
+        self.pump();
+
+        // NB: The share of the memory that this takes counts only what is still to be written and what libcurl keeps.
+        self.web_request.borrow_mut().take();
+        self.web_request_response_headers.take();
+        self.cookie_context.borrow_mut().take();
+        self.protocol.borrow_mut().shrink_to_fit();
+        // NB: The bytes have to stay in one piece. Over TLS, a write that blocked must be tried again with as many.
+        let mut pending_write = Vec::from(self.pending_write.take());
+        pending_write.shrink_to(pending_write.len() + MAXIMUM_UNWRITTEN_CONTROL_FRAMES_SIZE);
+        *self.pending_write.borrow_mut() = pending_write.into();
+    }
+
+    /// Ends the connection without a closing handshake.
+    pub fn give_up(&self) {
+        self.stop_web_request();
+        self.protocol.borrow_mut().give_up();
         self.pump();
     }
 
@@ -417,12 +462,8 @@ impl WebSocket {
     }
 
     /// Goes on with what the webRequest listeners of extensions decided about the server's response.
-    pub fn notify_web_request_decided(&self, decision: WebRequestDecision) {
-        let response = self
-            .web_request_response
-            .borrow_mut()
-            .take_if(|(web_request_id, _, _)| *web_request_id == decision.web_request_id);
-        let Some((_, socket, handshake_response)) = response else {
+    fn notify_web_request_decided(&self, decision: WebRequestDecision) {
+        let Some((_, socket, handshake_response)) = self.web_request_response.take() else {
             return;
         };
         if let Some(web_request) = self.web_request.borrow_mut().as_mut() {
@@ -481,14 +522,18 @@ impl WebSocket {
             let response_headers = response_headers_of(&handshake_response);
             *self.web_request_response_headers.borrow_mut() = to_wire_headers(&response_headers);
             let client_id = self.performance_origin.0;
+            let this = self.this.clone();
             if let Some(web_request_id) = web_request.ask(
                 &self.server,
                 client_id,
                 WebSocketWebRequestStep::HeadersReceived,
                 &response_headers,
+                move |decision| {
+                    if let Some(websocket) = this.upgrade() {
+                        websocket.notify_web_request_decided(decision);
+                    }
+                },
             ) {
-                self.server
-                    .wait_for_websocket_web_request_decision(web_request_id, client_id, self.id);
                 *self.web_request_response.borrow_mut() = Some((web_request_id, socket, handshake_response));
                 return;
             }
@@ -507,10 +552,8 @@ impl WebSocket {
         // 17. If includeCredentials is true, then the user agent should parse and store response `Set-Cookie` headers
         //     given request and response.
         // NB: The client learns that the connection is open only once they are stored, so that it finds them there.
-        if self.ready_state() == ReadyState::Open
-            && let Some(store_request_id) = self.store_cookies_from(set_cookies)
-        {
-            *self.cookie_storage.borrow_mut() = Some((store_request_id, socket));
+        if self.ready_state() == ReadyState::Open && self.store_cookies_from(set_cookies).is_some() {
+            *self.cookie_storage.borrow_mut() = Some(socket);
             return;
         }
         self.start_io(socket);
@@ -528,11 +571,10 @@ impl WebSocket {
         *self.io_task.borrow_mut() = Some(io_task);
     }
 
-    /// Asks the UI process to store the cookies that the values of the Set-Cookie headers set. Returns the ID of the
-    /// storage request, unless there is nothing to store.
-    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<u64> {
-        let context = self.cookie_context.as_ref()?;
-        let client = self.client.upgrade()?;
+    fn store_cookies_from(&self, set_cookies: &[Vec<u8>]) -> Option<()> {
+        let context = self.cookie_context.borrow();
+        let context = context.as_ref()?;
+        let client = self.client.borrow().upgrade()?;
         let cookies: Vec<_> = set_cookies
             .iter()
             .filter_map(|value| {
@@ -545,30 +587,30 @@ impl WebSocket {
             return None;
         }
 
-        let store_request_id = self.server.allocate_response_storage_request_id();
-        let is_sent = self.server.post_to_control(
-            request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
-                client_id: client.id,
-                request_id: self.id,
-                store_request_id,
-                url: context.url.clone(),
-                partition_context: context.partition_context.clone(),
-                same_site_context: context.same_site_context,
-                cookies,
-                hsts_policy: None,
-            },
-        );
-        is_sent.then_some(store_request_id)
-    }
-
-    pub fn notify_stored_cookies(&self, store_request_id: u64) {
-        let storage = self
-            .cookie_storage
-            .borrow_mut()
-            .take_if(|(id, _)| *id == store_request_id);
-        if let Some((_, socket)) = storage {
-            self.start_io(socket);
-        }
+        let this = self.this.clone();
+        self.server
+            .control
+            .call_local(
+                request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
+                    client_id: client.id,
+                    url: context.url.clone(),
+                    partition_context: context.partition_context.clone(),
+                    same_site_context: context.same_site_context,
+                    cookies,
+                    hsts_policy: None,
+                    rejected_authentication_entry_id: None,
+                    rejected_authentication_realm: None,
+                },
+                move |_| {
+                    if let Some(websocket) = this.upgrade()
+                        && let Some(socket) = websocket.cookie_storage.take()
+                    {
+                        websocket.start_io(socket);
+                    }
+                },
+            )
+            .ok()?;
+        Some(())
     }
 
     /// Returns a socket for the connection, if the server accepted the opening handshake.
@@ -605,20 +647,30 @@ impl WebSocket {
             let Some(websocket) = this.upgrade() else {
                 return;
             };
-            if !websocket.read_from_connection() {
-                return;
+            match websocket.read_from_connection() {
+                ReadProgress::GotData => {
+                    drop(websocket);
+                    // NB: A server that keeps sending must not keep all other connections waiting.
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                ReadProgress::HasToWait => {}
+                ReadProgress::ConnectionIsOver => return,
             }
-            let interest = if websocket.pending_write.borrow().is_empty() {
-                Interest::READABLE
-            } else {
-                Interest::READABLE | Interest::WRITABLE
-            };
+            if websocket.write_has_failed.get() && websocket.may_read() {
+                return websocket.transport_failed();
+            }
+            let interests = [
+                websocket.may_read().then_some(Interest::READABLE),
+                (!websocket.pending_write.borrow().is_empty()).then_some(Interest::WRITABLE),
+            ];
+            let interest = interests.into_iter().flatten().reduce(Interest::add);
             // NB: The task must not keep the WebSocket alive while it waits, or it would never be dropped.
-            let has_more_to_write = websocket.has_more_to_write.clone();
+            let has_more_io = websocket.has_more_io.clone();
             drop(websocket);
 
             tokio::select! {
-                readiness = socket.ready(interest) => {
+                readiness = socket.ready(interest.unwrap_or(Interest::READABLE)), if interest.is_some() => {
                     let Ok(readiness) = readiness else {
                         return fail();
                     };
@@ -627,69 +679,100 @@ impl WebSocket {
                     let Some(websocket) = this.upgrade() else {
                         return;
                     };
-                    if is_broken || !websocket.flush_pending_write() {
-                        return fail();
+                    if is_broken {
+                        websocket.stop_writing();
+                    } else {
+                        websocket.flush_pending_write();
                     }
                     websocket.pump();
                 }
-                () = has_more_to_write.notified() => {}
+                () = has_more_io.notified() => {}
             }
         }
     }
 
-    /// Passes everything libcurl has received to the protocol. Returns false once the connection is over.
-    fn read_from_connection(&self) -> bool {
+    /// Whether the client has room for more messages. Once the connection is closing, it isn't sent any.
+    fn may_read(&self) -> bool {
+        self.untaken_size.get() < MAXIMUM_UNTAKEN_SIZE || self.ready_state() != ReadyState::Open
+    }
+
+    pub fn client_took_message_data(&self, byte_count: u64, part_count: u64) -> Result<(), Misbehavior> {
+        let untaken_size = part_count
+            .checked_mul(PART_OVERHEAD)
+            .and_then(|overhead| overhead.checked_add(byte_count))
+            .and_then(|size| self.untaken_size.get().checked_sub(size))
+            .ok_or(Misbehavior("The WebSocket was not sent that much message data"))?;
+        self.untaken_size.set(untaken_size);
+        self.has_more_io.notify_one();
+        Ok(())
+    }
+
+    /// Passes what libcurl has received to the protocol, as long as the client has room for it.
+    fn read_from_connection(&self) -> ReadProgress {
+        if !self.may_read() {
+            return ReadProgress::HasToWait;
+        }
+
         // "Wait on the socket only if curl_easy_recv returns CURLE_AGAIN. The reason for this is libcurl or the SSL
         // library may internally cache some data, therefore you should call curl_easy_recv until all data is read
         // which would include any cached data."
-        let mut buffer = vec![0u8; 65536];
-        loop {
-            let Some(easy) = self.easy() else {
-                return false;
-            };
-            let (result, byte_count) = easy.receive(&mut buffer);
-            drop(easy);
-            if result == CURLE_AGAIN {
-                return true;
-            }
-            if result != CURLE_OK {
-                ak::warnln!("Failed to read from WebSocket: {}", curl::error_string(result));
-                // NB: Everything that arrived before the error has been handled already, including a Close frame
-                //     that the server may have sent right before dropping the connection.
-                self.transport_failed();
-                return false;
-            }
-            // "Reading exactly 0 bytes indicates a closed connection." which may be part of the closing handshake.
-            if byte_count == 0 {
-                self.protocol.borrow_mut().transport_closed();
-                self.pump();
-                return false;
-            }
-
-            self.add_network_usage(byte_count, 0);
-            self.protocol.borrow_mut().transport_received(&buffer[..byte_count]);
-            self.pump();
+        let mut buffer = vec![0u8; READ_SIZE];
+        let Some(easy) = self.easy() else {
+            return ReadProgress::ConnectionIsOver;
+        };
+        let (result, byte_count) = easy.receive(&mut buffer);
+        drop(easy);
+        if result == CURLE_AGAIN {
+            return ReadProgress::HasToWait;
         }
+        if result != CURLE_OK {
+            ak::warnln!("Failed to read from WebSocket: {}", curl::error_string(result));
+            // NB: Everything that arrived before the error has been handled already, including a Close frame
+            //     that the server may have sent right before dropping the connection.
+            self.transport_failed();
+            return ReadProgress::ConnectionIsOver;
+        }
+        // "Reading exactly 0 bytes indicates a closed connection." which may be part of the closing handshake.
+        if byte_count == 0 {
+            self.protocol.borrow_mut().transport_closed();
+            self.pump();
+            return ReadProgress::ConnectionIsOver;
+        }
+
+        self.add_network_usage(byte_count, 0);
+        self.protocol.borrow_mut().transport_received(&buffer[..byte_count]);
+        self.flush_pending_write();
+        self.pump();
+        ReadProgress::GotData
     }
 
-    /// Writes as much of `pending_write` as the connection accepts. Returns false if the connection failed.
-    fn flush_pending_write(&self) -> bool {
+    /// Leaves it to the I/O task to end the connection, once the client has all that arrived on it.
+    fn stop_writing(&self) {
+        self.write_has_failed.set(true);
+        self.pending_write.borrow_mut().clear();
+        self.has_more_io.notify_one();
+    }
+
+    /// Writes as much of `pending_write` as the connection accepts.
+    fn flush_pending_write(&self) {
         let Some(easy) = self.easy() else {
-            return true;
+            return;
         };
 
         let mut written = 0;
         let mut is_working = true;
         {
             let mut pending_write = self.pending_write.borrow_mut();
-            while written < pending_write.len() {
-                let (result, sent) = easy.send(&pending_write[written..]);
+            while !pending_write.is_empty() {
+                let next_bytes = pending_write.as_slices().0;
+                let (result, sent) = easy.send(&next_bytes[..next_bytes.len().min(MAXIMUM_WRITE_SIZE)]);
                 if result != CURLE_OK && result != CURLE_AGAIN {
                     ak::warnln!("Failed to send to WebSocket: {}", curl::error_string(result));
                     is_working = false;
                     break;
                 }
                 written += sent;
+                pending_write.drain(..sent);
                 if sent > 0 {
                     continue;
                 }
@@ -699,38 +782,39 @@ impl WebSocket {
                 }
                 break;
             }
-            pending_write.drain(..written);
         }
 
         // Reported once per flush, as each report becomes a message to the client.
         if written > 0 {
             self.add_network_usage(0, written);
             self.protocol.borrow_mut().transport_wrote(written);
+            // NB: The server can only answer our Close frame once it has everything that we sent before it.
+            if self.closing_handshake_timer.borrow().is_some() {
+                self.start_closing_handshake_timer();
+            }
         }
-        is_working
+        if !is_working {
+            self.stop_writing();
+        }
     }
 
     /// Acts on what the protocol produced: writes its outgoing bytes, and reports its events to the client.
     fn pump(&self) {
         loop {
             let outgoing_bytes = self.protocol.borrow_mut().take_outgoing_bytes();
-            if !outgoing_bytes.is_empty() {
+            if !outgoing_bytes.is_empty() && !self.write_has_failed.get() {
                 {
                     // OPTIMIZATION: With nothing queued ahead of them, the bytes are moved instead of copied.
                     let mut pending_write = self.pending_write.borrow_mut();
                     if pending_write.is_empty() {
-                        *pending_write = outgoing_bytes;
+                        *pending_write = outgoing_bytes.into();
                     } else {
-                        pending_write.extend_from_slice(&outgoing_bytes);
+                        pending_write.extend(&outgoing_bytes);
                     }
                 }
-                if !self.flush_pending_write() {
-                    self.pending_write.borrow_mut().clear();
-                    self.protocol.borrow_mut().transport_failed();
-                    continue;
-                }
+                self.flush_pending_write();
                 if !self.pending_write.borrow().is_empty() {
-                    self.has_more_to_write.notify_one();
+                    self.has_more_io.notify_one();
                 }
             }
 
@@ -739,21 +823,47 @@ impl WebSocket {
                 if self.protocol.borrow().has_outgoing_bytes() {
                     continue;
                 }
+                if self.gives_up_once_written.get() && self.pending_write.borrow().is_empty() {
+                    self.gives_up_once_written.set(false);
+                    self.give_up();
+                }
                 return;
             };
             self.handle_event(event);
         }
     }
 
+    fn stop_closing_handshake_timer(&self) {
+        if let Some(timer) = self.closing_handshake_timer.borrow_mut().take() {
+            timer.abort();
+        }
+    }
+
+    fn start_closing_handshake_timer(&self) {
+        self.stop_closing_handshake_timer();
+        let this = self.this.clone();
+        let timer = tokio::task::spawn_local(async move {
+            tokio::time::sleep(CLOSING_HANDSHAKE_TIMEOUT).await;
+            if let Some(this) = this.upgrade() {
+                // NB: The timeout changes the ready state, which aborts the stored timer. That timer is this very task,
+                //     so it is taken out first.
+                drop(this.closing_handshake_timer.borrow_mut().take());
+                this.protocol.borrow_mut().closing_handshake_timed_out();
+                this.pump();
+            }
+        });
+        *self.closing_handshake_timer.borrow_mut() = Some(timer);
+    }
+
     fn handle_event(&self, event: Event) {
         use request_client::messages::{
             WebsocketClosed, WebsocketConnected, WebsocketErrored, WebsocketReadyStateChanged, WebsocketReceived,
-            WebsocketReceivedShared, WebsocketSubprotocol, WebsocketTransmitted,
+            WebsocketSubprotocol, WebsocketTransmitted,
         };
 
-        let client = self.client.upgrade();
+        let client = self.client.borrow().upgrade();
         let websocket_id = self.id;
-        fn post_with(client: Option<&Rc<Client>>, message: impl libipc_rust::wire::EndpointMessage) {
+        fn post_with(client: Option<&Rc<Client>>, message: impl EndpointMessage<Endpoint = request_client::Endpoint>) {
             if let Some(client) = client {
                 client.post(message);
             }
@@ -761,22 +871,10 @@ impl WebSocket {
 
         match event {
             Event::ReadyStateChange(ready_state) => {
-                if let Some(timer) = self.closing_handshake_timer.borrow_mut().take() {
-                    timer.abort();
-                }
+                self.stop_closing_handshake_timer();
+                self.has_more_io.notify_one();
                 if ready_state == ReadyState::Closing {
-                    let this = self.this.clone();
-                    let timer = tokio::task::spawn_local(async move {
-                        tokio::time::sleep(CLOSING_HANDSHAKE_TIMEOUT).await;
-                        if let Some(this) = this.upgrade() {
-                            // NB: The timeout changes the ready state, which aborts the stored timer. That timer is
-                            //     this very task, so it is taken out first.
-                            drop(this.closing_handshake_timer.borrow_mut().take());
-                            this.protocol.borrow_mut().closing_handshake_timed_out();
-                            this.pump();
-                        }
-                    });
-                    *self.closing_handshake_timer.borrow_mut() = Some(timer);
+                    self.start_closing_handshake_timer();
                 }
                 post_with(
                     client.as_ref(),
@@ -797,52 +895,35 @@ impl WebSocket {
                 self.report_web_request_finish(None, false);
                 post_with(client.as_ref(), WebsocketConnected { websocket_id });
             }
-            Event::Message(message) => {
-                // NB: Large messages can exceed the limit of an IPC message, and need shared memory.
-                if message.data.len() < SHARED_MEMORY_THRESHOLD {
-                    post_with(
-                        client.as_ref(),
-                        WebsocketReceived {
-                            websocket_id,
-                            is_text: message.is_text,
-                            data: message.data,
-                        },
-                    );
+            Event::MessagePart {
+                is_text,
+                data,
+                is_final,
+            } => {
+                if client.is_none() {
                     return;
                 }
-                match anonymous_buffer_with(&message.data) {
-                    Ok(data) => post_with(
-                        client.as_ref(),
-                        WebsocketReceivedShared {
-                            websocket_id,
-                            is_text: message.is_text,
-                            data,
-                        },
-                    ),
-                    Err(error) => {
-                        // NB: Sending it inline may exceed the IPC limit, and WebSocket messages cannot be skipped.
-                        ak::warnln!(
-                            "WebSocket: Failed to allocate shared memory for {} bytes: {error}",
-                            message.data.len()
-                        );
-                        post_with(
-                            client.as_ref(),
-                            WebsocketErrored {
-                                websocket_id,
-                                message: libwebsocket_rust::Error::ServerClosedSocket as i32,
-                            },
-                        );
-                        self.protocol
-                            .borrow_mut()
-                            .close(CloseStatusCode::MessageTooBig as u16, b"Message too big");
-                    }
-                }
+                self.untaken_size
+                    .update(|size| size + data.len() as u64 + PART_OVERHEAD);
+                post_with(
+                    client.as_ref(),
+                    WebsocketReceived {
+                        websocket_id,
+                        is_text,
+                        data,
+                        is_final_part: is_final,
+                    },
+                );
             }
-            Event::MessageBytesTransmitted(message_byte_count) => post_with(
+            Event::MessageBytesTransmitted {
+                byte_count,
+                fragment_count,
+            } => post_with(
                 client.as_ref(),
                 WebsocketTransmitted {
                     websocket_id,
-                    message_byte_count,
+                    message_byte_count: byte_count,
+                    fragment_count,
                 },
             ),
             Event::Error(error) => {
@@ -866,7 +947,7 @@ impl WebSocket {
                 // have been offered to it.
                 let outgoing_bytes = self.protocol.borrow_mut().take_outgoing_bytes();
                 if !outgoing_bytes.is_empty() {
-                    self.pending_write.borrow_mut().extend_from_slice(&outgoing_bytes);
+                    self.pending_write.borrow_mut().extend(&outgoing_bytes);
                     self.flush_pending_write();
                 }
                 self.discard_connection();
@@ -882,12 +963,18 @@ impl WebSocket {
                 );
                 if let Some(client) = &client {
                     client.remove_websocket_later(websocket_id);
+                } else {
+                    self.server.remove_websocket_without_client_later(self.this.clone());
                 }
             }
         }
     }
 
     fn discard_connection(&self) {
+        if let Some(timer) = self.finishing_timer.borrow_mut().take() {
+            timer.abort();
+        }
+        drop(self.finishing_reservation.borrow_mut().take());
         if let Some(timer) = self.closing_handshake_timer.borrow_mut().take() {
             timer.abort();
         }
@@ -920,6 +1007,9 @@ unsafe extern "C" fn on_handshake_response_header(
             ak::slice_from_raw_parts(buffer.cast::<u8>().cast_const(), total_size),
         )
     };
+    websocket
+        .handshake_size
+        .update(|size| size + (line.len() + HANDSHAKE_HEADER_OVERHEAD) as u64);
     let mut handshake_response = websocket.handshake_response.borrow_mut();
     // A status line starts another response, such as the one that follows an interim response.
     if line.starts_with(b"HTTP/") {

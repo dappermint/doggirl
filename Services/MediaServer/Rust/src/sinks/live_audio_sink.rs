@@ -144,6 +144,15 @@ impl OutputThreadData {
         !data.waiting_for_upstream_data && !data.blocks.is_full()
     }
 
+    // When audio resumes after a pause, the input first gives the whole pause as silence. Were that queued, the output
+    // would let go of only a queue of it per buffer, and what follows would be late by the time its turn came.
+    fn output_has_got_past_while_locked(data: &LockedOutputThreadData, block: &AudioBlock) -> bool {
+        *block.sample_specification() == data.sample_specification
+            && data
+                .next_frame_to_play
+                .is_some_and(|next_frame| block.end_frame_index() <= next_frame)
+    }
+
     fn run(self: &Arc<Self>) {
         let mut block = Box::<AudioBlock>::default();
         loop {
@@ -203,7 +212,9 @@ impl OutputThreadData {
                 continue;
             }
             if status == PipelineStatus::HaveData {
-                data.blocks.swap_in_back(&mut block);
+                if !Self::output_has_got_past_while_locked(data, &block) {
+                    data.blocks.swap_in_back(&mut block);
+                }
                 data.waiting_for_upstream_data = false;
             } else if status == PipelineStatus::Suspended {
                 // The input dropped what it was decoding, and only a seek gets it going again.
@@ -286,7 +297,7 @@ impl OutputThreadData {
                     data.blocks.advance_front();
                 }
             }
-            buffer.len()
+            frame_count.wrapping_mul(channel_count)
         };
 
         self.signal_while_locked();
@@ -536,11 +547,20 @@ impl AudioOutputSink for LiveAudioSink {
                 let stream = match result {
                     Ok(stream) => stream,
                     Err(error) => {
+                        sink.main_thread_data().started_creating_playback_stream = false;
                         sink.dispatch_audio_output_error(error);
                         return;
                     }
                 };
                 let sample_specification = stream.sample_specification();
+                let input = sink.output_thread_data.lock().input.clone();
+                if let Some(input) = &input
+                    && let Err(error) = input.set_output_sample_specification(sample_specification)
+                {
+                    sink.main_thread_data().started_creating_playback_stream = false;
+                    sink.dispatch_audio_output_error(error);
+                    return;
+                }
                 {
                     let mut locker = sink.output_thread_data.lock();
                     locker.sample_specification = sample_specification;
@@ -567,12 +587,7 @@ impl AudioOutputSink for LiveAudioSink {
                 let volume = sink.main_thread_data().volume;
                 sink.set_volume(volume);
 
-                let input = sink.output_thread_data.lock().input.clone();
                 if let Some(input) = input {
-                    if let Err(error) = input.set_output_sample_specification(sample_specification) {
-                        sink.dispatch_audio_output_error(error);
-                        return;
-                    }
                     sink.reseek_input();
                     input.start();
                 }

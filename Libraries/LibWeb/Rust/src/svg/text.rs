@@ -8,15 +8,16 @@
 //! that the href of a `<textPath>` or a `<pattern>` names.
 //! https://svgwg.org/svg2-draft/text.html
 
-use crate::css::parser::value_parser::{parse_attribute_as_css_type, parse_svg_presentation_attribute_as_css_type};
+use crate::css::parser::value_parser::parse_attribute_as_css_type;
 use crate::css::style::host_atoms;
 use crate::css::style_value::StyleValueData;
-use crate::css::style_value_arc::StyleValueArc;
-use crate::css::value_codes::{VALUE_TYPE_ANGLE, VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
+use crate::css::value_codes::{VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
 use crate::dom::element::Element;
+use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::strings::units_equal_ascii;
+use crate::dom::qualified_name::QualifiedNameImpl;
+use crate::dom::strings::{BorrowedString, units_equal_ascii};
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute_in_no_namespace, in_quirks_mode};
 use crate::layout::svg_formatting_context::{
@@ -27,11 +28,14 @@ use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 use crate::svg::attribute_parser::parse_svg_number_percentage;
 use crate::svg::paint_servers::referenced_id;
+use crate::svg::path_parser::parse_utf16_path;
+use crate::svg::svg_length_value::{LengthValue, parse_css_length_value};
+use std::sync::Arc;
 
 /// A parsed `<number>`, `<length>` or `<percentage>` as layout reads it, or none for any other value, like one with a
 /// math function.
-fn length_value(style_value: Option<StyleValueArc>) -> Option<FfiSvgLengthValue> {
-    match *style_value? {
+fn length_value(style_value: &StyleValueData) -> Option<FfiSvgLengthValue> {
+    match *style_value {
         StyleValueData::Number { value } => Some(FfiSvgLengthValue {
             value,
             kind: SVG_LENGTH_KIND_NUMBER,
@@ -53,15 +57,7 @@ fn length_value(style_value: Option<StyleValueArc>) -> Option<FfiSvgLengthValue>
 
 /// `value` parsed using the CSS syntax [ <number> | <length> | <percentage> ], if it parses to a scalar value.
 pub(super) fn parse_length(value: &[u16]) -> Option<FfiSvgLengthValue> {
-    // https://svgwg.org/svg2-draft/types.html#presentation-attribute-css-value
-    // When a presentation attribute defined using the CSS Value Definition Syntax is parsed, this is done as follows:
-    // Replace all instances of <length-percentage> in grammar with [<length-percentage> | <number>].
-    length_value(parse_svg_presentation_attribute_as_css_type(VALUE_TYPE_NUMBER, value)).or_else(|| {
-        length_value(parse_svg_presentation_attribute_as_css_type(
-            VALUE_TYPE_LENGTH_PERCENTAGE,
-            value,
-        ))
-    })
+    length_value(parse_css_length_value(value)?.data())
 }
 
 /// `input` parsed as a list of lengths, percentages and numbers that are separated by commas and/or whitespace, or an
@@ -102,32 +98,20 @@ fn parse_length_list(input: &[u16]) -> Vec<FfiSvgLengthValue> {
     }
 }
 
-/// The values of a list of lengths, percentages and numbers that are separated by commas and/or whitespace, each as
-/// whether it is a number (0), a length (1) or a percentage (2), its `CSS::LengthUnit` where it is a length, and its
-/// value, or an empty list where any of them is invalid.
-pub fn parse_svg_length_list(input: ak::Utf16StringUnits<'_>) -> Vec<(u8, u8, f64)> {
+/// The values of a list of lengths, percentages and numbers that are separated by commas and/or whitespace, or an empty
+/// list where any of them is invalid.
+pub fn parse_svg_length_list(input: ak::Utf16StringUnits<'_>) -> Vec<LengthValue> {
     parse_length_list(&code_units(input))
         .into_iter()
-        .map(|length| (length.kind - SVG_LENGTH_KIND_NUMBER, length.unit, length.value))
+        .map(|FfiSvgLengthValue { value, kind, unit }| match kind {
+            SVG_LENGTH_KIND_NUMBER => LengthValue::Number(value),
+            SVG_LENGTH_KIND_LENGTH => LengthValue::Length { value, unit },
+            _ => LengthValue::Percentage(value),
+        })
         .collect()
 }
 
-/// `input` parsed using the CSS syntax [ <number> | <angle> ], as its value and, for an <angle>, its `CSS::AngleUnit`.
-pub fn parse_svg_angle(input: ak::Utf16StringUnits<'_>) -> Option<(f32, Option<u8>)> {
-    let input = code_units(input);
-    if let Some(StyleValueData::Number { value }) =
-        parse_svg_presentation_attribute_as_css_type(VALUE_TYPE_NUMBER, &input).as_deref()
-    {
-        return Some((*value as f32, None));
-    }
-    // FIXME: Support math functions, which do not parse to a literal number or angle.
-    match parse_svg_presentation_attribute_as_css_type(VALUE_TYPE_ANGLE, &input).as_deref() {
-        Some(StyleValueData::Angle { value, unit }) => Some((*value as f32, Some(*unit))),
-        _ => None,
-    }
-}
-
-fn length_list_attribute(element: Element<'_>, name: &str) -> Vec<FfiSvgLengthValue> {
+fn length_list_attribute(element: Element<'_>, name: usize) -> Vec<FfiSvgLengthValue> {
     attribute_in_no_namespace(element, name)
         .map_or_else(Vec::new, |value| parse_length_list(&code_units(value.units())))
 }
@@ -144,7 +128,13 @@ pub(crate) fn text_positions(element: Element<'_>) -> Box<[FfiSvgTextPosition]> 
     if !is_text_positioning_element(element.node().class_id()) {
         return Box::default();
     }
-    let [x, y, dx, dy] = ["x", "y", "dx", "dy"].map(|name| length_list_attribute(element, name));
+    let [x, y, dx, dy] = [
+        ak::fly_string_raw!("x"),
+        ak::fly_string_raw!("y"),
+        ak::fly_string_raw!("dx"),
+        ak::fly_string_raw!("dy"),
+    ]
+    .map(|name| length_list_attribute(element, name));
     let length = x.len().max(y.len()).max(dx.len()).max(dy.len());
     let value_at = |values: &[FfiSvgLengthValue], index: usize| values.get(index).copied().unwrap_or_default();
     (0..length)
@@ -160,19 +150,17 @@ pub(crate) fn text_positions(element: Element<'_>) -> Box<[FfiSvgTextPosition]> 
 /// The ‘textLength’ of a text content element `element`, where it gives a valid one.
 /// https://svgwg.org/svg2-draft/text.html#TextElementTextLengthAttribute
 fn text_length(element: Element<'_>) -> Option<FfiSvgLengthValue> {
-    let value = code_units(attribute_in_no_namespace(element, "textLength")?.units());
+    let value = code_units(attribute_in_no_namespace(element, ak::fly_string_raw!("textLength"))?.units());
     let in_quirks_mode = in_quirks_mode(element);
     // A negative value is an error (see Error processing).
-    length_value(parse_attribute_as_css_type(
-        in_quirks_mode,
-        VALUE_TYPE_LENGTH_PERCENTAGE,
-        &value,
-    ))
-    .filter(|length| length.kind != SVG_LENGTH_KIND_NUMBER && length.value >= 0.0)
-    .or_else(|| {
-        length_value(parse_attribute_as_css_type(in_quirks_mode, VALUE_TYPE_NUMBER, &value))
-            .filter(|number| number.kind == SVG_LENGTH_KIND_NUMBER && number.value >= 0.0)
-    })
+    parse_attribute_as_css_type(in_quirks_mode, VALUE_TYPE_LENGTH_PERCENTAGE, &value)
+        .and_then(|length| length_value(&length))
+        .filter(|length| length.kind != SVG_LENGTH_KIND_NUMBER && length.value >= 0.0)
+        .or_else(|| {
+            parse_attribute_as_css_type(in_quirks_mode, VALUE_TYPE_NUMBER, &value)
+                .and_then(|number| length_value(&number))
+                .filter(|number| number.kind == SVG_LENGTH_KIND_NUMBER && number.value >= 0.0)
+        })
 }
 
 /// The atom of the id that the href of `element` names, as the style mirror's id index answers for it, or zero where
@@ -186,8 +174,8 @@ fn reference_fragment_atom(main_thread: &mut MainThread<'_>, host: &DocumentHost
     unsafe { host_atoms::intern(host, id.raw_identity()) }.0
 }
 
-/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’ of a `<textPath>`, and the
-/// element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
+/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’, ‘path’ and ‘side’ of a
+/// `<textPath>`, and the element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
 pub(crate) fn write_text_facts(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
@@ -202,15 +190,20 @@ pub(crate) fn write_text_facts(
         return;
     };
     if is_text_positioning_element(class_id) || class_id == NodeClassId::SVGTextPathElement {
-        facts.text_length = text_length(view).unwrap_or_default();
+        if let Some(text_length) = text_length(view) {
+            facts.rarer_mut().text_length = text_length;
+        }
         // https://svgwg.org/svg2-draft/text.html#TextElementLengthAdjustAttribute
         // lengthAdjust = "spacing | spacingAndGlyphs"
-        facts.text_length_adjusts_glyphs = attribute_in_no_namespace(view, "lengthAdjust")
-            .is_some_and(|value| units_equal_ascii(value.units(), "spacingAndGlyphs"));
+        if attribute_in_no_namespace(view, ak::fly_string_raw!("lengthAdjust"))
+            .is_some_and(|value| units_equal_ascii(value.units(), "spacingAndGlyphs"))
+        {
+            facts.rarer_mut().text_length_adjusts_glyphs = true;
+        }
     }
     if class_id == NodeClassId::SVGTextPathElement {
         // https://svgwg.org/svg2-draft/text.html#TextPathElementStartOffsetAttribute
-        facts.text_path_start_offset = attribute_in_no_namespace(view, "startOffset")
+        facts.rarer_mut().text_path_start_offset = attribute_in_no_namespace(view, ak::fly_string_raw!("startOffset"))
             .and_then(|value| parse_svg_number_percentage(value.units()))
             .map_or_else(FfiSvgNumberPercentage::default, |(value, is_percentage)| {
                 FfiSvgNumberPercentage {
@@ -218,5 +211,40 @@ pub(crate) fn write_text_facts(
                     is_percentage,
                 }
             });
+        // https://svgwg.org/svg2-draft/text.html#TextPathElementPathAttribute
+        facts.rarer_mut().text_path_path = attribute_in_no_namespace(view, ak::fly_string_raw!("path"))
+            .and_then(|value| parse_utf16_path(&code_units(value.units()), true))
+            .filter(|path| !path.is_empty())
+            .map(|path| Arc::new(path.to_gfx_path()));
+        // https://svgwg.org/svg2-draft/text.html#TextPathElementSideAttribute
+        facts.rarer_mut().text_path_is_on_right_side = attribute_in_no_namespace(view, ak::fly_string_raw!("side"))
+            .is_some_and(|value| units_equal_ascii(value.units(), "right"));
+    }
+}
+
+/// The attribute change steps of an SVG text content element.
+pub(crate) fn attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    _old_value: Option<BorrowedString>,
+    value_changed: bool,
+) {
+    if !value_changed || name.namespace().is_some() {
+        return;
+    }
+    let affects_layout = match name.local_name().raw_identity() {
+        ak::fly_string_raw!("textLength") | ak::fly_string_raw!("lengthAdjust") => true,
+        ak::fly_string_raw!("x") | ak::fly_string_raw!("y") | ak::fly_string_raw!("dx") | ak::fly_string_raw!("dy") => {
+            element.class_id().is_a(NodeClassId::SVGTextPositioningElement)
+        }
+        ak::fly_string_raw!("href")
+        | ak::fly_string_raw!("path")
+        | ak::fly_string_raw!("side")
+        | ak::fly_string_raw!("startOffset") => element.class_id() == NodeClassId::SVGTextPathElement,
+        _ => false,
+    };
+    if affects_layout {
+        set_needs_layout_update(main_thread, element, LayoutUpdateReason::StyleChange);
     }
 }

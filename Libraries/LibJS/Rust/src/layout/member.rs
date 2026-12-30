@@ -8,15 +8,18 @@
 //! the 8-byte cell alignment, which fits in 32 bits because the region is 32 GiB. Locals, parameters and return values
 //! keep using the full-width `Gc`, which `get()` and `set()` convert from and to.
 //!
-//! The slot is an `UnsafeCell`, so that a collector can rewrite it behind a shared reference, and `set()` goes through
+//! The slot is a `Cell`, so that a collector can rewrite it behind a shared reference, and `set()` goes through
 //! libgc_api's write barrier. The encoding is libgc_api's, see its member module.
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, OnceCell};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use super::cell::Gc;
-use crate::layout_forward::gc_member::{COMPRESSED_POINTER_RANGE, COMPRESSED_POINTER_SHIFT, decompress, write_barrier};
+use super::value::Value;
+use crate::layout_forward::gc_member::{
+    COMPRESSED_POINTER_RANGE, COMPRESSED_POINTER_SHIFT, decompress, remember, store_member,
+};
 use crate::layout_forward::heap_region_base;
 
 /// The compressed form of a pointer into the heap region. The region's base is aligned to its size, so the low 32 bits
@@ -45,7 +48,7 @@ type CellMarker<T> = PhantomData<(fn() -> Gc<T>, *const ())>;
 /// `NullableMember` for one that can be.
 #[repr(transparent)]
 pub struct Member<T> {
-    compressed: UnsafeCell<u32>,
+    compressed: Cell<u32>,
     _cell: CellMarker<T>,
 }
 
@@ -53,7 +56,7 @@ impl<T> Member<T> {
     #[inline(always)]
     pub fn new(cell: Gc<T>) -> Self {
         Self {
-            compressed: UnsafeCell::new(compress_address(cell.as_ptr().addr())),
+            compressed: Cell::new(compress_address(cell.as_ptr().addr())),
             _cell: PhantomData,
         }
     }
@@ -69,16 +72,13 @@ impl<T> Member<T> {
     #[inline(always)]
     pub fn set(&self, cell: Gc<T>) {
         let compressed = compress_address(cell.as_ptr().addr());
-        write_barrier(self.compressed.get(), compressed);
-        // SAFETY: Cells are only used from one thread, and no reference into the slot outlives a call.
-        unsafe { *self.compressed.get() = compressed };
+        store_member(&self.compressed, compressed);
     }
 
     /// The compressed pointer, for comparing cells without decoding them.
     #[inline(always)]
     pub fn compressed(&self) -> u32 {
-        // SAFETY: Cells are only used from one thread, and no reference into the slot outlives a call.
-        unsafe { *self.compressed.get() }
+        self.compressed.get()
     }
 }
 
@@ -114,11 +114,11 @@ impl<T> core::fmt::Debug for Member<T> {
 /// A compressed pointer to a cell or null, as a field of a cell or of storage that a cell traces. Null is 0, which
 /// never names a cell because the bottom of the heap region is never mapped.
 ///
-/// This is its own type rather than an `Option<Member<T>>`, which would take 8 bytes: the `UnsafeCell` hides the niche
+/// This is its own type rather than an `Option<Member<T>>`, which would take 8 bytes: the `Cell` hides the niche
 /// that 0 would be.
 #[repr(transparent)]
 pub struct NullableMember<T> {
-    compressed: UnsafeCell<u32>,
+    compressed: Cell<u32>,
     _cell: CellMarker<T>,
 }
 
@@ -126,7 +126,7 @@ impl<T> NullableMember<T> {
     #[inline(always)]
     pub const fn null() -> Self {
         Self {
-            compressed: UnsafeCell::new(0),
+            compressed: Cell::new(0),
             _cell: PhantomData,
         }
     }
@@ -134,7 +134,7 @@ impl<T> NullableMember<T> {
     #[inline(always)]
     pub fn new(cell: Option<Gc<T>>) -> Self {
         Self {
-            compressed: UnsafeCell::new(Self::compress(cell)),
+            compressed: Cell::new(Self::compress(cell)),
             _cell: PhantomData,
         }
     }
@@ -173,9 +173,7 @@ impl<T> NullableMember<T> {
     #[inline(always)]
     pub fn set(&self, cell: Option<Gc<T>>) {
         let compressed = Self::compress(cell);
-        write_barrier(self.compressed.get(), compressed);
-        // SAFETY: Cells are only used from one thread, and no reference into the slot outlives a call.
-        unsafe { *self.compressed.get() = compressed };
+        store_member(&self.compressed, compressed);
     }
 
     #[inline(always)]
@@ -193,8 +191,7 @@ impl<T> NullableMember<T> {
     /// The compressed pointer, 0 for null, for comparing cells without decoding them.
     #[inline(always)]
     pub fn compressed(&self) -> u32 {
-        // SAFETY: Cells are only used from one thread, and no reference into the slot outlives a call.
-        unsafe { *self.compressed.get() }
+        self.compressed.get()
     }
 }
 
@@ -233,6 +230,133 @@ impl<T> core::fmt::Debug for NullableMember<T> {
             Some(cell) => write!(formatter, "NullableMember({:p})", cell.as_non_null()),
             None => write!(formatter, "NullableMember(null)"),
         }
+    }
+}
+
+/// A `Cell` for full-width references in a cell, such as a `Value` or an `Option<Gc<T>>`, which records each store with
+/// the write barrier, as members do.
+#[derive(Default)]
+#[repr(transparent)]
+pub struct RecordedCell<T>(Cell<T>);
+
+impl<T: Copy> RecordedCell<T> {
+    #[inline(always)]
+    pub const fn new(value: T) -> Self {
+        Self(Cell::new(value))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> T {
+        self.0.get()
+    }
+
+    #[inline(always)]
+    pub fn set(&self, value: T) {
+        // SAFETY: A slot in the heap is in a live cell of the heap of this thread, as the cell is borrowed.
+        unsafe { remember(&raw const self.0) };
+        self.0.set(value);
+    }
+
+    #[inline(always)]
+    pub fn replace(&self, value: T) -> T {
+        let previous = self.get();
+        self.set(value);
+        previous
+    }
+
+    #[inline(always)]
+    pub fn take(&self) -> T
+    where
+        T: Default,
+    {
+        self.replace(T::default())
+    }
+
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const T {
+        self.0.as_ptr()
+    }
+}
+
+/// A `OnceCell` for references in a cell, which records its one store with the write barrier, as members do.
+#[repr(transparent)]
+pub struct RecordedOnceCell<T>(OnceCell<T>);
+
+impl<T> RecordedOnceCell<T> {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self(OnceCell::new())
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<&T> {
+        self.0.get()
+    }
+
+    /// Stores the value, or returns it if the cell has one already.
+    pub fn set(&self, value: T) -> Result<(), T> {
+        // SAFETY: A slot in the heap is in a live cell of the heap of this thread, as the cell is borrowed.
+        unsafe { remember(&raw const self.0) };
+        self.0.set(value)
+    }
+
+    /// The value, which `make` makes if the cell has none. It may allocate, but must not set the cell.
+    pub fn get_or_init(&self, make: impl FnOnce() -> T) -> &T {
+        if self.0.get().is_none() {
+            // NB: The record comes after make(), as a collection that it starts would clean the card again.
+            let value = make();
+            assert!(
+                self.set(value).is_ok(),
+                "a cell that is set once is not set while its value is made"
+            );
+        }
+        self.0.get().expect("the cell was set")
+    }
+}
+
+impl<T> Default for RecordedOnceCell<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The storage of values that a cell keeps in a ValueStorage cell: a pointer to its first value, or null while it has
+/// none. The interpreter and JIT code read it as a pointer. Every change records the write barrier, as members do, and
+/// tracing the slot visits the storage and all the values in it (see `runtime::value_storage`).
+#[repr(transparent)]
+pub struct ValueStorageSlot(Cell<*mut Value>);
+
+impl ValueStorageSlot {
+    #[inline(always)]
+    pub const fn null() -> Self {
+        Self(Cell::new(core::ptr::null_mut()))
+    }
+
+    /// The first value of the storage, or null.
+    #[inline(always)]
+    pub fn get(&self) -> *mut Value {
+        self.0.get()
+    }
+
+    /// The pointer where it is, for tracing it.
+    ///
+    /// # Safety
+    ///
+    /// Only the collector may change it through the cell, which records nothing.
+    #[inline(always)]
+    pub unsafe fn as_cell(&self) -> &Cell<*mut Value> {
+        &self.0
+    }
+
+    /// # Safety
+    ///
+    /// `values` must be null or live storage that `value_storage::allocate()` returned, all of whose values are
+    /// initialized.
+    #[inline(always)]
+    pub unsafe fn set(&self, values: *mut Value) {
+        // SAFETY: A slot in the heap is in a live cell of the heap of this thread, as the cell is borrowed.
+        unsafe { remember(&raw const self.0) };
+        self.0.set(values);
     }
 }
 

@@ -17,8 +17,12 @@
 use core::ptr::NonNull;
 
 use super::attr::for_each_attribute_node;
+use super::document_shadow_roots;
+use super::document_shadow_roots::ShadowRootList;
 use super::element::is_custom;
+use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
+use super::element_steps::run_adopting_steps;
 use super::hooks;
 use super::mutation_observers::note_observed_types_of_registered_observers;
 use super::node::NodeCell;
@@ -26,10 +30,15 @@ use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_core::DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER;
 use super::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
 use super::node_core::NodeType;
+use super::node_object_hooks;
 use super::node_ref::NodeRef;
+use super::range::move_live_ranges;
 use super::remove::remove;
 use super::rooted_nodes::with_rooted_nodes;
+use super::shadow_root;
 use super::slots::SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL;
+use super::slots::forget_assigned_slot_change;
+use super::top_layer;
 use super::traversal::move_node_iterators;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree_version::tree_joined_another_document;
@@ -43,8 +52,6 @@ use crate::html::custom_element_registry::set_custom_element_registry;
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// Empties the adopted style sheets of the shadow root, which detaches them.
-    fn web_dom_shadow_root_clear_adopted_style_sheets(shadow_root: NonNull<NodeCell>);
     /// Whether the documents have the same relevant settings object.
     fn web_dom_documents_have_same_relevant_settings_object(a: NonNull<NodeCell>, b: NonNull<NodeCell>) -> bool;
     /// Moves what the old document and the element keep for each other in C++ to the new node document of the element.
@@ -53,13 +60,10 @@ unsafe extern "C" {
         old_document: NonNull<NodeCell>,
         document: NonNull<NodeCell>,
     );
-    /// Runs the adopting steps of the class of the node with the old document.
-    fn web_dom_node_adopted_from(node: NonNull<NodeCell>, old_document: NonNull<NodeCell>);
-    /// Registers the live ranges of the old document whose start node is in the document with the document.
-    fn web_dom_document_take_over_live_ranges(document: NonNull<NodeCell>, old_document: NonNull<NodeCell>);
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-adopt
+#[inline]
 pub(crate) fn adopt(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeRef) {
     // To adopt a node node into a document document:
 
@@ -104,19 +108,24 @@ fn adopt_from_other_document(
         // A sheet adopted into a shadow root travels with it, and its identity in the style engine
         // belongs to the document it is leaving. Give it up here, while that document is still the
         // one the sheet answers to, and take a new one below.
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
-            if !inclusive_descendant.is_shadow_root() {
-                return;
-            }
-            // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
-            if !keeps_adopted_style_sheets {
-                // SAFETY: The shadow root is live.
-                unsafe { web_dom_shadow_root_clear_adopted_style_sheets(NonNull::from(inclusive_descendant.cell())) };
-                return;
-            }
-            shadow_roots_with_adopted_sheets.push(inclusive_descendant);
-            crate::css::style::scope_sheets::shadow_root_adopted_sheets_moved(inclusive_descendant, false);
-        });
+        // OPTIMIZATION: Few documents have a shadow root, and the old one lists all of its own, also those in subtrees that
+        //               are not connected.
+        if document_shadow_roots::first(old_document, ShadowRootList::All).is_some() {
+            for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+                let Some(shadow_root) = inclusive_descendant.shadow_root_core() else {
+                    return;
+                };
+                // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
+                if !keeps_adopted_style_sheets {
+                    if shadow_root.adopted_style_sheets().get().is_some() {
+                        (node_object_hooks::hooks().clear_adopted_style_sheets)(inclusive_descendant.cell());
+                    }
+                    return;
+                }
+                shadow_roots_with_adopted_sheets.push(inclusive_descendant);
+                crate::css::style::scope_sheets::shadow_root_adopted_sheets_moved(inclusive_descendant, false);
+            });
+        }
 
         // NB: The nodes of the subtree all have the same node document, so this is the same for each of them.
         // SAFETY: The documents are live.
@@ -127,10 +136,22 @@ fn adopt_from_other_document(
             )
         };
 
+        // OPTIMIZATION: While changing the owner document, note whether either
+        //               of the next two walks has work. Adopting steps can
+        //               change the tree, so keep following live links there.
+        let mut has_custom_elements = false;
+        let mut has_adopting_steps = false;
         // 1. For each inclusiveDescendant in node’s shadow-including inclusive descendants:
         for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+            has_custom_elements |= is_custom(inclusive_descendant);
+            has_adopting_steps |= inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_ADOPTING_STEPS != 0;
+            // NB: The removing steps leave an element in the top layer whose removal from it is pending. The top layer of
+            //     the new document does not contain it.
+            if inclusive_descendant.is_element() && top_layer::is_contained_in_top_layer(inclusive_descendant) {
+                top_layer::remove_an_element_from_the_top_layer_immediately(main_thread, inclusive_descendant);
+            }
             // 1. Set inclusiveDescendant’s node document to document.
-            set_document(main_thread, inclusive_descendant, document, preserves_wrappers);
+            set_document(inclusive_descendant, document, preserves_wrappers);
 
             // NB: The document notes the record types the registered observers of the node ask for, see
             //     mutation_observers.rs.
@@ -156,11 +177,11 @@ fn adopt_from_other_document(
                 }
             }
             // 3. Otherwise, if inclusiveDescendant is an element:
-            else if inclusive_descendant.is_element() {
+            else if let Some(element) = inclusive_descendant.element_core() {
                 // 1. Set the node document of each attribute in inclusiveDescendant’s attribute list to document.
                 // NB: An attribute node that has not been created yet takes its document when it is.
                 for_each_attribute_node(inclusive_descendant, |attribute| {
-                    set_document(main_thread, attribute, document, preserves_wrappers);
+                    set_document(attribute, document, preserves_wrappers);
                 });
 
                 // 2. If any of the following are true:
@@ -168,6 +189,25 @@ fn adopt_from_other_document(
                 //      registry null is false; or
                 //    - inclusiveDescendant’s custom element registry is a global custom element registry,
                 //    then:
+                // OPTIMIZATION: After the document change, the global registry flag
+                //               already denotes the new document's registry. A child
+                //               with no custom element fields also takes that registry
+                //               from a flagged parent, or from the document at the root.
+                if document.document_core().custom_element_registry_is_global() {
+                    if element.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0 {
+                        return;
+                    }
+                    if inclusive_descendant.rare_data().is_null()
+                        && inclusive_descendant.parent().is_none_or(|parent| {
+                            parent.element_core().is_some_and(|parent| {
+                                parent.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0
+                            })
+                        })
+                    {
+                        element.set_flag(ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY, true);
+                        return;
+                    }
+                }
                 let current_registry = look_up_a_custom_element_registry(inclusive_descendant);
                 if (current_registry.is_none() && !keep_custom_element_registry_null(inclusive_descendant))
                     || is_a_global_custom_element_registry(current_registry)
@@ -203,32 +243,30 @@ fn adopt_from_other_document(
         //    shadow-including tree order:
         //    enqueue a custom element callback reaction with inclusiveDescendant, callback name "adoptedCallback", and
         //    « oldDocument, document ».
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
-            if inclusive_descendant.is_element() && is_custom(inclusive_descendant) {
-                enqueue_an_adopted_callback_reaction(main_thread, inclusive_descendant, old_document, document);
-            }
-        });
+        if has_custom_elements {
+            for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+                if is_custom(inclusive_descendant) {
+                    enqueue_an_adopted_callback_reaction(main_thread, inclusive_descendant, old_document, document);
+                }
+            });
+        }
 
         // 3. For each inclusiveDescendant in node’s shadow-including inclusive descendants, in shadow-including tree
         //     order:
         //    run the adopting steps with inclusiveDescendant and oldDocument.
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
-            // OPTIMIZATION: Most classes have no adopting steps.
-            if inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_ADOPTING_STEPS == 0 {
-                return;
-            }
-            // SAFETY: The nodes are live.
-            unsafe {
-                web_dom_node_adopted_from(
-                    NonNull::from(inclusive_descendant.cell()),
-                    NonNull::from(old_document.cell()),
-                );
-            }
-        });
+        if has_adopting_steps {
+            for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
+                // OPTIMIZATION: Most classes have no adopting steps.
+                if inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_ADOPTING_STEPS == 0 {
+                    return;
+                }
+                run_adopting_steps(main_thread, inclusive_descendant, old_document);
+            });
+        }
 
         // The engine the adopted sheets were attached to belongs to the document they left;
         // attaching them again is what tells this one that they decide here. Do this after the
-        // adopting steps have minted the shadow root's identities for its new document.
+        // shadow root has given up the identities it had in its old document.
         for index in 0..shadow_roots_with_adopted_sheets.len() {
             let shadow_root = shadow_roots_with_adopted_sheets.get(index);
             crate::css::style::scope_sheets::shadow_root_adopted_sheets_moved(shadow_root, true);
@@ -238,12 +276,7 @@ fn adopt_from_other_document(
     // AD-HOC: Live ranges are registered with the document their boundary points belong to. The removal in step 2
     //         only clamps ranges anchored in node's own tree, so ranges anchored in a parentless node's tree cross
     //         into this document with their boundaries intact and must be re-registered here.
-    if !old_document.document_core().live_ranges().is_empty() {
-        // SAFETY: The documents are live.
-        unsafe {
-            web_dom_document_take_over_live_ranges(NonNull::from(document.cell()), NonNull::from(old_document.cell()));
-        }
-    }
+    move_live_ranges(main_thread, old_document, document);
 
     // Spelling markers belong to the document whose spellchecker flagged the text, so they stay behind when the
     // text moves to another document.
@@ -277,7 +310,7 @@ fn is_template_contents_document_of(
 
 /// Sets the node document of `node`, which is not a document, to `document`. The wrapper of the node is preserved
 /// before that where `preserves_wrapper` says so.
-fn set_document(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeRef, preserves_wrapper: bool) {
+fn set_document(node: NodeRef, document: NodeRef, preserves_wrapper: bool) {
     let old_document = node.document();
     if old_document == document {
         return;
@@ -286,12 +319,14 @@ fn set_document(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeR
     // https://dom.spec.whatwg.org/#create-a-node
     // NB: A node keeps the realm it was created in when it moves to a document of another realm.
     if preserves_wrapper {
-        hooks::preserve_main_world_wrapper(main_thread, node);
+        (node_object_hooks::hooks().preserve_main_world_wrapper)(node.cell());
     }
 
     node.core().set_document(document.pointer());
 
     if node.is_element() {
+        // NB: The note is settled against the style engine of the document the element is in, and it has left that one.
+        forget_assigned_slot_change(old_document, node);
         // SAFETY: The nodes are live.
         unsafe {
             web_dom_element_did_change_document(
@@ -304,5 +339,7 @@ fn set_document(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeR
         // NB: The set of elements with rendered text is the old document's, and the element is not in the new
         //     document's.
         node.core().cpp_flags().remove_from_set_of_elements_with_rendered_text();
+    } else if node.is_shadow_root() {
+        shadow_root::did_change_document(node, old_document);
     }
 }

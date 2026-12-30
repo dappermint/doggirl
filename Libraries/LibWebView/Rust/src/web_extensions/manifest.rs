@@ -79,20 +79,36 @@ pub enum Background {
     },
 }
 
-/// The toolbar button of an extension: browser_action in Manifest V2, and action in Manifest V3. A page_action of
-/// Manifest V2 without a browser_action is the toolbar button too, which shows for the tabs that the extension shows it
-/// for.
+/// The toolbar button is browser_action in Manifest V2 and action in Manifest V3. In either version, page_action
+/// takes its place if the extension has only a page action.
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/browser_action
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/action
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/page_action
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserAction {
     pub is_page_action: bool,
+    pub theme_icons: Vec<ThemeIcon>,
+    pub default_disabled: bool,
     pub default_icon: Option<Icon>,
     pub default_title: Option<String>,
     pub default_popup: Option<String>,
     pub default_area: Option<String>,
     pub browser_style: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeIcon {
+    pub size: u32,
+    pub light: String,
+    pub dark: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SidebarAction {
+    pub default_panel: String,
+    pub default_title: Option<String>,
+    pub default_icon: Option<Icon>,
+    pub open_at_install: bool,
 }
 
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/commands
@@ -139,6 +155,7 @@ pub struct ContentScriptEntry {
     pub world: ContentScriptWorld,
     pub all_frames: bool,
     pub match_about_blank: bool,
+    pub match_origin_as_fallback: bool,
 }
 
 /// The options page: options_ui, or options_page, which always opens in a tab.
@@ -473,6 +490,7 @@ pub struct Manifest {
     pub commands: Vec<Command>,
     pub content_scripts: Vec<ContentScriptEntry>,
     pub options_ui: Option<OptionsUi>,
+    pub new_tab_page: Option<String>,
     pub permissions: Permissions,
     /// The host permissions that only content scripts give, which keep_approved_hosts() may take away again.
     content_script_hosts: Vec<String>,
@@ -485,9 +503,12 @@ pub struct Manifest {
     pub content_security_policy_error: Option<String>,
     // What `content_security_policy()` gives.
     extension_pages_content_security_policy: String,
-    pub sidebar_action: Option<Value>,
+    pub sidebar_action: Option<SidebarAction>,
+    pub side_panel: Option<String>,
     /// The legacy user scripts of Manifest V2.
     pub user_scripts: Option<UserScripts>,
+    /// Whether the manifest's incognito key keeps the user from letting the extension run in private windows.
+    pub incognito_not_allowed: bool,
     /// The keys of the manifest that are not modeled above, as the manifest has them.
     pub other_keys: Map<String, Value>,
     /// What the manifest has that is not used, such as a host permission that is not a valid match pattern.
@@ -511,6 +532,7 @@ const MODELED_KEYS: &[&str] = &[
     "content_scripts",
     "options_ui",
     "options_page",
+    "chrome_url_overrides",
     "permissions",
     "optional_permissions",
     "host_permissions",
@@ -520,7 +542,9 @@ const MODELED_KEYS: &[&str] = &[
     "applications",
     "content_security_policy",
     "sidebar_action",
+    "side_panel",
     "user_scripts",
+    "incognito",
 ];
 
 /// Parses the text of a manifest.json into its JSON object, which is to be localized before it is read.
@@ -643,6 +667,32 @@ struct Reader<'a> {
     path: String,
 }
 
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/incognito
+fn read_incognito(reader: &Reader, warnings: &mut Vec<String>) -> bool {
+    match reader.value("incognito").map(|value| value.as_str()) {
+        None | Some(Some("spanning")) => false,
+        Some(Some("not_allowed")) => true,
+        // NB: As other browsers do, "split" is not supported and is read as "not_allowed", which mixes no state of
+        //     private windows with that of the others.
+        Some(Some("split")) => {
+            warnings.push(
+                "incognito: \"split\" is not supported, so the extension does not run in private windows".to_owned(),
+            );
+            true
+        }
+        // NB: An extension with any other value loaded before the key was read, so it still does, kept out of private
+        //     windows.
+        Some(_) => {
+            warnings.push(
+                "incognito: Expected \"spanning\", \"split\" or \"not_allowed\", so the extension does not run in \
+                 private windows"
+                    .to_owned(),
+            );
+            true
+        }
+    }
+}
+
 impl<'a> Reader<'a> {
     fn new(object: &'a Map<String, Value>, path: &str) -> Self {
         Self {
@@ -755,7 +805,7 @@ impl Manifest {
         // INTEROP: A key of the other manifest version is not used, with a warning, rather than make the manifest
         //          invalid.
         let keys_of_other_version: &[&str] = if manifest_version >= 3 {
-            &["browser_action", "page_action", "applications", "user_scripts"]
+            &["browser_action", "applications", "user_scripts"]
         } else {
             &["action", "host_permissions", "optional_host_permissions"]
         };
@@ -768,6 +818,10 @@ impl Manifest {
         let mut permissions = read_permissions(&reader, "permissions")?;
         let mut optional_permissions = read_permissions(&reader, "optional_permissions")?;
         if manifest_version >= 3 {
+            if permissions.has("userScripts") {
+                permissions.api.retain(|name| name != "userScripts");
+                warnings.push("permissions: userScripts belongs in optional_permissions".to_owned());
+            }
             // NB: In Manifest V3, hosts go in host_permissions. A host in permissions is not a permission.
             for host in permissions.hosts.drain(..) {
                 warnings.push(format!(
@@ -799,6 +853,7 @@ impl Manifest {
             commands: read_commands(&reader)?,
             content_scripts: read_content_scripts(&reader, &mut warnings)?,
             options_ui: read_options_ui(&reader)?,
+            new_tab_page: read_new_tab_page(&reader)?,
             permissions,
             content_script_hosts: Vec::new(),
             optional_permissions,
@@ -807,12 +862,17 @@ impl Manifest {
             content_security_policy: None,
             content_security_policy_error: None,
             extension_pages_content_security_policy: String::new(),
-            sidebar_action: None,
+            sidebar_action: read_sidebar_action(&reader)?,
+            side_panel: reader
+                .object("side_panel")?
+                .map(|panel| panel_path(&panel, "default_path"))
+                .transpose()?,
             user_scripts: if manifest_version >= 3 {
                 None
             } else {
                 read_user_scripts(&reader)?
             },
+            incognito_not_allowed: read_incognito(&reader, &mut warnings),
             other_keys: Map::new(),
             warnings,
         };
@@ -864,13 +924,6 @@ impl Manifest {
         manifest.drop_invalid_host_permissions();
         manifest.check_match_patterns()?;
         manifest.grant_hosts_of_content_scripts();
-
-        if let Some(sidebar_action) = reader.value("sidebar_action") {
-            if !sidebar_action.is_object() {
-                return Err(ManifestError::new("sidebar_action", "Expected an object"));
-            }
-            manifest.sidebar_action = Some(sidebar_action.clone());
-        }
 
         for (key, value) in object {
             if !MODELED_KEYS.contains(&key.as_str()) {
@@ -1065,6 +1118,38 @@ fn read_icon(reader: &Reader<'_>, key: &str) -> Result<Option<Icon>> {
     }
 }
 
+fn read_theme_icons(action: &Reader<'_>) -> Result<Vec<ThemeIcon>> {
+    let Some(value) = action.value("theme_icons") else {
+        return Ok(Vec::new());
+    };
+    let key = action.key_path("theme_icons");
+    let icons = value
+        .as_array()
+        .filter(|icons| !icons.is_empty())
+        .ok_or_else(|| ManifestError::new(&key, "Expected a nonempty array"))?;
+    icons
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let path = format!("{key}[{index}]");
+            let object = value
+                .as_object()
+                .ok_or_else(|| ManifestError::new(&path, "Expected an object"))?;
+            let icon = Reader::new(object, &path);
+            let size = icon
+                .value("size")
+                .and_then(Value::as_u64)
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or_else(|| ManifestError::new(icon.key_path("size"), "Expected an icon size in pixels"))?;
+            Ok(ThemeIcon {
+                size,
+                light: icon.required_string("light")?,
+                dark: icon.required_string("dark")?,
+            })
+        })
+        .collect()
+}
+
 fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Option<BrowserAction>> {
     let key = if manifest_version >= 3 {
         "action"
@@ -1073,20 +1158,59 @@ fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Opt
     };
     let mut is_page_action = false;
     let mut action = reader.object(key)?;
-    if action.is_none() && manifest_version < 3 {
+    if action.is_none() {
         action = reader.object("page_action")?;
         is_page_action = action.is_some();
     }
     let Some(action) = action else {
         return Ok(None);
     };
+    let default_disabled = if manifest_version >= 3 && !is_page_action {
+        match action.string("default_state")?.as_deref() {
+            None | Some("enabled") => false,
+            Some("disabled") => true,
+            Some(_) => {
+                return Err(ManifestError::new(
+                    action.key_path("default_state"),
+                    "Expected \"enabled\" or \"disabled\"",
+                ));
+            }
+        }
+    } else {
+        false
+    };
     Ok(Some(BrowserAction {
         is_page_action,
+        theme_icons: if is_page_action {
+            Vec::new()
+        } else {
+            read_theme_icons(&action)?
+        },
+        default_disabled,
         default_icon: read_icon(&action, "default_icon")?,
         default_title: action.string("default_title")?,
         default_popup: action.string("default_popup")?,
         default_area: action.string("default_area")?,
         browser_style: action.boolean("browser_style")?,
+    }))
+}
+
+fn panel_path(reader: &Reader<'_>, key: &str) -> Result<String> {
+    let path = reader.required_string(key)?;
+    super::popup::popup_url_path_of(&path)
+        .map_err(|_| ManifestError::new(reader.key_path(key), "Expected a path inside the extension"))?;
+    Ok(path)
+}
+
+fn read_sidebar_action(reader: &Reader<'_>) -> Result<Option<SidebarAction>> {
+    let Some(action) = reader.object("sidebar_action")? else {
+        return Ok(None);
+    };
+    Ok(Some(SidebarAction {
+        default_panel: panel_path(&action, "default_panel")?,
+        default_title: action.string("default_title")?,
+        default_icon: read_icon(&action, "default_icon")?,
+        open_at_install: action.boolean("open_at_install")?.unwrap_or(true),
     }))
 }
 
@@ -1150,6 +1274,8 @@ fn read_content_scripts(reader: &Reader<'_>, warnings: &mut Vec<String>) -> Resu
                     ));
                 }
             };
+            let match_origin_as_fallback = entry.boolean("match_origin_as_fallback")?;
+            let match_about_blank = entry.boolean("match_about_blank")?.unwrap_or(false);
             let content_script = ContentScriptEntry {
                 matches,
                 exclude_matches: entry.string_list("exclude_matches")?.unwrap_or_default(),
@@ -1160,7 +1286,8 @@ fn read_content_scripts(reader: &Reader<'_>, warnings: &mut Vec<String>) -> Resu
                 run_at,
                 world,
                 all_frames: entry.boolean("all_frames")?.unwrap_or(false),
-                match_about_blank: entry.boolean("match_about_blank")?.unwrap_or(false),
+                match_about_blank: match_about_blank && match_origin_as_fallback.is_none(),
+                match_origin_as_fallback: match_origin_as_fallback.unwrap_or(false),
             };
             if content_script.js.is_empty() && content_script.css.is_empty() {
                 warnings.push(format!("{path}: Has no \"js\" or \"css\" files, so it is not used"));
@@ -1190,6 +1317,23 @@ fn read_user_scripts(reader: &Reader<'_>) -> Result<Option<UserScripts>> {
     Ok(Some(UserScripts {
         api_script: user_scripts.string("api_script")?,
     }))
+}
+
+fn read_new_tab_page(reader: &Reader<'_>) -> Result<Option<String>> {
+    let Some(overrides) = reader.object("chrome_url_overrides")? else {
+        return Ok(None);
+    };
+    let Some(page) = overrides.string("newtab")? else {
+        return Ok(None);
+    };
+    // A value that names no file of the extension leaves the new tab page as it is, and the extension still loads.
+    let Ok(path) = super::popup::popup_url_path_of(&page) else {
+        return Ok(None);
+    };
+    if super::resource_path::decode_url_path(path.split(['?', '#']).next().unwrap_or_default()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(path))
 }
 
 fn read_options_ui(reader: &Reader<'_>) -> Result<Option<OptionsUi>> {
@@ -1492,6 +1636,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(declared_id(&object).unwrap().as_deref(), Some("a@example.com"));
+    }
+
+    #[test]
+    fn incognito_says_whether_the_extension_may_run_in_private_windows() {
+        let with =
+            |value: &str| format!(r#"{{ "manifest_version": 2, "name": "T", "version": "1", "incognito": {value} }}"#);
+        let manifest = parse(r#"{ "manifest_version": 2, "name": "T", "version": "1" }"#).unwrap();
+        assert!(!manifest.incognito_not_allowed);
+        assert!(!parse(&with(r#""spanning""#)).unwrap().incognito_not_allowed);
+        assert!(parse(&with(r#""not_allowed""#)).unwrap().incognito_not_allowed);
+        let split = parse(&with(r#""split""#)).unwrap();
+        assert!(split.incognito_not_allowed);
+        assert_eq!(split.warnings.len(), 1);
+        for other in [r#""sometimes""#, "true"] {
+            let manifest = parse(&with(other)).unwrap();
+            assert!(manifest.incognito_not_allowed);
+            assert_eq!(manifest.warnings.len(), 1);
+        }
     }
 
     #[test]
@@ -1830,11 +1992,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_newtab_overrides_a_browser_page() {
+        let manifest = manifest_v3(r#""chrome_url_overrides": {"bookmarks": "b.html", "history": "h.html"}"#).unwrap();
+        assert_eq!(manifest.new_tab_page, None);
+        let manifest = parse(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1",
+                 "chrome_url_overrides": { "newtab": "./pages/a.txt?q=a#top", "history": "h.html" } }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.new_tab_page.as_deref(), Some("/pages/a.txt?q=a#top"));
+    }
+
+    #[test]
+    fn a_new_tab_override_that_names_no_package_path_is_ignored() {
+        for value in [
+            r#""""#,
+            r#""https://example.org/tab.html""#,
+            r#""//example.org/tab.html""#,
+            r#""../tab.html""#,
+            r#""a/%2e%2E/tab.html""#,
+            r#""a%2fb.html""#,
+            r#""about:newtab""#,
+        ] {
+            let keys = format!(r#""chrome_url_overrides": {{"newtab": {value}}}"#);
+            assert_eq!(manifest_v3(&keys).unwrap().new_tab_page, None, "{value}");
+        }
+        assert_eq!(
+            manifest_v3(r#""chrome_url_overrides": {"newtab": 42}"#)
+                .unwrap_err()
+                .key,
+            "chrome_url_overrides.newtab"
+        );
+        assert_eq!(
+            manifest_v3(r#""chrome_url_overrides": []"#).unwrap_err().key,
+            "chrome_url_overrides"
+        );
+    }
+
     fn manifest_v3(keys: &str) -> Result<Manifest> {
         let separator = if keys.is_empty() { "" } else { "," };
         parse(&format!(
             r#"{{ "manifest_version": 3, "name": "T", "version": "1"{separator} {keys} }}"#
         ))
+    }
+
+    #[test]
+    fn manifest_origin_fallback_takes_precedence_over_blank_matching() {
+        let manifest = manifest_v3(
+            r#""content_scripts": [
+                { "matches": ["https://a.example/*"], "js": ["a.js"], "match_origin_as_fallback": true },
+                { "matches": ["https://a.example/*"], "js": ["b.js"], "match_origin_as_fallback": false,
+                  "match_about_blank": true }
+            ]"#,
+        )
+        .unwrap();
+        let entries = &manifest.content_scripts;
+        assert!(entries[0].match_origin_as_fallback);
+        assert!(!entries[0].match_about_blank);
+        assert!(!entries[1].match_origin_as_fallback);
+        assert!(!entries[1].match_about_blank);
+    }
+
+    #[test]
+    fn user_scripts_is_optional_only_in_manifest_v3() {
+        let manifest =
+            manifest_v3(r#""permissions": ["storage", "userScripts"], "optional_permissions": ["userScripts"]"#)
+                .unwrap();
+        assert_eq!(manifest.permissions.api, ["storage"]);
+        assert_eq!(manifest.optional_permissions.api, ["userScripts"]);
+        assert!(manifest.warnings.iter().any(|warning| warning.contains("userScripts")));
     }
 
     #[test]
@@ -1903,6 +2130,102 @@ mod tests {
     }
 
     #[test]
+    fn side_panel_requires_a_local_default_path() {
+        for panel in [r#"{}"#, r#"{ "default_path": "//example.org/panel" }"#] {
+            let error = manifest_v3(&format!(r#""side_panel": {panel}"#)).unwrap_err();
+            assert_eq!(error.key, "side_panel.default_path");
+        }
+    }
+
+    #[test]
+    fn sidebar_action_defaults() {
+        let sidebar = manifest_v3(r#""sidebar_action": { "default_panel": "panel.html" }"#)
+            .unwrap()
+            .sidebar_action
+            .unwrap();
+        assert_eq!(sidebar.default_panel, "panel.html");
+        assert!(sidebar.open_at_install);
+        assert_eq!(sidebar.default_title, None);
+        assert_eq!(sidebar.default_icon, None);
+
+        let sidebar = parse(
+            r#"{
+            "manifest_version": 2, "name": "T", "version": "1",
+            "sidebar_action": {
+                "default_panel": "/panel.html?view=reading",
+                "default_title": "Reading list",
+                "default_icon": { "32": "icon.png" },
+                "open_at_install": false
+            }
+        }"#,
+        )
+        .unwrap()
+        .sidebar_action
+        .unwrap();
+        assert_eq!(
+            sidebar.default_icon,
+            Some(Icon::Sizes(vec![(32, "icon.png".to_owned())]))
+        );
+        assert_eq!(sidebar.default_title.as_deref(), Some("Reading list"));
+        assert!(!sidebar.open_at_install);
+    }
+
+    #[test]
+    fn sidebar_action_requires_a_panel_of_the_extension() {
+        for (action, key) in [
+            (r#"{}"#, "default_panel"),
+            (r#"{ "default_panel": "https://example.org/" }"#, "default_panel"),
+            (r#"{ "default_panel": "a", "default_title": false }"#, "default_title"),
+            (r#"{ "default_panel": "a", "default_icon": [] }"#, "default_icon"),
+            (r#"{ "default_panel": "a", "open_at_install": 1 }"#, "open_at_install"),
+        ] {
+            let error = manifest_v3(&format!(r#""sidebar_action": {action}"#)).unwrap_err();
+            assert_eq!(error.key, format!("sidebar_action.{key}"));
+        }
+    }
+
+    #[test]
+    fn manifest_v3_action_default_state() {
+        for (action, disabled) in [
+            (r#"{}"#, false),
+            (r#"{ "default_state": "enabled" }"#, false),
+            (r#"{ "default_state": "disabled" }"#, true),
+        ] {
+            let manifest = manifest_v3(&format!(r#""action": {action}"#)).unwrap();
+            assert_eq!(manifest.browser_action.unwrap().default_disabled, disabled);
+        }
+        let error = manifest_v3(r#""action": { "default_state": "hidden" }"#).unwrap_err();
+        assert_eq!(error.key, "action.default_state");
+    }
+
+    #[test]
+    fn theme_icons_override_manifest_icons_for_action() {
+        let manifest = manifest_v3(
+            r#""icons": {"32":"fallback.png"}, "action": {"theme_icons": [
+                {"size":32, "light":"light.svg", "dark":"dark.svg"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::toolbar::action_icon_path(&manifest, 32, false),
+            Some("dark.svg")
+        );
+    }
+
+    #[test]
+    fn theme_icons_require_a_size_and_both_paths() {
+        for (icons, key) in [
+            ("[]", ""),
+            (r#"[{"size":32, "dark":"a"}]"#, "[0].light"),
+            (r#"[{"size":32, "light":"a", "dark":false}]"#, "[0].dark"),
+            (r#"[{"size":"32", "light":"a", "dark":"b"}]"#, "[0].size"),
+        ] {
+            let error = manifest_v3(&format!(r#""action": {{"theme_icons": {icons}}}"#)).unwrap_err();
+            assert_eq!(error.key, format!("action.theme_icons{key}"));
+        }
+    }
+
+    #[test]
     fn the_toolbar_button_is_the_action_of_the_manifest_version() {
         let manifest = manifest_v3(
             r#""action": { "default_popup": "popup.html", "default_title": "Title", "default_icon": "icon.png" },
@@ -1940,8 +2263,14 @@ mod tests {
         assert!(!action.is_page_action);
         assert_eq!(action.default_popup.as_deref(), Some("browser.html"));
         let manifest = manifest_v3(r#""page_action": {}"#).unwrap();
-        assert_eq!(manifest.browser_action, None);
-        assert_eq!(manifest.warnings, ["page_action: Is not used in Manifest V3"]);
+        assert!(manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.warnings.is_empty());
+        let manifest = manifest_v3(r#""page_action": {}, "action": {}"#).unwrap();
+        assert!(!manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.warnings.is_empty());
+        let manifest = manifest_v3(r#""page_action": {}, "browser_action": {}"#).unwrap();
+        assert!(manifest.browser_action.unwrap().is_page_action);
+        assert_eq!(manifest.warnings, ["browser_action: Is not used in Manifest V3"]);
     }
 
     #[test]

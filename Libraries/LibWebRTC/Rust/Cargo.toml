@@ -12,7 +12,7 @@ path = "src/bin/webrtc-test.rs"
 required-features = ["test-tools"]
 
 [dependencies]
-webrtc = "0.17.3"
+webrtc = "0.17.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 anyhow = "1"
 async-trait = "0.1"
@@ -21,18 +21,16 @@ log = "0.4"
 cpal = { version = "0.15", optional = true }
 audiopus = { version = "0.2", optional = true }
 bytes = "1"
-base64 = "0.22"
+ak = { path = "../../../AK/Rust", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libipc_rust = { path = "../../LibIPC/Rust" }
+libwebrtcclient_rust = { path = "../../LibWebRTCClient/Rust" }
 
 [features]
 default = []
-# Local playback and a sine source for webrtc-test, which the WebRTCClient helper must not link.
-test-tools = ["dep:cpal", "dep:audiopus"]
-
-[build-dependencies]
-ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
+# Local playback, a sine source and manual signaling for webrtc-test, which the WebRTCClient helper must not link.
+test-tools = ["dep:ak", "dep:audiopus", "dep:cpal"]
 
 [lints]
 workspace = true

@@ -10,7 +10,6 @@
 #include <AK/Optional.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
-#include <LibWeb/Bindings/ReadableStreamDefaultReader.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -42,9 +41,6 @@ class WEB_API ReadableStreamDefaultReader : public Bindings::RustInterfaceCell {
 public:
     using SuccessSteps = GC::Function<void(ByteBuffer)>;
     using FailureSteps = GC::Function<void(StreamError)>;
-
-    // https://streams.spec.whatwg.org/#default-reader-read
-    GC::Ref<WebIDL::Promise> read();
 
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-a-chunk
     void read_a_chunk(ReadRequest&);

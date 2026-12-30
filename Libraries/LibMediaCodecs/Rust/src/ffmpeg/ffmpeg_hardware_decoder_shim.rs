@@ -4,14 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::ffi::decoder_error_category_from_ffi;
 use crate::ffmpeg::ffmpeg_decoder_shim::{FFmpegPacket, FFmpegStatus};
 use libmedia_rust::codec_id::CodecID;
 use libmedia_rust::color::coding_independent_code_points::{
     CodingIndependentCodePoints, color_primaries_from_code_point, matrix_coefficients_from_code_point,
     transfer_characteristics_from_code_point, video_full_range_flag_from_code_point,
 };
-use libmedia_rust::decoder_error::{DecoderError, DecoderErrorOr};
+use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
 #[cfg(target_os = "linux")]
 use libmedia_rust::video_surface::LinuxDmaBufHandle;
 use std::ffi::c_void;
@@ -38,22 +37,22 @@ struct CppFFmpegHardwareFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FFmpegHardwareAcceleration {
-    D3D12VA = 0,
-    VAAPI = 1,
-    Vulkan = 2,
+    D3D12VA,
+    VAAPI,
+    Vulkan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FFmpegHardwareLibrary {
-    Bundled = 0,
-    System = 1,
+    Bundled,
+    System,
 }
 
 #[repr(C)]
 struct FfiHardwareResult {
-    status: u8,
-    category: u8,
+    status: FFmpegStatus,
+    category: DecoderErrorCategory,
     error_code: i32,
     description: *mut u8,
     description_length: usize,
@@ -77,9 +76,16 @@ struct FfiDmaBufPlane {
     pitch: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FFmpegHardwareSurfaceKind {
+    Direct3D12Texture,
+    DmaBuf,
+}
+
 #[repr(C)]
 struct FfiHardwareSurface {
-    kind: u8,
+    kind: FFmpegHardwareSurfaceKind,
     texture: *mut c_void,
     id: u64,
     width: i32,
@@ -95,7 +101,7 @@ struct FfiHardwareSurface {
 impl FfiHardwareSurface {
     fn empty() -> Self {
         Self {
-            kind: 0,
+            kind: FFmpegHardwareSurfaceKind::Direct3D12Texture,
             texture: std::ptr::null_mut(),
             id: 0,
             width: 0,
@@ -235,16 +241,7 @@ impl Drop for FFmpegHardwareResult {
 
 impl FFmpegHardwareResult {
     pub fn status(&self) -> FFmpegStatus {
-        match self.0.status {
-            0 => FFmpegStatus::Success,
-            1 => FFmpegStatus::TryAgain,
-            2 => FFmpegStatus::EndOfFile,
-            3 => FFmpegStatus::InvalidArgument,
-            4 => FFmpegStatus::OutOfMemory,
-            5 => FFmpegStatus::OtherError,
-            9 => FFmpegStatus::Failed,
-            _ => unreachable!(),
-        }
+        self.0.status
     }
 
     pub fn error_code(&self) -> i32 {
@@ -259,10 +256,7 @@ impl FFmpegHardwareResult {
             // SAFETY: The description holds this many bytes until this result is dropped.
             description = unsafe { ak::slice_from_raw_parts(self.0.description, self.0.description_length) };
         }
-        DecoderError::with_description(
-            decoder_error_category_from_ffi(self.0.category),
-            String::from_utf8_lossy(description),
-        )
+        DecoderError::with_description(self.0.category, String::from_utf8_lossy(description))
     }
 
     // Fails with the error of a result whose status is not Success.
@@ -286,13 +280,16 @@ pub enum FFmpegHardwareSurface {
 fn surface_from_ffi(surface: &FfiHardwareSurface) -> FFmpegHardwareSurface {
     match surface.kind {
         #[cfg(windows)]
-        0 => FFmpegHardwareSurface::Direct3D12Texture(surface.texture),
+        FFmpegHardwareSurfaceKind::Direct3D12Texture => FFmpegHardwareSurface::Direct3D12Texture(surface.texture),
+        #[cfg(not(windows))]
+        FFmpegHardwareSurfaceKind::Direct3D12Texture => unreachable!(),
         #[cfg(target_os = "linux")]
-        1 => FFmpegHardwareSurface::DmaBuf {
+        FFmpegHardwareSurfaceKind::DmaBuf => FFmpegHardwareSurface::DmaBuf {
             id: surface.id,
             dma_buf: dma_buf_from_ffi(surface),
         },
-        _ => unreachable!(),
+        #[cfg(not(target_os = "linux"))]
+        FFmpegHardwareSurfaceKind::DmaBuf => unreachable!(),
     }
 }
 

@@ -12,6 +12,7 @@ use libjs_rust::api::{EmbedderCell, Gc, Trace, Value, Vm};
 
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{IteratorResult, StoredPromise};
+use crate::fetch::body::IncrementalRead;
 use crate::fetch::fetching::ResponseBodyForwarding;
 use crate::streams::cpp::CppReadRequest;
 use crate::streams::readable_stream::async_iterator_read_request_steps;
@@ -40,6 +41,8 @@ pub(crate) enum ReadRequest {
     PipeTo(Gc<EmbedderCell<PipeTo>>),
     /// A read request of LibWeb's C++ code.
     Cpp(CppReadRequest),
+    /// The read request of the incrementally-read loop, https://fetch.spec.whatwg.org/#incrementally-read-loop
+    IncrementallyRead(Gc<EmbedderCell<IncrementalRead>>),
     /// The read request through which the stream that the chunks of a response body are forwarded into reads a chunk,
     /// given the promise of its pull.
     ForwardResponseBody {
@@ -50,7 +53,8 @@ pub(crate) enum ReadRequest {
 
 impl ReadRequest {
     // chunk steps, given chunk
-    pub(crate) fn chunk_steps(&self, vm: &Vm, chunk: Value) {
+    #[must_use]
+    pub(crate) fn chunk_steps(&self, vm: &Vm, chunk: Value) -> Option<Self> {
         match self {
             // Resolve promise with «[ "value" → chunk, "done" → false ]».
             Self::DefaultReaderRead(promise) => promise.resolve(
@@ -60,7 +64,7 @@ impl ReadRequest {
                     done: false,
                 },
             ),
-            Self::ReadLoop(read_loop) => ReadLoop::chunk_steps(*read_loop, vm, chunk),
+            Self::ReadLoop(read_loop) => return ReadLoop::chunk_steps(*read_loop, vm, chunk),
             Self::AsyncIterator { reader, promise } => {
                 async_iterator_read_request_steps::chunk_steps(vm, *reader, *promise, chunk);
             }
@@ -68,10 +72,12 @@ impl ReadRequest {
             Self::ByteTee(state) => ByteTeeState::default_read_request_chunk_steps(*state, vm, chunk),
             Self::PipeTo(pipe_to) => PipeTo::read_request_chunk_steps(*pipe_to, vm, chunk),
             Self::Cpp(read_request) => read_request.chunk_steps(chunk),
+            Self::IncrementallyRead(read) => IncrementalRead::chunk_steps(*read, vm, chunk),
             Self::ForwardResponseBody { forwarding, promise } => {
                 forwarding.read_request_chunk_steps(vm, *promise, chunk);
             }
         }
+        None
     }
 
     // close steps
@@ -87,6 +93,7 @@ impl ReadRequest {
             Self::ByteTee(state) => ByteTeeState::default_read_request_close_steps(*state, vm),
             Self::PipeTo(pipe_to) => PipeTo::read_request_close_steps(*pipe_to, vm),
             Self::Cpp(read_request) => read_request.close_steps(),
+            Self::IncrementallyRead(read) => IncrementalRead::close_steps(*read, vm),
             Self::ForwardResponseBody { forwarding, promise } => forwarding.read_request_close_steps(vm, *promise),
         }
     }
@@ -104,6 +111,7 @@ impl ReadRequest {
             Self::ByteTee(state) => ByteTeeState::default_read_request_error_steps(*state, vm, error),
             Self::PipeTo(pipe_to) => PipeTo::read_request_error_steps(*pipe_to, vm, error),
             Self::Cpp(read_request) => read_request.error_steps(error),
+            Self::IncrementallyRead(read) => IncrementalRead::error_steps(*read, vm),
             Self::ForwardResponseBody { forwarding, promise } => {
                 forwarding.read_request_error_steps(vm, *promise, error);
             }

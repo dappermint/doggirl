@@ -6,16 +6,15 @@
 
 //! URLSearchParams, https://url.spec.whatwg.org/#interface-urlsearchparams
 
-use core::cell::{self, Cell, RefCell};
+use core::cell::{self, RefCell};
 use core::ops::Deref;
+use std::borrow::Cow;
 
-use ak::{Utf16String, Utf16StringUnits};
-use encoding_rs::UTF_8;
-use libjs_rust::api::{Gc, Object, Trace};
+use ak::Utf16StringUnits;
+use libjs_rust::api::{Gc, Object, RecordedCell, Trace, Value};
 use liburl_rust::url::form_urlencoded;
 
 use super::url::URL;
-use super::url_input;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, implementation_of};
 use crate::bindings::iterable::{IterationKind, PairIterable};
@@ -41,7 +40,7 @@ pub(crate) struct URLSearchParams {
     #[gc(untraced)]
     list: RefCell<Vec<Tuple>>,
     // https://url.spec.whatwg.org/#concept-urlsearchparams-url-object
-    url_object: Cell<Option<Ref<URL>>>,
+    url_object: RecordedCell<Option<Ref<URL>>>,
 }
 
 impl Wrappable for URLSearchParams {}
@@ -55,18 +54,17 @@ fn code_units(string: &UsvString) -> impl Iterator<Item = u16> + '_ {
 }
 
 // https://url.spec.whatwg.org/#concept-urlencoded-string-parser
-pub(crate) fn parse_query(input: &str) -> Vec<Tuple> {
-    form_urlencoded::parse(input.as_bytes())
-        .into_iter()
-        .map(|(name, value)| (UsvString::from_utf8(&name), UsvString::from_utf8(&value)))
-        .collect()
+pub(crate) fn parse_search(input: &[u8]) -> Vec<Tuple> {
+    // Both serialized searches and the string constructor input can have a leading '?'.
+    let input = input.strip_prefix(b"?").unwrap_or(input);
+    form_urlencoded::parse_with(input, |text| UsvString::from_utf8(text.as_ref()))
 }
 
 impl URLSearchParams {
     pub(crate) fn new(list: Vec<Tuple>, url_object: Option<Ref<URL>>) -> Self {
         Self {
             list: RefCell::new(list),
-            url_object: Cell::new(url_object),
+            url_object: RecordedCell::new(url_object),
         }
     }
 
@@ -77,11 +75,7 @@ impl URLSearchParams {
     // https://url.spec.whatwg.org/#dom-urlsearchparams-urlsearchparams
     pub(crate) fn construct(_: &BrandedCallContext<'_>, init: Init) -> WebIdlResult<Self> {
         // 1. If init is a string and starts with U+003F (?), then remove the first code point from init.
-        let init = match init {
-            Init::USVString(string) => Init::USVString(string.strip_ascii_prefix(b'?').unwrap_or(string)),
-            init => init,
-        };
-
+        //    This is handled by parse_search while the input is borrowed.
         // 2. Initialize this with init.
         Ok(Self::new(Self::initialize(init)?, None))
     }
@@ -94,9 +88,9 @@ impl URLSearchParams {
                 .into_iter()
                 .map(|inner_sequence| {
                     // 1. If innerSequence's size is not 2, then throw a TypeError.
-                    let [name, value]: [UsvString; 2] = inner_sequence.try_into().map_err(|_| {
-                        Exception::TypeError(Utf16String::from_utf8("Expected each pair to contain exactly 2 items"))
-                    })?;
+                    let [name, value]: [UsvString; 2] = inner_sequence
+                        .try_into()
+                        .map_err(|_| Exception::type_error("Expected each pair to contain exactly 2 items"))?;
 
                     // 2. Append (innerSequence[0], innerSequence[1]) to query's list.
                     Ok((name, value))
@@ -108,7 +102,10 @@ impl URLSearchParams {
             // 3. Otherwise:
             //     1. Assert: init is a string.
             //     2. Set query's list to the result of parsing init.
-            Init::USVString(string) => Ok(parse_query(&string.to_utf8())),
+            Init::USVString(string) => Ok(match string.units() {
+                Utf16StringUnits::Ascii(bytes) => parse_search(bytes),
+                _ => parse_search(string.to_utf8().as_bytes()),
+            }),
         }
     }
 
@@ -120,23 +117,23 @@ impl URLSearchParams {
         };
 
         // 2. Let serializedQuery be the serialization of query's list.
-        let serialized_query = self.serialize();
+        self.with_serialization(|text| {
+            // 3. If serializedQuery is the empty string, then set serializedQuery to null.
+            let serialized_query = (!text.is_empty()).then_some(text.as_ref());
 
-        // 3. If serializedQuery is the empty string, then set serializedQuery to null.
-        let serialized_query = (!serialized_query.is_empty()).then_some(serialized_query.as_str());
-
-        // 4. Set query's URL object's URL's query to serializedQuery.
-        url_object.set_query(serialized_query);
+            // 4. Set query's URL object's URL's query to serializedQuery.
+            url_object.set_query(serialized_query);
+        });
     }
 
     // https://url.spec.whatwg.org/#concept-urlencoded-serializer
-    pub(crate) fn serialize(&self) -> String {
+    fn with_serialization<T>(&self, consume: impl FnOnce(Cow<'_, str>) -> T) -> T {
         let list = self.list.borrow();
-        form_urlencoded::serialize(
-            list.iter()
-                .map(|(name, value)| (url_input(name.units()), url_input(value.units()))),
-            UTF_8,
-        )
+        form_urlencoded::serialize_utf16_with(list.iter().map(|(name, value)| (name.units(), value.units())), consume)
+    }
+
+    pub(crate) fn serialize(&self) -> String {
+        self.with_serialization(|text| text.into_owned())
     }
 
     // https://url.spec.whatwg.org/#dom-urlsearchparams-size
@@ -275,9 +272,9 @@ impl URLSearchParams {
     }
 
     // https://url.spec.whatwg.org/#urlsearchparams-stringification-behavior
-    pub(crate) fn to_string(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    pub(crate) fn to_string(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
         // The stringification behavior steps are to return the serialization of this's list.
-        Ok(Utf16String::from_ascii(self.serialize().as_bytes()))
+        self.with_serialization(|text| super::url::js_string(cx.vm(), text.as_bytes()))
     }
 }
 

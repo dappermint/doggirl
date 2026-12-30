@@ -2,18 +2,13 @@ ladybird_test_suite(LibGfx)
 
 set(TEST_SOURCES
     TestColor.cpp
-    TestFont.cpp
-    TestFontCatalog.cpp
     TestImageDecoder.cpp
     TestImageWriter.cpp
     TestRect.cpp
-    TestSharedFontProvider.cpp
-    TestWOFF.cpp
-    TestWOFF2.cpp
     TestYUVData.cpp
 )
 
-list(APPEND TEST_SOURCES TestBitmapSequence.cpp TestShareableBitmap.cpp)
+list(APPEND TEST_SOURCES TestDecodedImageFrame.cpp TestShareableBitmap.cpp)
 
 if (HAS_VULKAN)
     list(APPEND TEST_SOURCES TestVulkanContext.cpp)
@@ -42,16 +37,34 @@ if (BUILD_SHARED_LIBS AND (APPLE OR LINUX))
 endif()
 
 target_sources(TestLibGfx PRIVATE ${TEST_SOURCES})
-target_link_libraries(TestLibGfx PRIVATE LibGfx LibImageDecoders LibIPC LibThreading harfbuzz)
-set_property(SOURCE TestSharedFontProvider.cpp APPEND PROPERTY COMPILE_DEFINITIONS LADYBIRD_SOURCE_DIR="${LADYBIRD_SOURCE_DIR}")
+target_link_libraries(TestLibGfx PRIVATE LibGfx LibImageDecoders LibIPC)
 
-# These tests install their own process-wide Fontconfig configuration.
+# The tests of the installed fonts, which have the font matcher and the C++ that the unit tests of libgfx_rust stand in for.
+set(FONT_MATCHER_FEATURE "")
+set(FONT_TEST_ENVIRONMENT "")
 if (HAS_FONTCONFIG)
-    ladybird_test(TestFontconfigFallback.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
+    set(FONT_MATCHER_FEATURE fontconfig)
+    list(APPEND FONT_TEST_ENVIRONMENT "LADYBIRD_FONTCONFIG_LIBRARY=${Fontconfig_LIBRARY}")
     if (NOTO_EMOJI_FONT)
-        add_dependencies(TestFontconfigFallback ladybird_build_resource_files)
-        target_compile_definitions(TestFontconfigFallback PRIVATE TEST_RESOURCE_ROOT="${CMAKE_BINARY_DIR}/${IN_BUILD_PREFIX}${CMAKE_INSTALL_DATADIR}/Lagom")
+        list(APPEND FONT_TEST_ENVIRONMENT "LADYBIRD_NOTO_EMOJI_FONT=${NOTO_EMOJI_FONT}")
     endif()
-    ladybird_test(TestFontconfigFamilies.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
-    ladybird_test(TestFontconfigMonospacedDefault.cpp LibGfx LIBS LibGfx Fontconfig::Fontconfig)
+elseif (APPLE)
+    set(FONT_MATCHER_FEATURE core-text)
+endif()
+if (FONT_MATCHER_FEATURE)
+    test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libgfx_font_tests IN libgfx_rust LINKS_AK
+        FEATURES allocator ${FONT_MATCHER_FEATURE}
+        ENVIRONMENT ${FONT_TEST_ENVIRONMENT}
+        DEPENDS LibCore LibGfx LibIPC
+        TESTS
+            font_service
+            fontconfig_fallback
+            fontconfig_fallback_cache
+            fontconfig_families
+            fontconfig_monospaced_default
+            fontconfig_rendering
+            fontconfig_rules
+            installed_fonts
+            typeface_source
+    )
 endif()

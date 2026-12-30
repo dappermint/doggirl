@@ -4,6 +4,8 @@ import argparse
 import base64
 import hashlib
 import http.server
+import importlib.machinery
+import importlib.util
 import ipaddress
 import itertools
 import json
@@ -21,6 +23,7 @@ import urllib.parse
 
 from collections import defaultdict
 from functools import lru_cache
+from types import ModuleType
 from types import SimpleNamespace
 from typing import Any
 from typing import Callable
@@ -39,22 +42,28 @@ Endpoints:
       With "not_modified_headers": {...}, the echo adds those headers to a 304 that it answers a revalidation with.
       With "authorization": "...", a request without exactly that Authorization header gets a 401 with the body
       "denied" and the WWW-Authenticate header "challenge", by default 'Basic realm="test"'.
+      With "wait_for_request_count": <n>, the echo holds its responses until the server has seen n requests at its path.
     - Echo responses accept chunks=<byte-counts> and chunk_unblock_tokens=<tokens> query parameters.
     - Echo responses accept request_body_read_size=<bytes> and request_body_read_delay_ms=<ms> query parameters,
       which read the request's body that many bytes at a time, waiting that long before each read.
       Each named token holds the response after the corresponding chunk until GET /unblock/<token>.
     - GET /lock/<name> answers once no other request holds the named lock, which it then holds until
-      GET /unlock/<name>?token=<token>, with the token that the answer gave. Tests that change state of the whole
-      browser take one, so that their copies run one at a time. A lock that is not given back within a minute, as by a
-      test that crashed, is free again.
+      GET /unlock/<name>?token=<token>, with the token that the answer gave. Requests get the lock in the order that
+      they arrived. Tests that change state of the whole browser take one, so that their copies run one at a time. A
+      lock that is not given back within 150 seconds, as by a test that crashed, is free again.
     - An echo response's body may contain $BODY, which the server replaces with the request's body.
     - An echo with status 200 answers a Range request with 206 and the requested part of its body, or with 416 if the
       range starts past its end. Its Content-Length header, if any, gives the length of the resource, even where the
       body is shorter. With "ignore_range": true, it sends the entire body, as a server that doesn't support ranges does.
     - GET <any path> with an "Upgrade: websocket" header: Performs a WebSocket handshake and then echoes
-      every text/binary frame back to the client verbatim. With a "send-binary=<size>" query parameter, the
+      every text/binary message back to the client verbatim. With a "send-binary=<size>" query parameter, the
       server first sends a binary frame of that many bytes: a 1, zeros, and then a 2. It selects the first subprotocol
-      that the handshake's Sec-WebSocket-Protocol header offers, if any.
+      that the handshake's Sec-WebSocket-Protocol header offers, if any. With "wait-before-reading=<seconds>", it waits
+      that long before it first reads, and with "wait-for-unblock=<token>", until GET /unblock/<token>. With
+      "record=<name>", it records the opcode, size, and SHA-1 of each message, and echoes none of them. With
+      "close-after-first-message=<seconds>", it sends a Close frame once it has the first message, and then waits that
+      long before it reads on.
+    - GET /websocket-record/<name>: Waits until that connection has ended, and responds with its records, in JSON.
     - GET /reflect-websocket-cookie with an "Upgrade: websocket" header: As above, but first sends the
       handshake's Cookie header (or an empty string) as a text frame.
     - GET /reflect-websocket-accept-language does the same for the handshake's Accept-Language header.
@@ -85,6 +94,7 @@ class Echo:
     close_connection: bool
     ignore_range: bool
     wait_for_unblock: Optional[str]
+    wait_for_request_count: int
     not_modified_headers: Dict[str, str]
     authorization: Optional[str]
     challenge: str
@@ -106,6 +116,7 @@ class Echo:
             and self.close_connection == other.close_connection
             and self.ignore_range == other.ignore_range
             and self.wait_for_unblock == other.wait_for_unblock
+            and self.wait_for_request_count == other.wait_for_request_count
             and self.not_modified_headers == other.not_modified_headers
             and self.authorization == other.authorization
             and self.challenge == other.challenge
@@ -125,13 +136,15 @@ MAX_RECORDED_REQUEST_BODY_SIZE = 64 * 1024
 
 # Number of requests seen at each echo path, query excluded, queryable via GET /recorded-request-count<echo-path>.
 recorded_request_counts: Dict[str, int] = {}
-recorded_request_counts_lock = threading.Lock()
+recorded_request_counts_condition = threading.Condition()
 
 # Named events used by tests that need deterministic delayed responses.
 unblock_events: Dict[str, threading.Event] = {}
 # The named locks that tests hold, with the time that each was taken and the token of its holder, see GET /lock/<name>.
 held_locks: Dict[str, tuple[float, str]] = {}
 held_locks_condition = threading.Condition()
+# The tokens of the requests that wait for each named lock, in the order that they arrived and get it in.
+lock_waiters: Dict[str, list[str]] = defaultdict(list)
 # NB: Longer than the longest per-test timeout that CI uses, so a lock stays held for as long as its test may run.
 LOCK_LEASE_SECONDS = 150
 stalled_tls_port = 0
@@ -139,6 +152,12 @@ stalled_tls_connection_count = 0
 # How many connections to the stalled TLS port asked for each server name in their TLS ClientHello.
 stalled_tls_server_name_counts: dict[str, int] = {}
 stalled_tls_lock = threading.Lock()
+
+tls_handshake_counts: dict[str, int] = {}
+tls_handshake_counts_lock = threading.Lock()
+
+websocket_records: dict[str, list] = {}
+ended_websocket_records: dict[str, threading.Event] = {}
 
 # Per RFC 6455: appended to Sec-WebSocket-Key before hashing to compute the Sec-WebSocket-Accept value.
 WEBSOCKET_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -170,7 +189,7 @@ def name_of_download_in_progress(filename: str) -> Optional[str]:
     if len(parts) != 3:
         return None
     name, download_id, uuid = parts
-    if not (download_id.isascii() and download_id.isdigit()) or len(uuid) != 36:
+    if not (download_id.isascii() and download_id.isdigit()) or len(uuid) not in (32, 36):
         return None
     return name
 
@@ -187,6 +206,16 @@ def test_web_host_for(hostname):
     if top_level_domain not in ("localhost", "test") or not host.startswith("test-web-"):
         return None
     return f"{host}.{domain}"
+
+
+def load_source(module_name, path):
+    loader = importlib.machinery.SourceFileLoader(module_name, path)
+    spec = importlib.util.spec_from_file_location(module_name, path, loader=loader)
+    assert spec
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
+    loader.exec_module(module)
+    return module
 
 
 class WPTContext:
@@ -206,6 +235,14 @@ class WPTContext:
         sys.modules["tools.localpaths"] = localpaths
         sys.modules["localpaths"] = localpaths
         localpaths.repo_root = os.path.abspath(wpt_directory)
+
+        # Handlers load one another with tools.wpt.utils.load_source(), which is all they use of that module.
+        wpt_utils = ModuleType("tools.wpt.utils")
+        cast(Any, wpt_utils).load_source = load_source
+        wpt_package = ModuleType("tools.wpt")
+        cast(Any, wpt_package).utils = wpt_utils
+        sys.modules["tools.wpt"] = wpt_package
+        sys.modules["tools.wpt.utils"] = wpt_utils
 
         from wptserve.config import ConfigBuilder
         from wptserve.handlers import AsIsHandler
@@ -263,7 +300,7 @@ class WPTContext:
                 for labels in itertools.product(subdomains, repeat=length)
             }
 
-        subdomains = make_subdomains_product({"www", "www1", "www2"})
+        subdomains = make_subdomains_product({"www", "www1", "www2", "élève"})
         not_subdomains = make_subdomains_product({"nonexistent"})
         logger = logging.getLogger("test-web-wptserve")
         with self.config_builder_class(
@@ -342,6 +379,16 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def __init__(self, *arguments, **kwargs):
         super().__init__(*arguments, directory=self.static_directory, **kwargs)
+
+    def setup(self):
+        super().setup()
+        if not isinstance(self.connection, ssl.SSLSocket):
+            return
+        # NB: This raises if the handshake fails, which closes the connection. A read after that would wait for another one.
+        self.connection.do_handshake()
+        if hostname := getattr(self.connection, "requested_server_name", None):
+            with tls_handshake_counts_lock:
+                tls_handshake_counts[hostname] = tls_handshake_counts.get(hostname, 0) + 1
 
     def _test_server(self):
         return cast(TestHTTPServer, self.server)
@@ -472,6 +519,18 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_tls_handshake_count(self, hostname):
+        # Lets the test page discover how many TLS handshakes for a host the HTTPS server has finished so far.
+        with tls_handshake_counts_lock:
+            body = str(tls_handshake_counts.get(hostname, 0)).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _serve_aia_config(self):
         # Lets the test page discover the per-scenario HTTPS ports (each an OS-assigned port).
         config = getattr(TestHTTPRequestHandler, "aia_config", None)
@@ -483,14 +542,46 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    iframe_connections: Dict[str, int] = {}
+    iframe_connections_lock = threading.Lock()
+
+    def _serve_iframe_connection_count(self):
+        host = self.headers["Host"]
+        with self.iframe_connections_lock:
+            count = self.iframe_connections.get(host, 0) + 1
+            self.iframe_connections[host] = count
+        try:
+            time.sleep(0.25)
+        finally:
+            with self.iframe_connections_lock:
+                self.iframe_connections[host] -= 1
+                if not self.iframe_connections[host]:
+                    del self.iframe_connections[host]
+
+        body = str(count).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         if self.headers.get("Upgrade", "").lower() == "websocket":
-            self._serve_websocket_echo()
+            try:
+                self._serve_websocket_echo()
+            finally:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if "record" in query:
+                    ended_websocket_records.setdefault(query["record"][0], threading.Event()).set()
             return
 
         request_path = self.path.partition("?")[0]
 
-        if request_path.startswith("/unblock/"):
+        if request_path == "/iframe-connection-count":
+            self._serve_iframe_connection_count()
+        elif request_path.startswith("/websocket-record/"):
+            self._send_websocket_record(urllib.parse.unquote(request_path.removeprefix("/websocket-record/")))
+        elif request_path.startswith("/unblock/"):
             self._serve_unblock()
         elif request_path.startswith("/lock/"):
             self._serve_lock(urllib.parse.unquote(request_path[len("/lock/") :]))
@@ -514,6 +605,8 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._serve_aia_config()
         elif request_path == "/stalled-tls/config":
             self._serve_stalled_tls_config()
+        elif request_path.startswith("/tls-handshake-count/"):
+            self._serve_tls_handshake_count(request_path.removeprefix("/tls-handshake-count/"))
         else:
             self._serve_static_request()
 
@@ -588,6 +681,7 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         echo.close_connection = data.get("close_connection", False)
         echo.ignore_range = data.get("ignore_range", False)
         echo.wait_for_unblock = data.get("wait_for_unblock", None)
+        echo.wait_for_request_count = data.get("wait_for_request_count", 0)
         echo.not_modified_headers = data.get("not_modified_headers", {})
         # A request without this Authorization header gets a 401 with the WWW-Authenticate header "challenge" instead.
         echo.authorization = data.get("authorization", None)
@@ -651,13 +745,21 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     def _serve_lock(self, name):
         token = secrets.token_hex(16)
         with held_locks_condition:
-            while name in held_locks and time.monotonic() - held_locks[name][0] < LOCK_LEASE_SECONDS:
+            waiters = lock_waiters[name]
+            waiters.append(token)
+            try:
+                while waiters[0] != token or (
+                    name in held_locks and time.monotonic() - held_locks[name][0] < LOCK_LEASE_SECONDS
+                ):
+                    if self._client_is_gone():
+                        return
+                    held_locks_condition.wait(timeout=1)
                 if self._client_is_gone():
                     return
-                held_locks_condition.wait(timeout=1)
-            if self._client_is_gone():
-                return
-            held_locks[name] = (time.monotonic(), token)
+                held_locks[name] = (time.monotonic(), token)
+            finally:
+                waiters.remove(token)
+                held_locks_condition.notify_all()
         body = token.encode("utf-8")
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -752,8 +854,9 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         for header, value in self.headers.items():
             headers_for_path.setdefault(header, []).append(value)
         recorded_request_headers[self.path] = headers_for_path
-        with recorded_request_counts_lock:
+        with recorded_request_counts_condition:
             recorded_request_counts[parsed_url.path] = recorded_request_counts.get(parsed_url.path, 0) + 1
+            recorded_request_counts_condition.notify_all()
 
         if parsed_url.path != self.path:
             recorded_request_headers[parsed_url.path] = recorded_request_headers[self.path]
@@ -803,6 +906,12 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if echo.wait_for_unblock is not None:
             event = unblock_events.setdefault(echo.wait_for_unblock, threading.Event())
             event.wait()
+
+        with recorded_request_counts_condition:
+            while recorded_request_counts[parsed_url.path] < echo.wait_for_request_count:
+                if self._client_is_gone():
+                    return
+                recorded_request_counts_condition.wait(timeout=1)
 
         response_headers = echo.headers.copy()
 
@@ -938,6 +1047,17 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     # externally-hosted echo server, so they have no network dependency. The client sends first; every
     # text/binary frame it sends is echoed back verbatim.
 
+    def _send_websocket_record(self, name):
+        ended_websocket_records.setdefault(name, threading.Event()).wait(LOCK_LEASE_SECONDS)
+        body = json.dumps(websocket_records.get(name, [])).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _serve_websocket_echo(self):
         if self.path == "/websocket-close-without-response":
             self.close_connection = True
@@ -950,6 +1070,10 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         # We now own the raw socket; stop the HTTP handler from parsing another request on it.
         self.close_connection = True
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        unblock_event = None
+        if "wait-for-unblock" in query:
+            unblock_event = unblock_events.setdefault(query["wait-for-unblock"][0], threading.Event())
         offered_subprotocols = [
             p.strip() for p in self.headers.get("Sec-WebSocket-Protocol", "").split(",") if p.strip()
         ]
@@ -965,26 +1089,58 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         elif self.path == "/reflect-websocket-accept-language":
             self._send_websocket_frame(self.headers.get("Accept-Language", "").encode("utf-8"))
 
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        received_messages = None
+        if "record" in query:
+            received_messages = websocket_records.setdefault(query["record"][0], [])
+        if "wait-before-reading" in query:
+            time.sleep(float(query["wait-before-reading"][0]))
+        if unblock_event is not None:
+            unblock_event.wait(LOCK_LEASE_SECONDS)
         if "send-binary" in query:
             payload = bytearray(int(query["send-binary"][0]))
             payload[0] = 1
             payload[-1] = 2
             self._send_websocket_frame(bytes(payload), opcode=0x2)
 
+        has_sent_close = False
         while True:
-            frame = self._read_websocket_frame()
-            if frame is None:
+            message = self._read_websocket_message()
+            if message is None:
                 break
-            opcode, payload = frame
-            if opcode == 0x8:  # Close
+            opcode, payload = message
+            if "close-after-first-message" in query and opcode in (0x1, 0x2) and not has_sent_close:
                 self._send_websocket_close()
+                has_sent_close = True
+                time.sleep(float(query["close-after-first-message"][0]))
+            if received_messages is not None:
+                received_messages.append([opcode, len(payload), hashlib.sha1(payload).hexdigest()])
+                if opcode in (0x1, 0x2):
+                    continue
+            if opcode == 0x8:  # Close
+                if not has_sent_close:
+                    self._send_websocket_close()
                 break
             if opcode == 0x9:  # Ping -> Pong
                 self._send_websocket_frame(payload, opcode=0xA)
                 continue
-            if opcode in (0x1, 0x2):  # Text / Binary -> echo verbatim
+            if opcode in (0x1, 0x2) and not has_sent_close:  # Text / Binary -> echo verbatim
                 self._send_websocket_frame(payload, opcode=opcode)
+
+    def _read_websocket_message(self):
+        # NB: A control frame that comes between the fragments of a message is returned first.
+        while True:
+            frame = self._read_websocket_frame()
+            if frame is None:
+                return None
+            is_final_fragment, opcode, payload = frame
+            if opcode >= 0x8:
+                return opcode, payload
+            if opcode != 0x0:
+                self.websocket_message_opcode = opcode
+                self.websocket_message = bytearray()
+            self.websocket_message += payload
+            if is_final_fragment:
+                return self.websocket_message_opcode, bytes(self.websocket_message)
 
     def _recv_exact(self, count):
         data = bytearray()
@@ -1024,8 +1180,9 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if payload is None:
             return None
         if is_masked:
-            payload = bytes(payload[i] ^ mask[i % 4] for i in range(length))
-        return opcode, payload
+            repeated_mask = (mask * (length // 4 + 1))[:length]
+            payload = (int.from_bytes(payload, "big") ^ int.from_bytes(repeated_mask, "big")).to_bytes(length, "big")
+        return (header[0] & 0x80) != 0, opcode, payload
 
     def _build_ws_frame(self, data, opcode=0x1):
         header = bytearray([0x80 | opcode])
@@ -1312,7 +1469,8 @@ def _setup_tls_test_servers(http_port, ca_cert_output):
         config[name] = server.socket.getsockname()[1]
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    # Tests reach HTTPS origins on unique *.localhost hosts, which no wildcard can cover, so each host gets a leaf.
+    # Tests reach HTTPS origins on unique *.localhost and *.test hosts, which no wildcard can cover, so each host gets a
+    # leaf.
     @lru_cache(maxsize=128)
     def context_for_host(host):
         leaf = make_wpt_leaf([x509.DNSName(host)])
@@ -1325,7 +1483,8 @@ def _setup_tls_test_servers(http_port, ca_cert_output):
         return context
 
     def use_host_certificate(socket, server_name, _context):
-        if server_name and server_name.endswith(".localhost"):
+        socket.requested_server_name = server_name
+        if server_name and server_name.endswith((".localhost", ".test")):
             socket.context = context_for_host(server_name)
 
     assert wpt_ssl_context is not None

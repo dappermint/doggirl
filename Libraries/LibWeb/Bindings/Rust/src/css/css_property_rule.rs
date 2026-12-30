@@ -10,7 +10,7 @@ use super::css_rule::CSSRule;
 use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
@@ -19,17 +19,14 @@ use libweb_rust::cssom::{serialize_identifier, serialize_string_value};
 use std::rc::Rc;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSPropertyRule {
     rule: CSSRule,
 }
 
 impl_rule_wrappable!(CSSPropertyRule);
 
-impl Inherits<CSSRule> for CSSPropertyRule {
-    fn parent(&self) -> &CSSRule {
-        &self.rule
-    }
-}
+inherits!(CSSPropertyRule, CSSRule, rule);
 
 impl CSSPropertyRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -38,33 +35,29 @@ impl CSSPropertyRule {
         })
     }
 
-    pub(crate) fn rule(&self) -> &CSSRule {
-        &self.rule
-    }
-
     // https://drafts.css-houdini.org/css-properties-values-api/#dom-csspropertyrule-name
     pub(crate) fn name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().property_name())
+        Ok(self.native_rule().property_name())
     }
 
     // https://drafts.css-houdini.org/css-properties-values-api/#dom-csspropertyrule-syntax
     pub(crate) fn syntax(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        Ok(self.rule.native_rule().property_syntax())
+        Ok(self.native_rule().property_syntax())
     }
 
     // https://drafts.css-houdini.org/css-properties-values-api/#dom-csspropertyrule-inherits
     pub(crate) fn inherits(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        Ok(self.rule.native_rule().property_inherits())
+        Ok(self.native_rule().property_inherits())
     }
 
     // https://drafts.css-houdini.org/css-properties-values-api/#dom-csspropertyrule-initialvalue
     pub(crate) fn initial_value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
-        Ok(self.rule.native_rule().property_initial_value())
+        Ok(self.native_rule().property_initial_value())
     }
 
     // https://drafts.css-houdini.org/css-properties-values-api/#the-css-property-rule-interface
     pub(crate) fn serialized(&self, _: &Vm) -> Utf16String {
-        let native_rule = self.rule.native_rule();
+        let native_rule = self.native_rule();
 
         // To serialize a CSSPropertyRule, return the concatenation of the following:
 

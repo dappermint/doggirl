@@ -6,34 +6,27 @@
  */
 
 use std::cell::Cell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::TypedArrayBase;
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::biquad_coefficients::{biquad_frequency_response, compute_biquad_coefficients};
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetBiquadFilterType};
-use libweb_rust::web_audio::rendering::render_nodes::create_biquad_filter_render_node;
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::biquad_coefficients::{biquad_frequency_response, compute_biquad_coefficients};
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetBiquadFilterType};
+use libweb_webaudio::rendering::render_nodes::create_biquad_filter_render_node;
 
-use super::audio_array::{copy_float32_array, float32_array_length, overwrite_float32_array};
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::world::with_call_context;
-use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::biquad_coefficients::BiquadFilterType;
+pub(crate) use libweb_webaudio::rendering::biquad_coefficients::BiquadFilterType;
 
 // https://webaudio.github.io/web-audio-api/#BiquadFilterNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct BiquadFilterNode {
     node: AudioNode,
     #[gc(untraced)]
@@ -52,29 +45,7 @@ pub(crate) struct BiquadFilterNode {
     gain: Ref<AudioParam>,
 }
 
-impl Inherits<AudioNode> for BiquadFilterNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for BiquadFilterNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for BiquadFilterNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(BiquadFilterNode, AudioNode);
 
 pub(crate) struct BiquadFilterOptions {
     pub parent: AudioNodeOptions,
@@ -146,15 +117,9 @@ impl BiquadFilterNode {
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#BiquadFilterNode
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
-
         // FIXME: Set tail-time to yes
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
         node.node.queue_render_node_creation(create_biquad_filter_render_node(
             node.node.node_id(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
@@ -230,26 +195,6 @@ impl BiquadFilterNode {
         mag_response: Gc<TypedArrayBase>,
         phase_response: Gc<TypedArrayBase>,
     ) -> WebIdlResult<()> {
-        let length = float32_array_length(&frequency_hz);
-
-        // If these arrays do not have the same length, an InvalidAccessError MUST be thrown.
-        if float32_array_length(&mag_response) != length || float32_array_length(&phase_response) != length {
-            return Err(Exception::Thrown(with_call_context(
-                cx.vm(),
-                self.node.context_value().realm(),
-                |cx| {
-                    Exception::Dom(
-                        "InvalidAccessError",
-                        Utf16String::from_ascii(b"Arrays must have the same length"),
-                    )
-                    .throw(cx)
-                },
-            )));
-        }
-        let frequencies = copy_float32_array(&frequency_hz);
-        let mut magnitudes = vec![0.; length];
-        let mut phases = vec![0.; length];
-
         // The filter response is evaluated with the current parameter values at the context's current time.
         let current_time = self.node.context_value().current_time_value();
         let nyquist_frequency = self.node.context_value().nyquist_frequency();
@@ -264,20 +209,9 @@ impl BiquadFilterNode {
             f64::from(self.q.intrinsic_value_at_time(current_time)),
             f64::from(self.gain.intrinsic_value_at_time(current_time)),
         );
-        for index in 0..length {
-            let response_frequency = frequencies[index];
-
-            // Frequencies outside the nominal range produce NaN in both output arrays.
-            if response_frequency.is_nan() || response_frequency < 0. || response_frequency > nyquist_frequency {
-                magnitudes[index] = f32::NAN;
-                phases[index] = f32::NAN;
-                continue;
-            }
-            (magnitudes[index], phases[index]) =
-                biquad_frequency_response(&coefficients, f64::from(response_frequency / nyquist_frequency));
-        }
-        overwrite_float32_array(&mag_response, &magnitudes);
-        overwrite_float32_array(&phase_response, &phases);
-        Ok(())
+        self.node
+            .fill_frequency_response(cx, &frequency_hz, &mag_response, &phase_response, |frequency| {
+                biquad_frequency_response(&coefficients, f64::from(frequency / nyquist_frequency))
+            })
     }
 }

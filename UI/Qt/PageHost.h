@@ -102,6 +102,7 @@ public:
     // no page while the shown view has such an overlay.
     void overlays_of_view_may_have_changed(WebContentView&);
     void update_remote_layer_window_position();
+    void set_clip_page_window_to_widget(bool);
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
@@ -182,9 +183,9 @@ private:
     // The Compositor commits the page's frames into a remote layer, which the page layer shows by the ID of its context.
     void* m_remote_layer_host { nullptr };
     u32 m_remote_layer_context_id { 0 };
-    Optional<u64> m_synchronized_resize_token;
+    bool m_synchronizing_resize { false };
     MonotonicTime m_last_resize_time { MonotonicTime::now_coarse() };
-    bool m_page_lags_behind_resize { false };
+    u32 m_resized_frames_missed_in_a_row { 0 };
 #endif
 
 #if defined(LADYBIRD_QT_USE_WIN32_PAGE_WINDOW) || defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
@@ -198,6 +199,8 @@ private:
     void* m_remote_layer_window { nullptr };
     WId m_remote_layer_window_parent { 0 };
     Optional<QPoint> m_remote_layer_window_position;
+    bool m_clip_page_window_to_widget { false };
+    Optional<QSize> m_page_window_clip;
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
@@ -230,11 +233,7 @@ private:
 
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     bool create_page_surface();
-    enum class PageSurfaceContent {
-        Unchanged,
-        MayHaveChanged,
-    };
-    void update_page_surface(PageSurfaceContent);
+    void update_page_surface();
     void hide_page_surface();
     bool page_surface_can_show_frames() const;
     void give_up_on_page_surface();
@@ -256,7 +255,7 @@ private:
     bool m_page_surface_failed { false };
     // Where the page surface shows a frame, in device pixels of the covered widget.
     QRect m_page_surface_rect;
-    // Where the page surface last showed a frame, in the logical coordinates of the browser window's surface.
+    // Where the page surface last showed a frame, in Wayland surface coordinates.
     QPoint m_page_surface_position;
 #    endif
 
@@ -271,6 +270,7 @@ private:
     QObject* m_top_level_expose_watcher { nullptr };
     // The size of the page's last frame on screen, in device pixels.
     QSize m_presented_page_window_size;
+    double m_presented_page_window_ratio { 1 };
     // Counts the changes to what the page's window shows, so that a present that would only resize it can be skipped.
     u64 m_page_window_content_serial { 0 };
     u64 m_presented_page_window_content_serial { 0 };

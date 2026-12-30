@@ -16,12 +16,12 @@ use core::cell::Cell;
 use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
-use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
@@ -45,7 +45,7 @@ pub const SELECT_USER_VALIDITY: u8 = 1 << 0;
 pub const SELECT_IS_OPEN: u8 = 1 << 1;
 /// Whether the chevron icon of the button of the select element is hidden, as its appearance is none.
 pub const SELECT_CHEVRON_ICON_HIDDEN: u8 = 1 << 2;
-/// Whether a task that builds the rows of the list box of the select element again is queued.
+/// Whether the rows of the list box of the select element are built again before style is next computed.
 pub(crate) const SELECT_LIST_BOX_UPDATE_QUEUED: u8 = 1 << 3;
 /// Whether a task that sends the items of the open drop-down box again is queued.
 pub(crate) const SELECT_PICKER_UPDATE_QUEUED: u8 = 1 << 4;
@@ -147,7 +147,7 @@ pub(crate) fn set_user_validity(main_thread: &mut MainThread<'_>, select: NodeRe
         return;
     }
     set_flag(select, SELECT_USER_VALIDITY, flag);
-    hooks::invalidate_style_after_validity_change(main_thread, select);
+    invalidate_after_validity_change(main_thread, select);
 }
 
 /// Counts an option whose cached nearest ancestor select element is `select` as selected, or no longer as selected.
@@ -158,18 +158,18 @@ pub(crate) fn selected_option_count_changed(select: NodeRef, selected: bool) {
 }
 
 fn has_multiple(main_thread: &MainThread<'_>, select: NodeRef) -> bool {
-    has_attribute(as_element(main_thread, select), "multiple")
+    has_attribute(as_element(main_thread, select), ak::fly_string_raw!("multiple"))
 }
 
 pub(crate) fn is_required(main_thread: &MainThread<'_>, select: NodeRef) -> bool {
-    has_attribute(as_element(main_thread, select), "required")
+    has_attribute(as_element(main_thread, select), ak::fly_string_raw!("required"))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-select-size
 pub(crate) fn display_size(main_thread: &MainThread<'_>, select: NodeRef) -> u32 {
     // The display size of a select element is the result of applying the rules for parsing non-negative integers to
     // the value of element's size attribute, if it has one and parsing it is successful.
-    if let Some(size) = attribute(as_element(main_thread, select), "size")
+    if let Some(size) = attribute(as_element(main_thread, select), ak::fly_string_raw!("size"))
         && let Some(size) = parse_non_negative_integer(&code_units(size.units()))
     {
         return size;
@@ -403,7 +403,7 @@ pub(crate) fn update_selectedness(main_thread: &mut MainThread<'_>, select: Node
 /// may have changed.
 fn selection_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
     select_rendering::clone_selected_option_into_select_button(main_thread, select);
-    hooks::invalidate_style_after_validity_change(main_thread, select);
+    invalidate_after_validity_change(main_thread, select);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#reset-a-select%27s-selectedness
@@ -445,7 +445,7 @@ pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, select_element: 
     for option_element in list_of_options(select_element) {
         // 1. If optionElement has a selected attribute, then set optionElement's selectedness to true; otherwise set it
         //    to false.
-        let selected = has_attribute(as_element(main_thread, option_element), "selected");
+        let selected = has_attribute(as_element(main_thread, option_element), ak::fly_string_raw!("selected"));
         option::set_selectedness(main_thread, option_element, selected);
 
         // 2. Set optionElement's dirtiness to false.
@@ -574,7 +574,7 @@ pub(crate) fn type_(main_thread: &MainThread<'_>, select: NodeRef) -> ak::Utf16S
 pub(crate) fn size(main_thread: &MainThread<'_>, select: NodeRef) -> u32 {
     // The multiple, required, and size IDL attributes must reflect the respective content attributes of the same name.
     // The size IDL attribute has a default value of 0.
-    if let Some(size) = attribute(as_element(main_thread, select), "size")
+    if let Some(size) = attribute(as_element(main_thread, select), ak::fly_string_raw!("size"))
         && let Some(size) = parse_non_negative_integer(&code_units(size.units()))
         && size <= 2147483647
     {
@@ -586,9 +586,9 @@ pub(crate) fn size(main_thread: &MainThread<'_>, select: NodeRef) -> u32 {
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-size
 pub(crate) fn set_size(main_thread: &mut MainThread<'_>, select: NodeRef, size: u32) {
     let size = if size > 2147483647 { 0 } else { size };
-    let local_name = ak::Utf16FlyString::from_utf8("size");
+    let local_name = ak::fly_string!("size");
     let value = ak::Utf16String::from_utf8(&size.to_string());
-    set_an_attribute_value(main_thread, select, local_name.raw_identity(), value, 0, 0);
+    set_an_attribute_value(main_thread, select, BorrowedString::of(&local_name), value, None, None);
 }
 
 /// The attribute change steps of select elements.
@@ -615,7 +615,7 @@ pub(crate) fn attribute_change_steps(
         b"multiple" => {
             let is_present = crate::html::presentational_hints::attribute_in_no_namespace(
                 as_element(main_thread, select),
-                "multiple",
+                ak::fly_string_raw!("multiple"),
             )
             .is_some();
             if old_value.is_some() != is_present {
@@ -651,6 +651,6 @@ pub(crate) fn attribute_change_steps(
 
     // AD-HOC: Changing the required or multiple attribute can change whether the select satisfies its constraints.
     if local_name == b"required" || local_name == b"multiple" {
-        hooks::invalidate_style_after_validity_change(main_thread, select);
+        invalidate_after_validity_change(main_thread, select);
     }
 }

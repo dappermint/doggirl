@@ -36,9 +36,9 @@ static StringView candidate_by_trimming_root_trailing_slash(StringView candidate
 
 // Users type addresses without the scheme and often without "www.", so a suggestion is matched in every
 // form the typed text could be a spelling of. Invokes the callback with each form until it returns true.
-static bool matches_any_candidate_form(String const& suggestion_text, auto callback)
+static bool matches_any_form_of(StringView text, auto callback)
 {
-    auto trimmed = candidate_by_trimming_root_trailing_slash(suggestion_text);
+    auto trimmed = candidate_by_trimming_root_trailing_slash(text);
 
     if (callback(trimmed))
         return true;
@@ -59,8 +59,38 @@ static bool matches_any_candidate_form(String const& suggestion_text, auto callb
     return false;
 }
 
-// NB: Prefix matching is ASCII case-insensitive only. Completion candidates are serialized URLs, so
-//     non-ASCII hosts and paths arrive punycoded or percent-encoded and never need Unicode case folding.
+static Optional<String> decoded_form_of_suggestion(String const& suggestion_text)
+{
+    if (!suggestion_text.contains("xn--"sv) && !suggestion_text.contains('%'))
+        return {};
+
+    auto url = URL::Parser::basic_parse(suggestion_text);
+    if (!url.has_value() || url->serialize() != suggestion_text)
+        return {};
+
+    auto decoded_form = url_for_editing(*url);
+    if (decoded_form == suggestion_text)
+        return {};
+    return decoded_form;
+}
+
+static bool is_navigation(AutocompleteSuggestion const& suggestion)
+{
+    return suggestion.source != AutocompleteSuggestionSource::Search
+        && suggestion.source != AutocompleteSuggestionSource::Extension
+        && suggestion.source != AutocompleteSuggestionSource::ChooseSearchEngine;
+}
+
+static bool matches_any_candidate_form(String const& suggestion_text, bool is_navigation, auto callback)
+{
+    if (is_navigation) {
+        if (auto decoded_form = decoded_form_of_suggestion(suggestion_text); decoded_form.has_value() && matches_any_form_of(*decoded_form, callback))
+            return true;
+    }
+    return matches_any_form_of(suggestion_text, callback);
+}
+
+// NB: Prefix matching is ASCII case-insensitive only.
 static String inline_completion_for_candidate(String const& query, StringView candidate)
 {
     auto query_view = query.bytes_as_string_view();
@@ -76,10 +106,10 @@ static String inline_completion_for_candidate(String const& query, StringView ca
     return MUST(builder.to_string());
 }
 
-static String inline_completion_for_suggestion(String const& query, String const& suggestion_text)
+static String inline_completion_for_suggestion(String const& query, String const& suggestion_text, bool is_navigation)
 {
     String completion;
-    matches_any_candidate_form(suggestion_text, [&](StringView candidate) {
+    matches_any_candidate_form(suggestion_text, is_navigation, [&](StringView candidate) {
         completion = inline_completion_for_candidate(query, candidate);
         return !completion.is_empty();
     });
@@ -88,9 +118,11 @@ static String inline_completion_for_suggestion(String const& query, String const
 
 // NB: Unlike completion candidates, search suggestion texts are raw phrases, so the exact-match check
 //     folds Unicode case ("Muller" with a u-umlaut must match "muller" with one).
-static bool suggestion_matches_query_exactly(String const& query, String const& suggestion_text)
+static bool suggestion_matches_query_exactly(String const& query, String const& suggestion_text, bool is_navigation)
 {
-    return matches_any_candidate_form(suggestion_text, [&](StringView candidate) {
+    return matches_any_candidate_form(suggestion_text, is_navigation, [&](StringView candidate) {
+        if (is_navigation)
+            return candidate.equals_ignoring_ascii_case(query);
         return MUST(String::from_utf8(candidate)).equals_ignoring_case(query);
     });
 }
@@ -104,6 +136,11 @@ static Optional<size_t> index_of_suggestion(String const& suggestion_text, Vecto
 
 static Optional<size_t> index_of_suggestion(AutocompleteSuggestion const& needle, Vector<AutocompleteSuggestion> const& suggestions)
 {
+    if (needle.source == AutocompleteSuggestionSource::Extension) {
+        return suggestions.find_first_index_if([&](auto const& suggestion) {
+            return suggestion.source == needle.source && suggestion.extension_suggestion_id == needle.extension_suggestion_id;
+        });
+    }
     return index_of_suggestion_with_same_destination(needle, suggestions);
 }
 
@@ -134,7 +171,7 @@ static Optional<size_t> index_of_exact_search_suggestion(String const& query, Ve
 {
     return suggestions.find_first_index_if([&](auto const& suggestion) {
         return suggestion.source == AutocompleteSuggestionSource::Search
-            && suggestion_matches_query_exactly(query, suggestion.text);
+            && suggestion_matches_query_exactly(query, suggestion.text, false);
     });
 }
 
@@ -146,11 +183,26 @@ static Optional<size_t> index_of_typed_text_suggestion(String const& query, Vect
     return index_of_exact_search_suggestion(query, suggestions);
 }
 
-Optional<URL::URL> url_for_omnibox_destination(StringView text, OmniboxDestinationKind destination_kind, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
+OmniboxDestination resolve_omnibox_destination(StringView text, OmniboxDestinationKind destination_kind, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
 {
-    if (destination_kind == OmniboxDestinationKind::Search && append_tld == AppendTLD::No && search_engine.has_value())
-        return URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(text.trim_whitespace()));
-    return sanitize_url(text, search_engine, append_tld);
+    Optional<URL::URL> search_url;
+    if (search_engine.has_value())
+        search_url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(text.trim_whitespace()));
+
+    auto is_search = destination_kind == OmniboxDestinationKind::Search;
+    if (!is_search || append_tld == AppendTLD::Yes) {
+        auto classified_input = classify_user_input(text, append_tld);
+        if (classified_input.classification == UserInputClassification::InternalURL)
+            return OmniboxNavigation { classified_input.url.release_value() };
+        if (!is_search && classified_input.classification == UserInputClassification::ExternalURL)
+            return OmniboxExternalURL { classified_input.url.release_value(), move(search_url) };
+    }
+
+    if (search_url.has_value())
+        return OmniboxSearch { search_url.release_value() };
+    if (is_search && !search_engine.has_value())
+        return OmniboxNavigation { search_settings_url() };
+    return Empty {};
 }
 
 Omnibox::Omnibox(NonnullOwnPtr<OmniboxSuggestionProvider> provider)
@@ -171,6 +223,7 @@ void Omnibox::begin_editing(String text)
     m_provenance = TextProvenance::UserText;
     m_query = text;
     m_display_text = move(text);
+    m_claimed_extension_input = {};
     m_cursor_at_end = true;
     m_completion_suggestion = {};
     m_retained_engagement_input = {};
@@ -203,6 +256,7 @@ void Omnibox::end_editing()
     m_user_rejected_completion = false;
     m_retained_engagement_input = {};
     m_active_query_id = {};
+    m_claimed_extension_input = {};
     m_provider->cancel();
     close_popup();
 }
@@ -226,6 +280,8 @@ void Omnibox::text_edited(String text, bool cursor_at_end)
 {
     if (!m_is_editing)
         return;
+    if (text != m_query)
+        m_claimed_extension_input = {};
 
     bool had_completion = m_provenance == TextProvenance::InlineCompleted;
     bool had_preview = m_provenance == TextProvenance::RowPreview;
@@ -265,9 +321,11 @@ void Omnibox::text_edited(String text, bool cursor_at_end)
 
     auto kept_completion = false;
     if (!completion_is_suppressed() && !m_is_suspended && previous_completion_suggestion.has_value()) {
-        if (suggestion_matches_query_exactly(m_query, *previous_completion_suggestion)) {
+        auto completion_index = index_of_suggestion(*previous_completion_suggestion, m_suggestions);
+        auto completes_navigation = !completion_index.has_value() || is_navigation(m_suggestions[*completion_index]);
+        if (suggestion_matches_query_exactly(m_query, *previous_completion_suggestion, completes_navigation)) {
             // The user typed out the whole suggestion; there is nothing left to complete.
-        } else if (auto completion = inline_completion_for_suggestion(m_query, *previous_completion_suggestion); !completion.is_empty()) {
+        } else if (auto completion = inline_completion_for_suggestion(m_query, *previous_completion_suggestion, completes_navigation); !completion.is_empty()) {
             // The user typed further into the completion; keep it.
             apply_completion(previous_completion_suggestion.release_value(), move(completion));
             kept_completion = true;
@@ -333,7 +391,16 @@ void Omnibox::set_suspended(bool suspended)
 
     // NB: The rows that arrived while suspended are shown now, as one more delivery.
     if (was_suspended && !suspended) {
-        if (auto held_delivery = exchange(m_delivery_held_while_suspended, {}); held_delivery.has_value())
+        auto held_delivery = exchange(m_delivery_held_while_suspended, {});
+        // Another address bar may have taken ownership while this one was parked. Only then
+        // are its extension row IDs stale. A context menu must keep the selection unchanged.
+        bool has_extension_rows = (!m_suggestions.is_empty() && m_suggestions.first().source == AutocompleteSuggestionSource::Extension)
+            || (held_delivery.has_value() && !held_delivery->suggestions.is_empty() && held_delivery->suggestions.first().source == AutocompleteSuggestionSource::Extension);
+        if (has_extension_rows && m_provider->extension_input_needs_refresh()) {
+            start_query();
+            return;
+        }
+        if (held_delivery.has_value())
             received_suggestions(held_delivery->query_id, move(held_delivery->suggestions), held_delivery->kind);
     }
 }
@@ -383,6 +450,12 @@ void Omnibox::received_suggestions(AutocompleteQueryID query_id, Vector<Autocomp
     m_popup_query_id = query_id;
     m_popup_query = m_query;
     m_suggestions = move(suggestions);
+    for (auto const& suggestion : m_suggestions) {
+        if (suggestion.source == AutocompleteSuggestionSource::Extension && suggestion.text == m_query && suggestion.extension_load_serial.has_value()) {
+            m_claimed_extension_input = ClaimedExtensionInput { suggestion.text, *suggestion.extension_load_serial };
+            break;
+        }
+    }
     m_popup_shows_current_suggestions = false;
     // NB: The selection indexes the old rows, and the chrome may read it while a completion is shown below.
     m_selection = {};
@@ -444,6 +517,9 @@ void Omnibox::stabilize_automatic_default(Vector<AutocompleteSuggestion>& sugges
     auto challenger_index = index_of_automatic_default(suggestions);
     if (!challenger_index.has_value())
         return;
+    auto const& challenger = suggestions[*challenger_index];
+    if (challenger.is_visited_host)
+        return;
 
     // Forward typing may carry a completion into a new generation. Keep it only while it remains a
     // valid default and inline candidate, and is within the inline hysteresis margin of the best
@@ -455,11 +531,10 @@ void Omnibox::stabilize_automatic_default(Vector<AutocompleteSuggestion>& sugges
         auto completion_index = index_of_suggestion(*m_completion_suggestion, suggestions);
         if (completion_index.has_value()) {
             auto const& completion_candidate = suggestions[*completion_index];
-            auto const& challenger = suggestions[*challenger_index];
             if (completion_candidate.can_be_automatically_selected
                 && completion_candidate.can_be_inline_completed
                 && challenger.can_be_inline_completed
-                && !inline_completion_for_suggestion(m_query, completion_candidate.text).is_empty()) {
+                && !inline_completion_for_suggestion(m_query, completion_candidate.text, is_navigation(completion_candidate)).is_empty()) {
                 auto best_inline_relevance = completion_candidate.relevance;
                 for (auto const& suggestion : suggestions) {
                     if (suggestion.can_be_inline_completed)
@@ -483,7 +558,7 @@ void Omnibox::stabilize_automatic_default(Vector<AutocompleteSuggestion>& sugges
     if (!incumbent_index.has_value() || !suggestions[*incumbent_index].can_be_automatically_selected)
         return;
 
-    if (!challenger_is_materially_better(suggestions[*challenger_index], suggestions[*incumbent_index]))
+    if (!challenger_is_materially_better(challenger, suggestions[*incumbent_index]))
         move_suggestion_to_front(suggestions, *incumbent_index);
 }
 
@@ -525,13 +600,13 @@ Optional<size_t> Omnibox::update_completion_for_suggestions(Vector<AutocompleteS
     // stabilize_automatic_default() moves a preserved completion to row 0 so the displayed suffix and
     // Enter action can never refer to different candidates.
     if (m_completion_suggestion.has_value() && suggestions.first().text == *m_completion_suggestion) {
-        if (auto completion = inline_completion_for_suggestion(m_query, *m_completion_suggestion); !completion.is_empty()) {
+        if (auto completion = inline_completion_for_suggestion(m_query, *m_completion_suggestion, is_navigation(suggestions.first())); !completion.is_empty()) {
             apply_completion(*m_completion_suggestion, move(completion));
             return 0;
         }
     }
 
-    if (auto completion = inline_completion_for_suggestion(m_query, suggestions.first().text); !completion.is_empty()) {
+    if (auto completion = inline_completion_for_suggestion(m_query, suggestions.first().text, is_navigation(suggestions.first())); !completion.is_empty()) {
         apply_completion(suggestions.first().text, move(completion));
         return 0;
     }
@@ -641,7 +716,10 @@ void Omnibox::abandon_popup_session()
     m_active_query_id = {};
     m_delivery_held_while_suspended = {};
     close_popup();
-    m_provider->cancel();
+    // Closing just the list leaves an extension keyword active until the user edits it away,
+    // accepts the text or leaves the field.
+    if (m_suggestions.is_empty() || m_suggestions.first().source != AutocompleteSuggestionSource::Extension || m_popup_query != m_query)
+        m_provider->cancel();
 }
 
 bool Omnibox::select_next_suggestion()
@@ -659,6 +737,13 @@ bool Omnibox::select_adjacent_suggestion(StepDirection direction)
     if (!m_is_editing || m_suggestions.is_empty())
         return false;
 
+    // When reopening the list, ask the extension again. Results from the previous callback
+    // are no longer current, and may have changed while the list was closed.
+    if (!m_popup_visible && m_suggestions.first().source == AutocompleteSuggestionSource::Extension) {
+        start_query();
+        return true;
+    }
+
     auto count = m_suggestions.size();
     auto step = direction == StepDirection::Next ? 1 : count - 1;
     auto index = direction == StepDirection::Next ? 0 : count - 1;
@@ -674,6 +759,23 @@ bool Omnibox::select_adjacent_suggestion(StepDirection direction)
     }
 
     highlight_suggestion(index, Selection::Origin::ExplicitChoice);
+    return true;
+}
+
+bool Omnibox::delete_selected_suggestion()
+{
+    if (!m_popup_visible || !m_selection.has_value() || m_popup_query_id != m_active_query_id)
+        return false;
+    auto index = m_selection->index;
+    auto const& row = m_suggestions[index];
+    if (row.source != AutocompleteSuggestionSource::Extension || !row.extension_suggestion_id)
+        return false;
+    if (row.is_deletable) {
+        // Keep the following row selected, or the preceding one for the last row. The first
+        // row is always the user's own input and cannot be deleted.
+        m_provider->delete_extension_suggestion(row.extension_suggestion_id);
+        highlight_suggestion(index + 1 < m_suggestions.size() ? index + 1 : index - 1, Selection::Origin::ExplicitChoice);
+    }
     return true;
 }
 
@@ -698,22 +800,31 @@ void Omnibox::display_suggestion(size_t suggestion_index)
     VERIFY(suggestion_index < m_suggestions.size());
 
     auto const& suggestion_text = m_suggestions[suggestion_index].text;
+    auto navigates = is_navigation(m_suggestions[suggestion_index]);
 
-    if (suggestion_matches_query_exactly(m_query, suggestion_text)) {
+    if (suggestion_matches_query_exactly(m_query, suggestion_text, navigates)) {
         restore_query_display();
         return;
     }
 
-    if (auto completion = inline_completion_for_suggestion(m_query, suggestion_text); !completion.is_empty()) {
+    if (auto completion = inline_completion_for_suggestion(m_query, suggestion_text, navigates); !completion.is_empty()) {
         apply_completion(suggestion_text, move(completion));
         return;
     }
 
+    if (auto decoded_form = decoded_form_of_suggestion(suggestion_text); navigates && decoded_form.has_value()) {
+        apply_preview(decoded_form.release_value());
+        return;
+    }
     apply_preview(suggestion_text);
 }
 
 void Omnibox::commit_suggestion(AutocompleteSuggestion suggestion, bool should_record_engagement, bool was_explicit)
 {
+    if (suggestion.source == AutocompleteSuggestionSource::Extension) {
+        accept_extension_input(suggestion.text, suggestion.extension_load_serial, suggestion.extension_suggestion_id);
+        return;
+    }
     auto destination_kind = suggestion.source == AutocompleteSuggestionSource::Search
         ? OmniboxDestinationKind::Search
         : OmniboxDestinationKind::URL;
@@ -739,8 +850,23 @@ void Omnibox::commit_suggestion_text(String text, OmniboxDestinationKind destina
     commit(move(text), destination_kind);
 }
 
+bool Omnibox::accept_extension_input(String const& text, Optional<u64> load_serial, u64 suggestion_id)
+{
+    if (!m_provider->accept_extension_input(text, load_serial, suggestion_id))
+        return false;
+    close_popup();
+    if (on_extension_input_accepted)
+        on_extension_input_accepted();
+    return true;
+}
+
 void Omnibox::commit_verbatim(String text)
 {
+    Optional<u64> load_serial;
+    if (m_claimed_extension_input.has_value() && m_claimed_extension_input->text == text)
+        load_serial = m_claimed_extension_input->load_serial;
+    if (accept_extension_input(text, load_serial))
+        return;
     auto destination_kind = classify_user_input(text).classification != UserInputClassification::Search
         ? OmniboxDestinationKind::URL
         : OmniboxDestinationKind::Search;
@@ -757,6 +883,8 @@ void Omnibox::adopt_display_text_as_query()
 {
     m_provenance = TextProvenance::UserText;
     m_completion_suggestion = {};
+    if (m_query != m_display_text)
+        m_claimed_extension_input = {};
     m_query = m_display_text;
 }
 
@@ -785,6 +913,8 @@ Omnibox::EditingIcon Omnibox::editing_icon() const
         return search_icon;
 
     if (auto suggestion = suggestion_for_return(); suggestion.has_value()) {
+        if (suggestion->source == AutocompleteSuggestionSource::Extension)
+            return { .kind = EditingIcon::Kind::Extension, .favicon_png = {} };
         if (suggestion->source == AutocompleteSuggestionSource::Search || suggestion->source == AutocompleteSuggestionSource::ChooseSearchEngine)
             return search_icon;
         Optional<ByteBuffer const&> favicon_png;
@@ -920,6 +1050,7 @@ void Omnibox::commit(String text, OmniboxDestinationKind destination_kind)
 void Omnibox::navigate_directly_to_query(String text)
 {
     m_query = text;
+    m_claimed_extension_input = {};
     m_retained_engagement_input = {};
     abandon_popup_session();
     commit_verbatim(move(text));

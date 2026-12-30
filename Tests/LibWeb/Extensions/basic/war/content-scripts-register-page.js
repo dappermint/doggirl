@@ -13,7 +13,7 @@ addEventListener("message", async event => {
     };
     const matches = [`*://registered.executescript.localhost/*content-scripts-registered-${id}*`];
     await browser.scripting.registerContentScripts([
-        { id: `reporter-${id}`, matches, js: ["war/scripting/registered.js"], persistAcrossSessions: false },
+        { id: `reporter-${id}`, matches, js: ["scripting/registered.js"], persistAcrossSessions: false },
     ]);
     let loads = 0;
     const colorOfPage = async () => {
@@ -38,13 +38,23 @@ addEventListener("message", async event => {
     lines.push(`register: ${await describe(registering)}`);
     lines.push(`color: ${await colorOfPage()}`);
     const script = await registering;
-    lines.push(`unregister: ${await describe(script.unregister())}`);
+    const first = describe(script.unregister());
+    const second = describe(script.unregister());
+    lines.push(`unregister: ${await first}`);
+    lines.push(`unregister while pending: ${await second}`);
     lines.push(`unregister again: ${await describe(script.unregister())}`);
     lines.push(`color after unregister: ${await colorOfPage()}`);
 
-    const file = await browser.contentScripts.register({ matches, css: [{ file: "war/scripting/registered.css" }] });
+    const file = await browser.contentScripts.register({ matches, css: [{ file: "./scripting/registered.css" }] });
     lines.push(`color of a file: ${await colorOfPage()}`);
-    await file.unregister();
+    let withFunction;
+    try {
+        withFunction = await describe(file.unregister(() => {}));
+    } catch (error) {
+        withFunction = `threw: ${error.message}`;
+    }
+    lines.push(`unregister with a function: ${withFunction}`);
+    lines.push(`unregister after that: ${await describe(file.unregister())}`);
     lines.push(
         `host without permission: ${await describe(browser.contentScripts.register({ ...options, matches: ["https://example.com/*"] }))}`
     );

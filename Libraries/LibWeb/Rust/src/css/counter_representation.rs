@@ -15,6 +15,7 @@ use crate::css::css_enums::symbols_type;
 use crate::css::css_string::CssString;
 use crate::css::style_value::CounterStylePayload;
 use crate::css::style_value::StyleValueData;
+use crate::layout::text_chunker::GraphemeSegmenter;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -99,7 +100,7 @@ impl RegisteredCounterStyles {
 #[derive(Clone, Default)]
 pub(crate) struct CounterStyleScope {
     pub(crate) parent: Option<u32>,
-    pub(crate) styles: Arc<RegisteredCounterStyles>,
+    pub(crate) styles: Option<Arc<RegisteredCounterStyles>>,
 }
 
 /// Every tree scope's registered counter styles, keyed by the tree scope's identity.
@@ -121,7 +122,9 @@ impl CounterStyleRegistry {
         let mut remaining_hops = self.scopes.len() + 1;
         while let Some(current) = scope_id {
             let scope = self.scopes.get(&current)?;
-            if let Some(style) = scope.styles.0.get(name) {
+            if let Some(styles) = &scope.styles
+                && let Some(style) = styles.0.get(name)
+            {
                 return Some(style);
             }
             remaining_hops = remaining_hops.checked_sub(1)?;
@@ -266,12 +269,40 @@ pub(crate) fn resolve_counter_style_value(
     registry.lookup(tree_scope, name.units()).cloned()
 }
 
-// C++ computes `value % symbol_list.size()` and `value - 1 % ...` in the unsigned type the size
-// brings to the expression, so a negative value wraps rather than indexing backwards. Only the
-// cyclic system reaches these with a negative value - every other one takes the absolute value
-// first - but the wrap is observable there, so it is reproduced exactly.
-fn wrapping_index(value: i64, modulus: usize) -> usize {
-    ((value as u64) % (modulus as u64)) as usize
+/// The most UTF-16 units that the repeated symbols of a representation, or the copies of its pad symbol, may take.
+const MAX_REPEATED_LENGTH: u64 = 150;
+
+/// Whether `count` copies of `symbol` after `length` units would be too long.
+// https://drafts.csswg.org/css-counter-styles-3/#counter-styles
+// User agents must support representations at least 60 Unicode codepoints long, but they may choose to instead use the
+// fallback style for representations that would be longer than 60 codepoints.
+fn repeats_too_much(length: usize, symbol: &[u16], count: u64) -> bool {
+    let repeated_length = (symbol.len() as u64).saturating_mul(count);
+    count > 1 && repeated_length.saturating_add(length as u64) > MAX_REPEATED_LENGTH
+}
+
+/// Appends `count` copies of `symbol`, or appends nothing and returns false where the repetition would be too long.
+fn append_repeated(representation: &mut Vec<u16>, symbol: &[u16], count: u64) -> bool {
+    if repeats_too_much(representation.len(), symbol, count) {
+        return false;
+    }
+    if !symbol.is_empty() {
+        representation.extend_from_slice(&symbol.repeat(count as usize));
+    }
+    true
+}
+
+/// The index of the symbol for `value` among `count` symbols that repeat, before the first one for a negative value too.
+fn wrapping_index(value: i64, count: usize) -> usize {
+    value.rem_euclid(count as i64) as usize
+}
+
+fn grapheme_cluster_count(text: &[u16]) -> usize {
+    let segmenter = GraphemeSegmenter::new(text);
+    std::iter::successors(segmenter.next_boundary(0, false), |&boundary| {
+        segmenter.next_boundary(boundary, false)
+    })
+    .count()
 }
 
 impl CounterStyle {
@@ -285,7 +316,21 @@ impl CounterStyle {
         else {
             return false;
         };
-        symbols.len() == 1 && self.range.len() == 1 && self.range[0].start == i32::MIN && self.range[0].end == i32::MAX
+        symbols.len() == 1
+            && self.range.len() == 1
+            && self.range[0].start == i32::MIN
+            && self.range[0].end == i32::MAX
+            && !self.pads_too_much(&symbols[0])
+    }
+
+    /// Whether `representation`, with no negative sign, needs so much padding that the fallback style represents the
+    /// value instead.
+    fn pads_too_much(&self, representation: &[u16]) -> bool {
+        if self.pad_minimum_length <= 0 {
+            return false;
+        }
+        let difference = i64::from(self.pad_minimum_length) - grapheme_cluster_count(representation) as i64;
+        difference > 0 && repeats_too_much(0, &self.pad_symbol, difference as u64)
     }
 
     /// https://drafts.csswg.org/css-counter-styles-3/#counter-style-negative
@@ -323,7 +368,7 @@ impl CounterStyle {
             .range
             .iter()
             .any(|entry| entry.start == i32::MIN && entry.end == i32::MAX);
-        !represents_every_value || rest.iter().any(|symbol| symbol != first)
+        !represents_every_value || rest.iter().any(|symbol| symbol != first) || self.pads_too_much(first)
     }
 
     /// The representation before the pad and the negative sign are applied, or nothing when this
@@ -364,8 +409,8 @@ impl CounterStyle {
                     let reps = value / weight;
 
                     // 4. Append symbol to S reps times.
-                    for _ in 0..reps {
-                        representation.extend_from_slice(symbol);
+                    if !append_repeated(&mut representation, symbol, reps as u64) {
+                        return None;
                     }
 
                     // 5. Decrement value by weight * reps.
@@ -459,11 +504,8 @@ impl CounterStyle {
 
                         // 3. Append the chosen symbol to S a number of times equal to the
                         //    representation length. Finally, return S.
-                        let mut representation = Vec::with_capacity(chosen.len() * representation_length as usize);
-                        for _ in 0..representation_length {
-                            representation.extend_from_slice(chosen);
-                        }
-                        Some(representation)
+                        let mut representation = Vec::new();
+                        append_repeated(&mut representation, chosen, representation_length).then_some(representation)
                     }
                 }
             }
@@ -748,6 +790,15 @@ fn generate_an_extended_cjk_representation(mut value: i64, style: ExtendedCjkSty
     for group_index in (0..groups.len()).rev() {
         let group_value = groups[group_index];
 
+        // 8. For the Korean styles, insert a space (" " U+0020) between each group.
+        // NB: A group of zeros has no text to separate from the others.
+        if matches!(style, KoreanHangulFormal | KoreanHanjaInformal | KoreanHanjaFormal)
+            && group_value != 0
+            && !representation.is_empty()
+        {
+            representation.push(u16::from(b' '));
+        }
+
         let mut digits = Vec::new();
         let mut remaining = group_value;
         while remaining > 0 {
@@ -829,11 +880,6 @@ fn generate_an_extended_cjk_representation(mut value: i64, style: ExtendedCjkSty
         if group_value != 0 && group_index != 0 {
             representation.extend_from_slice(characters.group_markers[group_index - 1]);
         }
-
-        // 8. For the Korean styles, insert a space (" " U+0020) between each group.
-        if matches!(style, KoreanHangulFormal | KoreanHanjaInformal | KoreanHanjaFormal) && group_index != 0 {
-            representation.push(u16::from(b' '));
-        }
     }
 
     // 10. If the counter value was negative, prepend the appropriate negative sign character.
@@ -869,7 +915,8 @@ pub(crate) fn generate_a_counter_representation<'a>(
     for _ in 0..=registry
         .scopes
         .values()
-        .map(|scope| scope.styles.0.len())
+        .filter_map(|scope| scope.styles.as_ref())
+        .map(|styles| styles.0.len())
         .sum::<usize>()
         + 2
     {
@@ -924,24 +971,29 @@ pub(crate) fn generate_a_counter_representation<'a>(
         // https://drafts.csswg.org/css-counter-styles-3/#counter-style-pad
         // Let difference be the provided <integer> minus the number of grapheme clusters in the
         // initial representation for the counter value.
-        // FIXME: We should be counting grapheme clusters here.
-        let mut difference = counter_style.pad_minimum_length - representation.len() as i32;
+        // OPTIMIZATION: Without a minimum length there is nothing to prepend, so nothing is counted.
+        let pads = counter_style.pad_minimum_length > 0;
+        let mut difference = if pads {
+            i64::from(counter_style.pad_minimum_length) - grapheme_cluster_count(&representation) as i64
+        } else {
+            0
+        };
 
         // If the counter value is negative and the counter style uses a negative sign, further
         // reduce difference by the number of grapheme clusters in the counter style's negative
         // descriptor's <symbol>(s).
-        // FIXME: We should be counting grapheme clusters here.
-        if value_is_negative_and_uses_negative_sign {
-            difference -= counter_style.negative_prefix.len() as i32 + counter_style.negative_suffix.len() as i32;
+        if pads && value_is_negative_and_uses_negative_sign {
+            difference -= (grapheme_cluster_count(&counter_style.negative_prefix)
+                + grapheme_cluster_count(&counter_style.negative_suffix)) as i64;
         }
 
         // If difference is greater than zero, prepend difference copies of the specified <symbol>
         // to the representation.
         if difference > 0 {
-            let mut padded =
-                Vec::with_capacity(counter_style.pad_symbol.len() * difference as usize + representation.len());
-            for _ in 0..difference {
-                padded.extend_from_slice(&counter_style.pad_symbol);
+            let mut padded = Vec::new();
+            if !append_repeated(&mut padded, &counter_style.pad_symbol, difference as u64) {
+                counter_style = fall_back_to(counter_style);
+                continue;
             }
             padded.append(&mut representation);
             representation = padded;
@@ -998,10 +1050,7 @@ pub(crate) fn publish_counter_styles(
     parent: Option<u32>,
     styles: Option<Arc<RegisteredCounterStyles>>,
 ) {
-    let scope = CounterStyleScope {
-        parent,
-        styles: styles.unwrap_or_default(),
-    };
+    let scope = CounterStyleScope { parent, styles };
     host.queue_change(crate::render_state::ArenaChange::Layout(
         crate::layout::layout_changes::LayoutChange::CounterStyles { tree_scope, scope },
     ));

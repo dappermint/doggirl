@@ -11,6 +11,7 @@
 use std::rc::Rc;
 
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Visitor, Vm};
 
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
@@ -47,6 +48,10 @@ pub(crate) struct StorageBottle {
 unsafe impl Trace for StorageBottle {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.environment.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_field(|bottle: &Self| &bottle.environment)
     }
 }
 
@@ -87,6 +92,10 @@ impl StorageBottle {
     /// https://infra.spec.whatwg.org/#map-getting-the-keys
     pub(crate) fn keys(&self) -> Vec<Utf16String> {
         self.mirror.keys(&self.requester())
+    }
+
+    pub(crate) fn contains_key(&self, key: &Utf16String) -> bool {
+        self.mirror.contains_key(&self.requester(), key)
     }
 
     pub(crate) fn get(&self, key: &Utf16String) -> Option<Utf16String> {

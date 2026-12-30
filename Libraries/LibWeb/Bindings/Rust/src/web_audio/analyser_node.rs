@@ -8,34 +8,29 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 
-use ak::Utf16String;
 use ak::math;
 use libjs_rust::api::{
     ArrayBufferOrder, TypedArrayBase, is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record,
     typed_array_length,
 };
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::web_audio::control_message::FfiSharedCppObject;
-use libweb_rust::web_audio::rendering::analyser_render_node::create_analyser_render_node;
-use libweb_rust::web_audio::rendering::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
-use libweb_rust::web_audio::rendering::fft::{FFT, FFTDirection};
-use libweb_rust::web_audio::rendering::node_message::SharedCppObject;
+use libweb_webaudio::control_message::FfiSharedCppObject;
+use libweb_webaudio::rendering::analyser_render_node::create_analyser_render_node;
+use libweb_webaudio::rendering::audio_frame_ring::{AudioFrameRing, AudioFrameRingCallbacks};
+use libweb_webaudio::rendering::fft::{FFT, FFTDirection};
+use libweb_webaudio::rendering::node_message::SharedCppObject;
 
 use super::audio_array::overwrite_float32_array;
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#AnalyserNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AnalyserNode {
     node: AudioNode,
     fft_size: Cell<u32>,
@@ -62,29 +57,7 @@ pub(crate) struct AnalyserNode {
     frequency_data_cache_time: Cell<Option<f64>>,
 }
 
-impl Inherits<AudioNode> for AnalyserNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for AnalyserNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for AnalyserNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(AnalyserNode, AudioNode);
 
 // https://webaudio.github.io/web-audio-api/#dom-analysernode-fftsize
 // The maximum allowed fftSize; the node must keep this many past sample-frames around so
@@ -132,15 +105,9 @@ impl AnalyserNode {
 
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#AnalyserNode
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
-
         // FIXME: Set tail-time to no
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
         node.history.borrow_mut().resize(MAX_FFT_SIZE as usize, 0.);
         let mut callbacks = std::mem::MaybeUninit::uninit();
         let ring = unsafe { web_audio_analyser_create_ring(callbacks.as_mut_ptr()) };
@@ -437,9 +404,9 @@ impl AnalyserNode {
     #[allow(clippy::manual_range_contains, reason = "preserve the C++ validation")]
     pub(crate) fn set_fft_size(&self, _: &BrandedCallContext<'_>, fft_size: u32) -> WebIdlResult<()> {
         if fft_size < 32 || fft_size > MAX_FFT_SIZE || !fft_size.is_power_of_two() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node fftSize not a power of 2 between 32 and 32768"),
+                "Analyser node fftSize not a power of 2 between 32 and 32768",
             ));
         }
         self.set_fft_size_without_validation(fft_size);
@@ -448,9 +415,9 @@ impl AnalyserNode {
 
     pub(crate) fn set_max_decibels(&self, _: &BrandedCallContext<'_>, max_decibels: f64) -> WebIdlResult<()> {
         if self.min_decibels.get() >= max_decibels {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node minDecibels greater than maxDecibels"),
+                "Analyser node minDecibels greater than maxDecibels",
             ));
         }
         self.max_decibels.set(max_decibels);
@@ -459,9 +426,9 @@ impl AnalyserNode {
 
     pub(crate) fn set_min_decibels(&self, _: &BrandedCallContext<'_>, min_decibels: f64) -> WebIdlResult<()> {
         if min_decibels >= self.max_decibels.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node minDecibels greater than maxDecibels"),
+                "Analyser node minDecibels greater than maxDecibels",
             ));
         }
         self.min_decibels.set(min_decibels);
@@ -474,9 +441,9 @@ impl AnalyserNode {
         smoothing_time_constant: f64,
     ) -> WebIdlResult<()> {
         if smoothing_time_constant > 1. || smoothing_time_constant < 0. {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node smoothingTimeConstant not between 0.0 and 1.0"),
+                "Analyser node smoothingTimeConstant not between 0.0 and 1.0",
             ));
         }
         self.smoothing_time_constant.set(smoothing_time_constant);
@@ -485,21 +452,21 @@ impl AnalyserNode {
 
     pub(crate) fn validate_options(options: &AnalyserOptions) -> WebIdlResult<()> {
         if options.min_decibels >= options.max_decibels {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node minDecibels greater than maxDecibels"),
+                "Analyser node minDecibels greater than maxDecibels",
             ));
         }
         if options.smoothing_time_constant > 1. || options.smoothing_time_constant < 0. {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node smoothingTimeConstant not between 0.0 and 1.0"),
+                "Analyser node smoothingTimeConstant not between 0.0 and 1.0",
             ));
         }
         if options.fft_size < 32 || options.fft_size > MAX_FFT_SIZE || !options.fft_size.is_power_of_two() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Analyser node fftSize not a power of 2 between 32 and 32768"),
+                "Analyser node fftSize not a power of 2 between 32 and 32768",
             ));
         }
         Ok(())

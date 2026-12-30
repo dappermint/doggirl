@@ -28,7 +28,8 @@ pub mod object_flag {
     pub const HAS_UNIMPLEMENTED_PROPERTIES: u16 = 1 << 12;
     pub const IS_HTMLDDA: u16 = 1 << 13;
     pub const IS_GLOBAL_OBJECT_ACCESSOR: u16 = 1 << 14;
-    pub const HAS_LAZY_NATIVE_LENGTH_AND_NAME: u16 = 1 << 15;
+    /// The object has other properties than those of its shape, so nothing may cache that the shape lacks one.
+    pub const HAS_PROPERTIES_BEYOND_SHAPE: u16 = 1 << 15;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +73,8 @@ pub struct Object {
     pub named_properties: Cell<*mut Value>,
     /// The packed or holey elements. A plain object has its inline storage start here instead, as long as
     /// `named_properties` points at this word, and moves it out of the way for its first indexed property. Nothing may
-    /// read this word without knowing that the object has packed, holey or dictionary indexed storage.
+    /// read this word of a plain object without knowing that the object has packed, holey or dictionary indexed
+    /// storage. An array always has a dedicated word here, null when it has no storage.
     pub indexed_elements: Cell<*mut Value>,
     pub inline_named_storage: [Cell<Value>; 0],
 }
@@ -86,15 +88,6 @@ const _: () = {
 
 const _: () = assert!(size_of::<Object>() == 32);
 const _: () = assert!(core::mem::offset_of!(Object, inline_named_storage) == size_of::<Object>());
-
-/// Mirrors the Variant<Auto, Detached, size_t> the interpreter reads: the length first, then the alternative's index.
-#[repr(C)]
-pub struct ByteLengthSlot {
-    pub length: Cell<usize>,
-    pub alternative_index: Cell<u8>,
-}
-
-pub const BYTE_LENGTH_LENGTH_INDEX: u8 = 2;
 
 /// Mirrors JS::TypedArrayBase::Kind, in the order of JS_ENUMERATE_TYPED_ARRAYS.
 pub mod typed_array_kind {
@@ -114,13 +107,29 @@ pub mod typed_array_kind {
 
 pub const TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID: usize = usize::MAX;
 
+/// What a view, a typed array or a DataView, sees of its buffer. Both keep it right after their object, so compiled
+/// code reads it alike in both.
+#[repr(C)]
+pub struct ViewWindow {
+    /// The length of a typed array, in elements, or the byte length of a DataView, if it has one: otherwise it is auto
+    /// or detached, as `length_alternative` says (see `ByteLength::into_parts()`), and this is zero.
+    pub length: Cell<usize>,
+    /// How far int32 indices reach into the view through `cached_data_offset`, which is what the interpreter and
+    /// compiled code check them against, as unsigned: the length, or 2^31 if that is less, which no int32 index
+    /// reaches. Zero while there is no cached offset.
+    pub indexable_length: Cell<u32>,
+    pub length_alternative: Cell<u8>,
+    pub byte_offset: Cell<usize>,
+    /// The offset of the view's data in the cage, while its buffer can say where that is (see
+    /// `ArrayBuffer::cacheable_view_data_offset()`), and `TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID` otherwise.
+    pub cached_data_offset: Cell<usize>,
+}
+
 #[repr(C)]
 pub struct TypedArrayBase {
     pub base: Object,
+    pub window: ViewWindow,
     pub kind: Cell<u8>,
     pub element_size: Cell<u8>,
-    pub array_length: ByteLengthSlot,
-    pub byte_offset: Cell<usize>,
-    pub cached_data_offset: Cell<usize>,
     pub storage: TypedArrayBaseStorage,
 }

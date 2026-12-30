@@ -1,8 +1,34 @@
 count: 25
+source window: true
+hidden: false
 2000: (no url) id=string active=false
 1025: https://t<token>.seen.sessions.test/25 id=string active=false
 none: []
 too many: maxResults must be an integer from 0 to 25
+unknown filter: Type error for parameter filter (Unexpected property "limit") for sessions.getRecentlyClosed.
+extra filter: Incorrect argument types for sessions.getRecentlyClosed.
+extra restore id: Incorrect argument types for sessions.restore.
 unknown id: Could not restore object using sessionId 1.
 empty id: Invalid sessionId.
 restore: The closed tabs are not available
+filter with toJSON: 0
+restore with toJSON: The sessionId is not a string
+forget with toJSON: Incorrect argument types for sessions.forgetClosedTab.
+wrong window: Could not find the closed tab in this window
+source still open: Could not find the closed tab in this window
+unknown window: Invalid window ID: 99999999
+unknown session: Could not find closed tab using sessionId missing.
+extra argument: Incorrect argument types for sessions.forgetClosedTab.
+double callback slot for list: Incorrect argument types for sessions.getRecentlyClosed.
+double callback slot for restore: Incorrect argument types for sessions.restore.
+double callback slot for forget: Incorrect argument types for sessions.forgetClosedTab.
+list with callback: []
+forget: undefined
+forget again: Could not find the closed tab in this window
+remaining: 24, first true, second false
+current window: undefined
+same session: true
+gone window: -1
+other live window: Could not find the closed tab in this window
+forget after window closed: undefined
+forgotten session gone: true

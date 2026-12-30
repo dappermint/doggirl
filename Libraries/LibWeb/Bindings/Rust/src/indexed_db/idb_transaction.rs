@@ -12,25 +12,26 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Vm};
+use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm};
 
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::dom_string_list::DOMStringList;
-use crate::indexed_db::cpp::{DomException, devtools_client_is_active, notify_devtools_of_committed_changes};
+use crate::indexed_db::cpp::{devtools_client_is_active, notify_devtools_of_committed_changes};
 use crate::indexed_db::idb_database::{IDBDatabase, IDBTransactionDurability};
 use crate::indexed_db::idb_index::IDBIndex;
-use crate::indexed_db::idb_object_store::{IDBObjectStore, invalid_state_error, not_found_error};
+use crate::indexed_db::idb_object_store::IDBObjectStore;
 use crate::indexed_db::idb_request::AnyIDBRequest;
 use crate::indexed_db::internal::algorithms::{abort_a_transaction, commit_a_transaction, create_a_sorted_name_list};
 use crate::indexed_db::internal::mutation_log::{MutationLog, MutationLogRef, TransactionChanges};
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::internal::request_list::RequestList;
 use crate::indexed_db::remote;
+use crate::webidl::dom_exception::AnyDOMException;
 use libwebcommon_rust::indexed_db::backend::{Mode, Request};
 
 /// The enumeration IDBTransactionMode of IndexedDB/IDBTransaction.idl.
@@ -77,10 +78,10 @@ pub(crate) struct IDBTransaction {
     state: Cell<TransactionState>,
 
     // A transaction has a error which is set if the transaction is aborted.
-    error: GcRefCell<Option<DomException>>,
+    error: GcRefCell<Option<AnyDOMException>>,
 
     // A transaction has an associated upgrade request
-    associated_request: Cell<Option<AnyIDBRequest>>,
+    associated_request: RecordedCell<Option<AnyIDBRequest>>,
 
     // AD-HOC: We need to track abort state separately, since we cannot rely on only the error.
     aborted: Cell<bool>,
@@ -112,9 +113,7 @@ impl Wrappable for IDBTransaction {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
-}
 
-impl GetTheParent for IDBTransaction {
     fn get_the_parent(&self) -> Option<CppEventTarget> {
         // https://w3c.github.io/IndexedDB/#transaction-construct
         // A transaction’s get the parent algorithm returns the transaction’s connection.
@@ -137,7 +136,7 @@ impl IDBTransaction {
             durability,
             state: Cell::new(TransactionState::Active),
             error: GcRefCell::new(None),
-            associated_request: Cell::new(None),
+            associated_request: RecordedCell::new(None),
             aborted: Cell::new(false),
             scope: GcRefCell::new(scope.to_vec()),
             request_list: RequestList::new(defer),
@@ -204,7 +203,7 @@ impl IDBTransaction {
         self.state.get()
     }
 
-    pub(crate) fn error_object(&self) -> Option<DomException> {
+    pub(crate) fn error_object(&self) -> Option<AnyDOMException> {
         self.error.borrow().clone()
     }
 
@@ -238,7 +237,7 @@ impl IDBTransaction {
         self.cleanup_event_loop.borrow().as_ref().map(CppCell::as_ptr)
     }
 
-    pub(crate) fn set_error(&self, vm: &Vm, error: Option<DomException>) {
+    pub(crate) fn set_error(&self, vm: &Vm, error: Option<AnyDOMException>) {
         *self.error.borrow_mut(vm) = error;
     }
 
@@ -279,6 +278,39 @@ impl IDBTransaction {
 
     pub(crate) fn is_active(&self) -> bool {
         self.state.get() == TransactionState::Active
+    }
+
+    /// Throws if the transaction is not active, which `action` says the purpose of.
+    pub(crate) fn check_that_it_is_active(&self, action: &str) -> WebIdlResult<()> {
+        if self.is_active() {
+            return Ok(());
+        }
+        Err(Exception::dom(
+            "TransactionInactiveError",
+            &format!("Transaction is not active while {action}"),
+        ))
+    }
+
+    /// Throws if the transaction is a read-only transaction, which `action` says the purpose of.
+    pub(crate) fn check_that_it_can_write(&self, action: &str) -> WebIdlResult<()> {
+        if !self.is_readonly() {
+            return Ok(());
+        }
+        Err(Exception::dom(
+            "ReadOnlyError",
+            &format!("Transaction is read-only while {action}"),
+        ))
+    }
+
+    /// Throws if the transaction is not an upgrade transaction.
+    pub(crate) fn check_that_it_is_an_upgrade(&self) -> WebIdlResult<()> {
+        if self.is_upgrade_transaction() {
+            return Ok(());
+        }
+        Err(Exception::dom(
+            "InvalidStateError",
+            "Transaction is not an upgrade transaction",
+        ))
     }
 
     pub(crate) fn object_store_named(&self, name: &Utf16String) -> Option<ObjectStoreRef> {
@@ -431,15 +463,15 @@ impl IDBTransaction {
         Ok(self.connection)
     }
 
-    pub(crate) fn error(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
-        Ok(self.error_object().map(|error| error.wrapper(cx)))
+    pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyDOMException>> {
+        Ok(self.error_object())
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbtransaction-abort
     pub(crate) fn abort(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this's state is committing or finished, then throw an "InvalidStateError" DOMException.
         if this.state.get() == TransactionState::Committing || this.state.get() == TransactionState::Finished {
-            return Err(invalid_state_error("Transaction is ending"));
+            return Err(Exception::dom("InvalidStateError", "Transaction is ending"));
         }
 
         // 2. Run abort a transaction with this and null.
@@ -451,7 +483,10 @@ impl IDBTransaction {
     pub(crate) fn commit(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this's state is not active, then throw an "InvalidStateError" DOMException.
         if this.state.get() != TransactionState::Active {
-            return Err(invalid_state_error("Transaction is not active while committing"));
+            return Err(Exception::dom(
+                "InvalidStateError",
+                "Transaction is not active while committing",
+            ));
         }
 
         // 2. Run commit a transaction with this.
@@ -468,12 +503,15 @@ impl IDBTransaction {
     ) -> WebIdlResult<Ref<IDBObjectStore>> {
         // 1. If this's state is finished, then throw an "InvalidStateError" DOMException.
         if this.state.get() == TransactionState::Finished {
-            return Err(invalid_state_error("Transaction is finished"));
+            return Err(Exception::dom("InvalidStateError", "Transaction is finished"));
         }
 
         // 2. Let store be the object store named name in this's scope, or throw a "NotFoundError" DOMException if none.
         let Some(store) = this.object_store_named(&name) else {
-            return Err(not_found_error("Object store not found in transactions scope"));
+            return Err(Exception::dom(
+                "NotFoundError",
+                "Object store not found in transactions scope",
+            ));
         };
 
         // 3. Return an object store handle associated with store and this.

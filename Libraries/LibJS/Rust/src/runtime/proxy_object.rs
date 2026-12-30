@@ -5,7 +5,6 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 use std::collections::HashSet;
 
 use ak::Utf16String;
@@ -18,20 +17,21 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::member::Member;
-use crate::layout::object::{IndexedStorageKind, Object};
+use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     call, call_function_object, create_list_from_array_like, is_compatible_property_descriptor,
 };
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::function_prototype::STACK_ARGUMENT_CAPACITY;
 use crate::runtime::object::{
-    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, KnownOwnProperty, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, StackFrameInfo,
+    CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, KnownOwnProperty,
+    MayInterfereWithIndexedPropertyAccess, ObjectMethods, PropertyLookupPhase, SetResult, StackFrameInfo,
 };
 use crate::runtime::property_descriptor::{PropertyDescriptor, from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
@@ -42,137 +42,36 @@ use crate::runtime::value::same_value;
 //       since the compiler may decide to optimize tail/sibling calls into loops.
 //       So instead we keep track of the recursion depth and throw a TypeError if it exceeds a certain limit.
 
-const MAX_PROXY_RECURSION_DEPTH: u32 = 10000;
-
-pub(crate) struct RecursionDepthUpdater<'vm> {
-    depth: &'vm Cell<u32>,
+thread_local! {
+    static RECURSION_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-impl<'vm> RecursionDepthUpdater<'vm> {
-    #[inline(always)]
-    fn new(vm: &'vm Vm) -> (Self, u32) {
-        let next = vm.proxy_recursion_depth.get() + 1;
-        vm.proxy_recursion_depth.set(next);
-        (
-            Self {
-                depth: &vm.proxy_recursion_depth,
-            },
-            next,
-        )
+const MAX_PROXY_RECURSION_DEPTH: u32 = 10000;
+
+struct RecursionDepthUpdater;
+
+impl RecursionDepthUpdater {
+    fn new() -> Self {
+        RECURSION_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
     }
 }
 
-impl Drop for RecursionDepthUpdater<'_> {
-    #[inline(always)]
+impl Drop for RecursionDepthUpdater {
     fn drop(&mut self) {
-        self.depth.set(self.depth.get() - 1);
+        RECURSION_DEPTH.with(|depth| depth.set(depth.get() - 1));
     }
 }
 
 /// LIMIT_PROXY_RECURSION_DEPTH(): counts the running trap for as long as the returned updater lives.
-#[inline(always)]
-pub(crate) fn limit_proxy_recursion_depth(vm: &Vm) -> ThrowCompletionOr<RecursionDepthUpdater<'_>> {
-    let (recursion_depth_updater, depth) = RecursionDepthUpdater::new(vm);
-    if depth >= MAX_PROXY_RECURSION_DEPTH {
+fn limit_proxy_recursion_depth(vm: &Vm) -> ThrowCompletionOr<RecursionDepthUpdater> {
+    let recursion_depth_updater = RecursionDepthUpdater::new();
+    // NB: The stack can run out before the depth reaches its limit: a proxy can be reached with little of it left, and
+    //     some internal methods take more of it than others.
+    if RECURSION_DEPTH.with(Cell::get) >= MAX_PROXY_RECURSION_DEPTH || vm.did_reach_stack_space_limit() {
         return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
     }
     Ok(recursion_depth_updater)
-}
-
-/// Inline lookup for an own non-accessor proxy trap on an ordinary handler object.
-/// Returns `Some(Some(fn))` for a function trap, `Some(None)` for a nullish trap, or `None` to fall back to `GetMethod`.
-#[inline]
-pub(crate) fn get_proxy_trap_inline(
-    handler: Gc<Object>,
-    trap_name: &PropertyKey,
-) -> Option<Option<Gc<FunctionObject>>> {
-    if core::ptr::fn_addr_eq(handler.methods().internal_get, ORDINARY_OBJECT_METHODS.internal_get)
-        && handler.own_string_keyed_properties_are_in_shape()
-        && !handler.has_intrinsic_accessors()
-        && let Some(metadata) = handler.shape().lookup(trap_name)
-    {
-        let value = handler.get_direct(metadata.offset);
-        if !value.is_accessor() {
-            if value.is_function() {
-                return Some(Some(value.as_function()));
-            }
-            if value.is_nullish() {
-                return Some(None);
-            }
-        }
-    }
-    None
-}
-
-/// Fast path for `GetMethod(handler, trap_name)` when `handler` is an ordinary object holding the trap as an own
-/// data property. Falls back to `Value::get_method` for accessors, inherited traps, or exotic handlers.
-#[inline]
-fn get_proxy_trap(
-    vm: &Vm,
-    handler: Gc<Object>,
-    trap_name: &PropertyKey,
-) -> ThrowCompletionOr<Option<Gc<FunctionObject>>> {
-    if let Some(trap) = get_proxy_trap_inline(handler, trap_name) {
-        return Ok(trap);
-    }
-    Value::from_object(handler).get_method(vm, trap_name)
-}
-
-/// Steps 8-10 of Proxy `[[Get]]`: verifies target property invariants on `trap_result`.
-#[inline]
-pub(crate) fn verify_proxy_get_invariant(
-    vm: &Vm,
-    target: Gc<Object>,
-    property_key: &PropertyKey,
-    trap_result: Value,
-) -> ThrowCompletionOr<Value> {
-    // 8. Let targetDesc be ? target.[[GetOwnProperty]](P).
-    // 9. If targetDesc is not undefined and targetDesc.[[Configurable]] is false, then
-    if target_own_property_is_absent_or_configurable(vm, target, property_key) {
-        return Ok(trap_result);
-    }
-    let target_descriptor = target.internal_get_own_property(vm, property_key)?;
-
-    if let Some(target_descriptor) = target_descriptor
-        && !fully_populated(target_descriptor.configurable)
-    {
-        // a. If IsDataDescriptor(targetDesc) is true and targetDesc.[[Writable]] is false, then
-        if target_descriptor.is_data_descriptor() && !fully_populated(target_descriptor.writable) {
-            // i. If SameValue(trapResult, targetDesc.[[Value]]) is false, throw a TypeError exception.
-            if !same_value(trap_result, fully_populated(target_descriptor.value)) {
-                return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyGetImmutableDataProperty, &[]);
-            }
-        }
-        // b. If IsAccessorDescriptor(targetDesc) is true and targetDesc.[[Get]] is undefined, then
-        if target_descriptor.is_accessor_descriptor() && fully_populated(target_descriptor.get).is_none() {
-            // i. If trapResult is not undefined, throw a TypeError exception.
-            if !trap_result.is_undefined() {
-                return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyGetNonConfigurableAccessor, &[]);
-            }
-        }
-    }
-
-    // 10. Return trapResult.
-    Ok(trap_result)
-}
-
-/// Returns true if `target.[[GetOwnProperty]](property_key)` is guaranteed either absent or configurable, so no
-/// non-configurable proxy invariant check can fail.
-#[inline]
-fn target_own_property_is_absent_or_configurable(vm: &Vm, target: Gc<Object>, property_key: &PropertyKey) -> bool {
-    if !target.has_ordinary_get_own_property_for(vm, property_key) {
-        return false;
-    }
-    if property_key.is_number() {
-        // Dense (None/Packed/Holey) indexed elements always carry DEFAULT_ATTRIBUTES (configurable + writable),
-        // and shapes never store array-index keys.
-        debug_assert!(target.shape().lookup(property_key).is_none());
-        return target.indexed_storage_kind() != IndexedStorageKind::Dictionary;
-    }
-    match target.shape().lookup(property_key) {
-        None => true,
-        Some(metadata) => metadata.attributes.is_configurable(),
-    }
 }
 
 /// A field of a descriptor that [[GetOwnProperty]] returned, which is fully populated.
@@ -195,16 +94,15 @@ fn get_trap(
 /// Whether a trap may report that `target` has no own property `property_key`: the invariants of [[GetOwnProperty]],
 /// [[HasProperty]] and [[Delete]] allow it for an extensible target that has no such property, or a configurable one.
 #[inline]
-fn may_lack_property(vm: &Vm, target: Gc<Object>, property_key: &PropertyKey) -> bool {
-    target.is_ordinary_extensible()
-        && target.known_own_property(vm, property_key) == KnownOwnProperty::ConfigurableOrAbsent
+fn may_lack_property(target: Gc<Object>, property_key: &PropertyKey) -> bool {
+    target.is_ordinary_extensible() && target.known_own_property(property_key) == KnownOwnProperty::ConfigurableOrAbsent
 }
 
 /// Whether a trap may report any value for the own property `property_key` of `target`: the invariants of [[Get]] and
 /// [[Set]] only bind the value of a property that is not configurable, and either not writable or an accessor.
 #[inline]
-fn may_have_any_value(vm: &Vm, target: Gc<Object>, property_key: &PropertyKey) -> bool {
-    target.known_own_property(vm, property_key) != KnownOwnProperty::Unknown
+fn may_have_any_value(target: Gc<Object>, property_key: &PropertyKey) -> bool {
+    target.known_own_property(property_key) != KnownOwnProperty::Unknown
 }
 
 #[repr(C)]
@@ -216,6 +114,12 @@ pub struct ProxyObject {
     is_revoked: Cell<bool>,
 }
 
+impl ProxyObject {
+    pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, target);
+    pub(crate) const HANDLER_OFFSET: usize = core::mem::offset_of!(Self, handler);
+    pub(crate) const IS_REVOKED_OFFSET: usize = core::mem::offset_of!(Self, is_revoked);
+}
+
 const _: () = assert!(size_of::<ProxyObject>() == 48);
 
 /// The internal methods of a Proxy exotic object. Every proxy has [[Call]] and [[Construct]]: IsCallable and
@@ -223,35 +127,28 @@ const _: () = assert!(size_of::<ProxyObject>() == 48);
 /// its target is callable and has_constructor() asks the target.
 pub static PROXY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_prototype_of: Some(ProxyObject::internal_get_prototype_of),
-    internal_set_prototype_of: ProxyObject::internal_set_prototype_of,
-    internal_is_extensible: ProxyObject::internal_is_extensible,
-    internal_prevent_extensions: ProxyObject::internal_prevent_extensions,
-    internal_get_own_property: ProxyObject::internal_get_own_property,
-    internal_define_own_property: ProxyObject::internal_define_own_property,
-    internal_has_property: ProxyObject::internal_has_property,
-    internal_get: ProxyObject::internal_get,
-    is_cacheable_for_property_absence: false,
-    internal_set: ProxyObject::internal_set,
-    internal_delete: ProxyObject::internal_delete,
-    internal_own_property_keys: ProxyObject::internal_own_property_keys,
+    internal_set_prototype_of: Some(ProxyObject::internal_set_prototype_of),
+    internal_is_extensible: Some(ProxyObject::internal_is_extensible),
+    internal_prevent_extensions: Some(ProxyObject::internal_prevent_extensions),
+    internal_get_own_property: Some(ProxyObject::internal_get_own_property),
+    internal_define_own_property: Some(ProxyObject::internal_define_own_property),
+    internal_has_property: Some(ProxyObject::internal_has_property),
+    internal_get: Some(ProxyObject::internal_get),
+    internal_set: Some(ProxyObject::internal_set),
+    internal_delete: Some(ProxyObject::internal_delete),
+    internal_own_property_keys: Some(ProxyObject::internal_own_property_keys),
     internal_call: Some(ProxyObject::internal_call),
     internal_construct: Some(ProxyObject::internal_construct),
     has_constructor: |object| as_proxy_object(object).has_constructor(),
     name_for_call_stack: |_| ProxyObject::name_for_call_stack(),
     eligible_for_own_property_enumeration_fast_path: Some(|_| false),
     get_stack_frame_info: ProxyObject::get_stack_frame_info,
+    // NB: What a proxy answers never depends on its shape, so the caches of the VM have nothing to remember about it.
+    is_cacheable_across_realms: false,
     ..FUNCTION_OBJECT_METHODS
 };
 
 define_cell!(ProxyObject, Object, extends: [FunctionObject, Object], methods: PROXY_OBJECT_METHODS);
-
-impl Deref for ProxyObject {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
-    }
-}
 
 /// The proxy an internal method of a proxy was called on.
 fn as_proxy_object(object: &Object) -> &ProxyObject {
@@ -337,6 +234,8 @@ impl ProxyObject {
             is_revoked: Cell::new(false),
         };
 
+        proxy_object.set_has_properties_beyond_shape();
+
         // A Proxy is callable iff its target is callable.
         if !target.is_function() {
             proxy_object.clear_is_function();
@@ -365,6 +264,62 @@ impl ProxyObject {
         self.is_revoked.set(true);
     }
 
+    /// The object that has the `get` trap of `handler`, itself or a prototype it inherits from, and the trap's offset
+    /// there, if finding it runs no code and the handler's shape and prototype chain vouch for it.
+    pub(crate) fn find_get_trap(handler: Gc<Object>) -> Option<(Gc<Object>, u32)> {
+        let mut holder = handler;
+        loop {
+            if !holder.has_ordinary_get_own_property_for(&NAMES.get) {
+                return None;
+            }
+            if let Some(metadata) = holder.shape().lookup(&NAMES.get) {
+                return Some((holder, metadata.offset));
+            }
+            if !holder.is_cacheable_for_inherited_property() || !holder.has_ordinary_get_prototype_of() {
+                return None;
+            }
+            holder = holder.shape().prototype()?;
+        }
+    }
+
+    /// Whether steps 8 and 9 of [[Get]] have no effect for `target`, whatever the trap returned.
+    pub(crate) fn get_trap_may_report_any_value(target: Gc<Object>, property_key: &PropertyKey) -> bool {
+        may_have_any_value(target, property_key)
+    }
+
+    /// Steps 8 and 9 of [[Get]], after its trap returned `trap_result`.
+    pub(crate) fn check_get_trap_result(
+        vm: &Vm,
+        target: Gc<Object>,
+        property_key: &PropertyKey,
+        trap_result: Value,
+    ) -> ThrowCompletionOr<()> {
+        // 8. Let targetDesc be ? target.[[GetOwnProperty]](P).
+        let target_descriptor = target.internal_get_own_property(vm, property_key)?;
+
+        // 9. If targetDesc is not undefined and targetDesc.[[Configurable]] is false, then
+        if let Some(target_descriptor) = target_descriptor
+            && !fully_populated(target_descriptor.configurable)
+        {
+            // a. If IsDataDescriptor(targetDesc) is true and targetDesc.[[Writable]] is false, then
+            if target_descriptor.is_data_descriptor() && !fully_populated(target_descriptor.writable) {
+                // i. If SameValue(trapResult, targetDesc.[[Value]]) is false, throw a TypeError exception.
+                if !same_value(trap_result, fully_populated(target_descriptor.value)) {
+                    return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyGetImmutableDataProperty, &[]);
+                }
+            }
+            // b. If IsAccessorDescriptor(targetDesc) is true and targetDesc.[[Get]] is undefined, then
+            if target_descriptor.is_accessor_descriptor() && fully_populated(target_descriptor.get).is_none() {
+                // i. If trapResult is not undefined, throw a TypeError exception.
+                if !trap_result.is_undefined() {
+                    return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyGetNonConfigurableAccessor, &[]);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     // 10.5 Proxy Object Internal Methods and Internal Slots, https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots
 
     // 10.5.1 [[GetPrototypeOf]] ( ), https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-getprototypeof
@@ -382,7 +337,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "getPrototypeOf").
-        let trap = get_trap(vm, handler, &vm.names.getPrototypeOf, Site::ProxyGetPrototypeOf)?;
+        let trap = get_trap(vm, handler, &NAMES.getPrototypeOf, Site::ProxyGetPrototypeOf)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -434,7 +389,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "setPrototypeOf").
-        let trap = get_trap(vm, handler, &vm.names.setPrototypeOf, Site::ProxySetPrototypeOf)?;
+        let trap = get_trap(vm, handler, &NAMES.setPrototypeOf, Site::ProxySetPrototypeOf)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -493,7 +448,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "isExtensible").
-        let trap = get_trap(vm, handler, &vm.names.isExtensible, Site::ProxyIsExtensible)?;
+        let trap = get_trap(vm, handler, &NAMES.isExtensible, Site::ProxyIsExtensible)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -532,7 +487,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "preventExtensions").
-        let trap = get_trap(vm, handler, &vm.names.preventExtensions, Site::ProxyPreventExtensions)?;
+        let trap = get_trap(vm, handler, &NAMES.preventExtensions, Site::ProxyPreventExtensions)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -581,7 +536,7 @@ impl ProxyObject {
         let trap = get_trap(
             vm,
             handler,
-            &vm.names.getOwnPropertyDescriptor,
+            &NAMES.getOwnPropertyDescriptor,
             Site::ProxyGetOwnPropertyDescriptor,
         )?;
 
@@ -605,7 +560,7 @@ impl ProxyObject {
         }
 
         // OPTIMIZATION: Steps 9 and 10 return undefined for a target that may lack the property.
-        if trap_result.is_undefined() && may_lack_property(vm, target, property_key) {
+        if trap_result.is_undefined() && may_lack_property(target, property_key) {
             return Ok(None);
         }
 
@@ -717,7 +672,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "defineProperty").
-        let trap = get_trap(vm, handler, &vm.names.defineProperty, Site::ProxyDefineProperty)?;
+        let trap = get_trap(vm, handler, &NAMES.defineProperty, Site::ProxyDefineProperty)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -825,7 +780,7 @@ impl ProxyObject {
         let target = proxy.target.get();
         let handler = proxy.handler.get();
 
-        // NOTE: We need to protect ourselves from a Proxy with the handler's prototype set to the
+        // NOTE: limit_proxy_recursion_depth() also protects us from a Proxy with the handler's prototype set to the
         // Proxy itself, which would by default bounce between these functions indefinitely and lead to
         // a stack overflow when the Proxy's (p) or Proxy handler's (h) Object::get() is called and the
         // handler doesn't have a `has` trap:
@@ -835,12 +790,9 @@ impl ProxyObject {
         // 3. target.[[Prototype]] (which is internal_has_property) -> Object::internal_has_property()
         //
         // In JS code: `const proxy = new Proxy({}, {}); proxy.__proto__ = Object.create(proxy); "foo" in proxy;`
-        if vm.did_reach_stack_space_limit() {
-            return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-        }
 
         // 5. Let trap be ? GetMethod(handler, "has").
-        let trap = get_trap(vm, handler, &vm.names.has, Site::ProxyHas)?;
+        let trap = get_trap(vm, handler, &NAMES.has, Site::ProxyHas)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -859,7 +811,7 @@ impl ProxyObject {
 
         // 8. If booleanTrapResult is false, then
         // OPTIMIZATION: Step 8 has no effect for a target that may lack the property.
-        if !trap_result && !may_lack_property(vm, target, property_key) {
+        if !trap_result && !may_lack_property(target, property_key) {
             // a. Let targetDesc be ? target.[[GetOwnProperty]](P).
             let target_descriptor = target.internal_get_own_property(vm, property_key)?;
 
@@ -909,7 +861,7 @@ impl ProxyObject {
         let target = proxy.target.get();
         let handler = proxy.handler.get();
 
-        // NOTE: We need to protect ourselves from a Proxy with its (or handler's) prototype set to the
+        // NOTE: limit_proxy_recursion_depth() also protects us from a Proxy with its (or handler's) prototype set to the
         // Proxy itself, which would by default bounce between these functions indefinitely and lead to
         // a stack overflow when the Proxy's (p) or Proxy handler's (h) Object::get() is called and the
         // handler doesn't have a `get` trap:
@@ -922,12 +874,9 @@ impl ProxyObject {
         // 6. goto 1
         //
         // In JS code: `h = {}; p = new Proxy({}, h); h.__proto__ = p; p.foo // or h.foo`
-        if vm.did_reach_stack_space_limit() {
-            return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-        }
 
         // 5. Let trap be ? GetMethod(handler, "get").
-        let trap = get_proxy_trap(vm, handler, &vm.names.get)?;
+        let trap = get_trap(vm, handler, &NAMES.get, Site::ProxyGet)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -943,7 +892,13 @@ impl ProxyObject {
             &[Value::from_object(target), property_key.to_value(vm), receiver],
         )?;
 
-        verify_proxy_get_invariant(vm, target, property_key, trap_result)
+        // OPTIMIZATION: Steps 8 and 9 have no effect for a target whose property may have any value.
+        if !may_have_any_value(target, property_key) {
+            Self::check_get_trap_result(vm, target, property_key, trap_result)?;
+        }
+
+        // 10. Return trapResult.
+        Ok(trap_result)
     }
 
     // 10.5.9 [[Set]] ( P, V, Receiver ), https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-set-p-v-receiver
@@ -955,7 +910,7 @@ impl ProxyObject {
         receiver: Value,
         _cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         _phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         let _recursion_depth_updater = limit_proxy_recursion_depth(vm)?;
         let proxy = as_proxy_object(object);
 
@@ -971,7 +926,7 @@ impl ProxyObject {
         let target = proxy.target.get();
         let handler = proxy.handler.get();
 
-        // NOTE: We need to protect ourselves from a Proxy with its prototype set to the
+        // NOTE: limit_proxy_recursion_depth() also protects us from a Proxy with its prototype set to the
         // Proxy itself, which would by default bounce between these functions indefinitely and lead to
         // a stack overflow when the Proxy's (p) or Proxy handler's (h) Object::get() is called and the
         // handler doesn't have a `has` trap:
@@ -984,12 +939,9 @@ impl ProxyObject {
         // 6. target.[[Prototype]].[[Prototype]] (which is ProxyObject) -> Object::internal_set()
         //
         // In JS code: `const proxy = new Proxy({}, {}); proxy.__proto__ = Object.create(proxy); proxy["foo"] = "bar";`
-        if vm.did_reach_stack_space_limit() {
-            return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-        }
 
         // 5. Let trap be ? GetMethod(handler, "set").
-        let trap = get_proxy_trap(vm, handler, &vm.names.set)?;
+        let trap = get_trap(vm, handler, &NAMES.set, Site::ProxySet)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -1015,21 +967,18 @@ impl ProxyObject {
 
         // 8. If booleanTrapResult is false, return false.
         if !trap_result {
-            return Ok(false);
+            return Ok(SetResult::RefusedByProxyTrap);
         }
 
         // OPTIMIZATION: Steps 9 and 10 have no effect for a target whose property may have any value.
-        if may_have_any_value(vm, target, property_key) {
-            return Ok(true);
+        if may_have_any_value(target, property_key) {
+            return Ok(SetResult::Succeeded);
         }
 
         // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
-        // 10. If targetDesc is not undefined and targetDesc.[[Configurable]] is false, then
-        if target_own_property_is_absent_or_configurable(vm, target, property_key) {
-            return Ok(true);
-        }
         let target_descriptor = target.internal_get_own_property(vm, property_key)?;
 
+        // 10. If targetDesc is not undefined and targetDesc.[[Configurable]] is false, then
         if let Some(target_descriptor) = target_descriptor
             && !fully_populated(target_descriptor.configurable)
         {
@@ -1050,7 +999,7 @@ impl ProxyObject {
         }
 
         // 11. Return true.
-        Ok(true)
+        Ok(SetResult::Succeeded)
     }
 
     // 10.5.10 [[Delete]] ( P ), https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-delete-p
@@ -1068,7 +1017,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "deleteProperty").
-        let trap = get_trap(vm, handler, &vm.names.deleteProperty, Site::ProxyDeleteProperty)?;
+        let trap = get_trap(vm, handler, &NAMES.deleteProperty, Site::ProxyDeleteProperty)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -1091,7 +1040,7 @@ impl ProxyObject {
         }
 
         // OPTIMIZATION: Steps 9 to 14 return true for a target that may lack the property.
-        if may_lack_property(vm, target, property_key) {
+        if may_lack_property(target, property_key) {
             return Ok(true);
         }
 
@@ -1135,7 +1084,7 @@ impl ProxyObject {
         let handler = proxy.handler.get();
 
         // 5. Let trap be ? GetMethod(handler, "ownKeys").
-        let trap = get_trap(vm, handler, &vm.names.ownKeys, Site::ProxyOwnKeys)?;
+        let trap = get_trap(vm, handler, &NAMES.ownKeys, Site::ProxyOwnKeys)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -1320,7 +1269,7 @@ impl ProxyObject {
         assert!(proxy.is_function());
 
         // 5. Let trap be ? GetMethod(handler, "apply").
-        let trap = get_trap(vm, handler, &vm.names.apply, Site::ProxyApply)?;
+        let trap = get_trap(vm, handler, &NAMES.apply, Site::ProxyApply)?;
 
         // 6. If trap is undefined, then
         let Some(trap) = trap else {
@@ -1382,7 +1331,7 @@ impl ProxyObject {
         assert!(proxy.is_function());
 
         // 6. Let trap be ? GetMethod(handler, "construct").
-        let trap = get_trap(vm, handler, &vm.names.construct, Site::ProxyConstruct)?;
+        let trap = get_trap(vm, handler, &NAMES.construct, Site::ProxyConstruct)?;
 
         // 7. If trap is undefined, then
         let Some(trap) = trap else {

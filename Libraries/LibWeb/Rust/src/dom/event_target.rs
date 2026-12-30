@@ -9,14 +9,17 @@
 //! https://dom.spec.whatwg.org/#interface-eventtarget
 
 use core::cell::Cell;
+use core::cell::OnceCell;
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
-use libgc_api::member::write_barrier;
+use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 
 use super::event_handlers::EventHandlerMaps;
 use super::event_listeners::EventListenerList;
@@ -27,6 +30,7 @@ use super::node_class::NodeClassId;
 use super::node_core::NodePointer;
 use super::node_ref::NodeRef;
 use super::prefix::EventTargetPrefix;
+use super::trace::ForeignCellMember;
 use crate::stage::MainThread;
 
 /// A field that holds an event target or null, laid out as C++'s GC::Member<DOM::EventTarget>, which is what C++ sees it
@@ -41,9 +45,12 @@ pub struct EventTargetDataField(UnsafeCell<*mut EventTargetData>);
 
 /// The data of an event target that ever needed it: its event listener list and its event handler maps, which C++
 /// sees as an opaque type.
+#[derive(Default)]
 pub struct EventTargetData {
     pub(super) listener_list: EventListenerList,
-    pub(super) event_handlers: EventHandlerMaps,
+    // A listener registered with addEventListener() needs neither the main
+    // world's event handler map nor those of the other worlds.
+    pub(super) event_handlers: OnceCell<Box<EventHandlerMaps>>,
 }
 
 super::trace::member_fields!(EventTargetMember);
@@ -55,8 +62,15 @@ unsafe impl Trace for EventTargetDataField {
         // SAFETY: The field is that of a live event target, whose data does not change while its edges are visited.
         if let Some(data) = unsafe { self.data() } {
             data.listener_list.trace(visitor);
-            data.event_handlers.trace(visitor);
+            if let Some(handlers) = data.event_handlers.get() {
+                handlers.trace(visitor);
+            }
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The data is outside the heap, and ensure() and record_change() dirty the target for what changes in it.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -83,19 +97,26 @@ impl EventTargetDataField {
         unsafe { self.data() }.map(|data| &data.listener_list)
     }
 
-    /// The target's data, which this allocates if the target never needed it before.
+    /// Has the next minor collection visit the target, for code that changes what its data holds, or the size of it.
+    /// Nothing may collect garbage between this and the change.
+    #[inline(always)]
+    pub(super) fn record_change(&self) {
+        // SAFETY: The field is in a live event target, which only this thread uses.
+        unsafe { libgc_api::member::remember(self) };
+    }
+
+    /// The target's data, for code that may change it, which must not collect garbage before it does. This allocates
+    /// the data if the target never needed it before.
     ///
     /// # Safety
     ///
     /// The field must be that of a live event target, used on the main thread.
     pub(super) unsafe fn ensure(&self) -> &EventTargetData {
+        self.record_change();
         // SAFETY: Guaranteed by the caller.
         unsafe {
             if (*self.0.get()).is_null() {
-                *self.0.get() = Box::into_raw(Box::new(EventTargetData {
-                    listener_list: EventListenerList::new(),
-                    event_handlers: EventHandlerMaps::default(),
-                }));
+                *self.0.get() = Box::into_raw(Box::default());
             }
             &**self.0.get()
         }
@@ -113,8 +134,7 @@ pub unsafe extern "C" fn rust_dom_event_target_data_destroy(data: *mut EventTarg
         return;
     }
     // SAFETY: Guaranteed by the caller; Rust allocated the data as a Box.
-    let data = unsafe { Box::from_raw(data) };
-    data.listener_list.free();
+    drop(unsafe { Box::from_raw(data) });
 }
 
 /// The size of the memory outside the heap that the data of an event target holds, or 0 for null.
@@ -130,28 +150,30 @@ pub unsafe extern "C" fn rust_dom_event_target_data_external_memory_size(data: *
     };
     size_of::<EventTargetData>()
         + data.listener_list.external_memory_size()
-        + data.event_handlers.external_memory_size()
+        + data.event_handlers.get().map_or(0, |handlers| {
+            size_of::<EventHandlerMaps>() + handlers.external_memory_size()
+        })
 }
 
-// The flags of an event target's core, a bit each in its flags byte, which C++ sets as it constructs the target, from
-// which virtual functions its class overrides, and never changes.
+// The flags of an event target's core, a bit each in its flags byte, which C++ sets as it constructs the target, and
+// never changes.
 
-/// Whether the target is no node, and its class overrides get_parent(), which only then can answer anything but null.
-/// https://dom.spec.whatwg.org/#get-the-parent
-pub const EVENT_TARGET_HAS_GET_THE_PARENT: u8 = 1 << 0;
+/// Whether the target is a Bindings::RustEventTarget, which starts with a RustEventTargetPrefix.
+pub const EVENT_TARGET_IS_RUST_EVENT_TARGET: u8 = 1 << 0;
 /// Whether the target is a Window object.
 pub const EVENT_TARGET_IS_WINDOW: u8 = 1 << 1;
-/// Whether the target's class overrides event_listener_list_changed(), which C++ runs as a listener is added to the
-/// target's event listener list or removed from it.
-pub const EVENT_TARGET_HAS_EVENT_LISTENER_LIST_CHANGED_STEPS: u8 = 1 << 2;
 /// Whether the target is a WorkerGlobalScope object.
-pub const EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE: u8 = 1 << 3;
+pub const EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE: u8 = 1 << 2;
 /// Whether the target is a DedicatedWorkerGlobalScope object.
-pub const EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE: u8 = 1 << 4;
+pub const EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE: u8 = 1 << 3;
 /// Whether the target is a SharedWorkerGlobalScope object.
-pub const EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE: u8 = 1 << 5;
+pub const EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE: u8 = 1 << 4;
 /// Whether the target is a ServiceWorkerGlobalScope object.
-pub const EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE: u8 = 1 << 6;
+pub const EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE: u8 = 1 << 5;
+/// Whether the target is a WorkletGlobalScope object.
+pub const EVENT_TARGET_IS_WORKLET_GLOBAL_SCOPE: u8 = 1 << 6;
+/// Whether the target is an AudioWorkletGlobalScope object.
+pub const EVENT_TARGET_IS_AUDIO_WORKLET_GLOBAL_SCOPE: u8 = 1 << 7;
 
 /// The flag of the embedder flags of the cell of an event target that is no node, which C++ sets as it constructs the
 /// target, so that the bindings can tell an event target from any other wrappable without calling into C++. The
@@ -162,18 +184,6 @@ pub const WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE: u8 = 1 << 2;
 /// The wrapper preservation flag of the embedder flags of the cell of a Bindings::GCAllocatedWrappable that says that its
 /// wrapper in the main world is preserved: the wrappable keeps it alive, see Libraries/LibWeb/Bindings/Wrappable.h.
 pub const WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED: u8 = 1 << 0;
-
-/// Sticky embedder flag set if a wrappable has ever been given a wrapper in a non-main wrapper world.
-/// Uses the top bit so it does not collide with upstream Wrappable embedder flags (bits 0..3).
-pub const WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER: u8 = 1 << 7;
-
-const _: () = assert!(
-    WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER
-        & (WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED
-            | WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE
-            | super::collection::WRAPPABLE_IS_STATIC_NODE_LIST)
-        == 0
-);
 
 /// The state of an event target that dispatch reads, which C++ embeds in DOM::EventTarget as its only storage of it.
 ///
@@ -235,6 +245,105 @@ impl EventTargetCore {
     }
 }
 
+pub struct EventTargetOwnerSteps {
+    /// The Web::Bindings::InterfaceName of the owner's interface.
+    pub interface_name: u16,
+    /// https://dom.spec.whatwg.org/#get-the-parent
+    pub get_the_parent: unsafe fn(owner: NonNull<c_void>) -> Option<NonNull<EventTargetCell>>,
+    pub event_listener_list_changed: Option<unsafe fn(owner: NonNull<c_void>)>,
+}
+
+#[repr(transparent)]
+pub struct EventTargetOwnerStepsField(Cell<Option<&'static EventTargetOwnerSteps>>);
+
+#[derive(Trace)]
+#[repr(C)]
+pub struct RustEventTargetCore {
+    /// The object of an interface implemented in Rust that owns the target, whose wrappers are the target's.
+    owner: ForeignCellMember,
+    #[gc(untraced)]
+    owner_steps: EventTargetOwnerStepsField,
+}
+
+/// The start of every Bindings::RustEventTarget.
+#[repr(C)]
+pub struct RustEventTargetPrefix {
+    event_target: EventTargetPrefix,
+    core: RustEventTargetCore,
+}
+
+impl RustEventTargetCore {
+    /// The core of the RustEventTarget whose cell starts at `event_target`.
+    ///
+    /// # Safety
+    ///
+    /// `event_target` must be the start of a live Bindings::RustEventTarget, which the caller keeps alive for `'a`.
+    #[inline(always)]
+    pub unsafe fn of<'a>(event_target: NonNull<c_void>) -> &'a Self {
+        // SAFETY: Guaranteed by the caller; every RustEventTarget starts with a RustEventTargetPrefix, which
+        //         RustEventTarget.cpp asserts.
+        unsafe { &event_target.cast::<RustEventTargetPrefix>().as_ref().core }
+    }
+
+    #[inline(always)]
+    pub(super) fn of_event_target(target: &EventTargetRef) -> Option<&Self> {
+        if target.core().flags() & EVENT_TARGET_IS_RUST_EVENT_TARGET == 0 {
+            return None;
+        }
+        // SAFETY: The event target is a live RustEventTarget, whose cell starts where its EventTarget does.
+        Some(unsafe { Self::of(NonNull::from(target.cell()).cast()) })
+    }
+
+    pub fn owner(&self) -> NonNull<c_void> {
+        self.owner.get().expect("the event target has an owner")
+    }
+
+    pub fn owner_steps(&self) -> &'static EventTargetOwnerSteps {
+        self.owner_steps.0.get().expect("the event target has an owner")
+    }
+
+    /// # Safety
+    ///
+    /// `owner` must be the start of a live cell that the functions of `steps` take.
+    pub unsafe fn set_owner(&self, owner: NonNull<c_void>, steps: &'static EventTargetOwnerSteps) {
+        assert!(self.owner.get().is_none(), "the event target has no owner yet");
+        self.owner.set(owner);
+        self.owner_steps.0.set(Some(steps));
+    }
+
+    /// # Safety
+    ///
+    /// The functions of `steps` must take the live cell of any object of the interface that `steps` names.
+    pub unsafe fn set_owner_steps(&self, steps: &'static EventTargetOwnerSteps) {
+        assert!(
+            steps.interface_name == self.owner_steps().interface_name,
+            "the steps are those of the owner's interface"
+        );
+        self.owner_steps.0.set(Some(steps));
+    }
+
+    /// https://dom.spec.whatwg.org/#get-the-parent
+    ///
+    /// Runs no script, and leaves the tree as it is.
+    pub(super) fn get_the_parent(&self, main_thread: &mut MainThread<'_>) -> Option<EventTargetRef> {
+        // SAFETY: set_owner() was given the owner with its steps, which answer a live event target.
+        unsafe {
+            (self.owner_steps().get_the_parent)(self.owner())
+                .map(|parent| EventTargetRef::from_cell(parent.as_ref(), main_thread))
+        }
+    }
+
+    /// Runs no script.
+    pub(super) fn event_listener_list_changed(&self, _main_thread: &mut MainThread<'_>) {
+        if let Some(steps) = self.owner_steps.0.get()
+            && let Some(event_listener_list_changed) = steps.event_listener_list_changed
+        {
+            // SAFETY: set_owner() was given the owner with its steps.
+            unsafe { event_listener_list_changed(self.owner()) };
+        }
+    }
+}
+
 /// A DOM::EventTarget: the start of the target's cell, which starts with an EventTargetPrefix. FFI entry points take
 /// event targets as references to it, which C++ sees as DOM::EventTarget pointers.
 #[repr(C)]
@@ -267,12 +376,9 @@ impl From<NodeRef> for EventTargetRef {
 
 impl EventTargetRef {
     /// The event target `cell` is, as an FFI entry point that holds a main thread token is handed it.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must be a live event target, which the caller keeps alive for as long as the reference is held.
+    /// The reference to the cell shows that it is live, and the stack that holds the result keeps it alive from there.
     #[inline(always)]
-    pub(crate) unsafe fn from_cell(cell: &EventTargetCell, _main_thread: &MainThread<'_>) -> Self {
+    pub(crate) fn from_cell(cell: &EventTargetCell, _main_thread: &MainThread<'_>) -> Self {
         Self {
             cell: NonNull::from(cell),
         }
@@ -323,7 +429,7 @@ impl EventTargetRef {
 
     /// The target's core, read for as long as the reference is borrowed, during which nothing may call into C++.
     #[inline(always)]
-    pub(super) fn core(&self) -> &EventTargetCore {
+    pub(crate) fn core(&self) -> &EventTargetCore {
         &self.prefix().core
     }
 
@@ -335,6 +441,13 @@ impl EventTargetRef {
         }
         // SAFETY: A node starts with its event target, and the target is alive for as long as the reference is held.
         Some(unsafe { NodeRef::from_cell_unchecked(self.cell.cast::<NodeCell>()) })
+    }
+
+    /// The start of the target's cell, as the bindings take it.
+    #[inline(always)]
+    pub(crate) fn cell(&self) -> &EventTargetCell {
+        // SAFETY: The target is alive for as long as the reference is held.
+        unsafe { &*self.pinned_cell() }
     }
 
     /// The start of the target's cell, as C++ takes it.
@@ -362,8 +475,7 @@ impl EventTargetMember {
     #[inline(always)]
     pub(super) fn set(&self, target: Option<EventTargetRef>) {
         let compressed = target.map_or(0, EventTargetRef::compressed);
-        write_barrier(self.0.as_ptr(), compressed);
-        self.0.set(compressed);
+        store_member(&self.0, compressed);
     }
 
     #[inline(always)]

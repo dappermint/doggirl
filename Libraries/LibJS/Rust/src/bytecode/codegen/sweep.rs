@@ -15,7 +15,6 @@ use crate::ast::AssignmentOp;
 use crate::ast::BinaryOp;
 use crate::ast::BinaryOrLogical;
 use crate::ast::DeclarationKind;
-use crate::ast::LocalType;
 use crate::ast::LogicalOp;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
@@ -26,17 +25,22 @@ use crate::bytecode::operand::DisposableResourceKind;
 use crate::bytecode::operand::IdentifierTableIndex;
 use crate::bytecode::operand::Operand;
 use crate::bytecode::source_map::SourceOffset;
+use crate::parser::literals::parse_bigint_literal;
+use crate::regexp_flags::RegExpFlags;
 use libjs_parser::base::OutOfStack;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
+use libjs_parser::columns::result_use;
 use libjs_parser::columns::tag;
 use libjs_parser::token::N_ARGUMENTS;
 
 use super::context::Generator;
 use super::nodes::*;
+use super::scope::Identifier;
+use super::stream::ResultUse;
+use super::stream::Target;
 use super::stream::TargetBinding;
 use super::stream::ValKind;
-use crate::bytecode::constant_fold::ascii_code_units_to_string;
 
 /// The operator of an assignment that also computes something.
 pub(super) fn binary_operator_of_assignment(operator: AssignmentOp) -> Option<BinaryOp> {
@@ -60,11 +64,21 @@ pub(super) fn binary_operator_of_assignment(operator: AssignmentOp) -> Option<Bi
 /// The tag after `row`, parentheses aside, which is what decides what `row` is for.
 #[inline(always)]
 pub(super) fn next_tag(tags: &[u8], row: usize) -> u8 {
+    tags[row_after_parentheses(tags, row)]
+}
+
+#[inline(always)]
+fn row_after_parentheses(tags: &[u8], row: usize) -> usize {
     let mut next = row + 1;
     while tags[next] == tag::PAREN {
         next += 1;
     }
-    tags[next]
+    next
+}
+
+#[inline(always)]
+fn property_of_row(row_tag: u8, b: u32) -> Property {
+    Property::of_row(row_tag, b).expect("this row refers to a property")
 }
 
 /// Generates the body of `function`.
@@ -76,13 +90,8 @@ pub(super) fn sweep_function_body(generator: &mut Generator<'_>, function: NodeI
     let last_row = function.0 as usize;
     if generator.is_in_generator_function() {
         // NB: The code of a generator starts when something asks for its first value.
-        let start = generator.new_label();
         let undefined = generator.context.constants.add_undefined();
-        generator.put(op::Yield {
-            continuation_label: start,
-            value: undefined,
-        });
-        generator.bind_label(start);
+        generator.suspend(op::Yield { value: undefined });
     }
     generator.sweep_rows(first_row, last_row)?;
     generator.end_disposal();
@@ -108,9 +117,10 @@ impl Generator<'_> {
         if name.0 == N_ARGUMENTS {
             return None;
         }
-        let ident = self.identifier_of(name);
-        (ident.local_type == Some(LocalType::Argument) && ident.local_index == rest_index)
-            .then(|| (Operand::argument(rest_index), rest_index))
+        let Identifier::Local { slot, .. } = self.identifier_of(name) else {
+            return None;
+        };
+        (slot == Operand::argument(rest_index)).then_some((slot, rest_index))
     }
 
     /// Goes through the rows from `first_row` up to `end_row`, which are all of some piece of code.
@@ -123,7 +133,6 @@ impl Generator<'_> {
         let mut declaration_kind = DeclarationKind::Var;
         let mut declared_resource = None;
 
-        let mut pending_logical = None;
         let mut row = first_row;
         while row < end_row {
             // SAFETY: All columns have a row for every node of the tree, and `end_row` is at most one past the last.
@@ -148,14 +157,7 @@ impl Generator<'_> {
                 }
                 tag::IDENT_CALLEE => {
                     let ident = self.identifier_of(Name(a));
-                    if self.builtin_abstract_operations_enabled
-                        && ident.is_global
-                        && self.is_builtin_operation(ident.name)
-                    {
-                        self.callee_of_builtin_operation(ident.name);
-                    } else {
-                        self.callee_of_identifier(ident, SourceOffset(b));
-                    }
+                    self.callee_of_identifier(ident, SourceOffset(b));
                 }
                 tag::IDENT_TARGET => {
                     let ident = self.identifier_of(Name(a));
@@ -163,8 +165,7 @@ impl Generator<'_> {
                 }
                 tag::IDENT_READ_TARGET => {
                     let ident = self.identifier_of(Name(a));
-                    self.target_of_identifier(ident, TargetBinding::Read);
-                    self.read_target();
+                    self.read_target_of_identifier(ident);
                 }
                 tag::IDENT_DECLARATION => {
                     declaration_kind = declaration_kind_of_mark(b);
@@ -188,19 +189,31 @@ impl Generator<'_> {
                 }
                 tag::IDENT_KEY | tag::STR_KEY | tag::NUM_KEY => {}
                 tag::MEMBER | tag::OPT_MEMBER => self.value_of_member(Name(b)),
-                tag::MEMBER_CALLEE | tag::OPT_MEMBER_CALLEE => self.callee_of_member(Name(b)),
-                tag::MEMBER_TARGET | tag::MEMBER_DELETE => self.target_of_member(Name(b)),
-                tag::MEMBER_READ_TARGET => {
-                    self.target_of_member(Name(b));
-                    self.read_target();
-                }
                 tag::INDEX | tag::OPT_INDEX => self.value_of_index(),
-                tag::INDEX_CALLEE | tag::OPT_INDEX_CALLEE => self.callee_of_index(),
-                tag::INDEX_TARGET | tag::INDEX_DELETE => self.target_of_index(),
-                tag::INDEX_READ_TARGET => {
-                    self.target_of_index();
-                    self.read_target();
+                tag::SUPER_MEMBER | tag::SUPER_INDEX | tag::PRIVATE_MEMBER | tag::OPT_PRIVATE_MEMBER => {
+                    self.value_of_property(property_of_row(row_tag, b));
                 }
+                tag::MEMBER_CALLEE
+                | tag::OPT_MEMBER_CALLEE
+                | tag::INDEX_CALLEE
+                | tag::OPT_INDEX_CALLEE
+                | tag::SUPER_MEMBER_CALLEE
+                | tag::SUPER_INDEX_CALLEE
+                | tag::PRIVATE_MEMBER_CALLEE => self.callee_of_property(property_of_row(row_tag, b)),
+                tag::MEMBER_TARGET
+                | tag::MEMBER_DELETE
+                | tag::INDEX_TARGET
+                | tag::INDEX_DELETE
+                | tag::SUPER_MEMBER_TARGET
+                | tag::SUPER_MEMBER_DELETE
+                | tag::SUPER_INDEX_TARGET
+                | tag::SUPER_INDEX_DELETE
+                | tag::PRIVATE_MEMBER_TARGET => self.target_of_property(property_of_row(row_tag, b)),
+                tag::MEMBER_READ_TARGET
+                | tag::INDEX_READ_TARGET
+                | tag::SUPER_MEMBER_READ_TARGET
+                | tag::SUPER_INDEX_READ_TARGET
+                | tag::PRIVATE_MEMBER_READ_TARGET => self.read_target_of_property(property_of_row(row_tag, b)),
                 tag::NUM => self.value_of_number(tree.number_value(node)),
                 tag::STR => {
                     let operand = match tree.string_literal_text(node.0) {
@@ -229,8 +242,7 @@ impl Generator<'_> {
                     let pattern = tree.source_units(positions[row] + 1, a);
                     let flags = tree.source_units(a + 1, b);
                     let source_index = self.intern_string_text(pattern);
-                    let flags_index = self.intern_string_text(flags);
-                    self.value_of_regular_expression(source_index, flags_index);
+                    self.value_of_regular_expression(source_index, RegExpFlags::of_literal(flags));
                 }
                 tag::THIS => self.value_of_this(),
                 tag::PAREN => {}
@@ -262,54 +274,34 @@ impl Generator<'_> {
                 tag::OBJECT_SPREAD => self.object_spread(),
                 tag::MARK_OPTIONAL => self.optional_link(a != 0),
                 tag::CHAIN => {
-                    if self.top_value_kind() == ValKind::Callee {
-                        self.chain_end_of_callee();
-                    } else {
-                        let is_delete = self.is_top_value_target();
-                        if is_delete {
-                            self.delete_target();
-                        }
-                        self.chain_end(is_delete);
+                    let is_delete = self.is_top_value_target();
+                    if is_delete {
+                        self.delete_target();
                     }
+                    self.chain_end(is_delete);
                 }
-                tag::PRIVATE_NAME => self.value_of_constant(Operand::invalid()),
+                // NB: The `in` row reads the private name from its left operand.
+                tag::PRIVATE_NAME => {}
                 tag::SUPER => self.value_of_super_this(),
                 tag::SUPER_CALLEE => self.value_of_super_constructor(),
                 tag::SUPER_CALL => self.super_call_with_operands(tree.node_list(b).len()),
                 tag::SUPER_CALL_ARRAY => self.super_call(),
-                tag::SUPER_MEMBER => self.value_of_super_property(Some(Name(b)), false),
-                tag::SUPER_MEMBER_CALLEE => self.value_of_super_property(Some(Name(b)), true),
-                tag::SUPER_MEMBER_TARGET | tag::SUPER_MEMBER_DELETE => self.target_of_super_property(Some(Name(b))),
-                tag::SUPER_MEMBER_READ_TARGET => {
-                    self.target_of_super_property(Some(Name(b)));
-                    self.read_target();
-                }
-                tag::SUPER_INDEX => self.value_of_super_property(None, false),
-                tag::SUPER_INDEX_CALLEE => self.value_of_super_property(None, true),
-                tag::SUPER_INDEX_TARGET | tag::SUPER_INDEX_DELETE => self.target_of_super_property(None),
-                tag::SUPER_INDEX_READ_TARGET => {
-                    self.target_of_super_property(None);
-                    self.read_target();
-                }
-                tag::PRIVATE_MEMBER | tag::OPT_PRIVATE_MEMBER => self.value_of_private_member(Name(b)),
-                tag::PRIVATE_MEMBER_CALLEE => self.callee_of_private_member(Name(b)),
-                tag::PRIVATE_MEMBER_TARGET => self.target_of_private_member(Name(b)),
-                tag::PRIVATE_MEMBER_READ_TARGET => {
-                    self.target_of_private_member(Name(b));
-                    self.read_target();
-                }
                 tag::NEW_TARGET => self.value_of_new_target(),
                 tag::IMPORT_META => self.value_of_import_meta(),
                 tag::IMPORT_CALL => self.import_call(b != 0),
                 tag::DEBUGGER => self.put(op::Debugger {}),
                 tag::BIGINT => {
-                    let literal = tree.source_units(positions[row], a);
-                    let digits = crate::ast::bigint_literal_digits(literal);
-                    self.value_of_bigint(ascii_code_units_to_string(digits).expect("the digits of a BigInt are ASCII"));
+                    let value = parse_bigint_literal(tree.source_units(positions[row], a));
+                    let operand = self.context.constants.add_bigint(value);
+                    self.value_of_constant(operand);
                 }
                 tag::TAGGED_TEMPLATE => {
                     let elements = tree.node_list(tree.node_a(NodeId(b))).len();
-                    self.call(elements / 2 + 1);
+                    if tree.node_b(NodeId(b)) != 0 {
+                        self.call_with_array();
+                    } else {
+                        self.call(elements / 2 + 1);
+                    }
                 }
                 tag::MARK_LOGICAL_ASSIGNMENT => {
                     self.logical_assignment_after_read(logical_operator_of_assignment(a as u8));
@@ -325,29 +317,31 @@ impl Generator<'_> {
                                     tree.node_tag(NodeId(tree.node_a(tree.skip_parens(NodeId(a))))),
                                     tag::MEMBER_DELETE | tag::INDEX_DELETE
                                 ) => {}
-                            _ if self.top_value_kind() == ValKind::Value => self.delete_value(),
+                            _ if !self.is_top_value_target() => self.delete_value(),
                             _ => self.delete_target(),
                         },
                         _ => self.unary(operator),
                     }
                 }
                 tag::PREFIX_UPDATE | tag::POSTFIX_UPDATE => {
-                    if self.top_value_kind() == ValKind::InvalidTarget {
+                    if matches!(self.top_value_kind(), ValKind::Target(Target::Invalid(_))) {
                         self.result_of_invalid_target();
                         row += 1;
                         continue;
                     }
-                    let value_is_used = (next_tag(tags, row) != tag::EXPR_STMT || self.tracks_completion())
-                        && !self.is_unused_value_row(row);
-                    self.update(UpdateOp::from_token(b), row_tag == tag::PREFIX_UPDATE, value_is_used);
+                    let operator = UpdateOp::from_token(b & ((1 << result_use::SHIFT) - 1));
+                    let value_is_used = self.result_use(b >> result_use::SHIFT) == ResultUse::Value;
+                    self.update(operator, row_tag == tag::PREFIX_UPDATE, value_is_used);
                 }
                 tag::CONDITIONAL => self.end_branch_expression(),
-                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(pending_logical.take()),
+                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(self.result_use(b)),
                 tag::MARK_CONDITIONAL_ELSE => self.conditional_after_consequent(),
                 tag::MARK_LOGICAL => {
-                    self.logical_after_left(logical_operator_of_mark(a), pending_logical.take().is_some());
+                    let result_use = self.result_use(b);
+                    self.logical_after_left(logical_operator_of_mark(a), result_use);
                 }
-                tag::SEQUENCE => self.sequence(tree.node_list(a).len()),
+                tag::MARK_DISCARD => self.discard_value(),
+                tag::SEQUENCE => {}
                 tag::ARRAY => self.array(tree.node_list(a).len()),
                 tag::MARK_OBJECT => self.object_begin(a),
                 tag::OBJECT => {}
@@ -382,7 +376,7 @@ impl Generator<'_> {
                 tag::VAR | tag::LET | tag::CONST | tag::USING | tag::AWAIT_USING | tag::EMPTY => {}
                 tag::MARK_IF_TEST => {
                     self.reset_completion();
-                    self.if_after_test(pending_logical.take());
+                    self.if_after_test();
                 }
                 tag::MARK_ELSE => self.if_else(),
                 tag::IF => self.if_end(),
@@ -411,7 +405,16 @@ impl Generator<'_> {
                 tag::IF_FUNCTION_BLOCK => self.block_end(),
                 tag::RETURN => self.return_statement(a != 0),
                 tag::THROW => self.throw_statement(),
-                tag::AWAIT => self.await_value(),
+                tag::AWAIT => {
+                    let next = row_after_parentheses(tags, row);
+                    let consumed_immediately = match tags[next] {
+                        // NB: An arrow with an expression body has no explicit return row.
+                        tag::FUNCTION => next == end_row,
+                        tag::EXPR_STMT | tag::MARK_DISCARD | tag::RETURN | tag::THROW | tag::AWAIT => next < end_row,
+                        _ => false,
+                    };
+                    self.await_value(consumed_immediately);
+                }
                 tag::YIELD => self.yield_value(a != 0, false),
                 tag::YIELD_STAR => self.yield_value(true, true),
                 tag::BREAK => self.break_statement((a != NONE).then_some(Name(a))),
@@ -448,20 +451,14 @@ impl Generator<'_> {
                             self.private_name_in(Name(tree.node_a(NodeId(a))));
                         }
                         BinaryOrLogical::Binary(operator) => self.binary(operator),
-                        // A chain of the same operator can share one short-circuit target. A test
-                        // can consume that branch too, unless it has to reset statement completion.
+                        // The same operator or a test that comes next takes over the branches.
                         BinaryOrLogical::Logical(operator)
-                            if row + 1 < end_row
-                                && match tags[row + 1] {
-                                    tag::MARK_LOGICAL => a_column[row + 1] == u32::from(other),
-                                    tag::MARK_CONDITIONAL_TEST => !matches!(operator, LogicalOp::NullishCoalescing),
-                                    tag::MARK_IF_TEST => {
-                                        !self.tracks_completion() && !matches!(operator, LogicalOp::NullishCoalescing)
-                                    }
-                                    _ => false,
-                                } =>
+                            if self.is_tested_branch_expression()
+                                || row + 1 < end_row
+                                    && tags[row + 1] == tag::MARK_LOGICAL
+                                    && a_column[row + 1] == u32::from(other) =>
                         {
-                            pending_logical = Some(operator);
+                            self.share_branches(operator);
                         }
                         BinaryOrLogical::Logical(_) => self.end_branch_expression(),
                     }
@@ -517,7 +514,7 @@ impl Generator<'_> {
                 let mut prefixed = crate::utf16::Utf16StringBuilder::new();
                 prefixed.append_ascii(if method_tag == tag::GETTER { "get " } else { "set " });
                 prefixed.append(text.view());
-                let prefixed = prefixed.to_utf16_string();
+                let prefixed = prefixed.into_utf16_string();
                 self.context
                     .names
                     .fly_string_of_any_text(crate::utf16::Utf16View::of_string(&prefixed))
@@ -627,10 +624,7 @@ impl Generator<'_> {
 
 /// Whether the function expression at `row` is what the code around it calls, directly or through `call` or `apply`.
 fn is_called_right_away(tree: &SyntaxTree<'_>, row: usize) -> bool {
-    let mut next = row + 1;
-    while tree.ast.tag[next] == tag::PAREN {
-        next += 1;
-    }
+    let next = row_after_parentheses(tree.ast.tag, row);
     match tree.ast.tag[next] {
         tag::MARK_CALLEE => true,
         tag::MEMBER_CALLEE => {

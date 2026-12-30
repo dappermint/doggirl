@@ -1,0 +1,383 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The entry points C++ calls with a navigable's cell of scrolls.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use libcompositing_rust::css_pixels::FfiCssPixelPoint;
+use libcompositing_rust::display_list::commands::CompositorContextId;
+use libcompositing_rust::scrolling::ScrollRequest;
+use libipc_rust::wire::{Decoder, Encoder};
+use libjs_rust::api::EmbedderCell;
+use libweb_rust::compositor::connection::{AsyncScrollUpdateFreshness, CompositorConnection};
+
+use super::{
+    CompositorScrollRequest, NavigableScrolling, NodeCell, NodeSlotId, ScrollBox, ScrollRequestState, ScrollTrigger,
+    ScrollingWork, SnapPositionSelection, StableId, create, on_main_thread,
+};
+use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
+
+type Scrolling = EmbedderCell<NavigableScrolling>;
+
+pub(super) fn layout_box(document: &NodeCell, slot: u32) -> ScrollBox<'_> {
+    ScrollBox {
+        cx: super::on_main_thread(),
+        document,
+        slot: NodeSlotId { index: slot },
+    }
+}
+
+/// # Safety
+///
+/// `document` must be a live document or null.
+unsafe fn document(document: *mut c_void) -> Option<super::Document> {
+    // SAFETY: Guaranteed by the caller.
+    (!document.is_null()).then(|| super::Document {
+        cell: unsafe { CppCell::from_raw(document) },
+    })
+}
+
+/// Makes the cell of the scrolls of the navigable, which the navigable traces. `work` lives as long as it.
+///
+/// # Safety
+///
+/// `navigable` must be a live HTML::LocalNavigable, and `active_document` its active document or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_navigable_scrolling_create(
+    navigable: NonNull<c_void>,
+    active_document: *mut c_void,
+    work: &mut *const ScrollingWork,
+) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let (vm, navigable, active_document) = unsafe {
+        (
+            vm_of_cell(navigable.as_ptr()),
+            CppCell::from_raw(navigable.as_ptr()),
+            document(active_document),
+        )
+    };
+    let scrolling = create(vm, navigable, active_document);
+    *work = scrolling.work.as_ptr();
+    scrolling.as_non_null().cast()
+}
+
+/// # Safety
+///
+/// `document` must be the navigable's new active document or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_navigable_scrolling_set_active_document(scrolling: &Scrolling, document: *mut c_void) {
+    let _call_in = scrolling.call_in();
+    // SAFETY: Guaranteed by the caller.
+    *scrolling.active_document.borrow_mut(scrolling.vm()) = unsafe { self::document(document) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_store_scroll_offset(
+    scrolling: &Scrolling,
+    id: StableId,
+    offset: FfiCssPixelPoint,
+    request: CompositorScrollRequest,
+) -> bool {
+    let _call_in = scrolling.call_in();
+    scrolling.store_scroll_offset(id, offset.into(), request)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_did_store_viewport_scroll_offset(
+    scrolling: &Scrolling,
+    id: StableId,
+    request: CompositorScrollRequest,
+    moved: bool,
+) {
+    let _call_in = scrolling.call_in();
+    if moved {
+        let request = match request {
+            CompositorScrollRequest::ProgrammaticJumpEvenIfUnmoved => CompositorScrollRequest::ProgrammaticJump,
+            request => request,
+        };
+        scrolling.did_store_scroll_offset(id, request);
+    } else if request == CompositorScrollRequest::ProgrammaticJumpEvenIfUnmoved && scrolling.has_compositor_context() {
+        scrolling.request_scroll_jump(id, ScrollTrigger::Programmatic);
+    }
+}
+
+/// See [`Scrolling::box_may_leave_its_offset`].
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_box_may_leave_its_offset(scrolling: &Scrolling, id: StableId) -> bool {
+    scrolling.box_may_leave_its_offset(id)
+}
+
+/// Answers whether the re-snap waits for a scroll or a gesture of the box to settle.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_re_snap(
+    scrolling: &Scrolling,
+    document: &NodeCell,
+    slot: u32,
+    focused_node: Option<&NodeCell>,
+    targeted_element: Option<&NodeCell>,
+) -> bool {
+    let _call_in = scrolling.call_in();
+    scrolling.re_snap(layout_box(document, slot), focused_node, targeted_element)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_extend_user_scroll_gesture_of(scrolling: &Scrolling, id: StableId) {
+    let _call_in = scrolling.call_in();
+    scrolling.extend_user_scroll_gesture_of(id);
+}
+
+/// Only a navigable with a context in the compositor needs this called.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_adopt_async_scroll_updates(
+    scrolling: &Scrolling,
+    connection: Option<&CompositorConnection>,
+    context_id: u64,
+    freshness: AsyncScrollUpdateFreshness,
+) {
+    if let Some(updates) = scrolling.take_async_scroll_updates(connection, CompositorContextId(context_id), freshness) {
+        let _call_in = scrolling.call_in();
+        scrolling.adopt_async_scroll_updates(&updates);
+    }
+}
+
+/// Only a navigable with a context in the compositor or with such work needs this called, see ScrollingWork. The scroll
+/// updates are taken ahead of the navigable's own smooth scrolls, which take nothing from the compositor.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_run_scrolls_for_rendering_update(
+    scrolling: &Scrolling,
+    connection: Option<&CompositorConnection>,
+    context_id: u64,
+) {
+    let context_id = CompositorContextId(context_id);
+    let updates = scrolling.take_async_scroll_updates(connection, context_id, AsyncScrollUpdateFreshness::Pushed);
+    if updates.is_none() && scrolling.work.get().flags & ScrollingWork::RUNS_SCROLLS_FOR_RENDERING_UPDATE == 0 {
+        return;
+    }
+    let _call_in = scrolling.call_in();
+    scrolling.process_main_thread_smooth_scrolls();
+    if let Some(updates) = &updates {
+        scrolling.adopt_async_scroll_updates(updates);
+    }
+    if core::mem::take(&mut scrolling.state.borrow_mut().scroll_sequences_may_have_completed) {
+        scrolling.end_completed_scroll_sequences();
+    }
+}
+
+/// Only a navigable with gestures that await layout needs this called, see ScrollingWork.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_snap_user_scroll_gestures_that_awaited_layout(scrolling: &Scrolling) {
+    let _call_in = scrolling.call_in();
+    let mut any_gesture_awaited_layout = false;
+    let mut sequences = scrolling.sequences.borrow_mut(scrolling.vm());
+    let gestures = sequences
+        .iter_mut()
+        .filter_map(|sequence| sequence.user_gesture.as_mut());
+    for gesture in gestures.filter(|gesture| gesture.awaits_layout_for_snapping) {
+        gesture.awaits_layout_for_snapping = false;
+        gesture.waited_for_layout_for_snapping = true;
+        any_gesture_awaited_layout = true;
+    }
+    drop(sequences);
+    if any_gesture_awaited_layout {
+        scrolling.end_completed_scroll_sequences();
+    }
+}
+
+/// Only a navigable with a scroll of the user's in flight needs this called, see ScrollingWork.
+pub(super) fn leave_hover_update_to_end_of_user_scroll(scrolling: &Scrolling) -> bool {
+    // A user's scroll of a document this navigable no longer shows may never be reported as ended, since its scroll
+    // node is gone: It holds back no hover of the active document.
+    let Some(document) = scrolling.active_document() else {
+        return false;
+    };
+    let mut index = 0;
+    let holds_back_hover = loop {
+        let user_scroll_id = {
+            let pending_operations = scrolling.pending_async_scroll_operations.borrow();
+            let Some(pending) = pending_operations.get(index) else {
+                break false;
+            };
+            (pending.trigger == ScrollTrigger::UserInput).then_some(pending.stable_node_id)
+        };
+        if let Some(id) = user_scroll_id
+            && id.is_none_or(|id| document.scroll_event_target(id).is_some())
+        {
+            break true;
+        }
+        index += 1;
+    };
+    if !holds_back_hover {
+        return false;
+    }
+    scrolling.schedule_hover_update_after_async_scroll();
+    true
+}
+
+/// Why the navigable lets go of its scrolls. Laid out as HTML::ScrollingTeardown.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(web_idl_bindings, expect(dead_code, reason = "only C++ passes most of them"))]
+pub enum ScrollingTeardown {
+    /// Only the hover update waiting for a scroll to stop is let go of, ahead of the rest.
+    HoverUpdate,
+    Destroyed,
+    RemovedFromAllLocalNavigables,
+    DocumentReplaced,
+    CompositorProcessReconnected,
+    /// Only the key that scrolled last is let go of, as it is released.
+    HeldScrollKey,
+    AutoScroll,
+    MiddleButtonScroll,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_tear_down(scrolling: &Scrolling, teardown: ScrollingTeardown) {
+    let _call_in = scrolling.call_in();
+    match teardown {
+        ScrollingTeardown::HoverUpdate => scrolling.cancel_hover_update_after_async_scroll(),
+        ScrollingTeardown::Destroyed | ScrollingTeardown::RemovedFromAllLocalNavigables => {
+            if teardown == ScrollingTeardown::Destroyed {
+                scrolling.state.borrow_mut().has_been_destroyed = true;
+            }
+            scrolling.resolve_all_pending_async_scroll_operations();
+            scrolling.cancel_scroll_sequences();
+        }
+        ScrollingTeardown::DocumentReplaced => {
+            scrolling.cancel_hover_update_after_async_scroll();
+            scrolling.cancel_scroll_sequences();
+        }
+        ScrollingTeardown::HeldScrollKey => scrolling.release_held_scroll_key(),
+        ScrollingTeardown::AutoScroll => scrolling.stop_auto_scroll(),
+        ScrollingTeardown::MiddleButtonScroll => scrolling.stop_middle_button_scroll(),
+        ScrollingTeardown::CompositorProcessReconnected => {
+            scrolling.resolve_all_pending_async_scroll_operations();
+            // A new compositor process has applied none of the scrolls this navigable asked the old one for.
+            let mut state = scrolling.state.borrow_mut();
+            state.scroll_request_states.clear();
+            state.compositor_user_input_scroll_counts.clear();
+            state.compositor_context_user_input_scroll_count = 0;
+        }
+    }
+}
+
+/// Encodes the requests to go with the frame being sealed as a `Vector<Compositing::ScrollRequest>`, in the order of
+/// their ids, which count up as the requests are made. The bytes stay there until the next call into the cell. Only a navigable with such requests needs this called, see
+/// ScrollingWork.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_take_unsent_scroll_requests(
+    scrolling: &Scrolling,
+    bytes: &mut *const u8,
+    size: &mut usize,
+) {
+    let _call_in = scrolling.call_in();
+    let mut state = scrolling.state.borrow_mut();
+    let mut requests: Vec<ScrollRequest> = state
+        .scroll_request_states
+        .values_mut()
+        .filter_map(|request_state| request_state.unsent_request.take())
+        .collect();
+    requests.sort_unstable_by_key(|request| request.request_id);
+    let mut encoder = Encoder::with_bytes(core::mem::take(&mut state.encoded_scroll_requests));
+    encoder.encode_size(requests.len()).expect("the requests are few");
+    for request in requests {
+        encoder
+            .encode_owned(request)
+            .expect("scroll requests hold no attachment");
+    }
+    state.encoded_scroll_requests = encoder.finish().0;
+    *bytes = state.encoded_scroll_requests.as_ptr();
+    *size = state.encoded_scroll_requests.len();
+}
+
+/// A frame that went nowhere gives its requests back to be sent with the next one, ahead of anything asked for since.
+///
+/// # Safety
+///
+/// `bytes` must point to `size` bytes or be null with `size` 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_navigable_scrolling_give_back_unsent_scroll_requests(
+    scrolling: &Scrolling,
+    bytes: *const u8,
+    size: usize,
+) {
+    if size == 0 {
+        return;
+    }
+    let _call_in = scrolling.call_in();
+    // SAFETY: Guaranteed by the caller.
+    let bytes = unsafe { ak::slice_from_raw_parts(bytes, size) };
+    let scroll_requests: Vec<ScrollRequest> = Decoder::new(bytes, std::iter::empty())
+        .decode()
+        .expect("the scroll requests were encoded here");
+    let gave_back_any = !scroll_requests.is_empty();
+    {
+        let mut state = scrolling.state.borrow_mut();
+        for mut scroll_request in scroll_requests {
+            let request_state: &mut ScrollRequestState = state
+                .scroll_request_states
+                .entry(StableId::from(scroll_request.stable_node_id))
+                .or_default();
+            if let Some(later) = request_state.unsent_request.take() {
+                scroll_request.fold_later(later);
+            }
+            request_state.unsent_request = Some(scroll_request);
+        }
+    }
+    if gave_back_any && let Some(document) = scrolling.active_document() {
+        scrolling.request_frame(Some(&document));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_viewport_page_step(document: &NodeCell) -> f64 {
+    ScrollBox::of_node(on_main_thread(), document, document)
+        .map_or(0.0, |viewport| viewport.page_scroll_distance().to_double())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_move_middle_button_scroll_pointer(
+    scrolling: &Scrolling,
+    screen_position: &FfiCssPixelPoint,
+) {
+    let _call_in = scrolling.call_in();
+    scrolling.move_middle_button_scroll_pointer((*screen_position).into());
+}
+
+/// How the visual viewport is zoomed. Laid out as HTML::VisualViewportZoom.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VisualViewportZoom {
+    #[cfg_attr(web_idl_bindings, expect(dead_code, reason = "only C++ passes it"))]
+    Reset,
+    ByPinch,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_navigable_scrolling_zoom_visual_viewport(
+    scrolling: &Scrolling,
+    zoom: VisualViewportZoom,
+    position: FfiCssPixelPoint,
+    scale_delta: f64,
+) {
+    let _call_in = scrolling.call_in();
+    let Some(document) = scrolling.active_document() else {
+        return;
+    };
+    let mut visual_viewport = document.visual_viewport();
+    let offset_before_zoom = visual_viewport.offset();
+    if zoom == VisualViewportZoom::ByPinch {
+        visual_viewport.zoom(position.into(), scale_delta);
+    } else {
+        visual_viewport.reset();
+    }
+    let id = document.visual_viewport_id();
+    scrolling.did_store_scroll_offset(id, CompositorScrollRequest::ProgrammaticJump);
+    if zoom == VisualViewportZoom::ByPinch && visual_viewport.offset() != offset_before_zoom {
+        scrolling.note_user_scroll_gesture_of(id, None, true, SnapPositionSelection::AtGestureEnd);
+    }
+}

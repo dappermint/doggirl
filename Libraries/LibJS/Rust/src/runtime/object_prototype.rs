@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::Utf16String;
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -14,8 +14,9 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::abstract_operations::require_object_coercible;
+use crate::runtime::abstract_operations::{checked_js_string_length_sum, require_object_coercible};
 use crate::runtime::boolean_object::BooleanObject;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -34,11 +35,11 @@ use crate::runtime::string_object::StringObject;
 use crate::runtime::value::same_value;
 use crate::utf16::{Utf16View, concatenate};
 
-/// %Object.prototype.toString%, which is_to_string_function() and JIT code look for.
+/// %Object.prototype.toString%, which is_to_string_function() looks for.
 pub(crate) static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::to_string);
 
 /// %Object.prototype.valueOf%, which is_value_of_function() looks for.
-static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::value_of);
+pub(crate) static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::value_of);
 
 /// %Object.prototype%, an immutable prototype exotic object.
 #[repr(C)]
@@ -49,7 +50,7 @@ pub struct ObjectPrototype {
 
 define_object_class!(ObjectPrototype, extends: [Object], methods: {
     initialize: ObjectPrototype::initialize,
-    internal_set_prototype_of: ObjectPrototype::internal_set_prototype_of,
+    internal_set_prototype_of: Some(ObjectPrototype::internal_set_prototype_of),
     ..ORDINARY_OBJECT_METHODS
 });
 
@@ -76,6 +77,25 @@ fn object_to_string_with_tag(vm: &Vm, tag: Utf16View<'_>) -> Gc<PrimitiveString>
         vm,
         concatenate(&[Utf16View::Ascii(b"[object "), tag, Utf16View::Ascii(b"]")]),
     )
+}
+
+/// Whether Get(prototype, @@toStringTag) gives undefined without running code, for `prototype`, the String, Number or
+/// Boolean prototype of a realm, whose own properties named by symbols are all in its storage.
+fn inherits_no_to_string_tag(vm: &Vm, prototype: Gc<Object>) -> bool {
+    let key = PropertyKey::from(vm.well_known_symbols().to_string_tag);
+    let mut object = prototype;
+    loop {
+        if object.has_unimplemented_properties() || object.shape().lookup(&key).is_some() {
+            return false;
+        }
+        let Some(next) = object.prototype() else {
+            return true;
+        };
+        if !next.has_ordinary_named_property_lookup() {
+            return false;
+        }
+        object = next;
+    }
 }
 
 /// Steps 5 to 14 of Object.prototype.toString: the builtinTag of `object`, given whether IsArray(object) is true.
@@ -124,6 +144,8 @@ pub fn builtin_tag(object: &Object, is_array: bool) -> &'static str {
 
 /// The native function of Object.prototype.hasOwnProperty, which JIT code knows.
 pub(crate) static HAS_OWN_PROPERTY_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::has_own_property);
+pub(crate) static IS_PROTOTYPE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::is_prototype_of);
+pub(crate) static PROTO_GETTER: RawNativeFunctionPointer = raw_native!(ObjectPrototype::proto_getter);
 
 impl ObjectPrototype {
     pub fn new(vm: &Vm, realm: Gc<Realm>) -> ObjectPrototype {
@@ -137,7 +159,7 @@ impl ObjectPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // This must be called after the constructor has returned, so that the below code
         // can find the ObjectPrototype through normal paths.
@@ -154,7 +176,7 @@ impl ObjectPrototype {
             raw_native!(ObjectPrototype::property_is_enumerable),
             1,
         );
-        define_native_function(&names.isPrototypeOf, raw_native!(ObjectPrototype::is_prototype_of), 1);
+        define_native_function(&names.isPrototypeOf, IS_PROTOTYPE_OF_FUNCTION, 1);
 
         // Annex B
         define_native_function(&names.__defineGetter__, raw_native!(ObjectPrototype::define_getter), 2);
@@ -165,7 +187,7 @@ impl ObjectPrototype {
             vm,
             realm,
             &names.__proto__,
-            raw_native!(ObjectPrototype::proto_getter),
+            PROTO_GETTER,
             raw_native!(ObjectPrototype::proto_setter),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -250,31 +272,29 @@ impl ObjectPrototype {
         let this_value = vm.this_value();
 
         // 2. Return ? Invoke(O, "toString").
-        this_value.invoke(vm, &vm.names.toString, &[])
+        this_value.invoke(vm, &NAMES.toString, &[])
     }
 
     // 20.1.3.6 Object.prototype.toString ( ), https://tc39.es/ecma262/#sec-object.prototype.tostring
     fn to_string(vm: &Vm) -> ThrowCompletionOr<Value> {
         let this_value = vm.this_value();
 
+        // OPTIMIZATION: The steps below may give a string that is known without taking them, which the steps for
+        //               undefined and null give right away, and the cache below for objects.
+        if !this_value.is_object()
+            && let Some(string) = Self::primitive_to_string_without_running_code(vm, this_value)
+        {
+            return Ok(Value::from_string(string));
+        }
+
         // 1. If the this value is undefined, return "[object Undefined]".
         if this_value.is_undefined() {
-            return Ok(Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("[object Undefined]"),
-            )));
+            return Ok(Value::from_string(vm.cached_strings().object_Undefined));
         }
 
         // 2. If the this value is null, return "[object Null]".
         if this_value.is_null() {
-            return Ok(Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("[object Null]"),
-            )));
-        }
-
-        if let Some(string) = primitive_object_to_string(vm, this_value) {
-            return Ok(Value::from_string(string));
+            return Ok(Value::from_string(vm.cached_strings().object_Null));
         }
 
         // 3. Let O be ! ToObject(this value).
@@ -301,6 +321,12 @@ impl ObjectPrototype {
         let tag = if !to_string_tag.is_string() {
             Utf16View::Ascii(builtin_tag.as_bytes())
         } else {
+            checked_js_string_length_sum(
+                vm,
+                to_string_tag.as_string().length_in_utf16_code_units(),
+                "[object ]".len(),
+                ErrorType::StringSizeMustNotOverflow,
+            )?;
             custom_tag = to_string_tag.as_string().utf16_string();
             Utf16View::of_string(&custom_tag)
         };
@@ -309,6 +335,59 @@ impl ObjectPrototype {
         let string = object_to_string_with_tag(vm, tag);
         special_property_cache::note_object_to_string(&object, to_string_tag, string);
         Ok(Value::from_string(string))
+    }
+
+    /// OPTIMIZATION: What %Object.prototype.toString% gives for `object`, if the special property cache of its shape
+    ///               knows.
+    #[inline]
+    pub fn object_to_string_without_running_code(object: Gc<Object>) -> Option<Gc<PrimitiveString>> {
+        special_property_cache::object_to_string(&object)
+    }
+
+    /// OPTIMIZATION: What %Object.prototype.toString% gives for `this_value`, a primitive, if that is known without
+    ///               running code or making a cell: for undefined and null, and for a string, a number or a boolean
+    ///               where its prototype in the current realm and the objects that prototype inherits from have no
+    ///               @@toStringTag. Symbols and big ints, the only other primitives, are tested first.
+    #[inline]
+    pub fn primitive_to_string_without_running_code(vm: &Vm, this_value: Value) -> Option<Gc<PrimitiveString>> {
+        if Self::is_symbol_or_big_int(this_value) {
+            return None;
+        }
+        if this_value.is_undefined() {
+            return Some(vm.cached_strings().object_Undefined);
+        }
+        if this_value.is_null() {
+            return Some(vm.cached_strings().object_Null);
+        }
+        Self::wrapper_to_string_without_running_code(vm, this_value)
+    }
+
+    /// Whether `value` is a symbol or a big int, tested on the tag of the value only.
+    #[inline]
+    pub fn is_symbol_or_big_int(value: Value) -> bool {
+        value.is_symbol() || value.is_bigint()
+    }
+
+    /// `primitive_to_string_without_running_code()` of a string, a number or a boolean.
+    #[inline(never)]
+    fn wrapper_to_string_without_running_code(vm: &Vm, this_value: Value) -> Option<Gc<PrimitiveString>> {
+        // NB: ToObject(this value) makes an object of the prototype of the current realm whose builtinTag is the one
+        //     here, and which has no own properties named by symbols, so that Get(O, @@toStringTag) is that of the
+        //     prototype.
+        let realm = vm.current_realm()?;
+        let strings = vm.cached_strings();
+        let (prototype, string) = if this_value.is_string() {
+            (realm.string_prototype(vm), strings.object_String)
+        } else if this_value.is_number() {
+            (realm.number_prototype(vm), strings.object_Number)
+        } else {
+            // NB: The realm makes %Boolean.prototype% when something first asks for it, which ToObject would.
+            (
+                realm.intrinsics().boolean_prototype_if_created()?,
+                strings.object_Boolean,
+            )
+        };
+        inherits_no_to_string_tag(vm, prototype).then_some(string)
     }
 
     /// Whether `function` is %Object.prototype.toString% of some realm.
@@ -505,53 +584,4 @@ impl ObjectPrototype {
         // d. If O is null, return undefined.
         Ok(Value::UNDEFINED)
     }
-}
-
-fn object_has_ordinary_symbol_lookup(object: &Object) -> bool {
-    if object.has_ordinary_named_property_lookup() {
-        return true;
-    }
-    if object.has_unimplemented_properties() {
-        return false;
-    }
-    let methods = object.methods();
-    core::ptr::fn_addr_eq(
-        methods.internal_get_own_property,
-        crate::runtime::string_object::STRING_OBJECT_METHODS.internal_get_own_property,
-    ) && core::ptr::fn_addr_eq(methods.internal_get, ORDINARY_OBJECT_METHODS.internal_get)
-        && methods.internal_get_prototype_of.is_none()
-}
-
-fn primitive_has_no_to_string_tag(vm: &Vm, prototype: Gc<Object>) -> bool {
-    let key = PropertyKey::from(vm.well_known_symbols().to_string_tag);
-    let mut current = Some(prototype);
-    while let Some(object) = current {
-        if !object_has_ordinary_symbol_lookup(&object) || object.shape().lookup(&key).is_some() {
-            return false;
-        }
-        current = object.shape().prototype();
-    }
-    true
-}
-
-/// Fast path for `Object.prototype.toString` on primitive string, number, and boolean receivers when no
-/// `@@toStringTag` property exists along the primitive prototype chain, avoiding transient wrapper allocation.
-pub(crate) fn primitive_object_to_string(vm: &Vm, value: Value) -> Option<Gc<PrimitiveString>> {
-    let realm = vm.current_realm()?;
-    let (prototype, tag) = if value.is_string() {
-        (realm.string_prototype(vm), "[object String]")
-    } else if value.is_number() {
-        (realm.number_prototype(vm), "[object Number]")
-    } else if value.is_boolean() {
-        (realm.boolean_prototype(vm), "[object Boolean]")
-    } else {
-        return None;
-    };
-    if !primitive_has_no_to_string_tag(vm, prototype) {
-        return None;
-    }
-    Some(PrimitiveString::create_from_fly_string(
-        vm,
-        &Utf16FlyString::from_utf8(tag),
-    ))
 }

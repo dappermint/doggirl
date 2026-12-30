@@ -158,9 +158,9 @@ Exception handlers:
   [   c ..   40] => handler block6
 
 
-deadBreakInForOf$2f8d6239 try-finally-dead-exit.js:43:16
-  Registers: 11
-  Blocks:    9
+deadBreakInForOf$df612328 try-finally-dead-exit.js:43:16
+  Registers: 10
+  Blocks:    8
   Locals:    item~0
   Constants:
     [0] = <Empty>
@@ -173,43 +173,39 @@ block0:
   [   0] Enter
   [   1] Mov dst:item~0, src:<Empty>
   [   4] Mov dst:reg5, src:arg0
-  [   7] GetIterator dst_iterator_object:reg6, dst_iterator_next:reg7, dst_iterator_done:reg8, iterable:reg5, mode:SyncAllowFastArray
-  [   f] IteratorNextUnpack dst_value:reg5, iterator_object:reg6, iterator_next:reg7, iterator_done:reg8
-  [  14] JumpTrue condition:reg8, target:block8
+  [   7] GetIterator dst_iterator_object:reg5, dst_iterator_next:reg6, dst_iterator_done:reg7, iterable:reg5, mode:SyncAllowFastArray, keyed_feedback:0
+  [  11] IteratorNextUnpack dst_value:item~0, iterator_object:reg5, iterator_next:reg6, iterator_done:reg7, keyed_feedback:0
+  [  18] JumpTrue condition:reg7, target:block7
 
 block1:
-  [  1a] Mov dst:item~0, src:reg5
+  [  1e] Mov dst:reg9, src:item~0
+  [  21] Mov dst:reg8, src:Int32(2)
+  [  24] Jump target:block3
 
 block2:
-  [  1d] Mov dst:reg10, src:item~0
-  [  20] Mov dst:reg9, src:Int32(2)
-  [  23] Jump target:block4
+  [  29] Catch value_feedback:0, dst:reg9
+  [  2d] Mov dst:reg8, src:Int32(1)
 
 block3:
-  [  28] Catch value_feedback:0, dst:reg10
-  [  2c] Mov dst:reg9, src:Int32(1)
+  [  30] PutById base:arg0, `length`, src:Int32(0), kind:Normal
+  [  38] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg8, rhs:2, true_target:block4, false_target:block5
 
 block4:
-  [  2f] PutById base:arg0, `length`, src:Int32(0), kind:Normal
-  [  37] JumpStrictlyEqualsRhsInt32 arith_feedback:0, lhs:reg9, rhs:2, true_target:block5, false_target:block6
+  [  48] IteratorClose iterator_object:reg5, iterator_next:reg6
+  [  4e] Return value:reg9
 
 block5:
-  [  47] IteratorClose iterator_object:reg6, iterator_next:reg7, completion_value:Undefined
-  [  4e] Return value:reg10
+  [  50] Throw src:reg9
 
 block6:
-  [  50] Throw src:reg10
+  [  52] Catch value_feedback:1, dst:reg8
+  [  56] IteratorClose iterator_object:reg5, iterator_next:reg6, exception:reg8
+  [  5c] Throw src:reg8
 
 block7:
-  [  52] Catch value_feedback:1, dst:reg9
-  [  56] IteratorClose iterator_object:reg6, iterator_next:reg7, completion_value:reg9
-  [  5d] Throw src:reg9
-
-block8:
-  [  5f] End value:Undefined
+  [  5e] End value:Undefined
 
 Exception handlers:
-  [  1a ..   1d] => handler block7
-  [  1d ..   28] => handler block3
-  [  28 ..   47] => handler block7
-  [  50 ..   52] => handler block7
+  [  1e ..   29] => handler block2
+  [  29 ..   48] => handler block6
+  [  50 ..   52] => handler block6

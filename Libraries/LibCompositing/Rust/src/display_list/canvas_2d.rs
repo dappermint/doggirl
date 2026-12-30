@@ -7,14 +7,17 @@
 //! The tape of a 2D canvas: the records that a recorder writes for the commands of the canvas, and how the compositor
 //! reads a tape that it received.
 
-use super::builder::{append_record, append_record_with_inline_data, for_each_command};
+use super::builder::{HEADER_SIZE, append_record, append_record_with_inline_data, for_each_command, read_command};
+use super::canvas_2d_replay::values_of_span;
 use super::commands::*;
-use super::ffi_bytes::FfiBytes;
+use super::nested_records::span_bytes;
+use libgfx_rust::filter::Filter;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntPoint, IntSize,
     JoinStyle, ScalingMode, WindingRule,
 };
+use zerocopy::{Immutable, IntoBytes};
 
 /// The stops of a gradient, as parallel arrays of colors and positions.
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,7 +50,7 @@ pub enum Paint<'a> {
     Pattern {
         image: Option<ImageFrameResourceId>,
         repetition: Canvas2DPatternRepetition,
-        transform: Option<AffineTransform>,
+        transform: AffineTransform,
         smoothing_enabled: bool,
     },
 }
@@ -72,6 +75,32 @@ impl Default for Compositing<'_> {
             compositing_and_blending_operator: CompositingAndBlendingOperator::SourceOver,
             shadow: None,
         }
+    }
+}
+
+impl Compositing<'_> {
+    // OPTIMIZATION: A solid source-over draw with no effects can leave the gradient, pattern,
+    //               shadow and filter fields out of its record.
+    fn solid_source_over(&self, paint: &Paint) -> Option<Color> {
+        if let Paint::Color(color) = *paint
+            && self.filter.is_none()
+            && self.shadow.is_none()
+            && self.compositing_and_blending_operator == CompositingAndBlendingOperator::SourceOver
+        {
+            return Some(color);
+        }
+        None
+    }
+
+    /// Whether an opaque color drawn like this is what every pixel that it covers ends up as.
+    pub fn replaces_what_is_below_with_opaque_color(&self) -> bool {
+        self.filter.is_none()
+            && self.shadow.is_none()
+            && self.global_alpha >= 1.0
+            && matches!(
+                self.compositing_and_blending_operator,
+                CompositingAndBlendingOperator::SourceOver | CompositingAndBlendingOperator::Copy
+            )
     }
 }
 
@@ -116,19 +145,8 @@ impl InlineData<'_> {
         Self::span(offset, data.len())
     }
 
-    fn append_objects<T: FfiBytes>(&mut self, objects: &[T]) -> DisplayListDataSpan {
-        let size = std::mem::size_of_val(objects);
-        if size == 0 {
-            return DisplayListDataSpan::default();
-        }
-        let offset = self.align_to(std::mem::align_of::<T>());
-        let start = self.bytes.len();
-        self.bytes.resize(start + size, 0);
-        let object_size = std::mem::size_of::<T>();
-        for (object, out) in objects.iter().zip(self.bytes[start..].chunks_exact_mut(object_size)) {
-            object.write_ffi_bytes(out);
-        }
-        Self::span(offset, size)
+    fn append_objects<T: Immutable + IntoBytes>(&mut self, objects: &[T]) -> DisplayListDataSpan {
+        self.append(objects.as_bytes(), std::mem::align_of::<T>())
     }
 
     fn append_paint(&mut self, paint: &Paint) -> Canvas2DPaint {
@@ -191,7 +209,7 @@ impl InlineData<'_> {
                 record.pattern_smoothing_disabled = !smoothing_enabled;
                 record.pattern_image_id = image.unwrap_or_default();
                 record.pattern_repetition = repetition;
-                record.pattern_transform = transform.into();
+                record.pattern_transform = transform;
             }
         }
         record
@@ -202,38 +220,34 @@ impl InlineData<'_> {
             filter: compositing
                 .filter
                 .map_or_else(DisplayListDataSpan::default, |filter| self.append(filter, 1)),
-            has_filter: compositing.filter.is_some(),
             filter_in_bitmap_space: compositing.filter_in_bitmap_space,
             global_alpha: compositing.global_alpha,
             compositing_and_blending_operator: compositing.compositing_and_blending_operator,
-            has_shadow: compositing.shadow.is_some(),
             shadow: compositing.shadow.unwrap_or_default(),
         }
     }
 
-    fn append_path(&mut self, path: &Path) -> DisplayListDataSpan {
+    fn append_path(&mut self, serialize: impl FnOnce(&mut Vec<u8>)) -> DisplayListDataSpan {
         let offset = self.align_to(std::mem::align_of::<u32>());
         let start = self.bytes.len();
-        path.serialize_into(self.bytes);
-        Self::span(offset, self.bytes.len() - start)
-    }
-
-    fn append_rect_path(&mut self, x: f32, y: f32, width: f32, height: f32, closed: bool) -> DisplayListDataSpan {
-        let offset = self.align_to(std::mem::align_of::<u32>());
-        let start = self.bytes.len();
-        Path::serialize_rect_append_to(x, y, width, height, closed, self.bytes);
+        serialize(self.bytes);
         Self::span(offset, self.bytes.len() - start)
     }
 }
 
-/// Appends records of a 2D canvas directly onto an existing byte tape without intermediate copies.
-pub struct TapeAppender<'a> {
+/// Appends the records of the commands of a 2D canvas to a tape.
+pub struct TapeWriter<'a> {
     bytes: &'a mut Vec<u8>,
 }
 
-impl<'a> TapeAppender<'a> {
-    pub fn new(bytes: &'a mut Vec<u8>) -> Self {
-        Self { bytes }
+impl<'a> TapeWriter<'a> {
+    pub fn new(tape: &'a mut Vec<u8>) -> Self {
+        Self { bytes: tape }
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> &[u8] {
+        self.bytes
     }
 
     fn append_with_inline_data<C: DisplayListCommand>(&mut self, write: impl FnOnce(&mut InlineData<'_>) -> C) {
@@ -247,35 +261,17 @@ impl<'a> TapeAppender<'a> {
     }
 
     pub fn fill_path(&mut self, path: &Path, paint: &Paint, winding_rule: WindingRule, compositing: &Compositing) {
+        if let Some(color) = compositing.solid_source_over(paint) {
+            self.append_with_inline_data(|inline_data| Canvas2DSolidFillPath {
+                path_data: inline_data.append_path(|bytes| path.serialize_into(bytes)),
+                color,
+                global_alpha: compositing.global_alpha,
+                winding_rule,
+            });
+            return;
+        }
         self.append_with_inline_data(|inline_data| Canvas2DFillPath {
-            path_data: inline_data.append_path(path),
-            paint: inline_data.append_paint(paint),
-            winding_rule,
-            compositing: inline_data.append_compositing(compositing),
-        });
-    }
-
-    pub fn fill_rect(&mut self, rect: FloatRect, paint: &Paint, compositing: &Compositing) {
-        self.append_with_inline_data(|inline_data| Canvas2DFillRect {
-            rect,
-            paint: inline_data.append_paint(paint),
-            compositing: inline_data.append_compositing(compositing),
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_rect_path(
-        &mut self,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        paint: &Paint,
-        winding_rule: WindingRule,
-        compositing: &Compositing,
-    ) {
-        self.append_with_inline_data(|inline_data| Canvas2DFillPath {
-            path_data: inline_data.append_rect_path(x, y, width, height, false),
+            path_data: inline_data.append_path(|bytes| path.serialize_into(bytes)),
             paint: inline_data.append_paint(paint),
             winding_rule,
             compositing: inline_data.append_compositing(compositing),
@@ -283,46 +279,22 @@ impl<'a> TapeAppender<'a> {
     }
 
     pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
+        if stroke.dash_array.is_empty()
+            && let Some(color) = compositing.solid_source_over(paint)
+        {
+            self.append_with_inline_data(|inline_data| Canvas2DSolidStrokePath {
+                path_data: inline_data.append_path(|bytes| path.serialize_for_canvas_stroke_into(bytes)),
+                color,
+                global_alpha: compositing.global_alpha,
+                thickness: stroke.thickness,
+                cap_style: stroke.cap_style,
+                join_style: stroke.join_style,
+                miter_limit: stroke.miter_limit,
+            });
+            return;
+        }
         self.append_with_inline_data(|inline_data| Canvas2DStrokePath {
-            path_data: inline_data.append_path(path),
-            paint: inline_data.append_paint(paint),
-            thickness: stroke.thickness,
-            cap_style: stroke.cap_style,
-            join_style: stroke.join_style,
-            miter_limit: stroke.miter_limit,
-            dash_array: inline_data.append_objects(stroke.dash_array),
-            dash_offset: stroke.dash_offset,
-            compositing: inline_data.append_compositing(compositing),
-        });
-    }
-
-    pub fn stroke_rect(&mut self, rect: FloatRect, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
-        self.append_with_inline_data(|inline_data| Canvas2DStrokeRect {
-            rect,
-            paint: inline_data.append_paint(paint),
-            thickness: stroke.thickness,
-            cap_style: stroke.cap_style,
-            join_style: stroke.join_style,
-            miter_limit: stroke.miter_limit,
-            dash_array: inline_data.append_objects(stroke.dash_array),
-            dash_offset: stroke.dash_offset,
-            compositing: inline_data.append_compositing(compositing),
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn stroke_rect_path(
-        &mut self,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        paint: &Paint,
-        stroke: &Stroke,
-        compositing: &Compositing,
-    ) {
-        self.append_with_inline_data(|inline_data| Canvas2DStrokePath {
-            path_data: inline_data.append_rect_path(x, y, width, height, true),
+            path_data: inline_data.append_path(|bytes| path.serialize_for_canvas_stroke_into(bytes)),
             paint: inline_data.append_paint(paint),
             thickness: stroke.thickness,
             cap_style: stroke.cap_style,
@@ -424,7 +396,7 @@ impl<'a> TapeAppender<'a> {
 
     pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
         self.append_with_inline_data(|inline_data| Canvas2DClipPath {
-            path_data: inline_data.append_path(path),
+            path_data: inline_data.append_path(|bytes| path.serialize_into(bytes)),
             winding_rule,
         });
     }
@@ -437,146 +409,35 @@ impl<'a> TapeAppender<'a> {
         self.append_plain(&Canvas2DClearCanvas { color });
     }
 
-    pub fn put_image_frame(&mut self, frame_id: ImageFrameResourceId, position: IntPoint) {
-        self.append_plain(&Canvas2DPutImageFrame { frame_id, position });
+    pub fn put_image_frame(
+        &mut self,
+        frame_id: ImageFrameResourceId,
+        position: IntPoint,
+        replaces_every_pixel_of_canvas: bool,
+    ) {
+        self.append_plain(&Canvas2DPutImageFrame {
+            frame_id,
+            position,
+            replaces_every_pixel_of_canvas,
+        });
     }
 
     /// Writes `pixels`, the rows of unpremultiplied RGBA8888 pixels of a size, one after another, at the position.
-    pub fn put_pixels(&mut self, pixels: &[u8], position: IntPoint, size: IntSize, color_space: Canvas2DColorSpace) {
+    pub fn put_pixels(
+        &mut self,
+        pixels: &[u8],
+        position: IntPoint,
+        size: IntSize,
+        color_space: Canvas2DColorSpace,
+        replaces_every_pixel_of_canvas: bool,
+    ) {
         self.append_with_inline_data(|inline_data| Canvas2DPutPixels {
             pixels: inline_data.append(pixels, 4),
             position,
             size,
             color_space,
+            replaces_every_pixel_of_canvas,
         });
-    }
-}
-
-/// Writes the records of the commands of a 2D canvas to a tape, which a recorder hands on and clears.
-#[derive(Default)]
-pub struct TapeWriter {
-    bytes: Vec<u8>,
-}
-
-impl TapeWriter {
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub fn clear(&mut self) {
-        self.bytes.clear();
-    }
-
-    fn appender(&mut self) -> TapeAppender<'_> {
-        TapeAppender::new(&mut self.bytes)
-    }
-
-    pub fn fill_path(&mut self, path: &Path, paint: &Paint, winding_rule: WindingRule, compositing: &Compositing) {
-        self.appender().fill_path(path, paint, winding_rule, compositing);
-    }
-
-    pub fn fill_rect(&mut self, rect: FloatRect, paint: &Paint, compositing: &Compositing) {
-        self.appender().fill_rect(rect, paint, compositing);
-    }
-
-    pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
-        self.appender().stroke_path(path, paint, stroke, compositing);
-    }
-
-    pub fn stroke_rect(&mut self, rect: FloatRect, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
-        self.appender().stroke_rect(rect, paint, stroke, compositing);
-    }
-
-    pub fn draw_glyph_runs(
-        &mut self,
-        runs: &[Canvas2DGlyphRun],
-        glyphs: &[DisplayListGlyph],
-        translation: FloatPoint,
-        horizontal_scale: f32,
-        paint: &Paint,
-        compositing: &Compositing,
-    ) {
-        self.appender()
-            .draw_glyph_runs(runs, glyphs, translation, horizontal_scale, paint, compositing);
-    }
-
-    pub fn clear_rect(&mut self, rect: FloatRect, color: Color) {
-        self.appender().clear_rect(rect, color);
-    }
-
-    pub fn draw_image_frame(
-        &mut self,
-        frame_id: ImageFrameResourceId,
-        dst_rect: FloatRect,
-        src_rect: FloatRect,
-        scaling_mode: ScalingMode,
-        compositing: &Compositing,
-    ) {
-        self.appender()
-            .draw_image_frame(frame_id, dst_rect, src_rect, scaling_mode, compositing);
-    }
-
-    pub fn draw_canvas(
-        &mut self,
-        source_canvas_id: CanvasId,
-        dst_rect: FloatRect,
-        src_rect: FloatRect,
-        scaling_mode: ScalingMode,
-        compositing: &Compositing,
-    ) {
-        self.appender()
-            .draw_canvas(source_canvas_id, dst_rect, src_rect, scaling_mode, compositing);
-    }
-
-    pub fn draw_video_frame(
-        &mut self,
-        video_sink_handle: u64,
-        generation: u64,
-        dst_rect: FloatRect,
-        src_rect: FloatRect,
-        scaling_mode: ScalingMode,
-        compositing: &Compositing,
-    ) {
-        self.appender().draw_video_frame(
-            video_sink_handle,
-            generation,
-            dst_rect,
-            src_rect,
-            scaling_mode,
-            compositing,
-        );
-    }
-
-    pub fn set_transform(&mut self, transform: AffineTransform) {
-        self.appender().set_transform(transform);
-    }
-
-    pub fn save(&mut self) {
-        self.appender().save();
-    }
-
-    pub fn restore(&mut self) {
-        self.appender().restore();
-    }
-
-    pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
-        self.appender().clip_path(path, winding_rule);
-    }
-
-    pub fn reset(&mut self) {
-        self.appender().reset();
-    }
-
-    pub fn clear_canvas(&mut self, color: Color) {
-        self.appender().clear_canvas(color);
-    }
-
-    pub fn put_image_frame(&mut self, frame_id: ImageFrameResourceId, position: IntPoint) {
-        self.appender().put_image_frame(frame_id, position);
-    }
-
-    pub fn put_pixels(&mut self, pixels: &[u8], position: IntPoint, size: IntSize, color_space: Canvas2DColorSpace) {
-        self.appender().put_pixels(pixels, position, size, color_space);
     }
 }
 
@@ -588,16 +449,172 @@ pub fn for_each_canvas_2d_command<'a>(tape: &'a [u8], mut play: impl FnMut(Displ
     });
 }
 
+/// Whether the command only changes the state that later commands draw with.
+fn only_changes_state(command_type: DisplayListCommandType) -> bool {
+    matches!(
+        command_type,
+        DisplayListCommandType::Canvas2DSetTransform
+            | DisplayListCommandType::Canvas2DSave
+            | DisplayListCommandType::Canvas2DRestore
+            | DisplayListCommandType::Canvas2DClipPath
+            | DisplayListCommandType::Canvas2DReset
+    )
+}
+
+fn replaces_every_pixel_of_canvas(command_type: DisplayListCommandType, payload: &[u8]) -> bool {
+    match command_type {
+        DisplayListCommandType::Canvas2DClearCanvas => true,
+        DisplayListCommandType::Canvas2DPutImageFrame => {
+            read_command::<Canvas2DPutImageFrame>(payload).replaces_every_pixel_of_canvas
+        }
+        DisplayListCommandType::Canvas2DPutPixels => {
+            read_command::<Canvas2DPutPixels>(payload).replaces_every_pixel_of_canvas
+        }
+        _ => false,
+    }
+}
+
+/// The commands of a valid tape that leave the state that later commands draw with as the whole tape does: without those
+/// that draw, and without what a restore of the tape undoes.
+pub fn state_commands_of_canvas_2d_tape(tape: &[u8]) -> Vec<u8> {
+    let mut state_commands = Vec::new();
+    let mut lengths_at_open_saves = Vec::new();
+    for_each_command(tape, |header, offset, payload| {
+        if !only_changes_state(header.command_type) {
+            return;
+        }
+        match header.command_type {
+            DisplayListCommandType::Canvas2DSave => lengths_at_open_saves.push(state_commands.len()),
+            DisplayListCommandType::Canvas2DRestore => {
+                if let Some(length_at_save) = lengths_at_open_saves.pop() {
+                    state_commands.truncate(length_at_save);
+                    return;
+                }
+            }
+            DisplayListCommandType::Canvas2DReset => {
+                state_commands.clear();
+                lengths_at_open_saves.clear();
+            }
+            _ => {}
+        }
+        state_commands.extend_from_slice(&tape[offset..offset + HEADER_SIZE + payload.len()]);
+    });
+    state_commands
+}
+
+/// Drops the draws of a valid tape that a later command of it replaces every pixel of. The tape then starts over with
+/// that command, whatever the canvas held before.
+pub fn drop_overwritten_draws_of_canvas_2d_tape(tape: &mut Vec<u8>) {
+    let mut start_of_what_is_kept = 0;
+    for_each_command(tape, |header, offset, payload| {
+        if replaces_every_pixel_of_canvas(header.command_type, payload) {
+            start_of_what_is_kept = offset;
+        }
+    });
+    if start_of_what_is_kept > 0 {
+        let state_commands = state_commands_of_canvas_2d_tape(&tape[..start_of_what_is_kept]);
+        tape.splice(..start_of_what_is_kept, state_commands);
+        tape.shrink_to_fit();
+    }
+}
+
+/// What the commands of a tape do, and the IDs of what they draw that travels beside the tape, each of them once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Canvas2DTapeSummary {
+    /// Whether the commands draw, rather than only change the state that later commands draw with.
+    pub draws: bool,
+    /// Whether some command replaces every pixel of the canvas.
+    pub replaces_every_pixel: bool,
+    pub draws_video_frames: bool,
+    pub font_ids: Vec<u64>,
+    pub image_frame_ids: Vec<u64>,
+    pub canvas_ids: Vec<u64>,
+}
+
+impl Canvas2DTapeSummary {
+    /// The summary of a tape that passed `validate_canvas_2d_tape`.
+    pub fn of(tape: &[u8]) -> Self {
+        let mut summary = Self::default();
+        for_each_canvas_2d_command(tape, |command_type, payload| {
+            summary.note_command(command_type, payload);
+        });
+        for ids in [
+            &mut summary.font_ids,
+            &mut summary.image_frame_ids,
+            &mut summary.canvas_ids,
+        ] {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        summary
+    }
+
+    fn note_command(&mut self, command_type: DisplayListCommandType, payload: &[u8]) {
+        self.draws |= !only_changes_state(command_type);
+        self.replaces_every_pixel |= replaces_every_pixel_of_canvas(command_type, payload);
+        match command_type {
+            DisplayListCommandType::Canvas2DFillPath => {
+                let command: Canvas2DFillPath = read_command(payload);
+                self.note_paint(&command.paint);
+                self.note_compositing(payload, &command.compositing);
+            }
+            DisplayListCommandType::Canvas2DStrokePath => {
+                let command: Canvas2DStrokePath = read_command(payload);
+                self.note_paint(&command.paint);
+                self.note_compositing(payload, &command.compositing);
+            }
+            DisplayListCommandType::Canvas2DDrawGlyphRuns => {
+                let command: Canvas2DDrawGlyphRuns = read_command(payload);
+                let runs = values_of_span::<Canvas2DGlyphRun>(payload, command.runs);
+                self.font_ids.extend(runs.iter().map(|run| run.font_id.0));
+                self.note_paint(&command.paint);
+                self.note_compositing(payload, &command.compositing);
+            }
+            DisplayListCommandType::Canvas2DDrawImageFrame => {
+                let command: Canvas2DDrawImageFrame = read_command(payload);
+                self.image_frame_ids.push(command.frame_id.0);
+                self.note_compositing(payload, &command.compositing);
+            }
+            DisplayListCommandType::Canvas2DPutImageFrame => {
+                let command: Canvas2DPutImageFrame = read_command(payload);
+                self.image_frame_ids.push(command.frame_id.0);
+            }
+            DisplayListCommandType::Canvas2DDrawCanvas => {
+                let command: Canvas2DDrawCanvas = read_command(payload);
+                self.canvas_ids.push(command.source_canvas_id.0);
+                self.note_compositing(payload, &command.compositing);
+            }
+            DisplayListCommandType::Canvas2DDrawVideoFrame => {
+                self.draws_video_frames = true;
+                self.note_compositing(payload, &read_command::<Canvas2DDrawVideoFrame>(payload).compositing);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_paint(&mut self, paint: &Canvas2DPaint) {
+        if paint.kind == Canvas2DPaintKind::Pattern && paint.pattern_has_image {
+            self.image_frame_ids.push(paint.pattern_image_id.0);
+        }
+    }
+
+    fn note_compositing(&mut self, payload: &[u8], compositing: &Canvas2DCompositing) {
+        if !compositing.has_filter() {
+            return;
+        }
+        if let Some(filter) = Filter::deserialize(span_bytes(payload, compositing.filter)) {
+            filter.for_each_image_frame_id(&mut |id| self.image_frame_ids.push(id));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::display_list::builder::{HEADER_SIZE, read_command, read_header};
-    use crate::display_list::nested_records::span_bytes;
-    use crate::display_list::storage::write_run_with_zeroed_padding;
+    use crate::display_list::builder::read_header;
     use crate::display_list::validate::validate_canvas_2d_tape;
     use crate::display_list::validate::validate_tape;
     use libgfx_rust::IntRect;
-    use libgfx_rust::filter::Filter;
 
     fn records(tape: &[u8]) -> Vec<(DisplayListCommandType, Vec<u8>)> {
         let mut records = Vec::new();
@@ -625,12 +642,89 @@ mod tests {
     }
 
     #[test]
+    fn a_solid_fill_keeps_its_color_alpha_and_winding_rule() {
+        let path = triangle();
+        let color = Color(0x8070_5030);
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
+        let compositing = Compositing {
+            global_alpha: 0.375,
+            ..Compositing::default()
+        };
+        writer.fill_path(&path, &Paint::Color(color), WindingRule::EvenOdd, &compositing);
+        assert_eq!(validate_canvas_2d_tape(writer.bytes()), Ok(()));
+        let compact = records(writer.bytes());
+        assert_eq!(compact[0].0, DisplayListCommandType::Canvas2DSolidFillPath);
+        let payload = &compact[0].1;
+        let command = read_command::<Canvas2DSolidFillPath>(payload);
+        assert_eq!(span_bytes(payload, command.path_data), path.serialize_to_bytes());
+        assert_eq!({ command.color }, color);
+        assert_eq!({ command.global_alpha }, compositing.global_alpha);
+        assert_eq!({ command.winding_rule }, WindingRule::EvenOdd);
+
+        assert!(Canvas2DTapeSummary::of(writer.bytes()).draws);
+
+        let mut invalid = writer.bytes().to_vec();
+        let size = HEADER_SIZE
+            + std::mem::offset_of!(Canvas2DSolidFillPath, path_data)
+            + std::mem::offset_of!(DisplayListDataSpan, size);
+        invalid[size..size + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(validate_canvas_2d_tape(&invalid).is_err());
+        let mut invalid = writer.bytes().to_vec();
+        invalid[HEADER_SIZE + std::mem::offset_of!(Canvas2DSolidFillPath, winding_rule)] = 7;
+        assert!(validate_canvas_2d_tape(&invalid).is_err());
+    }
+
+    #[test]
+    fn solid_draws_with_effects_or_other_operators_use_the_general_record() {
+        let filter = Filter::blur(2.0, 2.0, None).serialize();
+        let path = triangle();
+        let paint = Paint::Color(Color(0xff00_0000));
+        let stroke = Stroke {
+            thickness: 2.0,
+            cap_style: CapStyle::Square,
+            join_style: JoinStyle::Bevel,
+            miter_limit: 8.0,
+            dash_array: &[],
+            dash_offset: 0.0,
+        };
+        for compositing in [
+            Compositing {
+                compositing_and_blending_operator: CompositingAndBlendingOperator::Copy,
+                ..Compositing::default()
+            },
+            Compositing {
+                shadow: Some(Canvas2DShadow {
+                    color: Color(0xff00_0000),
+                    offset_x: 1.0,
+                    ..Canvas2DShadow::default()
+                }),
+                ..Compositing::default()
+            },
+            Compositing {
+                filter: Some(&filter),
+                ..Compositing::default()
+            },
+        ] {
+            let mut tape = Vec::new();
+            let mut writer = TapeWriter::new(&mut tape);
+            writer.fill_path(&path, &paint, WindingRule::Nonzero, &compositing);
+            writer.stroke_path(&path, &paint, &stroke, &compositing);
+            let commands = records(writer.bytes());
+            assert_eq!(commands[0].0, DisplayListCommandType::Canvas2DFillPath);
+            assert_eq!(commands[1].0, DisplayListCommandType::Canvas2DStrokePath);
+            assert_eq!(validate_canvas_2d_tape(writer.bytes()), Ok(()));
+        }
+    }
+
+    #[test]
     fn a_fill_carries_its_path_its_paint_and_its_filter_inline() {
         let colors = [Color(0xff00_00ff), Color(0xffff_0000)];
         let positions = [0.0, 1.0];
         let path = triangle();
         let filter = Filter::hue_rotate(90.0, None).serialize();
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.fill_path(
             &path,
             &linear_gradient(&colors, &positions),
@@ -654,7 +748,7 @@ mod tests {
         assert_eq!(span_bytes(payload, command.path_data), path.serialize_to_bytes());
         assert_eq!(command.path_data.offset % 4, 0);
         assert_eq!(command.paint.kind, Canvas2DPaintKind::LinearGradient);
-        assert_eq!(command.paint.end_point, FloatPoint { x: 3.0, y: 4.0 });
+        assert_eq!({ command.paint.end_point }, FloatPoint { x: 3.0, y: 4.0 });
         let stop_colors: Vec<u32> = span_bytes(payload, command.paint.color_stops.colors)
             .as_chunks::<4>()
             .0
@@ -662,15 +756,15 @@ mod tests {
             .map(|bytes| u32::from_ne_bytes(*bytes))
             .collect();
         assert_eq!(stop_colors, [0xff00_00ff, 0xffff_0000]);
-        assert_eq!(command.paint.color_stops.positions.size, 8);
+        assert_eq!({ command.paint.color_stops.positions.size }, 8);
         assert_eq!(command.paint.color_stops.positions.offset % 4, 0);
-        assert_eq!(command.winding_rule, WindingRule::EvenOdd);
-        assert!(command.compositing.has_filter);
+        assert_eq!({ command.winding_rule }, WindingRule::EvenOdd);
+        assert!(command.compositing.has_filter());
         assert!(command.compositing.filter_in_bitmap_space);
         assert_eq!(span_bytes(payload, command.compositing.filter), filter);
-        assert_eq!(command.compositing.global_alpha, 0.5);
+        assert_eq!({ command.compositing.global_alpha }, 0.5);
         assert_eq!(
-            command.compositing.compositing_and_blending_operator,
+            { command.compositing.compositing_and_blending_operator },
             CompositingAndBlendingOperator::Multiply
         );
     }
@@ -678,7 +772,8 @@ mod tests {
     #[test]
     fn a_record_written_in_place_is_the_record_of_its_command_and_inline_data() {
         let path = triangle();
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.save();
         writer.clip_path(&path, WindingRule::EvenOdd);
         let mut expected = Vec::new();
@@ -704,7 +799,8 @@ mod tests {
 
     #[test]
     fn records_follow_each_other_in_recording_order() {
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.save();
         writer.set_transform(AffineTransform {
             values: [2.0, 0.0, 0.0, 2.0, 5.0, 6.0],
@@ -750,9 +846,67 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_names_what_the_commands_draw_once() {
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
+        writer.save();
+        writer.clip_path(&triangle(), WindingRule::Nonzero);
+        assert_eq!(Canvas2DTapeSummary::of(writer.bytes()), Canvas2DTapeSummary::default());
+
+        let filter = Filter::Image {
+            frame_id: 5,
+            src_rect: IntRect::new(0, 0, 1, 1),
+            dest_rect: IntRect::new(0, 0, 1, 1).to_float(),
+            scaling_mode: ScalingMode::NearestNeighbor,
+        }
+        .serialize();
+        let filtered = Compositing {
+            filter: Some(&filter),
+            ..Compositing::default()
+        };
+        let pattern = Paint::Pattern {
+            image: Some(ImageFrameResourceId(9)),
+            repetition: Canvas2DPatternRepetition::Repeat,
+            transform: AffineTransform::identity(),
+            smoothing_enabled: true,
+        };
+        let rect = FloatRect::new(0.0, 0.0, 4.0, 4.0);
+        for _ in 0..2 {
+            let runs = [8, 7, 8].map(|font_id| Canvas2DGlyphRun {
+                font_id: FontResourceId(font_id),
+                glyph_count: 0,
+            });
+            writer.draw_glyph_runs(
+                &runs,
+                &[],
+                FloatPoint::default(),
+                1.0,
+                &pattern,
+                &Compositing::default(),
+            );
+            writer.put_image_frame(ImageFrameResourceId(4), IntPoint { x: 0, y: 0 }, false);
+            writer.draw_image_frame(ImageFrameResourceId(6), rect, rect, ScalingMode::Bilinear, &filtered);
+            writer.draw_canvas(CanvasId(3), rect, rect, ScalingMode::Bilinear, &filtered);
+        }
+        assert_eq!(validate_canvas_2d_tape(writer.bytes()), Ok(()));
+        assert_eq!(
+            Canvas2DTapeSummary::of(writer.bytes()),
+            Canvas2DTapeSummary {
+                draws: true,
+                replaces_every_pixel: false,
+                draws_video_frames: false,
+                font_ids: vec![7, 8],
+                image_frame_ids: vec![4, 5, 6, 9],
+                canvas_ids: vec![3],
+            }
+        );
+    }
+
+    #[test]
     fn a_filter_that_the_player_cannot_build_is_rejected() {
         let validate = |filter: &[u8]| {
-            let mut writer = TapeWriter::default();
+            let mut tape = Vec::new();
+            let mut writer = TapeWriter::new(&mut tape);
             writer.fill_path(
                 &triangle(),
                 &Paint::Color(Color(0xff00_0000)),
@@ -766,9 +920,9 @@ mod tests {
         };
         let blur = Filter::blur(2.0, 2.0, None).serialize();
         assert_eq!(validate(&blur), Ok(()));
+        assert_eq!(validate(&[]), Ok(()));
 
         let malformed = Err("Display list command has a malformed filter");
-        assert_eq!(validate(&[]), malformed);
         assert_eq!(validate(&blur[..blur.len() - 1]), malformed);
         assert_eq!(validate(&[blur.as_slice(), &[0]].concat()), malformed);
         assert_eq!(validate(&[0xff]), malformed);
@@ -788,7 +942,8 @@ mod tests {
 
     #[test]
     fn a_draw_without_a_filter_carries_no_filter_bytes() {
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.draw_image_frame(
             ImageFrameResourceId(3),
             FloatRect::new(0.0, 0.0, 4.0, 4.0),
@@ -798,9 +953,9 @@ mod tests {
         );
         let records = records(writer.bytes());
         let command = read_command::<Canvas2DDrawImageFrame>(&records[0].1);
-        assert!(!command.compositing.has_filter);
+        assert!(!command.compositing.has_filter());
         assert!(command.compositing.filter.is_empty());
-        assert_eq!(command.frame_id, ImageFrameResourceId(3));
+        assert_eq!({ command.frame_id }, ImageFrameResourceId(3));
         assert_eq!(
             records[0].1.len(),
             size_of::<Canvas2DDrawImageFrame>().next_multiple_of(8)
@@ -808,16 +963,70 @@ mod tests {
     }
 
     #[test]
+    fn a_solid_stroke_keeps_its_geometry_and_pruned_path() {
+        let path = triangle();
+        let color = Color(0x8070_5030);
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
+        let compositing = Compositing {
+            global_alpha: 0.375,
+            ..Compositing::default()
+        };
+        let mut stroke = Stroke {
+            thickness: 2.5,
+            cap_style: CapStyle::Square,
+            join_style: JoinStyle::Bevel,
+            miter_limit: 8.0,
+            dash_array: &[],
+            dash_offset: 1.5,
+        };
+        writer.stroke_path(&path, &Paint::Color(color), &stroke, &compositing);
+        assert_eq!(validate_canvas_2d_tape(writer.bytes()), Ok(()));
+        let compact = records(writer.bytes());
+        assert_eq!(compact[0].0, DisplayListCommandType::Canvas2DSolidStrokePath);
+        let payload = &compact[0].1;
+        let command = read_command::<Canvas2DSolidStrokePath>(payload);
+        let mut bytes = Vec::new();
+        path.serialize_for_canvas_stroke_into(&mut bytes);
+        assert_eq!(span_bytes(payload, command.path_data), bytes);
+        assert_eq!({ command.color }, color);
+        assert_eq!({ command.global_alpha }, compositing.global_alpha);
+        assert_eq!({ command.thickness }, stroke.thickness);
+        assert_eq!({ command.cap_style }, stroke.cap_style);
+        assert_eq!({ command.join_style }, stroke.join_style);
+        assert_eq!({ command.miter_limit }, stroke.miter_limit);
+        assert!(Canvas2DTapeSummary::of(writer.bytes()).draws);
+        for offset in [
+            std::mem::offset_of!(Canvas2DSolidStrokePath, cap_style),
+            std::mem::offset_of!(Canvas2DSolidStrokePath, join_style),
+        ] {
+            let mut invalid = writer.bytes().to_vec();
+            invalid[HEADER_SIZE + offset] = 0xff;
+            assert!(validate_canvas_2d_tape(&invalid).is_err());
+        }
+
+        let mut dashed_tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut dashed_tape);
+        stroke.dash_array = &[1.0, 2.0];
+        writer.stroke_path(&path, &Paint::Color(color), &stroke, &compositing);
+        assert_eq!(
+            read_header(writer.bytes()).command_type,
+            DisplayListCommandType::Canvas2DStrokePath
+        );
+    }
+
+    #[test]
     fn a_pattern_without_an_image_says_so() {
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.stroke_path(
             &triangle(),
             &Paint::Pattern {
                 image: None,
                 repetition: Canvas2DPatternRepetition::RepeatY,
-                transform: Some(AffineTransform {
+                transform: AffineTransform {
                     values: [1.0, 0.0, 0.0, 1.0, 3.0, 4.0],
-                }),
+                },
                 smoothing_enabled: true,
             },
             &Stroke {
@@ -835,25 +1044,22 @@ mod tests {
         let command = read_command::<Canvas2DStrokePath>(&records[0].1);
         assert!(!command.paint.pattern_has_image);
         assert_eq!(command.paint.pattern_repetition, Canvas2DPatternRepetition::RepeatY);
-        assert_eq!(command.paint.pattern_transform.get().unwrap().values[4], 3.0);
-        assert_eq!(command.dash_array.size, 8);
+        assert_eq!({ command.paint.pattern_transform.values[4] }, 3.0);
+        assert_eq!({ command.dash_array.size }, 8);
     }
 
     #[test]
     fn a_tape_holds_only_the_commands_of_its_kind() {
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.save();
-        let mut run_bytes = vec![0u8; size_of::<DisplayListCommandRun>()];
-        write_run_with_zeroed_padding(
-            &DisplayListCommandRun {
-                offset: 0,
-                size: u32::try_from(writer.bytes().len()).unwrap(),
-                ..Default::default()
-            },
-            &mut run_bytes,
-        );
+        let run = DisplayListCommandRun {
+            offset: 0,
+            size: u32::try_from(writer.bytes().len()).unwrap(),
+            ..Default::default()
+        };
         assert_eq!(
-            validate_tape(writer.bytes(), &run_bytes),
+            validate_tape(writer.bytes(), run.as_bytes()),
             Err("Display list holds a command of the canvas 2D stream")
         );
         let mut page_records = Vec::new();
@@ -883,22 +1089,29 @@ mod tests {
             (f32::NAN, false),
             (f32::INFINITY, false),
         ] {
-            let mut writer = TapeWriter::default();
-            writer.fill_path(
-                &triangle(),
-                &Paint::Color(Color(0xff00_0000)),
-                WindingRule::Nonzero,
-                &Compositing {
-                    global_alpha,
-                    ..Compositing::default()
-                },
-            );
-            let expected = if valid {
-                Ok(())
-            } else {
-                Err("Canvas 2D stream command has a global alpha outside 0 to 1")
-            };
-            assert_eq!(validate_canvas_2d_tape(writer.bytes()), expected);
+            for operator in [
+                CompositingAndBlendingOperator::SourceOver,
+                CompositingAndBlendingOperator::Copy,
+            ] {
+                let mut tape = Vec::new();
+                let mut writer = TapeWriter::new(&mut tape);
+                writer.fill_path(
+                    &triangle(),
+                    &Paint::Color(Color(0xff00_0000)),
+                    WindingRule::Nonzero,
+                    &Compositing {
+                        global_alpha,
+                        compositing_and_blending_operator: operator,
+                        ..Compositing::default()
+                    },
+                );
+                let expected = if valid {
+                    Ok(())
+                } else {
+                    Err("Canvas 2D stream command has a global alpha outside 0 to 1")
+                };
+                assert_eq!(validate_canvas_2d_tape(writer.bytes()), expected);
+            }
         }
     }
 
@@ -932,7 +1145,8 @@ mod tests {
                 Err("Canvas glyph runs have a horizontal scale that is not finite"),
             ),
         ] {
-            let mut writer = TapeWriter::default();
+            let mut tape = Vec::new();
+            let mut writer = TapeWriter::new(&mut tape);
             writer.draw_glyph_runs(
                 &runs,
                 &[glyph, glyph],
@@ -947,7 +1161,8 @@ mod tests {
 
     #[test]
     fn a_span_outside_its_payload_is_rejected() {
-        let mut writer = TapeWriter::default();
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
         writer.clip_path(&triangle(), WindingRule::Nonzero);
         let mut tape = writer.bytes().to_vec();
         let size_offset = HEADER_SIZE
@@ -962,47 +1177,8 @@ mod tests {
         tape[HEADER_SIZE + std::mem::offset_of!(Canvas2DClipPath, winding_rule)] = 7;
         assert_eq!(
             validate_canvas_2d_tape(&tape),
-            Err("Display list command has an invalid enum value")
+            Err("Display list holds an invalid bool or enum value")
         );
-    }
-
-    #[test]
-    fn fill_and_stroke_rect_commands_round_trip() {
-        let mut writer = TapeWriter::default();
-        let rect = FloatRect::new(10.0, 20.0, 30.0, 40.0);
-        writer.fill_rect(rect, &Paint::Color(Color(0xff11_2233)), &Compositing::default());
-        writer.stroke_rect(
-            rect,
-            &Paint::Color(Color(0xff44_5566)),
-            &Stroke {
-                thickness: 2.5,
-                cap_style: CapStyle::Square,
-                join_style: JoinStyle::Round,
-                miter_limit: 8.0,
-                dash_array: &[3.0, 1.5],
-                dash_offset: 0.5,
-            },
-            &Compositing {
-                global_alpha: 0.75,
-                ..Compositing::default()
-            },
-        );
-        assert_eq!(validate_canvas_2d_tape(writer.bytes()), Ok(()));
-        let recs = records(writer.bytes());
-        assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0].0, DisplayListCommandType::Canvas2DFillRect);
-        let fill = read_command::<Canvas2DFillRect>(&recs[0].1);
-        assert_eq!(fill.rect, rect);
-        assert_eq!(fill.paint.color, Color(0xff11_2233));
-
-        assert_eq!(recs[1].0, DisplayListCommandType::Canvas2DStrokeRect);
-        let stroke = read_command::<Canvas2DStrokeRect>(&recs[1].1);
-        assert_eq!(stroke.rect, rect);
-        assert_eq!(stroke.thickness, 2.5);
-        assert_eq!(stroke.cap_style, CapStyle::Square);
-        assert_eq!(stroke.join_style, JoinStyle::Round);
-        assert_eq!(stroke.dash_array.size, 8);
-        assert_eq!(stroke.compositing.global_alpha, 0.75);
     }
 
     #[test]
@@ -1022,12 +1198,14 @@ mod tests {
                 false,
             ),
         ] {
-            let mut writer = TapeWriter::default();
+            let mut tape = Vec::new();
+            let mut writer = TapeWriter::new(&mut tape);
             writer.put_pixels(
                 &vec![0; pixel_count * 4],
                 IntPoint { x: 0, y: 0 },
                 size,
                 Canvas2DColorSpace::Srgb,
+                false,
             );
             let expected = if valid {
                 Ok(())
@@ -1036,5 +1214,84 @@ mod tests {
             };
             assert_eq!(validate_canvas_2d_tape(writer.bytes()), expected);
         }
+    }
+
+    #[test]
+    fn draws_that_a_later_command_overwrites_are_dropped_and_the_state_is_kept() {
+        let mut tape = Vec::new();
+        let mut writer = TapeWriter::new(&mut tape);
+        let rect = FloatRect::new(0.0, 0.0, 1.0, 1.0);
+        writer.save();
+        writer.clear_canvas(Color::from_rgb(1, 2, 3));
+        writer.clip_path(&triangle(), WindingRule::Nonzero);
+        writer.put_image_frame(ImageFrameResourceId(1), IntPoint { x: 0, y: 0 }, false);
+        writer.put_image_frame(ImageFrameResourceId(2), IntPoint { x: 0, y: 0 }, true);
+        writer.restore();
+        writer.clear_rect(rect, Color::from_rgb(4, 5, 6));
+        let mut tape = writer.bytes().to_vec();
+        drop_overwritten_draws_of_canvas_2d_tape(&mut tape);
+        validate_canvas_2d_tape(&tape).unwrap();
+        let types = |tape: &[u8]| -> Vec<_> { records(tape).iter().map(|record| record.0).collect() };
+        assert_eq!(
+            types(&tape),
+            [
+                DisplayListCommandType::Canvas2DSave,
+                DisplayListCommandType::Canvas2DClipPath,
+                DisplayListCommandType::Canvas2DPutImageFrame,
+                DisplayListCommandType::Canvas2DRestore,
+                DisplayListCommandType::Canvas2DClearRect,
+            ]
+        );
+        let summary = Canvas2DTapeSummary::of(&tape);
+        assert!(summary.replaces_every_pixel);
+        assert_eq!(summary.image_frame_ids, [2]);
+        let unchanged = tape.clone();
+        drop_overwritten_draws_of_canvas_2d_tape(&mut tape);
+        assert_eq!(tape, unchanged);
+    }
+
+    #[test]
+    fn the_state_commands_of_a_tape_leave_out_what_the_tape_restores_or_resets() {
+        let types_of_state_commands = |write: &dyn Fn(&mut TapeWriter)| -> Vec<_> {
+            let mut tape = Vec::new();
+            let mut writer = TapeWriter::new(&mut tape);
+            write(&mut writer);
+            let state_commands = state_commands_of_canvas_2d_tape(writer.bytes());
+            validate_canvas_2d_tape(&state_commands).unwrap();
+            records(&state_commands).iter().map(|record| record.0).collect()
+        };
+        let save_clip_and_draw = |writer: &mut TapeWriter| {
+            writer.save();
+            writer.clip_path(&triangle(), WindingRule::Nonzero);
+            writer.clear_rect(FloatRect::new(0.0, 0.0, 1.0, 1.0), Color(0));
+        };
+        assert_eq!(
+            types_of_state_commands(&|writer| {
+                writer.restore();
+                writer.set_transform(AffineTransform::identity());
+                save_clip_and_draw(writer);
+                save_clip_and_draw(writer);
+                writer.restore();
+                writer.restore();
+                save_clip_and_draw(writer);
+            }),
+            [
+                DisplayListCommandType::Canvas2DRestore,
+                DisplayListCommandType::Canvas2DSetTransform,
+                DisplayListCommandType::Canvas2DSave,
+                DisplayListCommandType::Canvas2DClipPath,
+            ]
+        );
+        assert_eq!(
+            types_of_state_commands(&|writer| {
+                save_clip_and_draw(writer);
+                writer.reset();
+                writer.restore();
+            }),
+            [
+                DisplayListCommandType::Canvas2DReset,
+                DisplayListCommandType::Canvas2DRestore,
+            ]
+        );
     }
 }

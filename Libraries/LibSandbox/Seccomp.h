@@ -19,6 +19,7 @@ public:
 
     void deny_readonly_filesystem_probes();
     void deny_current_directory_queries();
+    void refuse_system_v_ipc();
     void allow_readonly_file_opens();
     void allow_filesystem_metadata_queries();
     void allow_filesystem_writes();
@@ -30,6 +31,8 @@ public:
     void broker_unix_socket_connections();
     void allow_pulseaudio_client_file_operations();
     void refuse_writable_file_opens();
+    // Fail executable mappings with EPERM, as on a noexec filesystem, without killing the process.
+    void refuse_executable_mappings();
     void allow_network();
     void allow_datagram_network();
     void allow_binding_sockets();
@@ -40,6 +43,7 @@ public:
     void allow_threads();
     void allow_signals();
     void allow_clocks();
+    void allow_random_numbers();
     void allow_gpu_device_operations();
     void allow_process_metadata();
     void allow_common_runtime();

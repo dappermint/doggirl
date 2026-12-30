@@ -7,13 +7,12 @@
 //! Paint timing, https://w3c.github.io/paint-timing/
 
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libcompositing_rust::css_pixels::CssPixelRect;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::html::decoded_image::DecodedImageDataRef;
 use libweb_rust::paint_timing::{
     PaintedContent, paint_timing_frame, root_is, stop_noting_text_for_first_paint, text_may_await_first_paint,
 };
@@ -22,7 +21,7 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world::on_main_thread;
-use crate::dom::document::{CppDocument, WeakCppDocument};
+use crate::dom::document::{CppDocument, WeakCppDocument, document_of};
 use crate::dom::element::CppElement;
 use crate::gamepad::gamepad::current_high_resolution_time;
 use crate::largest_contentful_paint::largest_contentful_paint::{
@@ -33,10 +32,6 @@ use crate::paint_timing::performance_paint_timing::PerformancePaintTiming;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
 use crate::resize_observer::resize_observation::element_node_cell;
-
-unsafe extern "C" {
-    fn web_paint_timing_has_dispatched_scroll_event(window: *mut c_void) -> bool;
-}
 
 /// https://html.spec.whatwg.org/multipage/images.html#image-request
 /// NB: What paint timing needs to know about an image request.
@@ -126,9 +121,7 @@ fn window_serves(window: &CppWindow, document: &CppDocument) -> bool {
 /// Whether the Window has dispatched a scroll event or an input event, after which largest contentful paint reports
 /// nothing.
 pub(crate) fn has_dispatched_scroll_or_input_event(vm: &Vm, window: &CppWindow) -> bool {
-    // SAFETY: The Window is live.
-    (unsafe { web_paint_timing_has_dispatched_scroll_event(window.as_ptr()) })
-        || window.event_timing_state(vm).has_dispatched_input_event()
+    window.state().has_dispatched_scroll_event() || window.event_timing_state(vm).has_dispatched_input_event()
 }
 
 // NB: Largest contentful paint is the only user of the images pending rendering and of the text nodes that are
@@ -141,13 +134,18 @@ fn window_tracking_painted_images_and_text(vm: &Vm, document: &CppDocument) -> O
         .filter(|window| !has_dispatched_scroll_or_input_event(vm, window))
 }
 
-// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
-fn process_an_image_that_finished_loading(vm: &Vm, element: &CppElement, image_request: ImageRequestInfo) {
+/// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
+pub(crate) fn process_an_image_that_finished_loading(
+    element: &NodeCell,
+    url: Utf16String,
+    image_data: Option<DecodedImageDataRef>,
+) {
+    let vm = Vm::of_this_thread();
     // 1. Let root be element's root.
     // 2. If root is not a Document, return.
     // NB: The only Document that can be the root of an element is its node document.
-    let root = element.document();
-    if !root_is(on_main_thread(vm), element.cell(), element_node_cell(root.as_cell())) {
+    let root = document_of(vm, element);
+    if !root_is(on_main_thread(vm), element, element_node_cell(root.as_cell())) {
         return;
     }
 
@@ -157,6 +155,7 @@ fn process_an_image_that_finished_loading(vm: &Vm, element: &CppElement, image_r
         return;
     };
 
+    let natural_size = image_data.and_then(DecodedImageDataRef::natural_dimensions);
     // 3. Let now be the current high resolution time given element's relevant global object.
     let now = current_high_resolution_time(&window);
 
@@ -166,33 +165,10 @@ fn process_an_image_that_finished_loading(vm: &Vm, element: &CppElement, image_r
         .images_pending_rendering
         .borrow_mut(vm)
         .push(PendingImageRecord {
-            element: element.as_cell().clone(),
-            request: image_request,
+            element: CppCell::of_node(element),
+            request: ImageRequestInfo { url, natural_size },
             load_time: now,
         });
-}
-
-/// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
-/// NB: The request's natural size is that of `image_data` where that is not null, or else the one given.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_paint_timing_process_an_image_that_finished_loading(
-    element: &LentCppCell<cpp_class::Element>,
-    url: Utf16String,
-    image_data: *mut c_void,
-    has_natural_size: bool,
-    natural_width: f64,
-    natural_height: f64,
-) {
-    let natural_size = match NonNull::new(image_data) {
-        // SAFETY: C++ passes live decoded image data, on the main thread.
-        Some(image_data) => unsafe { libweb_rust::paint_timing::natural_dimensions_of_image_data(image_data) },
-        None => has_natural_size.then_some((natural_width, natural_height)),
-    };
-    process_an_image_that_finished_loading(
-        element.vm(),
-        &CppElement::from_lent(element),
-        ImageRequestInfo { url, natural_size },
-    );
 }
 
 // https://w3c.github.io/paint-timing/#mark-paint-timing
@@ -352,6 +328,27 @@ fn mark_paint_timing(vm: &Vm, document: &CppDocument) {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_paint_timing_mark_paint_timing(document: &LentCppCell<cpp_class::Document>) {
     mark_paint_timing(document.vm(), &CppDocument::from_lent(document));
+}
+
+/// Whether the document has reported its first contentful paint, or else its first paint.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_paint_timing_has_reported_paint(
+    document: &LentCppCell<cpp_class::Document>,
+    contentful: bool,
+) -> bool {
+    let vm = document.vm();
+    let document = CppDocument::from_lent(document);
+    document
+        .window()
+        .filter(|window| window_serves(window, &document))
+        .is_some_and(|window| {
+            let state = paint_timing_state(vm, &window, &document);
+            if contentful {
+                state.reported_first_contentful_paint.get()
+            } else {
+                state.reported_first_paint.get()
+            }
+        })
 }
 
 // https://w3c.github.io/paint-timing/#report-paint-timing

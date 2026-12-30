@@ -39,6 +39,8 @@ pub(crate) struct LayoutPass<'arena> {
     memos: MemoScope<'arena>,
     /// The innermost of the position options the boxes this pass view lays out are laid out with.
     position_option_styles: Option<&'arena PositionOptionStyle<'arena>>,
+    /// Whether the style reads of the rows on first formatted lines see the styles they have there.
+    reads_first_line_styles: bool,
     records_trace: bool,
     forks_runs: bool,
     worker_scratch: WorkerScratchOfThisThread,
@@ -138,6 +140,7 @@ impl<'arena> LayoutPass<'arena> {
             host_findings: host_findings_outside_runs,
             memos: MemoScope::Kept,
             position_option_styles: None,
+            reads_first_line_styles: false,
             records_trace: scratch.layout_trace.is_recording(),
             forks_runs: false,
             worker_scratch: WorkerScratchOfThisThread::get(),
@@ -194,6 +197,7 @@ impl<'arena> LayoutPass<'arena> {
                 viewport_block_size: CssPixels::default(),
                 document_in_quirks_mode: false,
                 document_in_limited_quirks_mode: false,
+                document_svg_fills_viewport: false,
             },
         )
     }
@@ -240,6 +244,19 @@ impl<'arena> LayoutPass<'arena> {
             memos: MemoScope::Discarded(&intrinsic_size_caches),
             ..pass
         })
+    }
+
+    /// This pass, as the first formatted line of a block that has first line styles sees it.
+    #[inline]
+    pub(crate) fn reading_first_line_styles(self) -> Self {
+        Self {
+            reads_first_line_styles: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn reads_first_line_styles(&self) -> bool {
+        self.reads_first_line_styles
     }
 
     pub(crate) fn lays_out_with_position_option(&self) -> bool {
@@ -361,22 +378,22 @@ impl<'arena> LayoutPass<'arena> {
             .expect("text node content must be synced to the arena before layout")
     }
 
-    /// The chunks of the text row `node` for the current style and paragraph bidi levels.
-    pub(crate) fn text_chunks(
-        &self,
-        node: Node,
-        key: &super::rendered_text::TextChunkCacheKey,
-        bidi_levels: Option<&[u8]>,
-        compute: impl FnOnce() -> super::text_chunker::ChunkedText,
-    ) -> std::sync::Arc<super::rendered_text::CachedTextChunks> {
-        super::parallel_layout::check_row_reached_by_forked_task(node.slot_index() as usize, true);
-        self.scratch.text_memos().text_chunks(
+    pub(super) fn has_independent_chunks(&self, node: Node, style: &super::text_chunker::TextChunkStyle) -> bool {
+        super::parallel_layout::check_row_reached_by_forked_task(node.slot_index() as usize, false);
+        self.scratch.text_memos().has_independent_chunks(
             self.text_state_index(node),
             self.text_content(node).rendered(),
-            key,
-            bidi_levels,
-            compute,
+            style,
         )
+    }
+
+    pub(super) fn note_independent_chunks(&self, node: Node, style: super::text_chunker::TextChunkStyle) {
+        super::parallel_layout::check_row_reached_by_forked_task(node.slot_index() as usize, true);
+        self.scratch.text_memos().note_independent_chunks(
+            self.text_state_index(node),
+            self.text_content(node).rendered(),
+            style,
+        );
     }
 
     /// The inline content prepared for block containers, kept for the runs after the one that prepared it, unless this
@@ -441,6 +458,13 @@ impl<'arena> LayoutPass<'arena> {
         self.row_and_style(node).1
     }
 
+    // OPTIMIZATION: Out of line, for the style reads of all other lines to stay small enough to inline.
+    #[cold]
+    #[inline(never)]
+    fn first_line_style(&self, node: Node) -> Option<ComputedValuesView<'arena>> {
+        Some(self.arena().first_line_styles().get(&node)?.style())
+    }
+
     /// The row of `node` together with its style as [`Self::computed_values_view_if_styled`] answers it, from one
     /// lookup of the row.
     #[inline]
@@ -449,6 +473,11 @@ impl<'arena> LayoutPass<'arena> {
         if let Some(style) = self.position_option_style(node) {
             // SAFETY: A position option's style stays alive while a box is laid out with it.
             return (data, Some(unsafe { style.view() }));
+        }
+        if self.reads_first_line_styles
+            && let Some(style) = self.first_line_style(node)
+        {
+            return (data, Some(style));
         }
         (data, node_facts::node_style_view(data))
     }
@@ -496,14 +525,25 @@ impl<'arena> LayoutPass<'arena> {
         self.node_data(node).parent.get()
     }
 
+    /// The first child of `node`, which is none for a box whose element skips its contents: layout treats such a box
+    /// as empty. https://drafts.csswg.org/css-contain-2/#skips-its-contents
     #[inline]
     pub(crate) fn first_child(&self, node: Node) -> Node {
-        self.node_data(node).first_child.get()
+        let data = self.node_data(node);
+        if data.skips_contents() && !self.arena().lays_out_skipped_contents_of(node) {
+            return NodeSlotId::INVALID;
+        }
+        data.first_child.get()
     }
 
+    /// The last child of `node`, which is none where [`Self::first_child`] is.
     #[inline]
     pub(crate) fn last_child(&self, node: Node) -> Node {
-        self.node_data(node).last_child.get()
+        let data = self.node_data(node);
+        if data.skips_contents() && !self.arena().lays_out_skipped_contents_of(node) {
+            return NodeSlotId::INVALID;
+        }
+        data.last_child.get()
     }
 
     #[inline]

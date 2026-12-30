@@ -6,11 +6,10 @@
  */
 
 use core::cell::Cell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
 
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, RecordedCell, Trace, Vm};
 use libweb_rust::dom::node_class::node_classes;
+use libweb_rust::dom::node_core::DocumentCell;
 
 use super::view_transition::{Phase, SkipReason, ViewTransition};
 use crate::bindings::WebIdlResult;
@@ -24,16 +23,11 @@ use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::CppDocument;
 use crate::html::visibility_state::VisibilityState;
 
-unsafe extern "C" {
-    fn web_dom_document_view_transitions(document: *mut c_void) -> *mut c_void;
-    fn web_dom_document_set_view_transitions(document: *mut c_void, view_transitions: *mut c_void);
-}
-
 // https://drafts.csswg.org/css-view-transitions-1/#additions-to-document
 #[derive(Trace)]
 pub(crate) struct DocumentViewTransitions {
     // https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition
-    active_view_transition: Cell<Option<Ref<ViewTransition>>>,
+    active_view_transition: RecordedCell<Option<Ref<ViewTransition>>>,
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-show-view-transition-tree
     #[gc(untraced)]
@@ -54,21 +48,19 @@ type DocumentViewTransitionsRef = Gc<EmbedderCell<DocumentViewTransitions>>;
 
 impl CppDocument {
     fn view_transitions(&self) -> Option<DocumentViewTransitionsRef> {
-        // SAFETY: The Document is live.
-        let view_transitions = unsafe { web_dom_document_view_transitions(self.as_ptr()) };
-        // SAFETY: The document holds a live cell of the class, or none.
-        NonNull::new(view_transitions.cast()).map(|view_transitions| unsafe { Gc::from_non_null(view_transitions) })
+        // SAFETY: The cell is of the class.
+        unsafe { self.embedder_cell(DocumentCell::ViewTransitions) }
     }
 
     fn ensure_view_transitions(&self, vm: &Vm) -> DocumentViewTransitionsRef {
         self.view_transitions().unwrap_or_else(|| {
             let view_transitions = DOCUMENT_VIEW_TRANSITIONS_CLASS.allocate(vm, |_| DocumentViewTransitions {
-                active_view_transition: Cell::new(None),
+                active_view_transition: RecordedCell::new(None),
                 show_view_transition_tree: Cell::new(false),
                 update_callback_queue: GcRefCell::default(),
             });
-            // SAFETY: The Document is live, and the view transitions a live cell of the class.
-            unsafe { web_dom_document_set_view_transitions(self.as_ptr(), view_transitions.as_ptr().cast()) };
+            // SAFETY: The cell is of the class.
+            unsafe { self.set_embedder_cell(DocumentCell::ViewTransitions, view_transitions) };
             view_transitions
         })
     }

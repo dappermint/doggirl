@@ -9,18 +9,24 @@
 
 use ak::Utf16StringUnits;
 
+use super::html_image_element::dimension_attribute_source;
 use super::microsyntaxes::Dimension;
 use super::microsyntaxes::code_units;
+use super::microsyntaxes::integer_digits_value;
 use super::microsyntaxes::is_ascii_digit;
+use super::microsyntaxes::parse_dimension;
 use super::microsyntaxes::parse_dimension_value;
 use super::microsyntaxes::parse_integer;
+use super::microsyntaxes::parse_integer_units;
 use super::microsyntaxes::parse_legacy_color_value;
 use super::microsyntaxes::parse_non_negative_integer;
+use super::microsyntaxes::parse_non_negative_integer_units;
 use crate::css::css_enums::keyword;
 use crate::css::css_string::CssString;
 use crate::css::css_string::CssStringList;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::parser::color_parser::make_legacy_color;
+use crate::css::parser::fonts_parser::parse_font_face_attribute;
 use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
 use crate::css::style_compute::em_length_unit;
@@ -44,72 +50,56 @@ use crate::dom::element::Element;
 use crate::dom::element_steps::ElementSteps;
 use crate::dom::element_steps::PresentationalHints;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal_ascii;
-use crate::editing::algorithms::is_one_of;
+use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
-/// The attributes of `element`, each as its qualified name and its value.
-pub(crate) fn attributes(
-    element: Element<'_>,
-) -> impl Iterator<Item = (Utf16StringUnits<'_>, Utf16StringUnits<'_>)> + '_ {
+/// The attributes of `element`, each as the raw word of its interned qualified name and its value.
+pub(crate) fn attributes(element: Element<'_>) -> impl Iterator<Item = (usize, Utf16StringUnits<'_>)> + '_ {
     element
         .attributes()
         .iter()
-        .map(|attribute| (attribute.name().as_string().units(), attribute.value().units()))
+        .map(|attribute| (attribute.name().as_string().raw_identity(), attribute.value().units()))
 }
 
-/// The attributes of `element`, each as its qualified name and the field that holds its value.
-fn attribute_fields(element: Element<'_>) -> impl Iterator<Item = (Utf16StringUnits<'_>, &StringField)> + '_ {
+/// The attributes of `element`, each as the raw word of its interned qualified name and the field that holds its value.
+fn attribute_fields(element: Element<'_>) -> impl Iterator<Item = (usize, &StringField)> + '_ {
     element
         .attributes()
         .iter()
-        .map(|attribute| (attribute.name().as_string().units(), attribute.value()))
+        .map(|attribute| (attribute.name().as_string().raw_identity(), attribute.value()))
 }
 
-/// The value of the first attribute of `element` whose qualified name is `name`, which is in ASCII lowercase, as
-/// getting an attribute by name finds it.
+/// The value of the first attribute of `element` whose qualified name is `name`, the raw word of an interned name in
+/// ASCII lowercase, as getting an attribute by name finds it.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-name
-pub(crate) fn attribute<'a>(element: Element<'a>, name: &str) -> Option<&'a StringField> {
+pub(crate) fn attribute(element: Element<'_>, name: usize) -> Option<&StringField> {
     element
         .attributes()
         .iter()
-        .find(|attribute| units_equal_ascii(attribute.name().as_string().units(), name))
+        .find(|attribute| attribute.name().as_string().raw_identity() == name)
         .map(|attribute| attribute.value())
 }
 
-pub(crate) fn has_attribute(element: Element<'_>, name: &str) -> bool {
+/// Whether `element` has an attribute whose qualified name is `name`, the raw word of an interned name in ASCII
+/// lowercase.
+pub(crate) fn has_attribute(element: Element<'_>, name: usize) -> bool {
     attribute(element, name).is_some()
 }
 
-/// The value of the attribute of `element` in no namespace whose local name is `local_name`, as getting an attribute
-/// by namespace and local name finds it.
+/// The value of the attribute of `element` in no namespace whose local name is `local_name`, the raw word of an
+/// interned name, as getting an attribute by namespace and local name finds it.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-get-by-namespace
-pub(crate) fn attribute_in_no_namespace<'a>(element: Element<'a>, local_name: &str) -> Option<&'a StringField> {
+pub(crate) fn attribute_in_no_namespace(element: Element<'_>, local_name: usize) -> Option<&StringField> {
     element
         .attributes()
         .iter()
         .find(|attribute| {
-            attribute.name().namespace().is_none()
-                && units_equal_ascii(attribute.name().local_name().units(), local_name)
+            attribute.name().namespace().is_none() && attribute.name().local_name().raw_identity() == local_name
         })
         .map(|attribute| attribute.value())
-}
-
-/// Whether `value` is `ascii` when ASCII letters compare without their case, as AK's equals_ignoring_ascii_case() has
-/// it.
-pub(crate) fn equals_ignoring_case(value: Utf16StringUnits<'_>, ascii: &str) -> bool {
-    let ascii = ascii.as_bytes();
-    match value {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.eq_ignore_ascii_case(ascii),
-        Utf16StringUnits::Utf16(units) => {
-            units.len() == ascii.len()
-                && units
-                    .iter()
-                    .zip(ascii)
-                    .all(|(&unit, byte)| u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte)))
-        }
-    }
 }
 
 /// Whether `element`'s node document is in quirks mode, which the CSS it parses its attributes as depends on.
@@ -151,7 +141,7 @@ fn counter_style_value(name: &str) -> StyleValueArc {
         is_symbols: false,
         name: CssString::from_utf16(&name),
         symbols_type: 0,
-        symbols: CssStringList::from_strings(Vec::new()),
+        symbols: CssStringList::from_vec(Vec::new()),
     })))
 }
 
@@ -170,121 +160,78 @@ fn list_item_counter_value(is_reversed: bool, value: Option<i32>) -> StyleValueA
     )))
 }
 
-#[derive(Clone, Copy)]
-enum Case {
-    Sensitive,
-    Insensitive,
-}
-
-/// The keyword that `table` maps `value` to, if it maps it to one.
-#[inline(never)]
-fn keyword_for(value: Utf16StringUnits<'_>, case: Case, table: &[(&str, u16)]) -> Option<u16> {
-    table
-        .iter()
-        .find(|(candidate, _)| match case {
-            Case::Sensitive => units_equal_ascii(value, candidate),
-            Case::Insensitive => equals_ignoring_case(value, candidate),
-        })
-        .map(|&(_, keyword)| keyword)
-}
-
-/// Sets `property` to the keyword that `table` maps the value of each attribute named `name` to, in the order of the
-/// attributes.
-#[inline(never)]
-fn keyword_hints(
-    element: Element<'_>,
-    hints: &mut PresentationalHints,
-    name: &str,
-    property: u16,
-    case: Case,
-    table: &[(&str, u16)],
-) {
-    for (attribute_name, value) in attributes(element) {
-        if units_equal_ascii(attribute_name, name)
-            && let Some(keyword) = keyword_for(value, case, table)
-        {
-            hints.set(property, keyword_value(keyword));
-        }
-    }
-}
-
 pub(crate) const BR: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "clear")),
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("clear")),
     presentational_hints: Some(br_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn br_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     // https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3
-    keyword_hints(
-        element,
-        hints,
-        "clear",
-        property_id::CLEAR,
-        Case::Insensitive,
-        &[
-            ("left", keyword::LEFT),
-            ("right", keyword::RIGHT),
-            ("all", keyword::BOTH),
-            ("both", keyword::BOTH),
-        ],
-    );
+    for (name, value) in attributes(element) {
+        if name != ak::fly_string_raw!("clear") {
+            continue;
+        }
+        if value.eq_ignore_ascii_case("all") {
+            hints.set(property_id::CLEAR, keyword_value(keyword::BOTH));
+        } else {
+            // INTEROP: Chromium and WebKit accept CSS clear values, including logical directions.
+            css_value_hint(element, hints, value, property_id::CLEAR);
+        }
+    }
 }
 
-pub(crate) const DIV: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "align")),
-    presentational_hints: Some(div_presentational_hints),
+pub(crate) const DIV_OR_PARAGRAPH: ElementSteps = ElementSteps {
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("align")),
+    presentational_hints: Some(div_or_paragraph_presentational_hints),
     ..ElementSteps::NONE
 };
 
 // https://html.spec.whatwg.org/multipage/rendering.html#flow-content-3
-fn div_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
-    keyword_hints(
-        element,
-        hints,
-        "align",
-        property_id::TEXT_ALIGN,
-        Case::Insensitive,
-        &[
-            ("left", keyword::_WEBKIT_LEFT),
-            ("right", keyword::_WEBKIT_RIGHT),
-            ("center", keyword::_WEBKIT_CENTER),
-            ("justify", keyword::JUSTIFY),
-        ],
-    );
+fn div_or_paragraph_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
+    for (name, value) in attributes(element) {
+        if name == ak::fly_string_raw!("align") {
+            legacy_text_align_hint(element, hints, value);
+        }
+    }
 }
 
 pub(crate) const FONT: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["color", "face", "size"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(
+            name,
+            ak::fly_string_raw!("color") | ak::fly_string_raw!("face") | ak::fly_string_raw!("size")
+        )
+    }),
     presentational_hints: Some(font_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn font_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, value) in attributes(element) {
-        if units_equal_ascii(name, "color") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3:rules-for-parsing-a-legacy-colour-value
-            if let Some(color) = legacy_color_value(value) {
-                hints.set(property_id::COLOR, color);
+        match name {
+            ak::fly_string_raw!("color") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3:rules-for-parsing-a-legacy-colour-value
+                if let Some(color) = legacy_color_value(value) {
+                    hints.set(property_id::COLOR, color);
+                }
             }
-        } else if units_equal_ascii(name, "size") {
-            // When a font element has a size attribute, the user agent is expected to use the following steps, known as
-            // the rules for parsing a legacy font size, to treat the attribute as a presentational hint setting the
-            // element's 'font-size' property:
-            if let Some(font_size) = parse_legacy_font_size(&code_units(value)) {
-                hints.set(property_id::FONT_SIZE, keyword_value(font_size));
+            ak::fly_string_raw!("size") => {
+                // When a font element has a size attribute, the user agent is expected to use the following steps,
+                // known as the rules for parsing a legacy font size, to treat the attribute as a presentational hint
+                // setting the element's 'font-size' property:
+                if let Some(font_size) = parse_legacy_font_size(&code_units(value)) {
+                    hints.set(property_id::FONT_SIZE, keyword_value(font_size));
+                }
             }
-        } else if units_equal_ascii(name, "face") {
-            // When a font element has a face attribute, the user agent is expected to treat the attribute as a
-            // presentational hint setting the element's 'font-family' property to the attribute's value.
-            if let Some(font_family) = parse_attribute_as_css_value(
-                in_quirks_mode(element),
-                false,
-                property_id::FONT_FAMILY,
-                &code_units(value),
-            ) {
-                hints.set(property_id::FONT_FAMILY, font_family);
+            ak::fly_string_raw!("face") => {
+                // When a font element has a face attribute, the user agent is expected to treat the attribute as a
+                // presentational hint setting the element's 'font-family' property to the attribute's value.
+                if let Some(font_family) = parse_font_face_attribute(value.into()) {
+                    hints.set(property_id::FONT_FAMILY, font_family);
+                }
             }
+            _ => {}
         }
     }
 }
@@ -345,17 +292,15 @@ pub(crate) fn parse_legacy_font_size(input: &[u16]) -> Option<u16> {
     }
 
     // 8. Interpret digits as a base-ten integer. Let value be the resulting number.
-    // NB: Digits that do not fit into an i32 give no presentational hint.
-    let mut value: i32 = 0;
-    for &digit in digits {
-        value = value.checked_mul(10)?.checked_add(i32::from(digit - u16::from(b'0')))?;
-    }
+    // INTEROP: Chromium and WebKit use zero when the digits do not fit in a signed 32-bit integer.
+    let mut value = integer_digits_value(digits)
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(0);
 
     // 9. If mode is relative-plus, then increment value by 3. If mode is relative-minus, then let value be the result
     //    of subtracting value from 3.
-    // NB: The increment wraps around.
     match mode {
-        Mode::RelativePlus => value = value.wrapping_add(3),
+        Mode::RelativePlus => value = value.saturating_add(3),
         Mode::RelativeMinus => value = 3 - value,
         Mode::Absolute => {}
     }
@@ -378,27 +323,49 @@ pub(crate) fn parse_legacy_font_size(input: &[u16]) -> Option<u16> {
 }
 
 pub(crate) const HR: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["align", "color", "noshade", "width", "size"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(
+            name,
+            ak::fly_string_raw!("align")
+                | ak::fly_string_raw!("color")
+                | ak::fly_string_raw!("noshade")
+                | ak::fly_string_raw!("width")
+                | ak::fly_string_raw!("size")
+        )
+    }),
     presentational_hints: Some(hr_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn hr_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
-    let has_color_or_noshade = has_attribute(element, "color") || has_attribute(element, "noshade");
-    for (name, value) in attributes(element) {
-        // https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2
-        if units_equal_ascii(name, "color") || units_equal_ascii(name, "noshade") {
-            for property in BORDER_STYLES {
-                hints.set(property, keyword_value(keyword::SOLID));
-            }
+    // https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2
+    // INTEROP: Chromium and WebKit apply the legacy color to the borders and background,
+    //          independently of the CSS color property. An explicit color takes precedence
+    //          over noshade even when the value fails to parse.
+    let color = attribute(element, ak::fly_string_raw!("color"));
+    if color.is_some() || has_attribute(element, ak::fly_string_raw!("noshade")) {
+        for property in BORDER_STYLES {
+            hints.set(property, keyword_value(keyword::SOLID));
         }
+        let color = match color {
+            Some(value) => legacy_color_value(value.units()),
+            None => Some(StyleValueArc::new(make_legacy_color([128, 128, 128, 255], None))),
+        };
+        if let Some(color) = color {
+            for property in BORDER_COLORS {
+                hints.set(property, color.clone());
+            }
+            hints.set(property_id::BACKGROUND_COLOR, color);
+        }
+    }
 
-        if units_equal_ascii(name, "align") {
-            let margins = if equals_ignoring_case(value, "left") {
+    for (name, value) in attributes(element) {
+        if name == ak::fly_string_raw!("align") {
+            let margins = if value.eq_ignore_ascii_case("left") {
                 Some((px_value(0.0), keyword_value(keyword::AUTO)))
-            } else if equals_ignoring_case(value, "right") {
+            } else if value.eq_ignore_ascii_case("right") {
                 Some((keyword_value(keyword::AUTO), px_value(0.0)))
-            } else if equals_ignoring_case(value, "center") {
+            } else if value.eq_ignore_ascii_case("center") {
                 Some((keyword_value(keyword::AUTO), keyword_value(keyword::AUTO)))
             } else {
                 None
@@ -409,46 +376,19 @@ fn hr_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
             }
         }
 
-        // https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2:attr-hr-color-3
-        // When an hr element has a color attribute, its value is expected to be parsed using the rules for parsing a
-        // legacy color value, and if that does not return failure, the user agent is expected to treat the attribute
-        // as a presentational hint setting the element's 'color' property to the resulting color.
-        if units_equal_ascii(name, "color")
-            && let Some(color) = legacy_color_value(value)
-        {
-            hints.set(property_id::COLOR, color);
-        }
-
-        // If an hr element has either a color attribute or a noshade attribute, and furthermore also has a size
-        // attribute, and parsing that attribute's value using the rules for parsing non-negative integers doesn't
-        // generate an error, then the user agent is expected to use the parsed value divided by two as a pixel length
-        // for presentational hints for the properties 'border-top-width', 'border-right-width', 'border-bottom-width',
-        // and 'border-left-width' on the element.
-        if units_equal_ascii(name, "size") && has_color_or_noshade {
-            if let Some(size) = parse_non_negative_integer(&code_units(value)) {
-                let width = px_value(f64::from(size) / 2.0);
-                for property in BORDER_WIDTHS {
-                    hints.set(property, width.clone());
-                }
-            }
-        } else if units_equal_ascii(name, "size") && !has_color_or_noshade {
-            // Otherwise, if an hr element has neither a color attribute nor a noshade attribute, but does have a size
-            // attribute, and parsing that attribute's value using the rules for parsing non-negative integers doesn't
-            // generate an error, then: if the parsed value is one, then the user agent is expected to use the
-            // attribute as a presentational hint setting the element's 'border-bottom-width' to 0; otherwise, if the
-            // parsed value is greater than one, then the user agent is expected to use the parsed value minus two as
-            // a pixel length for presentational hints for the 'height' property on the element.
-            if let Some(size) = parse_non_negative_integer(&code_units(value)) {
-                if size == 1 {
-                    hints.set(property_id::BORDER_BOTTOM_WIDTH, px_value(0.0));
-                } else if size > 1 {
-                    hints.set(property_id::HEIGHT, px_value(f64::from(size - 2)));
-                }
+        // INTEROP: Chromium and WebKit include both borders in the requested size even
+        //          for solid rules. Invalid sizes and sizes below two leave just one border.
+        if name == ak::fly_string_raw!("size") {
+            let size = parse_integer_units(value).unwrap_or(0);
+            if size > 1 {
+                hints.set(property_id::HEIGHT, px_value(f64::from(size - 2)));
+            } else {
+                hints.set(property_id::BORDER_BOTTOM_WIDTH, px_value(0.0));
             }
         }
 
         // https://html.spec.whatwg.org/multipage/rendering.html#the-hr-element-2:maps-to-the-dimension-property
-        if units_equal_ascii(name, "width")
+        if name == ak::fly_string_raw!("width")
             && let Some(width) = parse_dimension_value(&code_units(value))
         {
             hints.set(property_id::WIDTH, dimension_value(width));
@@ -457,37 +397,43 @@ fn hr_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
 }
 
 pub(crate) const HEADING: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "align")),
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("align")),
     presentational_hints: Some(heading_presentational_hints),
     ..ElementSteps::NONE
 };
 
-// https://html.spec.whatwg.org/multipage/rendering.html#tables-2
 fn heading_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
-    keyword_hints(
-        element,
-        hints,
-        "align",
-        property_id::TEXT_ALIGN,
-        Case::Sensitive,
-        &[
-            ("left", keyword::LEFT),
-            ("right", keyword::RIGHT),
-            ("center", keyword::CENTER),
-            ("justify", keyword::JUSTIFY),
-        ],
-    );
+    for (name, value) in attributes(element) {
+        if name != ak::fly_string_raw!("align") {
+            continue;
+        }
+        // INTEROP: Chromium and WebKit treat middle as center and parse other values as text-align.
+        if value.eq_ignore_ascii_case("middle") {
+            hints.set(property_id::TEXT_ALIGN, keyword_value(keyword::CENTER));
+        } else {
+            css_value_hint(element, hints, value, property_id::TEXT_ALIGN);
+        }
+    }
 }
 
 pub(crate) const MARQUEE: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["bgcolor", "height", "hspace", "vspace", "width"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(
+            name,
+            ak::fly_string_raw!("bgcolor")
+                | ak::fly_string_raw!("height")
+                | ak::fly_string_raw!("hspace")
+                | ak::fly_string_raw!("vspace")
+                | ak::fly_string_raw!("width")
+        )
+    }),
     presentational_hints: Some(marquee_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn marquee_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, value) in attributes(element) {
-        if units_equal_ascii(name, "bgcolor") {
+        if name == ak::fly_string_raw!("bgcolor") {
             // https://html.spec.whatwg.org/multipage/rendering.html#the-marquee-element-2:rules-for-parsing-a-legacy-colour-value
             if let Some(color) = legacy_color_value(value) {
                 hints.set(property_id::BACKGROUND_COLOR, color);
@@ -495,16 +441,12 @@ fn marquee_presentational_hints(element: Element<'_>, hints: &mut Presentational
             continue;
         }
         // https://html.spec.whatwg.org/multipage/rendering.html#the-marquee-element-2:maps-to-the-dimension-property
-        let properties: &[u16] = if units_equal_ascii(name, "height") {
-            &[property_id::HEIGHT]
-        } else if units_equal_ascii(name, "hspace") {
-            &[property_id::MARGIN_LEFT, property_id::MARGIN_RIGHT]
-        } else if units_equal_ascii(name, "vspace") {
-            &[property_id::MARGIN_TOP, property_id::MARGIN_BOTTOM]
-        } else if units_equal_ascii(name, "width") {
-            &[property_id::WIDTH]
-        } else {
-            continue;
+        let properties: &[u16] = match name {
+            ak::fly_string_raw!("height") => &[property_id::HEIGHT],
+            ak::fly_string_raw!("hspace") => &[property_id::MARGIN_LEFT, property_id::MARGIN_RIGHT],
+            ak::fly_string_raw!("vspace") => &[property_id::MARGIN_TOP, property_id::MARGIN_BOTTOM],
+            ak::fly_string_raw!("width") => &[property_id::WIDTH],
+            _ => continue,
         };
         if let Some(dimension) = parse_dimension_value(&code_units(value)) {
             let dimension = dimension_value(dimension);
@@ -516,10 +458,23 @@ fn marquee_presentational_hints(element: Element<'_>, hints: &mut Presentational
 }
 
 pub(crate) const LI: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["type", "value"])),
+    is_presentational_hint: Some(|_, name| matches!(name, ak::fly_string_raw!("type") | ak::fly_string_raw!("value"))),
     presentational_hints: Some(li_presentational_hints),
     ..ElementSteps::NONE
 };
+
+/// The counter style of a type attribute whose value numbers the items of a list.
+fn numbering_of_type(value: Utf16StringUnits<'_>) -> Option<&'static str> {
+    [
+        ("1", "decimal"),
+        ("a", "lower-alpha"),
+        ("A", "upper-alpha"),
+        ("i", "lower-roman"),
+        ("I", "upper-roman"),
+    ]
+    .into_iter()
+    .find_map(|(candidate, counter_style)| units_equal_ascii(value, candidate).then_some(counter_style))
+}
 
 fn li_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     // https://html.spec.whatwg.org/multipage/rendering.html#lists
@@ -527,30 +482,23 @@ fn li_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
     // for parsing integers doesn't generate an error, the user agent is expected to use the parsed
     // value value as a presentational hint for the 'counter-set' property of the form
     // list-item value."
-    if let Some(value) = attribute(element, "value").and_then(|value| parse_integer(&code_units(value.units()))) {
+    if let Some(value) =
+        attribute(element, ak::fly_string_raw!("value")).and_then(|value| parse_integer(&code_units(value.units())))
+    {
         hints.set(property_id::COUNTER_SET, list_item_counter_value(false, Some(value)));
     }
 
     for (name, value) in attributes(element) {
-        if !units_equal_ascii(name, "type") {
+        if name != ak::fly_string_raw!("type") {
             continue;
         }
-        let counter_style = [
-            ("1", "decimal"),
-            ("a", "lower-alpha"),
-            ("A", "upper-alpha"),
-            ("i", "lower-roman"),
-            ("I", "upper-roman"),
-        ]
-        .into_iter()
-        .find(|(candidate, _)| units_equal_ascii(value, candidate));
-        if let Some((_, counter_style)) = counter_style {
+        if let Some(counter_style) = numbering_of_type(value) {
             hints.set(property_id::LIST_STYLE_TYPE, counter_style_value(counter_style));
-        } else if equals_ignoring_case(value, "none") {
+        } else if value.eq_ignore_ascii_case("none") {
             hints.set(property_id::LIST_STYLE_TYPE, keyword_value(keyword::NONE));
         } else if let Some(&counter_style) = ["disc", "circle", "square"]
             .iter()
-            .find(|counter_style| equals_ignoring_case(value, counter_style))
+            .find(|counter_style| value.eq_ignore_ascii_case(counter_style))
         {
             hints.set(property_id::LIST_STYLE_TYPE, counter_style_value(counter_style));
         }
@@ -558,7 +506,12 @@ fn li_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints
 }
 
 pub(crate) const OLIST: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["type", "start", "reversed"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(
+            name,
+            ak::fly_string_raw!("type") | ak::fly_string_raw!("start") | ak::fly_string_raw!("reversed")
+        )
+    }),
     presentational_hints: Some(olist_presentational_hints),
     ..ElementSteps::NONE
 };
@@ -577,8 +530,9 @@ fn olist_presentational_hints(element: Element<'_>, hints: &mut PresentationalHi
     // 4. Otherwise:
     //    1. If value is an integer, then decrement value by 1 and return list-item value.
     //    2. Otherwise, there is no presentational hint."
-    let parsed_start = attribute(element, "start").and_then(|start| parse_integer(&code_units(start.units())));
-    if has_attribute(element, "reversed") {
+    let parsed_start =
+        attribute(element, ak::fly_string_raw!("start")).and_then(|start| parse_integer(&code_units(start.units())));
+    if has_attribute(element, ak::fly_string_raw!("reversed")) {
         hints.set(
             property_id::COUNTER_RESET,
             list_item_counter_value(true, parsed_start.map(|start| start.saturating_add(1))),
@@ -591,98 +545,71 @@ fn olist_presentational_hints(element: Element<'_>, hints: &mut PresentationalHi
     }
 
     for (name, value) in attributes(element) {
-        if !units_equal_ascii(name, "type") {
+        if name != ak::fly_string_raw!("type") {
             continue;
         }
-        let counter_style = [
-            ("1", "decimal"),
-            ("a", "lower-alpha"),
-            ("A", "upper-alpha"),
-            ("i", "lower-roman"),
-            ("I", "upper-roman"),
-        ]
-        .into_iter()
-        .find(|(candidate, _)| units_equal_ascii(value, candidate));
-        if let Some((_, counter_style)) = counter_style {
+        if let Some(counter_style) = numbering_of_type(value) {
             hints.set(property_id::LIST_STYLE_TYPE, counter_style_value(counter_style));
         }
     }
 }
 
-pub(crate) const PARAGRAPH: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "align")),
-    presentational_hints: Some(paragraph_presentational_hints),
-    ..ElementSteps::NONE
-};
-
-// https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-fn paragraph_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
-    keyword_hints(
-        element,
-        hints,
-        "align",
-        property_id::TEXT_ALIGN,
-        Case::Insensitive,
-        &[
-            ("left", keyword::LEFT),
-            ("right", keyword::RIGHT),
-            ("center", keyword::CENTER),
-            ("justify", keyword::JUSTIFY),
-        ],
-    );
-}
-
 pub(crate) const PRE: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "wrap")),
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("wrap")),
     presentational_hints: Some(pre_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn pre_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, _) in attributes(element) {
-        if units_equal_ascii(name, "wrap") {
+        if name == ak::fly_string_raw!("wrap") {
             hints.set(property_id::TEXT_WRAP_MODE, keyword_value(keyword::WRAP));
         }
     }
 }
 
 pub(crate) const TABLE_CAPTION: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "align")),
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("align")),
     presentational_hints: Some(table_caption_presentational_hints),
     ..ElementSteps::NONE
 };
 
 // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
 fn table_caption_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
-    keyword_hints(
-        element,
-        hints,
-        "align",
-        property_id::CAPTION_SIDE,
-        Case::Sensitive,
-        &[("bottom", keyword::BOTTOM)],
-    );
+    for (name, value) in attributes(element) {
+        if name == ak::fly_string_raw!("align") {
+            // INTEROP: Chromium and WebKit parse the attribute as a caption-side value.
+            css_value_hint(element, hints, value, property_id::CAPTION_SIDE);
+        }
+    }
 }
 
 pub(crate) const TABLE_COL: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "width")),
+    is_presentational_hint: Some(|_, name| {
+        matches!(
+            name,
+            ak::fly_string_raw!("align") | ak::fly_string_raw!("valign") | ak::fly_string_raw!("width")
+        )
+    }),
     presentational_hints: Some(table_col_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn table_col_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, value) in attributes(element) {
-        // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:maps-to-the-dimension-property-2
-        if units_equal_ascii(name, "width")
-            && let Some(width) = parse_dimension_value(&code_units(value))
-        {
-            hints.set(property_id::WIDTH, dimension_value(width));
+        match name {
+            // INTEROP: Chromium and WebKit parse column alignment like row alignment.
+            ak::fly_string_raw!("align") => table_child_align_hint(element, hints, value),
+            ak::fly_string_raw!("valign") => css_value_hint(element, hints, value, property_id::VERTICAL_ALIGN),
+            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:maps-to-the-dimension-property-2
+            ak::fly_string_raw!("width") => dimension_hint(hints, value, parse_dimension_value, &[property_id::WIDTH]),
+            _ => {}
         }
     }
 }
 
 pub(crate) const TEXT_AREA: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "wrap")),
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("wrap")),
     presentational_hints: Some(text_area_presentational_hints),
     ..ElementSteps::NONE
 };
@@ -692,7 +619,7 @@ fn text_area_presentational_hints(element: Element<'_>, hints: &mut Presentation
     // For historical reasons, if the element has a wrap attribute whose value is an ASCII case-insensitive match
     // for the string "off", then the user agent is expected to treat the attribute as a presentational hint setting
     // the element's 'white-space' property to 'pre'.
-    if attribute(element, "wrap").is_some_and(|wrap| equals_ignoring_case(wrap.units(), "off")) {
+    if attribute(element, ak::fly_string_raw!("wrap")).is_some_and(|wrap| wrap.units().eq_ignore_ascii_case("off")) {
         let pre = b"pre".map(u16::from);
         let value = parse_attribute_as_css_value(in_quirks_mode(element), false, property_id::WHITE_SPACE, &pre)
             .expect("pre is a valid white-space value");
@@ -701,7 +628,7 @@ fn text_area_presentational_hints(element: Element<'_>, hints: &mut Presentation
 }
 
 pub(crate) const ULIST: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| units_equal_ascii(name, "type")),
+    is_presentational_hint: Some(|_, name| name == ak::fly_string_raw!("type")),
     presentational_hints: Some(ulist_presentational_hints),
     ..ElementSteps::NONE
 };
@@ -709,14 +636,14 @@ pub(crate) const ULIST: ElementSteps = ElementSteps {
 fn ulist_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     // https://html.spec.whatwg.org/multipage/rendering.html#lists
     for (name, value) in attributes(element) {
-        if !units_equal_ascii(name, "type") {
+        if name != ak::fly_string_raw!("type") {
             continue;
         }
-        if equals_ignoring_case(value, "none") {
+        if value.eq_ignore_ascii_case("none") {
             hints.set(property_id::LIST_STYLE_TYPE, keyword_value(keyword::NONE));
         } else if let Some(&counter_style) = ["disc", "circle", "square"]
             .iter()
-            .find(|counter_style| equals_ignoring_case(value, counter_style))
+            .find(|counter_style| value.eq_ignore_ascii_case(counter_style))
         {
             hints.set(property_id::LIST_STYLE_TYPE, counter_style_value(counter_style));
         }
@@ -737,6 +664,14 @@ const BORDER_STYLES: [u16; 4] = [
     property_id::BORDER_RIGHT_STYLE,
     property_id::BORDER_BOTTOM_STYLE,
     property_id::BORDER_LEFT_STYLE,
+];
+
+/// The border color properties of the four sides, in the order top, right, bottom, left.
+const BORDER_COLORS: [u16; 4] = [
+    property_id::BORDER_TOP_COLOR,
+    property_id::BORDER_RIGHT_COLOR,
+    property_id::BORDER_BOTTOM_COLOR,
+    property_id::BORDER_LEFT_COLOR,
 ];
 
 const VALUE_LIST_SEPARATOR_COMMA: u8 = 1;
@@ -771,7 +706,7 @@ pub(crate) fn image_list_value(url: &ak::Utf16String) -> StyleValueArc {
 /// The pixel length that the attribute of `element` named `name` maps to, if it has one whose value parses as a
 /// non-negative integer.
 /// https://html.spec.whatwg.org/multipage/rendering.html#maps-to-the-pixel-length-property
-pub(crate) fn pixel_length_value(element: Element<'_>, name: &str) -> Option<StyleValueArc> {
+pub(crate) fn pixel_length_value(element: Element<'_>, name: usize) -> Option<StyleValueArc> {
     let value = parse_non_negative_integer(&code_units(attribute(element, name)?.units()))?;
     Some(px_value(f64::from(value)))
 }
@@ -817,7 +752,10 @@ fn legacy_color_hint(hints: &mut PresentationalHints, value: Utf16StringUnits<'_
 
 /// Sets `property` to the value of the property that `value` parses as, if it parses as one.
 fn css_value_hint(element: Element<'_>, hints: &mut PresentationalHints, value: Utf16StringUnits<'_>, property: u16) {
-    if let Some(parsed) = parse_attribute_as_css_value(in_quirks_mode(element), false, property, &code_units(value)) {
+    // INTEROP: Chromium and Firefox ignore values requiring substitution in HTML alignment attributes.
+    if let Some(parsed) = parse_attribute_as_css_value(in_quirks_mode(element), false, property, &code_units(value))
+        && !matches!(parsed.as_ref(), StyleValueData::Unresolved(_))
+    {
         hints.set(property, parsed);
     }
 }
@@ -834,7 +772,7 @@ fn table_background_hint(hints: &mut PresentationalHints, value: &StringField) {
 }
 
 // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-fn table_child_align_hint(hints: &mut PresentationalHints, value: Utf16StringUnits<'_>) {
+fn table_child_align_hint(element: Element<'_>, hints: &mut PresentationalHints, value: Utf16StringUnits<'_>) {
     // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
     // case-insensitive match for either the string "center" or the string "middle", are expected to center text within
     // themselves, as if they had their 'text-align' property set to 'center' in a presentational hint, and to align
@@ -848,43 +786,53 @@ fn table_child_align_hint(hints: &mut PresentationalHints, value: Utf16StringUni
     // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
     // case-insensitive match for the string "justify", are expected to full-justify text within themselves, as if they
     // had their 'text-align' property set to 'justify' in a presentational hint, and to align descendants to the left.
-    if let Some(keyword) = keyword_for(
-        value,
-        Case::Insensitive,
-        &[
-            ("center", keyword::_WEBKIT_CENTER),
-            ("middle", keyword::_WEBKIT_CENTER),
-            ("left", keyword::_WEBKIT_LEFT),
-            ("right", keyword::_WEBKIT_RIGHT),
-            ("justify", keyword::JUSTIFY),
-        ],
-    ) {
-        hints.set(property_id::TEXT_ALIGN, keyword_value(keyword));
+    // INTEROP: In tables, absmiddle centers text without centering block descendants.
+    if value.eq_ignore_ascii_case("absmiddle") {
+        hints.set(property_id::TEXT_ALIGN, keyword_value(keyword::CENTER));
+    } else {
+        legacy_text_align_hint(element, hints, value);
     }
 }
 
-/// The border of a table, which its border attribute gives, or zero.
-fn table_border(table: Element<'_>) -> u32 {
-    attribute(table, "border")
-        .and_then(|border| parse_non_negative_integer(&code_units(border.units())))
-        .unwrap_or(0)
+fn legacy_text_align_hint(element: Element<'_>, hints: &mut PresentationalHints, value: Utf16StringUnits<'_>) {
+    let keywords = [
+        ("center", keyword::_WEBKIT_CENTER),
+        ("middle", keyword::_WEBKIT_CENTER),
+        ("left", keyword::_WEBKIT_LEFT),
+        ("right", keyword::_WEBKIT_RIGHT),
+        ("justify", keyword::JUSTIFY),
+    ];
+    if let Some((_, keyword)) = keywords
+        .into_iter()
+        .find(|(candidate, _)| value.eq_ignore_ascii_case(candidate))
+    {
+        hints.set(property_id::TEXT_ALIGN, keyword_value(keyword));
+    } else {
+        // INTEROP: Chromium and WebKit parse other align values as text-align.
+        css_value_hint(element, hints, value, property_id::TEXT_ALIGN);
+    }
+}
+
+// INTEROP: In all three major browsers the presence of the border attribute
+//          implies a one-pixel border if its value does not parse.
+fn parse_table_border(value: Utf16StringUnits<'_>) -> u32 {
+    parse_non_negative_integer_units(value).unwrap_or(1)
 }
 
 pub(crate) const TABLE: ElementSteps = ElementSteps {
     is_presentational_hint: Some(|_, name| {
-        is_one_of(
+        matches!(
             name,
-            &[
-                "align",
-                "background",
-                "bgcolor",
-                "border",
-                "bordercolor",
-                "cellpadding",
-                "cellspacing",
-                "height",
-                "width",
-            ],
+            ak::fly_string_raw!("align")
+                | ak::fly_string_raw!("background")
+                | ak::fly_string_raw!("bgcolor")
+                | ak::fly_string_raw!("border")
+                | ak::fly_string_raw!("bordercolor")
+                | ak::fly_string_raw!("cellpadding")
+                | ak::fly_string_raw!("cellspacing")
+                | ak::fly_string_raw!("height")
+                | ak::fly_string_raw!("valign")
+                | ak::fly_string_raw!("width")
         )
     }),
     presentational_hints: Some(table_presentational_hints),
@@ -894,72 +842,87 @@ pub(crate) const TABLE: ElementSteps = ElementSteps {
 fn table_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, field) in attribute_fields(element) {
         let value = field.units();
-        if units_equal_ascii(name, "width") {
-            dimension_hint(hints, value, parse_nonzero_dimension_value, &[property_id::WIDTH]);
-        } else if units_equal_ascii(name, "height") {
-            dimension_hint(hints, value, parse_dimension_value, &[property_id::HEIGHT]);
-        } else if units_equal_ascii(name, "align") {
-            if equals_ignoring_case(value, "center") {
-                hints.set(property_id::MARGIN_LEFT, keyword_value(keyword::AUTO));
-                hints.set(property_id::MARGIN_RIGHT, keyword_value(keyword::AUTO));
-            } else {
-                css_value_hint(element, hints, value, property_id::FLOAT);
+        match name {
+            ak::fly_string_raw!("width") => {
+                dimension_hint(hints, value, parse_nonzero_dimension_value, &[property_id::WIDTH]);
             }
-        } else if units_equal_ascii(name, "background") {
-            table_background_hint(hints, field);
-        } else if units_equal_ascii(name, "bgcolor") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:rules-for-parsing-a-legacy-colour-value
-            legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
-        } else if units_equal_ascii(name, "cellspacing") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-            // The table element's cellspacing attribute maps to the pixel length property 'border-spacing' on the
-            // element.
-            // https://html.spec.whatwg.org/multipage/rendering.html#maps-to-the-pixel-length-property
-            // When the text below says that an attribute attribute on an element element maps to the pixel length
-            // property (or properties) properties, it means that if element has an attribute attribute set, and
-            // parsing that attribute's value using the rules for parsing non-negative integers doesn't generate an
-            // error, then the user agent is expected to use the parsed value as a pixel length for a presentational
-            // hint for properties.
-            if let Some(spacing) = parse_non_negative_integer(&code_units(value)) {
-                hints.set(property_id::BORDER_SPACING, px_value(f64::from(spacing)));
+            ak::fly_string_raw!("height") => {
+                dimension_hint(hints, value, parse_dimension_value, &[property_id::HEIGHT]);
             }
-        } else if units_equal_ascii(name, "border") {
-            let border = parse_non_negative_integer(&code_units(value)).unwrap_or(0);
-            if border != 0 {
-                let width = px_value(f64::from(border));
-                for (style_property, width_property) in [
-                    (property_id::BORDER_LEFT_STYLE, property_id::BORDER_LEFT_WIDTH),
-                    (property_id::BORDER_TOP_STYLE, property_id::BORDER_TOP_WIDTH),
-                    (property_id::BORDER_RIGHT_STYLE, property_id::BORDER_RIGHT_WIDTH),
-                    (property_id::BORDER_BOTTOM_STYLE, property_id::BORDER_BOTTOM_WIDTH),
-                ] {
-                    hints.set(style_property, keyword_value(keyword::OUTSET));
-                    hints.set(width_property, width.clone());
+            ak::fly_string_raw!("align") => {
+                if value.eq_ignore_ascii_case("center") {
+                    hints.set(property_id::MARGIN_LEFT, keyword_value(keyword::AUTO));
+                    hints.set(property_id::MARGIN_RIGHT, keyword_value(keyword::AUTO));
+                } else {
+                    css_value_hint(element, hints, value, property_id::FLOAT);
                 }
             }
-        } else if units_equal_ascii(name, "bordercolor") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:attr-table-bordercolor
-            // When a table element has a bordercolor attribute, its value is expected to be parsed using the rules for
-            // parsing a legacy color value, and if that does not return failure, the user agent is expected to treat
-            // the attribute as a presentational hint setting the element's 'border-top-color', 'border-right-color',
-            // 'border-bottom-color', and 'border-left-color' properties to the resulting color.
-            if let Some(color) = legacy_color_value(value) {
-                for property in [
-                    property_id::BORDER_TOP_COLOR,
-                    property_id::BORDER_RIGHT_COLOR,
-                    property_id::BORDER_BOTTOM_COLOR,
-                    property_id::BORDER_LEFT_COLOR,
-                ] {
-                    hints.set(property, color.clone());
+            // INTEROP: Chromium and WebKit parse valign on the table itself as vertical-align.
+            ak::fly_string_raw!("valign") => {
+                css_value_hint(element, hints, value, property_id::VERTICAL_ALIGN);
+            }
+            ak::fly_string_raw!("background") => {
+                table_background_hint(hints, field);
+            }
+            ak::fly_string_raw!("bgcolor") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:rules-for-parsing-a-legacy-colour-value
+                legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
+            }
+            ak::fly_string_raw!("cellspacing") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+                // The table element's cellspacing attribute maps to the pixel length property 'border-spacing' on the
+                // element.
+                // INTEROP: Chromium and WebKit accept fractional lengths, but
+                //          discard percentages and signed values.
+                if let Some(Dimension::Length(spacing)) = parse_dimension_value(&code_units(value)) {
+                    hints.set(property_id::BORDER_SPACING, px_value(spacing));
                 }
             }
+            ak::fly_string_raw!("border") => {
+                let border = parse_table_border(value);
+                if border != 0 {
+                    let width = px_value(f64::from(border));
+                    for (style_property, width_property) in [
+                        (property_id::BORDER_LEFT_STYLE, property_id::BORDER_LEFT_WIDTH),
+                        (property_id::BORDER_TOP_STYLE, property_id::BORDER_TOP_WIDTH),
+                        (property_id::BORDER_RIGHT_STYLE, property_id::BORDER_RIGHT_WIDTH),
+                        (property_id::BORDER_BOTTOM_STYLE, property_id::BORDER_BOTTOM_WIDTH),
+                    ] {
+                        hints.set(style_property, keyword_value(keyword::OUTSET));
+                        hints.set(width_property, width.clone());
+                    }
+                }
+            }
+            ak::fly_string_raw!("bordercolor") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:attr-table-bordercolor
+                // When a table element has a bordercolor attribute, its value is expected to be parsed using the rules
+                // for parsing a legacy color value, and if that does not return failure, the user agent is expected to
+                // treat the attribute as a presentational hint setting the element's 'border-top-color',
+                // 'border-right-color', 'border-bottom-color', and 'border-left-color' properties to the resulting
+                // color.
+                if let Some(color) = legacy_color_value(value) {
+                    for property in BORDER_COLORS {
+                        hints.set(property, color.clone());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
 /// The steps of thead, tbody and tfoot elements, and of tr elements, which map the same attributes.
 pub(crate) const TABLE_SECTION_OR_ROW: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["align", "background", "bgcolor", "height", "valign"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(
+            name,
+            ak::fly_string_raw!("align")
+                | ak::fly_string_raw!("background")
+                | ak::fly_string_raw!("bgcolor")
+                | ak::fly_string_raw!("height")
+                | ak::fly_string_raw!("valign")
+        )
+    }),
     presentational_hints: Some(table_section_or_row_presentational_hints),
     ..ElementSteps::NONE
 };
@@ -967,29 +930,42 @@ pub(crate) const TABLE_SECTION_OR_ROW: ElementSteps = ElementSteps {
 fn table_section_or_row_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, field) in attribute_fields(element) {
         let value = field.units();
-        if units_equal_ascii(name, "align") {
-            table_child_align_hint(hints, value);
-        } else if units_equal_ascii(name, "background") {
-            table_background_hint(hints, field);
-        } else if units_equal_ascii(name, "bgcolor") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:rules-for-parsing-a-legacy-colour-value
-            legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
-        } else if units_equal_ascii(name, "height") {
-            dimension_hint(hints, value, parse_dimension_value, &[property_id::HEIGHT]);
-        } else if units_equal_ascii(name, "valign") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-            // AD-HOC: The spec maps only "top", "middle", "bottom", and "baseline". Any value that parses as a
-            //         vertical-align value is mapped instead, the same as for cells, for web compatibility.
-            css_value_hint(element, hints, value, property_id::VERTICAL_ALIGN);
+        match name {
+            ak::fly_string_raw!("align") => {
+                table_child_align_hint(element, hints, value);
+            }
+            ak::fly_string_raw!("background") => {
+                table_background_hint(hints, field);
+            }
+            ak::fly_string_raw!("bgcolor") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:rules-for-parsing-a-legacy-colour-value
+                legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
+            }
+            ak::fly_string_raw!("height") => {
+                dimension_hint(hints, value, parse_dimension_value, &[property_id::HEIGHT]);
+            }
+            ak::fly_string_raw!("valign") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+                // AD-HOC: The spec maps only "top", "middle", "bottom", and "baseline". Any value that parses as a
+                //         vertical-align value is mapped instead, the same as for cells, for web compatibility.
+                css_value_hint(element, hints, value, property_id::VERTICAL_ALIGN);
+            }
+            _ => {}
         }
     }
 }
 
 pub(crate) const TABLE_CELL: ElementSteps = ElementSteps {
     is_presentational_hint: Some(|_, name| {
-        is_one_of(
+        matches!(
             name,
-            &["align", "background", "bgcolor", "height", "nowrap", "valign", "width"],
+            ak::fly_string_raw!("align")
+                | ak::fly_string_raw!("background")
+                | ak::fly_string_raw!("bgcolor")
+                | ak::fly_string_raw!("height")
+                | ak::fly_string_raw!("nowrap")
+                | ak::fly_string_raw!("valign")
+                | ak::fly_string_raw!("width")
         )
     }),
     presentational_hints: Some(table_cell_presentational_hints),
@@ -999,22 +975,31 @@ pub(crate) const TABLE_CELL: ElementSteps = ElementSteps {
 fn table_cell_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
     for (name, field) in attribute_fields(element) {
         let value = field.units();
-        if units_equal_ascii(name, "bgcolor") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:rules-for-parsing-a-legacy-colour-value
-            legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
-        } else if units_equal_ascii(name, "valign") {
-            // AD-HOC: Any value that parses as a vertical-align value is mapped, for web compatibility.
-            css_value_hint(element, hints, value, property_id::VERTICAL_ALIGN);
-        } else if units_equal_ascii(name, "align") {
-            table_child_align_hint(hints, value);
-        } else if units_equal_ascii(name, "width") {
-            dimension_hint(hints, value, parse_nonzero_dimension_value, &[property_id::WIDTH]);
-        } else if units_equal_ascii(name, "height") {
-            dimension_hint(hints, value, parse_nonzero_dimension_value, &[property_id::HEIGHT]);
-        } else if units_equal_ascii(name, "background") {
-            table_background_hint(hints, field);
-        } else if units_equal_ascii(name, "nowrap") {
-            hints.set(property_id::TEXT_WRAP_MODE, keyword_value(keyword::NOWRAP));
+        match name {
+            ak::fly_string_raw!("bgcolor") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2:rules-for-parsing-a-legacy-colour-value
+                legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
+            }
+            ak::fly_string_raw!("valign") => {
+                // AD-HOC: Any value that parses as a vertical-align value is mapped, for web compatibility.
+                css_value_hint(element, hints, value, property_id::VERTICAL_ALIGN);
+            }
+            ak::fly_string_raw!("align") => {
+                table_child_align_hint(element, hints, value);
+            }
+            ak::fly_string_raw!("width") => {
+                dimension_hint(hints, value, parse_nonzero_dimension_value, &[property_id::WIDTH]);
+            }
+            ak::fly_string_raw!("height") => {
+                dimension_hint(hints, value, parse_nonzero_dimension_value, &[property_id::HEIGHT]);
+            }
+            ak::fly_string_raw!("background") => {
+                table_background_hint(hints, field);
+            }
+            ak::fly_string_raw!("nowrap") => {
+                hints.set(property_id::TEXT_WRAP_MODE, keyword_value(keyword::NOWRAP));
+            }
+            _ => {}
         }
     }
 
@@ -1035,10 +1020,12 @@ fn table_cell_presentational_hints(element: Element<'_>, hints: &mut Presentatio
     // The table element's cellpadding attribute maps to the pixel length properties 'padding-top', 'padding-right',
     // 'padding-bottom', and 'padding-left' of any td and th elements that have corresponding cells in the table
     // corresponding to the table element.
-    // INTEROP: The value is parsed with the rules for parsing integers, and one that is negative or does not parse is
-    //          taken as zero, as other browsers do for a value that is not empty.
-    if let Some(cellpadding) = attribute(table, "cellpadding") {
-        let padding = parse_integer(&code_units(cellpadding.units())).unwrap_or(0).max(0);
+    // INTEROP: An empty attribute keeps the default padding. For a nonempty value
+    //          other browsers parse an integer and use zero for errors or negative values.
+    if let Some(cellpadding) = attribute(table, ak::fly_string_raw!("cellpadding"))
+        && !cellpadding.is_empty()
+    {
+        let padding = parse_integer_units(cellpadding.units()).unwrap_or(0).max(0);
         let padding = px_value(f64::from(padding));
         for property in [
             property_id::PADDING_TOP,
@@ -1050,7 +1037,7 @@ fn table_cell_presentational_hints(element: Element<'_>, hints: &mut Presentatio
         }
     }
 
-    if table_border(table) == 0 {
+    if attribute(table, ak::fly_string_raw!("border")).is_none_or(|border| parse_table_border(border.units()) == 0) {
         return;
     }
     // INTEROP: Like other browsers, a bordered table's cells inherit their border colour, which the table's sections
@@ -1086,19 +1073,15 @@ fn table_cell_presentational_hints(element: Element<'_>, hints: &mut Presentatio
 
 pub(crate) const BODY: ElementSteps = ElementSteps {
     is_presentational_hint: Some(|_, name| {
-        is_one_of(
+        matches!(
             name,
-            &[
-                "bgcolor",
-                "text",
-                "background",
-                "marginheight",
-                "marginwidth",
-                "topmargin",
-                "rightmargin",
-                "bottommargin",
-                "leftmargin",
-            ],
+            ak::fly_string_raw!("bgcolor")
+                | ak::fly_string_raw!("text")
+                | ak::fly_string_raw!("background")
+                | ak::fly_string_raw!("marginheight")
+                | ak::fly_string_raw!("marginwidth")
+                | ak::fly_string_raw!("topmargin")
+                | ak::fly_string_raw!("leftmargin")
         )
     }),
     presentational_hints: Some(body_presentational_hints),
@@ -1106,54 +1089,68 @@ pub(crate) const BODY: ElementSteps = ElementSteps {
 };
 
 fn body_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
+    let mut margin_width = None;
+    let mut margin_height = None;
     for (name, field) in attribute_fields(element) {
         let value = field.units();
-        if units_equal_ascii(name, "bgcolor") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value
-            legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
-        } else if units_equal_ascii(name, "text") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value-2
-            legacy_color_hint(hints, value, property_id::COLOR);
-        } else if units_equal_ascii(name, "background") {
-            // https://html.spec.whatwg.org/multipage/rendering.html#the-page:attr-background
-            // When a body element has a background attribute set to a non-empty value, the new value is expected to be
-            // encoding-parsed-and-serialized relative to the element's node document, and if that does not return
-            // failure, the user agent is expected to treat the attribute as a presentational hint setting the
-            // element's 'background-image' property to the return value.
-            if !field.is_empty() {
-                hints.set_encoding_parsed_url_image(property_id::BACKGROUND_IMAGE, field);
+        match name {
+            ak::fly_string_raw!("bgcolor") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value
+                legacy_color_hint(hints, value, property_id::BACKGROUND_COLOR);
             }
+            ak::fly_string_raw!("text") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#the-page:rules-for-parsing-a-legacy-colour-value-2
+                legacy_color_hint(hints, value, property_id::COLOR);
+            }
+            ak::fly_string_raw!("background") => {
+                // https://html.spec.whatwg.org/multipage/rendering.html#the-page:attr-background
+                // When a body element has a background attribute set to a non-empty value, the new value is expected to
+                // be encoding-parsed-and-serialized relative to the element's node document, and if that does not
+                // return failure, the user agent is expected to treat the attribute as a presentational hint setting
+                // the element's 'background-image' property to the return value.
+                if !field.is_empty() {
+                    hints.set_encoding_parsed_url_image(property_id::BACKGROUND_IMAGE, field);
+                }
+            }
+            // INTEROP: leftmargin and topmargin set both sides of their axis. Like
+            //          Chromium and WebKit, use the last valid attribute on each axis.
+            ak::fly_string_raw!("marginwidth") | ak::fly_string_raw!("leftmargin") => {
+                margin_width = parse_non_negative_integer_units(value).or(margin_width);
+            }
+            ak::fly_string_raw!("marginheight") | ak::fly_string_raw!("topmargin") => {
+                margin_height = parse_non_negative_integer_units(value).or(margin_height);
+            }
+            _ => {}
         }
     }
 
     // https://html.spec.whatwg.org/multipage/rendering.html#the-page
-    // For each property in the table below, given a body element, the first attribute that exists maps to the pixel
-    // length property on the body element. If none of the attributes for a property are found, or if the value of the
-    // attribute that was found cannot be parsed successfully, then a default value of 8px is expected to be used for
-    // that property instead.
     // If the body element's node document's node navigable is a child navigable, and the container of that navigable
     // is a frame or iframe element, then the container frame element of the body element is that frame or iframe
     // element. Otherwise, there is no container frame element.
     // NB: The default of 8px is the margin of the user agent style sheet.
     // AD-HOC: The container of the navigable is taken as the container frame element, whatever element it is.
-    for (property, body_attribute, other_body_attribute, container_attribute) in [
-        (property_id::MARGIN_TOP, "marginheight", "topmargin", "marginheight"),
+    for (margin, container_attribute, properties) in [
         (
-            property_id::MARGIN_BOTTOM,
-            "marginheight",
-            "bottommargin",
-            "marginheight",
+            margin_width,
+            ak::fly_string_raw!("marginwidth"),
+            [property_id::MARGIN_LEFT, property_id::MARGIN_RIGHT],
         ),
-        (property_id::MARGIN_LEFT, "marginwidth", "leftmargin", "marginwidth"),
-        (property_id::MARGIN_RIGHT, "marginwidth", "rightmargin", "marginwidth"),
+        (
+            margin_height,
+            ak::fly_string_raw!("marginheight"),
+            [property_id::MARGIN_TOP, property_id::MARGIN_BOTTOM],
+        ),
     ] {
-        match attribute(element, body_attribute).or_else(|| attribute(element, other_body_attribute)) {
-            Some(value) => {
-                if let Some(margin) = parse_non_negative_integer(&code_units(value.units())) {
-                    hints.set(property, px_value(f64::from(margin)));
-                }
+        if let Some(margin) = margin {
+            let value = px_value(f64::from(margin));
+            for property in properties {
+                hints.set(property, value.clone());
             }
-            None => hints.set_navigable_container_pixel_length(property, container_attribute),
+        } else {
+            for property in properties {
+                hints.set_navigable_container_pixel_length(property, container_attribute);
+            }
         }
     }
 }
@@ -1164,12 +1161,30 @@ fn embedded_content_align_hint(hints: &mut PresentationalHints, value: Utf16Stri
     // state, has an align attribute whose value is an ASCII case-insensitive match for the string "center" or the
     // string "middle", the user agent is expected to act as if the element's 'vertical-align' property was set to a
     // value that aligns the vertical middle of the element with the parent element's baseline.
-    if equals_ignoring_case(value, "center") || equals_ignoring_case(value, "middle") {
-        hints.set(
-            property_id::VERTICAL_ALIGN,
-            keyword_value(keyword::_LIBWEB_BASELINE_MIDDLE),
-        );
-    }
+    let vertical_align = if value.eq_ignore_ascii_case("center") || value.eq_ignore_ascii_case("middle") {
+        keyword::_LIBWEB_BASELINE_MIDDLE
+    } else if value.eq_ignore_ascii_case("left") {
+        // INTEROP: Chromium and WebKit set vertical-align as well as float, so
+        //          the alignment still applies when an author overrides float.
+        hints.set(property_id::FLOAT, keyword_value(keyword::LEFT));
+        keyword::TOP
+    } else if value.eq_ignore_ascii_case("right") {
+        hints.set(property_id::FLOAT, keyword_value(keyword::RIGHT));
+        keyword::TOP
+    } else if value.eq_ignore_ascii_case("top") {
+        keyword::TOP
+    } else if value.eq_ignore_ascii_case("texttop") {
+        keyword::TEXT_TOP
+    } else if value.eq_ignore_ascii_case("absmiddle") || value.eq_ignore_ascii_case("abscenter") {
+        keyword::MIDDLE
+    } else if value.eq_ignore_ascii_case("absbottom") {
+        keyword::BOTTOM
+    } else if value.eq_ignore_ascii_case("bottom") || value.eq_ignore_ascii_case("baseline") {
+        keyword::BASELINE
+    } else {
+        return;
+    };
+    hints.set(property_id::VERTICAL_ALIGN, keyword_value(vertical_align));
 }
 
 // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
@@ -1180,10 +1195,9 @@ fn embedded_content_border_hint(hints: &mut PresentationalHints, value: Utf16Str
     // setting the parsed value as a pixel length for the element's 'border-top-width', 'border-right-width',
     // 'border-bottom-width', and 'border-left-width' properties, and four setting the element's 'border-top-style',
     // 'border-right-style', 'border-bottom-style', and 'border-left-style' properties to the value 'solid'.
-    // AD-HOC: A border of zero maps to the same hints, of zero widths.
-    let Some(border) = parse_non_negative_integer(&code_units(value)) else {
-        return;
-    };
+    // INTEROP: All three major engines also apply the solid styles for zero and
+    //          invalid values, with zero widths unless CSS overrides them.
+    let border = parse_non_negative_integer_units(value).unwrap_or(0);
     let width = px_value(f64::from(border));
     for property in BORDER_WIDTHS {
         hints.set(property, width.clone());
@@ -1193,93 +1207,195 @@ fn embedded_content_border_hint(hints: &mut PresentationalHints, value: Utf16Str
     }
 }
 
-/// Appends the hints of the attributes of embedded content that `names` lists, in the order of the attributes.
+/// Appends the hints of the attributes of embedded content that `names`, raw words of interned names, lists, in the
+/// order of the attributes.
 // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:maps-to-the-dimension-property
-fn embedded_content_hints(element: Element<'_>, hints: &mut PresentationalHints, names: &[&str]) {
+fn embedded_content_hints(element: Element<'_>, hints: &mut PresentationalHints, names: &[usize]) {
     for (name, value) in attributes(element) {
-        if !is_one_of(name, names) {
+        if !names.contains(&name) {
             continue;
         }
-        if units_equal_ascii(name, "align") {
-            embedded_content_align_hint(hints, value);
-        } else if units_equal_ascii(name, "border") {
-            embedded_content_border_hint(hints, value);
-        } else if units_equal_ascii(name, "height") {
-            dimension_hint(hints, value, parse_dimension_value, &[property_id::HEIGHT]);
-        } else if units_equal_ascii(name, "hspace") {
-            dimension_hint(
-                hints,
-                value,
-                parse_dimension_value,
-                &[property_id::MARGIN_LEFT, property_id::MARGIN_RIGHT],
-            );
-        } else if units_equal_ascii(name, "vspace") {
-            dimension_hint(
-                hints,
-                value,
-                parse_dimension_value,
-                &[property_id::MARGIN_TOP, property_id::MARGIN_BOTTOM],
-            );
-        } else if units_equal_ascii(name, "width") {
-            dimension_hint(hints, value, parse_dimension_value, &[property_id::WIDTH]);
+        match name {
+            ak::fly_string_raw!("align") => {
+                embedded_content_align_hint(hints, value);
+            }
+            ak::fly_string_raw!("border") => {
+                embedded_content_border_hint(hints, value);
+            }
+            ak::fly_string_raw!("height") => {
+                dimension_hint(hints, value, parse_dimension_value, &[property_id::HEIGHT]);
+            }
+            ak::fly_string_raw!("hspace") => {
+                dimension_hint(
+                    hints,
+                    value,
+                    parse_dimension_value,
+                    &[property_id::MARGIN_LEFT, property_id::MARGIN_RIGHT],
+                );
+            }
+            ak::fly_string_raw!("vspace") => {
+                dimension_hint(
+                    hints,
+                    value,
+                    parse_dimension_value,
+                    &[property_id::MARGIN_TOP, property_id::MARGIN_BOTTOM],
+                );
+            }
+            ak::fly_string_raw!("width") => {
+                dimension_hint(hints, value, parse_dimension_value, &[property_id::WIDTH]);
+            }
+            _ => {}
         }
     }
 }
 
-const IMAGE_ATTRIBUTES: &[&str] = &["align", "hspace", "vspace", "border"];
+fn is_dimension_attribute(name: usize) -> bool {
+    matches!(name, ak::fly_string_raw!("width") | ak::fly_string_raw!("height"))
+}
 
-/// NB: The width and height attributes of img elements map to hints that the style computer adds, see
-///     supports_dimension_attributes().
+/// Appends the hints of the width and height attributes of `element`, if it is one that supports dimension attributes.
+// https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
+pub(crate) fn append_dimension_attribute_hints(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+    hints: &mut PresentationalHints,
+) {
+    let class = element.class_id();
+    let supports_dimension_attributes = match class {
+        // https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element:dimension-attributes
+        // https://html.spec.whatwg.org/multipage/media.html#the-video-element:dimension-attributes
+        NodeClassId::HTMLImageElement | NodeClassId::HTMLVideoElement | NodeClassId::HTMLIFrameElement => true,
+        // https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image):dimension-attributes
+        NodeClassId::HTMLInputElement => element.read(main_thread).as_element().is_some_and(is_image_button),
+        _ => false,
+    };
+    if !supports_dimension_attributes {
+        return;
+    }
+
+    let source = if class == NodeClassId::HTMLImageElement {
+        dimension_attribute_source(element)
+    } else {
+        element
+    };
+    let source_is_image = source.class_id() == NodeClassId::HTMLImageElement;
+    let source = source
+        .read(main_thread)
+        .as_element()
+        .expect("the source of dimension attributes is an element");
+    // Appends the hint of an attribute, and returns its value if that is a length.
+    let mut append_hint = |name, property| {
+        let parsed = parse_dimension(&code_units(attribute(source, name)?.units()))?;
+        // INTEROP: Chromium and WebKit ignore a relative length like "2*" as a pixel size on img.
+        //          WebKit still uses the numeric part to compute the aspect ratio, as does Firefox.
+        if !parsed.has_asterisk_suffix || !source_is_image {
+            hints.set(property, dimension_value(parsed.dimension));
+        }
+        // NB: The ratio uses the parsed number, rather than the clamped layout dimension. Values beyond the numeric
+        //     representation's range cannot form a finite ratio hint, but keep their ordinary dimension mapping.
+        (matches!(parsed.dimension, Dimension::Length(_)) && parsed.unclamped_value.is_finite())
+            .then_some(parsed.unclamped_value)
+    };
+    let width = append_hint(ak::fly_string_raw!("width"), property_id::WIDTH);
+    let height = append_hint(ak::fly_string_raw!("height"), property_id::HEIGHT);
+
+    // The width and height attributes map to the aspect-ratio property (using dimension rules) on img and video
+    // elements, and input elements with a type attribute in the Image Button state.
+    if class == NodeClassId::HTMLIFrameElement {
+        return;
+    }
+    // https://html.spec.whatwg.org/multipage/rendering.html#map-to-the-aspect-ratio-property-(using-dimension-rules)
+    // if element has both attributes w and h, and parsing those attributes' values using the rules for parsing
+    // dimension values doesn't generate an error or return a percentage for either,
+    let (Some(width), Some(height)) = (width, height) else {
+        return;
+    };
+    // then the user agent is expected to use the parsed dimensions as a presentational hint for the 'aspect-ratio'
+    // property of the form auto w / h.
+    hints.set(property_id::ASPECT_RATIO, aspect_ratio_value(width, height));
+}
+
+const IMAGE_ATTRIBUTES: &[usize] = &[
+    ak::fly_string_raw!("align"),
+    ak::fly_string_raw!("hspace"),
+    ak::fly_string_raw!("vspace"),
+    ak::fly_string_raw!("border"),
+];
+
+/// NB: append_dimension_attribute_hints() maps the width and height attributes of img elements.
 pub(crate) const IMAGE: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, IMAGE_ATTRIBUTES)),
+    is_presentational_hint: Some(|_, name| IMAGE_ATTRIBUTES.contains(&name) || is_dimension_attribute(name)),
     presentational_hints: Some(|element, hints| embedded_content_hints(element, hints, IMAGE_ATTRIBUTES)),
     ..ElementSteps::NONE
 };
 
-const IMAGE_BUTTON_ATTRIBUTES: &[&str] = &["align", "border", "height", "hspace", "vspace", "width"];
-
 /// Whether `input`, an input element, is in the Image Button state, as its type attribute says.
 /// https://html.spec.whatwg.org/multipage/input.html#image-button-state-(type=image)
 fn is_image_button(input: Element<'_>) -> bool {
-    attribute_in_no_namespace(input, "type").is_some_and(|value| equals_ignoring_case(value.units(), "image"))
+    attribute_in_no_namespace(input, ak::fly_string_raw!("type"))
+        .is_some_and(|value| value.units().eq_ignore_ascii_case("image"))
 }
 
+/// NB: append_dimension_attribute_hints() maps the width and height attributes of input elements.
 pub(crate) const INPUT: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|element, name| is_image_button(element) && is_one_of(name, IMAGE_BUTTON_ATTRIBUTES)),
+    is_presentational_hint: Some(|element, name| {
+        is_image_button(element) && (IMAGE_ATTRIBUTES.contains(&name) || is_dimension_attribute(name))
+    }),
     presentational_hints: Some(|element, hints| {
         if is_image_button(element) {
-            embedded_content_hints(element, hints, IMAGE_BUTTON_ATTRIBUTES);
+            embedded_content_hints(element, hints, IMAGE_ATTRIBUTES);
         }
     }),
     ..ElementSteps::NONE
 };
 
-const EMBED_ATTRIBUTES: &[&str] = &["align", "height", "hspace", "vspace", "width"];
+const EMBED_ATTRIBUTES: &[usize] = &[
+    ak::fly_string_raw!("align"),
+    ak::fly_string_raw!("height"),
+    ak::fly_string_raw!("hspace"),
+    ak::fly_string_raw!("vspace"),
+    ak::fly_string_raw!("width"),
+];
 
 pub(crate) const EMBED: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, EMBED_ATTRIBUTES)),
+    is_presentational_hint: Some(|_, name| EMBED_ATTRIBUTES.contains(&name)),
     presentational_hints: Some(|element, hints| embedded_content_hints(element, hints, EMBED_ATTRIBUTES)),
     ..ElementSteps::NONE
 };
 
-const OBJECT_ATTRIBUTES: &[&str] = &["align", "border", "height", "hspace", "vspace", "width"];
+const OBJECT_ATTRIBUTES: &[usize] = &[
+    ak::fly_string_raw!("align"),
+    ak::fly_string_raw!("border"),
+    ak::fly_string_raw!("height"),
+    ak::fly_string_raw!("hspace"),
+    ak::fly_string_raw!("vspace"),
+    ak::fly_string_raw!("width"),
+];
 
 pub(crate) const OBJECT: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, OBJECT_ATTRIBUTES)),
+    is_presentational_hint: Some(|_, name| OBJECT_ATTRIBUTES.contains(&name)),
     presentational_hints: Some(|element, hints| embedded_content_hints(element, hints, OBJECT_ATTRIBUTES)),
     ..ElementSteps::NONE
 };
 
-/// NB: The width and height attributes of iframe elements map to hints that the style computer adds, see
-///     supports_dimension_attributes().
+/// NB: append_dimension_attribute_hints() maps the width and height attributes of video elements.
+pub(crate) const VIDEO: ElementSteps = ElementSteps {
+    is_presentational_hint: Some(|_, name| is_dimension_attribute(name)),
+    ..ElementSteps::NONE
+};
+
+/// NB: append_dimension_attribute_hints() maps the width and height attributes of iframe elements.
 pub(crate) const IFRAME: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["align", "frameborder"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(name, ak::fly_string_raw!("align") | ak::fly_string_raw!("frameborder"))
+            || is_dimension_attribute(name)
+    }),
     presentational_hints: Some(iframe_presentational_hints),
     ..ElementSteps::NONE
 };
 
 fn iframe_presentational_hints(element: Element<'_>, hints: &mut PresentationalHints) {
-    if let Some(align) = attribute(element, "align") {
+    if let Some(align) = attribute(element, ak::fly_string_raw!("align")) {
         embedded_content_align_hint(hints, align.units());
     }
 
@@ -1287,7 +1403,7 @@ fn iframe_presentational_hints(element: Element<'_>, hints: &mut PresentationalH
     // When an iframe element has a frameborder attribute whose value, when parsed using the rules for parsing integers,
     // is zero or an error, the user agent is expected to have presentational hints setting the element's
     // 'border-top-width', 'border-right-width', 'border-bottom-width', and 'border-left-width' properties to zero.
-    if let Some(frameborder) = attribute(element, "frameborder")
+    if let Some(frameborder) = attribute(element, ak::fly_string_raw!("frameborder"))
         && parse_integer(&code_units(frameborder.units())).is_none_or(|frameborder| frameborder == 0)
     {
         let zero = px_value(0.0);
@@ -1298,7 +1414,9 @@ fn iframe_presentational_hints(element: Element<'_>, hints: &mut PresentationalH
 }
 
 pub(crate) const CANVAS: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["width", "height"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(name, ak::fly_string_raw!("width") | ak::fly_string_raw!("height"))
+    }),
     presentational_hints: Some(canvas_presentational_hints),
     ..ElementSteps::NONE
 };
@@ -1311,7 +1429,10 @@ fn canvas_presentational_hints(element: Element<'_>, hints: &mut PresentationalH
     // non-negative integers doesn't generate an error for either
     let dimension =
         |name| attribute(element, name).and_then(|value| parse_non_negative_integer(&code_units(value.units())));
-    let (Some(width), Some(height)) = (dimension("width"), dimension("height")) else {
+    let (Some(width), Some(height)) = (
+        dimension(ak::fly_string_raw!("width")),
+        dimension(ak::fly_string_raw!("height")),
+    ) else {
         return;
     };
     // then the user agent is expected to use the parsed integers as a presentational hint for the 'aspect-ratio'
@@ -1344,7 +1465,9 @@ fn aspect_ratio_value(width: f64, height: f64) -> StyleValueArc {
 const LIST_BOX_ROW_HEIGHT_IN_EM: f64 = 1.2;
 
 pub(crate) const SELECT: ElementSteps = ElementSteps {
-    is_presentational_hint: Some(|_, name| is_one_of(name, &["size", "multiple"])),
+    is_presentational_hint: Some(|_, name| {
+        matches!(name, ak::fly_string_raw!("size") | ak::fly_string_raw!("multiple"))
+    }),
     presentational_hints: Some(select_presentational_hints),
     ..ElementSteps::NONE
 };
@@ -1355,8 +1478,8 @@ fn select_presentational_hints(element: Element<'_>, hints: &mut PresentationalH
     // the value of the element's size attribute, if it has one and parsing it is successful. If applying those rules to
     // the attribute's value is not successful, or if the size attribute is absent, then the element's display size is
     // 4 if the element's multiple content attribute is present, and 1 otherwise.
-    let multiple = has_attribute(element, "multiple");
-    let display_size = attribute(element, "size")
+    let multiple = has_attribute(element, ak::fly_string_raw!("multiple"));
+    let display_size = attribute(element, ak::fly_string_raw!("size"))
         .and_then(|size| parse_non_negative_integer(&code_units(size.units())))
         .unwrap_or(if multiple { 4 } else { 1 });
 

@@ -8,18 +8,18 @@
 
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 use libweb_rust::typed_om::{CalcNode, NumericType, SumValue};
 
 use super::css_math_value::*;
 use super::css_numeric_array::CSSNumericArray;
 use super::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSMathMax {
     math_value: CSSMathValue,
     values: Ref<CSSNumericArray>,
@@ -27,11 +27,7 @@ pub(crate) struct CSSMathMax {
 
 impl Wrappable for CSSMathMax {}
 
-impl Inherits<CSSMathValue> for CSSMathMax {
-    fn parent(&self) -> &CSSMathValue {
-        &self.math_value
-    }
-}
+inherits!(CSSMathMax, CSSMathValue, math_value);
 
 impl CSSMathMax {
     pub(crate) fn create(vm: &Vm, numeric_type: NumericType, values: Ref<CSSNumericArray>) -> Ref<Self> {
@@ -67,18 +63,12 @@ impl CSSMathMax {
 
         // 2. If args is empty, throw a SyntaxError.
         if values.is_empty() {
-            return Err(Exception::syntax_error(Utf16String::from_utf8(
-                "Cannot create an empty CSSMathMax",
-            )));
+            return Err(Exception::dom("SyntaxError", "Cannot create an empty CSSMathMax"));
         }
 
         // 3. Let type be the result of adding the types of all the items of args. If type is failure, throw a TypeError.
         // 4. Return a new CSSMathMax whose values internal slot is set to args.
         Self::add_all_types_into_math_max(vm, &values)
-    }
-
-    pub(crate) fn math_value(&self) -> &CSSMathValue {
-        &self.math_value
     }
 
     pub(crate) fn numeric_array(&self) -> Ref<CSSNumericArray> {
@@ -103,12 +93,6 @@ impl CSSMathMax {
     }
 
     pub(crate) fn create_calculation_node(&self) -> WebIdlResult<Arc<CalcNode>> {
-        let child_nodes = self
-            .values
-            .values()
-            .iter()
-            .map(AnyCSSNumericValue::create_calculation_node)
-            .collect::<WebIdlResult<Vec<_>>>()?;
-        Ok(Arc::new(CalcNode::Max(child_nodes)))
+        Ok(Arc::new(CalcNode::Max(self.values.create_calculation_nodes()?)))
     }
 }

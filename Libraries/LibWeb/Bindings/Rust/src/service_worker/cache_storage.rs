@@ -9,6 +9,7 @@
 //! CacheStorage, https://w3c.github.io/ServiceWorker/#cachestorage-interface
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
@@ -16,23 +17,24 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use super::cache::{CacheQueryOptions, construct_request};
 use crate::bindings::WebIdlResult;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
+use crate::fetch::infrastructure::http::requests::materialize;
 use crate::fetch::request::RequestInfo;
 use crate::service_worker::service_worker_container::{ServiceWorkerRequestKind, add_pending_request};
 
 unsafe extern "C" {
     fn web_service_worker_cache_storage_name_operation(
         settings_object: *mut c_void,
-        request_id: u64,
+        callback: NonNull<c_void>,
         operation: u8,
         cache_name: *const u16,
         cache_name_length: usize,
     );
     fn web_service_worker_cache_storage_match(
         settings_object: *mut c_void,
-        request_id: u64,
+        callback: NonNull<c_void>,
         request: *mut c_void,
         ignore_search: bool,
         ignore_method: bool,
@@ -71,6 +73,10 @@ pub(crate) struct CacheStorage {}
 impl Wrappable for CacheStorage {}
 
 impl CacheStorage {
+    pub(crate) fn create(vm: &Vm) -> Ref<Self> {
+        allocate(vm, |_| CacheStorage {})
+    }
+
     // https://w3c.github.io/ServiceWorker/#cache-storage-match
     pub(crate) fn r#match(
         _: &Ref<Self>,
@@ -93,7 +99,7 @@ impl CacheStorage {
             //    2. If r's method is not `GET` and options.ignoreMethod is false, return a promise resolved with an
             //       empty array.
             // NB: The Hub finds no response for such a request.
-            RequestInfo::Request(request) => request.request().clone(),
+            RequestInfo::Request(request) => materialize(request.request()),
             // 2. Else if request is a string, then:
             //    1. Set r to the associated request of the result of invoking the initial value of Request as
             //       constructor with request as its argument. If this throws an exception, return a promise rejected
@@ -126,7 +132,7 @@ impl CacheStorage {
         //             Cache interface with request and options as the arguments (providing cache as thisArgument to
         //             the [[Call]] internal method of match(request, options).)
         //    3. Return promise.
-        let request_id = add_pending_request(vm, promise, ServiceWorkerRequestKind::CacheStorageMatch);
+        let callback = add_pending_request(vm, promise, ServiceWorkerRequestKind::CacheStorageMatch);
         let cache_name = options.cache_name.as_ref().map(Utf16String::to_utf16);
         let (cache_name_pointer, cache_name_length) =
             cache_name.as_ref().map_or((core::ptr::null(), 0), |cache_name| {
@@ -136,7 +142,7 @@ impl CacheStorage {
         unsafe {
             web_service_worker_cache_storage_match(
                 settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
-                request_id,
+                callback.as_non_null().cast(),
                 inner_request.as_ptr(),
                 options.parent.ignore_search,
                 options.parent.ignore_method,
@@ -258,7 +264,7 @@ fn perform_name_operation(
     operation: NameOperation,
     cache_name: Option<&Utf16String>,
 ) {
-    let request_id = add_pending_request(vm, promise, kind);
+    let callback = add_pending_request(vm, promise, kind);
     let cache_name = cache_name.map(Utf16String::to_utf16);
     let (cache_name_pointer, cache_name_length) = cache_name.as_ref().map_or((core::ptr::null(), 0), |cache_name| {
         (cache_name.as_ptr(), cache_name.len())
@@ -267,16 +273,10 @@ fn perform_name_operation(
     unsafe {
         web_service_worker_cache_storage_name_operation(
             settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
-            request_id,
+            callback.as_non_null().cast(),
             operation as u8,
             cache_name_pointer,
             cache_name_length,
         );
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_service_worker_cache_storage_create() -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    cell_into_abi(allocate(vm, |_| CacheStorage {}))
 }

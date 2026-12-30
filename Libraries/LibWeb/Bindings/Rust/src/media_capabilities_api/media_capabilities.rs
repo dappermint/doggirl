@@ -11,12 +11,11 @@
 //! What the user agent can decode is a question for the media process, which the media client asks.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
 use std::rc::Rc;
 
 use ak::Utf16String;
 use ak::character_types::is_ascii_space;
-use libjs_rust::api::{GcRefCell, GcWeak, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::{GcRefCell, GcWeak, RecordedCell, ThrowCompletionOr, Trace, Value, Vm};
 use libmedia_rust::codec_id::track_type_from_codec_id;
 use libmedia_rust::codec_parameters::parse_codec_parameters_string;
 use libmedia_rust::container_id::container_mime_type_from_mime_type;
@@ -28,9 +27,7 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::ToJs;
-use crate::bindings::interface::{
-    Ref, Wrappable, allocate, cell_into_abi, with_temporary_execution_context_and_callbacks,
-};
+use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
@@ -381,7 +378,7 @@ struct ResolveDecodingInfo {
 // https://w3c.github.io/media-capabilities/#media-capabilities-interface
 #[derive(Trace)]
 pub(crate) struct MediaCapabilities {
-    this: Cell<Option<Ref<MediaCapabilities>>>,
+    this: RecordedCell<Option<Ref<MediaCapabilities>>>,
     pending_decoding_info_promises: GcRefCell<Vec<PendingDecodingInfo>>,
     #[gc(untraced)]
     next_request: Cell<u64>,
@@ -601,9 +598,7 @@ impl MediaCapabilities {
         if !is_valid_media_decoding_configuration(&configuration) {
             promise.reject_with_exception(
                 vm,
-                Exception::TypeError(Utf16String::from_ascii(
-                    b"The given configuration is not a valid MediaDecodingConfiguration",
-                )),
+                Exception::type_error("The given configuration is not a valid MediaDecodingConfiguration"),
             );
             return Ok(());
         }
@@ -687,16 +682,9 @@ impl MediaCapabilities {
     }
 }
 
-/// A new MediaCapabilities.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_media_capabilities_create() -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    cell_into_abi(create(vm))
-}
-
 pub(crate) fn create(vm: &Vm) -> Ref<MediaCapabilities> {
     let media_capabilities = allocate(vm, |_| MediaCapabilities {
-        this: Cell::new(None),
+        this: RecordedCell::new(None),
         pending_decoding_info_promises: GcRefCell::new(Vec::new()),
         next_request: Cell::new(0),
     });

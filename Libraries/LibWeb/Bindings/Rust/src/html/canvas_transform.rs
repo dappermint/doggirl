@@ -15,7 +15,9 @@ use libjs_rust::api::Vm;
 use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::canvas_2d::context::{CanvasKind, RenderingContext2D, multiply_transforms, rotated, scaled, translated};
+use crate::canvas_2d::context::{
+    CanvasKind, RenderingContext2D, multiply_transforms, rotation_and_inverse, scaled, translated,
+};
 use crate::canvas_2d::float;
 use crate::geometry::dictionaries::{DOMMatrix2DInit, validate_and_fixup_2d};
 use crate::geometry::dom_matrix::DOMMatrix;
@@ -36,6 +38,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
             let mut state = self.drawing_state_mut(cx.vm());
             state.transform = scaled(state.transform, x, y);
         }
+        self.flush_transform();
         // NB: A zero factor leaves the matrix without an inverse, and then there is no 1 / x or 1 / y.
         self.keep_path_in_place_after_multiplication(|| {
             Some(scaled(
@@ -57,6 +60,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
             let mut state = self.drawing_state_mut(cx.vm());
             state.transform = translated(state.transform, x, y);
         }
+        self.flush_transform();
         self.keep_path_in_place_after_multiplication(|| Some(translated(AffineTransform::identity(), -x, -y)));
         Ok(())
     }
@@ -67,11 +71,13 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         if !radians.is_finite() {
             return Ok(());
         }
+        let (rotation, inverse) = rotation_and_inverse(radians);
         {
             let mut state = self.drawing_state_mut(cx.vm());
-            state.transform = rotated(state.transform, radians);
+            state.transform = multiply_transforms(state.transform, rotation);
         }
-        self.keep_path_in_place_after_multiplication(|| Some(rotated(AffineTransform::identity(), -radians)));
+        self.flush_transform();
+        self.keep_path_in_place_after_multiplication(|| Some(inverse));
         Ok(())
     }
 
@@ -110,6 +116,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         }
 
         self.keep_path_in_place_after_multiplication(|| transform.inverse());
+        self.flush_transform();
     }
 
     /// Moves the current default path into the coordinates of the current transformation matrix, after a
@@ -128,9 +135,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         if transform.inverse().is_none() {
             return;
         }
-        if !self.path().is_empty()
-            && let Some(inverse) = inverse_of_multiplication()
-        {
+        if let Some(inverse) = inverse_of_multiplication() {
             self.transform_path(inverse);
         }
         self.set_path_transform(transform);
@@ -207,6 +212,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     fn set_current_transform(&self, vm: &Vm, transform: AffineTransform) {
         self.drawing_state_mut(vm).transform = transform;
         self.keep_path_in_place();
+        self.flush_transform();
     }
 
     /// Moves the current default path into the coordinates of the current transformation matrix, after a change of
@@ -221,7 +227,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         };
         let path_transform = self.path_transform();
         self.set_path_transform(transform);
-        if transform.values == path_transform.values || self.path().is_empty() {
+        if transform.values == path_transform.values {
             return;
         }
         self.transform_path(multiply_transforms(inverse, path_transform));

@@ -8,19 +8,24 @@
 //! are disabled.
 //! https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
 
+use crate::css::element_states::is_being_activated;
+use crate::css::state_invalidation::invalidate_after_validity_change;
+use crate::css::state_invalidation::record_disabled_state;
+use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::dom::entry_node::EntryNode;
+use crate::dom::layout_invalidation::set_needs_repaint_and_hit_test;
 use ak::Utf16StringUnits;
 
+use crate::dom::element::Element;
 use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
 use crate::dom::element_core::BUTTON_TYPE_STATE_SUBMIT;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
+use crate::dom::element_core::{INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_RADIO_BUTTON};
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_RESETTABLE;
 use crate::dom::element_kind_facts::ladybird_html_element_categories;
 use crate::dom::element_steps;
-use crate::dom::hooks;
-use crate::dom::node::NodeCell;
-use crate::dom::node_class::NODE_CLASS_HAS_RESET_ALGORITHM;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_node_list;
@@ -34,16 +39,24 @@ use crate::html::form_owner::is_form_associated_custom_element;
 use crate::html::form_owner::is_form_associated_element;
 use crate::html::form_owner::set_face_disabled_state;
 use crate::html::input_state;
+use crate::html::input_state::type_state;
+use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::option;
 use crate::html::option::nearest_ancestor_select;
+use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::radio_button_group;
 use crate::painting::host::FfiFormControlPaintFacts;
 use crate::painting::paint_changes::set_form_control_paint_facts;
-use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
+/// The value of the attribute `name` of `element`, limited to only non-negative numbers, or -1.
+pub(crate) fn non_negative_attribute(element: Element<'_>, name: usize) -> i64 {
+    attribute(element, name)
+        .and_then(|value| parse_non_negative_integer_units(value.units()))
+        .filter(|&value| value <= 2147483647)
+        .map_or(-1, i64::from)
+}
 
 /// Whether the interface itself makes an HTML element resettable.
 #[inline]
@@ -58,16 +71,12 @@ pub(crate) fn is_resettable(element: NodeRef) -> bool {
     is_resettable_html_element_class(element.class_id()) || is_form_associated_custom_element(element)
 }
 
-/// Invokes the reset algorithm of `element`, a resettable element, which its class defines, in Rust or in C++.
+/// Invokes the reset algorithm of `element`, a resettable element, which its class defines.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
 pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let class = element.class_id();
     if let Some(reset_algorithm) = element_steps::reset_algorithm(class) {
         reset_algorithm(main_thread, element);
-        return;
-    }
-    if class.steps() & NODE_CLASS_HAS_RESET_ALGORITHM != 0 {
-        hooks::run_reset_algorithm(main_thread, element);
         return;
     }
     if is_form_associated_custom_element(element) {
@@ -107,17 +116,19 @@ pub(crate) fn reset_resettable_elements(main_thread: &mut MainThread<'_>, form: 
 /// The raw word of a reference to the optional value of `element`, a form-associated element whose class has its value
 /// in Rust, which passes to the caller, or 0 where the optional value is null or the class has none in Rust, for C++.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_optional_value(element: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_optional_value(element: EntryNode<'_>) -> usize {
+    let (mut main_thread, element) = element.enter();
     element_steps::form_value(element.class_id())
         .and_then(|form_value| form_value(&mut main_thread, element))
         .map_or(0, ak::Utf16String::into_raw)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-mutable
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_is_mutable(element: EntryNode<'_>) -> bool {
+    let (main_thread, element) = element.enter();
+    element_steps::is_mutable(element.class_id()).is_none_or(|is_mutable| is_mutable(&main_thread, element))
 }
 
 /// Invokes the reset algorithm of `element`, a resettable element that the fragment parser just made and has not
@@ -132,24 +143,15 @@ pub(crate) fn run_reset_algorithm_of_new_element(main_thread: &mut MainThread<'_
     reset_algorithm(main_thread, element);
 }
 
-/// Invokes the clear algorithm of `element`, a resettable element whose C++ class has none, which its class has in
-/// Rust, or else its reset algorithm, for C++.
 /// https://w3c.github.io/webdriver/#dfn-clear-algorithm
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_clear_algorithm(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub(crate) fn run_clear_algorithm(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if let Some(clear_algorithm) = element_steps::clear_algorithm(element.class_id()) {
-        clear_algorithm(&mut main_thread, element);
+        clear_algorithm(main_thread, element);
         return;
     }
     // When the clear algorithm is invoked for an element that does not define its own clear algorithm, its reset
     // algorithm must be invoked instead.
-    reset_algorithm(&mut main_thread, element);
+    reset_algorithm(main_thread, element);
 }
 
 /// The attribute change steps of `element`, a form-associated element, for a change to its attribute without a namespace
@@ -164,7 +166,7 @@ pub(crate) fn attribute_change_steps(
         Utf16StringUnits::Ascii(b"form") => form_attribute_changed(main_thread, element, had_value),
         Utf16StringUnits::Ascii(b"disabled") => {
             update_face_disabled_state(main_thread, element);
-            hooks::disabled_state_may_have_changed(main_thread, element);
+            disabled_state_may_have_changed(main_thread, element);
         }
         _ => {}
     }
@@ -191,7 +193,8 @@ pub(crate) fn is_submit_button(main_thread: &MainThread<'_>, element: NodeRef) -
                 // FIXME: Check that the parent node is not a select element.
                 BUTTON_TYPE_STATE_AUTO => {
                     let button = as_element(main_thread, element);
-                    !has_attribute(button, "command") && !has_attribute(button, "commandfor")
+                    !has_attribute(button, ak::fly_string_raw!("command"))
+                        && !has_attribute(button, ak::fly_string_raw!("commandfor"))
                 }
                 // - the type attribute is in the Submit Button state.
                 BUTTON_TYPE_STATE_SUBMIT => true,
@@ -208,7 +211,7 @@ fn has_disabled_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> boo
     element
         .read(main_thread)
         .as_element()
-        .is_some_and(|element| has_attribute(element, "disabled"))
+        .is_some_and(|element| has_attribute(element, ak::fly_string_raw!("disabled")))
 }
 
 /// Whether `element` is a descendant of a fieldset element whose disabled attribute is specified, and is not a
@@ -220,10 +223,9 @@ fn is_in_disabled_field_set(main_thread: &MainThread<'_>, element: NodeRef) -> b
     let mut child = element;
     while let Some(ancestor) = child.parent() {
         if ancestor.class_id() == NodeClassId::HTMLFieldSetElement && has_disabled_attribute(main_thread, ancestor) {
-            let first_legend_element_child = ancestor
-                .children()
-                .find(|node| node.class_id() == NodeClassId::HTMLLegendElement);
-            if child == element || first_legend_element_child != Some(child) {
+            let is_legend = |node: &NodeRef| node.class_id() == NodeClassId::HTMLLegendElement;
+            // OPTIMIZATION: Only look for the first legend element child where the element is in a legend at all.
+            if child == element || !is_legend(&child) || ancestor.children().find(is_legend) != Some(child) {
                 return true;
             }
         }
@@ -307,14 +309,9 @@ pub(crate) fn is_actually_disabled(main_thread: &MainThread<'_>, element: NodeRe
 }
 
 /// Whether `element` is actually disabled, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_is_actually_disabled(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_is_actually_disabled(element: EntryNode<'_>) -> bool {
+    let (main_thread, element) = element.enter();
     is_actually_disabled(&main_thread, element)
 }
 
@@ -347,53 +344,62 @@ fn update_disabled_state_of_form_associated_custom_element(main_thread: &mut Mai
 /// Has the form-associated elements among the descendants of `field_set`, a fieldset element, refresh their disabled
 /// state, which its disabled attribute and its first legend element child decide.
 pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
-    // NB: Neither step below changes the tree.
+    // NB: None of the steps below changes the tree.
     let mut current = field_set.next_in_subtree(field_set);
     while let Some(node) = current {
         current = node.next_in_subtree(field_set);
         if node.class_id().is_a(NodeClassId::HTMLElement) && is_form_associated_element(node) {
             update_face_disabled_state(main_thread, node);
-            hooks::disabled_state_may_have_changed(main_thread, node);
+            record_disabled_state(main_thread, node);
+            disabled_state_may_have_changed(main_thread, node);
         }
     }
 }
 
-/// Whether `element`, a form-associated element, is disabled, for C++.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_is_disabled_form_control(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
-    is_disabled_form_control(&main_thread, element)
-}
-
-/// The checkbox or radio button `input`, with `input_style_node`, paints as it is enabled, checked and indeterminate
-/// now, and as being activated where `being_activated` says so.
-///
-/// # Safety
-///
-/// `host` must be the live host of the document of `input`, a live input element, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_push_form_control_paint_facts(
-    host: &DocumentHost,
-    input_style_node: u32,
-    input: &NodeCell,
-    being_activated: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+/// Has the checkbox or radio button `input` paint as it is now: whether it is enabled, checked, indeterminate and being
+/// activated. The render state finds the box bound to it as it applies this.
+fn queue_form_control_paint_facts(main_thread: &MainThread<'_>, input: NodeRef) {
+    // NB: A node the style mirror has not named, or one of a document with no boxes, has no box.
+    let Some(style_node) = input.style_node_id() else {
+        return;
+    };
+    let Some(host) = layout_node_arena_host(input.document(), false) else {
+        return;
+    };
     let facts = FfiFormControlPaintFacts {
-        enabled: !is_disabled_form_control(&main_thread, input),
+        enabled: !is_disabled_form_control(main_thread, input),
         checked: radio_button_group::is_checked(input),
         indeterminate: radio_button_group::is_indeterminate(input),
-        being_activated,
+        being_activated: is_being_activated(input),
     };
-    set_form_control_paint_facts(host, input_style_node, facts);
+    set_form_control_paint_facts(host, style_node.raw(), facts);
+}
+
+/// See [`queue_form_control_paint_facts`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_queue_form_control_paint_facts(input: EntryNode<'_>) {
+    let (main_thread, input) = input.enter();
+    queue_form_control_paint_facts(&main_thread, input);
+}
+
+/// Has the box of `element` paint as the element is now, where it is a checkbox or a radio button with a box.
+pub(crate) fn push_form_control_paint_facts(main_thread: &MainThread<'_>, element: NodeRef) {
+    if element.class_id().is_a(NodeClassId::HTMLInputElement)
+        && matches!(
+            type_state(element),
+            INPUT_TYPE_STATE_CHECKBOX | INPUT_TYPE_STATE_RADIO_BUTTON
+        )
+        && element.cpp_flags().has_layout_box()
+    {
+        queue_form_control_paint_facts(main_thread, element);
+    }
+}
+
+/// Has the painted output and the validity states of `element`, a form-associated element, follow its disabled state,
+/// which may have changed.
+fn disabled_state_may_have_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    push_form_control_paint_facts(main_thread, element);
+    set_needs_repaint_and_hit_test(main_thread, element);
+    // NB: A disabled control is barred from constraint validation.
+    invalidate_after_validity_change(main_thread, element);
 }

@@ -1,0 +1,118 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! What the Rust bindings do for this crate. The bindings depend on this crate, so this crate calls them through a
+//! table of functions that they register.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use std::sync::OnceLock;
+
+use ak::Utf16String;
+use liburl_rust::Url;
+
+use crate::dom::dispatch::EventHooks;
+use crate::dom::document_highlights::HighlightRegistryOps;
+use crate::dom::hooks::InlineType;
+use crate::dom::mutation_observers::MutationObserverHooks;
+use crate::dom::node::NodeCell;
+use crate::dom::node_object_hooks::NodeObjectHooks;
+use crate::dom::promise::PromiseHooks;
+use crate::dom::scroll_hooks::ScrollHooks;
+use crate::html::close_watcher::CloseWatcherScriptOps;
+use crate::html::custom_element_registry::CustomElementHooks;
+use crate::html::file_input::FileListOps;
+use crate::html::form_submission::EntryListOps;
+use crate::html::image_hooks::ImageHooks;
+use crate::html::key_input_hooks::{ClipboardHooks, PointersHooks};
+use crate::html::link::LinkedResourceSteps;
+use crate::html::media_data::MediaElementOps;
+use crate::html::navigation_hooks::NavigationHooks;
+use crate::html::window_hooks::WindowHooks;
+use crate::page::PageHooks;
+use crate::stage::MainThread;
+
+/// What the bindings do to keep content from running script that its policies do not allow.
+pub struct SecurityHooks {
+    /// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
+    /// when executed upon the element, the type, and the source. Runs no script, and leaves the tree as it is.
+    /// https://w3c.github.io/webappsec-csp/#should-block-inline
+    pub inline_behavior_is_blocked: fn(element: &NodeCell, InlineType, source: &Utf16String) -> bool,
+    /// The Trusted Type compliant string for the text, which is to run as the script of the element, or none where the
+    /// steps threw. The sink is "HTMLScriptElement text" where `sink_is_html` says so, and otherwise "SVGScriptElement
+    /// text". Can run script.
+    /// https://w3c.github.io/trusted-types/dist/spec/#prepare-script-text
+    pub trusted_type_compliant_script_text:
+        fn(element: &NodeCell, script_text: &Utf16String, sink_is_html: bool) -> Option<Utf16String>,
+}
+
+/// What the bindings do for the security of content. One of the hooks can run script, so nothing borrowed from the tree
+/// may be held across a call.
+pub(crate) fn security_hooks(_main_thread: &mut MainThread<'_>) -> &'static SecurityHooks {
+    &bindings_hooks().security
+}
+
+/// What the bindings do for the script elements.
+pub struct ScriptHooks {
+    /// Whether the running script is of a wrapper world other than the main one. Runs no script.
+    pub running_script_is_of_other_world: fn() -> bool,
+    /// Creates an import map parse result, a cell, given the text and the base URL in the relevant realm of the element.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#create-an-import-map-parse-result
+    pub create_an_import_map_parse_result:
+        fn(element: &NodeCell, input: &Utf16String, base_url: &Url) -> NonNull<c_void>,
+    /// Registers an import map given the relevant global object of the element. Can run script.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#register-an-import-map
+    ///
+    /// # Safety
+    ///
+    /// `result` must be a live cell that create_an_import_map_parse_result() answered.
+    pub register_an_import_map: unsafe fn(element: &NodeCell, result: NonNull<c_void>),
+}
+
+/// What the bindings do for the script elements. One of the hooks can run script, so nothing borrowed from the tree may
+/// be held across a call.
+pub(crate) fn script_hooks(_main_thread: &mut MainThread<'_>) -> &'static ScriptHooks {
+    &bindings_hooks().scripts
+}
+
+pub struct BindingsHooks {
+    pub clipboard: ClipboardHooks,
+    pub close_watchers: CloseWatcherScriptOps,
+    pub custom_elements: CustomElementHooks,
+    pub events: EventHooks,
+    pub file_lists: FileListOps,
+    pub form_submission: EntryListOps,
+    pub highlight_registries: HighlightRegistryOps,
+    pub images: ImageHooks,
+    pub media_elements: MediaElementOps,
+    pub mutation_observers: MutationObserverHooks,
+    pub navigation: NavigationHooks,
+    pub node_objects: NodeObjectHooks,
+    pub page: PageHooks,
+    pub pointers: PointersHooks,
+    pub promises: PromiseHooks,
+    /// Runs the steps for the link element. Can start fetches, and run script.
+    pub run_linked_resource_steps: fn(link: &NodeCell, LinkedResourceSteps),
+    pub scripts: ScriptHooks,
+    pub scrolling: ScrollHooks,
+    pub security: SecurityHooks,
+    pub windows: WindowHooks,
+}
+
+static HOOKS: OnceLock<BindingsHooks> = OnceLock::new();
+
+#[inline]
+pub(crate) fn bindings_hooks() -> &'static BindingsHooks {
+    HOOKS
+        .get()
+        .expect("the bindings register their hooks before any node exists")
+}
+
+/// Registers what the bindings do, which each agent does as it starts. All of them register the same hooks, of which
+/// the first stay.
+pub fn register_bindings_hooks(hooks: BindingsHooks) {
+    HOOKS.get_or_init(|| hooks);
+}

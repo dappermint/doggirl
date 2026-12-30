@@ -6,14 +6,16 @@
 
 //! The types outside the layout module that it names. build.rs has stand-ins for each of them.
 
-use core::cell::{Cell, UnsafeCell};
+use core::cell::Cell;
 use core::ffi::c_void;
 
 use libgc_api::layout::{CELL_IDENTITY_HASH_STATE_OFFSET, IDENTITY_HASH_HASHED, IDENTITY_HASH_MOVED};
 
 pub use crate::gc::class::Class;
 pub use crate::gc::foreign::ForeignCellSlot;
+pub use crate::gc::owned::OwnedSlot;
 pub use crate::runtime::descriptor_array::DescriptorArray;
+pub use crate::runtime::primitive_string::StringStorage;
 pub use crate::runtime::private_environment::PrivateEnvironmentStorage;
 pub use crate::runtime::realm::RealmStorage;
 pub use crate::runtime::shape::ShapeStorage;
@@ -51,10 +53,6 @@ impl FlyStringSlot {
         self.0.set(string);
     }
 }
-
-/// The resolved contents of a string, written at most once.
-#[repr(transparent)]
-pub struct Utf16StringSlot(pub UnsafeCell<Option<ak::Utf16String>>);
 
 /// What a raw native function returns: the ABI of LibJS's ThrowCompletionOr<Value>, whose variant is 0 for a value and
 /// 1 for a thrown exception.

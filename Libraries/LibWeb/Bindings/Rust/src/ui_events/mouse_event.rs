@@ -7,52 +7,38 @@
  */
 
 //! MouseEvent, https://w3c.github.io/uievents/#interface-mouseevent
-//!
-//! A MouseEvent owns the UIEvent of the C++ code that it is, a Bindings::RustUIEvent of the mouse event kind, so that
-//! C++ tells a mouse event apart as cheaply as before. The objects of PointerEvent, WheelEvent and DragEvent hold a
-//! MouseEvent as their parent. C++ creates the mouse events of the platform with the free functions of
-//! UIEvents/MouseEvent.h, which call into this module and read the attributes of the events through it.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::mem::offset_of;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libcompositing_rust::css_pixels::{CssPixelPoint, CssPixels};
+use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventRef, MouseEventFacts};
+use libweb_rust::dom::cssom_view::{PositionInEventTarget, mouse_event_position_in_target, with_mouse_event_geometry};
 use libweb_rust::dom::direct_getters::{Field, FieldKind, flag16};
+use libweb_rust::dom::event::EventKind;
+use libweb_rust::dom::node::NodeCell;
 
 use super::event_modifier::EventModifierInit;
+use super::platform_event::create_synthetic_pointer_event;
 use super::pointer_event::PointerEvent;
-use super::wheel_event::WheelEvent;
+use super::ui_event::UIEvent;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::dom_node::wrap_wrappable;
-use crate::bindings::event_target::{CppEvent, UIEventKind};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate};
+use crate::bindings::dom_node::{DomNode, wrap_wrappable};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::realm_data::wrapper_world_if_set_up;
-use crate::bindings::world::BrandedCallContext;
-use crate::html::drag_event::DragEvent;
-
-unsafe extern "C" {
-    /// The legacy endpoint of a mouse event, fromElement or toElement, as a Node, if it is one.
-    fn web_ui_events_mouse_event_legacy_endpoint(event: *mut c_void, to_element: bool) -> *mut c_void;
-    fn web_ui_events_is_mouse_event(event: *mut c_void) -> bool;
-}
-
-/// https://w3c.github.io/uievents/#mouseevent
-pub(crate) fn is_mouse_event(event: &CppEvent) -> bool {
-    // SAFETY: The event is live.
-    unsafe { web_ui_events_is_mouse_event(event.as_ptr()) }
-}
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::dom::event::inherits_event;
+use crate::dom::event::{AnyEvent, EventInterface};
 
 /// The modifier keys of a MouseEvent, https://w3c.github.io/uievents/#dictdef-eventmodifierinit, as flags of
-/// MouseEventData::modifiers, which UIEvents/MouseEvent.h defines as well.
-pub(crate) const MODIFIER_CTRL: u16 = 1 << 0;
-pub(crate) const MODIFIER_SHIFT: u16 = 1 << 1;
-pub(crate) const MODIFIER_ALT: u16 = 1 << 2;
-pub(crate) const MODIFIER_META: u16 = 1 << 3;
+/// MouseEventData::modifiers.
+pub(super) const MODIFIER_CTRL: u16 = 1 << 0;
+pub(super) const MODIFIER_SHIFT: u16 = 1 << 1;
+pub(super) const MODIFIER_ALT: u16 = 1 << 2;
+pub(super) const MODIFIER_META: u16 = 1 << 3;
 const MODIFIER_ALT_GRAPH: u16 = 1 << 4;
 const MODIFIER_CAPS_LOCK: u16 = 1 << 5;
 const MODIFIER_FN: u16 = 1 << 6;
@@ -64,54 +50,48 @@ const MODIFIER_SUPER: u16 = 1 << 11;
 const MODIFIER_SYMBOL: u16 = 1 << 12;
 const MODIFIER_SYMBOL_LOCK: u16 = 1 << 13;
 
-/// The state of a MouseEvent, which C++ passes as UIEvents::MouseEventData when it creates one, and receives with the
-/// values of the attributes when it reads one.
-#[repr(C)]
+/// The state of a MouseEvent.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MouseEventData {
-    screen_x: f64,
-    screen_y: f64,
-    page_x: f64,
-    page_y: f64,
-    client_x: f64,
-    client_y: f64,
-    offset_x: f64,
-    offset_y: f64,
-    movement_x: f64,
-    movement_y: f64,
-    button: i16,
-    buttons: u16,
-    modifiers: u16,
+    pub(super) screen_x: f64,
+    pub(super) screen_y: f64,
+    pub(super) page_x: f64,
+    pub(super) page_y: f64,
+    pub(super) client_x: f64,
+    pub(super) client_y: f64,
+    pub(super) offset_x: f64,
+    pub(super) offset_y: f64,
+    pub(super) movement_x: f64,
+    pub(super) movement_y: f64,
+    pub(super) layer_x: i32,
+    pub(super) layer_y: i32,
+    pub(super) button: i16,
+    pub(super) buttons: u16,
+    pub(super) modifiers: u16,
     /// Whether script of a world other than the main one created the event.
-    created_in_isolated_world: bool,
+    pub(super) created_in_isolated_world: bool,
+    /// Whether the event occurred at a position, unlike one that a click() call makes.
+    pub(super) has_position: bool,
 }
 
 impl MouseEventData {
-    /// The state of a MouseEvent that the user agent creates for user interaction, with the movement left at zero.
-    #[allow(clippy::too_many_arguments, reason = "the members of the state")]
-    pub(crate) fn of_user_interaction(
-        screen: (f64, f64),
-        page: (f64, f64),
-        client: (f64, f64),
-        offset: (f64, f64),
-        button: i16,
-        buttons: u16,
-        modifiers: u16,
-    ) -> Self {
-        Self {
-            screen_x: screen.0,
-            screen_y: screen.1,
-            page_x: page.0,
-            page_y: page.1,
-            client_x: client.0,
-            client_y: client.1,
-            offset_x: offset.0,
-            offset_y: offset.1,
-            button,
-            buttons,
-            modifiers,
-            ..Self::default()
-        }
+    /// Puts the event, which has no target, at a position in the viewport.
+    fn set_position(&mut self, client_x: f64, client_y: f64) {
+        self.client_x = client_x;
+        self.client_y = client_y;
+        // https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagex
+        // For a newly constructed event, pageX/pageY default to clientX/clientY (scrollX/scrollY are 0).
+        self.page_x = client_x;
+        self.page_y = client_y;
+        // https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+        // For a newly constructed event with no target, offsetX/offsetY default to clientX/clientY.
+        self.offset_x = client_x;
+        self.offset_y = client_y;
+        // https://w3c.github.io/pointerevents/#dom-mouseevent-layerx
+        // NB: An event with no target is in no layer but the page, so layerX/layerY are pageX/pageY.
+        self.layer_x = client_x.floor() as i32;
+        self.layer_y = client_y.floor() as i32;
+        self.has_position = true;
     }
 }
 
@@ -149,19 +129,9 @@ impl MouseEventInit {
             (modifiers.modifier_symbol, MODIFIER_SYMBOL),
             (modifiers.modifier_symbol_lock, MODIFIER_SYMBOL_LOCK),
         ];
-        // https://drafts.csswg.org/cssom-view/#dom-mouseevent-pagex
-        // For a newly constructed event, pageX/pageY default to clientX/clientY (scrollX/scrollY are 0).
-        // https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
-        // For a newly constructed event with no target, offsetX/offsetY default to clientX/clientY.
-        MouseEventData {
+        let mut data = MouseEventData {
             screen_x: self.screen_x,
             screen_y: self.screen_y,
-            page_x: self.client_x,
-            page_y: self.client_y,
-            client_x: self.client_x,
-            client_y: self.client_y,
-            offset_x: self.client_x,
-            offset_y: self.client_y,
             movement_x: self.movement_x,
             movement_y: self.movement_y,
             button: self.button,
@@ -170,50 +140,33 @@ impl MouseEventInit {
                 .iter()
                 .filter(|(set, _)| *set)
                 .fold(0, |flags, (_, flag)| flags | flag),
-            created_in_isolated_world: false,
-        }
+            ..MouseEventData::default()
+        };
+        data.set_position(self.client_x, self.client_y);
+        data
     }
 
-    /// The UIEvent of a new object that the dictionary describes, of an interface that inherits from MouseEvent.
-    pub(crate) fn create_event(&self, realm: Gc<Realm>, r#type: &Utf16String, kind: UIEventKind) -> CppEvent {
-        let ui = &self.parent.parent;
-        let event = CppEvent::create_ui_event_for_owner(
-            realm,
-            r#type,
-            ui.parent.bubbles,
-            ui.parent.cancelable,
-            ui.parent.composed,
-            ui.view,
-            ui.detail,
-            kind,
-        );
-        event.set_related_target(self.related_target);
-        event
+    /// The caller sets the related target once the object is allocated.
+    pub(crate) fn create_event<T: EventInterface>(&self, r#type: &Utf16String, kind: EventKind) -> MouseEvent {
+        MouseEvent::new(
+            UIEvent::new_of_kind::<T>(kind, r#type, &self.parent.parent),
+            self.data(),
+        )
     }
 }
 
 // https://w3c.github.io/uievents/#interface-mouseevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct MouseEvent {
-    event: CppEvent,
+    ui_event: UIEvent,
     #[gc(untraced)]
     data: Cell<MouseEventData>,
-    #[gc(untraced)]
-    is_pointer_event: bool,
 }
 
-impl Wrappable for MouseEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(MouseEvent, UIEvent, ui_event);
 
-/// https://w3c.github.io/uievents/#dom-uievent-which
-unsafe extern "C" fn mouse_event_which(owner: &InterfaceCell) -> u32 {
-    // NB: The owner of the RustUIEvent of a mouse event is a MouseEvent, or an object of an interface inheriting from
-    //     it.
-    MouseEvent::of_owner(owner).map_or(0, |event| (i32::from(event.data.get().button) + 1) as u32)
-}
+impl Wrappable for MouseEvent {}
 
 impl MouseEvent {
     const DATA: usize = offset_of!(Self, data);
@@ -231,25 +184,26 @@ impl MouseEvent {
     pub(crate) const BUTTONS_GETTER: Field =
         Field::new(Self::DATA + offset_of!(MouseEventData, buttons), FieldKind::Uint16);
 
-    /// The MouseEvent that the object of `event`, a RustUIEvent of the mouse event kind, is.
-    pub(crate) fn new(event: CppEvent, data: MouseEventData, is_pointer_event: bool) -> Self {
-        Self {
-            event,
-            data: Cell::new(data),
-            is_pointer_event,
-        }
+    pub(crate) fn new(ui_event: UIEvent, data: MouseEventData) -> Self {
+        let this = Self {
+            ui_event,
+            data: Cell::new(MouseEventData::default()),
+        };
+        this.set_data(data);
+        this
     }
 
-    /// Makes `object` the owner of the RustUIEvent of its MouseEvent.
-    pub(crate) fn set_owner<T: crate::bindings::interface::Interface>(object: Ref<T>, mouse_event: &Self) {
-        // SAFETY: The event is the RustUIEvent of the object, whose which attribute the function answers.
-        unsafe { mouse_event.event.set_ui_event_owner(object, Some(mouse_event_which)) };
+    fn set_data(&self, data: MouseEventData) {
+        self.data.set(data);
+        // https://w3c.github.io/uievents/#dom-uievent-which
+        self.ui_event.set_which((i32::from(data.button) + 1) as u32);
     }
 
-    fn create(vm: &Vm, event: CppEvent, data: MouseEventData) -> Ref<Self> {
-        let object = allocate(vm, |_| Self::new(event, data, false));
-        Self::set_owner(object, &object);
-        object
+    pub(crate) fn create_for_create_event(vm: &Vm) -> Ref<Self> {
+        allocate(vm, |_| {
+            let ui_event = UIEvent::new_for_create_event::<Self>(EventKind::MouseEvent);
+            Self::new(ui_event, MouseEventData::default())
+        })
     }
 
     pub(crate) fn construct(
@@ -257,49 +211,43 @@ impl MouseEvent {
         r#type: Utf16String,
         event_init_dict: MouseEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        let event = event_init_dict.create_event(cx.realm(), &r#type, UIEventKind::MouseEvent);
-        let mut data = event_init_dict.data();
+        let mouse_event = event_init_dict.create_event::<Self>(&r#type, EventKind::MouseEvent);
+        let mut data = mouse_event.data.get();
         // NB: Unlike a click that the page's own script dispatches, one that script of another world dispatches may open
         //     a link in a background tab.
         data.created_in_isolated_world =
             wrapper_world_if_set_up(cx.vm(), cx.realm()).is_some_and(|world| !world.is_main_world());
-        Ok(Self::create(cx.vm(), event, data))
+        mouse_event.data.set(data);
+        let object = allocate(cx.vm(), |_| mouse_event);
+        object
+            .event()
+            .set_related_target_to_wrapped(event_init_dict.related_target);
+        Ok(object)
     }
 
-    /// The state of a new MouseEvent that the dictionary describes.
-    pub(crate) fn data_from_init(init: &MouseEventInit) -> MouseEventData {
-        init.data()
+    pub(crate) fn of_event(event: AnyEvent) -> Option<Ref<Self>> {
+        match event.core().kind() {
+            EventKind::Other => None,
+            // SAFETY: The implementation of an event of these kinds starts with its MouseEvent.
+            EventKind::MouseEvent | EventKind::PointerEvent => Some(unsafe { event.cast() }),
+        }
     }
 
-    /// The MouseEvent that the owner of the RustUIEvent of a mouse event is, or holds as its parent.
-    pub(crate) fn of_owner(owner: &InterfaceCell) -> Option<&Self> {
-        if let Some(event) = owner.implementation_if::<Self>() {
-            return Some(event);
-        }
-        if let Some(event) = owner.implementation_if::<PointerEvent>() {
-            return Some(event.parent());
-        }
-        if let Some(event) = owner.implementation_if::<WheelEvent>() {
-            return Some(event.parent());
-        }
-        owner.implementation_if::<DragEvent>().map(Inherits::parent)
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+    fn is_pointer_event(&self) -> bool {
+        self.event().core().kind() == EventKind::PointerEvent
     }
 
     /// Whether the coordinate attributes of the event floor their values.
     fn floors_coordinates(&self) -> bool {
-        if self.event.is_trusted() {
+        if self.event().core().is_trusted() {
             return false;
         }
         // https://w3c.github.io/pointerevents/#dom-pointerevent-screenx
         // For untrusted PointerEvents, coordinates are floored for click, auxclick, and
         // contextmenu events (via the MouseEvent base class). For all other pointer
         // event types, fractional coordinates are preserved.
-        if self.is_pointer_event {
-            let r#type = self.event.r#type();
+        if self.is_pointer_event() {
+            let r#type = Utf16String::from(self.event().core().r#type());
             if r#type != "click" && r#type != "auxclick" && r#type != "contextmenu" {
                 return false;
             }
@@ -332,6 +280,88 @@ impl MouseEvent {
             offset_x: data.offset_x.floor(),
             offset_y: data.offset_y.floor(),
             ..data
+        }
+    }
+
+    /// Makes the coordinates of the event that are relative to its target relative to `target` instead, if that has a
+    /// layout node. The layout of its document is up to date.
+    fn move_to_target(&self, target: &NodeCell) {
+        let attributes = self.attributes();
+        let viewport_position = CssPixelPoint::new(
+            CssPixels::nearest_value_for(attributes.client_x),
+            CssPixels::nearest_value_for(attributes.client_y),
+        );
+        let vm = Vm::of_this_thread();
+        let document = DomNode::from(dom_bindings::node_document(on_main_thread(vm), target));
+        let Some(position) = with_mouse_event_geometry(on_main_thread(vm), document.cell(), |geometry| {
+            geometry.position_in_target(target, viewport_position)
+        }) else {
+            return;
+        };
+        let mut data = self.data.get();
+        data.offset_x = position.offset.x.round().to_double();
+        data.offset_y = position.offset.y.round().to_double();
+        data.layer_x = position.layer.x.floor().to_int();
+        data.layer_y = position.layer.y.floor().to_int();
+        self.data.set(data);
+    }
+
+    /// Whether the position of the event in its target is computed when script reads it. An event of the user agent keeps
+    /// the position from the layout that its target was found in.
+    fn computes_position_in_target(&self) -> bool {
+        !self.event().core().is_trusted() && self.data.get().has_position
+    }
+
+    /// Where the event is relative to its target in up-to-date layout, or none if it has no target with a layout node.
+    fn position_in_target(&self, cx: &BrandedCallContext<'_>) -> Option<PositionInEventTarget> {
+        let data = self.data.get();
+        let target = dom_bindings::target_of_event(cx, self.event().core())
+            // SAFETY: The event keeps its target alive.
+            .filter(|target| unsafe { dom_bindings::event_target_is_node(cx, target.as_ref()) })?;
+        let viewport_position = CssPixelPoint::new(
+            CssPixels::nearest_value_for(self.coordinate(data.client_x)),
+            CssPixels::nearest_value_for(self.coordinate(data.client_y)),
+        );
+        // SAFETY: As above, and a node starts with its EventTarget.
+        mouse_event_position_in_target(cx, unsafe { target.cast::<NodeCell>().as_ref() }, viewport_position)
+    }
+
+    /// The values of offsetX and offsetY.
+    /// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+    fn offset(&self, cx: &BrandedCallContext<'_>) -> (f64, f64) {
+        let data = self.data.get();
+        if !self.computes_position_in_target() {
+            return (self.coordinate(data.offset_x), self.coordinate(data.offset_y));
+        }
+
+        // 1. If the event's dispatch flag is set, return the x-coordinate of the position where the event occurred
+        //    relative to the origin of the padding edge of the target node, ignoring the transforms that apply to the
+        //    element and its ancestors, and terminate these steps.
+        // INTEROP: The offset stays relative to the target after the dispatch.
+        if let Some(position) = self.position_in_target(cx) {
+            let offset = position.offset;
+            return if self.floors_coordinates() {
+                (offset.x.round().to_double(), offset.y.round().to_double())
+            } else {
+                (offset.x.to_double(), offset.y.to_double())
+            };
+        }
+
+        // 2. Return the value of the event's pageX attribute.
+        (self.coordinate(data.page_x), self.coordinate(data.page_y))
+    }
+
+    /// The values of layerX and layerY.
+    /// https://w3c.github.io/pointerevents/#dom-mouseevent-layerx
+    fn layer(&self, cx: &BrandedCallContext<'_>) -> (i32, i32) {
+        let data = self.data.get();
+        if !self.computes_position_in_target() {
+            return (data.layer_x, data.layer_y);
+        }
+        match self.position_in_target(cx) {
+            Some(PositionInEventTarget { layer, .. }) => (layer.x.floor().to_int(), layer.y.floor().to_int()),
+            // NB: An event whose target has no box is in no layer but the page.
+            None => (data.page_x.floor() as i32, data.page_y.floor() as i32),
         }
     }
 
@@ -371,12 +401,12 @@ impl MouseEvent {
         self.client_y(cx)
     }
 
-    pub(crate) fn offset_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-        Ok(self.coordinate(self.data.get().offset_x))
+    pub(crate) fn offset_x(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+        Ok(self.offset(cx).0)
     }
 
-    pub(crate) fn offset_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-        Ok(self.coordinate(self.data.get().offset_y))
+    pub(crate) fn offset_y(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+        Ok(self.offset(cx).1)
     }
 
     pub(crate) fn ctrl_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -403,6 +433,16 @@ impl MouseEvent {
         Ok(self.data.get().movement_y)
     }
 
+    /// https://w3c.github.io/pointerevents/#dom-mouseevent-layerx
+    pub(crate) fn layer_x(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+        Ok(self.layer(cx).0)
+    }
+
+    /// https://w3c.github.io/pointerevents/#dom-mouseevent-layery
+    pub(crate) fn layer_y(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+        Ok(self.layer(cx).1)
+    }
+
     pub(crate) fn button(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i16> {
         Ok(self.data.get().button)
     }
@@ -412,10 +452,10 @@ impl MouseEvent {
     }
 
     pub(crate) fn related_target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
-        Ok(self.event.related_target().map(|target| {
+        Ok(self.event().related_target().map(|target| {
             // SAFETY: The event keeps its related target alive, an EventTarget, which is a
             //         Bindings::GCAllocatedWrappable.
-            unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target)) }
+            unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target.cast())) }
         }))
     }
 
@@ -424,13 +464,21 @@ impl MouseEvent {
         // Many user agents expose non-standard attributes fromElement and toElement in MouseEvents to support legacy
         // content. We encourage those user agents to set the values of those (inherited) attributes in PointerEvents
         // to null to transition authors to the use of standardized alternates (target and relatedTarget).
-        if self.is_pointer_event {
+        if self.is_pointer_event() {
             return None;
         }
-        // SAFETY: The event is live, and LibWeb returns a Node that it keeps alive.
-        let node = NonNull::new(unsafe { web_ui_events_mouse_event_legacy_endpoint(self.event.as_ptr(), to_element) })?;
+        // INTEROP: The legacy mouse endpoints use the current dispatch targets, reversing direction for exit events.
+        let r#type = Utf16String::from(self.event().core().r#type());
+        let is_exit_event = r#type == "mouseout" || r#type == "mouseleave";
+        let endpoint = if is_exit_event == to_element {
+            self.event().related_target()
+        } else {
+            dom_bindings::target_of_event(cx, self.event().core())
+        };
+        // SAFETY: The event keeps its targets alive.
+        let node = endpoint.filter(|endpoint| unsafe { dom_bindings::event_target_is_node(cx, endpoint.as_ref()) })?;
         // SAFETY: The node is live, and a Node is a Bindings::GCAllocatedWrappable.
-        Some(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, node)) })
+        Some(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, node.cast())) })
     }
 
     #[allow(
@@ -504,21 +552,20 @@ impl MouseEvent {
         // Initializes attributes of a MouseEvent object. This method has the same behavior as UIEvent.initUIEvent().
 
         // 1. If this’s dispatch flag is set, then return.
-        if self.event.dispatched() {
+        if self.event().core().dispatch() {
             return Ok(());
         }
 
         // 2. Initialize this with type, bubbles, and cancelable.
-        self.event.initialize_event(&type_arg, bubbles_arg, cancelable_arg);
+        self.event().initialize(&type_arg, bubbles_arg, cancelable_arg);
 
         // Implementation Defined: Initialise other values.
-        // SAFETY: The event of a MouseEvent is a RustUIEvent.
-        unsafe { self.event.set_ui_event_view_and_detail(view_arg, detail_arg) };
+        self.ui_event.set_view(view_arg);
+        self.ui_event.set_detail(detail_arg);
         let mut data = self.data.get();
         data.screen_x = f64::from(screen_x_arg);
         data.screen_y = f64::from(screen_y_arg);
-        data.client_x = f64::from(client_x_arg);
-        data.client_y = f64::from(client_y_arg);
+        data.set_position(f64::from(client_x_arg), f64::from(client_y_arg));
         let keys = MODIFIER_CTRL | MODIFIER_SHIFT | MODIFIER_ALT | MODIFIER_META;
         data.modifiers &= !keys;
         for (set, flag) in [
@@ -532,55 +579,57 @@ impl MouseEvent {
             }
         }
         data.button = button_arg;
-        self.data.set(data);
-        self.event.set_related_target(related_target_arg);
+        self.set_data(data);
+        self.event().set_related_target_to_wrapped(related_target_arg);
         Ok(())
     }
 }
 
-/// Makes the RustUIEvent a MouseEvent whose members have their initial values, for createEvent().
-pub(crate) fn initialize_mouse_event_for_create_event(vm: &Vm, event: CppEvent) {
-    MouseEvent::create(vm, event, MouseEventData::default());
-}
-
-/// Makes the RustUIEvent a MouseEvent with the state.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_initialize_mouse_event(
-    event: &LentCppCell<cpp_class::Event>,
-    data: &MouseEventData,
-) {
-    let vm = event.vm();
-    MouseEvent::create(vm, CppEvent::from_lent(event), *data);
-}
-
-/// Makes the RustUIEvent a MouseEvent with the state of the mouse event that `original` owns.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_initialize_mouse_event_from_mouse_event(
-    event: &LentCppCell<cpp_class::Event>,
-    original: &InterfaceCell,
-) {
-    let vm = event.vm();
-    let Some(original) = MouseEvent::of_owner(original) else {
-        return;
+/// What activation behaviors in libweb_rust read of the event, if it is a MouseEvent.
+pub(crate) fn mouse_event_facts(event: &EventCell) -> Option<MouseEventFacts> {
+    let event = MouseEvent::of_event(AnyEvent::of_cell(event))?;
+    let data = event.attributes();
+    let platform_ctrl_key = if cfg!(target_os = "macos") {
+        MODIFIER_META
+    } else {
+        MODIFIER_CTRL
     };
-    MouseEvent::create(vm, CppEvent::from_lent(event), original.data.get());
+    let modifier_keys = data.modifiers & (MODIFIER_CTRL | MODIFIER_SHIFT | MODIFIER_ALT | MODIFIER_META);
+    Some(MouseEventFacts {
+        detail: event.ui_event.detail_value(),
+        platform_ctrl_key: modifier_keys & platform_ctrl_key != 0,
+        other_modifier_key: modifier_keys & !platform_ctrl_key != 0,
+        created_in_isolated_world: data.created_in_isolated_world,
+        offset_x: data.offset_x,
+        offset_y: data.offset_y,
+    })
 }
 
-/// Writes the state of the mouse event that `owner` owns, with the values of its coordinate attributes, to `out`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_mouse_event_attributes(owner: &InterfaceCell, out: &mut MouseEventData) {
-    if let Some(event) = MouseEvent::of_owner(owner) {
-        *out = event.attributes();
-    }
-}
-
-/// Sets the offset of the mouse event that `owner` owns.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_mouse_event_set_offset(owner: &InterfaceCell, offset_x: f64, offset_y: f64) {
-    if let Some(event) = MouseEvent::of_owner(owner) {
-        let mut data = event.data.get();
-        data.offset_x = offset_x;
-        data.offset_y = offset_y;
-        event.data.set(data);
-    }
+/// See [`libweb_rust::dom::bindings::EventHooks::create_click_for_labeled_control`].
+pub(crate) fn create_click_for_labeled_control(target: &NodeCell, original: &EventCell) -> EventRef {
+    let original = AnyEvent::of_cell(original);
+    let mouse_event = MouseEvent::of_event(original).expect("the event is a mouse event");
+    let pointer = original.downcast::<PointerEvent>();
+    let detail = if pointer.is_some() {
+        mouse_event.ui_event.detail_value()
+    } else {
+        0
+    };
+    // SAFETY: The type is a constant.
+    let click = unsafe {
+        create_synthetic_pointer_event(
+            target,
+            ak::fly_string_raw!("click"),
+            original.unsafe_creation_time(),
+            mouse_event.data.get(),
+            detail,
+            pointer,
+        )
+    };
+    click.event().core().set_is_trusted(original.core().is_trusted());
+    let click = AnyEvent::from(click);
+    MouseEvent::of_event(click)
+        .expect("a PointerEvent is a MouseEvent")
+        .move_to_target(target);
+    click.event_ref()
 }

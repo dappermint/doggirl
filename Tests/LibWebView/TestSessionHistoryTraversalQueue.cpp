@@ -130,3 +130,107 @@ TEST_CASE(skips_synchronous_navigation_steps_for_excluded_navigables)
 
     EXPECT(!queue.take_first_synchronous_navigation_steps_not_targeting(excluded).has_value());
 }
+
+TEST_CASE(waits_for_nested_steps_that_outlast_the_running_ones)
+{
+    Core::EventLoop event_loop;
+    WebView::SessionHistoryTraversalQueue queue;
+
+    RefPtr<Core::Promise<Empty>> outer_signal;
+    RefPtr<Core::Promise<Empty>> nested_signal;
+    Vector<StringView> ran;
+
+    queue.append_session_history_traversal_steps([&](NonnullRefPtr<Core::Promise<Empty>> signal) {
+        outer_signal = move(signal);
+        auto nested = queue.take_first_synchronous_navigation_steps_not_targeting({});
+        EXPECT(!queue.run_nested_steps(nested.release_value(), [&] { ran.append("nested ended"sv); }));
+    });
+    queue.append_session_history_synchronous_navigation_steps(navigable_id(1), {}, [&](NonnullRefPtr<Core::Promise<Empty>> signal) {
+        nested_signal = move(signal);
+    });
+    queue.append_session_history_traversal_steps([&](NonnullRefPtr<Core::Promise<Empty>> signal) {
+        ran.append("next"sv);
+        signal->resolve({});
+    });
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT(queue.is_running_nested_steps());
+
+    outer_signal->resolve({});
+    queue.schedule_processing();
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT(queue.is_running_steps());
+    EXPECT(ran.is_empty());
+
+    nested_signal->resolve({});
+    EXPECT(!queue.is_running_steps());
+    EXPECT_EQ(ran, (Vector<StringView> { "nested ended"sv, "next"sv }));
+}
+
+TEST_CASE(goes_on_when_nested_steps_end_the_running_ones)
+{
+    Core::EventLoop event_loop;
+    WebView::SessionHistoryTraversalQueue queue;
+
+    RefPtr<Core::Promise<Empty>> outer_signal;
+    auto next_ran = false;
+
+    queue.append_session_history_traversal_steps([&](NonnullRefPtr<Core::Promise<Empty>> signal) {
+        outer_signal = move(signal);
+    });
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+
+    queue.append_session_history_synchronous_navigation_steps(navigable_id(1), {}, [&](NonnullRefPtr<Core::Promise<Empty>> signal) {
+        outer_signal->resolve({});
+        signal->resolve({});
+    });
+    queue.append_session_history_traversal_steps([&](NonnullRefPtr<Core::Promise<Empty>> signal) {
+        next_ran = true;
+        signal->resolve({});
+    });
+    auto nested = queue.take_first_synchronous_navigation_steps_not_targeting({});
+    EXPECT(queue.run_nested_steps(nested.release_value(), [] { FAIL("The steps ended synchronously"); }));
+    EXPECT(!next_ran);
+
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT(next_ran);
+}
+
+TEST_CASE(steps_run_while_others_load_but_for_those_that_wait)
+{
+    using WaitFor = WebView::SessionHistoryTraversalQueue::WaitFor;
+
+    Core::EventLoop event_loop;
+    auto has_running_traversal = true;
+    auto is_loading = true;
+    WebView::SessionHistoryTraversalQueue queue { [&](WaitFor wait_for) {
+        return has_running_traversal || (wait_for == WaitFor::AllLoads && is_loading);
+    } };
+
+    Vector<int> ran;
+    auto append = [&](int number, WaitFor wait_for) {
+        queue.append_session_history_traversal_steps([&ran, number](NonnullRefPtr<Core::Promise<Empty>> signal) {
+            ran.append(number);
+            signal->resolve({});
+        },
+            wait_for);
+    };
+    append(0, WaitFor::AllLoads);
+    append(1, WaitFor::RunningTraversal);
+    append(2, WaitFor::Nothing);
+    append(3, WaitFor::RunningTraversal);
+    append(4, WaitFor::Nothing);
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(ran, (Vector<int> { 2, 4 }));
+
+    has_running_traversal = false;
+    queue.schedule_processing();
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(ran, (Vector<int> { 2, 4, 1, 3 }));
+    EXPECT(!queue.is_empty());
+
+    is_loading = false;
+    queue.schedule_processing();
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(ran, (Vector<int> { 2, 4, 1, 3, 0 }));
+    EXPECT(queue.is_empty());
+}

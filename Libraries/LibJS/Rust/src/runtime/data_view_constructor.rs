@@ -4,81 +4,37 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
-use crate::layout::value::Value;
 use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
 use crate::runtime::array_buffer::{ArrayBuffer, Order, array_buffer_byte_length};
 use crate::runtime::byte_length::ByteLength;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::data_view::DataView;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor};
 use crate::runtime::realm::Realm;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct DataViewConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    DataViewConstructor,
-    initialize: DataViewConstructor::initialize,
-    call: DataViewConstructor::call,
-    construct: DataViewConstructor::construct
-);
+define_constructor!(DataViewConstructor, DataView, requires_new: "DataView");
 
 impl DataViewConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DataViewConstructor> {
-        realm.create_object(vm, |_| DataViewConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.DataView.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 25.3.3.1 DataView.prototype, https://tc39.es/ecma262/#sec-dataview.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().data_view_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().data_view_prototype(vm));
 
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 25.3.2.1 DataView ( buffer [ , byteOffset [ , byteLength ] ] ), https://tc39.es/ecma262/#sec-dataview-buffer-byteoffset-bytelength
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&vm.names.DataView],
-        )
+        object.define_function_length(vm, 1);
     }
 
     // 25.3.2.1 DataView ( buffer [ , byteOffset [ , byteLength ] ] ), https://tc39.es/ecma262/#sec-dataview-buffer-byteoffset-bytelength
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let realm = vm.current_realm().expect("a constructor runs in a realm");
 
         let buffer_value = vm.argument(0);
@@ -95,7 +51,7 @@ impl DataViewConstructor {
             return vm.throw_completion(
                 ErrorKind::TypeError,
                 ErrorType::IsNotAn,
-                &[&"0x0000000000000000", &vm.names.ArrayBuffer],
+                &[&"0x0000000000000000", &NAMES.ArrayBuffer],
             );
         };
 
@@ -146,7 +102,7 @@ impl DataViewConstructor {
             let checked_add = offset.checked_add(view_byte_length.length());
 
             if checked_add.is_none_or(|end| end > buffer_byte_length) {
-                return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&vm.names.DataView]);
+                return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&NAMES.DataView]);
             }
         }
 
@@ -182,13 +138,14 @@ impl DataViewConstructor {
             let checked_add = offset.checked_add(view_byte_length.length());
 
             if checked_add.is_none_or(|end| end > buffer_byte_length) {
-                return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&vm.names.DataView]);
+                return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&NAMES.DataView]);
             }
         }
 
         // 15. Set O.[[ViewedArrayBuffer]] to buffer.
         // 16. Set O.[[ByteLength]] to viewByteLength.
         // 17. Set O.[[ByteOffset]] to offset.
+        data_view.update_cached_data_offset(vm);
 
         // 18. Return O.
         Ok(data_view.upcast())

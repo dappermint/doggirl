@@ -7,6 +7,9 @@
 #pragma once
 
 #include "CaptureFile.h"
+#ifndef AK_OS_WINDOWS
+#    include "StderrCapture.h"
+#endif
 
 #include <AK/Function.h>
 #include <AK/HashMap.h>
@@ -36,6 +39,7 @@ public:
 
     // A worker's thread goes away when no test is looking at it any more, so the run as a whole fails if one crashes.
     size_t crashed_worker_count() const { return m_crashed_worker_count; }
+    size_t crashed_media_helper_count() const { return m_crashed_media_helper_count; }
 
     TestRunCapture(TestRunCapture const&) = delete;
     TestRunCapture& operator=(TestRunCapture const&) = delete;
@@ -64,12 +68,6 @@ private:
         RefPtr<Core::Notifier> stderr_notifier;
     };
 
-    struct BrowserStderrCapture {
-        OwnPtr<Core::File> reader;
-        RefPtr<Core::Notifier> notifier;
-        Optional<int> original_fd;
-    };
-
     enum class TeeStream : u8 {
         StandardOutput,
         StandardError,
@@ -90,9 +88,12 @@ private:
     HashMap<pid_t, NonnullOwnPtr<HelperOutputCapture>> m_helper_output_captures;
     CaptureFile m_helper_output;
     size_t m_crashed_worker_count { 0 };
+    size_t m_crashed_media_helper_count { 0 };
     Optional<HelperOutputSource> m_last_helper_source;
     UnixDateTime m_run_started_at;
-    BrowserStderrCapture m_stderr_capture;
+#ifndef AK_OS_WINDOWS
+    RefPtr<StderrCapture> m_stderr_capture;
+#endif
 };
 
 }

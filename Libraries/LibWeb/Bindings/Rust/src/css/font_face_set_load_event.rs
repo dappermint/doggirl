@@ -7,18 +7,16 @@
 
 //! FontFaceSetLoadEvent, https://drafts.csswg.org/css-font-loading/#fontfacesetloadevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Vm};
+use libjs_rust::api::{MarkedVec, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
+use crate::bindings::conversions::{FrozenArray, WorldArrays};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::css::font_face::{CppFontFaceState, FontFace};
-use crate::dom::event::EventInit;
+use crate::css::font_face::FontFace;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 /// The dictionary FontFaceSetLoadEventInit of CSS/FontFaceSetLoadEvent.idl.
 pub(crate) struct FontFaceSetLoadEventInit<'vm> {
@@ -28,38 +26,30 @@ pub(crate) struct FontFaceSetLoadEventInit<'vm> {
 
 // https://drafts.csswg.org/css-font-loading/#fontfacesetloadevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct FontFaceSetLoadEvent {
-    event: CppEvent,
-    fontfaces: Vec<CppFontFaceState>,
+    event: Event,
+    fontfaces: Vec<Ref<FontFace>>,
+    fontfaces_arrays: WorldArrays,
 }
 
-impl Wrappable for FontFaceSetLoadEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(FontFaceSetLoadEvent, Event, event);
+
+impl Wrappable for FontFaceSetLoadEvent {}
 
 impl FontFaceSetLoadEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
         event_name: &Utf16String,
         event_init: EventInit,
-        fontfaces: &MarkedVec<'_, CppFontFaceState>,
+        fontfaces: &MarkedVec<'_, Ref<FontFace>>,
     ) -> Ref<FontFaceSetLoadEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
-        let object = allocate(vm, |_| FontFaceSetLoadEvent {
+        let event = Event::new::<FontFaceSetLoadEvent>(event_name, &event_init);
+        allocate(vm, |_| FontFaceSetLoadEvent {
             event,
             fontfaces: fontfaces.to_vec(),
-        });
-        object.event.set_owner(object);
-        object
+            fontfaces_arrays: WorldArrays::default(),
+        })
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfacesetloadevent-fontfacesetloadevent
@@ -70,27 +60,19 @@ impl FontFaceSetLoadEvent {
     ) -> WebIdlResult<Ref<FontFaceSetLoadEvent>> {
         let fontfaces = MarkedVec::with_capacity(cx.vm(), event_init_dict.fontfaces.len());
         for font_face in event_init_dict.fontfaces.values().iter() {
-            fontfaces.push(font_face.state().clone());
+            fontfaces.push(*font_face);
         }
-        Ok(Self::create(
-            cx.vm(),
-            cx.realm(),
-            &r#type,
-            event_init_dict.parent,
-            &fontfaces,
-        ))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(cx.vm(), &r#type, event_init_dict.parent, &fontfaces))
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfacesetloadevent-fontfaces
-    pub(crate) fn fontfaces<'vm>(&self, cx: &BrandedCallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, Ref<FontFace>>> {
-        let fontfaces = MarkedVec::with_capacity(cx.vm(), self.fontfaces.len());
-        for font_face in &self.fontfaces {
-            fontfaces.push(font_face.font_face());
-        }
-        Ok(fontfaces)
+    pub(crate) fn fontfaces(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.fontfaces_arrays.get_or_create(cx, || {
+            let fontfaces = MarkedVec::with_capacity(cx.vm(), self.fontfaces.len());
+            for font_face in &self.fontfaces {
+                fontfaces.push(*font_face);
+            }
+            FrozenArray::from_values(cx, fontfaces)
+        })
     }
 }

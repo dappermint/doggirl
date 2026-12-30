@@ -9,6 +9,7 @@ pub mod queries;
 pub mod scroll_state;
 mod scroll_table;
 pub mod serialize;
+mod transforms_in_motion;
 pub mod visual_animations;
 pub mod world_transforms;
 
@@ -17,11 +18,12 @@ use std::collections::HashMap;
 use crate::node_slot_id::NodeSlotId;
 use crate::visual_animation::VisualAnimation;
 use libgfx_rust::{
-    CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntRect, MaskKind,
-    WindingRule, translation_matrix,
+    CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect,
+    MaskKind, WindingRule, translation_matrix,
 };
 use libipc_rust::wire::{Decode, Encode};
 use scroll_state::{NO_SCROLL_STATE_SLOT, ScrollStateSlot};
+use smallvec::SmallVec;
 
 pub use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, ContextRef, EffectNodeIndex, SpatialNodeIndex, UniqueNodeId, VISUAL_VIEWPORT_NODE_INDEX,
@@ -31,21 +33,27 @@ pub use scroll_table::{
     CompositorScrollNodeKind, CompositorScrollNodeRecord, CompositorScrollTable, CompositorSnapAreaRecord,
     CompositorSnapContainerRecord,
 };
+pub use transforms_in_motion::TransformInMotion;
+pub(crate) use transforms_in_motion::largest_axis_scale;
 pub use world_transforms::{
     EntriesWorkedOutAsRead, RasterRoot, RectMapping, SpatialNodeTransforms, WorldTransforms,
     WorldTransformsWorkedOutAsRead,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[repr(u8)]
 pub enum TransformDataRole {
+    #[default]
     CssTransform,
     SvgViewportTransform,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
 pub struct TransformData {
+    /// Where the origin of the node's space lies in the space of its parent, before the matrix applies.
+    pub position: IntPoint,
     pub matrix: FloatMatrix4x4,
+    /// The point in the node's space that the matrix applies around.
     pub origin: FloatPoint,
     pub sorting_context_root_index: Option<SpatialNodeIndex>,
     pub flattens_inherited_transform: bool,
@@ -60,10 +68,14 @@ pub struct TransformData {
 impl TransformData {
     pub fn matrix_including_origin(&self) -> FloatMatrix4x4 {
         // A translation moves content alike around every origin, and working it out around one would round it.
+        let (x, y) = (self.position.x as f32, self.position.y as f32);
         if self.matrix.is_2d_affine() && self.matrix.extract_2d_affine().is_identity_or_translation() {
-            return self.matrix;
+            let mut matrix = self.matrix;
+            matrix.elements[0][3] += x;
+            matrix.elements[1][3] += y;
+            return matrix;
         }
-        translation_matrix(self.origin.x, self.origin.y, 0.0)
+        translation_matrix(x + self.origin.x, y + self.origin.y, 0.0)
             .multiplied(self.matrix)
             .multiplied(translation_matrix(-self.origin.x, -self.origin.y, 0.0))
     }
@@ -811,6 +823,7 @@ pub struct VisualContextTree {
     sampled_background_color_by_effect_index: HashMap<u32, libgfx_rust::Color>,
     visual_animations: std::sync::Arc<[VisualAnimation]>,
     visual_animation_targets: std::sync::Arc<visual_animations::VisualAnimationTargets>,
+    transforms_in_motion: std::sync::Arc<[TransformInMotion]>,
     compositor_scroll_table: CompositorScrollTable,
 }
 
@@ -969,21 +982,13 @@ impl VisualContextTree {
             sampled_background_color_by_effect_index: HashMap::new(),
             visual_animations: std::sync::Arc::from(Vec::new()),
             visual_animation_targets: std::sync::Arc::default(),
+            transforms_in_motion: std::sync::Arc::default(),
             compositor_scroll_table: CompositorScrollTable::default(),
         }
     }
 
     pub fn create_identity() -> Self {
-        Self::create(TransformData {
-            matrix: libgfx_rust::FloatMatrix4x4::identity(),
-            origin: libgfx_rust::FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: libgfx_rust::FloatRect::default(),
-        })
+        Self::create(TransformData::default())
     }
 
     /// A tree over decoded arrays: no slot is free or quarantined, the live counts are recounted.
@@ -1014,6 +1019,7 @@ impl VisualContextTree {
             sampled_background_color_by_effect_index: HashMap::new(),
             visual_animations: std::sync::Arc::from(Vec::new()),
             visual_animation_targets: std::sync::Arc::default(),
+            transforms_in_motion: std::sync::Arc::default(),
             compositor_scroll_table: CompositorScrollTable::default(),
         }
     }
@@ -1032,6 +1038,17 @@ impl VisualContextTree {
     }
 
     fn has_same_content_but_maybe_the_visual_viewport_as(&self, other: &Self, ignores_visual_viewport: bool) -> bool {
+        self.transforms_in_motion == other.transforms_in_motion
+            && self.has_same_content_but_for_spatial_nodes(other, |node| {
+                ignores_visual_viewport && node == VISUAL_VIEWPORT_NODE_INDEX
+            })
+    }
+
+    fn has_same_content_but_for_spatial_nodes(
+        &self,
+        other: &Self,
+        ignores_data_of_node: impl Fn(SpatialNodeIndex) -> bool,
+    ) -> bool {
         self.structural_epoch == other.structural_epoch
             && self.animation_samples_taken_from_copy == other.animation_samples_taken_from_copy
             && self.root_isolation_effect == other.root_isolation_effect
@@ -1043,8 +1060,8 @@ impl VisualContextTree {
                 .enumerate()
                 .all(|(index, (node, other_node))| {
                     node.parent == other_node.parent
-                        && ((ignores_visual_viewport && index == VISUAL_VIEWPORT_NODE_INDEX.0 as usize)
-                            || node.data.has_same_content_as(&other_node.data))
+                        && (node.data.has_same_content_as(&other_node.data)
+                            || ignores_data_of_node(SpatialNodeIndex(index as u32)))
                 })
             && self.clip_nodes == other.clip_nodes
             && self.effect_nodes == other.effect_nodes
@@ -1365,9 +1382,9 @@ impl VisualContextTree {
         transform.origin = origin;
     }
 
-    fn ancestor_chain(&self, index: SpatialNodeIndex) -> Vec<SpatialNodeIndex> {
+    fn ancestor_chain(&self, index: SpatialNodeIndex) -> SmallVec<[SpatialNodeIndex; 8]> {
         assert!((index.0 as usize) < self.spatial_nodes.len());
-        let mut chain = Vec::with_capacity(8);
+        let mut chain = SmallVec::new();
         let mut current = index;
         loop {
             chain.push(current);
@@ -1666,13 +1683,7 @@ pub(crate) mod test_nodes {
     pub(crate) fn transform(matrix: FloatMatrix4x4) -> TransformData {
         TransformData {
             matrix,
-            origin: FloatPoint::default(),
-            sorting_context_root_index: None,
-            flattens_inherited_transform: false,
-            role: TransformDataRole::CssTransform,
-            synthetic_plane: false,
-            establishes_sorting_context: false,
-            bounds: FloatRect::default(),
+            ..Default::default()
         }
     }
 
@@ -2114,7 +2125,9 @@ mod tests {
 
     #[test]
     fn a_tree_without_sorting_context_roots_resolves_to_empty_contexts() {
-        assert!(tree().resolve_sorting_contexts().is_empty());
+        let tree = tree();
+        assert!(tree.resolve_sorting_contexts().is_empty());
+        assert!(!WorldTransforms::new(&tree, &[], None).has_sorting_contexts());
     }
 
     #[test]
@@ -2128,6 +2141,7 @@ mod tests {
 
         let contexts = tree.resolve_sorting_contexts();
         assert!(!contexts.is_empty());
+        assert!(WorldTransforms::new(&tree, &[], None).has_sorting_contexts());
         assert_eq!(contexts.leaf_by_node[context_root.0 as usize], context_root);
         assert_eq!(contexts.context_by_node[context_root.0 as usize], context_root);
         assert_eq!(

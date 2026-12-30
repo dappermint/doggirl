@@ -33,7 +33,7 @@ class [[nodiscard]] Utf16String : public Detail::Utf16StringBase {
     AK_MAKE_DEFAULT_MOVABLE(Utf16String);
 
 public:
-    AK_ALLOC_WITH_KMALLOC;
+    AK_ALLOC_WITH_KMALLOC_PARTITION(HeapPartition::Container);
 
     using Utf16StringBase::Utf16StringBase;
     ALWAYS_INLINE ~Utf16String() = default;
@@ -112,13 +112,6 @@ public:
     requires(IsOneOf<RemoveCVReference<T>, Utf16String, Utf16FlyString>)
     static Utf16String from_utf16(T&&) = delete;
 
-    ALWAYS_INLINE static constexpr Utf16String from_ascii_character(u8 character)
-    {
-        auto short_string = Detail::ShortString::create_with_byte_count(1);
-        short_string.storage[0] = character;
-        return Utf16String { short_string };
-    }
-
     [[nodiscard]] static constexpr Utf16String from_ascii_short_string_without_validation(char const* data, size_t length)
     {
         VERIFY(length <= Detail::MAX_SHORT_STRING_BYTE_COUNT);
@@ -194,7 +187,6 @@ public:
     Utf16String to_uppercase(Optional<Utf16View> const& locale = {}) const;
     Utf16String to_titlecase(Optional<Utf16View> const& locale = {}, TrailingCodePointTransformation trailing_code_point_transformation = TrailingCodePointTransformation::Lowercase) const;
     Utf16String to_casefold() const;
-    Utf16String to_fullwidth() const;
 
     ALWAYS_INLINE Utf16String to_ascii_lowercase() const
     {

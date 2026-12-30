@@ -101,7 +101,7 @@ pub mod code {
         Installed,
     }
 
-    #[derive(Default)]
+    #[derive(Default, libgc_api::Trace)]
     pub struct ExecutableJitState;
 
     impl Executable {
@@ -152,7 +152,20 @@ pub mod tier_up {
 
     pub fn finish_top_level_code(_vm: &Vm, _executable: &crate::bytecode::executable::Executable) {}
 
+    pub fn install_finished_compiles(_vm: &Vm) {}
+
     pub fn wait_for_compile_jobs(_vm: &Vm) {}
+
+    pub fn compiles(_vm: &Vm) -> bool {
+        false
+    }
+
+    pub fn compile_now(
+        _vm: &Vm,
+        _function: crate::layout::cell::Gc<crate::layout::function_object::EcmascriptFunctionObject>,
+    ) -> bool {
+        false
+    }
 }
 
 pub mod entry_exit {
@@ -227,21 +240,40 @@ pub mod translate {
 
 pub mod calls {
     use super::Vm;
-    use crate::bytecode::op;
+    use crate::bytecode::encoding::Operand;
     use crate::interpreter::runtime_functions::SlowPathControl;
+    use crate::layout::cell::Gc;
+    use crate::layout::function_object::FunctionObject;
+    use crate::layout::value::Value;
 
-    pub fn get_by_id_from_jit(
+    pub fn call_getter_from_jit(
         _vm: &Vm,
         _pc: u32,
-        _instruction: &op::GetById,
-        _values: &mut op::GetByIdValues,
-    ) -> Option<SlowPathControl> {
+        _return_pc: u32,
+        _dst: Operand,
+        _receiver: Value,
+        _value: Value,
+        _result: &mut Value,
+    ) -> SlowPathControl {
+        unreachable!("only JIT code calls its slow paths");
+    }
+
+    pub fn call_setter_from_jit(
+        _vm: &Vm,
+        _pc: u32,
+        _return_pc: u32,
+        _receiver: Value,
+        _setter: Gc<FunctionObject>,
+        _value: Value,
+    ) -> SlowPathControl {
         unreachable!("only JIT code calls its slow paths");
     }
 }
 
 pub mod dependencies {
     use super::Vm;
+    use crate::bytecode::executable_data::{EnvironmentLayout, OuterBindingStore};
+    use crate::layout::cell::Gc;
     use crate::layout::object::Object;
 
     /// A cell that JIT code depends on, which nothing reads without the JIT.
@@ -260,6 +292,7 @@ pub mod dependencies {
         GlobalDeclarations { environment: CellId, serial: u64 },
         GlobalBindingUnassigned { environment: CellId, index: u32 },
         StableShape(CellId),
+        OnlyClosure(CellId),
     }
 
     pub struct Dependents;
@@ -270,12 +303,24 @@ pub mod dependencies {
 
     pub fn invalidate_dependents(_vm: &Vm, _dependency: Dependency) {}
 
+    pub fn note_layout_binding_assignment(_vm: &Vm, _layout: &EnvironmentLayout, _index: usize) {}
+
+    pub fn note_outer_binding_stores(_vm: &Vm, _stores: &[OuterBindingStore]) {}
+
+    pub fn note_all_binding_assignments<'l>(
+        _vm: &Vm,
+        _layouts: impl Iterator<Item = &'l std::sync::Arc<EnvironmentLayout>>,
+    ) {
+    }
+
     /// Without the JIT, nothing depends on the slots of global objects, and the caches may write to any of them.
     pub fn global_object_slot_may_have_been_assigned(_vm: &Vm, _object: &Object, _offset: u32) -> bool {
         true
     }
 
     pub fn note_global_object_slot_assignments(_vm: &Vm, _object: &Object, _offsets: core::ops::Range<u32>) {}
+
+    pub fn note_moved_view_storage(_vm: &Vm, _view: Gc<Object>, _offset: usize) {}
 
     pub fn note_htmldda_object(_vm: &Vm) {}
 }

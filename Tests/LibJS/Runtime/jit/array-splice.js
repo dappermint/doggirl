@@ -28,6 +28,25 @@ test("packed splices move both overlapping directions and return removed element
     }
 });
 
+test("shrinking old packed storage keeps inserted and moved elements alive", () => {
+    const splice = compiledSplice(1);
+    const array = Array.from({ length: 16384 }, (_, index) => index).slice();
+    gc();
+    array[16383] = { moved: true };
+    const removed = splice(array, 1, 15360, { inserted: true });
+    gcYoung();
+    expect(removed.length).toBe(15360);
+    expect(removed[0]).toBe(1);
+    expect(removed[15359]).toBe(15360);
+    expect(array.length).toBe(1025);
+    expect(array[1].inserted).toBeTrue();
+    expect(array[2]).toBe(15361);
+    expect(array[1024].moved).toBeTrue();
+    array.length = 16384;
+    expect(1025 in array).toBeFalse();
+    expect(16383 in array).toBeFalse();
+});
+
 test("empty and holey arrays keep their ordinary splice behavior", () => {
     const splice = compiledSplice(2);
     const empty = [];
@@ -158,4 +177,39 @@ test("changes to the default species are observed by compiled calls", () => {
     } finally {
         Object.defineProperty(Array, Symbol.species, descriptor);
     }
+});
+
+test("splices whose result is unused", () => {
+    function remove(array, start, count) {
+        array.splice(start, count);
+        return array;
+    }
+    function replace(array, start, count, value) {
+        array.splice(start, count, value, value);
+        return array.length;
+    }
+    function removedAfterwards(array, use) {
+        const removed = array.splice(1, 2);
+        if (use) return removed;
+        return array;
+    }
+    for (let i = 0; i < 2000; ++i) {
+        expect(remove([1, 2, 3, 4], 1, 2)).toEqual([1, 4]);
+        const objects = [{ i }, { i: 1 }, { i: 2 }];
+        expect(replace(objects, 0, 2, objects[0])).toBe(3);
+        expect(objects[0]).toBe(objects[1]);
+        expect(objects[0].i).toBe(i);
+        expect(removedAfterwards([1, 2, 3, 4], i % 2 === 0)).toEqual(i % 2 === 0 ? [2, 3] : [1, 4]);
+    }
+
+    let created = 0;
+    class Species extends Array {
+        static get [Symbol.species]() {
+            ++created;
+            return Array;
+        }
+    }
+    expect(remove(Species.from([1, 2, 3, 4]), 1, 2).length).toBe(2);
+    expect(created).toBe(1);
+    expect(() => remove(Object.freeze([1, 2, 3, 4]), 1, 2)).toThrow(TypeError);
 });

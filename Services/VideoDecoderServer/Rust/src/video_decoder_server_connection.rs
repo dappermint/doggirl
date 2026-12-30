@@ -4,14 +4,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::ipc_types::video_decoder_server::messages::{
+    CreateDecoder, CreateDecoderResponse, SignalEndOfStream, SignalEndOfStreamResponse, SubmitCodedFrameResponse,
+};
 use crate::ipc_types::{video_decoder_client, video_decoder_server};
 use ak::time::Duration;
 use libcore_rust::anonymous_buffer::SharedMemoryMapping;
 use libcore_rust::event_loop_handle::EventLoopHandle;
+use libipc_rust::Reply;
 use libipc_rust::transport::Transport;
 use libipc_rust::wire::{EndpointMessage, Misbehavior};
 use libipc_rust::{Connection, DispatcherSlot};
-use libmedia_rust::codec_id::track_type_from_codec_id;
 use libmedia_rust::codec_parameters::ParsedCodec;
 use libmedia_rust::coded_frame::CodedFrame;
 use libmedia_rust::color::color_metadata::ColorMetadata;
@@ -19,12 +22,9 @@ use libmedia_rust::decoder_capabilities::CodecQuery;
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
 use libmedia_rust::frame_flags::FrameFlags;
 use libmedia_rust::thread_safe_weakable::{ThreadSafeWeakRef, ThreadSafeWeakable};
-use libmedia_rust::track_type::TrackType;
 use libmedia_rust::video_bitstream_metadata::VideoBitstreamMetadata;
 use libmedia_rust::video_decoder::{DecodeIntent, VideoDecoder};
-use libmedia_rust::video_decoder_registry::{
-    DecoderSearch, VideoDecoderRegistration, create_video_decoder_in_set, video_decoder_set_capabilities,
-};
+use libmedia_rust::video_decoder_registry::{VideoDecoderRegistration, create_video_decoder_in_set};
 use libmedia_rust::video_frame::VideoFrame;
 use libmedia_rust::video_frame_metadata::VideoFrameMetadata;
 use std::collections::{HashMap, VecDeque};
@@ -34,6 +34,8 @@ use std::thread::JoinHandle;
 
 type ClientConnection = Connection<video_decoder_server::Endpoint, video_decoder_client::Endpoint>;
 type ClientDispatcherSlot = DispatcherSlot<video_decoder_server::Endpoint, video_decoder_client::Endpoint>;
+// Told what the client did, if the connection was closed over a message of the client.
+type OnDeath = Box<dyn FnOnce(Option<String>) + Send>;
 
 struct Submission {
     generation: u32,
@@ -51,8 +53,8 @@ struct Submission {
 }
 
 enum Command {
-    Submission(Submission),
-    EndOfStream { generation: u32 },
+    Submission(Submission, Reply<SubmitCodedFrameResponse>),
+    EndOfStream(Reply<SignalEndOfStreamResponse>),
     Flush { generation: u32 },
     ReplaceRing { ring: Option<SharedMemoryMapping> },
 }
@@ -80,41 +82,36 @@ struct DecoderSession {
 }
 
 impl DecoderSession {
-    #[allow(clippy::too_many_arguments)]
     fn create(
         connection: ThreadSafeWeakRef<VideoDecoderServerConnection>,
         connection_event_loop: EventLoopHandle,
         hosted_decoders: &'static [VideoDecoderRegistration],
-        decoder_id: u64,
-        generation: u32,
-        codec: ParsedCodec,
-        first_hosted_decoder_index: u32,
-        decoder_search: DecoderSearch,
-        codec_initialization_data: Vec<u8>,
+        message: CreateDecoder,
+        reply: Reply<CreateDecoderResponse>,
     ) -> std::io::Result<Arc<DecoderSession>> {
         let wait_state = Arc::new(WaitState::default());
-        wait_state.mutex.lock().unwrap().newest_requested_generation = generation;
+        wait_state.mutex.lock().unwrap().newest_requested_generation = message.generation;
         let mut session_thread = DecoderSessionThread {
             connection,
             connection_event_loop,
             hosted_decoders,
-            decoder_id,
-            codec,
-            first_hosted_decoder_index,
-            decoder_search,
-            codec_initialization_data,
+            decoder_id: message.decoder_id,
+            codec: message.codec,
             wait_state: wait_state.clone(),
             decoder: None,
             reported_decoder_name: String::new(),
-            failure: None,
+            session_failure: None,
             any_decode_was_reported_in_progress: false,
-            generation,
+            generation: message.generation,
             output_target: None,
             ring: None,
         };
         let thread = std::thread::Builder::new()
             .name("Video Decoder".to_string())
-            .spawn(move || session_thread.run())?;
+            .spawn(move || {
+                session_thread.create_decoder(message, reply);
+                session_thread.run();
+            })?;
         Ok(Arc::new(DecoderSession {
             wait_state,
             thread: Mutex::new(Some(thread)),
@@ -144,10 +141,20 @@ impl DecoderSession {
     }
 
     fn request_exit(&self) {
-        let mut wait_state = self.wait_state.mutex.lock().unwrap();
-        wait_state.exit_requested = true;
-        self.wait_state.condition.notify_all();
+        let abandoned_commands = {
+            let mut wait_state = self.wait_state.mutex.lock().unwrap();
+            wait_state.exit_requested = true;
+            self.wait_state.condition.notify_all();
+            std::mem::take(&mut wait_state.commands)
+        };
+        drop(abandoned_commands);
     }
+}
+
+#[derive(PartialEq)]
+enum TakenOutputs {
+    Exhausted,
+    Abandoned,
 }
 
 struct DecoderSessionThread {
@@ -156,15 +163,12 @@ struct DecoderSessionThread {
     hosted_decoders: &'static [VideoDecoderRegistration],
     decoder_id: u64,
     codec: ParsedCodec,
-    first_hosted_decoder_index: u32,
-    decoder_search: DecoderSearch,
-    codec_initialization_data: Vec<u8>,
     wait_state: Arc<WaitState>,
 
     // Only the decoder thread uses these.
     decoder: Option<Box<dyn VideoDecoder>>,
     reported_decoder_name: String,
-    failure: Option<DecoderError>,
+    session_failure: Option<DecoderError>,
     any_decode_was_reported_in_progress: bool,
     generation: u32,
     // The latest submission's, which output the decoder finishes later is taken with as well.
@@ -178,7 +182,6 @@ impl DecoderSessionThread {
     }
 
     fn run(&mut self) {
-        self.create_decoder();
         loop {
             let mut command = None;
             let decode_completed;
@@ -196,12 +199,16 @@ impl DecoderSessionThread {
                 }
             }
             // Output the decoder finished on its own goes out before the next command, which it does not depend on.
-            if decode_completed && self.failure.is_none() {
+            if decode_completed && self.session_failure.is_none() {
                 self.take_outputs();
             }
             match command {
-                Some(Command::Submission(mut submission)) => self.decode_submission(&mut submission),
-                Some(Command::EndOfStream { generation }) => self.drain_to_end_of_stream(generation),
+                Some(Command::Submission(mut submission, reply)) => {
+                    self.decode_submission(&mut submission);
+                    self.report_whether_any_decode_is_in_progress();
+                    reply.send(SubmitCodedFrameResponse);
+                }
+                Some(Command::EndOfStream(reply)) => self.drain_to_end_of_stream(reply),
                 Some(Command::Flush { generation }) => self.apply_flush(generation),
                 Some(Command::ReplaceRing { ring }) => self.ring = ring,
                 None => {}
@@ -211,27 +218,31 @@ impl DecoderSessionThread {
         self.decoder = None;
     }
 
-    fn create_decoder(&mut self) {
+    fn create_decoder(&mut self, message: CreateDecoder, reply: Reply<CreateDecoderResponse>) {
         let decoder = match create_video_decoder_in_set(
             self.hosted_decoders,
             &CodecQuery::new(&self.codec),
-            &self.codec_initialization_data,
-            self.first_hosted_decoder_index,
-            self.decoder_search,
+            &message.codec_initialization_data,
+            message.first_hosted_decoder_index,
+            message.decoder_search,
         ) {
             Ok(decoder) => decoder,
             Err(error) => {
-                self.fail(error);
+                self.session_failure = Some(error.clone());
+                reply.send(CreateDecoderResponse {
+                    result: crate::ipc_types::Media_DecoderCreationResult::Failed(error),
+                });
                 return;
             }
         };
         let mut created_decoder = decoder.decoder;
         self.reported_decoder_name = created_decoder.name();
-        self.post(video_decoder_client::messages::DecoderCreated {
-            decoder_id: self.decoder_id,
-            hosted_decoder_index: decoder.index,
-            name: self.reported_decoder_name.as_str().into(),
-            restricts_to_base_layer: created_decoder.restricts_to_base_layer(),
+        reply.send(CreateDecoderResponse {
+            result: crate::ipc_types::Media_DecoderCreationResult::Created(crate::ipc_types::Media_HostedDecoderInfo {
+                hosted_decoder_index: decoder.index,
+                name: self.reported_decoder_name.as_str().into(),
+                restricts_to_base_layer: created_decoder.restricts_to_base_layer(),
+            }),
         });
         let wait_state = self.wait_state.clone();
         created_decoder.set_storage_freed_callback(Some(Box::new(move || {
@@ -254,16 +265,20 @@ impl DecoderSessionThread {
     }
 
     fn fail(&mut self, error: DecoderError) {
-        self.failure = Some(error);
-        self.report_failure();
+        self.session_failure = Some(error);
+        self.report_session_failure();
     }
 
-    fn report_failure(&self) {
-        assert!(self.failure.is_some());
+    fn report_session_failure(&self) {
+        assert!(self.session_failure.is_some());
+        self.report_error(self.session_failure.clone().unwrap());
+    }
+
+    fn report_error(&self, error: DecoderError) {
         self.post(video_decoder_client::messages::DecoderFailed {
             decoder_id: self.decoder_id,
             generation: self.generation,
-            error: self.failure.clone().unwrap(),
+            error,
         });
     }
 
@@ -291,13 +306,6 @@ impl DecoderSessionThread {
         self.post(video_decoder_client::messages::DecoderRenamed {
             decoder_id: self.decoder_id,
             name: self.reported_decoder_name.as_str().into(),
-        });
-    }
-
-    fn acknowledge_submission(&mut self) {
-        self.report_whether_any_decode_is_in_progress();
-        self.post(video_decoder_client::messages::CodedFrameConsumed {
-            decoder_id: self.decoder_id,
         });
     }
 
@@ -350,8 +358,7 @@ impl DecoderSessionThread {
     }
 
     fn decode_submission(&mut self, submission: &mut Submission) {
-        if self.failure.is_some() || self.is_superseded_by_flush(submission.generation) {
-            self.acknowledge_submission();
+        if self.session_failure.is_some() || self.is_superseded_by_flush(submission.generation) {
             return;
         }
 
@@ -359,7 +366,6 @@ impl DecoderSessionThread {
             Ok(coded_frame) => coded_frame,
             Err(error) => {
                 self.fail(error);
-                self.acknowledge_submission();
                 return;
             }
         };
@@ -370,44 +376,44 @@ impl DecoderSessionThread {
             submission.intent,
         );
         if let Err(error) = receive_result {
-            self.fail(error);
+            // Only a frame's own failure leaves the decoder usable.
+            if error.category() == DecoderErrorCategory::Corrupted {
+                self.report_error(error);
+            } else {
+                self.fail(error);
+            }
         } else {
             self.report_decoder_name_if_changed();
             self.output_target = submission.output_target;
             self.take_outputs();
         }
-        self.acknowledge_submission();
     }
 
-    fn drain_to_end_of_stream(&mut self, generation: u32) {
-        if self.is_superseded_by_flush(generation) {
+    fn drain_to_end_of_stream(&mut self, reply: Reply<SignalEndOfStreamResponse>) {
+        if self.is_superseded_by_flush(self.generation) {
             return;
         }
-        if self.failure.is_none() {
+        if self.session_failure.is_none() {
             self.decoder.as_mut().unwrap().signal_end_of_stream();
             self.output_target = None;
-            if !self.take_outputs() {
+            if self.take_outputs() == TakenOutputs::Abandoned {
                 return;
             }
         }
-        self.post(video_decoder_client::messages::DecoderDrained {
-            decoder_id: self.decoder_id,
-            generation: self.generation,
-        });
+        reply.send(SignalEndOfStreamResponse {});
     }
 
     fn apply_flush(&mut self, generation: u32) {
         self.generation = generation;
         self.output_target = None;
-        if self.failure.is_some() {
-            self.report_failure();
+        if self.session_failure.is_some() {
+            self.report_session_failure();
             return;
         }
         self.decoder.as_mut().unwrap().flush();
     }
 
-    // Returns whether the decoder was drained or needs more input, rather than being abandoned or failing.
-    fn take_outputs(&mut self) -> bool {
+    fn take_outputs(&mut self) -> TakenOutputs {
         loop {
             let error = match self
                 .decoder
@@ -416,7 +422,9 @@ impl DecoderSessionThread {
                 .take_next_output(&ColorMetadata::default(), self.output_target)
             {
                 Ok(frame) => {
-                    self.send_frame(frame);
+                    if !self.send_frame(frame) {
+                        return TakenOutputs::Abandoned;
+                    }
                     continue;
                 }
                 Err(error) => error,
@@ -424,11 +432,15 @@ impl DecoderSessionThread {
 
             let category = error.category();
             if category == DecoderErrorCategory::NeedsMoreInput || category == DecoderErrorCategory::EndOfStream {
-                return true;
+                return TakenOutputs::Exhausted;
             }
             if category != DecoderErrorCategory::TryAgain {
+                if category == DecoderErrorCategory::Corrupted {
+                    self.report_error(error);
+                    continue;
+                }
                 self.fail(error);
-                return false;
+                return TakenOutputs::Exhausted;
             }
 
             // Every slot is held by the client, so wait for it to release one. A flush or exit means the frames
@@ -452,12 +464,13 @@ impl DecoderSessionThread {
             }
             wait_state.storage_was_freed = false;
             if wait_state.exit_requested || wait_state.newest_requested_generation != self.generation {
-                return false;
+                return TakenOutputs::Abandoned;
             }
         }
     }
 
-    fn send_frame(&mut self, frame: Arc<VideoFrame>) {
+    // Returns whether the client was sent the frame, rather than the decoder failing.
+    fn send_frame(&mut self, frame: Arc<VideoFrame>) -> bool {
         let metadata = VideoFrameMetadata::for_frame(&frame);
         let pixels = frame
             .storage()
@@ -465,21 +478,28 @@ impl DecoderSessionThread {
             .duplicate()
             .expect("A decoded frame's pixels can be sent");
 
+        let mut frame_was_sent = false;
         let mut should_close_connection = false;
         let mut should_stall = false;
         self.connection.with_target(|connection| {
-            // The frame is held before the client hears of it, so that its release cannot arrive first.
-            let frame_id = connection.hold_frame_until_released(frame);
-            connection.post(video_decoder_client::messages::FrameDecoded {
-                decoder_id: self.decoder_id,
-                generation: self.generation,
-                frame_id,
-                metadata,
-                pixels,
+            frame_was_sent = connection.send_frame_held_until_released(frame, |frame_id| {
+                video_decoder_client::messages::FrameDecoded {
+                    decoder_id: self.decoder_id,
+                    generation: self.generation,
+                    frame_id,
+                    metadata,
+                    pixels,
+                }
             });
             should_close_connection = connection.should_close_after_decoding_frame();
             should_stall = connection.should_stall_after_decoding_frame();
         });
+        if !frame_was_sent {
+            self.fail(DecoderError::with_description(
+                DecoderErrorCategory::IO,
+                "A decoded frame could not be sent",
+            ));
+        }
         if should_close_connection {
             self.close_connection();
         }
@@ -489,6 +509,7 @@ impl DecoderSessionThread {
                 wait_state = self.wait_state.condition.wait(wait_state).unwrap();
             }
         }
+        frame_was_sent
     }
 
     fn close_connection(&self) {
@@ -518,7 +539,7 @@ pub struct VideoDecoderServerConnection {
     dispatcher: ClientDispatcherSlot,
     died: AtomicBool,
     weakable: Mutex<Option<ThreadSafeWeakable<VideoDecoderServerConnection>>>,
-    on_death: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_death: Mutex<Option<OnDeath>>,
 
     event_loop: EventLoopHandle,
     hosted_decoders: &'static [VideoDecoderRegistration],
@@ -570,7 +591,7 @@ impl VideoDecoderServerConnection {
         connection
     }
 
-    pub fn set_on_death(&self, on_death: Option<Box<dyn FnOnce() + Send>>) {
+    pub fn set_on_death(&self, on_death: Option<OnDeath>) {
         *self.on_death.lock().unwrap() = on_death;
     }
 
@@ -610,7 +631,7 @@ impl VideoDecoderServerConnection {
         // A process that exits here does not wait for its decoders, which may be stuck on their device for good.
         let on_death = self.on_death.lock().unwrap().take();
         if let Some(on_death) = on_death {
-            on_death();
+            on_death(self.connection.peer_misbehavior());
         }
         // The client may still be showing frames in the slots held for it, so nothing may decode into them anymore.
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
@@ -639,6 +660,23 @@ impl VideoDecoderServerConnection {
         held_frames.next_held_frame_id = held_frames.next_held_frame_id.wrapping_add(1);
         held_frames.frames.insert(frame_id, frame);
         frame_id
+    }
+
+    // Callable from the decoder threads. Returns whether the client was sent the frame, which is held until the client
+    // releases it if so.
+    fn send_frame_held_until_released(
+        &self,
+        frame: Arc<VideoFrame>,
+        message_for_frame_id: impl FnOnce(u64) -> video_decoder_client::messages::FrameDecoded,
+    ) -> bool {
+        // The frame is held before the client hears of it, so that its release cannot arrive first.
+        let frame_id = self.hold_frame_until_released(frame);
+        if self.connection.post(message_for_frame_id(frame_id)).is_ok() {
+            return true;
+        }
+        let frame = self.held_frames.lock().unwrap().frames.remove(&frame_id);
+        drop(frame);
+        false
     }
 
     // Likewise, a decoder stops making progress once it has decoded this many frames, until the connection closes.
@@ -670,48 +708,25 @@ fn count_down_decoded_frame(frames_remaining: &AtomicU32) -> bool {
 }
 
 impl video_decoder_server::Handler for Arc<VideoDecoderServerConnection> {
-    fn decoder_capabilities(
+    fn create_decoder(
         &mut self,
-        message: video_decoder_server::messages::DecoderCapabilities,
-    ) -> Result<video_decoder_server::messages::DecoderCapabilitiesResponse, Misbehavior> {
-        if track_type_from_codec_id(message.codec.codec_id()) != TrackType::Video {
-            return Ok(video_decoder_server::messages::DecoderCapabilitiesResponse { capabilities: None });
-        }
-        Ok(video_decoder_server::messages::DecoderCapabilitiesResponse {
-            capabilities: video_decoder_set_capabilities(self.hosted_decoders, &CodecQuery::new(&message.codec)),
-        })
-    }
-
-    fn create_decoder(&mut self, message: video_decoder_server::messages::CreateDecoder) -> Result<(), Misbehavior> {
+        message: CreateDecoder,
+        reply: Reply<CreateDecoderResponse>,
+    ) -> Result<(), Misbehavior> {
         if self.sessions.lock().unwrap().contains_key(&message.decoder_id) {
             return Err(Misbehavior("create_decoder: decoder ID already exists"));
         }
+        let decoder_id = message.decoder_id;
         let session = DecoderSession::create(
             self.make_weak_ref(),
             self.event_loop.clone(),
             self.hosted_decoders,
-            message.decoder_id,
-            message.generation,
-            message.codec,
-            message.first_hosted_decoder_index,
-            message.decoder_search,
-            message.codec_initialization_data,
+            message,
+            reply,
         );
-        let session = match session {
-            Ok(session) => session,
-            Err(error) => {
-                self.post(video_decoder_client::messages::DecoderFailed {
-                    decoder_id: message.decoder_id,
-                    generation: message.generation,
-                    error: DecoderError::format(
-                        DecoderErrorCategory::Memory,
-                        format_args!("Could not start a video decoder: {error}"),
-                    ),
-                });
-                return Ok(());
-            }
-        };
-        self.sessions.lock().unwrap().insert(message.decoder_id, session);
+        if let Ok(session) = session {
+            self.sessions.lock().unwrap().insert(decoder_id, session);
+        }
         Ok(())
     }
 
@@ -743,12 +758,13 @@ impl video_decoder_server::Handler for Arc<VideoDecoderServerConnection> {
     fn submit_coded_frame(
         &mut self,
         message: video_decoder_server::messages::SubmitCodedFrame,
+        reply: Reply<SubmitCodedFrameResponse>,
     ) -> Result<(), Misbehavior> {
         let sessions = self.sessions.lock().unwrap();
         let Some(session) = sessions.get(&message.decoder_id) else {
             return Ok(());
         };
-        session.enqueue(Command::Submission(Submission {
+        let submission = Submission {
             generation: message.generation,
             ring_offset: message.ring_offset,
             size: message.size,
@@ -761,18 +777,18 @@ impl video_decoder_server::Handler for Arc<VideoDecoderServerConnection> {
             new_codec_configuration: message.new_codec_configuration,
             intent: message.intent,
             output_target: message.output_target,
-        }));
+        };
+        session.enqueue(Command::Submission(submission, reply));
         Ok(())
     }
 
     fn signal_end_of_stream(
         &mut self,
-        message: video_decoder_server::messages::SignalEndOfStream,
+        message: SignalEndOfStream,
+        reply: Reply<SignalEndOfStreamResponse>,
     ) -> Result<(), Misbehavior> {
         if let Some(session) = self.sessions.lock().unwrap().get(&message.decoder_id) {
-            session.enqueue(Command::EndOfStream {
-                generation: message.generation,
-            });
+            session.enqueue(Command::EndOfStream(reply));
         }
         Ok(())
     }
@@ -806,3 +822,6 @@ impl Drop for VideoDecoderServerConnection {
         self.revoke_weak_refs();
     }
 }
+
+#[cfg(test)]
+mod tests;

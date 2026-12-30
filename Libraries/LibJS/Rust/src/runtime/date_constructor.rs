@@ -4,22 +4,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{Date, make_date, make_day, make_time, time_clip, utc_time};
 use crate::runtime::date_parser::DateParser;
 use crate::runtime::date_prototype::{this_time_value, to_date_string};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::native_function::{NativeFunction, RawNativeFunctionPointer, define_constructor, raw_native};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -28,29 +25,31 @@ use crate::runtime::value::PreferredType;
 use crate::runtime::value_conversions::to_integer_or_infinity;
 use crate::utf16::Utf16View;
 
+#[inline]
 fn parse_date_string(vm: &Vm, date_string: Utf16View<'_>) -> f64 {
-    let result = DateParser::parse(date_string);
-    if result.is_nan() {
-        // NB: The view can be into the string an unresolved substring was taken from, which a collection may free
-        //     once the hook runs code that resolves the substring.
-        let date_string = date_string.to_utf16_string();
-        (vm.host_unrecognized_date_string())(vm, Utf16View::of_string(&date_string));
+    if let Some(result) = parse_recognized_date_string(date_string) {
+        return result;
     }
-    result
+    // NB: The view can be into the string an unresolved substring was taken from, which a collection may free once the
+    //     hook runs code that resolves the substring.
+    let date_string = date_string.to_utf16_string();
+    (vm.host_unrecognized_date_string())(vm, Utf16View::of_string(&date_string));
+    f64::NAN
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct DateConstructor {
-    base: NativeFunction,
+/// The time value of a date string that parses, which JIT code also calls, or `None` for a string that does not, for
+/// which the host is told, which may run code.
+pub(crate) fn parse_recognized_date_string(date_string: Utf16View<'_>) -> Option<f64> {
+    let result = DateParser::parse(date_string);
+    (!result.is_nan()).then_some(result)
 }
 
-define_native_function_class!(
-    DateConstructor,
-    initialize: DateConstructor::initialize,
-    call: DateConstructor::call,
-    construct: DateConstructor::construct
-);
+/// %Date.now%, which JIT code calls without a native frame.
+pub(crate) static NOW_FUNCTION: RawNativeFunctionPointer = raw_native!(DateConstructor::now);
+/// %Date.parse%, which JIT code calls without a native frame.
+pub(crate) static PARSE_FUNCTION: RawNativeFunctionPointer = raw_native!(DateConstructor::parse);
+
+define_constructor!(DateConstructor, Date);
 
 /// The argument at `index` as a Number, or `fallback` if there is no such argument.
 fn argument_or(vm: &Vm, index: usize, fallback: f64) -> ThrowCompletionOr<f64> {
@@ -61,43 +60,21 @@ fn argument_or(vm: &Vm, index: usize, fallback: f64) -> ThrowCompletionOr<f64> {
 }
 
 impl DateConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DateConstructor> {
-        realm.create_object(vm, |_| DateConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Date.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 21.4.3.3 Date.prototype, https://tc39.es/ecma262/#sec-date.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().date_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().date_prototype(vm));
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, name, function, length, attr, None);
         };
-        define_native_function(&names.now, raw_native!(DateConstructor::now), 0);
-        define_native_function(&names.parse, raw_native!(DateConstructor::parse), 1);
+        define_native_function(&names.now, NOW_FUNCTION, 0);
+        define_native_function(&names.parse, PARSE_FUNCTION, 1);
         define_native_function(&names.UTC, raw_native!(DateConstructor::utc), 7);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(7),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 7);
     }
 
     // 21.4.2.1 Date ( ...values ), https://tc39.es/ecma262/#sec-date
@@ -105,10 +82,10 @@ impl DateConstructor {
     #[allow(clippy::unnecessary_wraps, reason = "[[Call]] can throw for other functions")]
     fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
         // 1. If NewTarget is undefined, return ToDateString(SystemUTCEpochMilliseconds()).
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_utf16_string(
             vm,
             to_date_string(system_utc_epoch_milliseconds()),
-        )))
+        ))
     }
 
     // 21.4.2.1 Date ( ...values ), https://tc39.es/ecma262/#sec-date
@@ -195,6 +172,16 @@ impl DateConstructor {
             }
         };
 
+        Self::create_date_object(vm, realm, new_target, date_value)
+    }
+
+    /// The steps of the Date constructor after it computed the time value, which JIT code also calls.
+    pub(crate) fn create_date_object(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        new_target: Gc<FunctionObject>,
+        date_value: f64,
+    ) -> ThrowCompletionOr<Gc<Object>> {
         // 6. Let O be ? OrdinaryCreateFromConstructor(NewTarget, "%Date.prototype%", « [[DateValue]] »).
         // 7. Set O.[[DateValue]] to dv.
         // 8. Return O.

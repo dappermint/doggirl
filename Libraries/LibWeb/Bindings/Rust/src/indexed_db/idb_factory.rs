@@ -10,14 +10,14 @@
 //! IDBFactory, https://w3c.github.io/IndexedDB/#factory-interface
 
 use ak::Utf16String;
-use libjs_rust::api::{Array, Gc, Must, Object, PrimitiveString, PropertyKey, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Array, Gc, Must, Object, PropertyKey, Realm, Trace, Value, Vm};
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::event::Event;
 use crate::indexed_db::idb_open_db_request::IDBOpenDBRequest;
 use crate::indexed_db::idb_request::AnyIDBRequest;
 use crate::indexed_db::internal::algorithms::{
@@ -72,14 +72,11 @@ impl IDBFactory {
         // 3. Let storageKey be the result of running obtain a storage key given environment.
         //    If failure is returned, then throw a "SecurityError" DOMException and abort these steps.
         let Some(storage_key) = obtain_a_storage_key(&relevant_settings_object(realm.global_object())) else {
-            return Err(Exception::Dom(
-                "SecurityError",
-                Utf16String::from_utf8("Failed to obtain a storage key"),
-            ));
+            return Err(Exception::dom("SecurityError", "Failed to obtain a storage key"));
         };
 
         // 4. Let request be a new open request.
-        let request = IDBOpenDBRequest::create(vm, realm);
+        let request = IDBOpenDBRequest::create(vm);
 
         // 5. Run these steps in parallel:
         // NB: We could defer these steps, but it wouldn't be observable anyway, since open_a_database_connection() will
@@ -115,13 +112,9 @@ impl IDBFactory {
                                 request.set_done(true);
 
                                 // 4. Fire an event named error at request with its bubbles and cancelable attributes initialized to true.
-                                request.event_target().dispatch_event(&CppEvent::create(
-                                    request.realm(),
-                                    "error",
-                                    true,
-                                    true,
-                                    false,
-                                ));
+                                request
+                                    .event_target()
+                                    .dispatch_event(Event::create("error", true, true, false));
                             }
                             // 2. Otherwise:
                             Ok(connection) => {
@@ -132,13 +125,9 @@ impl IDBFactory {
                                 request.set_done(true);
 
                                 // 3. Fire an event named success at request.
-                                request.event_target().dispatch_event(&CppEvent::create(
-                                    request.realm(),
-                                    "success",
-                                    false,
-                                    false,
-                                    false,
-                                ));
+                                request
+                                    .event_target()
+                                    .dispatch_event(Event::create("success", false, false, false));
                             }
                         }
                     }),
@@ -165,10 +154,7 @@ impl IDBFactory {
 
             // 2. If a is "invalid value" or "invalid type", throw a "DataError" DOMException.
             if a.is_invalid() {
-                return Err(Exception::Dom(
-                    "DataError",
-                    Utf16String::from_utf8("Failed to convert a value to a key"),
-                ));
+                return Err(Exception::dom("DataError", "Failed to convert a value to a key"));
             }
 
             // 3. Let b be the result of converting a value to a key with second. Rethrow any exceptions.
@@ -176,10 +162,7 @@ impl IDBFactory {
 
             // 4. If b is "invalid value" or "invalid type", throw a "DataError" DOMException.
             if b.is_invalid() {
-                return Err(Exception::Dom(
-                    "DataError",
-                    Utf16String::from_utf8("Failed to convert a value to a key"),
-                ));
+                return Err(Exception::dom("DataError", "Failed to convert a value to a key"));
             }
 
             // 5. Return the results of comparing two keys with a and b.
@@ -200,14 +183,11 @@ impl IDBFactory {
         // 2. Let storageKey be the result of running obtain a storage key given environment.
         //    If failure is returned, then throw a "SecurityError" DOMException and abort these steps.
         let Some(storage_key) = obtain_a_storage_key(&relevant_settings_object(realm.global_object())) else {
-            return Err(Exception::Dom(
-                "SecurityError",
-                Utf16String::from_utf8("Failed to obtain a storage key"),
-            ));
+            return Err(Exception::dom("SecurityError", "Failed to obtain a storage key"));
         };
 
         // 3. Let request be a new open request.
-        let request = IDBOpenDBRequest::create(vm, realm);
+        let request = IDBOpenDBRequest::create(vm);
 
         // 4. Run these steps in parallel:
         // NB: We could defer these steps, but it wouldn't be observable anyway, since delete_a_database() will
@@ -220,7 +200,7 @@ impl IDBFactory {
             storage_key,
             name,
             AnyIDBRequest::IDBOpenDBRequest(request),
-            create_function_with(vm, (realm, request), |vm, &(realm, request), result: DeleteResult| {
+            create_function_with(vm, request, |vm, &request, result: DeleteResult| {
                 // 2. Set request’s processed flag to true.
                 let request = AnyIDBRequest::IDBOpenDBRequest(request);
                 request.set_processed(true);
@@ -228,27 +208,23 @@ impl IDBFactory {
                 // 3. Queue a database task to run these steps:
                 queue_a_database_task(
                     vm,
-                    create_function(vm, (realm, request, result), |vm, &(realm, request, ref result), ()| {
+                    create_function(vm, (request, result), |vm, &(request, ref result), ()| {
                         match result {
                             // 1. If result is an error, set request’s error to result, set request’s done flag to true, and fire an event
                             //    named error at request with its bubbles and cancelable attributes initialized to true.
                             Err(error) => {
                                 request.set_error(vm, Some(error.clone()));
                                 request.set_done(true);
-                                request.event_target().dispatch_event(&CppEvent::create(
-                                    request.realm(),
-                                    "error",
-                                    true,
-                                    true,
-                                    false,
-                                ));
+                                request
+                                    .event_target()
+                                    .dispatch_event(Event::create("error", true, true, false));
                             }
                             // 2. Otherwise, set request’s result to undefined, set request’s done flag to true, and fire a version change
                             //    event named success at request with result and null.
                             Ok(value) => {
                                 request.set_result(Value::UNDEFINED);
                                 request.set_done(true);
-                                fire_a_version_change_event(vm, realm, "success", request.event_target(), *value, None);
+                                fire_a_version_change_event(vm, "success", request.event_target(), *value, None);
                             }
                         }
                     }),
@@ -273,13 +249,7 @@ impl IDBFactory {
         // 2. Let storageKey be the result of running obtain a storage key given environment.
         //    If failure is returned, then return a promise rejected with a "SecurityError" DOMException
         let Some(storage_key) = obtain_a_storage_key(&relevant_settings_object(realm.global_object())) else {
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("Failed to obtain a storage key"),
-                ),
-            );
+            promise.reject_with_exception(vm, Exception::dom("SecurityError", "Failed to obtain a storage key"));
             return Ok(promise.load(cx));
         };
 
@@ -289,10 +259,7 @@ impl IDBFactory {
         // 4. Run these steps in parallel:
         let _ = storage_key;
         let Some(client_id) = remote::client_for(vm, realm) else {
-            promise.reject_with_exception(
-                vm,
-                Exception::Dom("UnknownError", Utf16String::from_utf8("The databases can't be reached")),
-            );
+            promise.reject_with_exception(vm, Exception::dom("UnknownError", "The databases can't be reached"));
             return Ok(promise.load(cx));
         };
         // NB: The backend determines the database set in step 4.1 and filters version 0 in step 4.3.1.
@@ -357,8 +324,8 @@ fn resolve_database_info_list_promise(vm: &Vm, realm: Gc<Realm>, promise: Stored
         // 4.3.3. Set info’s name dictionary member to db’s name.
         info.create_data_property(
             vm,
-            &PropertyKey::from_utf8("name"),
-            Value::from_string(PrimitiveString::create(vm, name)),
+            const { &PropertyKey::from_constant_string("name") },
+            Value::from_utf16_string(vm, name),
             None,
             None,
         )
@@ -370,7 +337,7 @@ fn resolve_database_info_list_promise(vm: &Vm, realm: Gc<Realm>, promise: Stored
         )]
         info.create_data_property(
             vm,
-            &PropertyKey::from_utf8("version"),
+            const { &PropertyKey::from_constant_string("version") },
             Value::from_f64(version as f64),
             None,
             None,

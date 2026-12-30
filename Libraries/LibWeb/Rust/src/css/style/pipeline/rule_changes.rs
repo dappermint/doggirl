@@ -16,16 +16,63 @@ use super::bloom::AncestorFilter;
 use super::matching::{ElementMatch, Matcher};
 use super::records::{MatchList, RetainedRecords};
 use super::rules::{BoundSegment, RuleIndex, ScopeGroupID};
-use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+use crate::css::property_metadata::{
+    FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, longhand_is_logical_alias, property_logical_group,
+};
+use crate::css::style_value::StyleValueData;
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
+
+/// A set of rule index entries, by their number.
+#[derive(Default)]
+pub(super) struct EntrySet {
+    holds: Vec<bool>,
+    first: usize,
+}
+
+impl EntrySet {
+    pub(super) fn of(entries: impl Iterator<Item = u32> + Clone) -> Self {
+        let Some(last) = entries.clone().max() else {
+            return Self::default();
+        };
+        let mut holds = vec![false; last as usize + 1];
+        let mut first = last as usize;
+        for entry in entries {
+            holds[entry as usize] = true;
+            first = first.min(entry as usize);
+        }
+        Self { holds, first }
+    }
+
+    pub(super) fn contains(&self, entry: u32) -> bool {
+        self.holds.get(entry as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether the set starts after every entry of `matched`, which is in index order.
+    pub(super) fn starts_after(&self, matched: &[u32]) -> bool {
+        matched.last().is_none_or(|&entry| (entry as usize) < self.first)
+    }
+
+    /// Whether the set holds any entry of `matched`, which is in index order.
+    ///
+    /// OPTIMIZATION: Rules that arrive are indexed last, so those a script or a media query keeps changing are at the
+    ///               end. Only the entries from the first one of the set on are looked up.
+    pub(super) fn contains_any(&self, matched: &[u32]) -> bool {
+        debug_assert!(matched.is_sorted());
+        matched
+            .iter()
+            .rev()
+            .take_while(|&&entry| entry as usize >= self.first)
+            .any(|&entry| self.contains(entry))
+    }
+}
 
 /// The entries of the rule index an update changed.
 #[derive(Default)]
 pub(super) struct RuleIndexChanges {
-    /// By their number, whether each entry died or moved against another in the cascade order: an
-    /// element that matched one is restyled.
-    before: Vec<bool>,
+    /// The entries that died or moved against another in the cascade order: an element that matched
+    /// one is restyled.
+    before: EntrySet,
     /// Whether `before` holds any entry.
     left_any: bool,
     /// The entries that arrived, in the buckets the index holds them in: an element that matches
@@ -130,7 +177,7 @@ impl<'a> RestyleWalk<'a> {
         let Some(facts) = self.state.projection.facts(node) else {
             return true;
         };
-        if changes.left_any && matched.iter().any(|&entry| changes.before[entry as usize]) {
+        if changes.left_any && changes.before.contains_any(matched) {
             return true;
         }
         if changes.arrived_entries == 0 || facts.dispatch_bloom(true) & self.reaching_bits == 0 {
@@ -157,7 +204,7 @@ impl<'a> RestyleWalk<'a> {
             matched_one = match (held, self.last_list) {
                 (Some(matched), Some((list, answer))) if std::sync::Arc::ptr_eq(matched, list) => answer,
                 (Some(matched), _) => {
-                    let answer = matched.iter().any(|&entry| changes.before[entry as usize]);
+                    let answer = changes.before.contains_any(matched);
                     self.last_list = Some((matched, answer));
                     answer
                 }
@@ -286,11 +333,7 @@ impl RuleIndexChanges {
         regrouped: Vec<Regrouped>,
         conditions_moved_alone: bool,
     ) -> Self {
-        let mut before = vec![false; index.entries.len()];
         let mut scopes: Vec<TreeScopeID> = Vec::new();
-        for &id in died.iter().chain(moved) {
-            before[id as usize] = true;
-        }
         let mut groups: Vec<ScopeGroupID> = Vec::new();
         for &id in died.iter().chain(moved).chain(added) {
             // NB: A user agent entry that died may have no entry of its number any more.
@@ -314,7 +357,7 @@ impl RuleIndexChanges {
         }
         Self {
             left_any: !died.is_empty() || !moved.is_empty(),
-            before,
+            before: EntrySet::of(died.iter().chain(moved).copied()),
             arrived: match added.is_empty() {
                 true => RuleIndex::default(),
                 false => index.buckets_of(added),
@@ -345,6 +388,11 @@ impl RuleIndexChanges {
         !self.died.is_empty()
     }
 
+    /// Whether `entry` died or moved against another in the cascade order.
+    pub(super) fn entry_left(&self, entry: u32) -> bool {
+        self.before.contains(entry)
+    }
+
     /// The entries that died.
     pub(super) fn died(&self) -> &[u32] {
         &self.died
@@ -353,13 +401,6 @@ impl RuleIndexChanges {
     /// Whether no entry changed.
     pub(super) fn is_empty(&self) -> bool {
         self.scopes.is_empty()
-    }
-
-    /// Whether entries or their cascade ordering moved in a way that invalidates cached
-    /// declaration lookup answers. Attaching or detaching an already-indexed shadow scope group
-    /// leaves every indexed entry number and rule identity intact.
-    pub(super) fn invalidates_matched_declarations(&self) -> bool {
-        self.left_any || self.user_agent_moved || self.arrived_entries > 0 || !self.let_go.is_empty()
     }
 
     /// What tells whether the changes reach an element no walk of the records finds, by what it matched.
@@ -388,6 +429,11 @@ impl RuleIndexChanges {
         pool: Option<&rayon::ThreadPool>,
         mut visit: impl FnMut(StyleNodeID, Restyled),
     ) {
+        // The roots cover the affected scopes with retained styles to check, including
+        // regrouped trees. The style traversal itself handles any already rematching in full.
+        if roots.is_empty() {
+            return;
+        }
         if self.arrived_entries == 0 && self.regrouped.is_empty() {
             if !self.left_any {
                 return;
@@ -420,7 +466,7 @@ impl RuleIndexChanges {
                     };
                     let key = std::sync::Arc::as_ptr(matched) as *const () as usize;
                     let outcome = by_list.entry(key).or_insert_with(|| {
-                        if !matched.iter().any(|&entry| self.before[entry as usize]) {
+                        if !self.before.contains_any(matched) {
                             return LeftOutcome::Unchanged;
                         }
                         if keeps_styles && let Some(kept) = self.matches_keeping_style(state, index, matched, &[]) {
@@ -503,9 +549,9 @@ impl RuleIndexChanges {
         let stayed: SmallVec<[u32; 16]> = matched
             .iter()
             .copied()
-            .filter(|&entry| !self.before[entry as usize])
+            .filter(|&entry| !self.before.contains(entry))
             .collect();
-        let left = matched.iter().copied().filter(|&entry| self.before[entry as usize]);
+        let left = matched.iter().copied().filter(|&entry| self.before.contains(entry));
         if !all_lose_every_longhand(state, index, &self.let_go, left.chain(arrived.iter().copied()), &stayed) {
             return None;
         }
@@ -664,14 +710,6 @@ fn loses_every_longhand(
         return false;
     }
     let rule = index.rule_of_view(view);
-    *reads_left = reads_left.saturating_sub(stayed.len());
-    // NB: The entries of a rule decide by the greatest specificity among them.
-    if stayed
-        .iter()
-        .any(|&other| index.rule_of_view(entries.view(other as usize)) == rule)
-    {
-        return false;
-    }
     let declared = state.rules.declared_properties_of(rule);
     if declared.is_empty()
         || !declared.iter().all(|declaration| {
@@ -680,10 +718,16 @@ fn loses_every_longhand(
     {
         return false;
     }
-    let priority = cascade_key_of(placement, view, false);
-    // NB: Collect only the stayed entries that outrank `entry` once rather than re-reading views
-    //     and placements for every declaration in `declared`.
-    let mut above_rules: SmallVec<[RuleID; 8]> = SmallVec::new();
+    // NB: Entries of one group, origin and layer cascade by these alone.
+    let order = |placement: &super::rules::EntryPlacement, view: super::rules::EntryView<'_>| {
+        (view.specificity(), placement.sheet_rank, view.rule_rank())
+    };
+    let own_order = order(placement, view);
+    // OPTIMIZATION: Most entries that lose do so to one of the first above them, so stop as soon as each
+    //               longhand is taken rather than find everything above `entry` first.
+    // NB: Another entry of the same rule may stay. Above `entry`, it counts as those of other rules do. Below it,
+    //     the rule still loses each longhand to the same entries without `entry`.
+    let mut kept: SmallVec<[u16; 8]> = declared.iter().map(|declaration| declaration.property()).collect();
     for &other in stayed.iter().rev() {
         if *reads_left == 0 {
             return false;
@@ -695,49 +739,47 @@ fn loses_every_longhand(
             || other_placement.group != placement.group
             || other_placement.origin != placement.origin
             || other_placement.layer_rank != placement.layer_rank
-            || cascade_key_of(other_placement, other_view, false) <= priority
+            || order(other_placement, other_view) <= own_order
         {
             continue;
         }
-        above_rules.push(index.rule_of_view(other_view));
+        let above_rule = index.rule_of_view(other_view);
+        let above = state.rules.declared_properties_of(above_rule);
+        *reads_left = reads_left.saturating_sub(above.len() * kept.len());
+        kept.retain(|property| !takes_longhand(state, above_rule, above, *property));
+        if kept.is_empty() {
+            return true;
+        }
     }
-    if above_rules.is_empty() {
-        return false;
-    }
-    declared.iter().all(|declaration| {
-        let property = declaration.property();
-        above_rules.iter().any(|&above_rule| {
-            if *reads_left == 0 {
-                return false;
-            }
-            let above = state.rules.declared_properties_of(above_rule);
-            *reads_left = reads_left.saturating_sub(above.len());
-            above
-                .iter()
-                .any(|above| above.property() == property && !above.important())
-        })
-    })
+    false
 }
 
-fn cascade_key_of(
-    placement: &super::rules::EntryPlacement,
-    entry: super::rules::EntryView<'_>,
-    important: bool,
-) -> (ScopeGroupID, CascadePriority) {
-    (
-        placement.group,
-        CascadePriority::new(PriorityInputs {
-            origin: placement.origin,
-            important,
-            context_depth: 0,
-            element_attachment: ElementAttachment::Rule,
-            layer_rank: placement.layer_rank,
-            specificity: entry.specificity(),
-            scope_proximity: u32::MAX,
-            sheet_rank: placement.sheet_rank,
-            rule_rank: entry.rule_rank(),
-        }),
-    )
+/// Whether the longhand `property` goes to `rule`, which declares `declared`, or to what is above it.
+fn takes_longhand(state: &RetainedState, rule: RuleID, declared: &[DeclarationEntry], property: u16) -> bool {
+    // NB: Of a logical property and its physical counterpart, a rule decides both with the later one. Which of its
+    //     group is the counterpart depends on the writing mode, so take each of the other kind for it.
+    let may_decide = |other: u16| {
+        other == property
+            || (property_logical_group(property).is_some()
+                && property_logical_group(property) == property_logical_group(other)
+                && longhand_is_logical_alias(property) != longhand_is_logical_alias(other))
+    };
+    // `revert-rule` leaves the longhand to the next rule below, and a value may become it once substituted.
+    let may_revert_rule = |index: usize, declaration: &DeclarationEntry| match declaration.operator() {
+        CascadeOperator::RevertRule => true,
+        CascadeOperator::Declared => matches!(
+            state.rules.declarations_of(rule).written(index).data(),
+            StyleValueData::Unresolved(_) | StyleValueData::PendingSubstitution { .. }
+        ),
+        _ => false,
+    };
+    declared
+        .iter()
+        .any(|declaration| declaration.property() == property && !declaration.important())
+        && !declared
+            .iter()
+            .enumerate()
+            .any(|(index, declaration)| may_decide(declaration.property()) && may_revert_rule(index, declaration))
 }
 
 /// Where the declarations of `entry` of the given importance stand in the cascade order against

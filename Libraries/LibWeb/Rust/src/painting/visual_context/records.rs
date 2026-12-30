@@ -8,8 +8,10 @@
 //! document's state, and the records the builder keeps per box.
 
 use super::{ClipNodeIndex, ContextRef, EffectNodeIndex, SpatialNodeIndex, VisualContextTree, dirty, scroll_state};
+use crate::css::css_pixels::CssPixelPoint;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::host::FfiCompositorAnimationPublishOutcome;
+use crate::painting::space::SpacesOfBox;
 use crate::painting::visual_animation::VisualAnimation;
 
 #[derive(Clone, Default)]
@@ -34,6 +36,8 @@ pub struct VisualContextState {
     pub(crate) backgrounds_clipped_by_other_boxes: crate::cow_map::CowSet<NodeSlotId>,
     // Subtrees queried by effects whose positioned descendants can escape their clip.
     pub(crate) positioned_descendants: crate::cow_map::CowMap<NodeSlotId, super::box_build::PositionedDescendants>,
+    // The updates that ran in flight, which the host's next update takes over.
+    pub(crate) update_in_flight: Option<crate::painting::paint_passes::UpdateInFlight>,
     // What the updates did since a test began tracing them.
     pub(crate) trace: Option<super::trace::VisualContextTrace>,
 }
@@ -41,6 +45,11 @@ pub struct VisualContextState {
 impl VisualContextState {
     pub fn structural_epoch(&self) -> u64 {
         self.tree.as_ref().map_or(0, |tree| tree.structural_epoch)
+    }
+
+    /// Whether the last update was made with `inputs`, and no box is marked to be updated since.
+    pub(crate) fn is_up_to_date_with(&self, inputs: crate::painting::host::FfiVisualContextTreeInputs) -> bool {
+        self.last_tree_inputs == Some(inputs) && self.dirty_boxes.is_empty()
     }
 
     pub fn clear_scroll_state(&mut self) {
@@ -105,10 +114,19 @@ pub(crate) enum BackgroundPart {
     Box,
     Fragment(usize),
     InlinePiece(u32),
+    FirstLine,
     Cell(u32),
 }
 
-pub(crate) type BackgroundContexts = Vec<((BackgroundPart, u8, u8), ContextRef)>;
+/// What an image layer of a box is painted in, where that is not what the box itself is painted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttachedBackgroundContext {
+    pub(crate) context: ContextRef,
+    /// Where the origin of the space that the box paints in lies in the space of `context`.
+    pub(crate) origin_of_box_space: CssPixelPoint,
+}
+
+pub(crate) type BackgroundContexts = Vec<((BackgroundPart, u8, u8), AttachedBackgroundContext)>;
 
 // The nodes a box appended, by kind. Chain clips end at its own context. Descendant clips hold
 // the overflow clip and the separate branches used to paint attached backgrounds.
@@ -120,6 +138,8 @@ pub struct BoxVisualContextNodeHandles {
     pub effects: Vec<EffectNodeIndex>,
     // Sorted by part, attachment and background-clip. The nodes themselves are owned by descendant_clips.
     pub(crate) backgrounds: BackgroundContexts,
+    /// The spaces around and inside the box, where its transform node has the origin of a space of its own.
+    pub(crate) spaces: Option<SpacesOfBox>,
 }
 
 pub static EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES: BoxVisualContextNodeHandles = BoxVisualContextNodeHandles {
@@ -128,10 +148,16 @@ pub static EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES: BoxVisualContextNodeHandles = 
     descendant_clips: Vec::new(),
     effects: Vec::new(),
     backgrounds: Vec::new(),
+    spaces: None,
 };
 
 impl BoxVisualContextNodeHandles {
-    pub(crate) fn background_context(&self, part: BackgroundPart, attachment: u8, clip_box: u8) -> Option<ContextRef> {
+    pub(crate) fn background_context(
+        &self,
+        part: BackgroundPart,
+        attachment: u8,
+        clip_box: u8,
+    ) -> Option<AttachedBackgroundContext> {
         self.backgrounds
             .binary_search_by_key(&(part, attachment, clip_box), |(key, _)| *key)
             .ok()
@@ -161,6 +187,8 @@ pub(crate) struct PositioningContext {
     pub clip: ClipNodeIndex,
     pub nearest_scroll_like_node: SpatialNodeIndex,
     pub plane_root: SpatialNodeIndex,
+    /// The box that has the origin of the space of `spatial`, or none where that is the page's or an SVG viewport's.
+    pub space_owner: NodeSlotId,
 }
 
 impl PositioningContext {

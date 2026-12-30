@@ -21,7 +21,7 @@ use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::dom_string_list::DOMStringList;
 use crate::html::structured_serialize::structured_serialize_for_storage;
-use crate::indexed_db::idb_cursor::{AnyIDBCursor, CursorSourceHandle, IDBCursor, IDBCursorDirection};
+use crate::indexed_db::idb_cursor::{AnyIDBCursor, CursorSourceHandle, IDBCursorDirection};
 use crate::indexed_db::idb_index::IDBIndex;
 use crate::indexed_db::idb_request::{AnyIDBRequest, IDBRequest, IDBRequestSource};
 use crate::indexed_db::idb_transaction::{IDBTransaction, TransactionState};
@@ -37,10 +37,7 @@ use crate::indexed_db::internal::key::Key;
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::remote;
 use crate::indexed_db::remote::name_from;
-use crate::indexed_db::remote_ops::{
-    backend_direction, backend_key, backend_range, count_conversion, cursor_conversion, index_keys_of, key_conversion,
-    store_source, undefined_conversion, value_conversion,
-};
+use crate::indexed_db::remote_ops::{backend_key, backend_range, index_keys_of, key_conversion, undefined_conversion};
 use libwebcommon_rust::indexed_db::backend::Operation as BackendOperation;
 
 /// The dictionary IDBIndexParameters of IndexedDB/IDBObjectStore.idl.
@@ -168,21 +165,18 @@ impl IDBObjectStore {
         let store = self.store;
 
         // 4. If store has been deleted, throw an "InvalidStateError" DOMException.
-        if store.is_deleted() {
-            return Err(invalid_state_error("Object store has been deleted"));
-        }
+        store.check_that_it_exists()?;
 
         // 5. If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
         if !transaction.is_upgrade_transaction() {
-            return Err(invalid_state_error("Attempted to set name outside of version change"));
+            return Err(Exception::dom(
+                "InvalidStateError",
+                "Attempted to set name outside of version change",
+            ));
         }
 
         // 6. If transaction’s state is not active, throw a "TransactionInactiveError" DOMException.
-        if !transaction.is_active() {
-            return Err(transaction_inactive_error(
-                "Transaction is not active while updating object store name",
-            ));
-        }
+        transaction.check_that_it_is_active("updating object store name")?;
 
         // 7. If store’s name is equal to name, terminate these steps.
         if store.name() == *name {
@@ -191,7 +185,10 @@ impl IDBObjectStore {
 
         // 8. If an object store named name already exists in store’s database, throw a "ConstraintError" DOMException.
         if store.database().object_store_with_name(name).is_some() {
-            return Err(constraint_error("Object store with the given name already exists"));
+            return Err(Exception::dom(
+                "ConstraintError",
+                "Object store with the given name already exists",
+            ));
         }
 
         // AD-HOC: Log the rename for potential revert on abort.
@@ -296,33 +293,25 @@ impl IDBObjectStore {
         let store = this.store;
 
         // 3. If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
-        if !transaction.is_upgrade_transaction() {
-            return Err(invalid_state_error("Transaction is not an upgrade transaction"));
-        }
+        transaction.check_that_it_is_an_upgrade()?;
 
         // 4. If store has been deleted, throw an "InvalidStateError" DOMException.
-        if store.is_deleted() {
-            return Err(invalid_state_error("Object store has been deleted"));
-        }
+        store.check_that_it_exists()?;
 
         // 5. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        if !transaction.is_active() {
-            return Err(transaction_inactive_error(
-                "Transaction is not active while creating index",
-            ));
-        }
+        transaction.check_that_it_is_active("creating index")?;
 
         // 6. If an index named name already exists in store, throw a "ConstraintError" DOMException.
         if store.index_set_get(&name).is_some() {
-            return Err(constraint_error("An index with the given name already exists"));
+            return Err(Exception::dom(
+                "ConstraintError",
+                "An index with the given name already exists",
+            ));
         }
 
         // 7. If keyPath is not a valid key path, throw a "SyntaxError" DOMException.
         if !is_valid_key_path(&key_path) {
-            return Err(Exception::Dom(
-                "SyntaxError",
-                Utf16String::from_utf8("Key path is not valid"),
-            ));
+            return Err(Exception::dom("SyntaxError", "Key path is not valid"));
         }
 
         // 8. Let unique be options’s unique member.
@@ -333,9 +322,9 @@ impl IDBObjectStore {
 
         // 10. If keyPath is a sequence and multiEntry is true, throw an "InvalidAccessError" DOMException.
         if matches!(key_path, KeyPath::Sequence(_)) && multi_entry {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_utf8("Key path is a sequence and multiEntry is true"),
+                "Key path is a sequence and multiEntry is true",
             ));
         }
 
@@ -392,18 +381,16 @@ impl IDBObjectStore {
         let store = this.store;
 
         // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        if store.is_deleted() {
-            return Err(invalid_state_error("Object store has been deleted"));
-        }
+        store.check_that_it_exists()?;
 
         // 4. If transaction’s state is finished, then throw an "InvalidStateError" DOMException.
         if transaction.state() == TransactionState::Finished {
-            return Err(invalid_state_error("Transaction is finished"));
+            return Err(Exception::dom("InvalidStateError", "Transaction is finished"));
         }
 
         // 5. Let index be the index named name in this’s index set if one exists, or throw a "NotFoundError" DOMException otherwise.
         let Some(index) = this.index_set_get(&name) else {
-            return Err(not_found_error("Index not found in object store"));
+            return Err(Exception::dom("NotFoundError", "Index not found in object store"));
         };
 
         // 6. Return an index handle associated with index and this.
@@ -423,25 +410,20 @@ impl IDBObjectStore {
         let store = self.store;
 
         // 3. If transaction is not an upgrade transaction, throw an "InvalidStateError" DOMException.
-        if !transaction.is_upgrade_transaction() {
-            return Err(invalid_state_error("Transaction is not an upgrade transaction"));
-        }
+        transaction.check_that_it_is_an_upgrade()?;
 
         // 4. If store has been deleted, throw an "InvalidStateError" DOMException.
-        if store.is_deleted() {
-            return Err(invalid_state_error("Object store has been deleted"));
-        }
+        store.check_that_it_exists()?;
 
         // 5. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        if !transaction.is_active() {
-            return Err(transaction_inactive_error(
-                "Transaction is not active while deleting index",
-            ));
-        }
+        transaction.check_that_it_is_active("deleting index")?;
 
         // 6. Let index be the index named name in store if one exists, or throw a "NotFoundError" DOMException otherwise.
         let Some(index) = store.index_set_get(&name) else {
-            return Err(not_found_error("Index not found while trying to delete it"));
+            return Err(Exception::dom(
+                "NotFoundError",
+                "Index not found while trying to delete it",
+            ));
         };
 
         // 7. Remove index from this’s index set.
@@ -494,35 +476,25 @@ impl IDBObjectStore {
             let store = handle.store;
 
             // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
+            store.check_that_it_exists()?;
 
             // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while running add/put",
-                ));
-            }
+            transaction.check_that_it_is_active("running add/put")?;
 
             // 5. If transaction is a read-only transaction, throw a "ReadOnlyError" DOMException.
-            if transaction.is_readonly() {
-                return Err(Exception::Dom(
-                    "ReadOnlyError",
-                    Utf16String::from_utf8("Transaction is read-only"),
-                ));
-            }
+            transaction.check_that_it_can_write("running add/put")?;
 
             let key_was_given = key.is_some_and(|key| !key.is_undefined());
 
             // 6. If store uses in-line keys and key was given, throw a "DataError" DOMException.
             if store.uses_inline_keys() && key_was_given {
-                return Err(data_error("Store uses in-line keys and key was given"));
+                return Err(Exception::dom("DataError", "Store uses in-line keys and key was given"));
             }
 
             // 7. If store uses out-of-line keys and has no key generator and key was not given, throw a "DataError" DOMException.
             if store.uses_out_of_line_keys() && !store.uses_a_key_generator() && !key_was_given {
-                return Err(data_error(
+                return Err(Exception::dom(
+                    "DataError",
                     "Store uses out-of-line keys and has no key generator and key was not given",
                 ));
             }
@@ -535,7 +507,7 @@ impl IDBObjectStore {
 
                 // 2. If r is "invalid value" or "invalid type", throw a "DataError" DOMException.
                 if r.is_invalid() {
-                    return Err(data_error("Key is invalid"));
+                    return Err(Exception::dom("DataError", "Key is invalid"));
                 }
 
                 // 3. Let key be r.
@@ -568,12 +540,12 @@ impl IDBObjectStore {
                 else {
                     // 1. If store does not have a key generator, throw a "DataError" DOMException.
                     if !store.uses_a_key_generator() {
-                        return Err(data_error("Store does not have a key generator"));
+                        return Err(Exception::dom("DataError", "Store does not have a key generator"));
                     }
 
                     // 2. If check that a key could be injected into a value with clone and store’s key path return false, throw a "DataError" DOMException.
                     if !check_that_a_key_could_be_injected_into_a_value(realm_cx, clone, store_key_path) {
-                        return Err(data_error("Key could not be injected into value"));
+                        return Err(Exception::dom("DataError", "Key could not be injected into value"));
                     }
                 }
             }
@@ -601,13 +573,13 @@ impl IDBObjectStore {
                 })?;
 
             // 13. Return the result (an IDBRequest) of running asynchronously execute a request with handle and operation.
-            Ok(asynchronously_execute_a_remote_request(
+            asynchronously_execute_a_remote_request(
                 vm,
                 IDBRequestSource::ObjectStore(handle),
                 operation,
                 key_conversion(vm, cx.realm()),
                 None,
-            ))
+            )
         })
     }
 
@@ -643,46 +615,7 @@ impl IDBObjectStore {
         cx: &mut BrandedCallContext<'w>,
         query: Option<world::Value<'w>>,
     ) -> WebIdlResult<Ref<IDBRequest>> {
-        let query = query.map(world::Value::raw);
-        let vm = cx.vm();
-        let realm = this.realm();
-        with_call_context(vm, realm, |realm_cx| {
-            // 1. Let transaction be this's transaction.
-            let transaction = this.transaction;
-
-            // 2. Let store be this's object store.
-            let store = this.store;
-
-            // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
-
-            // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while doing count",
-                ));
-            }
-
-            // 5. Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
-            let range = convert_a_value_to_a_key_range(realm_cx, query, false)?;
-
-            // 6. Let operation be an algorithm to run count the records in a range with store and range.
-            let operation = BackendOperation::Count {
-                source: store_source(store),
-                range: backend_range(&range),
-            };
-
-            // 7. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-            Ok(request_of(asynchronously_execute_a_remote_request(
-                vm,
-                IDBRequestSource::ObjectStore(*this),
-                operation,
-                count_conversion(vm),
-                None,
-            )))
-        })
+        CursorSourceHandle::ObjectStore(*this).count(cx, query)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbobjectstore-get
@@ -691,44 +624,7 @@ impl IDBObjectStore {
         cx: &mut BrandedCallContext<'w>,
         query: world::Value<'w>,
     ) -> WebIdlResult<Ref<IDBRequest>> {
-        let query = query.raw();
-        let vm = cx.vm();
-        let realm = this.realm();
-        with_call_context(vm, realm, |realm_cx| {
-            // 1. Let transaction be this's transaction.
-            let transaction = this.transaction;
-
-            // 2. Let store be this's object store.
-            let store = this.store;
-
-            // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
-
-            // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error("Transaction is not active while getting"));
-            }
-
-            // 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-            let range = convert_a_value_to_a_key_range(realm_cx, Some(query), true)?;
-
-            // 6. Let operation be an algorithm to run retrieve a value from an object store with the current Realm record, store, and range.
-            let operation = BackendOperation::Get {
-                source: store_source(store),
-                range: backend_range(&range),
-            };
-
-            // 7. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-            Ok(request_of(asynchronously_execute_a_remote_request(
-                vm,
-                IDBRequestSource::ObjectStore(*this),
-                operation,
-                value_conversion(vm, cx.realm(), store),
-                None,
-            )))
-        })
+        CursorSourceHandle::ObjectStore(*this).get(cx, query)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbobjectstore-opencursor
@@ -738,70 +634,7 @@ impl IDBObjectStore {
         query: Option<world::Value<'w>>,
         direction: IDBCursorDirection,
     ) -> WebIdlResult<Ref<IDBRequest>> {
-        let query = query.map(world::Value::raw);
-        let vm = cx.vm();
-        let realm = this.realm();
-        with_call_context(vm, realm, |realm_cx| {
-            // 1. Let transaction be this's transaction.
-            let transaction = this.transaction;
-
-            // 2. Let store be this’s object store.
-            let store = this.store;
-
-            // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
-
-            // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while opening cursor",
-                ));
-            }
-
-            // 5. Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
-            let range = convert_a_value_to_a_key_range(realm_cx, query, false)?;
-
-            // 6. Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction,
-            //    got value flag set to false, undefined key and value, range set to range, and key only flag set to false.
-            let cursor = IDBCursor::create(
-                vm,
-                CursorSourceHandle::ObjectStore(*this),
-                None,
-                direction,
-                false,
-                None,
-                None,
-                range,
-                false,
-            );
-
-            // 7. Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
-            let operation = BackendOperation::OpenCursor {
-                cursor: cursor.remote_id(),
-                source: store_source(store),
-                range: backend_range(&range),
-                direction: backend_direction(direction),
-                key_only: cursor.key_only(),
-            };
-            let conversion = cursor_conversion(vm, cx.realm(), cursor);
-
-            // 8. Let request be the result of running asynchronously execute a request with this and operation.
-            let request = request_of(asynchronously_execute_a_remote_request(
-                vm,
-                IDBRequestSource::ObjectStore(*this),
-                operation,
-                conversion,
-                None,
-            ));
-
-            // 9. Set cursor’s request to request.
-            cursor.set_request(Some(request));
-
-            // 10. Return request.
-            Ok(request)
-        })
+        CursorSourceHandle::ObjectStore(*this).open_cursor(cx, query, direction, false)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbobjectstore-delete
@@ -821,24 +654,13 @@ impl IDBObjectStore {
             let store = this.store;
 
             // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
+            store.check_that_it_exists()?;
 
             // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while deleting object store",
-                ));
-            }
+            transaction.check_that_it_is_active("deleting object store")?;
 
             // 5. If transaction is a read-only transaction, throw a "ReadOnlyError" DOMException.
-            if transaction.is_readonly() {
-                return Err(Exception::Dom(
-                    "ReadOnlyError",
-                    Utf16String::from_utf8("Transaction is read-only while deleting object store"),
-                ));
-            }
+            transaction.check_that_it_can_write("deleting object store")?;
 
             // 6. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
             let range = convert_a_value_to_a_key_range(realm_cx, Some(query), true)?;
@@ -850,13 +672,14 @@ impl IDBObjectStore {
             };
 
             // 8. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-            Ok(request_of(asynchronously_execute_a_remote_request(
+            asynchronously_execute_a_remote_request(
                 vm,
                 IDBRequestSource::ObjectStore(*this),
                 operation,
                 undefined_conversion(vm),
                 None,
-            )))
+            )
+            .map(request_of)
         })
     }
 
@@ -871,24 +694,13 @@ impl IDBObjectStore {
         let store = this.store;
 
         // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-        if store.is_deleted() {
-            return Err(invalid_state_error("Object store has been deleted"));
-        }
+        store.check_that_it_exists()?;
 
         // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-        if !transaction.is_active() {
-            return Err(transaction_inactive_error(
-                "Transaction is not active while clearing object store",
-            ));
-        }
+        transaction.check_that_it_is_active("clearing object store")?;
 
         // 5. If transaction is a read-only transaction, throw a "ReadOnlyError" DOMException.
-        if transaction.is_readonly() {
-            return Err(Exception::Dom(
-                "ReadOnlyError",
-                Utf16String::from_utf8("Transaction is read-only while clearing object store"),
-            ));
-        }
+        transaction.check_that_it_can_write("clearing object store")?;
 
         // 6. Let operation be an algorithm to run clear an object store with store.
         let operation = BackendOperation::Clear {
@@ -896,13 +708,14 @@ impl IDBObjectStore {
         };
 
         // 7. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-        Ok(request_of(asynchronously_execute_a_remote_request(
+        asynchronously_execute_a_remote_request(
             vm,
             IDBRequestSource::ObjectStore(*this),
             operation,
             undefined_conversion(vm),
             None,
-        )))
+        )
+        .map(request_of)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getkey
@@ -911,46 +724,7 @@ impl IDBObjectStore {
         cx: &mut BrandedCallContext<'w>,
         query: world::Value<'w>,
     ) -> WebIdlResult<Ref<IDBRequest>> {
-        let query = query.raw();
-        let vm = cx.vm();
-        let realm = this.realm();
-        with_call_context(vm, realm, |realm_cx| {
-            // 1. Let transaction be this’s transaction.
-            let transaction = this.transaction;
-
-            // 2. Let store be this’s object store.
-            let store = this.store;
-
-            // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
-
-            // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while getting key",
-                ));
-            }
-
-            // 5. Let range be the result of converting a value to a key range with query and true. Rethrow any exceptions.
-            let range = convert_a_value_to_a_key_range(realm_cx, Some(query), true)?;
-
-            // 6. Let operation be an algorithm to run retrieve a key from an object store with store and range.
-            let operation = BackendOperation::GetKey {
-                source: store_source(store),
-                range: backend_range(&range),
-            };
-
-            // 7. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
-            Ok(request_of(asynchronously_execute_a_remote_request(
-                vm,
-                IDBRequestSource::ObjectStore(*this),
-                operation,
-                key_conversion(vm, cx.realm()),
-                None,
-            )))
-        })
+        CursorSourceHandle::ObjectStore(*this).get_key(cx, query)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getall
@@ -965,7 +739,7 @@ impl IDBObjectStore {
         //    "value", queryOrOptions, and count if given. Rethrow any exceptions.
         create_a_request_to_retrieve_multiple_items(
             cx,
-            IDBRequestSource::ObjectStore(*this),
+            CursorSourceHandle::ObjectStore(*this),
             RecordKind::Value,
             query_or_options.unwrap_or(Value::UNDEFINED),
             count,
@@ -980,69 +754,7 @@ impl IDBObjectStore {
         query: Option<world::Value<'w>>,
         direction: IDBCursorDirection,
     ) -> WebIdlResult<Ref<IDBRequest>> {
-        let query = query.map(world::Value::raw);
-        let vm = cx.vm();
-        let realm = this.realm();
-        with_call_context(vm, realm, |realm_cx| {
-            // 1. Let transaction be this's transaction.
-            let transaction = this.transaction;
-
-            // 2. Let store be this’s object store.
-            let store = this.store;
-
-            // 3. If store has been deleted, throw an "InvalidStateError" DOMException.
-            if store.is_deleted() {
-                return Err(invalid_state_error("Object store has been deleted"));
-            }
-
-            // 4. If transaction’s state is not active, then throw a "TransactionInactiveError" DOMException.
-            if !transaction.is_active() {
-                return Err(transaction_inactive_error(
-                    "Transaction is not active while opening key cursor",
-                ));
-            }
-
-            // 5. Let range be the result of converting a value to a key range with query. Rethrow any exceptions.
-            let range = convert_a_value_to_a_key_range(realm_cx, query, false)?;
-
-            // 6. Let cursor be a new cursor with its source handle set to this, undefined position, direction set to direction, got value flag set to false, undefined key and value, range set to range, and key only flag set to true.
-            let cursor = IDBCursor::create(
-                vm,
-                CursorSourceHandle::ObjectStore(*this),
-                None,
-                direction,
-                false,
-                None,
-                None,
-                range,
-                true,
-            );
-
-            // 7. Let operation be an algorithm to run iterate a cursor with the current Realm record and cursor.
-            let operation = BackendOperation::OpenCursor {
-                cursor: cursor.remote_id(),
-                source: store_source(store),
-                range: backend_range(&range),
-                direction: backend_direction(direction),
-                key_only: cursor.key_only(),
-            };
-            let conversion = cursor_conversion(vm, cx.realm(), cursor);
-
-            // 8. Let request be the result of running asynchronously execute a request with this and operation.
-            let request = request_of(asynchronously_execute_a_remote_request(
-                vm,
-                IDBRequestSource::ObjectStore(*this),
-                operation,
-                conversion,
-                None,
-            ));
-
-            // 9. Set cursor’s request to request.
-            cursor.set_request(Some(request));
-
-            // 10. Return request.
-            Ok(request)
-        })
+        CursorSourceHandle::ObjectStore(*this).open_cursor(cx, query, direction, true)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbobjectstore-getallkeys
@@ -1057,7 +769,7 @@ impl IDBObjectStore {
         //    queryOrOptions, and count if given. Rethrow any exceptions.
         create_a_request_to_retrieve_multiple_items(
             cx,
-            IDBRequestSource::ObjectStore(*this),
+            CursorSourceHandle::ObjectStore(*this),
             RecordKind::Key,
             query_or_options.unwrap_or(Value::UNDEFINED),
             count,
@@ -1075,7 +787,7 @@ impl IDBObjectStore {
         //    "record", and options. Rethrow any exceptions.
         create_a_request_to_retrieve_multiple_items_with_options(
             cx,
-            IDBRequestSource::ObjectStore(*this),
+            CursorSourceHandle::ObjectStore(*this),
             RecordKind::Record,
             &options,
         )
@@ -1095,24 +807,4 @@ pub(crate) fn idb_cursor_result(cx: &BrandedCallContext<'_>, cursor: Option<AnyI
         None => Value::NULL,
         Some(cursor) => cursor.to_js(cx).must(),
     }
-}
-
-pub(crate) fn invalid_state_error(message: &str) -> Exception {
-    Exception::Dom("InvalidStateError", Utf16String::from_utf8(message))
-}
-
-pub(crate) fn transaction_inactive_error(message: &str) -> Exception {
-    Exception::Dom("TransactionInactiveError", Utf16String::from_utf8(message))
-}
-
-pub(crate) fn constraint_error(message: &str) -> Exception {
-    Exception::Dom("ConstraintError", Utf16String::from_utf8(message))
-}
-
-pub(crate) fn not_found_error(message: &str) -> Exception {
-    Exception::Dom("NotFoundError", Utf16String::from_utf8(message))
-}
-
-pub(crate) fn data_error(message: &str) -> Exception {
-    Exception::Dom("DataError", Utf16String::from_utf8(message))
 }

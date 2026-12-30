@@ -18,8 +18,6 @@ extern "C" {
 
 // Declared in Bindings/Rust/src/web_audio/audio_worklet_global_scope.rs.
 HTML::EnvironmentSettingsObject* web_audio_create_worklet_global_scope(HTML::EnvironmentSettingsObject*);
-GC::ForeignCell* web_audio_worklet_global_scope_state(HTML::EnvironmentSettingsObject*);
-void web_audio_worklet_global_scope_set_state(HTML::EnvironmentSettingsObject*, GC::ForeignCell*);
 }
 
 GC_DEFINE_ALLOCATOR(AudioWorkletGlobalScope);
@@ -29,15 +27,12 @@ GC::Ref<AudioWorkletGlobalScope> AudioWorkletGlobalScope::create()
     return GC::Heap::the().allocate<AudioWorkletGlobalScope>();
 }
 
-AudioWorkletGlobalScope::AudioWorkletGlobalScope() = default;
+AudioWorkletGlobalScope::AudioWorkletGlobalScope()
+{
+    set_event_target_core_flag(event_target_core_flag);
+}
 
 AudioWorkletGlobalScope::~AudioWorkletGlobalScope() = default;
-
-void AudioWorkletGlobalScope::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_state);
-}
 
 // https://webaudio.github.io/web-audio-api/#AudioWorkletGlobalScope
 HTML::EnvironmentSettingsObject* web_audio_create_worklet_global_scope(HTML::EnvironmentSettingsObject* outside_settings)
@@ -58,20 +53,9 @@ HTML::EnvironmentSettingsObject* web_audio_create_worklet_global_scope(HTML::Env
     auto inside_settings = HTML::WorkletEnvironmentSettingsObject::setup(page, move(realm_execution_context), *scope, *outside_settings);
 
     // Bindings initialization requires the realm's [[HostDefined]] slot.
-    scope->initialize_web_interfaces_impl();
+    Bindings::web_bindings_initialize_web_interfaces(scope.ptr());
 
     return inside_settings.ptr();
-}
-
-GC::ForeignCell* web_audio_worklet_global_scope_state(HTML::EnvironmentSettingsObject* settings_object)
-{
-    auto* scope = as_if<AudioWorkletGlobalScope>(settings_object->global_object_impl());
-    return scope ? scope->state().ptr() : nullptr;
-}
-
-void web_audio_worklet_global_scope_set_state(HTML::EnvironmentSettingsObject* settings_object, GC::ForeignCell* state)
-{
-    as<AudioWorkletGlobalScope>(settings_object->global_object_impl()).set_state(*state);
 }
 
 }

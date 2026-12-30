@@ -6,23 +6,49 @@
 
 #include "CrashingChild.h"
 #include <AK/AssertionFailure.h>
+#include <AK/FFIHelpers.h>
+#include <AK/LexicalPath.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/CrashReportData.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
-#include <LibWebView/CrashReportDiagnostics.h>
+#if defined(AK_OS_LINUX)
+#    include <LibCore/CrashReportDataLinux.h>
+#    include <LibWebView/CrashSymbolizerClient.h>
+#endif
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/SystemDescription.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/ucontext.h>
 
 #if defined(TEST_CRASH_REPORT_LATE_LIBRARY)
 #    include <dlfcn.h>
 #endif
+
+// Reads the text of a saved report by its lines.
+struct SavedReport {
+    ByteString text;
+
+    ByteString header(StringView name) const
+    {
+        for (auto line : text.split_view('\n')) {
+            if (line.starts_with(name) && line.substring_view(name.length()).starts_with(": "sv))
+                return line.substring_view(name.length() + 2).trim_whitespace();
+        }
+        return {};
+    }
+
+    StringView stack() const
+    {
+        auto start = text.find("Native stack (binary build ID, object address):\n"sv);
+        return start.has_value() ? text.view().substring_view(*start) : StringView {};
+    }
+};
 
 #if defined(AK_OS_LINUX)
 TEST_CASE(crash_scratch_has_fixed_size_and_allows_report_writes)
@@ -41,7 +67,8 @@ TEST_CASE(crash_scratch_has_fixed_size_and_allows_report_writes)
     EXPECT_EQ(metadata.st_mode & 0777, 0600u);
     auto size = metadata.st_size;
     auto description_offset = sizeof(Core::CrashReportData::ReportHeader) + Core::CrashReportData::maximum_frames * sizeof(Core::CrashReportData::ReportFrame);
-    EXPECT_EQ(size, static_cast<off_t>(description_offset + sizeof(u32) + 16 * KiB + sizeof(Core::CrashReportData::SignalContext)));
+    auto module_files_size = sizeof(u64) + Core::CrashReportData::maximum_module_files * sizeof(Core::CrashReportData::ModuleFile);
+    EXPECT_EQ(size, static_cast<off_t>(description_offset + sizeof(u32) + 16 * KiB + sizeof(Core::CrashReportData::SignalContext) + module_files_size));
 
     auto shrink_result = ftruncate(fd, 0);
     auto shrink_error = errno;
@@ -163,6 +190,145 @@ TEST_CASE(refreshed_images_resolve_frames_in_late_loaded_libraries)
 }
 #endif
 
+#if defined(AK_OS_LINUX)
+static StringView modules_section(StringView text)
+{
+    constexpr auto heading = "\nModules (binary build ID, file name):\n"sv;
+    auto start = text.find(heading);
+    if (!start.has_value())
+        return {};
+    auto modules = text.substring_view(start.value() + heading.length());
+    return modules.substring_view(0, modules.find("\n\n"sv).value_or(modules.length()) + 1);
+}
+
+TEST_CASE(reports_name_the_files_of_the_binaries_of_their_frames)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child(*report, SIGSEGV);
+    auto text = saved_report_text(*report, status).release_value();
+    SavedReport diagnostics { text };
+    auto modules = modules_section(text);
+    auto executable_name = LexicalPath::basename(MUST(Core::System::current_executable_path()));
+    EXPECT(modules.contains(ByteString::formatted("{} {}\n", diagnostics.header("Executable build ID"sv), executable_name)));
+    EXPECT(!modules.contains('/'));
+}
+
+#    if defined(TEST_CRASH_REPORT_LATE_LIBRARY)
+TEST_CASE(reports_name_the_files_of_libraries_the_browser_has_not_loaded)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::VideoDecoderServer));
+    auto status = crash_child_running(*report, [&] {
+        auto* library = dlopen(TEST_CRASH_REPORT_LATE_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+        VERIFY(library);
+        auto crash = reinterpret_cast<void (*)(size_t)>(dlsym(library, "crash_with_unresolved_frames"));
+        VERIFY(crash);
+        Core::CrashHandler::refresh_loaded_images();
+        crash(3);
+    });
+    auto text = saved_report_text(*report, status).release_value();
+    auto program_counter = SavedReport { text }.header("Program counter"sv);
+    auto binary = program_counter.substring_view(0, program_counter.find(' ').value_or(0));
+    EXPECT(!binary.is_empty());
+    auto library_name = LexicalPath::basename(TEST_CRASH_REPORT_LATE_LIBRARY);
+    EXPECT(modules_section(text).contains(ByteString::formatted("{} {}\n", binary, library_name)));
+    EXPECT(program_counter.contains(" crash_with_unresolved_frames + 0x"sv));
+}
+
+TEST_CASE(symbolizer_names_frames_only_from_regular_files_with_their_build_id)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::VideoDecoderServer));
+    auto status = crash_child_running(*report, [&] {
+        auto* library = dlopen(TEST_CRASH_REPORT_LATE_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+        VERIFY(library);
+        auto crash = reinterpret_cast<void (*)(size_t)>(dlsym(library, "crash_with_unresolved_frames"));
+        VERIFY(crash);
+        Core::CrashHandler::refresh_loaded_images();
+        crash(3);
+    });
+    EXPECT(WIFSIGNALED(status));
+    Core::CrashReportData::SignalContext context;
+    VERIFY(pread(report->fd(), &context, sizeof(context), Core::CrashReportData::signal_context_offset) == sizeof(context));
+    auto binary = context.program_counter.binary;
+    auto address = context.program_counter.address;
+    EXPECT_NE(binary.size, 0u);
+    auto other_binary = binary;
+    other_binary.bytes[0] ^= 0xff;
+
+    auto library = StringView { TEST_CRASH_REPORT_LATE_LIBRARY, strlen(TEST_CRASH_REPORT_LATE_LIBRARY) };
+    Test::TemporaryDirectory temporary_directory { "crash-symbolizer"sv };
+    auto directory = temporary_directory.path().string();
+    auto fifo = LexicalPath::join(directory, "fifo"sv).string();
+    VERIFY(mkfifo(fifo.characters(), 0600) == 0);
+    auto link = LexicalPath::join(directory, "link"sv).string();
+    MUST(Core::System::symlink(library, link));
+
+    auto requests = to_array<WebView::CrashSymbolizerRequest>({
+        { library, binary, address },
+        { link.view(), binary, address },
+        { library, other_binary, address },
+        { fifo.view(), binary, address },
+        { "/dev/zero"sv, binary, address },
+        { directory.view(), binary, address },
+        { "/nonexistent/library.so"sv, binary, address },
+    });
+    auto started_at = MonotonicTime::now();
+    auto names = WebView::name_frames_with_symbolizer(requests);
+    EXPECT(MonotonicTime::now() - started_at < WebView::crash_symbolizer_timeout);
+    EXPECT_EQ(names.size(), requests.size());
+    EXPECT(names[0].value_or({}).starts_with("crash_with_unresolved_frames + 0x"sv));
+    EXPECT_EQ(names[1], names[0]);
+    for (size_t i = 2; i < names.size(); ++i)
+        EXPECT(!names[i].has_value());
+}
+#    endif
+
+TEST_CASE(build_id_notes_larger_than_their_section_are_refused)
+{
+    struct [[gnu::packed]] {
+        ElfW(Nhdr) header;
+        Array<char, 4> name;
+        Array<u8, 4> description;
+    } note { { 4, 0xffffffff, NT_GNU_BUILD_ID }, { 'G', 'N', 'U', '\0' }, { 1, 2, 3, 4 } };
+    Core::CrashReportData::BinaryID binary;
+    EXPECT(!Core::CrashReportData::read_build_id_from_notes(reinterpret_cast<u8 const*>(&note), sizeof(note), binary));
+    note.header.n_descsz = 4;
+    EXPECT(Core::CrashReportData::read_build_id_from_notes(reinterpret_cast<u8 const*>(&note), sizeof(note), binary));
+    EXPECT_EQ(binary.size, 4u);
+}
+
+TEST_CASE(module_file_names_that_could_hold_more_than_a_name_are_left_out)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    Core::CrashReportData::ReportHeader header;
+    header.signal = SIGSEGV;
+    header.frame_count = 5;
+    VERIFY(pwrite(report->fd(), &header, sizeof(header), 0) == sizeof(header));
+
+    auto long_path = ByteString::formatted("/lib/{}", ByteString::repeated('a', 200));
+    auto paths = to_array<StringView>({ "/lib/libplain.so.1"sv, "/lib/lib\x01control.so"sv, "/lib/back\\slash.so"sv, "/lib/"sv, long_path, "/lib/libunused.so"sv });
+    Vector<Core::CrashReportData::ModuleFile> module_files;
+    for (u8 i = 0; i < paths.size(); ++i) {
+        Core::CrashReportData::ModuleFile module_file;
+        module_file.binary.size = 1;
+        module_file.binary.bytes[0] = i + 1;
+        VERIFY(paths[i].copy_characters_to_buffer(module_file.path.data(), module_file.path.size()));
+        module_files.append(module_file);
+        if (i >= header.frame_count)
+            continue;
+        Core::CrashReportData::ReportFrame frame;
+        frame.binary = module_file.binary;
+        VERIFY(pwrite(report->fd(), &frame, sizeof(frame), sizeof(header) + i * sizeof(frame)) == sizeof(frame));
+    }
+    u64 count = module_files.size();
+    VERIFY(pwrite(report->fd(), module_files.data(), count * sizeof(module_files[0]), Core::CrashReportData::module_files_offset) == static_cast<ssize_t>(count * sizeof(module_files[0])));
+    VERIFY(pwrite(report->fd(), &count, sizeof(count), Core::CrashReportData::module_file_count_offset) == sizeof(count));
+
+    auto text = saved_report_text(*report, SIGSEGV).release_value();
+    auto modules = modules_section(text);
+    EXPECT_EQ(modules, "01 libplain.so.1\n02 unavailable\n03 unavailable\n04 unavailable\n05 unavailable\n"sv);
+}
+#endif
+
 TEST_CASE(capture_native_crash_without_personal_data)
 {
     cleanup();
@@ -197,7 +363,7 @@ TEST_CASE(capture_native_crash_without_personal_data)
 }
 
 #if ARCH(AARCH64) || ARCH(X86_64)
-static WebView::CrashReportDiagnostics report_for_fault(int signal, FlatPtr fault_address, FlatPtr pc, FlatPtr return_address, FlatPtr frame_pointer = 0)
+static SavedReport report_for_fault(int signal, FlatPtr fault_address, FlatPtr pc, FlatPtr return_address, FlatPtr frame_pointer = 0)
 {
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
     auto status = crash_child_running(*report, [&] {
@@ -231,10 +397,10 @@ static WebView::CrashReportDiagnostics report_for_fault(int signal, FlatPtr faul
     });
     EXPECT(WIFSIGNALED(status));
     EXPECT_EQ(WTERMSIG(status), signal);
-    return WebView::CrashReportDiagnostics::parse(saved_report_text(*report, status).release_value());
+    return { saved_report_text(*report, status).release_value() };
 }
 
-static ByteString reported_return_address(WebView::CrashReportDiagnostics const& diagnostics)
+static ByteString reported_return_address(SavedReport const& diagnostics)
 {
 #    if ARCH(X86_64)
     EXPECT(diagnostics.header("Return address"sv).is_empty());
@@ -257,8 +423,8 @@ TEST_CASE(fault_location_survives_a_missing_frame_chain)
     EXPECT(pc.starts_with(prefix));
     EXPECT(caller.starts_with(prefix));
     EXPECT_NE(pc, caller);
-    EXPECT(diagnostics.stack.contains(ByteString::formatted("\n#0 {}", pc)));
-    EXPECT_EQ(diagnostics.signal.name, "SIGSEGV"sv);
+    EXPECT(diagnostics.stack().contains(ByteString::formatted("\n#0 {}", pc)));
+    EXPECT_EQ(diagnostics.header("Termination signal"sv), "SIGSEGV"sv);
 }
 
 TEST_CASE(fault_location_with_a_frame_chain)
@@ -268,7 +434,7 @@ TEST_CASE(fault_location_with_a_frame_chain)
     auto callback = reinterpret_cast<FlatPtr>(&test_directory);
     FlatPtr frames[4] { reinterpret_cast<FlatPtr>(&frames[2]), return_address, 0, 0 };
     auto diagnostics = report_for_fault(SIGSEGV, 0, pc, callback, reinterpret_cast<FlatPtr>(frames));
-    EXPECT(diagnostics.stack.contains("\n#1 "sv));
+    EXPECT(diagnostics.stack().contains("\n#1 "sv));
     auto caller = reported_return_address(diagnostics);
     EXPECT(caller.starts_with(ByteString::formatted("{} 0x", diagnostics.header("Executable build ID"sv))));
     auto reference = report_for_fault(SIGSEGV, 0, return_address, callback);
@@ -287,7 +453,7 @@ TEST_CASE(fault_location_preserves_null_and_omits_unknown_return_addresses)
         EXPECT_EQ(diagnostics.header("Program counter"sv), "unavailable"sv);
         EXPECT_EQ(diagnostics.header("Return address"sv), "unavailable"sv);
         EXPECT(diagnostics.header("Return address candidate"sv).is_empty());
-        EXPECT(!diagnostics.signature().contains("0x12345678"sv));
+        EXPECT(!diagnostics.stack().contains("0x12345678"sv));
     }
 }
 #endif
@@ -304,7 +470,7 @@ TEST_CASE(saved_report_labels_a_stack_word_as_a_candidate)
     context.return_address_is_candidate = 1;
     VERIFY(pwrite(report->fd(), &header, sizeof(header), 0) == sizeof(header));
     VERIFY(pwrite(report->fd(), &context, sizeof(context), Core::CrashReportData::signal_context_offset) == sizeof(context));
-    auto diagnostics = WebView::CrashReportDiagnostics::parse(saved_report_text(*report, SIGSEGV).release_value());
+    SavedReport diagnostics { saved_report_text(*report, SIGSEGV).release_value() };
     EXPECT_EQ(diagnostics.header("Return address candidate"sv), "42 0x1234"sv);
     EXPECT(diagnostics.header("Return address"sv).is_empty());
 }
@@ -332,6 +498,15 @@ TEST_CASE(intentional_termination_does_not_create_a_report)
         EXPECT_EQ(WTERMSIG(status), signal);
         EXPECT(!saved_report_text(*report, status).has_value());
     }
+}
+
+TEST_CASE(exit_with_code_1_without_an_error_from_main_does_not_create_a_report)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] { _exit(1); });
+    EXPECT(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 1);
+    EXPECT(!saved_report_text(*report, status).has_value());
 }
 
 TEST_CASE(missing_or_malformed_capture_produces_a_minimal_report)
@@ -389,15 +564,14 @@ TEST_CASE(reports_of_processes_without_platform_features_say_so)
 
 TEST_CASE(reports_say_what_kind_of_system_crashed)
 {
-    StringBuilder system;
-    WebView::append_system_for_report(system, WebView::describe_system_for_report());
-    EXPECT(system.string_view().contains("Install method: "sv));
+    auto system = WebView::describe_system_for_report();
+    EXPECT(system.contains("Install method: "sv));
 
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
-    EXPECT(saved_report_text(*report, SIGSEGV).release_value().contains(system.string_view()));
+    EXPECT(saved_report_text(*report, SIGSEGV).release_value().contains(system));
 
     // A browser records the same before it can crash, for the launch that formats its report.
-    EXPECT(WebView::CrashReport::describe_current_build(WebView::ProcessType::Browser).contains(system.string_view()));
+    EXPECT(WebView::CrashReport::describe_current_build(WebView::ProcessType::Browser).contains(system));
 }
 
 TEST_CASE(invalid_frame_lengths_are_ignored)
@@ -407,7 +581,7 @@ TEST_CASE(invalid_frame_lengths_are_ignored)
     header.frame_count = 1;
     header.signal = SIGSEGV;
     header.executable.size = 0xffffffff;
-    header.assertion.kind = 1;
+    header.assertion.kind = Core::CrashReportData::FailureKind::Verification;
     header.assertion.length = 0xffffffff;
     Core::CrashReportData::ReportFrame frame;
     frame.binary.size = 0xffffffff;
@@ -526,8 +700,7 @@ static ByteString assertion_report(AK::AssertionFailureKind kind, char const* me
             VERIFY(dup2(stderr_pipe[1], STDERR_FILENO) == STDERR_FILENO);
             close(stderr_pipe[1]);
         }
-        struct rlimit limit { 0, 0 };
-        setrlimit(RLIMIT_CORE, &limit);
+        prevent_core_dump();
         MUST(Core::CrashHandler::initialize(report->fd()));
         if (kind == AK::AssertionFailureKind::Verification)
             ak_verification_failed(message);
@@ -579,6 +752,21 @@ TEST_CASE(error_returned_from_main)
     EXPECT(text.contains("Main returned error: landlock_restrict_self: Operation not permitted at startup (errno=1)\n"sv));
 }
 
+TEST_CASE(error_reported_from_rust_as_returned_from_main)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::VideoDecoderServer));
+    auto status = crash_child_running(*report, [] {
+        // Rust passes text that is not null-terminated.
+        auto message = "The client misbehaved: a note the server refuses, and more"sv;
+        ladybird_report_main_returned_error(reinterpret_cast<u8 const*>(message.characters_without_null_termination()), message.find(',').value());
+        _exit(1);
+    });
+    EXPECT(WIFEXITED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Exit code: 1\n"sv));
+    EXPECT(text.contains("Main returned error: The client misbehaved: a note the server refuses\n"sv));
+}
+
 TEST_CASE(error_a_must_got)
 {
     auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
@@ -608,6 +796,34 @@ TEST_CASE(error_a_must_got_leaves_out_text_that_can_hold_user_data)
     check([] {
         MUST((ErrorOr<void, ByteString> { ByteString { "/Users/someone/typed this"sv } }));
     });
+}
+
+TEST_CASE(error_returned_from_main_with_detail)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] {
+        Core::CrashHandler::set_main_error_detail("other threads: data-loop.0"sv);
+        AK::report_main_returned_error("The file system must be restricted before the process starts a second thread");
+        _exit(1);
+    });
+    EXPECT(WIFEXITED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains("Main returned error: The file system must be restricted before the process starts a second thread (other threads: data-loop.0)\n"sv));
+}
+
+TEST_CASE(error_returned_from_main_with_detail_too_long_to_report_whole)
+{
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto status = crash_child_running(*report, [] {
+        static char message[2100];
+        memset(message, 'x', sizeof(message) - 1);
+        Core::CrashHandler::set_main_error_detail("other threads: data-loop.0"sv);
+        AK::report_main_returned_error(message);
+        _exit(1);
+    });
+    EXPECT(WIFEXITED(status));
+    auto text = saved_report_text(*report, status).release_value();
+    EXPECT(text.contains(" [truncated]\n"sv));
 }
 
 static void report_sandbox_violation(int, siginfo_t* info, void* context)

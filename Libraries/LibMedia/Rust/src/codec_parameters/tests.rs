@@ -5,7 +5,9 @@
  */
 
 use super::*;
-use crate::color::coding_independent_code_points::{ColorPrimaries, TransferCharacteristics};
+use crate::color::coding_independent_code_points::{
+    CodingIndependentCodePoints, ColorPrimaries, MatrixCoefficients, TransferCharacteristics, VideoFullRangeFlag,
+};
 use crate::frame_flags::FrameFlags;
 use ak::time::Duration;
 
@@ -416,6 +418,59 @@ fn unrecognized_profiles_share_one_support_key() {
 }
 
 #[test]
+fn every_video_format_has_its_support_key_enumerated() {
+    let keys = all_video_support_keys();
+    for (index, key) in keys.iter().enumerate() {
+        assert!(*key == normalize_parsed_codec_for_support_keying(key));
+        assert!(!keys[..index].contains(key));
+    }
+
+    let is_enumerated = |codec: &ParsedCodec| keys.contains(&normalize_parsed_codec_for_support_keying(codec));
+    for codec_id in ALL_CODEC_IDS {
+        assert_eq!(
+            is_enumerated(&ParsedCodec::new(codec_id)),
+            track_type_from_codec_id(codec_id) == TrackType::Video
+        );
+    }
+
+    // Every codec string of these shapes that is valid has its key among those enumerated.
+    let mut codec_strings = Vec::new();
+    for profile in 0..=9 {
+        for bit_depth in 0..=16 {
+            codec_strings.push(format!("vp09.{profile:02}.41.{bit_depth:02}"));
+            codec_strings.push(format!("av01.{profile}.05M.{bit_depth:02}"));
+            for subsampling in 0..=9 {
+                codec_strings.push(format!(
+                    "vp09.{profile:02}.41.{bit_depth:02}.{subsampling:02}.01.01.01.00"
+                ));
+            }
+            for monochrome in 0..=1 {
+                for subsampling in ["000", "100", "110", "111", "112", "113", "010"] {
+                    codec_strings.push(format!(
+                        "av01.{profile}.05M.{bit_depth:02}.{monochrome}.{subsampling}.01.01.01.0"
+                    ));
+                }
+            }
+        }
+    }
+    for profile in 0..=255 {
+        for constraint_flags in [0x00, 0x40, 0x80] {
+            codec_strings.push(format!("avc1.{profile:02x}{constraint_flags:02x}1e"));
+        }
+    }
+    for profile in 0..=31 {
+        for constraint_flags in 0..=255 {
+            codec_strings.push(format!("hvc1.{profile}.10.L93.{constraint_flags:02x}.8"));
+        }
+    }
+    let codecs: Vec<ParsedCodec> = codec_strings.iter().filter_map(|string| parse(string)).collect();
+    for codec_id in [CodecID::VP9, CodecID::AV1, CodecID::H264, CodecID::H265] {
+        assert!(codecs.iter().any(|codec| codec.codec_id() == codec_id));
+    }
+    assert!(codecs.iter().all(is_enumerated));
+}
+
+#[test]
 fn codecs_that_differ_in_any_parameter_are_not_equal() {
     // Each pair differs in only one parameter.
     let codec_string_pairs = [
@@ -594,10 +649,20 @@ fn av1_parameters_go_as_their_fields() {
     assert_eq!(decode(&expected), Ok(codec));
 
     assert!(decode(&av1_bytes(2, [1, 1, 1, 1])).is_err());
-    assert_eq!(
-        decode(&av1_bytes(1, [3, 1, 1, 1])),
-        Err(DecodeError::InvalidValue("IPC: Invalid CICP metadata"))
+
+    let mut reserved_color = *codec.av1_parameters().unwrap();
+    reserved_color.optional_fields.cicp = CodingIndependentCodePoints::new(
+        ColorPrimaries::Reserved,
+        TransferCharacteristics::Reserved,
+        MatrixCoefficients::Reserved,
+        VideoFullRangeFlag::Full,
     );
+    let reserved_color = ParsedCodec::from_av1(reserved_color);
+    let expected = av1_bytes(1, [3, 3, 3, 1]);
+    assert_eq!(encode(&reserved_color), expected);
+    assert_eq!(decode(&expected), Ok(reserved_color));
+    assert_eq!(decode(&av1_bytes(1, [200, 255, 15, 1])), Ok(reserved_color));
+
     let mut invalid_monochrome = av1_bytes(1, [1, 1, 1, 1]);
     invalid_monochrome[6] = 2;
     assert_eq!(decode(&invalid_monochrome), Err(DecodeError::InvalidBoolean(2)));
@@ -624,11 +689,16 @@ fn vp9_parameters_go_as_their_fields() {
     invalid_level_flag[3] = 2;
     assert_eq!(decode(&invalid_level_flag), Err(DecodeError::InvalidBoolean(2)));
 
-    let mut invalid_cicp = expected;
-    invalid_cicp[10] = 3;
+    let mut unknown_range = expected;
+    unknown_range[10] = 3;
+    let mut parameters_with_unknown_range = *without_level.vp9_parameters().unwrap();
+    parameters_with_unknown_range
+        .color_parameters
+        .cicp
+        .set_video_full_range_flag(VideoFullRangeFlag::Unknown);
     assert_eq!(
-        decode(&invalid_cicp),
-        Err(DecodeError::InvalidValue("IPC: Invalid CICP metadata"))
+        decode(&unknown_range),
+        Ok(ParsedCodec::from_vp9(parameters_with_unknown_range))
     );
 }
 
@@ -720,4 +790,78 @@ fn bitstream_values_are_adopted_and_the_rest_kept() {
     let mut codec = parse("avc1.4d401e").unwrap();
     codec.adopt_specified_values(&ParsedCodec::new(CodecID::H264));
     assert_eq!(codec_parameters_string(&codec), "avc1.4d401e");
+}
+
+fn annex_b_coded_frame(codec_id: CodecID, nal_units: &[&[u8]], configuration: Option<&[u8]>) -> CodedFrame {
+    let mut data: Vec<u8> = Vec::new();
+    for nal_unit in nal_units {
+        data.extend_from_slice(&[0, 0, 1]);
+        data.extend_from_slice(nal_unit);
+    }
+    CodedFrame::new(
+        codec_id,
+        Duration::zero(),
+        Duration::zero(),
+        Duration::zero(),
+        FrameFlags::Keyframe,
+        data.into(),
+        configuration.map(Into::into),
+    )
+}
+
+#[test]
+fn an_h264_stream_without_a_record_is_described_by_the_sequence_parameter_set_in_its_frame() {
+    use crate::codecs::h264::tests::AVC_640X360_SEQUENCE_PARAMETER_SET;
+    let idr_slice: [u8; 4] = [0x65, 0x88, 0x84, 0x00];
+    let sequence_parameter_set = h264::parse_sequence_parameter_set(&AVC_640X360_SEQUENCE_PARAMETER_SET).unwrap();
+    let frame = annex_b_coded_frame(
+        CodecID::H264,
+        &[&AVC_640X360_SEQUENCE_PARAMETER_SET, &idr_slice],
+        Some(&[]),
+    );
+
+    // The bitstream's SPS takes precedence over what the container says.
+    let container_codec = parse_codec_parameters_string("avc1.640028").unwrap();
+    let parsed = parsed_codec_for_coded_frame(&frame, &container_codec);
+    let parameters = parsed.h264_parameters().unwrap();
+    assert_eq!(parameters.profile_idc, sequence_parameter_set.profile_idc);
+    assert_eq!(
+        parameters.constraint_set_flags,
+        sequence_parameter_set.constraint_set_flags
+    );
+    assert_eq!(parameters.level_idc, sequence_parameter_set.level_idc);
+    assert!(coded_frame_describes_its_codec(&frame));
+
+    let frame_without_parameter_sets = annex_b_coded_frame(CodecID::H264, &[&idr_slice], Some(&[]));
+    assert!(!coded_frame_describes_its_codec(&frame_without_parameter_sets));
+    let continuing_frame = annex_b_coded_frame(CodecID::H264, &[&idr_slice], None);
+    assert!(coded_frame_describes_its_codec(&continuing_frame));
+}
+
+#[test]
+fn an_h265_stream_without_a_record_is_described_by_the_sequence_parameter_set_in_its_frame() {
+    use crate::codecs::h265::tests::{
+        HEVC_PICTURE_PARAMETER_SET, HEVC_SEQUENCE_PARAMETER_SET, HEVC_VIDEO_PARAMETER_SET,
+    };
+    let sequence_parameter_set = h265::parse_sequence_parameter_set(&HEVC_SEQUENCE_PARAMETER_SET).unwrap();
+    let frame = annex_b_coded_frame(
+        CodecID::H265,
+        &[
+            &HEVC_VIDEO_PARAMETER_SET,
+            &HEVC_SEQUENCE_PARAMETER_SET,
+            &HEVC_PICTURE_PARAMETER_SET,
+        ],
+        Some(&[]),
+    );
+
+    let parsed = parsed_codec_for_coded_frame(&frame, &ParsedCodec::new(CodecID::H265));
+    assert_eq!(*parsed.h265_parameters().unwrap(), sequence_parameter_set.parameters);
+    assert!(coded_frame_describes_its_codec(&frame));
+
+    let frame_without_sequence_parameter_set = annex_b_coded_frame(
+        CodecID::H265,
+        &[&HEVC_VIDEO_PARAMETER_SET, &HEVC_PICTURE_PARAMETER_SET],
+        Some(&[]),
+    );
+    assert!(!coded_frame_describes_its_codec(&frame_without_sequence_parameter_set));
 }

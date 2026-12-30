@@ -9,9 +9,9 @@ use core::cell::Cell;
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::ValueStorageSlot;
 use crate::layout::value::Value;
 use crate::runtime::property_attributes::{DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::value_storage;
@@ -47,6 +47,7 @@ impl Default for ValueAndAttributes {
 /// The entries are an open-addressing hash table in value storage, two values per entry: the index and attributes of
 /// the element as a number, then its value. So the dictionary owns nothing outside the heap, and needs no destructor.
 #[repr(C)]
+#[derive(Trace)]
 pub struct IndexedDictionary {
     pub header: CellHeader,
     array_size: Cell<usize>,
@@ -57,7 +58,7 @@ pub struct IndexedDictionary {
     /// How many entries the table has, a power of two, or 0 while it has none.
     capacity: Cell<u32>,
     /// The values of the table, from value_storage::allocate(), or null while it has none.
-    table: Cell<*mut Value>,
+    table: ValueStorageSlot,
 }
 
 define_cell!(IndexedDictionary, Other);
@@ -84,22 +85,6 @@ fn is_element(word: Value) -> bool {
     word != FREE && word != TOMBSTONE
 }
 
-// SAFETY: Visits the table's cell and every value in it.
-unsafe impl Trace for IndexedDictionary {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        let table = self.table.get();
-        if table.is_null() {
-            return;
-        }
-        // SAFETY: The table holds VALUES_PER_ENTRY values for each entry, and nothing writes it during a collection.
-        let values = unsafe { ak::slice_from_raw_parts(table, self.capacity.get() as usize * VALUES_PER_ENTRY) };
-        visitor.visit_values(values);
-        // SAFETY: The table is storage that value_storage::allocate() returned.
-        let storage = unsafe { value_storage::cell(table) };
-        visitor.visit_interior_pointer(&self.table, storage);
-    }
-}
-
 impl IndexedDictionary {
     pub fn create(vm: &Vm) -> Gc<IndexedDictionary> {
         vm.heap().allocate(|_| IndexedDictionary {
@@ -108,7 +93,7 @@ impl IndexedDictionary {
             count: Cell::new(0),
             used: Cell::new(0),
             capacity: Cell::new(0),
-            table: Cell::new(core::ptr::null_mut()),
+            table: ValueStorageSlot::null(),
         })
     }
 
@@ -127,7 +112,7 @@ impl IndexedDictionary {
         unsafe {
             let words = self.table.get().add(entry as usize * VALUES_PER_ENTRY);
             words.write(index_word);
-            words.add(1).write(value);
+            value_storage::store(words.add(1), value);
         }
     }
 
@@ -165,8 +150,7 @@ impl IndexedDictionary {
         if capacity != 0 && (self.used.get() + 1) * 4 <= capacity * 3 {
             return;
         }
-        // NB: The table never shrinks, so clearing tombstones always rebuilds it in place: a table that shrank and grew
-        //     again would leave a dead one behind each time, until the next collection.
+        // NB: The table never shrinks, so clearing tombstones can rebuild it in place.
         let mut new_capacity = capacity.max(MIN_CAPACITY);
         while (self.count.get() + 1) * 2 > new_capacity {
             new_capacity *= 2;
@@ -180,10 +164,8 @@ impl IndexedDictionary {
         let old_table = self.table.get();
         let old_capacity = self.capacity.get();
         if new_capacity == old_capacity {
-            // NB: A table of the same size is rebuilt in place, as a new one would leave the old one to the next
-            //     collection, which storage allocations never start: clearing tombstones or shifting indices again
-            //     and again would pile up dead tables. Nothing allocates meanwhile, so the elements need no tracing
-            //     while they wait outside the table.
+            // NB: Reuse the table when clearing tombstones or shifting indices. Nothing collects while the
+            //     elements are outside the table, so they need no tracing in the meantime.
             #[cfg_attr(
                 ladybird_gc_lints,
                 expect(
@@ -209,8 +191,7 @@ impl IndexedDictionary {
         let words = new_capacity
             .checked_mul(VALUES_PER_ENTRY as u32)
             .expect("a dictionary table has fewer than 2^32 words");
-        let new_table = value_storage::allocate(vm.heap(), words, FREE);
-        self.table.set(new_table);
+        self.table.allocate(vm.heap(), words, FREE);
         self.capacity.set(new_capacity);
         self.count.set(0);
         self.used.set(0);
@@ -228,6 +209,8 @@ impl IndexedDictionary {
                 self.insert_new(new_index, value, attributes);
             }
         }
+        // SAFETY: Only this dictionary used the old table, and all its entries have been transferred.
+        unsafe { value_storage::release(vm.heap(), old_table) };
     }
 
     /// Adds an element for `index`, which the table does not hold and has room for.

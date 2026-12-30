@@ -15,14 +15,18 @@ use libweb_rust::dom::node_class::NodeClassId;
 
 use super::html_options_collection::HTMLElementOrLong;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, dom_exception, kept_collection, validity_exception};
+use crate::bindings::dom_node::{DomNode, kept_collection, validity_exception};
+use crate::bindings::interface::Ref;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node::node_of;
+use crate::html::html_options_collection::HTMLOptionsCollection;
 
 pub(crate) use super::form_associated_element::{
     check_validity, form, report_validity, set_custom_validity, validation_message, validity, will_validate,
 };
+pub(crate) use super::html_label_element::labels;
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-size
 pub(crate) fn size(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
@@ -65,8 +69,8 @@ pub(crate) fn set_value(this: &DomNode, cx: &BrandedCallContext<'_>, value: Utf1
 /// The exception that a member of HTMLOptionsCollection or HTMLSelectElement throws.
 pub(crate) fn options_exception(exception: OptionsException) -> Exception {
     match exception {
-        OptionsException::HierarchyRequestError(message) => dom_exception("HierarchyRequestError", message),
-        OptionsException::NotFoundError(message) => dom_exception("NotFoundError", message),
+        OptionsException::HierarchyRequestError(message) => Exception::dom("HierarchyRequestError", message),
+        OptionsException::NotFoundError(message) => Exception::dom("NotFoundError", message),
         OptionsException::PreInsert(validity) => validity_exception(validity),
     }
 }
@@ -96,8 +100,7 @@ pub(crate) fn add_to_options(
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-options
-pub(crate) fn options(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-    // NB: The collection is an HTMLOptionsCollection, which C++ allocates for the SelectOptions filter.
+pub(crate) fn options(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLOptionsCollection>> {
     Ok(kept_collection(this, cx, CollectionFilter::SelectOptions))
 }
 
@@ -114,13 +117,12 @@ pub(crate) fn set_length(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32
 /// https://html.spec.whatwg.org/multipage/input.html#dom-select-showpicker
 pub(crate) fn show_picker(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     dom_bindings::select_show_picker(cx, this.cell())
-        .map_err(|exception| dom_exception(exception.name, exception.message))
+        .map_err(|exception| Exception::dom(exception.name, exception.message))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
 pub(crate) fn item(this: &DomNode, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::select_item(cx, this.cell(), index) }.map(node_of))
+    Ok(dom_bindings::select_item(cx, this.cell(), index).map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-nameditem
@@ -129,8 +131,7 @@ pub(crate) fn named_item(
     cx: &BrandedCallContext<'_>,
     name: Utf16String,
 ) -> WebIdlResult<Option<DomNode>> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(unsafe { dom_bindings::select_named_item(cx, this.cell(), &name) }.map(node_of))
+    Ok(dom_bindings::select_named_item(cx, this.cell(), &name).map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-add
@@ -159,7 +160,7 @@ pub(crate) fn remove_option(this: &DomNode, cx: &BrandedCallContext<'_>, index: 
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedoptions
-pub(crate) fn selected_options(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn selected_options(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The selectedOptions IDL attribute must return an HTMLCollection rooted at the select node, whose filter matches
     // the elements in the list of options that have their selectedness set to true.
     Ok(kept_collection(this, cx, CollectionFilter::SelectedOptions))

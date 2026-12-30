@@ -7,9 +7,8 @@
 //! The options collection of a select element, and the members of the select element that act like its own,
 //! https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#htmloptionscollection
 //!
-//! The collection is a DOM::HTML::HTMLOptionsCollection that C++ allocates, whose filter, the SelectOptions filter of
-//! dom/collection.rs, Rust matches. The select element keeps it among its collections, so the steps here work on the
-//! collection by its select element.
+//! The select element keeps the collection, whose filter is the SelectOptions filter of dom/collection.rs, among its
+//! collections, so the steps here work on the collection by its select element.
 
 use core::ptr::NonNull;
 
@@ -19,8 +18,6 @@ use crate::dom::collection::CollectionFilter;
 use crate::dom::collection::cached_collection;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
-use crate::dom::hooks;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::pre_insert::PreInsertValidity;
 use crate::dom::pre_insert::pre_insert;
@@ -28,8 +25,6 @@ use crate::dom::remove::remove;
 use crate::dom::replace::replace;
 use crate::html::select;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The exception that a member of HTMLOptionsCollection or HTMLSelectElement throws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +58,7 @@ pub(crate) fn options(main_thread: &mut MainThread<'_>, select: NodeRef) -> NonN
 pub(crate) fn length(main_thread: &mut MainThread<'_>, select: NodeRef) -> u32 {
     let options = options(main_thread, select);
     // SAFETY: The select element keeps its options collection alive.
-    collection::length(main_thread, unsafe { options.as_ref() })
+    collection::length(main_thread, unsafe { options.as_ref() }.collection())
 }
 
 /// The node at `index` in the options collection of `select`, if any.
@@ -71,7 +66,7 @@ pub(crate) fn length(main_thread: &mut MainThread<'_>, select: NodeRef) -> u32 {
 pub(crate) fn item(main_thread: &mut MainThread<'_>, select: NodeRef, index: u32) -> Option<NodeRef> {
     let options = options(main_thread, select);
     // SAFETY: The select element keeps its options collection alive.
-    collection::item(main_thread, unsafe { options.as_ref() }, index)
+    collection::item(main_thread, unsafe { options.as_ref() }.collection(), index)
 }
 
 /// The first node in the options collection of `select` whose id or name is `key`.
@@ -79,7 +74,7 @@ pub(crate) fn item(main_thread: &mut MainThread<'_>, select: NodeRef, index: u32
 pub(crate) fn named_item(main_thread: &mut MainThread<'_>, select: NodeRef, key: &ak::Utf16String) -> Option<NodeRef> {
     let options = options(main_thread, select);
     // SAFETY: The select element keeps its options collection alive.
-    hooks::collection_named_item(main_thread, unsafe { options.as_ref() }, key)
+    collection::named_item(main_thread, unsafe { options.as_ref() }.collection(), key)
 }
 
 /// A new option element with no attributes and no child nodes, whose node document is that of `select`.
@@ -106,7 +101,7 @@ pub(crate) fn set_length(
     // 1. Let current be the number of nodes represented by the collection.
     let current = length(main_thread, select);
 
-    // 2. If the given value is greater than current, then:
+    // 2. If the given value is greater than current:
     if value > current {
         // 1. If the given value is greater than 100,000, then return.
         if value > 100_000 {
@@ -120,7 +115,7 @@ pub(crate) fn set_length(
         append_new_option_elements(main_thread, select, n)?;
     }
 
-    // 3. If the given value is less than current, then:
+    // 3. If the given value is less than current:
     if value < current {
         // 1. Let n be current − value.
         let n = current - value;
@@ -148,7 +143,7 @@ fn append_new_option_elements(
     // 1. Let fragment be the result of creating a document fragment given select's node document.
     // 2. Append count new option elements to fragment.
     // 3. Append fragment to select.
-    // NB: Each new option element is appended to select on its own, rather than in a fragment, as before.
+    // INTEROP: Like in other browsers, each option element is appended on its own, with its own mutation record.
     for _ in 0..count {
         let option = create_an_option_element(main_thread, select);
         append(main_thread, option, select)?;
@@ -312,50 +307,4 @@ pub(crate) fn remove_an_option(main_thread: &mut MainThread<'_>, select: NodeRef
 
     // 4. Remove element from its parent node.
     remove_from_parent(main_thread, element);
-}
-
-/// Sets the value of the indexed property `index` of the options collection of `select`, or of `select` itself, to
-/// `option`, for the C++ bindings, and answers which DOMException to throw, if they throw one.
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmloptionscollection-setter
-/// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:set-the-value-of-a-new-indexed-property
-///
-/// # Safety
-///
-/// The nodes must be live, `select` a select element and `option` an element, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_options_set_value_of_indexed_property(
-    select: &NodeCell,
-    index: u32,
-    option: Option<&NodeCell>,
-) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (select, option) = unsafe {
-        (
-            NodeRef::from_cell(select, &main_thread),
-            option.map(|option| NodeRef::from_cell(option, &main_thread)),
-        )
-    };
-    match set_value_of_indexed_property(&mut main_thread, select, index, option) {
-        Ok(()) => PreInsertValidity::Valid,
-        Err(OptionsException::PreInsert(validity)) => validity,
-        Err(OptionsException::HierarchyRequestError(_) | OptionsException::NotFoundError(_)) => {
-            unreachable!("the setter throws only what inserting a node throws")
-        }
-    }
-}
-
-/// The node at `index` in the options collection of `select`, or null, for the C++ bindings of its indexed properties.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
-///
-/// # Safety
-///
-/// The node must be a live select element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_select_item(select: &NodeCell, index: u32) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
-    item(&mut main_thread, select, index).map_or(core::ptr::null(), |option| option.cell() as *const NodeCell)
 }

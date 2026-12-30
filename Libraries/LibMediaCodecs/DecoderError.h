@@ -12,42 +12,13 @@
 #include <AK/SourceLocation.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Forward.h>
+#include <LibMediaCodecs/VocabularyRustFFI.h>
 #include <errno.h>
 
 namespace Media {
 
 template<typename T>
 using DecoderErrorOr = ErrorOr<T, DecoderError>;
-
-enum class DecoderErrorCategory : u8 {
-    Aborted,
-    PermanentlyUnavailable,
-    Unknown,
-    IO,
-    NeedsMoreInput,
-    TryAgain,
-    EndOfStream,
-    Memory,
-    // The input is corrupted.
-    Corrupted,
-    // Invalid call.
-    Invalid,
-    // The input uses features that are not yet implemented.
-    NotImplemented,
-    // A reader doesn't recognize the provided data.
-    UnrecognizedFormat,
-    // The decoder lost its state, so coded data must be submitted to it again starting from a keyframe.
-    NeedsResubmission,
-};
-
-inline bool is_stream_control_flow(DecoderErrorCategory category)
-{
-    if (category == DecoderErrorCategory::Aborted)
-        return true;
-    if (category == DecoderErrorCategory::PermanentlyUnavailable)
-        return true;
-    return false;
-}
 
 class DecoderError {
 public:
@@ -74,11 +45,6 @@ public:
     static DecoderError corrupted(StringView description, SourceLocation location = SourceLocation::current())
     {
         return DecoderError::from_source_location(DecoderErrorCategory::Corrupted, description, location);
-    }
-
-    static DecoderError not_implemented(SourceLocation location = SourceLocation::current())
-    {
-        return DecoderError::format(DecoderErrorCategory::NotImplemented, "{} is not implemented", location.function_name());
     }
 
     DecoderErrorCategory category() const { return m_category; }

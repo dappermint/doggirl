@@ -9,9 +9,9 @@
 
 use super::super::custom_property_cascade::{
     PreparedCustomFunctions, StyleQueryReferences, SubstitutionAttributes, SubstitutionInputs,
-    engine_resolution_context, substitute_against_stores_with_token_cache, value_calls_custom_functions,
-    value_reads_attributes,
-    value_reads_conditions, value_reads_inherited_values, value_reads_substitution_subject,
+    engine_resolution_context, nodes_on_a_cycle, substitute_against_stores, substituted_tokens,
+    value_calls_custom_functions, value_computes_element_numbers, value_reads_attributes, value_reads_conditions,
+    value_reads_inherited_values, value_reads_substitution_subject,
 };
 use super::super::*;
 use crate::css::cascaded_properties::resolve_declared_custom_properties;
@@ -23,178 +23,11 @@ use std::sync::Arc;
 /// A written value, a longhand and the identities of the values the value's references resolve to.
 type ReferencesKey = (usize, u16, smallvec::SmallVec<[usize; 4]>);
 
-/// How many shards [`SharedSubstitutionCache`] splits its entries across to keep concurrent style
-/// threads from contending on one lock.
-const SHARED_SUBSTITUTION_SHARDS: usize = 16;
-
-/// How many entries each shard keeps before resetting, bounding the memory held across passes.
-const SHARED_SUBSTITUTION_MAX_ENTRIES_PER_SHARD: usize = 256;
-
-#[inline]
-fn shared_substitution_shard_index(written: usize, property: u16) -> usize {
-    let mixed = (written >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15usize) ^ usize::from(property);
-    (mixed ^ (mixed >> 16)) & (SHARED_SUBSTITUTION_SHARDS - 1)
-}
-
 /// What a written value substituted to against two stores, with the stores, which the entry keeps
 /// alive so that no other store takes the address the key names one of them by.
 struct StoresSubstitution {
     substituted: RetainedStyleValueData,
     _stores: [Option<Arc<CustomPropertyStore>>; 2],
-}
-
-/// An entry in [`SharedSubstitutionCache::by_stores`], retaining both the written value and the
-/// stores so no later allocation can reuse an address in the key across passes.
-struct SharedStoresSubstitution {
-    substituted: RetainedStyleValueData,
-    _written: RetainedStyleValueData,
-    _stores: [Option<Arc<CustomPropertyStore>>; 2],
-}
-
-/// An entry in [`SharedSubstitutionCache::by_references`], retaining the written value and the
-/// own store whose resolved values the key names by address.
-struct SharedReferencesSubstitution {
-    substituted: RetainedStyleValueData,
-    _written: RetainedStyleValueData,
-    _store: Option<Arc<CustomPropertyStore>>,
-}
-
-#[derive(Default)]
-struct SharedSubstitutionShard {
-    by_stores: HashMap<(usize, u16, usize, usize), SharedStoresSubstitution>,
-    by_references: HashMap<ReferencesKey, SharedReferencesSubstitution>,
-}
-
-/// Substituted longhand values shared across style threads and kept between passes of a document.
-///
-/// Only values whose substitution depends solely on the custom-property stores, quirks mode and
-/// custom-property registrations are stored here. Shards are lazily allocated on first insert so
-/// documents without `var()` substitutions and forked render states pay no allocation cost.
-#[derive(Default)]
-pub(in crate::css::style) struct SharedSubstitutionCache {
-    shards: std::sync::OnceLock<Box<[std::sync::RwLock<SharedSubstitutionShard>; SHARED_SUBSTITUTION_SHARDS]>>,
-}
-
-impl SharedSubstitutionCache {
-    fn shards(&self) -> &[std::sync::RwLock<SharedSubstitutionShard>; SHARED_SUBSTITUTION_SHARDS] {
-        self.shards.get_or_init(|| {
-            Box::new(std::array::from_fn(|_| {
-                std::sync::RwLock::new(SharedSubstitutionShard::default())
-            }))
-        })
-    }
-
-    /// Drops all cached substitutions while keeping allocated shards for reuse.
-    pub(in crate::css::style) fn clear(&mut self) {
-        let Some(shards) = self.shards.get_mut() else {
-            return;
-        };
-        for shard in shards.iter_mut() {
-            let shard = shard
-                .get_mut()
-                .expect("no pass holds a substitution shard while the cache is cleared");
-            shard.by_stores.clear();
-            shard.by_references.clear();
-        }
-    }
-
-    /// Drops all cached substitutions and releases the shard table.
-    pub(in crate::css::style) fn trim(&mut self) {
-        let _ = self.shards.take();
-    }
-
-    /// Counts the cache's tables toward the worker caches.
-    pub(in crate::css::style) fn report_memory(&self, report: &mut crate::css::style::memory_report::MemoryReport) {
-        use crate::css::style::memory_report::MemoryOwner;
-        use crate::heap_size::map_bytes;
-        let Some(shards) = self.shards.get() else {
-            return;
-        };
-        let mut bytes = std::mem::size_of_val(&**shards);
-        for shard in shards.iter() {
-            let shard = shard
-                .read()
-                .expect("no pass holds a substitution shard while the report runs");
-            bytes += map_bytes(&shard.by_stores) + map_bytes(&shard.by_references);
-        }
-        report.add(MemoryOwner::WorkerCaches, bytes);
-    }
-
-    fn get_by_stores(&self, key: &(usize, u16, usize, usize)) -> Option<RetainedStyleValueData> {
-        let shards = self.shards.get()?;
-        let shard = shards[shared_substitution_shard_index(key.0, key.1)]
-            .read()
-            .expect("no thread panicked while reading substitution cache");
-        shard.by_stores.get(key).map(|entry| entry.substituted.clone())
-    }
-
-    fn get_by_references(&self, key: &ReferencesKey) -> Option<RetainedStyleValueData> {
-        let shards = self.shards.get()?;
-        let shard = shards[shared_substitution_shard_index(key.0, key.1)]
-            .read()
-            .expect("no thread panicked while reading substitution cache");
-        shard.by_references.get(key).map(|entry| entry.substituted.clone())
-    }
-
-    fn insert_by_stores(
-        &self,
-        key: (usize, u16, usize, usize),
-        written: &RetainedStyleValueData,
-        stores: CustomPropertyStores<'_>,
-        substituted: RetainedStyleValueData,
-    ) {
-        let mut shard = self.shards()[shared_substitution_shard_index(key.0, key.1)]
-            .write()
-            .expect("no thread panicked while writing substitution cache");
-        if shard.by_stores.len() >= SHARED_SUBSTITUTION_MAX_ENTRIES_PER_SHARD {
-            shard.by_stores.clear();
-        }
-        shard.by_stores.insert(
-            key,
-            SharedStoresSubstitution {
-                substituted,
-                _written: written.clone(),
-                _stores: [stores.own.cloned(), stores.inherited.cloned()],
-            },
-        );
-    }
-
-    fn insert(
-        &self,
-        key: (usize, u16, usize, usize),
-        references: Option<ReferencesKey>,
-        written: &RetainedStyleValueData,
-        stores: CustomPropertyStores<'_>,
-        substituted: RetainedStyleValueData,
-    ) {
-        let mut shard = self.shards()[shared_substitution_shard_index(key.0, key.1)]
-            .write()
-            .expect("no thread panicked while writing substitution cache");
-        if shard.by_stores.len() >= SHARED_SUBSTITUTION_MAX_ENTRIES_PER_SHARD {
-            shard.by_stores.clear();
-        }
-        shard.by_stores.insert(
-            key,
-            SharedStoresSubstitution {
-                substituted: substituted.clone(),
-                _written: written.clone(),
-                _stores: [stores.own.cloned(), stores.inherited.cloned()],
-            },
-        );
-        if let Some(references) = references {
-            if shard.by_references.len() >= SHARED_SUBSTITUTION_MAX_ENTRIES_PER_SHARD {
-                shard.by_references.clear();
-            }
-            shard.by_references.insert(
-                references,
-                SharedReferencesSubstitution {
-                    substituted,
-                    _written: written.clone(),
-                    _store: stores.own.cloned(),
-                },
-            );
-        }
-    }
 }
 
 /// What a style thread substituted each written value to, keyed by the value, the longhand and
@@ -207,21 +40,19 @@ pub(in crate::css::style) struct SubstitutionCache {
     /// references resolve to, which elements holding stores of their own still share. Every
     /// entry is made alongside one of `by_stores`, whose stores keep those values alive.
     by_references: HashMap<ReferencesKey, RetainedStyleValueData>,
-    /// Tokenized component values reused across all substitutions on this style thread.
     token_cache: crate::css::custom_properties::CustomPropertyTokenCache,
-    /// Per-thread fly-string lookup cache to avoid global fly-string table contention on repeated custom property names.
-    fly_strings: crate::fast_hash::FastMap<Box<[u16]>, ak::Utf16FlyString>,
+    names: HashMap<Box<[u16]>, ak::Utf16FlyString>,
 }
 
 impl SubstitutionCache {
-    fn intern_name_raw(&mut self, name: &[u16]) -> usize {
-        if let Some(fly) = self.fly_strings.get(name) {
-            return fly.raw_identity();
+    fn resolved_identity(&mut self, store: &CustomPropertyStore, name: &[u16]) -> Option<usize> {
+        if let Some(held) = self.names.get(name) {
+            return store.resolved_value_identity(held);
         }
-        let fly = ak::Utf16FlyString::from_utf16(name);
-        let raw = fly.raw_identity();
-        self.fly_strings.insert(name.into(), fly);
-        raw
+        let held = ak::Utf16FlyString::from_utf16(name);
+        let identity = store.resolved_value_identity(&held);
+        self.names.insert(name.into(), held);
+        identity
     }
 
     fn insert_by_stores(
@@ -270,10 +101,86 @@ type CachedStore = ([Option<Arc<CustomPropertyStore>>; 2], Option<Arc<CustomProp
 #[derive(Clone, Copy)]
 pub(in crate::css::style) struct CustomPropertyStores<'a> {
     pub(in crate::css::style) own: Option<&'a Arc<CustomPropertyStore>>,
+    /// Its own as the properties its font computes from substitute it, resolved against the style it inherits.
+    pub(in crate::css::style) own_of_font_longhands: Option<&'a Arc<CustomPropertyStore>>,
     pub(in crate::css::style) inherited: Option<&'a Arc<CustomPropertyStore>>,
+    /// The cycles these were resolved without, whose longhands are invalid at computed-value time.
+    pub(in crate::css::style) broken_cycles: Option<&'a BrokenFontCycles>,
     pub(in crate::css::style) substitutions: &'a std::cell::RefCell<SubstitutionCache>,
-    pub(in crate::css::style) shared_substitutions: Option<&'a SharedSubstitutionCache>,
     pub(in crate::css::style) subject: &'a dyn SubstitutingSubject,
+}
+
+/// What an element declares where its `font-size` or `line-height` depends on itself through its custom properties.
+pub(in crate::css::style) struct BrokenFontCycles {
+    /// The element's custom declarations, with those on a cycle made invalid at computed-value time.
+    custom_declarations: Vec<(CustomDeclaration, RetainedStyleValueData)>,
+    /// The written values that won `font-size` and `line-height`, where they are on a cycle.
+    cyclic_longhands: [Option<RetainedStyleValueData>; 2],
+}
+
+impl BrokenFontCycles {
+    /// What the element's store is cascaded from: `declared`, its custom declarations, where they are on no cycle.
+    pub(in crate::css::style) fn custom_declarations<'a>(
+        broken: Option<&'a Self>,
+        declared: &'a [(CustomDeclaration, RetainedStyleValueData)],
+    ) -> &'a [(CustomDeclaration, RetainedStyleValueData)] {
+        broken.map_or(declared, |broken| &broken.custom_declarations)
+    }
+
+    /// Whether `written` is a declaration of a longhand on a cycle, or of the shorthand it takes its part of.
+    fn invalidate(&self, written: &RetainedStyleValueData) -> bool {
+        self.cyclic_longhands
+            .iter()
+            .flatten()
+            .any(|cyclic| std::ptr::eq(substituted_tokens(cyclic.data()), written.data()))
+    }
+}
+
+/// Whether the element's own font computes from `property`: a font longhand, the writing mode its logical viewport
+/// units resolve in, or a shorthand of some. Line-height computes against that font.
+fn property_makes_own_font(property: u16) -> bool {
+    use crate::css::property_metadata;
+    let makes_own_font = |longhand: u16| {
+        longhand == property_metadata::property_id::WRITING_MODE
+            || (longhand != property_metadata::property_id::LINE_HEIGHT
+                && crate::css::style_compute::computes_in_font_phases(longhand))
+    };
+    match property_metadata::property_is_shorthand(property) {
+        true => property_metadata::expanded_longhands_for_shorthand(property)
+            .iter()
+            .any(|&longhand| makes_own_font(longhand)),
+        false => makes_own_font(property),
+    }
+}
+
+/// What the substitutions in `property` compute against: the style of `subject` itself, but for what computes from
+/// `property`, which is the style it inherits.
+fn style_query_inputs_for_property(
+    subject: &dyn SubstitutingSubject,
+    property: u16,
+) -> Option<crate::css::cascaded_properties::StyleQueryInputs> {
+    use crate::css::property_metadata::property_id as prop;
+    if property_makes_own_font(property) {
+        return subject.inherited_style_query_inputs();
+    }
+    let mut inputs = subject.style_query_inputs()?;
+    if !matches!(property, prop::LINE_HEIGHT | prop::COLOR_SCHEME | prop::COLOR) {
+        return Some(inputs);
+    }
+    let inherited = subject.inherited_style_query_inputs()?;
+    match property {
+        prop::LINE_HEIGHT => {
+            inputs.length.font_metrics.line_height = inherited.length.font_metrics.line_height;
+            inputs.length.font_metrics_depend_on_viewport_metrics |=
+                inherited.length.font_metrics_depend_on_viewport_metrics;
+        }
+        prop::COLOR_SCHEME => {
+            inputs.color_scheme = inherited.color_scheme;
+            inputs.current_color = inherited.current_color;
+        }
+        _ => inputs.current_color = inherited.current_color,
+    }
+    Some(inputs)
 }
 
 /// What a substitution reads of the element or pseudo-element it substitutes for,
@@ -283,8 +190,13 @@ pub(in crate::css::style) trait SubstitutingSubject {
     /// The element, and the kind of its pseudo-element the substitution is for, if any.
     fn target(&self) -> (StyleNodeID, Option<u8>);
 
-    /// What the conditions of an `if()` compute against.
+    /// What the conditions of an `if()` and the numbers of an `ident()` or a `random-item()` key compute against.
     fn style_query_inputs(&self) -> Option<crate::css::cascaded_properties::StyleQueryInputs>;
+
+    /// What they compute against in a property that what they read computes from: the style the element inherits.
+    fn inherited_style_query_inputs(&self) -> Option<crate::css::cascaded_properties::StyleQueryInputs> {
+        self.style_query_inputs()
+    }
 
     fn style_query_references(&self) -> Option<&StyleQueryReferences> {
         None
@@ -297,6 +209,41 @@ pub(in crate::css::style) trait SubstitutingSubject {
     /// Resolve the container-relative lengths of `length` against the element's query
     /// containers.
     fn apply_container_unit_bases(&self, length: &mut crate::css::style_compute::FfiLengthResolutionContext);
+
+    /// https://drafts.csswg.org/css-values-5/#random-caching
+    /// The base value of a random caching key of the element, from its name and whether the key's element is null.
+    /// A key not drawn yet reads as 0, and is noted for the pass to draw before it styles the element again.
+    fn random_base_value(&self, name: &[u16], element_shared: bool) -> f64;
+}
+
+/// A subject as the properties its own font computes from substitute for it: its conditions compute against the style
+/// it inherits.
+pub(in crate::css::style) struct AgainstInheritedStyle<'a>(pub(in crate::css::style) &'a dyn SubstitutingSubject);
+
+impl SubstitutingSubject for AgainstInheritedStyle<'_> {
+    fn target(&self) -> (StyleNodeID, Option<u8>) {
+        self.0.target()
+    }
+
+    fn style_query_inputs(&self) -> Option<crate::css::cascaded_properties::StyleQueryInputs> {
+        self.0.inherited_style_query_inputs()
+    }
+
+    fn style_query_references(&self) -> Option<&StyleQueryReferences> {
+        self.0.style_query_references()
+    }
+
+    fn custom_functions(&self) -> Option<PreparedCustomFunctions<'_>> {
+        self.0.custom_functions()
+    }
+
+    fn apply_container_unit_bases(&self, length: &mut crate::css::style_compute::FfiLengthResolutionContext) {
+        self.0.apply_container_unit_bases(length);
+    }
+
+    fn random_base_value(&self, name: &[u16], element_shared: bool) -> f64 {
+        self.0.random_base_value(name, element_shared)
+    }
 }
 
 use super::records::HeldCustomProperties;
@@ -306,7 +253,8 @@ pub(in crate::css::style) struct DrivenWithRegisteredProperties {
     pub(in crate::css::style) computed: super::compute::ComputedElement,
     /// What `registered_custom_property_store` answered.
     pub(in crate::css::style) registered: Option<(HeldCustomProperties, bool)>,
-    /// Whether the element's computation read a style of its own it did not hold yet.
+    /// Whether the element's computation read another style of its own than the one it holds now. Only a bounded number
+    /// of drives of an element answer that it did.
     pub(in crate::css::style) computes_again: bool,
 }
 
@@ -326,8 +274,9 @@ pub(in crate::css::style) fn drive_with_registered_properties<E>(
     loop {
         let driven = drive(computed_store.as_ref())?;
         match driven.registered {
+            // NB: What the custom properties computed to read another style than the one the element holds now.
+            _ if driven.computes_again => computed_store = None,
             Some((store, true)) if computed_store.is_none() => computed_store = Some(store),
-            _ if driven.computes_again => {}
             Some((store, _)) => return Ok((driven.computed, Some(store))),
             None => return Ok((driven.computed, None)),
         }
@@ -335,6 +284,184 @@ pub(in crate::css::style) fn drive_with_registered_properties<E>(
 }
 
 impl RetainedState {
+    /// https://drafts.css-houdini.org/css-properties-values-api-1/#dependency-cycles
+    /// The engine: what an element declares with its cycles through `font-size` and `line-height` broken, or none where
+    /// it has none. `winners` are the declarations that won its longhands and `cascaded` its custom ones. A custom
+    /// property registered with a syntax computes its font-relative lengths itself, so it depends on the element's font,
+    /// where any other one hands them on as written. `store` is what `cascaded` resolved to, with the registered values
+    /// as parsed, `sampled` the values the element's animations give them in its place, `animated_font` the ones they give
+    /// the longhands of the font, where the style computes against those, and `parent_held` the store an `inherit()`
+    /// reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::css::style) fn break_font_cycles(
+        &self,
+        winners: &[super::cascade::Winner],
+        cascade: &dyn super::compute::CascadeBelow,
+        cascaded: &[(CustomDeclaration, RetainedStyleValueData)],
+        store: Option<&Arc<CustomPropertyStore>>,
+        sampled: Option<&Arc<CustomPropertyStore>>,
+        animated_font: Option<&super::drive::AnimatedFontValues>,
+        parent_held: Option<&Arc<CustomPropertyStore>>,
+        subject: &dyn SubstitutingSubject,
+    ) -> Option<BrokenFontCycles> {
+        use crate::css::custom_properties::SubstitutedProperty;
+        use crate::css::property_metadata::property_id as prop;
+        use crate::css::style_value::StyleValueData;
+        const FONT_SIZE: usize = 0;
+        const LINE_HEIGHT: usize = 1;
+        const FIRST_CUSTOM_PROPERTY: usize = 2;
+
+        let inputs = &self.document_style_computation_inputs;
+        let registry = inputs.custom_property_registry();
+        let store = store.filter(|_| !cascaded.is_empty() && registry.has_registrations())?;
+        // NB: What follows an animated font is no animated value, and the element's style computes beneath it.
+        let sampled = sampled.and_then(|sampled| match sampled.follows_animated_font() {
+            true => sampled.sampled_beneath_animated_font(),
+            false => Some(sampled),
+        });
+        let (node, pseudo) = subject.target();
+        let is_root_element = pseudo.is_none() && self.projection.inheritance_parent(node).is_none();
+        let names: Vec<_> = cascaded
+            .iter()
+            .map(|(declared, _)| {
+                // NB: An animated value is computed, and takes the place of the declared one.
+                self.declared_custom_property_name(declared.name)
+                    .filter(|name| !sampled.is_some_and(|sampled| sampled.declares(name.raw())))
+            })
+            .collect();
+        let mut edges = vec![Vec::new(); FIRST_CUSTOM_PROPERTY + cascaded.len()];
+        let mut reads_font = false;
+        for (index, name) in names.iter().enumerate() {
+            let Some(name) = name.filter(|name| name.with_fly_string(|name| registry.has_syntax(name))) else {
+                continue;
+            };
+            // NB: A value the element takes from its parent arrives computed, so it holds no such length.
+            let Some(value) = store.get(name.raw()).and_then(|entry| entry.value.optional_data()) else {
+                continue;
+            };
+            let (font, line_height) = crate::css::style_compute::own_font_length_reads(value, is_root_element);
+            let edges = &mut edges[FIRST_CUSTOM_PROPERTY + index];
+            edges.extend(font.then_some(FONT_SIZE));
+            edges.extend(line_height.then_some(LINE_HEIGHT));
+            reads_font |= font;
+        }
+        if !reads_font {
+            return None;
+        }
+        let winning = [prop::FONT_SIZE, prop::LINE_HEIGHT].map(|property| {
+            // NB: An animated value takes the place of the declared one, which then depends on nothing.
+            let is_animated =
+                animated_font.is_some_and(|font| font.values.iter().any(|(animated, _)| *animated == property));
+            match is_animated {
+                true => None,
+                false => self.written_value_of_winner(node, winners, cascade, property),
+            }
+        });
+        let written = winning.map(|value| Some(substituted_tokens(value?.optional_data()?)));
+        // FIXME: The conditions a line height reads, itself or through a custom property, take the element's own font, which
+        //        is not known yet. Find the cycles of one that reads any once it is.
+        let reads_conditions =
+            |value: &StyleValueData| value_reads_conditions(value) || value_calls_custom_functions(value);
+        let custom_properties_read_conditions = || {
+            cascaded
+                .iter()
+                .filter_map(|(_, value)| value.optional_data())
+                .any(|value| reads_conditions(substituted_tokens(value)))
+        };
+        let written = [
+            written[FONT_SIZE],
+            written[LINE_HEIGHT].filter(|value| !reads_conditions(value) && !custom_properties_read_conditions()),
+        ];
+        let substitutes = |value: &StyleValueData| matches!(value, StyleValueData::Unresolved(unresolved) if unresolved.presence().has_any());
+        if !written.iter().flatten().any(|value| substitutes(value)) {
+            return None;
+        }
+
+        let store = sampled.map_or_else(|| store.clone(), |sampled| sampled.animation_overlay_over(Some(store)));
+        let random_function_index = crate::css::parser::value_parser::RandomFunctionIndex::default();
+        let mut parse_context = registry.parse_context(&random_function_index);
+        parse_context.in_quirks_mode = inputs.in_quirks_mode;
+        let media_environment = self.document_media.environment();
+        let attributes = SubstitutionAttributes::of(
+            &self.projection,
+            self.substitution_attribute_element(node, pseudo),
+            self.html_element_namespace,
+        );
+        let style_query = subject.inherited_style_query_inputs();
+        let functions = subject.custom_functions();
+        let random_base_value = |name: &[u16], element_shared: bool| subject.random_base_value(name, element_shared);
+        let mut resolution_context = engine_resolution_context(
+            &parse_context,
+            Some(&store),
+            parent_held.map(|store| &**store),
+            registry,
+            Some(&attributes),
+            &media_environment,
+            style_query.as_ref(),
+            functions.as_ref(),
+        );
+        resolution_context.inputs.random_base_value = Some(&random_base_value);
+        let mut environment = crate::css::custom_properties::prepare_var_resolution_environment(
+            resolution_context.attributes,
+            resolution_context.custom_functions,
+        );
+        let vertices: HashMap<usize, usize> = names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| Some((name.as_ref()?.raw(), FIRST_CUSTOM_PROPERTY + index)))
+            .collect();
+        let custom = names.iter().zip(cascaded).map(|(name, (_, value))| {
+            let name = name.as_ref()?.with_fly_string(Clone::clone);
+            Some((
+                SubstitutedProperty::Custom(name),
+                substituted_tokens(value.optional_data()?),
+            ))
+        });
+        let longhands = [FONT_SIZE, LINE_HEIGHT].map(|vertex| {
+            let property = match winning[vertex]?.optional_data()? {
+                StyleValueData::PendingSubstitution {
+                    original_shorthand,
+                    original_shorthand_value,
+                } => super::compute::written_shorthand_of_pending(*original_shorthand, original_shorthand_value).0,
+                _ => [prop::FONT_SIZE, prop::LINE_HEIGHT][vertex],
+            };
+            Some((SubstitutedProperty::Longhand(property), written[vertex]?))
+        });
+        for (vertex, declaration) in longhands.into_iter().chain(custom).enumerate() {
+            let Some((property, StyleValueData::Unresolved(unresolved))) = declaration else {
+                continue;
+            };
+            if !unresolved.presence().has_any() {
+                continue;
+            }
+            let reads = crate::css::custom_properties::custom_properties_a_substitution_reads(
+                &resolution_context.inputs,
+                property,
+                unresolved,
+                &mut environment,
+            );
+            edges[vertex].extend(reads.iter().filter_map(|name| vertices.get(&name.raw_identity())));
+        }
+        let on_a_cycle = nodes_on_a_cycle(&edges);
+        let cyclic_longhands =
+            [FONT_SIZE, LINE_HEIGHT].map(|vertex| winning[vertex].filter(|_| on_a_cycle[vertex]).cloned());
+        if cyclic_longhands.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut cascaded = cascaded.to_vec();
+        for ((_, value), _) in cascaded
+            .iter_mut()
+            .zip(&on_a_cycle[FIRST_CUSTOM_PROPERTY..])
+            .filter(|(_, on_a_cycle)| **on_a_cycle)
+        {
+            *value = RetainedStyleValueData::from_owned(StyleValueData::GuaranteedInvalid);
+        }
+        Some(BrokenFontCycles {
+            custom_declarations: cascaded,
+            cyclic_longhands,
+        })
+    }
+
     /// The engine: the custom-property store of an element whose custom declarations cascaded to
     /// `cascaded`, resolved over the store its parent hands down, with `inherit` reading the
     /// store the parent holds. The parent's store where the element declares nothing new. A
@@ -537,6 +664,9 @@ impl RetainedState {
         let mut references = subject
             .and_then(SubstitutingSubject::style_query_references)
             .map(std::cell::RefCell::borrow_mut);
+        let random_base_value = |name: &[u16], element_shared: bool| {
+            subject.map_or(0.0, |subject| subject.random_base_value(name, element_shared))
+        };
         let mut resolution_context = engine_resolution_context(
             &parse_context,
             Some(&cascaded_store),
@@ -547,6 +677,7 @@ impl RetainedState {
             style_query.as_ref(),
             functions.as_ref(),
         );
+        resolution_context.inputs.random_base_value = subject.is_some().then_some(&random_base_value as _);
         resolution_context.style_query_dependencies = references.as_deref_mut();
         // https://drafts.csswg.org/css-values-5/#random-caching
         // A random function in a registered value computes against the base value its random
@@ -628,6 +759,23 @@ impl RetainedState {
         property: u16,
         written: &RetainedStyleValueData,
     ) -> RetainedStyleValueData {
+        let address = |store: Option<&Arc<CustomPropertyStore>>| store.map(Arc::as_ptr);
+        let stores =
+            match address(stores.own) != address(stores.own_of_font_longhands) && property_makes_own_font(property) {
+                true => CustomPropertyStores {
+                    own: stores.own_of_font_longhands,
+                    ..stores
+                },
+                false => stores,
+            };
+        // NB: A fallback does not save a declaration on a cycle.
+        if stores.broken_cycles.is_some_and(|broken| broken.invalidate(written)) {
+            // NB: What the substitution reads decided that it is on one, so the element depends on that all the same.
+            if value_reads_substitution_subject(written.data()) {
+                self.substitute_for_subject(stores, property, written);
+            }
+            return RetainedStyleValueData::from_owned(crate::css::style_value::StyleValueData::GuaranteedInvalid);
+        }
         // A value reading the element itself substitutes for the element alone.
         if value_reads_substitution_subject(written.data()) {
             return self.substitute_for_subject(stores, property, written);
@@ -643,15 +791,6 @@ impl RetainedState {
         if let Some(entry) = stores.substitutions.borrow().by_stores.get(&key) {
             return entry.substituted.clone();
         }
-        if let Some(shared) = stores.shared_substitutions
-            && let Some(substituted) = shared.get_by_stores(&key)
-        {
-            stores
-                .substitutions
-                .borrow_mut()
-                .insert_by_stores(key, stores, substituted.clone());
-            return substituted;
-        }
         // What the value references, where every reference is visible and resolves to a value
         // whose identity is all there is to it. An `inherit()` reads the inherited store too.
         let references = (!value_reads_inherited_values(written.data()))
@@ -662,39 +801,24 @@ impl RetainedState {
                 let mut substitutions = stores.substitutions.borrow_mut();
                 names
                     .map(|name| {
-                        stores.own.map_or(Some(0), |store| {
-                            let raw_name = substitutions.intern_name_raw(name);
-                            store.resolved_value_identity_raw(raw_name)
-                        })
+                        stores
+                            .own
+                            .map_or(Some(0), |store| substitutions.resolved_identity(store, name))
                     })
                     .collect::<Option<smallvec::SmallVec<[usize; 4]>>>()
             })
             .map(|identities| (key.0, property, identities));
-        if let Some(references) = references.as_ref() {
-            let local_hit = stores.substitutions.borrow().by_references.get(references).cloned();
-            if let Some(substituted) = local_hit {
-                stores
-                    .substitutions
-                    .borrow_mut()
-                    .insert_by_stores(key, stores, substituted.clone());
-                if let Some(shared) = stores.shared_substitutions {
-                    shared.insert_by_stores(key, written, stores, substituted.clone());
-                }
-                return substituted;
-            }
-            if let Some(shared) = stores.shared_substitutions
-                && let Some(substituted) = shared.get_by_references(references)
-            {
-                let mut substitutions = stores.substitutions.borrow_mut();
-                substitutions.insert_by_stores(key, stores, substituted.clone());
-                substitutions
-                    .by_references
-                    .insert(references.clone(), substituted.clone());
-                drop(substitutions);
-                shared.insert_by_stores(key, written, stores, substituted.clone());
-                return substituted;
-            }
+        let found = references
+            .as_ref()
+            .and_then(|references| stores.substitutions.borrow().by_references.get(references).cloned());
+        if let Some(substituted) = found {
+            stores
+                .substitutions
+                .borrow_mut()
+                .insert_by_stores(key, stores, substituted.clone());
+            return substituted;
         }
+        // Resolution can re-enter style computation. Do not hold a RefCell borrow while it runs.
         let token_cache = std::mem::take(&mut stores.substitutions.borrow_mut().token_cache);
         let (substituted, token_cache) = self.substitute_uncached(
             stores.own.map(Arc::as_ref),
@@ -706,14 +830,8 @@ impl RetainedState {
         let mut substitutions = stores.substitutions.borrow_mut();
         substitutions.token_cache = token_cache;
         substitutions.insert_by_stores(key, stores, substituted.clone());
-        if let Some(references) = references.as_ref() {
-            substitutions
-                .by_references
-                .insert(references.clone(), substituted.clone());
-        }
-        drop(substitutions);
-        if let Some(shared) = stores.shared_substitutions {
-            shared.insert(key, references, written, stores, substituted.clone());
+        if let Some(references) = references {
+            substitutions.by_references.insert(references, substituted.clone());
         }
         substituted
     }
@@ -736,16 +854,9 @@ impl RetainedState {
             style_query: None,
             style_query_references: None,
             functions: None,
+            random_base_value: None,
         };
-        substitute_against_stores_with_token_cache(
-            store,
-            inheritance_store,
-            &inputs,
-            property,
-            &[],
-            written,
-            token_cache,
-        )
+        substitute_against_stores(store, inheritance_store, &inputs, property, &[], written, token_cache)
     }
 
     /// The engine: what a written value reading the element itself through `attr()`, `if()` or a
@@ -769,9 +880,14 @@ impl RetainedState {
                 self.html_element_namespace,
             )
         });
-        let style_query = (functions.is_some() || value_reads_conditions(written.data()))
-            .then(|| stores.subject.style_query_inputs())
+        let reads_style_query_inputs = functions.is_some()
+            || value_reads_conditions(written.data())
+            || value_computes_element_numbers(written.data());
+        let style_query = reads_style_query_inputs
+            .then(|| style_query_inputs_for_property(stores.subject, property))
             .flatten();
+        let random_base_value =
+            |name: &[u16], element_shared: bool| stores.subject.random_base_value(name, element_shared);
         let inputs = SubstitutionInputs {
             document: &self.document_style_computation_inputs,
             media: &self.document_media,
@@ -779,9 +895,10 @@ impl RetainedState {
             style_query: style_query.as_ref(),
             style_query_references: stores.subject.style_query_references(),
             functions: functions.as_ref(),
+            random_base_value: Some(&random_base_value),
         };
         let token_cache = std::mem::take(&mut stores.substitutions.borrow_mut().token_cache);
-        let (substituted, token_cache) = substitute_against_stores_with_token_cache(
+        let (substituted, token_cache) = substitute_against_stores(
             stores.own.map(Arc::as_ref),
             stores.inherited.map(Arc::as_ref),
             &inputs,

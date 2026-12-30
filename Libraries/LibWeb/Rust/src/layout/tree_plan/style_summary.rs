@@ -30,21 +30,27 @@ pub(crate) struct StyleBoxSummary {
     pub(crate) content_is_single_image: bool,
     /// See [`crate::painting::style_queries::has_style_containment`].
     pub(crate) has_style_containment: bool,
+    /// The part of the block formatting context check that depends only on the style.
+    pub(crate) establishes_block_context: bool,
 }
 
 impl StyleBoxSummary {
-    /// The summary of the style `style` views.
-    pub(crate) fn of(style: ComputedValuesView<'_>) -> Self {
+    /// The summary of the style `style` views, of an element that matches rules for `::first-line` or not.
+    pub(crate) fn of(style: ComputedValuesView<'_>, matches_first_line_rules: bool) -> Self {
         let display = style.display();
         Self {
             display,
             content_visibility: style.content_visibility(),
             appearance: style.appearance(),
             box_facts: super::box_facts_of_style(style),
-            record_style_facts: crate::layout::layout_node_arena::planned_record_style_facts(style),
+            record_style_facts: crate::layout::layout_node_arena::planned_record_style_facts(
+                style,
+                matches_first_line_rules,
+            ),
             may_change_counters: !style.counter_properties_are_none() || display.is_list_item(),
             content_is_single_image: style.content_is_single_image(),
             has_style_containment: crate::painting::style_queries::has_style_containment(style),
+            establishes_block_context: style.own_style_establishes_block_formatting_context(),
         }
     }
 

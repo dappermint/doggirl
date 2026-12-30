@@ -11,7 +11,6 @@
 
 use flapc::metadata::Field;
 use flapc::metadata::InstructionDefinition;
-use flapc::metadata::SpecializationConstraint;
 use flapc::rust_bytecode::GeneratorResult;
 use flapc::rust_bytecode::InstructionSet;
 use flapc::rust_bytecode::count_field_name;
@@ -64,55 +63,48 @@ fn generate_specializations(
     op: &InstructionDefinition,
     instruction_set: &InstructionSet,
 ) -> GeneratorResult {
-    // Keep emitting plain moves, even for undefined.
-    if op.name == "Mov" {
-        return Ok(());
-    }
-    let mut forms = instruction_set
-        .specializations
-        .iter()
-        .filter(|(specialization, _)| specialization.bytecode == op.name)
-        .collect::<Vec<_>>();
-    forms.sort_by_key(|(specialization, _)| std::cmp::Reverse(specialization.parameters.len()));
-    for (specialization, specialized) in forms {
-        let is_constant = |name: &str| specialization.parameters.iter().any(|parameter| parameter.name == name);
-        let conditions = specialization
-            .parameters
-            .iter()
-            .map(|parameter| {
-                let name = &parameter.name;
-                match parameter.constraint {
-                    SpecializationConstraint::Int32 => {
-                        format!("let Some({name}) = encoder.constants.get_int32(self.{name})")
-                    }
-                    SpecializationConstraint::Undefined => format!(
-                        "matches!(encoder.constants.get(self.{name}), Some(crate::bytecode::executable_data::ConstantValue::Undefined))"
-                    ),
-                }
-            })
-            .collect::<Vec<_>>();
-        let values = specialized
-            .definition
-            .fields
-            .iter()
+    let mut emit = |form: &InstructionDefinition, condition: &str, constants: &[String]| -> GeneratorResult {
+        let values = form
+            .typed_fields()
             .map(|field| rust_field_name(&field.name))
             .map(|name| {
-                if is_constant(&name) {
+                if constants.contains(&name) {
                     name
                 } else {
                     format!("{name}: self.{name}")
                 }
             })
             .collect::<Vec<_>>();
-        writeln!(w, "        if {} {{", conditions.join(" && "))?;
+        writeln!(w, "        if {condition} {{")?;
         writeln!(
             w,
-            "            {} {{ {} }}.encode(encoder);",
-            specialized.definition.name,
+            "            return {} {{ {} }}.encode(encoder);",
+            form.name,
             values.join(", ")
         )?;
-        writeln!(w, "            return;")?;
         writeln!(w, "        }}")?;
+        Ok(())
+    };
+    // A loop variant gets its own operand specializations, just like the ordinary jump.
+    if let Some(variant) = instruction_set
+        .base_ops()
+        .iter()
+        .find(|variant| variant.loop_variant_of.as_ref() == Some(&op.name))
+    {
+        emit(variant, "encoder.is_back_edge", &[])?;
+    }
+    let mut forms = instruction_set
+        .specializations()
+        .filter(|(specialization, _)| specialization.bytecode == op.name)
+        .collect::<Vec<_>>();
+    forms.sort_by_key(|(specialization, _)| std::cmp::Reverse(specialization.parameters.len()));
+    for (specialization, specialized) in forms {
+        let conditions = specialization
+            .parameters
+            .iter()
+            .map(|name| format!("let Some({name}) = encoder.constants.get_int32(self.{name})"))
+            .collect::<Vec<_>>();
+        emit(specialized, &conditions.join(" && "), &specialization.parameters)?;
     }
     Ok(())
 }
@@ -146,7 +138,7 @@ fn generate_instruction_dump_from_bytes(
             if f.is_array {
                 let array = op.array.as_ref().expect("Flap validates the trailing array");
                 let count = rust_field_name(&op.fields[array.count_field_index].name);
-                let offset = array.offset;
+                let offset = f.offset;
                 let printer = match ty {
                     "Operand" => "append_operand_list",
                     "Optional<Operand>" => "append_optional_operand_list",
@@ -162,6 +154,12 @@ fn generate_instruction_dump_from_bytes(
                 continue;
             }
 
+            if ty == "EnvironmentCoordinate" || rname == "import_index" {
+                writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_binding_name_quoted());"
+                )?;
+            }
             match ty {
                 "Operand" => writeln!(
                     w,
@@ -198,6 +196,10 @@ fn generate_instruction_dump_from_bytes(
                     writeln!(w, "                dumper.append(\")\\u{{1b}}[0m\");")?;
                     writeln!(w, "            }}")?;
                 }
+                "TemplateObjectCacheIndex" => writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_template_strings({rname}));"
+                )?,
                 "StringTableIndex" => writeln!(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_string({rname}.0));"
@@ -210,10 +212,6 @@ fn generate_instruction_dump_from_bytes(
                     )?;
                     writeln!(w, "            }}")?;
                 }
-                "EnvironmentCoordinate" => writeln!(
-                    w,
-                    "            dumper.append_piece(|dumper| dumper.append_binding_name_quoted());"
-                )?,
                 "bool" => writeln!(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_bool(\"{rname}\", {rname}));"
@@ -292,7 +290,7 @@ fn generate_visit_operands_from_bytes(
         writeln!(w, "        {i} => {{")?;
         generate_field_reads(&mut w, op, READER)?;
         for f in operand_fields {
-            let offset = op.layout.field_offsets[&f.name];
+            let offset = f.offset;
             let reads = f.mode != flapc::metadata::ParameterMode::Out;
             let writes = f.mode != flapc::metadata::ParameterMode::In;
             let optional = f.ty != "Operand";
@@ -351,12 +349,11 @@ fn generate_visit_labels_from_bytes(
     Ok(())
 }
 
-pub fn generate(flap_path: &Path, out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn generate(instruction_set: &InstructionSet, out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true) // empties contents of the file
         .open(out_dir.join("instruction_generated.rs"))?;
-    let instruction_set = InstructionSet::load(flap_path)?;
-    generate_rust_code(file, &instruction_set)
+    generate_rust_code(file, instruction_set)
 }

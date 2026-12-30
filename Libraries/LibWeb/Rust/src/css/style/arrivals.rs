@@ -17,16 +17,21 @@
 //! could carry reaches the anchor of a `:has()` argument. What an arrival has to carry for that is the document's
 //! relational arrival keys.
 
+use crate::dom::entry_node::EntryNode;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::RelationalArrivalKeys;
+use super::boundary::StyleChange;
 use super::bridge::FfiStateFact;
+use super::document_style::is_in_style_stabilization_epoch;
 use super::engine_calls::with_engine;
 use super::host_atoms;
 use super::input_types::StateFact;
 use super::pipeline::projection::StructuralFlags;
+use super::style_computer::record_published_style_to_recompute;
 use super::{element_parts, language_inputs};
+use crate::css::selector::PseudoElementType;
 use crate::dom::element_core::ELEMENT_EXTRA_IN_TOP_LAYER;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -39,10 +44,8 @@ use crate::dom::queries::is_before;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::editing::document_editing::WeakNode;
 use crate::html::directionality::has_auto_directionality;
-use crate::render_state::{BegunRead, DocumentHost};
+use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// Asks for a frame where `document` records its first input since its last style update, having flushed the
@@ -51,7 +54,6 @@ unsafe extern "C" {
         document: &NodeCell,
         flush_deferred_geometry_transaction: bool,
     );
-    fn web_css_is_in_style_stabilization_epoch(document: &NodeCell) -> bool;
 }
 
 /// How a take-in treats the children of an element that arrives in a display:none subtree. They have no boxes, and their
@@ -67,17 +69,101 @@ pub enum HiddenChildArrivals {
     MayWait,
 }
 
-/// More nodes than this waiting to arrive at once are found along the marks instead.
-const MAX_LISTED_ARRIVALS: usize = 4096;
+/// When more than this many nodes are pending, their parents are listed in their place. Sorting the nodes in tree order
+/// takes comparisons that can each walk an entire sibling list.
+const MAX_SORTED_ARRIVALS: usize = 4;
+
+/// When the parents listed are more than this many, follow the marks from the document.
+const MAX_LISTED_PARENTS: usize = 4096;
+
+/// Where the nodes marked since the last take-in are.
+enum ListedArrivals {
+    /// The nodes marked, at most [`MAX_SORTED_ARRIVALS`].
+    Nodes(Vec<WeakNode>),
+    /// The parents of the nodes marked, each listed once for the nodes marked under it in a row.
+    ///
+    /// NB: A node keeps its parent while it is pending: a move takes in the pending arrivals before it, and a node that
+    ///     left is marked anew where it is inserted again.
+    Parents(Vec<WeakNode>),
+    /// A mark is missing, so the marks have to be followed from the document.
+    Unlisted,
+}
+
+impl Default for ListedArrivals {
+    fn default() -> Self {
+        Self::Nodes(Vec::new())
+    }
+}
+
+impl ListedArrivals {
+    fn list(&mut self, node: NodeRef) {
+        if let Self::Nodes(nodes) = self {
+            if nodes.len() == MAX_SORTED_ARRIVALS {
+                nodes.retain(|listed| listed.get().is_some_and(is_pending));
+            }
+            if nodes.len() < MAX_SORTED_ARRIVALS {
+                nodes.push(WeakNode::new(node));
+                return;
+            }
+            let nodes = std::mem::replace(self, Self::Parents(Vec::new()));
+            for node in nodes.pending_nodes() {
+                self.list_parent_of(node);
+            }
+        }
+        self.list_parent_of(node);
+    }
+
+    fn list_parent_of(&mut self, node: NodeRef) {
+        let Self::Parents(parents) = self else {
+            return;
+        };
+        let Some(parent) = node.parent() else {
+            *self = Self::Unlisted;
+            return;
+        };
+        if parents.last().and_then(WeakNode::get) == Some(parent) {
+            return;
+        }
+        if parents.len() == MAX_LISTED_PARENTS {
+            *self = Self::Unlisted;
+            return;
+        }
+        parents.push(WeakNode::new(parent));
+    }
+
+    /// The nodes listed themselves that are still pending.
+    fn pending_nodes(&self) -> impl Iterator<Item = NodeRef> + '_ {
+        let nodes = match self {
+            Self::Nodes(nodes) => nodes.as_slice(),
+            Self::Parents(_) | Self::Unlisted => &[],
+        };
+        nodes.iter().filter_map(WeakNode::get).filter(|&node| is_pending(node))
+    }
+
+    /// The parents listed that are still connected. The nodes marked under one may have left it since.
+    fn connected_parents(&self) -> impl Iterator<Item = NodeRef> + '_ {
+        let parents = match self {
+            Self::Parents(parents) => parents.as_slice(),
+            Self::Nodes(_) | Self::Unlisted => &[],
+        };
+        parents
+            .iter()
+            .filter_map(WeakNode::get)
+            .filter(|parent| parent.is_connected())
+    }
+}
+
+fn is_pending(node: NodeRef) -> bool {
+    node.is_connected() && has(node, CPP_NODE_STYLE_ARRIVAL_PENDING)
+}
 
 #[derive(Default)]
 pub(crate) struct Arrivals {
     /// The arrivals noted since the last take-in. Nodes that waited and left the tree again are counted too.
     pending: Cell<usize>,
-    /// The nodes marked as waiting to arrive since the last take-in, which it takes in without walking the marks down
-    /// from the document, unless `unlisted` says a node was marked that the list does not hold.
-    listed: RefCell<Vec<WeakNode>>,
-    unlisted: Cell<bool>,
+    /// The nodes marked since the last take-in. Also lets reads in other parts of the tree leave the
+    /// arrivals pending.
+    listed: RefCell<ListedArrivals>,
     /// The keys as the engine last said, which may have moved since.
     keys_version: Cell<u64>,
     keys: RefCell<Arc<RelationalArrivalKeys>>,
@@ -93,7 +179,7 @@ pub(crate) struct Arrivals {
 
 impl Arrivals {
     /// libweb_rust reads from the document whether a connecting node that waits to arrive with its parent element needs
-    /// an arrival of its own recorded, see Node::inserted().
+    /// an arrival of its own recorded, see dom::node::insertion_steps().
     fn publish(&self, document: NodeRef) {
         document.document_core().set_rust_style_flag(
             DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN,
@@ -101,7 +187,7 @@ impl Arrivals {
         );
     }
 
-    pub(super) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
+    pub(crate) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
         let flush = flush && document.document_core().may_have_deferred_style_change_event();
         if !flush && (self.pending.get() > 0 || host.engine_memo().has_unpublished_element_writes()) {
             return;
@@ -132,32 +218,6 @@ impl Arrivals {
         self.publish(document);
     }
 
-    fn list(&self, node: NodeRef) {
-        if self.unlisted.get() {
-            return;
-        }
-        let mut listed = self.listed.borrow_mut();
-        if listed.len() == MAX_LISTED_ARRIVALS {
-            listed.retain(|weak_node| {
-                weak_node
-                    .get()
-                    .is_some_and(|node| node.is_connected() && node.cpp_flags().has(CPP_NODE_STYLE_ARRIVAL_PENDING))
-            });
-            if listed.len() == MAX_LISTED_ARRIVALS {
-                self.unlisted.set(true);
-                listed.clear();
-                return;
-            }
-        }
-        listed.push(WeakNode::new(node));
-    }
-
-    /// The nodes listed, or none where a node was marked that the list does not hold.
-    fn take_listed(&self) -> Option<Vec<WeakNode>> {
-        let listed = std::mem::take(&mut *self.listed.borrow_mut());
-        (!self.unlisted.replace(false)).then_some(listed)
-    }
-
     pub(crate) fn has_pending(&self) -> bool {
         self.pending.get() > 0
     }
@@ -183,6 +243,15 @@ impl Arrivals {
         }
         version
     }
+}
+
+/// Queues `change`, an input that the DOM of `document` alone does not give again, for the style engine behind `host`, and
+/// asks for a frame that takes it in.
+pub(crate) fn queue_change_of_document(host: &DocumentHost, document: NodeRef, change: StyleChange) {
+    host.engine_memo()
+        .arrivals
+        .request_frame_for_first_recorded_input(host, document, true);
+    host.queue_change(ArenaChange::Style(change));
 }
 
 /// The host of the document whose style engine tracks `node`, where it does.
@@ -212,7 +281,7 @@ pub(super) fn has_associated_animations(element: NodeRef) -> bool {
 fn mark_style_arrival_pending(host: &DocumentHost, node: NodeRef) {
     let arrivals = &host.engine_memo().arrivals;
     arrivals.note_pending(host, node.document());
-    arrivals.list(node);
+    arrivals.listed.borrow_mut().list(node);
     set(node, CPP_NODE_STYLE_ARRIVAL_PENDING, true);
     let mut ancestor = node.parent_or_shadow_host();
     while let Some(current) = ancestor {
@@ -316,7 +385,7 @@ fn element_can_wait_to_arrive(main_thread: &MainThread<'_>, element: NodeRef, ke
 /// The children that waited become subtrees waiting to arrive like any other. Whoever releases them outside of a take-in
 /// notes that they arrive as the input is next submitted.
 fn release_waiting_children(arrivals: &Arrivals, element: NodeRef) {
-    arrivals.unlisted.set(true);
+    *arrivals.listed.borrow_mut() = ListedArrivals::Unlisted;
     set(element, CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, false);
     set(element, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, true);
     if let Some(shadow_root) = element.shadow_root() {
@@ -335,8 +404,7 @@ fn release_waiting_children(arrivals: &Arrivals, element: NodeRef) {
 /// Script records it as it records an insertion, which the transaction a geometry read deferred must not be waiting for.
 fn note_waiting_children_may_arrive(host: &DocumentHost, document: NodeRef) {
     let arrivals = &host.engine_memo().arrivals;
-    // SAFETY: The document is live.
-    if arrivals.taking_in.get() || unsafe { web_css_is_in_style_stabilization_epoch(document.cell()) } {
+    if arrivals.taking_in.get() || is_in_style_stabilization_epoch(document) {
         arrivals.note_waiting_arrivals_may_arrive(host, document);
     } else {
         arrivals.note_pending(host, document);
@@ -374,18 +442,33 @@ fn record_node_connected(main_thread: &MainThread<'_>, host: &DocumentHost, node
     }
 }
 
-/// Whether the element's parent is in a display:none subtree an animation cannot be holding visible: it or an ancestor
-/// holds a display:none style and runs no animation. The element's own display does not hide its children from
-/// selectors its siblings match, such as `:empty + *`, so it is not the one asked about.
-fn parent_is_in_display_none_subtree_no_animation_reveals(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+/// The element's own display does not hide its children from selectors its siblings match,
+/// such as `:empty + *`, so start at its parent.
+fn has_ancestor_likely_to_stay_hidden(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    use crate::css::display::FfiDisplay;
+    use crate::css::property_metadata::property_id;
+    use crate::css::style_value::StyleValueData;
+
     let mut ancestor = element.parent_or_shadow_host();
     while let Some(current) = ancestor {
         if let Some(view) = current.read(main_thread).as_element()
-            && view
-                .installed_style()
-                .is_some_and(|style| style.computed_values().display().is_none())
+            && let Some(style) = view.installed_style()
+            && style.computed_values().display().is_none()
         {
-            return !has_associated_animations(current);
+            if has_associated_animations(current) {
+                return false;
+            }
+            // OPTIMIZATION: If an inline display change may reveal this subtree, style the children
+            //               while we still know which parents share a style.
+            if !style.rare().table_flags.is_important(property_id::DISPLAY)
+                && let Some(block) = crate::dom::element::inline_style_declarations(main_thread, current)
+            {
+                return !block.properties().iter().any(|declaration| {
+                    declaration.property_id == property_id::DISPLAY
+                        && matches!(&**declaration.value, StyleValueData::Display { raw } if *raw != FfiDisplay::none().encoded())
+                });
+            }
+            return true;
         }
         ancestor = current.parent_or_shadow_host();
     }
@@ -450,13 +533,13 @@ impl HiddenChildArrivalDecision<'_> {
         }
     }
 
-    fn children_of_arrival_can_wait(&mut self, main_thread: &MainThread<'_>, node: NodeRef) -> bool {
+    fn children_of_arrival_can_wait(&mut self, main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
         if !node.is_element()
             || !self.may_wait
             || node.first_child().is_none()
             || node.shadow_root().is_some()
             || node.class_id().is_a(NodeClassId::HTMLSlotElement)
-            || !parent_is_in_display_none_subtree_no_animation_reveals(main_thread, node)
+            || !has_ancestor_likely_to_stay_hidden(main_thread, node)
         {
             return false;
         }
@@ -464,10 +547,10 @@ impl HiddenChildArrivalDecision<'_> {
         descendants_can_wait_to_arrive(main_thread, node, &keys)
     }
 
-    fn waiting_children_can_go_on_waiting(&mut self, main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    fn waiting_children_can_go_on_waiting(&mut self, main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
         if !self.may_wait
             || element.shadow_root().is_some()
-            || !parent_is_in_display_none_subtree_no_animation_reveals(main_thread, element)
+            || !has_ancestor_likely_to_stay_hidden(main_thread, element)
         {
             return false;
         }
@@ -500,7 +583,7 @@ impl PendingArrivalRoots<'_, '_> {
 /// that go on waiting in a display:none subtree: a subtree that left the tree before this walk leaves marks behind that
 /// nothing waits under.
 fn collect_pending_style_arrival_roots(
-    main_thread: &MainThread<'_>,
+    main_thread: &mut MainThread<'_>,
     node: NodeRef,
     roots: &mut PendingArrivalRoots<'_, '_>,
     decision: &mut HiddenChildArrivalDecision<'_>,
@@ -534,82 +617,108 @@ fn collect_pending_style_arrival_roots(
     waits_below
 }
 
-/// OPTIMIZATION: The subtrees waiting to arrive, found among the nodes marked since the last take-in rather than along
-///               the marks, which reach every child of each node on the path to one. Answers false, having found
-///               nothing, where the marks have to be walked: a node is in a shadow tree, whose tree order the walk
-///               follows.
+/// The closest common ancestor, including either node, of two nodes in one tree.
+fn common_ancestor(a: NodeRef, b: NodeRef) -> NodeRef {
+    if a == b || a.is_document() {
+        return a;
+    }
+    if b.is_document() {
+        return b;
+    }
+    let depth_a = a.ancestors().count();
+    let depth_b = b.ancestors().count();
+    a.inclusive_ancestors()
+        .skip(depth_a.saturating_sub(depth_b))
+        .zip(b.inclusive_ancestors().skip(depth_b.saturating_sub(depth_a)))
+        .find_map(|(a, b)| (a == b).then_some(a))
+        .expect("the nodes are in the same tree")
+}
+
+/// Collect small batches in tree order. For larger batches, return the common
+/// ancestor to walk instead. Start at the document for shadow tree order.
 fn take_listed_arrival_roots(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    listed: &RootedNodes<'_>,
+    listed: &ListedArrivals,
     roots: &mut PendingArrivalRoots<'_, '_>,
     decision: &mut HiddenChildArrivalDecision<'_>,
-) -> bool {
-    with_rooted_nodes(main_thread, |main_thread, found| {
-        for &node in listed.as_slice() {
-            if !node.is_connected() || !has(node, CPP_NODE_STYLE_ARRIVAL_PENDING) || node.document() != document {
-                continue;
-            }
-            if node.root().is_shadow_root() {
-                return false;
-            }
-            // A node in a subtree waiting to arrive arrives with it.
-            let in_waiting_subtree = core::iter::successors(node.parent_or_shadow_host(), |ancestor| {
-                ancestor.parent_or_shadow_host()
-            })
-            .any(|ancestor| has(ancestor, CPP_NODE_STYLE_ARRIVAL_PENDING));
-            if !in_waiting_subtree {
-                found.push(node);
-            }
+) -> Option<NodeRef> {
+    let in_document = |node: &NodeRef| node.document() == document;
+    match listed {
+        ListedArrivals::Nodes(_) => {}
+        ListedArrivals::Parents(_) => {
+            return listed
+                .connected_parents()
+                .filter(in_document)
+                .map(|parent| {
+                    if parent.root().is_shadow_root() {
+                        document
+                    } else {
+                        parent
+                    }
+                })
+                .reduce(common_ancestor);
         }
-        let mut order: Vec<usize> = (0..found.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            let (a, b) = (found.get(a), found.get(b));
-            if a == b {
-                core::cmp::Ordering::Equal
-            } else if is_before(a, b) {
-                core::cmp::Ordering::Less
-            } else {
-                core::cmp::Ordering::Greater
-            }
-        });
-        order.dedup_by_key(|&mut index| found.get(index));
-        // The marks on the path to each subtree are cleared, and kept on the path to one whose children go on waiting.
-        let first_root = roots.children_wait.len();
-        for index in order {
-            let node = found.get(index);
-            let children_wait = decision.children_of_arrival_can_wait(main_thread, node);
-            roots.push(node, children_wait);
-            let mut ancestor = node.parent_or_shadow_host();
-            while let Some(current) = ancestor
-                && has(current, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING)
-            {
-                set(current, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, false);
-                ancestor = current.parent_or_shadow_host();
-            }
+        ListedArrivals::Unlisted => return Some(document),
+    }
+
+    // A NodeRef on the stack keeps the node alive.
+    let mut found = [document; MAX_SORTED_ARRIVALS];
+    let mut count = 0;
+    for node in listed.pending_nodes().filter(in_document) {
+        if node.root().is_shadow_root() {
+            return Some(document);
         }
-        let mut any_waiting = false;
-        for index in first_root..roots.children_wait.len() {
-            if !roots.children_wait[index] {
-                continue;
+        // A node with a waiting ancestor arrives with that ancestor.
+        if node
+            .ancestors()
+            .any(|ancestor| has(ancestor, CPP_NODE_STYLE_ARRIVAL_PENDING))
+        {
+            continue;
+        }
+        found[count] = node;
+        count += 1;
+    }
+    let found = &mut found[..count];
+    found.sort_unstable_by(|&a, &b| {
+        if a == b {
+            core::cmp::Ordering::Equal
+        } else if is_before(a, b) {
+            core::cmp::Ordering::Less
+        } else {
+            core::cmp::Ordering::Greater
+        }
+    });
+    // The marks on the path to each subtree are cleared, and kept on the path to one whose children go on waiting.
+    for equal_nodes in found.chunk_by(|a, b| a == b) {
+        let node = equal_nodes[0];
+        let children_wait = decision.children_of_arrival_can_wait(main_thread, node);
+        roots.push(node, children_wait);
+        for ancestor in node.ancestors() {
+            if !has(ancestor, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
+                break;
             }
+            set(ancestor, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, false);
+        }
+    }
+    let mut any_waiting = false;
+    for (&node, &waits) in roots.nodes.as_slice().iter().zip(&roots.children_wait) {
+        if waits {
             any_waiting = true;
-            let mut ancestor = roots.nodes.get(index).parent_or_shadow_host();
-            while let Some(current) = ancestor {
-                set(current, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, true);
-                ancestor = current.parent_or_shadow_host();
+            for ancestor in node.ancestors() {
+                set(ancestor, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, true);
             }
         }
-        decision
-            .host
-            .engine_memo()
-            .arrivals
-            .set_may_have_waiting_children(document, any_waiting);
-        true
-    })
+    }
+    decision
+        .host
+        .engine_memo()
+        .arrivals
+        .set_may_have_waiting_children(document, any_waiting);
+    None
 }
 
-fn take_in_pending_style_arrivals(
+pub(super) fn take_in_pending_style_arrivals(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     document: NodeRef,
@@ -626,8 +735,11 @@ fn take_in_pending_style_arrivals(
     arrivals.pending.set(0);
     arrivals.publish(document);
     if !has(document, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
-        let _ = arrivals.take_listed();
+        arrivals.listed.take();
         return;
+    }
+    if host.non_author_sheets().has_text_selectors.get() {
+        hidden_child_arrivals = HiddenChildArrivals::TakeIn;
     }
     // Children that wait in a display:none subtree go on waiting until a node connects, something notes they may have
     // to arrive, or the keys they were looked at against move. Until then, the marks on the path to them lead to nothing
@@ -656,19 +768,17 @@ fn take_in_pending_style_arrivals(
             may_wait: hidden_child_arrivals == HiddenChildArrivals::MayWait,
             keys: None,
         };
-        let took_listed = match arrivals.take_listed() {
-            Some(listed) if !arrivals.may_have_waiting_children.get() => {
-                with_rooted_nodes(main_thread, |main_thread, listed_nodes| {
-                    for node in listed.iter().filter_map(WeakNode::get) {
-                        listed_nodes.push(node);
-                    }
-                    take_listed_arrival_roots(main_thread, document, listed_nodes, &mut roots, &mut decision)
-                })
-            }
-            _ => false,
+        let listed = arrivals.listed.take();
+        let walk_from = if arrivals.may_have_waiting_children.get() {
+            Some(document)
+        } else {
+            take_listed_arrival_roots(main_thread, document, &listed, &mut roots, &mut decision)
         };
-        if !took_listed {
-            let waits_below = collect_pending_style_arrival_roots(main_thread, document, &mut roots, &mut decision);
+        if let Some(root) = walk_from {
+            let waits_below = collect_pending_style_arrival_roots(main_thread, root, &mut roots, &mut decision);
+            for ancestor in root.ancestors() {
+                set(ancestor, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, waits_below);
+            }
             arrivals.set_may_have_waiting_children(document, waits_below);
         }
         decision.finish();
@@ -687,60 +797,9 @@ fn take_in_pending_style_arrivals(
     arrivals.taking_in.set(false);
 }
 
-/// Takes in the subtrees that wait to arrive in the document of `host`, their children too.
-///
-/// # Safety
-///
-/// `host` must be the live host of `document`, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_take_in_pending_style_arrivals(
-    host: &DocumentHost,
-    document: &NodeCell,
-    read: &BegunRead,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    take_in_pending_style_arrivals(
-        &mut main_thread,
-        host,
-        document,
-        HiddenChildArrivals::TakeIn,
-        read,
-        false,
-    );
-}
-
-/// As for [`style_engine_take_in_pending_style_arrivals`], and publishes the elements that arrive under `read`.
-///
-/// # Safety
-///
-/// As for [`style_engine_take_in_pending_style_arrivals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_take_in_and_publish_pending_style_arrivals(
-    host: &DocumentHost,
-    document: &NodeCell,
-    hidden_child_arrivals: HiddenChildArrivals,
-    read: &BegunRead,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    take_in_pending_style_arrivals(&mut main_thread, host, document, hidden_child_arrivals, read, true);
-}
-
 /// Whether a take-in may find a subtree to take in: one connected since, or children waiting in a display:none subtree
 /// that the keys they were looked at against moved for.
-///
-/// # Safety
-///
-/// As for [`style_engine_take_in_pending_style_arrivals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_subtree_arrivals_may_be_due(
-    host: &DocumentHost,
-    document: &NodeCell,
-    read: &BegunRead,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub(super) fn subtree_arrivals_may_be_due(host: &DocumentHost, document: NodeRef, read: &BegunRead) -> bool {
     if !has(document, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
         return false;
     }
@@ -752,18 +811,7 @@ pub unsafe extern "C" fn style_engine_subtree_arrivals_may_be_due(
 
 /// A rule a style update compiled can move the keys the waiting children were looked at against, and the children have
 /// to be looked at again before the update ends.
-///
-/// # Safety
-///
-/// As for [`style_engine_take_in_pending_style_arrivals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_note_waiting_arrivals_if_keys_moved(
-    host: &DocumentHost,
-    document: &NodeCell,
-    read: &BegunRead,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
+pub(super) fn note_waiting_arrivals_if_keys_moved(host: &DocumentHost, document: NodeRef, read: &BegunRead) {
     let arrivals = &host.engine_memo().arrivals;
     if arrivals.may_have_waiting_children.get()
         && arrivals.waiting_children_checked_against_keys_version.get()
@@ -781,54 +829,42 @@ pub extern "C" fn style_engine_has_pending_arrivals(host: &DocumentHost) -> bool
 
 /// Whether no pending arrival in the document of `host` can affect the style of an element in the chain, given by its
 /// elements' style nodes, nor an element waiting for its initial features or its preparation for style computation.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `chain` must point at `chain_len` readable style
-/// node IDs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_pending_arrivals_cannot_affect_chain(
-    host: &DocumentHost,
-    read: &BegunRead,
-    chain: *const u32,
-    chain_len: usize,
-) -> bool {
+pub(super) fn pending_arrivals_cannot_affect_chain(host: &DocumentHost, read: &BegunRead, chain: &[u32]) -> bool {
     let arrivals = &host.engine_memo().arrivals;
-    if !host.engine_memo().initial_features.is_empty()
-        || arrivals.unlisted.get()
+    if host.non_author_sheets().has_text_selectors.get()
+        || !host.engine_memo().initial_features.is_empty()
         || arrivals.may_have_waiting_children.get()
     {
         return false;
     }
-    // SAFETY: Guaranteed by the caller.
-    let chain = unsafe { super::bridge::borrow(chain, chain_len) };
     let chain_contains = |node: NodeRef| node.style_node_id().is_some_and(|id| chain.contains(&id.raw()));
     // NB: An arrival can change whether its parent is :empty, which a sibling combinator reads from the parent's
     //     following siblings and their subtrees.
     let mut parents_whose_emptiness_may_move_the_chain = Vec::new();
-    for node in arrivals.listed.borrow().iter().filter_map(WeakNode::get) {
-        if !node.is_connected() || !has(node, CPP_NODE_STYLE_ARRIVAL_PENDING) {
-            continue;
-        }
-        if node.root().is_shadow_root() {
+    let mut cannot_affect_chain_below = |parent: NodeRef| {
+        // NB: The chain ends at the document element, so it does not tell whether that is what arrived.
+        if parent.root().is_shadow_root() || !parent.is_element() || chain_contains(parent) {
             return false;
         }
-        let Some(parent) = node.parent_or_shadow_host() else {
-            return false;
-        };
-        if chain_contains(node) || chain_contains(parent) {
-            return false;
-        }
-        if !parent
+        if parent
             .parent()
             .is_some_and(|grandparent| grandparent.is_element() && chain_contains(grandparent))
         {
-            continue;
+            let Some(parent_id) = parent.style_node_id() else {
+                return false;
+            };
+            parents_whose_emptiness_may_move_the_chain.push(parent_id);
         }
-        let Some(parent_id) = parent.style_node_id() else {
-            return false;
-        };
-        parents_whose_emptiness_may_move_the_chain.push(parent_id);
+        true
+    };
+    let listed = arrivals.listed.borrow();
+    if matches!(*listed, ListedArrivals::Unlisted)
+        || !listed
+            .pending_nodes()
+            .all(|node| !chain_contains(node) && node.parent().is_some_and(&mut cannot_affect_chain_below))
+        || !listed.connected_parents().all(&mut cannot_affect_chain_below)
+    {
+        return false;
     }
     parents_whose_emptiness_may_move_the_chain.is_empty()
         || !with_engine(read, host, |engine| {
@@ -843,30 +879,23 @@ pub unsafe extern "C" fn style_engine_pending_arrivals_cannot_affect_chain(
 }
 
 /// Notes that `node`, a connected element or Text node without an identity, waits to arrive.
-///
-/// # Safety
-///
-/// `node` must be live, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_node_connected(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, node) = unsafe { main_thread_and_node(node) };
+pub(crate) fn record_connected_node_waits_to_arrive(main_thread: &MainThread<'_>, node: NodeRef) {
     if let Some(host) = tracking_host(&node)
         && node.style_node_id().is_none()
     {
-        record_node_connected(&main_thread, host, node);
+        record_node_connected(main_thread, host, node);
     }
 }
 
-/// Notes that the subtree under `root`, which connects, waits to arrive.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
+/// See [`record_subtree_connecting`], for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_subtree_connecting(root: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, root) = unsafe { main_thread_and_node(root) };
+pub extern "C" fn style_engine_record_subtree_connecting(root: EntryNode<'_>) {
+    let (_, root) = root.enter();
+    record_subtree_connecting(root);
+}
+
+/// Notes that the subtree under `root`, which connects, waits to arrive.
+pub(crate) fn record_subtree_connecting(root: NodeRef) {
     if let Some(parent) = root.parent()
         && let Some(host) = tracking_host(&parent)
     {
@@ -890,41 +919,28 @@ fn record_waiting_element_change(element: NodeRef, reaches_anchor: impl FnOnce(&
     }
 }
 
-/// Notes that `element` took the name whose raw identity is `name`, as its ID or as the name of an attribute, which
-/// is folded where `fold_always` or the document is in quirks mode.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`], and `name` must be the raw identity of a live `AK::Utf16FlyString`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_waiting_element_name_changed(
-    element: &NodeCell,
-    name: usize,
-    fold_always: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
-    let folds = fold_always || element.document_core().in_quirks_mode();
+/// Notes that the ID of `element` changed.
+pub(crate) fn record_waiting_element_id_changed(element: NodeRef) {
+    if let Some(id) = element.element_core().and_then(|core| core.id()) {
+        record_waiting_element_name_changed(element, id.raw_identity(), element.document_core().in_quirks_mode());
+    }
+}
+
+/// Notes that `element` took the live name whose raw identity is `name`, which is folded where `folds`.
+pub(super) fn record_waiting_element_name_changed(element: NodeRef, name: usize, folds: bool) {
     record_waiting_element_change(element, |keys| {
         keys.reached_by_any_arrival || (!keys.names.is_empty() && name_answers_to_keys(name, folds, keys))
     });
 }
 
 /// Notes that the classes of `element` changed.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_waiting_element_classes_changed(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
+pub(crate) fn record_waiting_element_classes_changed(main_thread: &MainThread<'_>, element: NodeRef) {
     let folds = element.document_core().in_quirks_mode();
     record_waiting_element_change(element, |keys| {
         keys.reached_by_any_arrival
             || (!keys.names.is_empty()
                 && element
-                    .read(&main_thread)
+                    .read(main_thread)
                     .as_element()
                     .expect("the node is an element")
                     .classes()
@@ -940,29 +956,13 @@ pub(super) fn record_waiting_element_state_changed(element: NodeRef, fact: u8) {
     });
 }
 
-/// Records that `element` is now `:empty` as `is_empty` says.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_emptiness(element: &NodeCell, is_empty: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (_main_thread, element) = unsafe { main_thread_and_node(element) };
-    super::dom_inputs::record_element_emptiness(element, is_empty);
-}
-
 /// What changed of an element that the style engine publishes facts from.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
-pub enum ElementInputChange {
+pub(crate) enum ElementInputChange {
     /// The lang or xml:lang attribute of the element.
     Language,
     /// The dir attribute of the element.
     DirAttribute,
-    /// Something that the element's own directionality resolves from, other than its dir attribute.
-    Directionality,
     /// The text under the element, which an element with auto directionality above it resolves from.
     TextUnder,
     /// The nodes assigned to the element, a slot.
@@ -974,24 +974,17 @@ pub enum ElementInputChange {
 }
 
 /// Republishes the facts that `change` to `element` moves.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_input_changed(element: &NodeCell, change: ElementInputChange) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    let main_thread = &mut main_thread;
+pub(crate) fn record_element_input_changed(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    change: ElementInputChange,
+) {
     match change {
         ElementInputChange::Language => language_inputs::invalidate_style_after_language_change(main_thread, element),
         ElementInputChange::DirAttribute => {
             if element.is_connected() && has_auto_directionality(main_thread, element) {
                 element.document_core().set_has_element_with_auto_directionality();
             }
-            language_inputs::invalidate_style_after_directionality_change(main_thread, element);
-        }
-        ElementInputChange::Directionality => {
             language_inputs::invalidate_style_after_directionality_change(main_thread, element);
         }
         ElementInputChange::TextUnder => {
@@ -1006,32 +999,14 @@ pub unsafe extern "C" fn style_engine_record_element_input_changed(element: &Nod
 }
 
 /// Records that `element` took the value `new_value` of the state `fact`.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_state_changed(
-    element: &NodeCell,
+pub extern "C" fn style_engine_record_element_state_changed(
+    element: EntryNode<'_>,
     fact: FfiStateFact,
     new_value: bool,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+    let (_, element) = element.enter();
     super::dom_inputs::record_element_state_changed(element, fact, new_value);
-}
-
-/// Whether a state `element`, an element waiting in a display:none subtree, takes matters: where a `:has()` argument
-/// may reach the element by a state, for the children waiting with it to be released.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_waiting_element_state_change_matters(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
-    waiting_element_state_change_matters(element)
 }
 
 /// Whether a state that `element`, which waits to arrive, takes may release the children waiting with it.
@@ -1055,14 +1030,9 @@ pub(super) fn record_shadow_host_connected(host: &DocumentHost, shadow_host: Nod
 
 /// An animated element keeps its style while hidden, so it cannot wait to arrive itself, and an animation can hold a
 /// display:none element visible, revealing whatever waited to arrive below it.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_associated_with_animation(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn style_engine_record_element_associated_with_animation(element: EntryNode<'_>) {
+    let (main_thread, element) = element.enter();
     let Some(host) = tracking_host(&element) else {
         return;
     };
@@ -1072,17 +1042,28 @@ pub unsafe extern "C" fn style_engine_record_element_associated_with_animation(e
     if has(element, CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT) || has(element, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING) {
         note_waiting_children_may_arrive(host, element.document());
     }
+    // NB: A list item without animations may hold no style for its ::marker, which the animation applies to.
+    if has_marker_animation(element) {
+        record_published_style_to_recompute(&main_thread, element);
+    }
+}
+
+/// Whether an animation `element` is associated with targets its `::marker`.
+fn has_marker_animation(element: NodeRef) -> bool {
+    element.element_animations().is_some_and(|animations| {
+        animations.associated().iter().any(|animation| {
+            animation.borrow().effect().is_some_and(|effect| {
+                effect
+                    .borrow()
+                    .pseudo_element()
+                    .is_some_and(|pseudo_element| pseudo_element.kind == PseudoElementType::Marker as u8)
+            })
+        })
+    })
 }
 
 /// Notes that whatever waits to arrive below `element` may be revealed.
-///
-/// # Safety
-///
-/// As for [`style_engine_record_node_connected`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_waiting_children_may_be_revealed(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub(crate) fn record_waiting_children_may_be_revealed(element: NodeRef) {
     if let Some(host) = tracking_host(&element) {
         note_waiting_children_may_arrive(host, element.document());
     }

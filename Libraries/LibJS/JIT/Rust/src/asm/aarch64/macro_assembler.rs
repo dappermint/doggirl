@@ -9,34 +9,42 @@
 use super::super::Address;
 use super::super::Architecture;
 use super::super::AsmError;
+use super::super::AtomicOperation;
 use super::super::Condition;
 use super::super::DoubleCondition;
 use super::super::Fpr;
 use super::super::FprSet;
 use super::super::Gpr;
 use super::super::GprSet;
+use super::super::Index;
+use super::super::IndexWidth;
 use super::super::JumpPatch;
 use super::super::Label;
 use super::super::MachineFrame;
+use super::super::NewCell;
 use super::super::PortableMacroAssembler;
+use super::super::Scale;
+use super::super::StoreAddress;
 use super::super::Width;
 use super::super::Width::W32;
 use super::super::Width::W64;
+use super::super::constant_pool::ConstantPool;
 use super::super::relocation::CellConstant;
-use super::super::relocation::CellEncoding;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
 use super::super::relocation::ExecutableAddress;
 use super::super::relocation::RelocationKind;
+use super::super::stack_probes::needs_stack_probes;
 use super::*;
-use ak::ZoneMap;
-use ak::ZoneVec;
 
 /// Scratch register for address legalization and call targets.
 const ADDRESS_SCRATCH: Gpr = X16;
 /// Scratch register for immediates and intermediate values.
 const VALUE_SCRATCH: Gpr = X17;
 const FP_SCRATCH: Fpr = D31;
+
+/// Whether the machine converts doubles to int32 values like JavaScript does (FEAT_JSCVT), which all Apple silicon does.
+pub(super) const HAS_JSCVT: bool = cfg!(target_feature = "jsconv");
 
 /// The macro assembler for AArch64. Wraps an `Assembler`, which stays
 /// available for architecture specific code.
@@ -45,21 +53,7 @@ const FP_SCRATCH: Fpr = D31;
 #[derive(Debug)]
 pub struct MacroAssembler<'a> {
     pub assembler: Assembler<'a>,
-    /// 64-bit constants that would take more than two instructions to
-    /// build, loaded PC-relative from a pool after the code, in the order of
-    /// the pool.
-    constants: ZoneMap<'a, u64, Label>,
-    /// 128-bit constants, in the same pool.
-    constants128: ZoneMap<'a, u128, Label>,
-    /// The cells of `PortableMacroAssembler::move_cell()` and its kind, in the same pool.
-    cell_constants: ZoneMap<'a, CellConstant, Label>,
-    /// Addresses to rebind when installing a template in a different realm.
-    executable_addresses: ZoneMap<'a, (ExecutableAddress, u64), Label>,
-    /// See `PortableMacroAssembler::forbid_untyped_cells()`: how cells are encoded, the addresses of the cells,
-    /// sorted, and whether an immediate of plain bits was one of them.
-    cell_encoding: Option<CellEncoding>,
-    forbidden_cells: ZoneVec<'a, u64>,
-    has_untyped_cell: bool,
+    pool: ConstantPool<'a>,
 }
 
 /// The encodings of the registers of a set (at most 32), in its order, as the first ones of an array and their count.
@@ -71,6 +65,15 @@ fn encodings(registers: impl Iterator<Item = u8>) -> ([u8; 32], usize) {
         count += 1;
     }
     (encodings, count)
+}
+
+/// The size of an atomic access of `size` bytes (1, 2 or 4).
+fn atomic_size(size: u32) -> AtomicSize {
+    match size {
+        1 => AtomicSize::Byte,
+        2 => AtomicSize::Half,
+        _ => AtomicSize::Word,
+    }
 }
 
 fn condition_code(condition: Condition) -> Cond {
@@ -87,6 +90,14 @@ fn condition_code(condition: Condition) -> Cond {
         Condition::AboveOrEqual => Cond::Hs,
         Condition::Negative => Cond::Mi,
         Condition::PositiveOrZero => Cond::Pl,
+    }
+}
+
+/// The extension that makes 64 bits of the index of an address.
+fn index_extend(width: IndexWidth) -> Extend {
+    match width {
+        IndexWidth::Low32 => Extend::Uxtw,
+        IndexWidth::All64 => Extend::Uxtx,
     }
 }
 
@@ -130,6 +141,36 @@ fn arithmetic_immediate(imm: u64) -> Option<(u32, bool)> {
     }
 }
 
+/// `imm` as the bits that one `eor` can flip and the rest, such that comparing a value to `imm` for equality takes fewer
+/// instructions by flipping the former and comparing to the latter than by building `imm` in a register.
+fn split_equality_immediate(width: Width, imm: i64) -> Option<(u64, i64)> {
+    if arithmetic_immediate(imm.unsigned_abs()).is_some() {
+        return None;
+    }
+    let imm = imm.cast_unsigned() & all_ones(width);
+    let low = imm & 0xfff;
+    let high = imm ^ low;
+    // NB: Comparing to zero takes no instruction but the branch.
+    let saves_instruction = low == 0 || Assembler::mov_imm_instruction_count(imm) > 1;
+    (saves_instruction && encode_logical_immediate(high, width).is_some()).then_some((high, low.cast_signed()))
+}
+
+/// The mask with every bit of a value of `width`.
+const fn all_ones(width: Width) -> u64 {
+    match width {
+        W32 => u32::MAX as u64,
+        W64 => u64::MAX,
+    }
+}
+
+/// The highest bit of a value of `width`.
+const fn sign_bit(width: Width) -> u64 {
+    match width {
+        W32 => 1 << 31,
+        W64 => 1 << 63,
+    }
+}
+
 /// How an integer operation uses an immediate.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArithmeticOp {
@@ -154,6 +195,10 @@ enum LogicalOp {
 }
 
 impl MacroAssembler<'_> {
+    fn store_target(&mut self, address: &StoreAddress) -> Address {
+        self.pool.store_target(address)
+    }
+
     /// Completes code that tests assemble, like `PortableMacroAssembler::finish()`, without the cells it holds.
     #[cfg(test)]
     pub fn finish(self) -> Result<usize, AsmError> {
@@ -166,20 +211,15 @@ impl MacroAssembler<'_> {
         let base = address.base;
         let displacement = address.displacement;
         let size = 1 << size_log2;
-        let disp_fits_offset =
-            (displacement >= 0 && displacement % size == 0 && displacement / size < 4096)
-                || (-256..256).contains(&displacement);
-        let Some((index, scale)) = address.index else {
-            if disp_fits_offset {
+        let Some(Index {
+            register: index,
+            width,
+            scale,
+        }) = address.index
+        else {
+            let scaled = displacement >= 0 && displacement % size == 0 && displacement / size < 4096;
+            if scaled || (-256..256).contains(&displacement) {
                 return MemOperand::Offset(base, displacement);
-            }
-            if let Some((imm12, shift12)) = arithmetic_immediate(u64::from(displacement.unsigned_abs())) {
-                if displacement >= 0 {
-                    self.assembler.add_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
-                } else {
-                    self.assembler.sub_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
-                }
-                return MemOperand::Offset(ADDRESS_SCRATCH, 0);
             }
             self.assembler.mov_imm(W64, ADDRESS_SCRATCH, displacement as i64 as u64);
             return MemOperand::Register {
@@ -189,11 +229,7 @@ impl MacroAssembler<'_> {
                 shifted: false,
             };
         };
-        let extend = if address.index_extend_u32 {
-            Extend::Uxtw
-        } else {
-            Extend::Uxtx
-        };
+        let extend = index_extend(width);
         let scale = u32::from(scale.log2());
         let index_fits = scale == 0 || scale == size_log2;
         if displacement == 0 && index_fits {
@@ -204,23 +240,15 @@ impl MacroAssembler<'_> {
                 shifted: scale != 0,
             };
         }
-        if disp_fits_offset {
+        if displacement == 0 {
             // The extended form accepts SP as the base.
             self.assembler
                 .add_extended(W64, ADDRESS_SCRATCH, base, index, extend, scale as u8);
-            return MemOperand::Offset(ADDRESS_SCRATCH, displacement);
+            return MemOperand::Offset(ADDRESS_SCRATCH, 0);
         }
-        if let Some((imm12, shift12)) = arithmetic_immediate(u64::from(displacement.unsigned_abs())) {
-            if displacement >= 0 {
-                self.assembler.add_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
-            } else {
-                self.assembler.sub_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
-            }
-        } else {
-            self.assembler.mov_imm(W64, ADDRESS_SCRATCH, displacement as i64 as u64);
-            self.assembler
-                .add_extended(W64, ADDRESS_SCRATCH, base, ADDRESS_SCRATCH, Extend::Uxtx, 0);
-        }
+        self.assembler.mov_imm(W64, ADDRESS_SCRATCH, displacement as i64 as u64);
+        self.assembler
+            .add_extended(W64, ADDRESS_SCRATCH, base, ADDRESS_SCRATCH, Extend::Uxtx, 0);
         if index_fits {
             return MemOperand::Register {
                 base: ADDRESS_SCRATCH,
@@ -236,7 +264,7 @@ impl MacroAssembler<'_> {
 
     fn load_store(&mut self, op: MemOp, rt: u8, address: &Address) {
         let operand = self.legalize(address, op.size_log2());
-        self.assembler.load_store(op, rt, operand);
+        self.assembler.load_store_pairing(op, rt, operand);
     }
 
     /// Stores `imm` with the store `op` of 32 bits or fewer, from the zero register where it can.
@@ -248,6 +276,17 @@ impl MacroAssembler<'_> {
             VALUE_SCRATCH
         };
         self.load_store(op, source.0, address);
+    }
+
+    /// Moves the stack pointer, which is at an address that was touched, down by `size`, touching the pages on the way
+    /// (see `crate::asm::stack_probes`).
+    fn take_stack(&mut self, size: i32) {
+        if needs_stack_probes(size) {
+            self.arithmetic_imm(ArithmeticOp::Sub, W64, VALUE_SCRATCH, SP, i64::from(size));
+            self.assembler.move_stack_pointer_down_to(VALUE_SCRATCH, Some(size));
+        } else if size != 0 {
+            self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(size));
+        }
     }
 
     /// `dst = lhs +/- imm`. Either register may be SP.
@@ -287,36 +326,17 @@ impl MacroAssembler<'_> {
 
     /// The label of `value` in the constant pool.
     fn constant(&mut self, value: u64) -> Label {
-        *self
-            .constants
-            .entry(value)
-            .or_insert_with(|| self.assembler.new_label())
+        self.pool.constant(self.assembler.buffer_mut(), value)
     }
 
     /// The label of the 128-bit `value` in the constant pool.
     fn constant128(&mut self, value: u128) -> Label {
-        *self
-            .constants128
-            .entry(value)
-            .or_insert_with(|| self.assembler.new_label())
-    }
-
-    /// Notes if the 64-bit immediate of plain bits `imm` is one of the cells of `forbid_untyped_cells()`.
-    fn check_plain_bits(&mut self, imm: u64) {
-        if self
-            .cell_encoding
-            .is_some_and(|encoding| encoding.is_one_of(&self.forbidden_cells, imm))
-        {
-            self.has_untyped_cell = true;
-        }
+        self.pool.constant128(self.assembler.buffer_mut(), value)
     }
 
     /// The label of `cell` in the constant pool.
     fn cell_constant(&mut self, cell: CellConstant) -> Label {
-        *self
-            .cell_constants
-            .entry(cell)
-            .or_insert_with(|| self.assembler.new_label())
+        self.pool.cell_constant(self.assembler.buffer_mut(), cell)
     }
 
     /// `dst = compressed`, the compressed pointer of a cell, as a `movz` and a `movk` that `finish()` lists.
@@ -331,7 +351,7 @@ impl MacroAssembler<'_> {
     /// than two instructions.
     fn mov_imm(&mut self, width: Width, dst: Gpr, imm: u64) {
         if width == W64 {
-            self.check_plain_bits(imm);
+            self.pool.check_plain_bits(imm);
         }
         self.mov_mask(width, dst, imm);
     }
@@ -453,19 +473,10 @@ impl MacroAssembler<'_> {
     /// Branches on `value & mask` for a Zero/NonZero/Negative/PositiveOrZero
     /// condition.
     fn branch_test(&mut self, width: Width, condition: Condition, value: Gpr, mask: u64, target: Label) {
-        let all_ones = match width {
-            W32 => u64::from(u32::MAX),
-            W64 => u64::MAX,
-        };
         let zero_test = matches!(condition, Condition::Zero | Condition::Equal);
         let non_zero_test = matches!(condition, Condition::NonZero | Condition::NotEqual);
-        if mask == all_ones && (zero_test || non_zero_test) {
-            if zero_test {
-                self.assembler.cbz(width, value, target);
-            } else {
-                self.assembler.cbnz(width, value, target);
-            }
-            return;
+        if mask == all_ones(width) && (zero_test || non_zero_test) {
+            return self.branch_compare_imm(width, condition, value, 0, target);
         }
         if mask.is_power_of_two() && (zero_test || non_zero_test) {
             let bit = mask.trailing_zeros() as u8;
@@ -476,16 +487,30 @@ impl MacroAssembler<'_> {
             }
             return;
         }
+        // The sign of `value & mask` is the one of `value`, if the mask keeps it.
+        if mask & sign_bit(width) != 0 {
+            match condition {
+                Condition::Negative => return self.branch_if_sign_is(width, value, true, target),
+                Condition::PositiveOrZero => return self.branch_if_sign_is(width, value, false, target),
+                _ => {}
+            }
+        }
         self.test_mask(width, value, mask);
         self.assembler.b_cond(condition_code(condition), target);
     }
 
+    /// Branches if `value` is negative, or if it is not.
+    fn branch_if_sign_is(&mut self, width: Width, value: Gpr, negative: bool, target: Label) {
+        let bit = sign_bit(width).trailing_zeros() as u8;
+        if negative {
+            self.assembler.tbnz(value, bit, target);
+        } else {
+            self.assembler.tbz(value, bit, target);
+        }
+    }
+
     fn test_mask(&mut self, width: Width, value: Gpr, mask: u64) {
-        let all_ones = match width {
-            W32 => u64::from(u32::MAX),
-            W64 => u64::MAX,
-        };
-        if mask == all_ones {
+        if mask == all_ones(width) {
             self.assembler.tst(width, value, value);
         } else if encode_logical_immediate(mask, width).is_some() {
             self.assembler.tst_imm(width, value, mask);
@@ -500,10 +525,30 @@ impl MacroAssembler<'_> {
             match condition {
                 Condition::Equal | Condition::Zero => return self.assembler.cbz(width, lhs, target),
                 Condition::NotEqual | Condition::NonZero => return self.assembler.cbnz(width, lhs, target),
+                Condition::LessThan => return self.branch_if_sign_is(width, lhs, true, target),
+                Condition::GreaterThanOrEqual => return self.branch_if_sign_is(width, lhs, false, target),
                 _ => {}
             }
         }
+        if matches!(condition, Condition::Equal | Condition::NotEqual)
+            && let Some((high, low)) = split_equality_immediate(width, imm)
+        {
+            if width == W64 {
+                self.pool.check_plain_bits(imm.cast_unsigned());
+            }
+            self.assembler.eor_imm(width, VALUE_SCRATCH, lhs, high);
+            return self.branch_compare_imm(width, condition, VALUE_SCRATCH, low, target);
+        }
         self.compare_imm(width, lhs, imm);
+        self.assembler.b_cond(condition_code(condition), target);
+    }
+
+    /// Compares the bits of `value` from bit `shift` up with `imm` for equality or inequality.
+    fn branch_high_bits(&mut self, condition: Condition, value: Gpr, imm: u32, shift: u8, target: Label) {
+        // CMP can shift its right operand. Equality is symmetric, so put the constant on the left.
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_imm(W32, VALUE_SCRATCH, u64::from(imm));
+        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, shift);
         self.assembler.b_cond(condition_code(condition), target);
     }
 
@@ -518,34 +563,30 @@ impl MacroAssembler<'_> {
         }
     }
 
-    /// Stores registers in pairs at `[sp + offset]` downward, returning the new offset.
-    fn store_saved_registers(&mut self, registers: &[u8], is_fpr: bool, mut offset: i32) -> i32 {
+    /// Pushes registers in pairs with pre-indexed stores, in ascending order.
+    fn push_registers(&mut self, registers: &[u8], is_fpr: bool) {
         for pair in registers.chunks(2) {
-            offset -= 16;
             match (pair, is_fpr) {
-                ([a, b], false) => self.assembler.stp(Gpr(*a), Gpr(*b), PairOperand::Offset(SP, offset)),
-                ([a, b], true) => self.assembler.stp_d(Fpr(*a), Fpr(*b), PairOperand::Offset(SP, offset)),
-                ([a], false) => self.assembler.str(W64, Gpr(*a), MemOperand::Offset(SP, offset)),
-                ([a], true) => self.assembler.str_d(Fpr(*a), MemOperand::Offset(SP, offset)),
+                ([a, b], false) => self.assembler.stp(Gpr(*a), Gpr(*b), PairOperand::PreIndex(SP, -16)),
+                ([a, b], true) => self.assembler.stp_d(Fpr(*a), Fpr(*b), PairOperand::PreIndex(SP, -16)),
+                ([a], false) => self.assembler.str(W64, Gpr(*a), MemOperand::PreIndex(SP, -16)),
+                ([a], true) => self.assembler.str_d(Fpr(*a), MemOperand::PreIndex(SP, -16)),
                 _ => unreachable!(),
             }
         }
-        offset
     }
 
-    /// Loads what `store_saved_registers` stored.
-    fn load_saved_registers(&mut self, registers: &[u8], is_fpr: bool, mut offset: i32) -> i32 {
-        for pair in registers.chunks(2) {
-            offset -= 16;
+    /// Pops what `push_registers` pushed.
+    fn pop_registers(&mut self, registers: &[u8], is_fpr: bool) {
+        for pair in registers.chunks(2).rev() {
             match (pair, is_fpr) {
-                ([a, b], false) => self.assembler.ldp(Gpr(*a), Gpr(*b), PairOperand::Offset(SP, offset)),
-                ([a, b], true) => self.assembler.ldp_d(Fpr(*a), Fpr(*b), PairOperand::Offset(SP, offset)),
-                ([a], false) => self.assembler.ldr(W64, Gpr(*a), MemOperand::Offset(SP, offset)),
-                ([a], true) => self.assembler.ldr_d(Fpr(*a), MemOperand::Offset(SP, offset)),
+                ([a, b], false) => self.assembler.ldp(Gpr(*a), Gpr(*b), PairOperand::PostIndex(SP, 16)),
+                ([a, b], true) => self.assembler.ldp_d(Fpr(*a), Fpr(*b), PairOperand::PostIndex(SP, 16)),
+                ([a], false) => self.assembler.ldr(W64, Gpr(*a), MemOperand::PostIndex(SP, 16)),
+                ([a], true) => self.assembler.ldr_d(Fpr(*a), MemOperand::PostIndex(SP, 16)),
                 _ => unreachable!(),
             }
         }
-        offset
     }
 }
 
@@ -566,20 +607,13 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     /// x0-x15 and x19-x28.
     const ALLOCATABLE_GPRS: GprSet = GprSet(0x1ff8_ffff);
     const ALLOCATABLE_FPRS: FprSet = FprSet(0x7fff_ffff);
-    const SHIFT_AMOUNT_GPR: Option<Gpr> = None;
     const STACK_POINTER: Gpr = SP;
     const FRAME_POINTER: Gpr = FP;
 
     fn new<'a>(code: &'a mut Column<u8>, work: &'a Zone) -> MacroAssembler<'a> {
         MacroAssembler {
             assembler: Assembler::new(code, work),
-            constants: ZoneMap::new_in(work),
-            constants128: ZoneMap::new_in(work),
-            cell_constants: ZoneMap::new_in(work),
-            executable_addresses: ZoneMap::new_in(work),
-            cell_encoding: None,
-            forbidden_cells: ZoneVec::new_in(work),
-            has_untyped_cell: false,
+            pool: ConstantPool::new_in(work),
         }
     }
 
@@ -592,6 +626,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn bind(&mut self, label: Label) {
+        self.pool.note_label();
         self.assembler.bind(label);
     }
 
@@ -612,12 +647,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         JumpPatch::new(&(0x1400_0000 | (words as u32 & 0x03ff_ffff)).to_le_bytes())
     }
 
-    fn finish(self, cells: &mut impl core::iter::Extend<(u32, RelocationKind)>) -> Result<usize, AsmError> {
-        struct Sink;
-        impl core::iter::Extend<(u32, ExecutableAddress)> for Sink {
-            fn extend<T: IntoIterator<Item = (u32, ExecutableAddress)>>(&mut self, _: T) {}
-        }
-        self.finish_with_executable_addresses(cells, &mut Sink)
+    fn bind_with_new_cell(&mut self, label: Label, cell: &mut NewCell) {
+        let before = self.pool.position();
+        self.bind(label);
+        *cell = cell.moved_past_label(before, self.pool.position());
+    }
+
+    fn new_cell(&mut self, base: Gpr) -> NewCell {
+        self.pool.new_cell(base)
     }
 
     fn finish_with_executable_addresses(
@@ -625,56 +662,13 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         cells: &mut impl core::iter::Extend<(u32, RelocationKind)>,
         executable_addresses: &mut impl core::iter::Extend<(u32, ExecutableAddress)>,
     ) -> Result<usize, AsmError> {
-        if self.has_untyped_cell {
-            return Err(AsmError::UntypedCell);
-        }
-        let data_offset = self.assembler.offset();
-        if !self.constants128.is_empty() {
-            self.assembler.align_data(16);
-            for (value, label) in self.constants128.iter() {
-                self.assembler.bind(*label);
-                self.assembler.data_u64(*value as u64);
-                self.assembler.data_u64((*value >> 64) as u64);
-            }
-        }
-        if !self.constants.is_empty() {
-            self.assembler.align_data(8);
-            for (value, label) in self.constants.iter() {
-                self.assembler.bind(*label);
-                self.assembler.data_u64(*value);
-            }
-        }
-        cells.extend(self.assembler.buffer().cell_places().iter().copied());
-        if !self.cell_constants.is_empty() {
-            self.assembler.align_data(8);
-            for (cell, label) in self.cell_constants.iter() {
-                self.assembler.bind(*label);
-                cells.extend([(
-                    u32::try_from(self.assembler.offset()).expect("code fits in 4 GiB"),
-                    cell.kind(),
-                )]);
-                self.assembler.data_u64(cell.bits());
-            }
-        }
-        if !self.executable_addresses.is_empty() {
-            self.assembler.align_data(8);
-            for (&(reference, address), label) in self.executable_addresses.iter() {
-                self.assembler.bind(*label);
-                executable_addresses.extend([(
-                    u32::try_from(self.assembler.offset()).expect("code fits in 4 GiB"),
-                    reference,
-                )]);
-                self.assembler.data_u64(address);
-            }
-        }
+        let data_offset = self.pool.finish(&mut self.assembler, cells, executable_addresses)?;
         self.assembler.finish()?;
         Ok(data_offset)
     }
 
     fn forbid_untyped_cells(&mut self, cells: &EmbeddedCells<'_>) {
-        self.cell_encoding = Some(cells.encoding());
-        self.forbidden_cells.clear();
-        self.forbidden_cells.extend(cells.addresses());
+        self.pool.forbid_untyped_cells(cells);
     }
 
     fn unreachable(&mut self) {
@@ -706,10 +700,9 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn move_executable_address(&mut self, dst: Gpr, reference: ExecutableAddress, address: u64) {
-        let label = *self
-            .executable_addresses
-            .entry((reference, address))
-            .or_insert_with(|| self.assembler.new_label());
+        let label = self
+            .pool
+            .executable_address(self.assembler.buffer_mut(), reference, address);
         self.assembler.ldr_literal(dst, label);
     }
 
@@ -721,16 +714,12 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.sxtw(dst, src);
     }
 
-    fn insert_high16(&mut self, dst: Gpr, imm16: u16) {
-        self.assembler.movk(W64, dst, imm16, 48);
-    }
-
     fn load8(&mut self, dst: Gpr, address: &Address) {
         self.load_store(MemOp::Ldrb, dst.0, address);
     }
 
     fn load8_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.load_store(MemOp::LdrsbX, dst.0, address);
+        self.load_store(MemOp::LdrsbW, dst.0, address);
     }
 
     fn load16(&mut self, dst: Gpr, address: &Address) {
@@ -738,7 +727,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load16_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.load_store(MemOp::LdrshX, dst.0, address);
+        self.load_store(MemOp::LdrshW, dst.0, address);
     }
 
     fn load32(&mut self, dst: Gpr, address: &Address) {
@@ -749,46 +738,68 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.load_store(MemOp::LdrX, dst.0, address);
     }
 
-    fn store8(&mut self, address: &Address, src: Gpr) {
+    fn store8(&mut self, address: &StoreAddress, src: Gpr) {
+        let address = &self.store_target(address);
         self.load_store(MemOp::Strb, src.0, address);
     }
 
-    fn store16(&mut self, address: &Address, src: Gpr) {
+    fn store16(&mut self, address: &StoreAddress, src: Gpr) {
+        let address = &self.store_target(address);
         self.load_store(MemOp::Strh, src.0, address);
     }
 
-    fn store32(&mut self, address: &Address, src: Gpr) {
+    fn store32(&mut self, address: &StoreAddress, src: Gpr) {
+        let address = &self.store_target(address);
         self.load_store(MemOp::StrW, src.0, address);
     }
 
-    fn store64(&mut self, address: &Address, src: Gpr) {
+    fn store64(&mut self, address: &StoreAddress, src: Gpr) {
+        let address = &self.store_target(address);
         self.load_store(MemOp::StrX, src.0, address);
     }
 
-    fn store_imm8(&mut self, address: &Address, imm: u8) {
+    fn store_sum64(&mut self, address: &StoreAddress, lhs: Gpr, rhs: Gpr) {
+        self.assembler.add(W64, VALUE_SCRATCH, lhs, rhs, Shift::Lsl, 0);
+        self.store64(address, VALUE_SCRATCH);
+    }
+
+    fn store_imm8(&mut self, address: &StoreAddress, imm: u8) {
+        let address = &self.store_target(address);
         self.store_imm32_with(MemOp::Strb, address, u32::from(imm));
     }
 
-    fn store_imm16(&mut self, address: &Address, imm: u16) {
+    fn store_imm8_in_table(&mut self, table: u64, index: Gpr, imm: u8) {
+        self.mov_imm(W64, ADDRESS_SCRATCH, table);
+        // NB: The address needs no scratch register, and the immediate goes in the other one.
+        let address = Address::indexed(ADDRESS_SCRATCH, index, Scale::One, 0);
+        self.store_imm32_with(MemOp::Strb, &address, u32::from(imm));
+    }
+
+    fn store_imm16(&mut self, address: &StoreAddress, imm: u16) {
+        let address = &self.store_target(address);
         self.store_imm32_with(MemOp::Strh, address, u32::from(imm));
     }
 
-    fn store_imm32(&mut self, address: &Address, imm: u32) {
+    fn store_imm32(&mut self, address: &StoreAddress, imm: u32) {
+        let address = &self.store_target(address);
         self.store_imm32_with(MemOp::StrW, address, imm);
     }
 
-    fn store_cell32(&mut self, address: &Address, compressed: CompressedCell) {
+    fn store_cell32(&mut self, address: &StoreAddress, compressed: CompressedCell) {
+        let address = &self.store_target(address);
         let compressed = compressed.bits();
         self.mov_cell32(VALUE_SCRATCH, compressed);
         self.load_store(MemOp::StrW, VALUE_SCRATCH.0, address);
     }
 
-    fn store_cell64(&mut self, address: &Address, cell: CellConstant) {
+    fn store_cell64(&mut self, address: &StoreAddress, cell: CellConstant) {
+        let address = &self.store_target(address);
         self.move_cell(VALUE_SCRATCH, cell);
         self.load_store(MemOp::StrX, VALUE_SCRATCH.0, address);
     }
 
-    fn store_imm64(&mut self, address: &Address, imm: u64) {
+    fn store_imm64(&mut self, address: &StoreAddress, imm: u64) {
+        let address = &self.store_target(address);
         let source = if imm == 0 {
             XZR
         } else {
@@ -798,24 +809,51 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.load_store(MemOp::StrX, source.0, address);
     }
 
-    fn add32_to_memory_imm(&mut self, address: &Address, imm: i32) {
+    fn add32_to_memory_imm(&mut self, address: &StoreAddress, imm: i32) {
+        let address = &self.store_target(address);
         self.add_to_memory_imm(W32, address, imm);
     }
 
-    fn add64_to_memory_imm(&mut self, address: &Address, imm: i32) {
+    fn add64_to_memory_imm(&mut self, address: &StoreAddress, imm: i32) {
+        let address = &self.store_target(address);
         self.add_to_memory_imm(W64, address, imm);
+    }
+
+    fn address_with_index32(&mut self, base: Gpr, index: Gpr, temp: Gpr, scale: Scale, displacement: i32) -> Address {
+        assert_ne!(temp, base, "x86-64 would overwrite the base with a copy of the index");
+        Self::address_with_extended_index32(base, index, scale, displacement)
+    }
+
+    fn address_with_extended_index32(base: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Address {
+        Address {
+            base,
+            index: Some(Index {
+                register: index,
+                width: IndexWidth::Low32,
+                scale,
+            }),
+            displacement,
+        }
+    }
+
+    fn address_for_displacements(&mut self, address: &Address, temp: Gpr) -> Address {
+        if address.index.is_none() {
+            return *address;
+        }
+        let without_displacement = Address {
+            displacement: 0,
+            ..*address
+        };
+        self.load_effective_address(temp, &without_displacement);
+        Address::new(temp, address.displacement)
     }
 
     fn load_effective_address(&mut self, dst: Gpr, address: &Address) {
         let mut base = address.base;
-        if let Some((index, scale)) = address.index {
-            let extend = if address.index_extend_u32 {
-                Extend::Uxtw
-            } else {
-                Extend::Uxtx
-            };
+        if let Some(index) = address.index {
+            let extend = index_extend(index.width);
             self.assembler
-                .add_extended(W64, dst, address.base, index, extend, scale.log2());
+                .add_extended(W64, dst, address.base, index.register, extend, index.scale.log2());
             base = dst;
         }
         if address.displacement != 0 {
@@ -829,73 +867,31 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.load_store(MemOp::LdrD, dst.0, address);
     }
 
-    fn store_double(&mut self, address: &Address, src: Fpr) {
+    fn store_double(&mut self, address: &StoreAddress, src: Fpr) {
+        let address = &self.store_target(address);
         self.load_store(MemOp::StrD, src.0, address);
     }
 
-    fn store_pair64(&mut self, address: &Address, first: Gpr, second: Gpr) {
-        if address.index.is_none() && address.displacement % 8 == 0 && (-512..512).contains(&address.displacement) {
-            self.assembler
-                .stp(first, second, PairOperand::Offset(address.base, address.displacement));
-        } else {
-            self.store64(address, first);
-            let next = Address {
-                displacement: address.displacement + 8,
-                ..*address
-            };
-            self.store64(&next, second);
-        }
-    }
-
-    fn load_pair64(&mut self, first: Gpr, second: Gpr, address: &Address) {
-        if address.index.is_none()
-            && address.displacement % 8 == 0
-            && (-512..512).contains(&address.displacement)
-            && first != second
-        {
-            self.assembler
-                .ldp(first, second, PairOperand::Offset(address.base, address.displacement));
-        } else {
-            self.load64(first, address);
-            let next = Address {
-                displacement: address.displacement + 8,
-                ..*address
-            };
-            self.load64(second, &next);
-        }
-    }
-
-    fn js_truncate_double_to_int32(&mut self, dst: Gpr, src: Fpr) -> bool {
-        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-        {
-            self.assembler.fjcvtzs(dst, src);
-            true
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
-        {
-            let _ = (dst, src);
-            false
-        }
-    }
-
     fn load_imm128(&mut self, dst: Fpr, imm: u128) {
-        self.check_plain_bits(imm as u64);
-        self.check_plain_bits((imm >> 64) as u64);
+        self.pool.check_plain_bits(imm as u64);
+        self.pool.check_plain_bits((imm >> 64) as u64);
         let label = self.constant128(imm);
         self.assembler.ldr_literal_quad(dst, label);
     }
 
-    fn store128(&mut self, address: &Address, src: Fpr) {
+    fn store128(&mut self, address: &StoreAddress, src: Fpr) {
+        let address = &self.store_target(address);
         self.load_store(MemOp::StrQ, src.0, address);
     }
 
     fn load_float_as_double(&mut self, dst: Fpr, address: &Address) {
         self.load_store(MemOp::LdrS, dst.0, address);
-        self.assembler.fcvt_double_from_single(dst, dst);
+        self.assembler.float_convert(FloatSize::Single, dst, dst);
     }
 
-    fn store_double_as_float(&mut self, address: &Address, src: Fpr) {
-        self.assembler.fcvt_single_from_double(FP_SCRATCH, src);
+    fn store_double_as_float(&mut self, address: &StoreAddress, src: Fpr) {
+        let address = &self.store_target(address);
+        self.assembler.float_convert(FloatSize::Double, FP_SCRATCH, src);
         self.load_store(MemOp::StrS, FP_SCRATCH.0, address);
     }
 
@@ -913,10 +909,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn add64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: i64) {
         self.arithmetic_imm(ArithmeticOp::Add, W64, dst, lhs, imm);
-    }
-
-    fn add64_lsl(&mut self, dst: Gpr, base: Gpr, shifted: Gpr, amount: u8) {
-        self.assembler.add(W64, dst, base, shifted, Shift::Lsl, amount);
     }
 
     fn sub32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr) {
@@ -979,6 +971,17 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.logical_imm(LogicalOp::Xor, W64, dst, lhs, imm);
     }
 
+    fn xor64_imm_of_u48(&mut self, dst: Gpr, src: Gpr, imm: u64) {
+        let (low, high) = (imm & 0xffff_ffff_ffff, (imm >> 48) as u16);
+        if low == 0 || encode_logical_immediate(low, W64).is_some() {
+            self.logical_imm(LogicalOp::Xor, W64, dst, src, low);
+            // Zero bits become the bits of the constant.
+            self.assembler.movk(W64, dst, high, 48);
+        } else {
+            self.xor64_imm(dst, src, imm);
+        }
+    }
+
     fn mul32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr) {
         self.assembler.mul(W32, dst, lhs, rhs);
     }
@@ -994,6 +997,28 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn neg32(&mut self, dst: Gpr, src: Gpr) {
         self.assembler.neg(W32, dst, src);
+    }
+
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.clz(W32, dst, src);
+    }
+
+    fn zero_extend32_with_high16(&mut self, dst: Gpr, src: Gpr, high: u16) {
+        self.assembler.mov(W32, dst, src);
+        self.assembler.movk(W64, dst, high, 48);
+    }
+
+    fn set_high16(&mut self, dst: Gpr, src: Gpr, high: u16) {
+        self.move64(dst, src);
+        self.assembler.movk(W64, dst, high, 48);
+    }
+
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W32, dst, src);
+    }
+
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W64, dst, src);
     }
 
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
@@ -1032,6 +1057,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.shift_imm(Shift::Asr, W32, dst, src, amount);
     }
 
+    fn sar64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
+        self.shift_imm(Shift::Asr, W64, dst, src, amount);
+    }
+
     fn branch_add32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
         self.assembler.adds(W32, dst, lhs, rhs, Shift::Lsl, 0);
         self.assembler.b_cond(Cond::Vs, overflow);
@@ -1052,6 +1081,23 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.b_cond(Cond::Vs, overflow);
     }
 
+    fn branch_mul32_imm_overflow(&mut self, dst: Gpr, lhs: Gpr, imm: i32, overflow: Label) {
+        if imm > 1 && imm.cast_unsigned().is_power_of_two() {
+            // The shift lost nothing if shifting back gives the operand again.
+            let amount = imm.trailing_zeros() as u8;
+            let shifted = if dst == lhs { VALUE_SCRATCH } else { dst };
+            self.assembler.lsl_imm(W32, shifted, lhs, amount);
+            self.assembler.subs(W32, XZR, lhs, shifted, Shift::Asr, amount);
+            self.assembler.b_cond(Cond::Ne, overflow);
+            if shifted != dst {
+                self.assembler.mov(W32, dst, shifted);
+            }
+            return;
+        }
+        self.mov_imm(W32, ADDRESS_SCRATCH, u64::from(imm.cast_unsigned()));
+        self.branch_mul32_overflow(dst, lhs, ADDRESS_SCRATCH, overflow);
+    }
+
     fn branch_mul32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
         self.assembler.smull(VALUE_SCRATCH, lhs, rhs);
         self.assembler.check_smull_overflow(VALUE_SCRATCH);
@@ -1064,6 +1110,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.b_cond(condition_code(condition), target);
     }
 
+    fn branch32_unless_below_both(&mut self, value: Gpr, first: Gpr, second: Gpr, target: Label) {
+        // NB: Where the value is not below the first number, the flags say the same of the second one.
+        const CARRY: u32 = 0b0010;
+        self.assembler.cmp(W32, value, first);
+        self.assembler.ccmp(W32, value, second, CARRY, Cond::Lo);
+        self.assembler.b_cond(Cond::Hs, target);
+    }
+
     fn branch32_imm(&mut self, condition: Condition, lhs: Gpr, imm: i32, target: Label) {
         self.branch_compare_imm(W32, condition, lhs, i64::from(imm), target);
     }
@@ -1074,16 +1128,23 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn branch_if_stack_pointer_below(&mut self, limit: &Address, target: Label) {
-        // NB: Comparisons of registers read register 31 as the zero
-        //     register, so the stack pointer is copied first. Addressing may
-        //     use ADDRESS_SCRATCH, which is free once the limit is loaded.
+        // NB: Only the extended register form reads register 31 as the stack pointer and not as the zero register.
         self.load_store(MemOp::LdrX, VALUE_SCRATCH.0, limit);
-        self.load_effective_address(ADDRESS_SCRATCH, &Address::new(SP, 0));
-        self.branch64(Condition::Below, ADDRESS_SCRATCH, VALUE_SCRATCH, target);
+        self.assembler
+            .subs_extended(W64, XZR, SP, VALUE_SCRATCH, Extend::Uxtx, 0);
+        self.assembler.b_cond(Cond::Lo, target);
     }
 
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label) {
         self.branch_compare_imm(W64, condition, lhs, imm, target);
+    }
+
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, _temp: Gpr, target: Label) {
+        self.branch_high_bits(condition, value, u32::from(imm), 48, target);
+    }
+
+    fn branch_high32(&mut self, condition: Condition, value: Gpr, imm: u32, _temp: Gpr, target: Label) {
+        self.branch_high_bits(condition, value, imm, 32, target);
     }
 
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label) {
@@ -1117,10 +1178,25 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.b_cond(condition_code(condition), target);
     }
 
-    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label) {
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, mask: u8, target: Label) {
         debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
         self.load8(ADDRESS_SCRATCH, address);
-        self.branch32_imm(condition, ADDRESS_SCRATCH, 0, target);
+        if mask == u8::MAX {
+            self.branch32_imm(condition, ADDRESS_SCRATCH, 0, target);
+        } else {
+            self.branch_test32(condition, ADDRESS_SCRATCH, u32::from(mask), target);
+        }
+    }
+
+    fn branch_test16_memory(&mut self, condition: Condition, address: &Address, mask: u16, target: Label) {
+        debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
+        self.load16(ADDRESS_SCRATCH, address);
+        self.branch_test32(condition, ADDRESS_SCRATCH, u32::from(mask), target);
+    }
+
+    fn branch8_memory_imm(&mut self, condition: Condition, address: &Address, imm: u8, target: Label) {
+        self.load8(ADDRESS_SCRATCH, address);
+        self.branch_compare_imm(W32, condition, ADDRESS_SCRATCH, i64::from(imm), target);
     }
 
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label) {
@@ -1149,29 +1225,13 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.branch_test(W32, condition, value, u64::from(mask), target);
     }
 
+    fn branch_test32_register(&mut self, condition: Condition, value: Gpr, mask: Gpr, target: Label) {
+        self.assembler.tst(W32, value, mask);
+        self.assembler.b_cond(condition_code(condition), target);
+    }
+
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label) {
         self.branch_test(W64, condition, value, mask, target);
-    }
-
-    fn branch_on_high16(&mut self, condition: Condition, value: Gpr, tag: u16, target: Label) {
-        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
-        self.assembler.movz(W64, VALUE_SCRATCH, tag, 0);
-        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 48);
-        self.assembler.b_cond(condition_code(condition), target);
-    }
-
-    fn branch_on_non_double_bits(&mut self, condition: Condition, value: Gpr, target: Label) {
-        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
-        self.assembler.ubfm(W64, VALUE_SCRATCH, value, 51, 62);
-        self.assembler.cmp_imm(W32, VALUE_SCRATCH, 0xfff, false);
-        self.assembler.b_cond(condition_code(condition), target);
-    }
-
-    fn branch_on_nullish(&mut self, condition: Condition, value: Gpr, target: Label) {
-        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
-        self.assembler.movz(W64, VALUE_SCRATCH, 0x3fff, 0);
-        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 49);
-        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn compare32_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, rhs: Gpr) {
@@ -1201,20 +1261,114 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn jump(&mut self, target: Label) {
-        self.assembler.b(target);
+        self.assembler.b_unless_next(target);
+    }
+
+    fn jump_through_table(&mut self, value: Gpr, first: i32, targets: &[Label], otherwise: Label) {
+        let table = self.pool.jump_table(self.assembler.buffer_mut(), targets);
+        self.add32_imm(VALUE_SCRATCH, value, first.wrapping_neg());
+        self.assembler.mov_imm(W32, ADDRESS_SCRATCH, targets.len() as u64);
+        self.assembler.cmp(W32, VALUE_SCRATCH, ADDRESS_SCRATCH);
+        self.assembler.b_cond(Cond::Hs, otherwise);
+        self.assembler.adr(ADDRESS_SCRATCH, table);
+        self.assembler.ldr(
+            W32,
+            VALUE_SCRATCH,
+            MemOperand::Register {
+                base: ADDRESS_SCRATCH,
+                index: VALUE_SCRATCH,
+                extend: Extend::Uxtw,
+                shifted: true,
+            },
+        );
+        self.assembler
+            .sub(W64, ADDRESS_SCRATCH, ADDRESS_SCRATCH, VALUE_SCRATCH, Shift::Lsl, 0);
+        self.assembler.br(ADDRESS_SCRATCH);
+    }
+
+    fn jump_passing_index(&mut self, index: u32, target: Label) {
+        self.move_imm32(VALUE_SCRATCH, index);
+        self.jump(target);
+    }
+
+    fn jumps_passing_indices(
+        &mut self,
+        labels: &[Label],
+        first_index: u32,
+        target: Label,
+        bound: &mut dyn FnMut(&mut Self, usize),
+    ) {
+        /// The longest table, so that the branches before it reach their veneers.
+        const MAX_TABLE_LENGTH: usize = 256;
+        /// The code after a table takes more instructions than shorter tables save.
+        const MIN_TABLE_LENGTH: usize = 6;
+
+        let mut position = 0;
+        for table in labels.chunks(MAX_TABLE_LENGTH) {
+            let first = first_index + position as u32;
+            if table.len() < MIN_TABLE_LENGTH {
+                for (index, label) in (first..).zip(table) {
+                    self.bind(*label);
+                    bound(self, position);
+                    self.jump_passing_index(index, target);
+                    position += 1;
+                }
+                continue;
+            }
+            // OPTIMIZATION: Each label gets one BL, whose return address tells which one it was. The frame has the link
+            //               register of the caller.
+            let (start, find_index) = (self.new_label(), self.new_label());
+            self.assembler.reserve(4 * table.len());
+            self.bind(start);
+            let start_offset = self.assembler.offset();
+            for label in table {
+                self.bind(*label);
+                bound(self, position);
+                self.assembler.bl(find_index);
+                position += 1;
+            }
+            assert_eq!(
+                self.assembler.offset() - start_offset,
+                4 * table.len(),
+                "something is between the jumps"
+            );
+            self.bind(find_index);
+            self.assembler.adr(ADDRESS_SCRATCH, start);
+            self.assembler
+                .sub(W64, VALUE_SCRATCH, LR, ADDRESS_SCRATCH, Shift::Lsl, 0);
+            // NB: The return address is after the BL.
+            self.assembler.sub_imm(W64, VALUE_SCRATCH, VALUE_SCRATCH, 4, false);
+            self.move_imm32(ADDRESS_SCRATCH, first);
+            self.assembler
+                .add(W32, VALUE_SCRATCH, ADDRESS_SCRATCH, VALUE_SCRATCH, Shift::Lsr, 2);
+            self.jump(target);
+        }
+    }
+
+    fn store_passed_index(&mut self, address: &StoreAddress) {
+        // NB: Addressing only uses ADDRESS_SCRATCH.
+        self.store32(address, VALUE_SCRATCH);
     }
 
     fn call(&mut self, target: Label) {
+        self.pool.note_call();
         self.assembler.bl(target);
     }
 
     fn call_register(&mut self, target: Gpr) {
+        self.pool.note_call();
         self.assembler.blr(target);
     }
 
     fn call_absolute(&mut self, address: u64) {
+        self.pool.note_call();
         self.mov_imm(W64, ADDRESS_SCRATCH, address);
         self.assembler.blr(ADDRESS_SCRATCH);
+    }
+
+    fn jump_absolute(&mut self, address: u64) {
+        self.mov_imm(W64, ADDRESS_SCRATCH, address);
+        self.assembler.br(ADDRESS_SCRATCH);
     }
 
     fn ret(&mut self) {
@@ -1223,7 +1377,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn move_double(&mut self, dst: Fpr, src: Fpr) {
         if dst != src {
-            self.assembler.fmov(dst, src);
+            self.assembler.float_unary(FloatUnary::Mov, FloatSize::Double, dst, src);
         }
     }
 
@@ -1232,7 +1386,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         if encode_fp_immediate(value).is_some() {
             self.assembler.fmov_imm(dst, value);
         } else if bits == 0 {
-            self.assembler.fmov_from_gpr(dst, XZR);
+            self.assembler.gpr_to_float(FloatSize::Double, dst, XZR);
         } else {
             let label = self.constant(bits);
             self.assembler.ldr_literal_double(dst, label);
@@ -1240,95 +1394,157 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn move_gpr_to_double(&mut self, dst: Fpr, src: Gpr) {
-        self.assembler.fmov_from_gpr(dst, src);
+        self.assembler.gpr_to_float(FloatSize::Double, dst, src);
     }
 
     fn move_double_to_gpr(&mut self, dst: Gpr, src: Fpr) {
-        self.assembler.fmov_to_gpr(dst, src);
+        self.assembler.float_to_gpr(FloatSize::Double, dst, src);
+    }
+
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.gpr_to_float(FloatSize::Single, dst, src);
+        self.assembler.float_convert(FloatSize::Single, dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.float_convert(FloatSize::Double, FP_SCRATCH, src);
+        self.assembler.float_to_gpr(FloatSize::Single, dst, FP_SCRATCH);
     }
 
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fadd(dst, lhs, rhs);
+        self.assembler
+            .float_binary(FloatBinary::Add, FloatSize::Double, dst, lhs, rhs);
     }
 
     fn sub_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fsub(dst, lhs, rhs);
+        self.assembler
+            .float_binary(FloatBinary::Sub, FloatSize::Double, dst, lhs, rhs);
     }
 
     fn min_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fmin(dst, lhs, rhs);
+        self.assembler
+            .float_binary(FloatBinary::Min, FloatSize::Double, dst, lhs, rhs);
     }
 
     fn max_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fmax(dst, lhs, rhs);
+        self.assembler
+            .float_binary(FloatBinary::Max, FloatSize::Double, dst, lhs, rhs);
     }
 
     fn mul_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fmul(dst, lhs, rhs);
+        self.assembler
+            .float_binary(FloatBinary::Mul, FloatSize::Double, dst, lhs, rhs);
     }
 
     fn div_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fdiv(dst, lhs, rhs);
+        self.assembler
+            .float_binary(FloatBinary::Div, FloatSize::Double, dst, lhs, rhs);
     }
 
     fn sqrt_double(&mut self, dst: Fpr, src: Fpr) {
-        self.assembler.fsqrt(dst, src);
+        self.assembler
+            .float_unary(FloatUnary::Sqrt, FloatSize::Double, dst, src);
     }
 
     fn floor_double(&mut self, dst: Fpr, src: Fpr) {
-        self.assembler.frintm(dst, src);
+        self.assembler
+            .float_unary(FloatUnary::RoundDown, FloatSize::Double, dst, src);
     }
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
-        self.assembler.frintp(dst, src);
+        self.assembler
+            .float_unary(FloatUnary::RoundUp, FloatSize::Double, dst, src);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler
+            .float_unary(FloatUnary::RoundTowardZero, FloatSize::Double, dst, src);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.float_convert(FloatSize::Double, dst, src);
+        self.assembler.float_convert(FloatSize::Single, dst, dst);
+    }
+
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.fcvt_half_from_double(dst, src);
+        self.assembler.fcvt_double_from_half(dst, dst);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {
-        self.assembler.fneg(dst, src);
+        self.assembler.float_unary(FloatUnary::Neg, FloatSize::Double, dst, src);
     }
 
     fn abs_double(&mut self, dst: Fpr, src: Fpr) {
-        self.assembler.fabs(dst, src);
+        self.assembler.float_unary(FloatUnary::Abs, FloatSize::Double, dst, src);
     }
 
     fn convert_int32_to_double(&mut self, dst: Fpr, src: Gpr) {
-        self.assembler.scvtf(W32, dst, src);
+        self.assembler.convert_to_float(true, W32, FloatSize::Double, dst, src);
     }
 
     fn convert_int64_to_double(&mut self, dst: Fpr, src: Gpr) {
-        self.assembler.scvtf(W64, dst, src);
+        self.assembler.convert_to_float(true, W64, FloatSize::Double, dst, src);
     }
 
-    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label) {
-        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-        {
-            // ARMv8.3 FEAT_JSCVT: fjcvtzs converts to int32 and sets PSTATE.Z = 1 iff the
-            // conversion was exact and the input was not -0.0, NaN, Inf, fractional, or out of range.
+    fn branch_convert_double_to_int32_or_nan(&mut self, dst: Gpr, src: Fpr, fail: Label, nan: Label) {
+        if HAS_JSCVT {
+            // NB: This sets Z if the conversion was exact, which it is not for NaN and -0.
             self.assembler.fjcvtzs(dst, src);
-            self.assembler.b_cond(Cond::Ne, fail);
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
-        {
-            // fcvtzs saturates and turns NaN into 0, so converting back and
-            // comparing catches every inexact case ("ne" includes unordered).
-            self.assembler.fcvtzs(W32, dst, src);
-            self.assembler.scvtf(W32, FP_SCRATCH, dst);
-            self.assembler.fcmp(FP_SCRATCH, src);
-            self.assembler.b_cond(Cond::Ne, fail);
+            if nan == fail {
+                self.assembler.b_cond(Cond::Ne, fail);
+                return;
+            }
             let done = self.assembler.new_label();
-            self.assembler.cbnz(W32, dst, done);
-            self.assembler.fmov_to_gpr(VALUE_SCRATCH, src);
-            self.assembler.tbnz(VALUE_SCRATCH, 63, fail);
+            self.assembler.b_cond(Cond::Eq, done);
+            self.assembler.float_compare(FloatSize::Double, src, src);
+            self.assembler.b_cond(Cond::Vc, fail);
+            self.assembler.b(nan);
             self.assembler.bind(done);
+            return;
         }
+        // fcvtzs saturates and turns NaN into 0, so converting back and
+        // comparing catches every inexact case ("ne" includes unordered).
+        self.assembler
+            .convert_to_integer(true, W32, FloatSize::Double, dst, src);
+        self.assembler
+            .convert_to_float(true, W32, FloatSize::Double, FP_SCRATCH, dst);
+        self.assembler.float_compare(FloatSize::Double, FP_SCRATCH, src);
+        if nan != fail {
+            self.assembler.b_cond(Cond::Vs, nan);
+        }
+        self.assembler.b_cond(Cond::Ne, fail);
+        let done = self.assembler.new_label();
+        self.assembler.cbnz(W32, dst, done);
+        self.assembler.float_to_gpr(FloatSize::Double, VALUE_SCRATCH, src);
+        self.assembler.tbnz(VALUE_SCRATCH, 63, fail);
+        self.assembler.bind(done);
     }
 
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr) {
-        self.assembler.fcvtzs(W64, dst, src);
+        self.assembler
+            .convert_to_integer(true, W64, FloatSize::Double, dst, src);
+    }
+
+    fn branch_double_to_int32_modular(&mut self, dst: Gpr, src: Fpr, large: Label) -> bool {
+        if HAS_JSCVT {
+            self.assembler.fjcvtzs(dst, src);
+            return false;
+        }
+        // NB: The conversion saturates, and subtracting 1 from the smallest int64 or -1 from the largest one overflows.
+        //     NaN gives 0, like ToInt32.
+        self.assembler
+            .convert_to_integer(true, W64, FloatSize::Double, dst, src);
+        const V: u32 = 1;
+        self.assembler.cmp_imm(W64, dst, 1, false);
+        self.assembler.ccmn_imm(W64, dst, 1, V, Cond::Vc);
+        self.assembler.b_cond(Cond::Vs, large);
+        self.assembler.mov(W32, dst, dst);
+        true
     }
 
     fn branch_double(&mut self, condition: DoubleCondition, lhs: Fpr, rhs: Fpr, target: Label) {
-        self.assembler.fcmp(lhs, rhs);
+        self.assembler.float_compare(FloatSize::Double, lhs, rhs);
         match double_flags(condition) {
             DoubleFlags::Single(cond) => self.assembler.b_cond(cond, target),
             DoubleFlags::Either(first, second) => {
@@ -1339,7 +1555,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn compare_double_set(&mut self, condition: DoubleCondition, dst: Gpr, lhs: Fpr, rhs: Fpr) {
-        self.assembler.fcmp(lhs, rhs);
+        self.assembler.float_compare(FloatSize::Double, lhs, rhs);
         self.set_double_condition(condition, dst);
     }
 
@@ -1357,69 +1573,126 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn emit_prologue(&mut self, frame: &MachineFrame) {
-        let gpr_area = 16 * frame.saved_gprs.len().div_ceil(2) as u32;
-        let fpr_area = 16 * frame.saved_fprs.len().div_ceil(2) as u32;
-        let saved_area = gpr_area + fpr_area + 16;
-        let total = frame.caller_stack_offset;
-        if saved_area == 16 && (frame.locals_size == 0 || total > 512) {
-            self.assembler.stp(FP, LR, PairOperand::PreIndex(SP, -16));
-            self.assembler.mov_sp(FP, SP);
-            if frame.locals_size != 0 {
-                self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
-            }
-            return;
-        }
+        self.assembler.stp(FP, LR, PairOperand::PreIndex(SP, -16));
+        self.assembler.mov_sp(FP, SP);
         let (gprs, gpr_count) = encodings(frame.saved_gprs.iter().map(|register| register.0));
         let (fprs, fpr_count) = encodings(frame.saved_fprs.iter().map(|register| register.0));
-        if total <= 512 {
-            self.assembler.sub_imm(W64, SP, SP, total, false);
-            let fp_offset = (total - 16) as i32;
-            self.assembler.stp(FP, LR, PairOperand::Offset(SP, fp_offset));
-            self.assembler.add_imm(W64, FP, SP, fp_offset as u32, false);
-            let offset = self.store_saved_registers(&gprs[..gpr_count], false, fp_offset);
-            self.store_saved_registers(&fprs[..fpr_count], true, offset);
-        } else {
-            self.assembler.sub_imm(W64, SP, SP, saved_area, false);
-            let fp_offset = (saved_area - 16) as i32;
-            self.assembler.stp(FP, LR, PairOperand::Offset(SP, fp_offset));
-            self.assembler.add_imm(W64, FP, SP, fp_offset as u32, false);
-            let offset = self.store_saved_registers(&gprs[..gpr_count], false, fp_offset);
-            self.store_saved_registers(&fprs[..fpr_count], true, offset);
-            if frame.locals_size != 0 {
-                self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
-            }
-        }
+        self.push_registers(&gprs[..gpr_count], false);
+        self.push_registers(&fprs[..fpr_count], true);
+        // NB: The pushes touched the stack down to where the locals start.
+        self.take_stack(frame.locals_size as i32);
     }
 
     fn emit_epilogue(&mut self, frame: &MachineFrame) {
-        let gpr_area = 16 * frame.saved_gprs.len().div_ceil(2) as u32;
-        let fpr_area = 16 * frame.saved_fprs.len().div_ceil(2) as u32;
-        let saved_area = gpr_area + fpr_area + 16;
-        let total = frame.caller_stack_offset;
-        if saved_area == 16 && (frame.locals_size == 0 || total > 512) {
-            if frame.locals_size != 0 {
-                self.arithmetic_imm(ArithmeticOp::Add, W64, SP, SP, i64::from(frame.locals_size));
-            }
-            self.assembler.ldp(FP, LR, PairOperand::PostIndex(SP, 16));
-            return;
+        if frame.locals_size != 0 {
+            self.arithmetic_imm(ArithmeticOp::Add, W64, SP, SP, i64::from(frame.locals_size));
         }
         let (gprs, gpr_count) = encodings(frame.saved_gprs.iter().map(|register| register.0));
         let (fprs, fpr_count) = encodings(frame.saved_fprs.iter().map(|register| register.0));
-        if total <= 512 {
-            let fp_offset = (total - 16) as i32;
-            let offset = self.load_saved_registers(&gprs[..gpr_count], false, fp_offset);
-            self.load_saved_registers(&fprs[..fpr_count], true, offset);
-            self.assembler.ldp(FP, LR, PairOperand::Offset(SP, fp_offset));
-            self.assembler.add_imm(W64, SP, SP, total, false);
-        } else {
-            if frame.locals_size != 0 {
-                self.arithmetic_imm(ArithmeticOp::Add, W64, SP, SP, i64::from(frame.locals_size));
+        self.pop_registers(&fprs[..fpr_count], true);
+        self.pop_registers(&gprs[..gpr_count], false);
+        self.assembler.ldp(FP, LR, PairOperand::PostIndex(SP, 16));
+    }
+
+    fn atomic_load32(&mut self, size: u32, dst: Gpr, address: &Address) {
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        self.assembler.load_acquire(atomic_size(size), dst, ADDRESS_SCRATCH);
+    }
+
+    fn atomic_store32(&mut self, size: u32, address: &StoreAddress, src: Gpr) {
+        let address = &self.store_target(address);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        self.assembler.store_release(atomic_size(size), src, ADDRESS_SCRATCH);
+    }
+
+    // NB: The exclusive loops below take ARMv8.0 instructions, which every AArch64 processor has. The acquire load
+    //     and release store make each sequentially consistent with the acquire loads and release stores above.
+
+    fn atomic_rmw32(
+        &mut self,
+        op: AtomicOperation,
+        size: u32,
+        old: Gpr,
+        address: &StoreAddress,
+        operand: Gpr,
+        temp: Gpr,
+    ) {
+        let address = &self.store_target(address);
+        debug_assert!(old != operand && old != temp);
+        let size = atomic_size(size);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        // NB: No veneer pool may go between the exclusive load and store, which take three instructions at most with
+        //     the operation between them.
+        self.assembler.reserve_room(4 * 4);
+        let retry = self.assembler.new_label();
+        self.assembler.bind(retry);
+        self.assembler.load_exclusive_acquire(size, old, ADDRESS_SCRATCH);
+        let new = match op {
+            AtomicOperation::Add => {
+                self.assembler.add(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
             }
-            let fp_offset = (saved_area - 16) as i32;
-            let offset = self.load_saved_registers(&gprs[..gpr_count], false, fp_offset);
-            self.load_saved_registers(&fprs[..fpr_count], true, offset);
-            self.assembler.ldp(FP, LR, PairOperand::Offset(SP, fp_offset));
-            self.assembler.add_imm(W64, SP, SP, saved_area, false);
+            AtomicOperation::Sub => {
+                self.assembler.sub(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::And => {
+                self.assembler.and(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Or => {
+                self.assembler.orr(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Xor => {
+                self.assembler.eor(W32, VALUE_SCRATCH, old, operand, Shift::Lsl, 0);
+                VALUE_SCRATCH
+            }
+            AtomicOperation::Exchange => operand,
+        };
+        self.assembler.store_exclusive_release(size, temp, new, ADDRESS_SCRATCH);
+        self.assembler.cbnz(W32, temp, retry);
+    }
+
+    fn atomic_compare_exchange32(
+        &mut self,
+        size: u32,
+        old: Gpr,
+        address: &StoreAddress,
+        expected: Gpr,
+        replacement: Gpr,
+        temp: Gpr,
+    ) {
+        let address = &self.store_target(address);
+        debug_assert!(old != expected && old != replacement && old != temp);
+        let size = atomic_size(size);
+        self.load_effective_address(ADDRESS_SCRATCH, address);
+        // NB: No veneer pool may go between the exclusive load and store, which take four instructions with the
+        //     comparison between them, and the forward branch grows a pool by one veneer.
+        self.assembler.reserve_room(6 * 4);
+        let (retry, done) = (self.assembler.new_label(), self.assembler.new_label());
+        self.assembler.bind(retry);
+        self.assembler.load_exclusive_acquire(size, old, ADDRESS_SCRATCH);
+        // NB: Only the low bytes of `expected` are compared.
+        match size {
+            AtomicSize::Byte => self.assembler.subs_extended(W32, XZR, old, expected, Extend::Uxtb, 0),
+            AtomicSize::Half => self.assembler.subs_extended(W32, XZR, old, expected, Extend::Uxth, 0),
+            _ => self.assembler.cmp(W32, old, expected),
         }
+        self.assembler.b_cond(Cond::Ne, done);
+        self.assembler
+            .store_exclusive_release(size, temp, replacement, ADDRESS_SCRATCH);
+        self.assembler.cbnz(W32, temp, retry);
+        self.assembler.bind(done);
+    }
+
+    fn spin_loop_hint(&mut self) {
+        self.assembler.isb_sy();
+    }
+
+    fn allocate_stack(&mut self, bytes: i64) {
+        // NB: The prologue may have moved the stack pointer without touching where it ended up.
+        self.assembler.touch_stack_pointer();
+        self.take_stack(i32::try_from(bytes).expect("stack allocations are smaller than 2 GiB"));
     }
 }

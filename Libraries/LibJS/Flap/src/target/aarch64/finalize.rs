@@ -33,7 +33,7 @@ use crate::target::ir::{
 use crate::target::machine_verify::emit_machine_instructions as emit;
 use crate::target::registers::{
     PhysicalRegister,
-    aarch64::{X9, X21, X22, X23, X24, X25, X26, XZR},
+    aarch64::{X9, X17, X21, X22, X23, X24, X25, X26, XZR},
 };
 use crate::{Architecture, CompileError, CompileStage, Target};
 
@@ -71,37 +71,6 @@ pub(crate) fn compare(
     }
 }
 
-struct ValueRepresentationBranch {
-    value: PhysicalRegister,
-    representation: i64,
-    scratch: PhysicalRegister,
-    condition: EqualityCondition,
-    target: Label,
-}
-
-fn branch_tag(emit: &mut Emit<'_>, operands: ValueRepresentationBranch, compare_scratch: PhysicalRegister) {
-    emit!(emit.output, Aarch64;
-        Opcode::ShiftImmediate {
-        operation: ShiftOperation::RightLogical,
-        width: IntegerWidth::U64,
-    } => [register operands.scratch, register operands.value, immediate 48];
-    );
-    compare(
-        emit,
-        operands.scratch,
-        &AllocatedOperand::Immediate(operands.representation),
-        compare_scratch,
-        IntegerWidth::U64,
-    );
-    push_equality_branch(emit, operands.condition, &operands.target);
-}
-
-fn branch_singleton(emit: &mut Emit<'_>, operands: ValueRepresentationBranch) {
-    move_immediate(emit, operands.scratch, operands.representation, IntegerWidth::U64);
-    emit!(emit.output, Aarch64; Opcode::CompareRegister(IntegerWidth::U64) => [register operands.value, register operands.scratch];);
-    push_equality_branch(emit, operands.condition, &operands.target);
-}
-
 fn push_equality_branch(emit: &mut Emit<'_>, condition: EqualityCondition, target: &Label) {
     use super::Condition;
 
@@ -112,11 +81,11 @@ fn push_equality_branch(emit: &mut Emit<'_>, condition: EqualityCondition, targe
 
 pub(crate) fn pinned_constant(runtime: &RuntimeConstants, value: i64) -> Option<PhysicalRegister> {
     [
-        (runtime.get(KnownLayoutConstant::Int32Tag), X22),
-        (runtime.get(KnownLayoutConstant::BooleanTag), X23),
+        (KnownLayoutConstant::Int32Tag, X22),
+        (KnownLayoutConstant::ObjectTag, X25),
     ]
     .into_iter()
-    .find_map(|(constant, register)| (constant == Some(value)).then_some(register))
+    .find_map(|(constant, register)| (runtime.get(constant) == Some(value)).then_some(register))
 }
 
 pub(crate) fn move_immediate(emit: &mut Emit<'_>, destination: PhysicalRegister, value: i64, width: IntegerWidth) {
@@ -133,13 +102,11 @@ pub(crate) fn move_immediate(emit: &mut Emit<'_>, destination: PhysicalRegister,
 fn multiply(emit: &mut Emit<'_>, width: IntegerWidth, operands: &[AllocatedOperand]) {
     assert_eq!(width, IntegerWidth::U64);
     match operands {
-        [destination, source, scratch] => {
+        [destination, source, _scratch] => {
             let destination = verified_register(destination);
             let source = verified_register(source);
-            let scratch = verified_register(scratch);
             emit!(emit.output, Aarch64; Opcode::SignedMultiplyLong32 => [register destination, register destination, register source];);
-            emit!(emit.output, Aarch64; Opcode::SignExtend32To64 => [register scratch, register destination];);
-            emit!(emit.output, Aarch64; Opcode::CompareRegister(IntegerWidth::U64) => [register destination, register scratch];);
+            emit!(emit.output, Aarch64; Opcode::CompareSignExtended32 => [register destination, register destination];);
             emit!(emit.output, Aarch64; Opcode::ConditionalCompareZeroEqual => [];);
         }
         [destination, source, AllocatedOperand::Immediate(value), _scratch]
@@ -263,7 +230,7 @@ pub(crate) fn memory_address(
             Ok((MemoryAddressing::Base, MachineMemoryAddress::base(scratch)))
         }
         (Some(index), None, Some(offset)) => {
-            if base == X26 && index == X25 {
+            if base == X26 && index == X17 {
                 return base_offset_address(emit, width, X21, offset, forbidden_scratch, scratch_registers);
             }
 
@@ -606,17 +573,10 @@ fn push_overflow_add_subtract_register(
     emit!(emit.output, Aarch64; Opcode::AddSubtract32RegisterWithFlags(operation) => [register destination, register source];);
 }
 
-fn overflow_multiply(
-    emit: &mut Emit<'_>,
-    destination: PhysicalRegister,
-    lhs: PhysicalRegister,
-    rhs: PhysicalRegister,
-    scratch: PhysicalRegister,
-) {
+fn overflow_multiply(emit: &mut Emit<'_>, destination: PhysicalRegister, lhs: PhysicalRegister, rhs: PhysicalRegister) {
     emit!(emit.output, Aarch64;
         Opcode::SignedMultiplyLong32 => [register destination, register lhs, register rhs];
-        Opcode::SignExtend32To64 => [register scratch, register destination];
-        Opcode::CompareRegister(IntegerWidth::U64) => [register destination, register scratch];
+        Opcode::CompareSignExtended32 => [register destination, register destination];
     );
 }
 
@@ -782,12 +742,12 @@ fn pair_base(
     excluded: &[PhysicalRegister],
     scratch_registers: &[PhysicalRegister],
 ) -> Result<PhysicalRegister, CompileError> {
-    use crate::target::registers::aarch64::{X21, X25, X26};
+    use crate::target::registers::aarch64::{X17, X21, X26};
 
     let Some(index) = index else {
         return Ok(base);
     };
-    if base == X26 && index == X25 {
+    if base == X26 && index == X17 {
         return Ok(X21);
     }
     let mut forbidden = excluded.to_vec();
@@ -1334,81 +1294,36 @@ fn call_with_values(
     Ok(())
 }
 
+/// Continues after a slow path at the next program counter it returned in x0.
+///
+/// That is nearly always in the same frame. Any other control word clears this bit, and is for code that all slow paths
+/// share, see `generate_slow_path_transfer()`.
 fn finish_slow_path_call(
     emit: &mut Emit<'_>,
     dispatch_register: PhysicalRegister,
     dispatch_scratch: PhysicalRegister,
 ) -> Result<(), CompileError> {
-    use crate::target::registers::aarch64::{X0, X19, X20, X26, X27, X28};
+    branch_to_slow_path_transfer(emit)?;
+    continue_after_slow_path(emit, dispatch_register, dispatch_scratch)
+}
 
-    let [execution_context, executable, _, bytecode, values_offset] = interpreter_layout(emit.runtime, emit.handler)?;
-    emit!(emit.output, Aarch64; Opcode::BranchBitSetToExit(63) => [register X0];);
+fn branch_to_slow_path_transfer(emit: &mut Emit<'_>) -> Result<(), CompileError> {
+    use crate::target::registers::aarch64::X0;
 
-    let transfer = emit.unique_label("slow_path_transfer");
     let continuation_bit = emit.constant(KnownLayoutConstant::SlowPathContinuationBit)?;
-    emit!(emit.output, Aarch64;
-        Opcode::TestBitAndBranch { width: IntegerWidth::U64, condition: TestCondition::Clear } => [register X0, immediate continuation_bit, label transfer.clone()];
-        Opcode::SetInstructionPointer => [register X0];
-    );
-    dispatch_from_instruction_pointer(emit, dispatch_register, dispatch_scratch)
-        .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-    emit!(emit.output, Aarch64; Opcode::Label => [label transfer];);
+    let continuation_bit = u8::try_from(continuation_bit)
+        .map_err(|_| finalization_error(emit.handler, "slow path continuation bit is out of range"))?;
+    emit!(emit.output, Aarch64; Opcode::BranchBitClearToSlowPathTransfer(continuation_bit) => [register X0];);
+    Ok(())
+}
 
-    load(
-        emit,
-        MemoryWidth::DoubleWord,
-        false,
-        X28,
-        MachineMemoryAddress::offset(X20, execution_context),
-        &[dispatch_register, dispatch_scratch],
-    )
-    .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-    load(
-        emit,
-        MemoryWidth::DoubleWord,
-        false,
-        dispatch_register,
-        MachineMemoryAddress::offset(X28, executable),
-        &[dispatch_register, dispatch_scratch],
-    )
-    .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-    load(
-        emit,
-        MemoryWidth::DoubleWord,
-        false,
-        X26,
-        MachineMemoryAddress::offset(dispatch_register, bytecode),
-        &[dispatch_register, dispatch_scratch],
-    )
-    .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-    if emit.profiling {
-        let dispatch_table_index = emit.constant(KnownLayoutConstant::ExecutableDispatchTableIndex)?;
-        let vm_dispatch_tables = emit.constant(KnownLayoutConstant::VmDispatchTables)?;
-        let dispatch_table_index_mask = emit.constant(KnownLayoutConstant::DispatchTableIndexMask)?;
-        load(
-            emit,
-            MemoryWidth::Byte,
-            false,
-            dispatch_scratch,
-            MachineMemoryAddress::offset(dispatch_register, dispatch_table_index),
-            &[dispatch_scratch],
-        )
-        .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-        emit!(emit.output, Aarch64;
-            Opcode::LogicalImmediate { operation: super::LogicalOperation::And, width: IntegerWidth::U32 } => [register dispatch_scratch, register dispatch_scratch, immediate dispatch_table_index_mask];
-        );
-        address_offset(emit, dispatch_register, X20, vm_dispatch_tables, dispatch_register);
-        load(
-            emit,
-            MemoryWidth::DoubleWord,
-            false,
-            X19,
-            MachineMemoryAddress::scaled(dispatch_register, dispatch_scratch, 8, 0),
-            &[],
-        )
-        .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-    }
-    address_offset(emit, X27, X28, values_offset, dispatch_register);
+fn continue_after_slow_path(
+    emit: &mut Emit<'_>,
+    dispatch_register: PhysicalRegister,
+    dispatch_scratch: PhysicalRegister,
+) -> Result<(), CompileError> {
+    use crate::target::registers::aarch64::X0;
+
     emit!(emit.output, Aarch64; Opcode::SetInstructionPointer => [register X0];);
     dispatch_from_instruction_pointer(emit, dispatch_register, dispatch_scratch)
         .map_err(|error| memory_address_compile_error(emit.handler, error))
@@ -1751,54 +1666,38 @@ impl Backend for Aarch64Backend {
 
     fn binary_slow_path_call(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) -> Result<(), CompileError> {
         let function = operands.relocation(0);
-        let [destination, lhs, rhs] = [
-            operands.physical_register(1),
-            operands.physical_register(2),
-            operands.physical_register(3),
-        ];
+        let destination_field = operands.immediate(1);
+        let [lhs, rhs] = [operands.physical_register(2), operands.physical_register(3)];
         let [dispatch_register, dispatch_scratch] = [operands.physical_register(4), operands.physical_register(5)];
-        use crate::target::registers::aarch64::{SP, X0, X2, X3, X4, X5, X9, X10, X27};
+        use crate::target::registers::aarch64::{SP, X2, X3, X4, X5, X15};
         let length = emit.binary_slow_path_instruction_length()?;
 
         emit!(emit.output, Aarch64;
             Opcode::AddSubtractImmediate { operation: AddSubtractOperation::Subtract, shift: super::ImmediateShift::None, flags: FlagUpdate::Preserve } => [register SP, register SP, immediate 16];
         );
-        call_values_store(
-            emit,
-            MemoryWidth::Word,
-            MachineMemoryAddress::offset(SP, 8),
-            destination,
-        )?;
         push_parallel_register_moves(emit, &[(X3, lhs), (X4, rhs)], dispatch_scratch);
         move_immediate(emit, X5, length, IntegerWidth::U32);
         call_values_add(emit, X2, SP, 0);
         vm_pc_arguments(emit);
         store_slow_path_program_counter(emit, dispatch_register, dispatch_scratch)?;
         direct_call(emit, function);
-        let restore = emit.unique_label("binary_result_restore");
-        let continuation_bit = emit.constant(KnownLayoutConstant::SlowPathContinuationBit)?;
-        emit!(emit.output, Aarch64;
-            Opcode::TestBitAndBranch { width: IntegerWidth::U64, condition: TestCondition::Set } => [register X0, immediate 63, label restore.clone()];
-            Opcode::TestBitAndBranch { width: IntegerWidth::U64, condition: TestCondition::Clear } => [register X0, immediate continuation_bit, label restore.clone()];
-        );
-        call_values_load(emit, MemoryWidth::Word, X9, MachineMemoryAddress::offset(SP, 8))?;
-        call_values_load(emit, MemoryWidth::DoubleWord, X10, MachineMemoryAddress::offset(SP, 0))?;
-        call_values_store(
+        // NB: Only a slow path that continues in this frame has written its result.
+        let result = dispatch_scratch;
+        call_values_load(
             emit,
             MemoryWidth::DoubleWord,
-            MachineMemoryAddress {
-                scale: Some(8),
-                ..MachineMemoryAddress::indexed(X27, X9)
-            },
-            X10,
+            result,
+            MachineMemoryAddress::offset(SP, 0),
         )?;
         call_values_add(emit, SP, SP, 16);
-        emit!(emit.output, Aarch64; Opcode::SetInstructionPointer => [register X0];);
-        dispatch_from_instruction_pointer(emit, dispatch_register, dispatch_scratch)
-            .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-        emit!(emit.output, Aarch64; Opcode::Label => [label restore];);
-        call_values_add(emit, SP, SP, 16);
-        finish_slow_path_call(emit, dispatch_register, dispatch_scratch)
+        branch_to_slow_path_transfer(emit)?;
+        operand_store(
+            emit,
+            destination_field,
+            &AllocatedOperand::PhysicalRegister(result),
+            &[dispatch_register, X15].map(AllocatedOperand::PhysicalRegister),
+        )?;
+        continue_after_slow_path(emit, dispatch_register, dispatch_scratch)
     }
 
     fn jump_slow_path_call(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) -> Result<(), CompileError> {
@@ -1825,11 +1724,11 @@ impl Backend for Aarch64Backend {
 
     fn dispatch_current(&self, emit: &mut Emit<'_>, scratches: &[AllocatedOperand]) -> Result<(), CompileError> {
         let [opcode_scratch, target_scratch] = scratches.physical_registers();
-        use crate::target::registers::aarch64::X25;
+        use crate::target::registers::aarch64::X17;
 
         // An absolute instruction pointer is already in x21.
         if emit.profile.program_counter_addressing() == crate::profile::ProgramCounterAddressing::BaseRelative {
-            emit!(emit.output, Aarch64; Opcode::SetInstructionPointer => [register X25];);
+            emit!(emit.output, Aarch64; Opcode::SetInstructionPointer => [register X17];);
         }
         dispatch_from_instruction_pointer(emit, opcode_scratch, target_scratch)
             .map_err(|error| memory_address_compile_error(emit.handler, error))
@@ -1869,24 +1768,22 @@ impl Backend for Aarch64Backend {
             return finalize_error(emit.handler, "AArch64 next-dispatch size exceeds its immediate range");
         }
         let size = i64::from(size);
-        load(
-            emit,
-            MemoryWidth::Byte,
-            false,
-            opcode_scratch,
-            MachineMemoryAddress::offset(X21, size),
-            &[opcode_scratch],
-        )
-        .map_err(|error| memory_address_compile_error(emit.handler, error))?;
-        emit!(emit.output, Aarch64;
-            Opcode::AddSubtractImmediate {
-            operation: AddSubtractOperation::Add,
-            shift: super::ImmediateShift::None,
-            flags: FlagUpdate::Preserve,
-        } => [register X21, register X21, immediate size];
-        );
-        dispatch_tail(emit, opcode_scratch, target_scratch)
-            .map_err(|error| memory_address_compile_error(emit.handler, error))
+        // A pre-indexed load advances the instruction pointer as it reads the next opcode.
+        let result = if (1..=255).contains(&size) {
+            let address = MachineMemoryAddress::offset(X21, size);
+            emit!(emit.output, Aarch64;
+                Opcode::Load {
+                    width: MemoryWidth::Byte,
+                    signed: false,
+                    addressing: MemoryAddressing::PreIndexed,
+                } => [register opcode_scratch, address address];
+            );
+            dispatch_tail(emit, opcode_scratch, target_scratch)
+        } else {
+            address_offset(emit, X21, X21, size, opcode_scratch);
+            dispatch_from_instruction_pointer(emit, opcode_scratch, target_scratch)
+        };
+        result.map_err(|error| memory_address_compile_error(emit.handler, error))
     }
 
     fn finalize_nonzero_assertion(
@@ -2003,29 +1900,27 @@ impl Backend for Aarch64Backend {
         operation: Operation,
         operands: &[AllocatedOperand],
     ) {
-        let (condition, compare_scratch, target) = match operation {
+        let value = operands.physical_register(0);
+        let representation = operands.immediate(1);
+        let scratch = operands.physical_register(2);
+        let condition = match operation {
             Operation::Branch(BranchOperation::Tag(condition)) => {
-                (condition, Some(operands.physical_register(3)), operands.label(4))
+                // Put the value on the right so cmp can extract its tag with a shift.
+                let tag = pinned_constant(emit.runtime, representation).unwrap_or_else(|| {
+                    move_immediate(emit, scratch, representation, IntegerWidth::U64);
+                    scratch
+                });
+                emit!(emit.output, Aarch64; Opcode::CompareTag => [register tag, register value];);
+                condition
             }
-            Operation::Branch(BranchOperation::Singleton(condition)) => (condition, None, operands.label(3)),
+            Operation::Branch(BranchOperation::Singleton(condition)) => {
+                move_immediate(emit, scratch, representation, IntegerWidth::U64);
+                emit!(emit.output, Aarch64; Opcode::CompareRegister(IntegerWidth::U64) => [register value, register scratch];);
+                condition
+            }
             _ => unreachable!("allocated operation and operands were verified"),
         };
-        let operands = ValueRepresentationBranch {
-            value: operands.physical_register(0),
-            representation: operands.immediate(1),
-            scratch: operands.physical_register(2),
-            condition,
-            target,
-        };
-        match operation {
-            Operation::Branch(BranchOperation::Tag(_)) => branch_tag(
-                emit,
-                operands,
-                compare_scratch.expect("AArch64 tag branch must have two scratches"),
-            ),
-            Operation::Branch(BranchOperation::Singleton(_)) => branch_singleton(emit, operands),
-            _ => unreachable!(),
-        }
+        push_equality_branch(emit, condition, &operands.label(3));
     }
 
     fn branch_memory(
@@ -2134,7 +2029,7 @@ impl Backend for Aarch64Backend {
                 address_offset(emit, destination, base, offset, scratch);
             }
             (Some(index), None, None) => {
-                if base == X26 && index == X25 {
+                if base == X26 && index == X17 {
                     emit!(emit.output, Aarch64; Opcode::MoveRegister(IntegerWidth::U64) => [register destination, register X21];);
                 } else {
                     address_add_register(emit, destination, base, index);
@@ -2165,7 +2060,7 @@ impl Backend for Aarch64Backend {
                 }
             }
             (Some(index), None, Some(offset)) => {
-                if base == X26 && index == X25 {
+                if base == X26 && index == X17 {
                     address_offset(emit, destination, X21, offset, scratch);
                 } else {
                     address_add_register(emit, destination, base, index);
@@ -2187,6 +2082,18 @@ impl Backend for Aarch64Backend {
 
         let destination = operands.physical_register(0);
         emit!(emit.output, Aarch64; Opcode::MoveRegister(IntegerWidth::U64) => [register destination, register X20];);
+    }
+
+    fn finalize_cage_offset_mask(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) {
+        let destination = operands.physical_register(0);
+        push_logical_register(
+            emit,
+            LogicalOperation::And,
+            IntegerWidth::U64,
+            destination,
+            destination,
+            X23,
+        );
     }
 
     fn finalize_program_counter_load(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) {
@@ -2479,6 +2386,25 @@ impl Backend for Aarch64Backend {
         pair_store(emit, width, sources, address, scratches)
     }
 
+    fn finalize_all_bits_branch(
+        &self,
+        emit: &mut Emit<'_>,
+        width: IntegerWidth,
+        condition: EqualityCondition,
+        operands: &[AllocatedOperand],
+    ) -> Result<(), CompileError> {
+        let value = operands.physical_register(0);
+        let mask = operands.immediate(1);
+        let scratch = operands.physical_register(2);
+        let target = operands.label(3);
+        move_immediate(emit, scratch, mask, width);
+        emit!(emit.output, Aarch64;
+            Opcode::TestMissingBits(width) => [register scratch, register value];
+            Opcode::BranchCondition(condition.select(super::Condition::Equal, super::Condition::NotEqual)) => [label target];
+        );
+        Ok(())
+    }
+
     fn finalize_or32_branch(
         &self,
         emit: &mut Emit<'_>,
@@ -2632,6 +2558,8 @@ impl Backend for Aarch64Backend {
                 let scratch = verified_register(scratch);
                 if operation == BinaryOperation::Xor && operand_register(rhs) == Some(destination) {
                     emit!(emit.output, Aarch64; Opcode::MoveImmediateDecimal(IntegerWidth::U64) => [register destination, immediate 0];);
+                } else if operation == BinaryOperation::Xor && matches!(rhs, AllocatedOperand::Immediate(-1)) {
+                    emit!(emit.output, Aarch64; Opcode::BitwiseNot(IntegerWidth::U64) => [register destination];);
                 } else if operation == BinaryOperation::And
                     && matches!(rhs, AllocatedOperand::Immediate(value) if *value as u64 == 0xffff_ffff)
                 {
@@ -2748,30 +2676,18 @@ impl Backend for Aarch64Backend {
                 emit!(emit.output, Aarch64; Opcode::AddSubtract32ImmediateWithFlags(operation) => [register verified_register(destination), immediate 1];);
                 (Opcode::BranchOverflow, verified_label(target_operand), None)
             }
-            (OverflowOperation::MultiplyWithOverflow, [destination, source, scratch, target_operand]) => {
+            (OverflowOperation::MultiplyWithOverflow, [destination, source, _, target_operand]) => {
                 let destination = verified_register(destination);
-                overflow_multiply(
-                    emit,
-                    destination,
-                    destination,
-                    verified_register(source),
-                    verified_register(scratch),
-                );
+                overflow_multiply(emit, destination, destination, verified_register(source));
                 (
                     Opcode::BranchNotEqual,
                     verified_label(target_operand),
                     Some(destination),
                 )
             }
-            (OverflowOperation::MultiplyCopy, [destination, lhs, rhs, scratch, target_operand]) => {
+            (OverflowOperation::MultiplyCopy, [destination, lhs, rhs, _, target_operand]) => {
                 let destination = verified_register(destination);
-                overflow_multiply(
-                    emit,
-                    destination,
-                    verified_register(lhs),
-                    verified_register(rhs),
-                    verified_register(scratch),
-                );
+                overflow_multiply(emit, destination, verified_register(lhs), verified_register(rhs));
                 (
                     Opcode::BranchNotEqual,
                     verified_label(target_operand),

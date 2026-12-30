@@ -7,11 +7,10 @@
 //! CSSSupportsRule, https://drafts.csswg.org/css-conditional-3/#the-csssupportsrule-interface
 
 use super::css_condition_rule::CSSConditionRule;
-use super::css_grouping_rule::CSSGroupingRule;
 use super::css_rule::impl_rule_wrappable;
-use super::css_rule::{AnyCSSRule, CSSRule, RuleText};
+use super::css_rule::{AnyCSSRule, RuleText};
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
@@ -19,17 +18,14 @@ use libweb_rust::NativeRule;
 use std::rc::Rc;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSSupportsRule {
     condition_rule: CSSConditionRule,
 }
 
 impl_rule_wrappable!(CSSSupportsRule);
 
-impl Inherits<CSSConditionRule> for CSSSupportsRule {
-    fn parent(&self) -> &CSSConditionRule {
-        &self.condition_rule
-    }
-}
+inherits!(CSSSupportsRule, CSSConditionRule, condition_rule);
 
 impl CSSSupportsRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -38,21 +34,13 @@ impl CSSSupportsRule {
         })
     }
 
-    pub(crate) fn rule(&self) -> &CSSRule {
-        self.condition_rule.rule()
-    }
-
-    pub(crate) fn grouping_rule(&self) -> &CSSGroupingRule {
-        self.condition_rule.grouping_rule()
-    }
-
     // https://drafts.csswg.org/css-conditional-5/#dom-csssupportsrule-matches
     pub(crate) fn matches(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-        Ok(self.rule().native_rule().supports_condition_matches())
+        Ok(self.native_rule().supports_condition_matches())
     }
 
     pub(crate) fn serialized_condition_text(&self) -> Utf16String {
-        self.rule().native_rule().supports_condition_text()
+        self.native_rule().supports_condition_text()
     }
 
     // https://drafts.csswg.org/cssom/#serialize-a-css-rule
@@ -62,7 +50,7 @@ impl CSSSupportsRule {
         let mut text = RuleText::new("@supports ");
         text.push(&self.serialized_condition_text());
         text.push_str(" {\n");
-        let rules = self.grouping_rule().child_rules(vm);
+        let rules = self.child_rules(vm);
         for index in 0..rules.native_length() {
             if index != 0 {
                 text.push_str("\n");

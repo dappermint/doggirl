@@ -31,9 +31,7 @@ impl StyleEngine {}
 #[test]
 fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
     use super::bridge::{BoundScopeChain, publish_style_rule};
-    use crate::css::declaration_block::{
-        DeclarationBlock, rust_declaration_block_replace, rust_declaration_block_retain,
-    };
+    use crate::css::declaration_block::DeclarationBlock;
     let (mut engine, _) = linear_document();
     let sheet = engine.add_sheet(CascadeOrigin::Author);
     engine.attach_sheet(sheet, TreeScopeID::DOCUMENT);
@@ -46,8 +44,8 @@ fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
         &bound.selectors,
         &BoundScopeChain::default(),
     );
-    let mut first = DeclarationBlock::new(first.rule_at(0).cascade_declarations().unwrap());
-    let retained = unsafe { Box::from_raw(rust_declaration_block_retain(&first)) };
+    let first = DeclarationBlock::new(first.rule_at(0).cascade_declarations().unwrap());
+    let retained = first.clone();
     let second = native_rules("* { color: rgb(20, 24, 28); }")
         .rule_at(0)
         .cascade_declarations()
@@ -63,7 +61,7 @@ fn native_declaration_publication_reuses_values_and_observes_live_mutation() {
     engine.publish_block_declarations(rule, &first.data());
     engine.publish_block_declarations(rule, &second);
     let declared_before_the_mutation = engine.current_declared_properties_of(rule).to_vec();
-    rust_declaration_block_replace(&mut first, &transitions);
+    first.replace(&transitions);
     engine.publish_block_declarations(rule, &retained.data());
     assert!(engine.current_declared_properties_of(rule) != declared_before_the_mutation);
     assert_eq!(crate::css::ffi_stats::CPP_CALLBACK_COUNT.get(), callbacks);
@@ -403,7 +401,7 @@ pub(super) fn linear_document() -> (StyleEngine, Vec<StyleNodeID>) {
     (engine, nodes)
 }
 
-fn nested_document() -> (StyleEngine, Vec<StyleNodeID>) {
+pub(super) fn nested_document() -> (StyleEngine, Vec<StyleNodeID>) {
     let mut engine = StyleEngine::new();
     let mut raw = [0_u32; 4];
     engine.allocate_style_nodes(&mut raw);
@@ -504,10 +502,7 @@ fn container_conditions_evaluate_over_any_record_source() {
     };
     // `@container card`, which holds wherever a container of that name is above the subject.
     let conditions = [std::sync::Arc::new(ContainerConditionsData {
-        conditions: Box::new([ContainerConditionData {
-            name: Some(CssString::from_utf16(&name)),
-            query: None,
-        }]),
+        conditions: Box::new([ContainerConditionData::new(Some(CssString::from_utf16(&name)), None)]),
     })];
     let installed = engine
         .retained
@@ -579,7 +574,10 @@ fn a_local_feature_written_back_within_a_transaction_ends_as_written_back() {
     engine.allocate_style_nodes(&mut raw);
     let node = StyleNodeID::from_raw(raw[0]).unwrap();
     engine.record_tree_delta(node, None, Some(relations(None, None, None)));
-    let [first, second] = [engine.intern_atom(0x15000), engine.intern_atom(0x15001)];
+    let [first, second] = [
+        engine.atoms.intern_test_token(0x15000),
+        engine.atoms.intern_test_token(0x15001),
+    ];
     engine.set_element_language(node, first);
     engine.set_element_heading_level(node, 1);
     engine.set_element_part_exposure(node, first);
@@ -613,11 +611,8 @@ fn a_departed_node_routes_from_retained_facts_without_being_published() {
     );
     engine.record_tree_delta(nodes[3], Some(relations(Some(nodes[2].raw()), None, None)), None);
 
-    let mut published = Vec::new();
-    engine.run_style_update(nodes[0], |reactions| {
-        published.extend(reactions.iter().map(|reaction| reaction.style_node));
-    });
-    assert!(!published.contains(&nodes[3].raw()));
+    let rows = engine.run_style_update(nodes[0]);
+    assert!(!rows.iter().any(|row| row.style_node == nodes[3].raw()));
 }
 
 #[test]
@@ -643,11 +638,8 @@ fn a_shadow_root_routes_without_being_published_as_a_style_output() {
         },
     );
 
-    let mut published = Vec::new();
-    engine.run_style_update(host, |reactions| {
-        published.extend(reactions.iter().map(|reaction| reaction.style_node));
-    });
-    assert!(!published.contains(&shadow_root.raw()));
+    let rows = engine.run_style_update(host);
+    assert!(!rows.iter().any(|row| row.style_node == shadow_root.raw()));
 }
 
 #[test]
@@ -884,7 +876,9 @@ fn rule_existence_commits_at_the_transaction_barrier() {
     assert!(!engine.current_rule_is_live(rule));
     let transaction = engine.take_transaction();
     assert!(!engine.rules.rule_is_live(rule));
+    assert!(engine.rules.has_departed_rules());
     engine.release_transaction(transaction);
+    assert!(!engine.rules.has_departed_rules());
 }
 
 #[test]
@@ -919,7 +913,7 @@ fn a_layer_order_change_reorders_its_scope() {
 fn releasing_a_flush_transaction_does_not_reclaim_atoms() {
     let mut engine = StyleEngine::new();
     for raw in 0x1000..0x1100 {
-        engine.intern_atom(raw);
+        engine.atoms.intern_test_token(raw);
     }
 
     let transaction = engine.take_transaction();
@@ -932,10 +926,10 @@ fn releasing_a_flush_transaction_does_not_reclaim_atoms() {
 #[test]
 fn attribute_names_keep_all_noted_forms_live() {
     let (mut engine, nodes) = linear_document();
-    let name = engine.intern_atom(0x1000);
-    let any_namespace = engine.intern_qualified_atom(StyleAtomID::NONE, name);
-    let folded_name = engine.intern_atom(0x1001);
-    let folded_any_namespace = engine.intern_qualified_atom(StyleAtomID::NONE, folded_name);
+    let name = engine.atoms.intern_test_token(0x1000);
+    let any_namespace = engine.atoms.intern_qualified(StyleAtomID::NONE, name);
+    let folded_name = engine.atoms.intern_test_token(0x1001);
+    let folded_any_namespace = engine.atoms.intern_qualified(StyleAtomID::NONE, folded_name);
     engine.note_attribute_name_forms(
         name,
         index::AttributeNameForms {
@@ -947,7 +941,7 @@ fn attribute_names_keep_all_noted_forms_live() {
     add_feature(&mut engine, nodes[1], LocalFeatureKey::Attribute(name));
     discard_transaction(&mut engine);
     for raw in 0x2000..0x2100 {
-        engine.intern_atom(raw);
+        engine.atoms.intern_test_token(raw);
     }
 
     engine.sweep_style_atoms();
@@ -997,14 +991,14 @@ fn an_arena_keeps_the_qualified_attribute_names_it_tests_live_across_a_sweep() {
         .into_iter()
         .map(|name| ak::Utf16FlyString::from_utf16(&utf16(name)))
         .collect();
-    let [namespace, local, folded] = [0, 1, 2].map(|index| engine.intern_atom(names[index].raw_identity()));
-    let qualified = engine.intern_qualified_atom(namespace, local);
-    let folded_qualified = engine.intern_qualified_atom(namespace, folded);
+    let [namespace, local, folded] = [0, 1, 2].map(|index| engine.atoms.intern(&names[index]));
+    let qualified = engine.atoms.intern_qualified(namespace, local);
+    let folded_qualified = engine.atoms.intern_qualified(namespace, folded);
     let fillers: Vec<ak::Utf16FlyString> = (0..300)
         .map(|index| ak::Utf16FlyString::from_utf16(&utf16(&format!("arena-sweep-filler-{index}"))))
         .collect();
     for filler in &fillers {
-        engine.intern_atom(filler.raw_identity());
+        engine.atoms.intern(filler);
     }
 
     engine.sweep_style_atoms();
@@ -1056,7 +1050,7 @@ fn a_sweep_keeps_the_names_a_rule_tests_in_any_namespace() {
         .map(|index| ak::Utf16FlyString::from_utf16(&utf16(&format!("any-namespace-sweep-filler-{index}"))))
         .collect();
     for filler in &fillers {
-        engine.intern_atom(filler.raw_identity());
+        engine.atoms.intern(filler);
     }
     engine.sweep_style_atoms();
 
@@ -1070,13 +1064,13 @@ fn a_sweep_keeps_the_names_a_rule_tests_in_any_namespace() {
 #[test]
 fn engine_atom_reuse_replaces_custom_property_names() {
     let mut engine = StyleEngine::new();
-    let old_name = engine.intern_atom(0x1000);
+    let old_name = engine.atoms.intern_test_token(0x1000);
     let old_text = ak::Utf16FlyString::from_utf16(&[u16::from(b'-'), u16::from(b'-'), u16::from(b'o')]);
     unsafe {
         engine.note_custom_property_name(old_name, old_text.raw_identity());
     }
     for raw in 0x2000..0x2100 {
-        engine.intern_atom(raw);
+        engine.atoms.intern_test_token(raw);
     }
 
     engine.sweep_style_atoms();
@@ -1090,7 +1084,7 @@ fn engine_atom_reuse_replaces_custom_property_names() {
     );
     engine.host.reclaimed_style_atoms.clear();
 
-    let new_name = engine.intern_atom(0x3000);
+    let new_name = engine.atoms.intern_test_token(0x3000);
     assert_eq!(new_name, old_name);
     let new_text = ak::Utf16FlyString::from_utf16(&[u16::from(b'-'), u16::from(b'-'), u16::from(b'n')]);
     unsafe {
@@ -1102,27 +1096,79 @@ fn engine_atom_reuse_replaces_custom_property_names() {
     );
 }
 
-#[test]
-fn owed_element_style_inputs_fold_into_covering_reactions() {
-    use super::input_types::STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED;
-    let mut engine = StyleEngine::new();
-    let mut raw_nodes = [0; 1];
-    engine.allocate_style_nodes(&mut raw_nodes);
-    let node = StyleNodeID::from_raw(raw_nodes[0]).unwrap();
+fn style_row(style_node: u32, pseudo_kind: u8, record: u64) -> bridge::FfiStyleDelta {
+    bridge::FfiStyleDelta {
+        style_node,
+        old_style_record: record,
+        new_style_record: record,
+        pseudo_kind,
+        explicitly_inherited_groups: 0,
+        record_damage: 0,
+        owes_an_animation_plan: false,
+        owes_a_transition_step: false,
+        composed_by_the_host: false,
+    }
+}
 
-    engine.record_derived_element_style_input(node, STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED, 0b0010);
-    assert!(engine.has_deferred_element_style_input(node));
-    // A record delta covers only what it already carries.
+#[test]
+fn style_groups_stop_at_the_next_element_or_another_nodes_pseudo() {
+    let rows = [
+        style_row(1, 0, 1),
+        style_row(1, u8::MAX, 2),
+        style_row(1, 0, 3),
+        style_row(1, 1, 4),
+        style_row(1, u8::MAX, 5),
+        style_row(2, 0, 6),
+        style_row(3, u8::MAX, 7),
+    ];
+    let mut groups = bridge::FfiStyleDelta::element_groups(&rows);
+    assert_eq!(groups.next(), Some(&rows[1..4]));
+    assert_eq!(groups.next(), Some(&rows[4..5]));
+    assert_eq!(groups.next(), Some(&rows[6..]));
+    assert_eq!(groups.next(), None);
+}
+
+#[test]
+fn installing_a_hover_wave_consumes_the_elements_input_even_if_its_composition_stands() {
+    use super::input_types::{
+        STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED, STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE,
+    };
+
+    let mut engine = StyleEngine::new();
+    let mut raw = [0; 1];
+    engine.allocate_style_nodes(&mut raw);
+    let node = StyleNodeID::from_raw(raw[0]).unwrap();
+    let record = engine
+        .install_test_record(computed::ComputedStyleTarget::new(node, u8::MAX), None, None, 0)
+        .raw();
+    let mut wave = super::hover_lane::HoverWave {
+        rows: vec![style_row(node.raw(), u8::MAX, record)],
+        installable: true,
+        transitions: Vec::new(),
+        refusal: None,
+    };
+    for composed in [false, true] {
+        wave.rows[0].composed_by_the_host = composed;
+        engine.record_derived_element_style_input(node, STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED, 0b0010);
+        assert!(engine.has_deferred_element_style_input(node));
+        let installs = engine.install_hover_wave(&wave);
+        assert!(!engine.has_deferred_element_style_input(node));
+        assert_eq!(installs.is_empty(), composed);
+        for install in &installs {
+            engine.release_hover_install(install);
+        }
+    }
+
+    // Giving the wave back to the host asks it to recompute the element again.
+    engine.abandon_hover_wave(&mut wave);
     assert_eq!(
-        engine.absorb_element_style_input(node, STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED, 0b0100),
-        0
+        engine.take_moved_deferred_element_style_inputs(),
+        Some(vec![(
+            node,
+            STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
+            0
+        )])
     );
-    assert!(engine.has_deferred_element_style_input(node));
-    assert_eq!(
-        engine.absorb_element_style_input(node, STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED, 0b0110),
-        u32::from(STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED) | (0b0110 << 8)
-    );
-    assert!(!engine.has_deferred_element_style_input(node));
 }
 
 #[test]
@@ -1544,7 +1590,7 @@ fn a_text_node_holds_its_published_characters_until_its_identity_is_reissued() {
         engine.tree.text_data(text).map(ak::Utf16String::raw_identity),
         Some(data.raw_identity())
     );
-    assert!(engine.tree.text_is_password_input(text));
+    assert!(engine.tree.text_flags(text).is_password_input());
 
     engine.retire_text_style_nodes([text]);
     engine.discard_style_update_outputs();
@@ -1552,7 +1598,7 @@ fn a_text_node_holds_its_published_characters_until_its_identity_is_reissued() {
     engine.allocate_text_style_nodes(&mut reissued);
     assert_eq!(reissued[0], text.raw());
     assert!(engine.tree.text_data(text).is_some_and(ak::Utf16String::is_empty));
-    assert!(!engine.tree.text_is_password_input(text));
+    assert!(!engine.tree.text_flags(text).is_password_input());
 }
 
 #[test]
@@ -1615,20 +1661,12 @@ fn shadow_text_line_break_language_follows_host_mutation() {
     engine.allocate_text_style_nodes(&mut raw_text);
     let [direct, wrapped, light, under_document, detached] = raw_text.map(|raw| StyleNodeID::from_raw(raw).unwrap());
     engine.link_style_nodes_in_dom_order(&[
-        direct.raw(),
-        shadow_root.raw(),
-        0,
-        wrapped.raw(),
-        wrapper.raw(),
-        0,
-        light.raw(),
-        host.raw(),
-        0,
-        under_document.raw(),
-        document.raw(),
-        0,
+        [direct.raw(), shadow_root.raw(), 0],
+        [wrapped.raw(), wrapper.raw(), 0],
+        [light.raw(), host.raw(), 0],
+        [under_document.raw(), document.raw(), 0],
     ]);
-    let german = engine.intern_atom(0x13393);
+    let german = engine.atoms.intern_test_token(0x13393);
     engine.set_element_language_text(german, &"de".encode_utf16().collect::<Vec<_>>());
     engine.set_element_language(wrapper, german);
 
@@ -1645,7 +1683,7 @@ fn shadow_text_line_break_language_follows_host_mutation() {
     .into_iter()
     .enumerate()
     {
-        let atom = engine.intern_atom(0x14000 + index);
+        let atom = engine.atoms.intern_test_token(0x14000 + index);
         let units = tag.encode_utf16().collect::<Vec<_>>();
         engine.set_element_language_text(atom, &units);
         engine.set_element_language(host, atom);

@@ -9,7 +9,7 @@ use core::ffi::{c_char, c_void};
 use libgc_api::cell::{destroy, trace, visit_edges};
 
 use super::class_id::ClassId;
-use super::visitor::{Trace, Visitor};
+use super::visitor::{EdgeStores, Trace, Visitor};
 use crate::layout::cell::{CellHeader, CellHeaderTail, CellKind, CellState};
 use crate::runtime::object::ObjectMethods;
 
@@ -45,7 +45,17 @@ pub struct Class {
     pub trace: unsafe fn(cell: *const c_void, visitor: &mut Visitor<'_>),
     /// Non-reentrant batch destructor for one 64-cell bitmap word, used when `has_non_reentrant_destructor()` is true.
     pub destroy_dead_cells: Option<unsafe extern "C" fn(usize, usize, usize, u64)>,
+    /// How the cells that the cells of this class reach can change, see has_write_barriers().
+    edge_stores: fn() -> EdgeStores,
+    /// How many classes the class extends, directly and indirectly.
+    depth: u8,
+    /// The ids of the classes the class extends and its own, each at the depth of its class. The places after its own
+    /// hold its own as well, which is the id of no class of that depth. See is_class_of().
+    ids_by_depth: [ClassId; MAX_CLASS_DEPTH],
 }
+
+/// How deep the chains of classes defined by define_cell! may be, which Class::new() checks.
+const MAX_CLASS_DEPTH: usize = 8;
 
 // The layout module's mirror of the class, through which Layout.h tells an embedder where a class keeps its id and
 // the class it extends.
@@ -60,8 +70,6 @@ const _: () = {
     assert!(size_of::<Option<&'static Class>>() == size_of::<*const ClassLayout>());
 };
 
-/// LibGC hands out cells in the slots of fixed-size blocks, whose free list needs room for its own entry in each.
-pub(crate) const MIN_CELL_SIZE: usize = 24;
 const MAX_CELL_ALIGNMENT: usize = 16;
 
 impl Class {
@@ -92,6 +100,18 @@ impl Class {
             }
             None => false,
         };
+        let depth = match parent {
+            Some(parent) => parent.depth + 1,
+            None => 0,
+        };
+        assert!((depth as usize) < MAX_CLASS_DEPTH, "the chain of classes is too deep");
+        let mut ids_by_depth = [id; MAX_CLASS_DEPTH];
+        let mut ancestor_depth = 0;
+        while ancestor_depth < depth as usize {
+            ids_by_depth[ancestor_depth] =
+                parent.expect("a class at the root extends none").ids_by_depth[ancestor_depth];
+            ancestor_depth += 1;
+        }
         Self {
             type_info: CellTypeInfo {
                 cell_size: size_of::<T>() as u32,
@@ -121,6 +141,9 @@ impl Class {
             } else {
                 None
             },
+            edge_stores: T::edge_stores,
+            depth,
+            ids_by_depth,
         }
     }
 
@@ -167,6 +190,20 @@ impl Class {
         self.owner_thread_only
     }
 
+    /// Has minor collections visit all the old cells of the class, whatever the types of its fields say.
+    pub const fn with_unrecorded_stores(mut self) -> Self {
+        self.edge_stores = || EdgeStores::UNRECORDED;
+        self
+    }
+
+    /// Whether minor collections can skip old cells of the class when their cards are clean. The types of the fields say
+    /// if every store of a new edge dirties one (see Trace::edge_stores()), so a class that gets a field which does not
+    /// goes back to being traced every collection. Changes to external memory must dirty the cell as well. Classes
+    /// derived at run time have the layout and the trace of the class they extend, so they record what it does.
+    pub fn has_write_barriers(&self) -> bool {
+        (self.edge_stores)().are_recorded()
+    }
+
     /// Whether collections that do not scan the stack may move the cells of this class, see gc_allocator_set_movable().
     /// A class may only be movable if everything that keeps the address of its cells visits it through a slot, pins
     /// the cell, or forgets the address when the cell moves. Classes derived at run time, such as an embedder's host
@@ -192,9 +229,12 @@ impl Class {
                 | ClassId::RopeString
                 | ClassId::Substring
                 | ClassId::InlineString
+                | ClassId::InlineString16
+                | ClassId::InlineString48
+                | ClassId::InlineString64
+                | ClassId::InlineString128
                 | ClassId::Shape
                 | ClassId::DescriptorArray
-                | ClassId::DictionaryPropertyTable
                 | ClassId::BigInt
                 | ClassId::Accessor
                 | ClassId::NativeAccessor
@@ -241,18 +281,6 @@ impl Class {
         )
     }
 
-    /// Whether cells of this class only require per-cell destruction when their block has been marked via
-    /// `mark_cell_needs_destruction()`. Only valid for classes whose `Drop` is a no-op unless explicitly flagged.
-    pub fn has_conditional_destructor(&self) -> bool {
-        if self.is_derived_at_run_time() {
-            return false;
-        }
-        matches!(
-            self.id,
-            ClassId::PrimitiveString | ClassId::RopeString | ClassId::Substring | ClassId::InlineString
-        )
-    }
-
     /// Whether this class's `Drop` never allocates GC cells or re-enters the allocator, allowing LibGC to sweep dead
     /// cells in a 64-cell bitmap word with a single batch call.
     pub fn has_non_reentrant_destructor(&self) -> bool {
@@ -267,7 +295,6 @@ impl Class {
                 | ClassId::InlineString
                 | ClassId::Shape
                 | ClassId::DescriptorArray
-                | ClassId::DictionaryPropertyTable
                 | ClassId::DeclarativeEnvironment
                 | ClassId::FunctionEnvironment
                 | ClassId::DeclarativeEnvironmentRareData
@@ -311,6 +338,8 @@ pub unsafe extern "C" fn finalize<T: Finalize>(cell: *mut c_void) {
 
 /// Cells that own memory outside the heap, which LibGC counts towards the bytes that make it collect, as C++ cells
 /// override Cell::external_memory_size().
+///
+/// If the cells also have write barriers (see Class::has_write_barriers()), a change of the size must dirty the cell.
 pub trait ExternalMemorySize {
     fn external_memory_size(&self) -> usize;
 }
@@ -344,20 +373,11 @@ impl Class {
         name: &'static str,
         object_methods: &'static ObjectMethods,
     ) -> &'static Class {
-        Self::derive_runtime_with_finalize(parent, name, object_methods, parent.type_info.finalize)
-    }
-
-    pub fn derive_runtime_with_finalize(
-        parent: &'static Class,
-        name: &'static str,
-        object_methods: &'static ObjectMethods,
-        finalize: Option<unsafe extern "C" fn(*mut c_void)>,
-    ) -> &'static Class {
         assert!(
             parent.object_methods.is_some(),
             "only object classes are derived at run time"
         );
-        Self::leak_class_derived_at_run_time(parent, name, Some(object_methods), finalize)
+        Self::leak_class_derived_at_run_time(parent, name, Some(object_methods))
     }
 
     /// Creates a class of cells that are not objects, such as the module records of a host class, that extends
@@ -367,19 +387,16 @@ impl Class {
             parent.object_methods.is_none(),
             "the classes of objects have internal methods"
         );
-        Self::leak_class_derived_at_run_time(parent, name, None, parent.type_info.finalize)
+        Self::leak_class_derived_at_run_time(parent, name, None)
     }
 
     fn leak_class_derived_at_run_time(
         parent: &'static Class,
         name: &'static str,
         object_methods: Option<&'static ObjectMethods>,
-        finalize: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> &'static Class {
-        let mut type_info = parent.type_info;
-        type_info.finalize = finalize;
         let class = Box::leak(Box::new(Class {
-            type_info,
+            type_info: parent.type_info,
             name,
             id: parent.id,
             parent: Some(parent),
@@ -390,6 +407,9 @@ impl Class {
             shares_allocator: false,
             trace: parent.trace,
             destroy_dead_cells: parent.destroy_dead_cells,
+            edge_stores: parent.edge_stores,
+            depth: parent.depth,
+            ids_by_depth: parent.ids_by_depth,
         }));
         #[cfg(feature = "address-sanitizer")]
         // SAFETY: The class is a live allocation, which the process keeps for as long as it runs.
@@ -404,11 +424,12 @@ impl Class {
         self.parent.is_some_and(|parent| parent.id == self.id)
     }
 
-    /// Whether the class is that of the cell type `T` or a subclass of it. Classes derived at run time have the id of
-    /// the class they extend, and every cell type has an id of its own, so a class with the id of `T` is the class of
-    /// `T` or one derived from it at run time. That covers the long chains of host classes without walking them.
+    /// Whether the class is that of the cell type `T` or a subclass of it. Every cell type has an id of its own, which
+    /// all of its subclasses hold at its depth, so one look there answers this without a walk of the parents. Classes
+    /// derived at run time have the ids and the depth of the class they extend.
+    #[inline]
     pub fn is_class_of<T: GcCell>(&self) -> bool {
-        self.id == T::CLASS.id || self.is_subclass_of(T::CLASS)
+        self.ids_by_depth[const { T::CLASS.depth as usize }] == T::CLASS.id
     }
 
     pub fn is_subclass_of(&self, ancestor: &Class) -> bool {
@@ -607,11 +628,11 @@ impl CellHeader {
     }
 }
 
-/// Defines the class of a cell type, named after the type and its ClassId. `extends` names the cell types it
-/// extends, nearest first. `methods` gives an object class its internal methods, `finalize` opts into running its
-/// Finalize implementation, and `external_memory_size` into reporting its ExternalMemorySize. A class that names none
-/// of them inherits them from the class it extends, as C++ subclasses inherit virtual methods, so the Finalize
-/// implementation of a subclass has to finalize its base as well.
+/// Defines the class of a cell type, named after the type and its ClassId. `extends` names the cell types it extends,
+/// nearest first. The type keeps the nearest in a field named `base` and derefs to it. `methods` gives an object class
+/// its internal methods, `finalize` opts into running its Finalize implementation, and `external_memory_size` into
+/// reporting its ExternalMemorySize. A class that names none of them inherits them from the class it extends, as C++
+/// subclasses inherit virtual methods, so the Finalize implementation of a subclass has to finalize its base as well.
 ///
 /// A cell type that adds no field to the one it extends, and names none of these or `traced_on`, shares an allocator
 /// with the other such types (see Class::shares_allocator()). LibGC then traces and drops its cells as the type it
@@ -642,6 +663,14 @@ macro_rules! define_cell {
                 // SAFETY: The cell's first field is the cell it extends, which starts with each of its ancestors.
                 unsafe impl $crate::gc::class::Extends<$parent> for $type {}
                 $(unsafe impl $crate::gc::class::Extends<$ancestor> for $type {})*
+
+                impl core::ops::Deref for $type {
+                    type Target = $parent;
+
+                    fn deref(&self) -> &$parent {
+                        &self.base
+                    }
+                }
             )?
         };
     };

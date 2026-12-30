@@ -43,6 +43,7 @@ use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferr
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, RejectionOperation};
+use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::source_text_module::SourceTextModule;
 use crate::utf16::Utf16View;
@@ -132,7 +133,8 @@ pub struct JSImportMetaPropertySink {
 #[repr(C)]
 pub struct JSVmHostHooks {
     /// HostEnsureCanAddPrivateElement ( O ): a throw completion keeps the private element from being added to the object.
-    /// The runtime's own completes normally.
+    /// The runtime's own completes normally. Only objects of classes with JS_HOST_CLASS_IS_PLATFORM_OBJECT can be refused,
+    /// and always or never: the runtime may not ask for others.
     pub ensure_can_add_private_element:
         Option<unsafe extern "C" fn(data: *mut c_void, vm: *mut JSVM, object: *mut JSObject) -> JSCompletion>,
     /// HostEnsureCanCompileStrings: a throw completion keeps the strings from being compiled. The runtime's own
@@ -479,11 +481,11 @@ fn enqueue_finalization_registry_cleanup_job(vm: &Vm, finalization_registry: Gc<
     );
 }
 
-fn enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+fn enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     call_embedder_hook!(
         vm,
         enqueue_promise_job,
-        job.as_ptr().cast(),
+        job.into_heap_function(vm).as_ptr().cast(),
         optional_cell_into_abi::<JSRealm>(realm)
     );
 }

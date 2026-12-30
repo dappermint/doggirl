@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ffi::c_void;
 
 use ak::{Utf16String, Utf16StringUnits};
 use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, Trace, Value, Vm};
@@ -13,10 +12,9 @@ use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, Trace, Value, Vm};
 use crate::bindings::callback::PromiseCallbackFunction;
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::ToJs;
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi, wrap};
+use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
@@ -116,10 +114,7 @@ impl LockManager {
         {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("Document is not fully active"),
-                ),
+                Exception::dom("InvalidStateError", "Document is not fully active"),
             ));
         }
 
@@ -128,10 +123,7 @@ impl LockManager {
         let Some(manager) = obtain_lock_manager(environment) else {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("This environment has no storage key for locks"),
-                ),
+                Exception::dom("SecurityError", "This environment has no storage key for locks"),
             ));
         };
 
@@ -144,10 +136,7 @@ impl LockManager {
         if starts_with_hyphen {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "NotSupportedError",
-                    Utf16String::from_utf8("Lock names starting with '-' are reserved"),
-                ),
+                Exception::dom("NotSupportedError", "Lock names starting with '-' are reserved"),
             ));
         }
 
@@ -156,9 +145,9 @@ impl LockManager {
         if options.steal && options.if_available {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
+                Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Lock options 'steal' and 'ifAvailable' cannot both be true"),
+                    "Lock options 'steal' and 'ifAvailable' cannot both be true",
                 ),
             ));
         }
@@ -168,9 +157,9 @@ impl LockManager {
         if options.steal && options.mode != LockMode::Exclusive {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
+                Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Lock option 'steal' can only be used with exclusive locks"),
+                    "Lock option 'steal' can only be used with exclusive locks",
                 ),
             ));
         }
@@ -180,9 +169,9 @@ impl LockManager {
         if signal.is_some() && (options.steal || options.if_available) {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
+                Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Lock option 'signal' cannot be combined with 'steal' or 'ifAvailable'"),
+                    "Lock option 'signal' cannot be combined with 'steal' or 'ifAvailable'",
                 ),
             ));
         }
@@ -237,10 +226,7 @@ impl LockManager {
         {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("Document is not fully active"),
-                ),
+                Exception::dom("InvalidStateError", "Document is not fully active"),
             ));
         }
 
@@ -249,10 +235,7 @@ impl LockManager {
         let Some(manager) = obtain_lock_manager(environment) else {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("This environment has no storage key for locks"),
-                ),
+                Exception::dom("SecurityError", "This environment has no storage key for locks"),
             ));
         };
 
@@ -312,14 +295,16 @@ impl LockManager {
                     Ok(Value::UNDEFINED)
                 },
                 0,
-                &PropertyKey::from_utf8(""),
+                const { &PropertyKey::from_constant_string("") },
                 Some(realm),
                 None,
                 None,
             );
-            request
-                .abort_algorithm_id
-                .set(signal.add_abort_algorithm(vm, AbortAlgorithm::Rust(algorithm)));
+            request.abort_algorithm_id.set(AbortSignal::add_abort_algorithm(
+                *signal,
+                vm,
+                AbortAlgorithm::Rust(algorithm),
+            ));
         }
 
         // 3. Enqueue the following steps to the lock task queue:
@@ -437,7 +422,7 @@ impl LockManager {
 
                     // 2. Remove the algorithm signal to abort the request request from signal.
                     if let Some(id) = request.abort_algorithm_id.get() {
-                        signal.remove_abort_algorithm(vm, id);
+                        AbortSignal::remove_abort_algorithm(*signal, vm, id);
                     }
                 }
 
@@ -484,14 +469,4 @@ fn promise_rejected_with_exception<'w>(cx: &BrandedCallContext<'w>, exception: E
     let promise = StoredPromise::create(cx.vm(), cx.realm());
     promise.reject_with_exception(cx.vm(), exception);
     promise.load(cx)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_web_locks_create_lock_manager(
-    environment: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) -> *mut c_void {
-    // NB: The lock manager is created in the principal realm of the settings object, as script of every world shares
-    //     it.
-    let realm = CppEnvironmentSettingsObject::from_lent(environment).realm();
-    cell_into_abi(LockManager::create(Vm::of_this_thread(), realm))
 }

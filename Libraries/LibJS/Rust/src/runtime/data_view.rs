@@ -4,15 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-use core::ops::Deref;
+use core::mem::offset_of;
 
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::object::Object;
+use crate::layout::member::RecordedCell;
+use crate::layout::object::{Object, TypedArrayBase, ViewWindow};
 use crate::runtime::array_buffer::{ArrayBuffer, Order, array_buffer_byte_length};
 use crate::runtime::byte_length::ByteLength;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
@@ -22,21 +22,15 @@ use crate::runtime::realm::Realm;
 #[derive(Trace)]
 pub struct DataView {
     base: Object,
-    viewed_array_buffer: Cell<Gc<ArrayBuffer>>,
     #[gc(untraced)]
-    byte_length: Cell<ByteLength>,
-    byte_offset: Cell<usize>,
+    window: ViewWindow,
+    viewed_array_buffer: RecordedCell<Gc<ArrayBuffer>>,
 }
 
 define_cell!(DataView, Object, extends: [Object]);
 
-impl Deref for DataView {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
+// NB: Compiled code reads the window of a DataView where it reads that of a typed array.
+const _: () = assert!(offset_of!(DataView, window) == offset_of!(TypedArrayBase, window));
 
 impl DataView {
     pub fn new(
@@ -55,9 +49,8 @@ impl DataView {
                 Some(prototype),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            viewed_array_buffer: Cell::new(viewed_buffer),
-            byte_length: Cell::new(byte_length),
-            byte_offset: Cell::new(byte_offset),
+            window: ViewWindow::new(byte_length, byte_offset),
+            viewed_array_buffer: RecordedCell::new(viewed_buffer),
         }
     }
 
@@ -69,9 +62,11 @@ impl DataView {
         byte_offset: usize,
     ) -> Gc<DataView> {
         let prototype = realm.intrinsics().data_view_prototype(vm);
-        realm.create_object(vm, |_| {
+        let data_view = realm.create_object(vm, |_| {
             DataView::new(vm, realm, viewed_buffer, byte_length, byte_offset, prototype)
-        })
+        });
+        data_view.update_cached_data_offset(vm);
+        data_view
     }
 
     pub fn viewed_array_buffer(&self) -> Gc<ArrayBuffer> {
@@ -79,11 +74,22 @@ impl DataView {
     }
 
     pub fn byte_length(&self) -> ByteLength {
-        self.byte_length.get()
+        self.window.length()
+    }
+
+    pub fn window(&self) -> &ViewWindow {
+        &self.window
     }
 
     pub fn byte_offset(&self) -> usize {
-        self.byte_offset.get()
+        self.window.byte_offset.get()
+    }
+
+    /// Caches the offset of the view's data in the cage where its buffer can say where that is. The code that makes a
+    /// DataView calls this once all its slots are set.
+    pub fn update_cached_data_offset(&self, vm: &Vm) {
+        self.window
+            .update_cached_data_offset(vm, self.as_gc(), Some(self.viewed_array_buffer()));
     }
 }
 

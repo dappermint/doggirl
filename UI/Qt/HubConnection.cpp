@@ -4,25 +4,33 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <LibCore/Process.h>
 #include <LibGamepad/SDLGamepadSource.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
+#include <LibWebView/ExtensionPlaces.h>
+#include <LibWebView/HistoryStore.h>
 #include <LibWebView/NotificationBackend.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ExtensionInstall.h>
 #include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
+#include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
 #include <UI/Qt/WindowToolbar.h>
 
@@ -53,8 +61,9 @@ HubConnection* HubConnection::the_if_connected()
     return s_the;
 }
 
-void HubConnection::did_initialize()
+void HubConnection::did_initialize(Optional<URL::URL> new_tab_page_override)
 {
+    m_new_tab_page_override = move(new_tab_page_override);
     m_did_initialize = true;
     set_peer_owns_this_process(true);
 }
@@ -75,32 +84,28 @@ void HubConnection::crash_reports_changed()
     WebView::CrashReportOutbox::the().reports_changed();
 }
 
-u64 HubConnection::fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate is_private, Function<void(RequestResponse)> on_response)
+static auto response_or_failure_to(Function<void(Hub::RequestResponse)> on_response)
 {
-    auto request_id = m_next_request_id++;
-    m_requests.set(request_id, move(on_response));
-    async_fetch_search_suggestions(request_id, move(engine_name), move(query), is_private);
-    return request_id;
+    return [on_response = move(on_response)](IPC::ReplyOr<Hub::RequestResponse> reply) {
+        if (reply.is_error())
+            on_response({ true, {}, {}, {} });
+        else
+            on_response(reply.release_value());
+    };
 }
 
-u64 HubConnection::post_report(URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(RequestResponse)> on_response)
+Function<void()> HubConnection::fetch_search_suggestions(String engine_name, String query, WebView::IsPrivate is_private, Function<void(Hub::RequestResponse)> on_response)
 {
-    auto request_id = m_next_request_id++;
-    m_requests.set(request_id, move(on_response));
-    async_post_report(request_id, url, move(headers), move(body));
-    return request_id;
+    auto scope = make<IPC::ReplyScope>();
+    async_fetch_search_suggestions(engine_name, query, is_private, scope->track(response_or_failure_to(move(on_response))));
+    return [scope = move(scope)] { scope->close(); };
 }
 
-void HubConnection::stop_request(u64 request_id)
+Function<void()> HubConnection::post_report(URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(Hub::RequestResponse)> on_response)
 {
-    m_requests.remove(request_id);
-    async_stop_request(request_id);
-}
-
-void HubConnection::request_finished(u64 request_id, bool had_network_error, Optional<u32> response_code, Vector<HTTP::Header> response_headers, ByteString body)
-{
-    if (auto on_response = m_requests.take(request_id); on_response.has_value())
-        (*on_response)({ .had_network_error = had_network_error, .response_code = response_code, .headers = move(response_headers), .body = move(body) });
+    auto scope = make<IPC::ReplyScope>();
+    async_post_report(url, headers, body, scope->track(response_or_failure_to(move(on_response))));
+    return [scope = move(scope)] { scope->close(); };
 }
 
 void HubConnection::view_install_backing_stores(u64 view_id, u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores)
@@ -167,12 +172,6 @@ void HubConnection::view_did_present_frame_in_remote_layer(u64 view_id, Gfx::Int
         view->did_present_frame_in_remote_layer(size, device_pixel_ratio);
 }
 
-void HubConnection::view_did_take_frame_snapshot(u64 view_id, u64 request_id, Optional<Gfx::ShareableBitmap> snapshot)
-{
-    if (auto* view = RemoteView::find(view_id))
-        view->did_take_frame_snapshot(request_id, move(snapshot));
-}
-
 void HubConnection::view_finish_handling_key_event(u64 view_id, u64 input_id, Web::KeyEvent event)
 {
     if (auto* view = RemoteView::find(view_id))
@@ -222,69 +221,58 @@ void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitm
         view->on_favicon_change({});
 }
 
-void HubConnection::view_request_before_unload(u64 view_id, u64 answer_id, String source)
+// Has the view take back what it asks the user once the Hub no longer waits for the answer.
+static void withdraw_when_cancelled(IPC::ReplyBase const& reply, u64 view_id, Function<void()> RemoteView::* withdraw)
 {
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_before_unload) {
-        async_view_answer(view_id, answer_id, true);
-        return;
-    }
-    view->on_request_before_unload(source, [view_id, answer_id](bool answer) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer(view_id, answer_id, answer);
+    reply.on_cancelled([view_id, withdraw] {
+        if (auto* view = RemoteView::find(view_id); view && view->*withdraw)
+            (view->*withdraw)();
     });
 }
 
-void HubConnection::view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name)
+void HubConnection::view_request_before_unload(u64 view_id, String source, IPC::Reply<bool> reply)
 {
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_external_url_confirmation) {
-        async_view_answer(view_id, answer_id, false);
-        return;
-    }
-    view->on_request_external_url_confirmation(url, initiator_origin, application_name, [view_id, answer_id](bool answer) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer(view_id, answer_id, answer);
-    });
+    withdraw_when_cancelled(reply, view_id, &RemoteView::on_withdraw_dialog);
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_before_unload)
+        view->on_request_before_unload(source, move(reply));
+    else
+        reply(true);
 }
 
-void HubConnection::view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request)
+void HubConnection::view_request_external_url_confirmation(u64 view_id, URL::URL url, URL::Origin initiator_origin, String application_name, IPC::Reply<bool> reply)
 {
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_permission) {
-        async_view_answer_permission_request(view_id, answer_id, Web::Permissions::PromptOutcome::Dismissed);
-        return;
-    }
-    view->on_request_permission(request, [view_id, answer_id](Web::Permissions::PromptOutcome outcome) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer_permission_request(view_id, answer_id, outcome);
-    });
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_external_url_confirmation)
+        view->on_request_external_url_confirmation(url, initiator_origin, application_name, move(reply));
+    else
+        reply(false);
 }
 
-void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options)
+void HubConnection::view_request_permission(u64 view_id, WebView::PermissionPromptRequest request, IPC::Reply<Web::Permissions::PromptOutcome> reply)
 {
     auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_passkey_choice) {
-        async_view_answer_passkey_choice(view_id, answer_id, {});
-        return;
-    }
-    view->on_request_passkey_choice(kind, rp_id, options, [view_id, answer_id](Optional<u32> index) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer_passkey_choice(view_id, answer_id, index);
+    if (!view || !view->on_request_permission)
+        return reply(Web::Permissions::PromptOutcome::Dismissed);
+    reply.on_cancelled([view_id, request] {
+        if (auto* view = RemoteView::find(view_id); view && view->on_cancel_permission_prompt)
+            view->on_cancel_permission_prompt(request);
     });
+    view->on_request_permission(request, move(reply));
 }
 
-void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code)
+void HubConnection::view_request_passkey_choice(u64 view_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options, IPC::Reply<Optional<u32>> reply)
 {
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_security_key_prompt) {
-        async_view_answer(view_id, answer_id, false);
-        return;
-    }
-    view->on_request_security_key_prompt(kind, rp_id, qr_code, [view_id, answer_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer(view_id, answer_id, false);
-    });
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_passkey_choice)
+        view->on_request_passkey_choice(kind, rp_id, options, move(reply));
+    else
+        reply({});
+}
+
+void HubConnection::view_request_security_key_prompt(u64 view_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code, IPC::Reply<> reply)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_security_key_prompt)
+        view->on_request_security_key_prompt(kind, rp_id, qr_code, move(reply));
+    else
+        reply();
 }
 
 void HubConnection::view_update_phone_prompt(u64 view_id, WebView::PhonePromptState state)
@@ -299,17 +287,12 @@ void HubConnection::view_dismiss_passkey_prompt(u64 view_id)
         view->on_dismiss_passkey_prompt();
 }
 
-void HubConnection::view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason reason, String rp_id)
+void HubConnection::view_request_pin(u64 view_id, WebView::PinPromptReason reason, String rp_id, IPC::Reply<Optional<String>> reply)
 {
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_pin) {
-        async_view_answer_pin(view_id, answer_id, {});
-        return;
-    }
-    view->on_request_pin(reason, rp_id, [view_id, answer_id](Optional<String> pin) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer_pin(view_id, answer_id, move(pin));
-    });
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_pin)
+        view->on_request_pin(reason, rp_id, move(reply));
+    else
+        reply({});
 }
 
 void HubConnection::view_show_passkey_message(u64 view_id, WebView::PasskeyMessage message, String rp_id)
@@ -318,10 +301,13 @@ void HubConnection::view_show_passkey_message(u64 view_id, WebView::PasskeyMessa
         view->on_show_passkey_message(message, rp_id);
 }
 
-void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum)
+void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>> reply)
 {
+    withdraw_when_cancelled(reply, view_id, &RemoteView::on_withdraw_date_picker);
     if (auto* view = RemoteView::find(view_id); view && view->on_request_date_picker)
-        view->on_request_date_picker(input_type, value, minimum, maximum);
+        view->on_request_date_picker(input_type, value, minimum, maximum, move(reply));
+    else
+        reply({});
 }
 
 void HubConnection::view_request_dictionary_lookup(u64 view_id, WebView::DictionaryLookup lookup, Gfx::IntPoint position)
@@ -400,86 +386,138 @@ void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_v
     Application::the().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
 }
 
-void HubConnection::window_request(WebView::WindowRequest request)
+void HubConnection::window_request(WebView::WindowRequest request, IPC::Reply<Optional<String>, Optional<u64>> reply)
 {
-    Application::the().do_window_request(request, [this, request_id = request.id](Optional<String> error, Optional<u64> window_key) {
-        async_window_request_done(request_id, move(error), window_key);
+    Application::the().do_window_request(request, move(reply));
+}
+
+void HubConnection::extension_idle_time(IPC::Reply<u64> reply)
+{
+    query_system_idle_seconds([reply = move(reply)](u64 seconds) { reply(seconds); });
+}
+
+void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Optional<Vector<WebView::ExtensionHistoryPage>>> reply)
+{
+    // NB: Without a database connection of its own, the omnibox thread does not see the history of the UI's store.
+    Application::the().autocomplete_service().search_history(search, [search, reply = move(reply)](auto entries) {
+        if (!entries.has_value())
+            entries = search.find_in(Application::history_store());
+        reply(search.pages_from(entries.release_value()));
     });
 }
 
-void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search)
+bool HubConnection::record_history_visit(WebView::ExtensionHistoryVisit const& visit)
 {
-    auto search_id = search.id;
-    auto answer = [search_id](Vector<WebView::HistoryEntry> entries) {
-        Vector<WebView::ExtensionHistoryPage> pages;
-        pages.ensure_capacity(entries.size());
-        for (auto& entry : entries)
-            pages.unchecked_append({ .url = move(entry.url), .title = move(entry.title), .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time });
-        HubConnection::the().async_extension_history_search_done(search_id, pages);
-    };
-    // NB: Without a database connection of its own, the omnibox thread does not see the history of the UI's store.
-    Application::the().autocomplete_service().search_history(search, [search = search, answer = move(answer)](auto entries) mutable {
-        if (!entries.has_value())
-            entries = Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
-        answer(entries.release_value());
-    });
+    auto recorded = Application::history_store().record_visit(visit.url, visit.title, UnixDateTime::from_milliseconds_since_epoch(visit.time_in_milliseconds), visit.transition);
+    if (!recorded.entry.has_value())
+        return false;
+    async_history_page_visited(WebView::ExtensionPlaces::history_page(*recorded.entry), recorded.title_changed);
+    return true;
+}
+
+void HubConnection::extension_add_history_visit(WebView::ExtensionHistoryVisit visit, IPC::Reply<bool> reply)
+{
+    reply(record_history_visit(visit));
+}
+
+bool HubConnection::remove_history_entry(URL::URL const& url)
+{
+    // NB: What was typed to reach a bookmarked page stays, so the omnibox keeps offering it.
+    auto remove_engagements = Application::bookmark_store().is_bookmarked(url, URL::ExcludeFragment::Yes) ? WebView::RemoveHistoryEntryEngagements::No : WebView::RemoveHistoryEntryEngagements::Yes;
+    auto result = Application::history_store().remove_entry_for_url(url, remove_engagements);
+    if (result == WebView::HistoryStore::Removal::Removed)
+        async_history_pages_removed(false, Vector<String> { url.serialize(URL::ExcludeFragment::Yes) });
+    return result != WebView::HistoryStore::Removal::Failed;
+}
+
+void HubConnection::extension_remove_history_entry(URL::URL url, IPC::Reply<bool> reply)
+{
+    reply(remove_history_entry(url));
 }
 
 // NB: Extensions get only the closed tabs of windows that are not private, and only those that were closed alone, as
 //     the sessions API gives no closed windows.
-void HubConnection::extension_sessions_request(u64 request_id, bool restore, Optional<u64> closed_tab_id)
+void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
 {
     static constexpr size_t max_closed_tabs = 25;
+    // A window ID is meaningful to extensions only while the original window is still around.
+    HashMap<SessionWindowId, u64> window_keys;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (window && window->is_private() == WebView::IsPrivate::No && window->session_window_id().has_value())
+            window_keys.set(*window->session_window_id(), window->hub_window_key());
+    }
     auto& session = Application::session_store(WebView::IsPrivate::No);
-    // NB: The whole list is read, so that the closed windows do not use up the tabs that are listed or restored.
-    auto is_wanted = [&](RecentlyClosedSessionUnit const& unit) {
+    JsonArray array;
+    for (auto const& unit : session.recently_closed_units(NumericLimits<size_t>::max())) {
         if (unit.was_window || unit.tab_count != 1)
-            return false;
-        return !restore || !closed_tab_id.has_value() || static_cast<u64>(unit.id) == *closed_tab_id;
-    };
-    Vector<RecentlyClosedSessionUnit> closed_tabs;
-    for (auto& unit : session.recently_closed_units(NumericLimits<size_t>::max())) {
-        if (!is_wanted(unit))
             continue;
-        closed_tabs.append(move(unit));
-        if (closed_tabs.size() == (restore ? 1 : max_closed_tabs))
+        JsonObject object;
+        object.set("id"sv, static_cast<u64>(unit.id));
+        object.set("url"sv, unit.active_url.serialize());
+        object.set("closedAt"sv, unit.closed_at.milliseconds_since_epoch());
+        if (unit.source_window_id.has_value()) {
+            if (auto key = window_keys.get(*unit.source_window_id); key.has_value())
+                object.set("window"sv, *key);
+        }
+        if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
+            object.set("index"sv, *unit.source_tab_index);
+        object.set("pinned"sv, unit.pinned);
+        array.must_append(move(object));
+        if (array.size() == max_closed_tabs)
             break;
     }
-    if (!restore) {
-        JsonArray array;
-        for (auto const& unit : closed_tabs) {
-            JsonObject object;
-            object.set("id"sv, static_cast<u64>(unit.id));
-            object.set("url"sv, unit.active_url.serialize());
-            object.set("closedAt"sv, unit.closed_at.milliseconds_since_epoch());
-            if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
-                object.set("index"sv, *unit.source_tab_index);
-            object.set("pinned"sv, unit.pinned);
-            array.must_append(move(object));
+    reply(array.serialized());
+}
+
+void HubConnection::extension_forget_closed_tab(Optional<u64> window_key, u64 closed_tab_id, IPC::Reply<bool> reply)
+{
+    Optional<SessionWindowId> source_window_id;
+    if (window_key.has_value()) {
+        auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(*window_key));
+        if (!window || window->is_private() == WebView::IsPrivate::Yes || !window->session_window_id().has_value()) {
+            reply(false);
+            return;
         }
-        async_extension_closed_tabs_read(request_id, array.serialized());
-        return;
+        source_window_id = window->session_window_id();
     }
-    if (closed_tabs.is_empty()) {
-        async_extension_closed_tab_restored(request_id, "Could not restore object using sessionId."_string, 0);
+    auto& session = Application::session_store(WebView::IsPrivate::No);
+    auto result = session.forget_closed_tab(source_window_id, static_cast<SessionWindowId>(closed_tab_id));
+    reply(!result.is_error() && result.value());
+}
+
+void HubConnection::extension_restore_closed_tab(Optional<u64> closed_tab_id, IPC::Reply<Optional<String>, u64> reply)
+{
+    auto& session = Application::session_store(WebView::IsPrivate::No);
+    auto closed_tabs = session.recently_closed_units(NumericLimits<size_t>::max());
+    auto closed_tab = closed_tabs.find_if([&](auto const& unit) {
+        return !unit.was_window && unit.tab_count == 1 && (!closed_tab_id.has_value() || static_cast<u64>(unit.id) == *closed_tab_id);
+    });
+    if (closed_tab == closed_tabs.end()) {
+        reply("Could not restore object using sessionId."_string, 0);
         return;
     }
     // NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
     auto* window = Application::the().non_private_window_if_any();
     if (auto* active_window = Application::the().active_window_if_any(); active_window && active_window->is_private() == WebView::IsPrivate::No)
         window = active_window;
-    auto* tab = Application::the().reopen_recently_closed_tab(window, closed_tabs.first().id, Application::ReopenClosedWindow::InNewWindow);
+    auto* tab = Application::the().reopen_recently_closed_tab(window, closed_tab->id, Application::ReopenClosedWindow::InNewWindow);
     if (!tab) {
-        async_extension_closed_tab_restored(request_id, "The tab could not be reopened"_string, 0);
+        reply("The tab could not be reopened"_string, 0);
         return;
     }
-    async_extension_closed_tab_restored(request_id, {}, tab->view().view_id());
+    reply({}, tab->view().view_id());
 }
 
 // NB: Extensions see no favicons of bookmarks, so the items go without them.
-void HubConnection::extension_bookmarks_read(u64 request_id)
+void HubConnection::extension_bookmarks_read(IPC::Reply<String> reply)
 {
-    async_extension_bookmarks_read(request_id, Application::bookmark_store().serialize_items().serialized());
+    reply(Application::bookmark_store().serialize_items().serialized());
+}
+
+void HubConnection::extension_bookmarks_edit(String edit_json, IPC::Reply<String> reply)
+{
+    reply(WebView::ExtensionPlaces::edit_bookmarks(Application::bookmark_store(), edit_json));
 }
 
 void HubConnection::app_display_error_dialog(String message)
@@ -492,10 +530,17 @@ void HubConnection::app_display_openssl_mismatch(String curl_openssl_version, St
     Application::the().display_openssl_mismatch(curl_openssl_version, linked_openssl_version);
 }
 
-void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
+void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] bool has_artifact, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
 {
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    Application::the().display_update_check_result(kind, version, release_notes, install_method, trigger);
+    Application::the().display_update_check_result(kind, version, release_notes, install_method, has_artifact, trigger);
+#endif
+}
+
+void HubConnection::app_finish_update_download([[maybe_unused]] String version, [[maybe_unused]] WebView::UpdateDownloadResult result, [[maybe_unused]] ByteString path)
+{
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    Application::the().finish_update_download(version, result, move(path));
 #endif
 }
 
@@ -504,19 +549,30 @@ void HubConnection::app_display_download_confirmation_dialog(String download_nam
     Application::the().display_download_confirmation_dialog(download_name, path);
 }
 
-void HubConnection::app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType type)
+void HubConnection::app_read_clipboard_text(WebView::Application::ClipboardType type, IPC::Reply<Utf16String> reply)
 {
-    async_answer_clipboard_text(request_id, Application::the().clipboard_text(type));
+    reply(Application::the().clipboard_text(type));
 }
 
-void HubConnection::app_read_clipboard_item(u64 request_id)
+void HubConnection::app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemClipboardItem> reply)
 {
-    async_answer_clipboard_item(request_id, Application::the().clipboard_item());
+    reply(Application::the().clipboard_item());
 }
 
-void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file)
+void HubConnection::app_ask_user_for_download_path(ByteString file, IPC::Reply<Optional<ByteString>> reply)
 {
-    Application::the().ask_user_for_download_path(request_id, file);
+    // The picker can be the last window. Give the Hub time to report a canceled save
+    // before closing the picker lets Qt quit.
+    if (++m_pending_download_paths == 1 && QApplication::quitOnLastWindowClosed())
+        m_download_path_quit_lock.emplace();
+    Application::the().ask_user_for_download_path(file, move(reply));
+}
+
+void HubConnection::app_did_handle_download_path()
+{
+    VERIFY(m_pending_download_paths > 0);
+    if (--m_pending_download_paths == 0)
+        m_download_path_quit_lock.clear();
 }
 
 void HubConnection::download_added(Hub::DownloadState download)
@@ -527,6 +583,11 @@ void HubConnection::download_added(Hub::DownloadState download)
 void HubConnection::download_updated(Hub::DownloadState download)
 {
     RemoteDownloads::the().did_update(download);
+}
+
+void HubConnection::detached_downloads_changed(bool active)
+{
+    RemoteDownloads::the().set_has_detached_downloads(active);
 }
 
 void HubConnection::download_removed(u64 id, WebView::IsPrivate is_private)
@@ -554,17 +615,92 @@ void HubConnection::pip_close(u64 view_id)
     Application::the().close_picture_in_picture_window(view_id);
 }
 
+void HubConnection::new_tab_page_override_changed(Optional<URL::URL> url)
+{
+    if (m_new_tab_page_override == url)
+        return;
+    m_new_tab_page_override = move(url);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->new_tab_page_url_changed();
+    }
+}
+
+void HubConnection::extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions)
+{
+    SuggestionProvider::suggestions_changed(view_id, load_serial, query_id, move(suggestions));
+}
+
+void HubConnection::extension_default_suggestion_changed(u64 load_serial, String description)
+{
+    for (auto& entry : m_extension_keywords) {
+        if (entry.load_serial == load_serial) {
+            entry.description = move(description);
+            SuggestionProvider::default_suggestion_changed(load_serial, entry.description);
+            return;
+        }
+    }
+}
+
+void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords)
+{
+    m_extension_keywords = move(keywords);
+    if (shortcuts == m_extension_shortcuts && private_shortcuts == m_private_extension_shortcuts)
+        return;
+    m_extension_shortcuts = move(shortcuts);
+    m_private_extension_shortcuts = move(private_shortcuts);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->update_extension_shortcuts();
+    }
+}
+
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
     set_extension_actions(move(actions), has_loaded_extensions);
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
+        if (auto* window = as_if<BrowserWindow>(widget)) {
             window->toolbar().update_extensions_button();
+            window->update_extension_side_panel_header();
+        }
     }
 }
 
-// The popup shows in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
-// moved on before it opened, so it closes.
+static ExtensionSidePanel* extension_side_panel(u64 view_id)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget)) {
+            if (auto* panel = window->extension_side_panel(view_id))
+                return panel;
+        }
+    }
+    return nullptr;
+}
+
+void HubConnection::extension_sidebar_open(u64 view_id, u64 window_key, String extension_id)
+{
+    if (auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(window_key))) {
+        window->open_extension_side_panel(view_id, move(extension_id));
+        async_extension_sidebar_opened(view_id);
+    } else {
+        async_destroy_view(view_id);
+    }
+}
+
+void HubConnection::extension_sidebar_visibility(u64 view_id, bool visible)
+{
+    if (auto* panel = extension_side_panel(view_id))
+        panel->browser_window().set_extension_side_panel_visible(*panel, visible);
+}
+
+void HubConnection::extension_sidebar_close(u64 view_id)
+{
+    if (auto* panel = extension_side_panel(view_id))
+        panel->browser_window().close_extension_side_panel(*panel);
+}
+
+// The popup opens in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
+// moved on before it opened, so it closes. It stays hidden until its page is ready to be seen.
 void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
 {
     auto* owner_view = RemoteView::find(owner_view_id);
@@ -581,7 +717,7 @@ void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String 
         if (action.extension_id == extension_id)
             extension_name = qstring_from_ak_string(action.display_name);
     }
-    window->toolbar().show_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
+    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
 }
 
 void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)
@@ -590,25 +726,26 @@ void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)
         popover->set_page_size(size);
 }
 
+void HubConnection::extension_popup_show(u64 view_id)
+{
+    if (auto* popover = ExtensionPopover::find(view_id))
+        popover->show_when_ready();
+}
+
 void HubConnection::extension_popup_close(u64 view_id)
 {
     if (auto* popover = ExtensionPopover::find(view_id))
-        popover->close();
+        popover->dismiss();
 }
 
-void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt)
+void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt, IPC::Reply<bool> reply)
 {
-    show_extension_install_prompt(prompt);
+    show_extension_install_prompt(prompt, move(reply));
 }
 
-void HubConnection::extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt)
+void HubConnection::extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt, IPC::Reply<bool> reply)
 {
-    show_extension_permission_prompt(prompt);
-}
-
-void HubConnection::extension_permission_prompt_close(u64 request_id)
-{
-    close_extension_permission_prompt(request_id);
+    show_extension_permission_prompt(prompt, move(reply));
 }
 
 void HubConnection::extension_notice(String title, String text)
@@ -661,6 +798,17 @@ Core::GeolocationProvider* HubConnection::ensure_geolocation_provider()
     m_geolocation_provider->on_authorization_change = [this] {
         async_geolocation_authorization_changed(m_geolocation_provider->authorization());
     };
+    m_geolocation_provider->on_system_prompt_change = [this](bool is_asking_user) {
+        m_geolocation_prompt = is_asking_user ? make<SystemPrompt>() : OwnPtr<SystemPrompt> {};
+    };
+    // A question would end full screen, and a try that fails without one looks the same as one that asks.
+    m_geolocation_provider->may_ask_user_unprompted = [] {
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (auto* window = as_if<BrowserWindow>(widget); window && window->fullscreen_mode().is_api_fullscreen())
+                return false;
+        }
+        return true;
+    };
     async_geolocation_authorization_changed(m_geolocation_provider->authorization());
     return m_geolocation_provider.ptr();
 }
@@ -677,33 +825,29 @@ void HubConnection::geolocation_start()
     (void)ensure_geolocation_provider();
 }
 
-void HubConnection::geolocation_request_position(u64 id)
+void HubConnection::geolocation_request_position(IPC::Reply<Hub::GeolocationResult> reply)
 {
     auto* provider = ensure_geolocation_provider();
-    if (!provider) {
-        async_geolocation_error(id, geolocation_provider_unavailable_error());
-        return;
-    }
-    auto request = provider->request_current_position(
-        [this, id](Core::GeolocationCoordinates coordinates) {
-            m_geolocation_requests.remove(id);
-            async_geolocation_position(id, coordinates);
-        },
-        [this, id](Core::GeolocationError error) {
-            m_geolocation_requests.remove(id);
-            async_geolocation_error(id, error);
-        });
-    if (request.is_error()) {
-        async_geolocation_error(id, request.release_error());
-        return;
-    }
-    m_geolocation_requests.set(id, request.value());
-}
+    if (!provider)
+        return reply(geolocation_provider_unavailable_error());
 
-void HubConnection::geolocation_cancel_position_request(u64 id)
-{
-    if (auto request = m_geolocation_requests.take(id); request.has_value())
-        m_geolocation_provider->cancel_current_position_request(*request);
+    auto id = m_next_geolocation_request_id++;
+    reply.on_cancelled([this, id] {
+        if (auto request = m_geolocation_requests.take(id); request.has_value())
+            m_geolocation_provider->cancel_current_position_request(request->provider_id);
+    });
+    m_geolocation_requests.set(id, { 0, move(reply) });
+    auto finish = [this, id](Hub::GeolocationResult result) {
+        if (auto request = m_geolocation_requests.take(id); request.has_value())
+            request->reply(result);
+    };
+    auto request = provider->request_current_position(
+        [finish](Core::GeolocationCoordinates coordinates) { finish(move(coordinates)); },
+        [finish](Core::GeolocationError error) { finish(move(error)); });
+    if (request.is_error())
+        return finish(request.release_error());
+    if (auto it = m_geolocation_requests.find(id); it != m_geolocation_requests.end())
+        it->value.provider_id = request.value();
 }
 
 void HubConnection::geolocation_start_watching(u64 id)
@@ -729,28 +873,20 @@ void HubConnection::geolocation_stop_watching(u64 id)
         m_geolocation_provider->stop_watching_position(*watch);
 }
 
-void HubConnection::translator_detect_language(u64 request_id, Web::TranslationLanguageSample sample)
+void HubConnection::translator_detect_language(Web::TranslationLanguageSample sample, IPC::Reply<Optional<String>> reply)
 {
     auto* translator = Application::the().translator();
-    if (!translator) {
-        async_translator_language_detected(request_id, {});
-        return;
-    }
-    translator->detect_language(sample, [this, request_id](Optional<String> language) {
-        async_translator_language_detected(request_id, language);
-    });
+    if (!translator)
+        return reply({});
+    translator->detect_language(sample, move(reply));
 }
 
-void HubConnection::translator_target_languages(u64 request_id, String source_language, Vector<String> candidates)
+void HubConnection::translator_target_languages(String source_language, Vector<String> candidates, IPC::Reply<Vector<WebView::Translator::TargetLanguage>> reply)
 {
     auto* translator = Application::the().translator();
-    if (!translator) {
-        async_translator_target_languages_ready(request_id, {});
-        return;
-    }
-    translator->target_languages(source_language, candidates, [this, request_id](Vector<WebView::Translator::TargetLanguage> target_languages) {
-        async_translator_target_languages_ready(request_id, target_languages);
-    });
+    if (!translator)
+        return reply({});
+    translator->target_languages(source_language, candidates, move(reply));
 }
 
 void HubConnection::translator_create_session(u64 session_id, String source_language, String target_language, bool prefer_higher_quality)
@@ -771,16 +907,12 @@ void HubConnection::translator_close_session(u64 session_id)
         Application::the().translator()->close_session(*session);
 }
 
-void HubConnection::translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit)
+void HubConnection::translator_translate(u64 session_id, Web::TranslationUnit unit, IPC::Reply<Optional<Vector<Web::TranslationRun>>> reply)
 {
     auto session = m_translator_sessions.get(session_id);
-    if (!session.has_value()) {
-        async_translator_translation_finished(request_id, {});
-        return;
-    }
-    Application::the().translator()->translate(*session, move(unit), [this, request_id](Optional<Vector<Web::TranslationRun>> runs) {
-        async_translator_translation_finished(request_id, runs);
-    });
+    if (!session.has_value())
+        return reply({});
+    Application::the().translator()->translate(*session, move(unit), move(reply));
 }
 
 void HubConnection::translator_open_language_download_settings()
@@ -789,28 +921,35 @@ void HubConnection::translator_open_language_download_settings()
         translator->open_language_download_settings();
 }
 
-void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
+void HubConnection::capture_request_authorization(WebView::CaptureDevice device, IPC::Reply<WebView::CaptureAuthorization> reply)
 {
     auto* authorizer = Application::the().capture_authorizer();
-    if (!authorizer) {
-        async_capture_authorization_changed(device, WebView::CaptureAuthorization::Authorized);
-        return;
-    }
-    authorizer->request_authorization(device, [this, device](WebView::CaptureAuthorization authorization) {
-        async_capture_authorization_changed(device, authorization);
+    if (!authorizer)
+        return reply(WebView::CaptureAuthorization::Authorized);
+    if (authorizer->authorization(device) != WebView::CaptureAuthorization::NotDetermined)
+        return authorizer->request_authorization(device, move(reply));
+    authorizer->request_authorization(device, [reply = move(reply), prompt = make<SystemPrompt>()](WebView::CaptureAuthorization authorization) mutable {
+        reply(authorization);
     });
 }
 
-void HubConnection::default_browser_make_default()
+void HubConnection::system_prompt_did_open()
+{
+    m_system_prompts_of_hub.append(make<SystemPrompt>());
+}
+
+void HubConnection::system_prompt_did_close()
+{
+    if (!m_system_prompts_of_hub.is_empty())
+        (void)m_system_prompts_of_hub.take_last();
+}
+
+void HubConnection::default_browser_make_default(IPC::Reply<WebView::MakeDefaultBrowserResult> reply)
 {
     auto* default_browser = Application::the().default_browser();
-    if (!default_browser) {
-        async_default_browser_make_default_finished(true, {});
-        return;
-    }
-    default_browser->make_default([this](WebView::MakeDefaultBrowserResult const& result) {
-        async_default_browser_make_default_finished(result.failed, result.system_message);
-    });
+    if (!default_browser)
+        return reply({ .failed = true, .system_message = {} });
+    default_browser->make_default(move(reply));
 }
 
 // NB: The gamepads are read here, as the Hub links no platform input library. The Hub decides which pages learn of them.
@@ -863,28 +1002,20 @@ void HubConnection::spell_checker_close_document(i64 document_tag)
         spell_checker->close_document_tag(*native_tag);
 }
 
-void HubConnection::spell_checker_check(u64 request_id, i64 document_tag, Utf16String text)
+void HubConnection::spell_checker_check(i64 document_tag, Utf16String text, IPC::Reply<Vector<Web::SpellingError>> reply)
 {
     auto* spell_checker = Application::the().spell_checker();
-    if (!spell_checker) {
-        async_spell_checker_checked(request_id, {});
-        return;
-    }
-    spell_checker->check(spell_document_tag(*spell_checker, document_tag), text, [this, request_id](Vector<Web::SpellingError> errors) {
-        async_spell_checker_checked(request_id, errors);
-    });
+    if (!spell_checker)
+        return reply({});
+    spell_checker->check(spell_document_tag(*spell_checker, document_tag), text, move(reply));
 }
 
-void HubConnection::spell_checker_guesses(u64 request_id, i64 document_tag, Utf16String word)
+void HubConnection::spell_checker_guesses(i64 document_tag, Utf16String word, IPC::Reply<Vector<Utf16String>> reply)
 {
     auto* spell_checker = Application::the().spell_checker();
-    if (!spell_checker) {
-        async_spell_checker_guessed(request_id, {});
-        return;
-    }
-    spell_checker->guesses(spell_document_tag(*spell_checker, document_tag), word, [this, request_id](Vector<Utf16String> guesses) {
-        async_spell_checker_guessed(request_id, guesses);
-    });
+    if (!spell_checker)
+        return reply({});
+    spell_checker->guesses(spell_document_tag(*spell_checker, document_tag), word, move(reply));
 }
 
 void HubConnection::spell_checker_ignore(i64 document_tag, Utf16String word)
@@ -899,28 +1030,20 @@ void HubConnection::spell_checker_learn(i64 document_tag, Utf16String word)
         spell_checker->learn(spell_document_tag(*spell_checker, document_tag), word);
 }
 
-void HubConnection::spell_checker_suggest(u64 request_id, i64 document_tag, Utf16String text, u32 caret_offset)
+void HubConnection::spell_checker_suggest(i64 document_tag, Utf16String text, u32 caret_offset, IPC::Reply<Optional<Web::WritingSuggestion>> reply)
 {
     auto* spell_checker = Application::the().spell_checker();
-    if (!spell_checker) {
-        async_spell_checker_suggested(request_id, {});
-        return;
-    }
-    spell_checker->suggest(spell_document_tag(*spell_checker, document_tag), text, caret_offset, [this, request_id](Optional<Web::WritingSuggestion> suggestion) {
-        async_spell_checker_suggested(request_id, suggestion);
-    });
+    if (!spell_checker)
+        return reply({});
+    spell_checker->suggest(spell_document_tag(*spell_checker, document_tag), text, caret_offset, move(reply));
 }
 
-void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64 document_tag, Utf16String text)
+void HubConnection::spell_checker_find_text_replacement(i64 document_tag, Utf16String text, IPC::Reply<Optional<Web::TextReplacement>> reply)
 {
     auto* spell_checker = Application::the().spell_checker();
-    if (!spell_checker) {
-        async_spell_checker_found_text_replacement(request_id, {});
-        return;
-    }
-    spell_checker->find_text_replacement(spell_document_tag(*spell_checker, document_tag), text, [this, request_id](Optional<Web::TextReplacement> replacement) {
-        async_spell_checker_found_text_replacement(request_id, replacement);
-    });
+    if (!spell_checker)
+        return reply({});
+    spell_checker->find_text_replacement(spell_document_tag(*spell_checker, document_tag), text, move(reply));
 }
 
 void HubConnection::app_focus_view_from_notification(u64 view_id)
@@ -933,14 +1056,14 @@ void HubConnection::app_open_url_in_new_tab_from_notification(URL::URL url, Opti
     Application::the().open_url_in_new_tab_from_notification(url, view_id, is_private);
 }
 
-void HubConnection::external_url_resolve_handler(u64 request_id, URL::URL url)
+void HubConnection::external_url_resolve_handler(URL::URL url, IPC::Reply<Optional<u64>, String, bool> reply)
 {
-    Application::the().resolve_external_url_handler_for_hub(request_id, url);
+    Application::the().resolve_external_url_handler_for_hub(url, move(reply));
 }
 
-void HubConnection::external_url_launch(u64 handler_id, u64 request_id, URL::URL url)
+void HubConnection::external_url_launch(u64 handler_id, URL::URL url, IPC::Reply<bool> reply)
 {
-    Application::the().launch_external_url(handler_id, request_id, url);
+    Application::the().launch_external_url(handler_id, url, move(reply));
 }
 
 void HubConnection::external_url_release_handler(u64 handler_id)
@@ -948,35 +1071,11 @@ void HubConnection::external_url_release_handler(u64 handler_id)
     Application::the().release_external_url_handler(handler_id);
 }
 
-void HubConnection::view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text)
-{
-    if (auto* view = RemoteView::find(view_id))
-        view->did_get_selected_text(request_id, move(text));
-}
-
-void HubConnection::view_close_preflight_finished(u64 view_id, u64 request_id, bool may_close)
-{
-    if (auto* view = RemoteView::find(view_id))
-        view->did_finish_close_preflight(request_id, may_close);
-}
-
-void HubConnection::view_page_dumps(u64 view_id, u64 request_id, Optional<String> dumps)
-{
-    if (auto* view = RemoteView::find(view_id))
-        view->did_get_page_dumps(request_id, move(dumps));
-}
-
 void HubConnection::fetch_platform_features_description(Function<void(ByteString)> callback)
 {
-    auto request_id = m_next_request_id++;
-    m_platform_features_description_requests.set(request_id, move(callback));
-    async_request_platform_features_description(request_id);
-}
-
-void HubConnection::platform_features_description(u64 request_id, ByteString description)
-{
-    if (auto callback = m_platform_features_description_requests.take(request_id); callback.has_value())
-        (*callback)(move(description));
+    async_request_platform_features_description([callback = move(callback)](auto reply) {
+        callback(reply.is_error() ? ByteString {} : reply.release_value());
+    });
 }
 
 void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
@@ -1006,45 +1105,20 @@ void HubConnection::web_ui_closed(u64 web_ui_id)
     Application::web_ui_pages().page_closed(web_ui_id);
 }
 
-void HubConnection::set_settings_from_hub(JsonValue const& settings)
-{
-    m_last_known_settings = settings.as_object();
-}
-
-void HubConnection::send_settings_changes(JsonValue const& settings)
-{
-    auto changes = WebView::Settings::changes_between(m_last_known_settings, settings.as_object());
-    if (changes.is_empty())
-        return;
-
-    m_last_known_settings = settings.as_object();
-    auto change_id = m_next_settings_change_id++;
-    async_update_settings(change_id, JsonValue { changes }.serialized().to_byte_string());
-    m_unconfirmed_settings_changes.append({ change_id, move(changes) });
-}
-
 void HubConnection::settings_changed(ByteString settings_json, u64 last_applied_change_id)
 {
-    auto settings = JsonValue::from_string(settings_json);
-    if (settings.is_error() || !settings.value().is_object())
-        return;
-
-    // NB: What the Hub sent can be older than a change made here, which must not go away until the Hub has it.
-    m_unconfirmed_settings_changes.remove_all_matching([&](auto const& change) { return change.id <= last_applied_change_id; });
-    auto& new_settings = settings.value().as_object();
-    for (auto const& change : m_unconfirmed_settings_changes)
-        WebView::Settings::apply_changes(new_settings, change.changes);
-    m_last_known_settings = new_settings;
-
-    auto current_settings = Application::settings().serialize_json();
-    if (WebView::Settings::changes_between(current_settings.as_object(), new_settings).is_empty())
-        return;
-    Application::settings().replace_with_json(settings.value(), WebView::Settings::PersistChange::No);
+    Application::settings().follow_hub(settings_json, last_applied_change_id);
 }
 
 void HubConnection::private_host_settings_forgotten()
 {
     Application::settings().forget_private_host_settings();
+}
+
+void HubConnection::view_refresh_extension_menu(u64 view_id, u64 request_id, WebView::ExtensionMenu menu)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->extension_menu_request_id == request_id && view->on_refresh_extension_menu)
+        view->on_refresh_extension_menu(menu);
 }
 
 void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request)
@@ -1109,12 +1183,6 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
     }
 }
 
-void HubConnection::view_load_start(u64 view_id)
-{
-    if (auto* view = RemoteView::find(view_id); view && view->on_load_start)
-        view->on_load_start();
-}
-
 void HubConnection::view_load_finish(u64 view_id, URL::URL url)
 {
     auto* view = RemoteView::find(view_id);
@@ -1137,10 +1205,16 @@ void HubConnection::view_activate_tab_and_window(u64 view_id)
         view->on_activate_tab_and_window();
 }
 
-void HubConnection::view_discard(u64 view_id)
+void HubConnection::view_set_tab_successor(u64 view_id, Optional<u64> successor_id)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->set_tab_successor(successor_id);
+}
+
+void HubConnection::view_discard(u64 view_id, u64 generation)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_discard)
-        view->on_discard();
+        view->on_discard(generation);
 }
 
 void HubConnection::view_close(u64 view_id)
@@ -1179,10 +1253,10 @@ void HubConnection::view_loading_state_change(u64 view_id, bool is_loading)
         view->on_loading_state_change(move(is_loading));
 }
 
-void HubConnection::view_top_level_navigation_commit(u64 view_id)
+void HubConnection::view_top_level_navigation_commit(u64 view_id, bool commits_load)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_top_level_navigation_commit)
-        view->on_top_level_navigation_commit();
+        view->on_top_level_navigation_commit(commits_load);
 }
 
 void HubConnection::view_browser_history_traversal_complete(u64 view_id)
@@ -1221,22 +1295,45 @@ void HubConnection::view_content_blocking_change(u64 view_id, WebView::ContentBl
         view->on_content_blocking_change(move(snapshot));
 }
 
-void HubConnection::view_request_alert(u64 view_id, Utf16String message)
+void HubConnection::view_request_alert(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<> reply)
 {
+    withdraw_when_cancelled(reply, view_id, &RemoteView::on_withdraw_dialog);
     if (auto* view = RemoteView::find(view_id); view && view->on_request_alert)
-        view->on_request_alert(move(message));
+        view->on_request_alert(move(origin), move(message), move(reply));
+    else
+        reply();
 }
 
-void HubConnection::view_request_confirm(u64 view_id, Utf16String message)
+void HubConnection::view_request_confirm(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<bool> reply)
 {
+    withdraw_when_cancelled(reply, view_id, &RemoteView::on_withdraw_dialog);
     if (auto* view = RemoteView::find(view_id); view && view->on_request_confirm)
-        view->on_request_confirm(move(message));
+        view->on_request_confirm(move(origin), move(message), move(reply));
+    else
+        reply(false);
 }
 
-void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value)
+void HubConnection::view_request_prompt(u64 view_id, URL::Origin origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply)
 {
+    withdraw_when_cancelled(reply, view_id, &RemoteView::on_withdraw_dialog);
     if (auto* view = RemoteView::find(view_id); view && view->on_request_prompt)
-        view->on_request_prompt(move(message), move(default_value));
+        view->on_request_prompt(move(origin), move(message), move(default_value), move(reply));
+    else
+        reply({});
+}
+
+void HubConnection::view_request_authentication(u64 view_id, URL::URL url, bool navigates_top_level_traversable, IPC::Reply<Optional<Utf16String>, Utf16String> reply)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_authentication)
+        view->on_request_authentication(url, navigates_top_level_traversable, move(reply));
+    else
+        reply({}, {});
+}
+
+void HubConnection::view_page_cover_change(u64 view_id, bool is_covered)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_page_cover_change)
+        view->on_page_cover_change(is_covered);
 }
 
 void HubConnection::view_request_set_prompt_text(u64 view_id, Utf16String message)
@@ -1249,6 +1346,12 @@ void HubConnection::view_before_browser_initiated_navigation(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_before_browser_initiated_navigation)
         view->on_before_browser_initiated_navigation();
+}
+
+void HubConnection::view_history_traversal_from_input(u64 view_id, u64 input_id)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->did_traverse_history_from_input(input_id);
 }
 
 void HubConnection::view_request_accept_dialog(u64 view_id)
@@ -1341,35 +1444,34 @@ void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String ho
         view->on_pointer_lock_change(locked, host);
 }
 
-void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
+void HubConnection::view_request_color_picker(u64 view_id, u64 picker_id, Color current_color)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_color_picker)
-        view->on_request_color_picker(move(current_color));
+        view->on_request_color_picker(picker_id, move(current_color));
+    else
+        async_view_color_picker_update(view_id, picker_id, Optional<Color> {}, Web::HTML::ColorPickerUpdateState::Closed);
 }
 
-void HubConnection::view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request)
+void HubConnection::view_withdraw_color_picker(u64 view_id)
 {
-    if (auto* view = RemoteView::find(view_id); view && view->on_cancel_permission_prompt)
-        view->on_cancel_permission_prompt(move(request));
+    if (auto* view = RemoteView::find(view_id); view && view->on_withdraw_color_picker)
+        view->on_withdraw_color_picker();
 }
 
-void HubConnection::view_request_paste_confirmation(u64 view_id, u64 answer_id)
+void HubConnection::view_request_paste_confirmation(u64 view_id, IPC::Reply<bool> reply)
 {
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->on_request_paste_confirmation) {
-        async_view_answer(view_id, answer_id, false);
-        return;
-    }
-    view->on_request_paste_confirmation([view_id, answer_id](bool answer) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_answer(view_id, answer_id, answer);
-    });
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_paste_confirmation)
+        view->on_request_paste_confirmation(move(reply));
+    else
+        reply(false);
 }
 
-void HubConnection::view_cancel_paste_confirmation(u64 view_id)
+void HubConnection::view_request_display_capture_choice(u64 view_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document, IPC::Reply<Optional<WebView::DisplayCaptureChoice>> reply)
 {
-    if (auto* view = RemoteView::find(view_id); view && view->on_cancel_paste_confirmation)
-        view->on_cancel_paste_confirmation();
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_display_capture_choice)
+        view->on_request_display_capture_choice(options, origin_of_asking_document, move(reply));
+    else
+        reply({});
 }
 
 void HubConnection::view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible)
@@ -1378,10 +1480,13 @@ void HubConnection::view_tab_indicator_change(u64 view_id, WebView::TabIndicator
         view->on_tab_indicator_change(move(indicator), move(visible));
 }
 
-void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)
+void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files, IPC::Reply<Vector<Web::HTML::SelectedFile>> reply)
 {
+    withdraw_when_cancelled(reply, view_id, &RemoteView::on_withdraw_file_picker);
     if (auto* view = RemoteView::find(view_id); view && view->on_request_file_picker)
-        view->on_request_file_picker(move(accepted_file_types), move(allow_multiple_files));
+        view->on_request_file_picker(move(accepted_file_types), move(allow_multiple_files), move(reply));
+    else
+        reply({});
 }
 
 void HubConnection::view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message)
@@ -1390,16 +1495,18 @@ void HubConnection::view_show_validation_message(u64 view_id, Gfx::IntPoint posi
         view->on_show_validation_message(position, message);
 }
 
-void HubConnection::view_close_select_dropdown(u64 view_id)
+void HubConnection::view_update_select_dropdown(u64 view_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
-    if (auto* view = RemoteView::find(view_id); view && view->on_close_select_dropdown)
-        view->on_close_select_dropdown();
+    if (auto* view = RemoteView::find(view_id); view && view->on_update_select_dropdown)
+        view->on_update_select_dropdown(select_rect, item_font_size, move(items));
 }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
+void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>> reply)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_select_dropdown)
-        view->on_request_select_dropdown(request_id, select_rect, item_font_size, move(items));
+        view->on_request_select_dropdown(select_rect, item_font_size, move(items), move(reply));
+    else
+        reply({});
 }
 
 void HubConnection::view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control)

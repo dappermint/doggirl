@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
+#include <AK/Math.h>
 #include <AK/NumericLimits.h>
 #include <AK/StdLibExtras.h>
 #include <AK/TemporaryChange.h>
@@ -21,6 +23,8 @@
 #include <QFrame>
 #include <QGraphicsDropShadowEffect>
 #include <QGraphicsOpacityEffect>
+#include <QGraphicsPathItem>
+#include <QGraphicsScene>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHideEvent>
@@ -31,6 +35,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPixmapCache>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollBar>
@@ -240,15 +245,21 @@ static bool popovers_fade()
 }
 #endif
 
+void Popover::move_card_to(QPoint global_position)
+{
+    auto margins = layout()->contentsMargins();
+    move(global_position - QPoint(margins.left(), margins.top()));
+#if defined(AK_OS_LINUX)
+    keep_card_in_place_on_wayland();
+#endif
+}
+
 // A popover fades in quickly as it opens, growing out of its anchor.
 // The arrow points at the tip from the edge of the card nearest it. The popover grows out of the tip.
 void Popover::point_arrow_at(QPoint global_tip, bool card_is_below_tip)
 {
     set_anchor_point(global_tip);
     m_card_is_below_arrow_tip = card_is_below_tip;
-#if defined(AK_OS_LINUX)
-    keep_card_in_place_on_wayland();
-#endif
     place_arrow();
 }
 
@@ -455,6 +466,19 @@ void Popover::setVisible(bool visible)
     QWidget::setVisible(visible);
 }
 
+void Popover::finish_fading_in()
+{
+#if defined(AK_OS_MACOS)
+    if (m_opening_snapshot) {
+        m_opening_snapshot->close();
+        setWindowOpacity(1);
+    }
+#else
+    if (!m_is_fading_out)
+        stop_fading();
+#endif
+}
+
 void Popover::close_immediately()
 {
 #if defined(AK_OS_MACOS)
@@ -554,7 +578,12 @@ void Popover::fade_in(Optional<QPointF> origin)
         m_fading_progress = value.toReal();
         update();
     });
-    QObject::connect(m_fading_animation, &QVariantAnimation::finished, this, [this] { stop_fading(); });
+    QObject::connect(m_fading_animation, &QVariantAnimation::finished, this, [this] {
+        stop_fading();
+        // A widget that took the focus while the card was hidden gets the keys, but does not show that it has the focus.
+        if (auto* widget = focusWidget(); widget && QApplication::activePopupWidget() == this)
+            widget->setFocus(Qt::PopupFocusReason);
+    });
     m_fading_animation->start(QAbstractAnimation::DeleteWhenStopped);
 }
 
@@ -563,8 +592,8 @@ void Popover::fade_out(AfterFadingOut after_fading_out)
     if (m_is_fading_out)
         return;
     stop_fading();
-    show_fading_picture();
     m_is_fading_out = true;
+    show_fading_picture();
     m_fading_progress = 1;
     m_fading_animation = new QVariantAnimation(this);
     m_fading_animation->setDuration(Motion::EXIT);
@@ -656,6 +685,12 @@ void Popover::hideEvent(QHideEvent* event)
     setWindowOpacity(1);
     if (auto picture = exchange(m_closing_picture, {}); picture.has_value() && !event->spontaneous())
         new ClosingPopoverSnapshot(picture.release_value(), geometry());
+
+    // Qt still has the popover's window as the focused one while it hides.
+    QTimer::singleShot(0, parentWidget(), [parent = QPointer { parentWidget() }] {
+        if (parent)
+            give_qt_focus_to_key_appkit_window(*parent);
+    });
 #else
     stop_fading();
 #endif
@@ -685,10 +720,10 @@ MessagePopover::MessagePopover(QWidget* parent, int width, QString const& title,
     } else {
         auto* header = new QHBoxLayout;
         header->setSpacing(12);
-        auto* icon_label = new QLabel(&card());
-        icon_label->setFixedSize(32, 32);
-        icon_label->setPixmap(icon.pixmap(QSize(32, 32), devicePixelRatioF()));
-        header->addWidget(icon_label, 0, Qt::AlignTop);
+        m_icon_label = new QLabel(&card());
+        m_icon_label->setFixedSize(32, 32);
+        set_icon(icon);
+        header->addWidget(m_icon_label, 0, Qt::AlignTop);
         header->addWidget(title_label, 1);
         layout->addLayout(header);
     }
@@ -744,6 +779,12 @@ MessagePopover::MessagePopover(QWidget* parent, int width, QString const& title,
             dismiss_button->setFocusPolicy(Qt::NoFocus);
     }
     add_button(AK::move(accept), "LadybirdMessagePopoverAcceptButton")->setDefault(true);
+}
+
+void MessagePopover::set_icon(QIcon const& icon)
+{
+    if (m_icon_label)
+        m_icon_label->setPixmap(icon.pixmap(m_icon_label->size(), devicePixelRatioF()));
 }
 
 void MessagePopover::update_chrome_style(QPalette const& palette)
@@ -896,8 +937,7 @@ static int popover_card_x(Popover const& popover, PopoverAlignment alignment, QR
 void move_popover_below(Popover& popover, QWidget& anchor, PopoverAlignment alignment, Optional<QRect> anchor_rect)
 {
     auto rect = anchor_rect.value_or(anchor.rect());
-    auto margins = popover.layout()->contentsMargins();
-    auto card_size = popover.size().shrunkBy(margins);
+    auto card_size = popover.size().shrunkBy(popover.layout()->contentsMargins());
     auto anchor_on_screen = anchor_rect_on_screen(anchor, rect);
     auto gap = popover_anchor_gap(popover);
     QPoint card_position { popover_card_x(popover, alignment, anchor_on_screen, card_size.width()), anchor_on_screen.bottom() + gap };
@@ -914,7 +954,7 @@ void move_popover_below(Popover& popover, QWidget& anchor, PopoverAlignment alig
             card_position.setY(available_geometry.top());
     }
 
-    popover.move(card_position - QPoint(margins.left(), margins.top()));
+    popover.move_card_to(card_position);
 
     if (popover.shows_arrow()) {
         auto card_is_below = card_position.y() > anchor_on_screen.center().y();
@@ -930,8 +970,7 @@ void move_popover_below(Popover& popover, QWidget& anchor, PopoverAlignment alig
 void move_popover_above(Popover& popover, QWidget& anchor, PopoverAlignment alignment, Optional<QRect> anchor_rect)
 {
     auto rect = anchor_rect.value_or(anchor.rect());
-    auto margins = popover.layout()->contentsMargins();
-    auto card_size = popover.size().shrunkBy(margins);
+    auto card_size = popover.size().shrunkBy(popover.layout()->contentsMargins());
     auto anchor_on_screen = anchor_rect_on_screen(anchor, rect);
     auto gap = popover_anchor_gap(popover);
     QPoint card_position { popover_card_x(popover, alignment, anchor_on_screen, card_size.width()), anchor_on_screen.top() - gap - card_size.height() };
@@ -946,7 +985,7 @@ void move_popover_above(Popover& popover, QWidget& anchor, PopoverAlignment alig
             card_position.setY(available_geometry.top());
     }
 
-    popover.move(card_position - QPoint(margins.left(), margins.top()));
+    popover.move_card_to(card_position);
 
     if (popover.shows_arrow()) {
         popover.point_arrow_at(popover_arrow_tip(anchor_on_screen, false), false);
@@ -971,62 +1010,91 @@ void cast_popover_shadow(QWidget& card, qreal blur_radius, qreal offset)
 static constexpr int SHEET_SHADOW_MARGIN = 100;
 
 #if !defined(AK_OS_MACOS)
-// The shape that casts the shadow. It lies under the surface, so only the shadow around it shows.
-class FloatingShadowCaster final : public QWidget {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    FloatingShadowCaster(QWidget& parent, qreal corner_radius, FloatingShadowTone tone, FloatingShadowKind kind)
-        : QWidget(&parent)
-        , m_corner_radius(corner_radius)
-        , m_tone(tone)
-        , m_kind(kind)
-    {
-        m_shadow = new QGraphicsDropShadowEffect(this);
-        if (kind == FloatingShadowKind::Sheet) {
-            m_shadow->setBlurRadius(ChromeStyle::drop_shadow_blur_radius(40));
-            m_shadow->setOffset(0, 18);
-        } else {
-            m_shadow->setBlurRadius(ChromeStyle::drop_shadow_blur_radius(36));
-            m_shadow->setOffset(0, 14);
-        }
-        update_shadow_color();
-        setGraphicsEffect(m_shadow);
-    }
-
-private:
-    // The shadow is darker over dark chrome.
-    void update_shadow_color()
-    {
-        auto is_dark = m_tone == FloatingShadowTone::Dark || Theme::is_dark();
-        if (m_kind == FloatingShadowKind::Sheet)
-            m_shadow->setColor(QColor(0, 0, 0, is_dark ? 140 : 56));
-        else
-            m_shadow->setColor(QColor(0, 0, 0, is_dark ? 115 : 41));
-    }
-
-    virtual void changeEvent(QEvent* event) override
-    {
-        // The theme can change without changing the palette, so that only a ThemeChange arrives.
-        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange)
-            update_shadow_color();
-        QWidget::changeEvent(event);
-    }
-
-    virtual void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(m_tone == FloatingShadowTone::Dark ? QColor(28, 28, 30) : Theme::panel().surface);
-        painter.drawRoundedRect(QRectF(rect()), m_corner_radius, m_corner_radius);
-    }
-
-    qreal m_corner_radius { 0 };
-    FloatingShadowTone m_tone { FloatingShadowTone::FollowTheme };
-    FloatingShadowKind m_kind { FloatingShadowKind::Popover };
-    QGraphicsDropShadowEffect* m_shadow { nullptr };
+struct FloatingShadowStyle {
+    qreal corner_radius { 0 };
+    qreal blur_radius { 0 };
+    qreal offset { 0 };
+    QColor surface_color;
+    QColor shadow_color;
 };
+
+// The shape that casts the shadow, and the shadow around it. The shape lies under the surface, so only the shadow shows.
+static QPixmap floating_shadow_pixmap(QSize surface_size, QMargins margins, FloatingShadowStyle const& style, qreal device_pixel_ratio)
+{
+    auto key = QStringLiteral("LadybirdFloatingShadow-%1x%2-%3-%4-%5-%6-%7-%8")
+                   .arg(surface_size.width())
+                   .arg(surface_size.height())
+                   .arg(style.corner_radius)
+                   .arg(style.blur_radius)
+                   .arg(style.offset)
+                   .arg(style.surface_color.rgba(), 0, 16)
+                   .arg(style.shadow_color.rgba(), 0, 16)
+                   .arg(device_pixel_ratio);
+    QPixmap pixmap;
+    if (QPixmapCache::find(key, &pixmap))
+        return pixmap;
+
+    QGraphicsScene scene;
+    QPainterPath shape;
+    shape.addRoundedRect(QRectF(QPointF(), surface_size), style.corner_radius, style.corner_radius);
+    auto* item = scene.addPath(shape, Qt::NoPen, style.surface_color);
+    auto* effect = new QGraphicsDropShadowEffect;
+    effect->setBlurRadius(style.blur_radius);
+    effect->setOffset(0, style.offset);
+    effect->setColor(style.shadow_color);
+    item->setGraphicsEffect(effect);
+
+    auto size = surface_size.grownBy(margins);
+    pixmap = QPixmap(size * device_pixel_ratio);
+    pixmap.setDevicePixelRatio(device_pixel_ratio);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    scene.render(&painter, QRectF(QPointF(), size), QRectF(QPointF(-margins.left(), -margins.top()), size));
+    painter.end();
+
+    QPixmapCache::insert(key, pixmap);
+    return pixmap;
+}
+
+static void paint_floating_shadow(QPainter& painter, QSize surface_size, QMargins margins, FloatingShadowStyle const& style, qreal device_pixel_ratio)
+{
+    static constexpr int whole_pixels_at_quarter_scales = 4;
+    auto shadow_reach = static_cast<int>(AK::ceil(style.blur_radius / device_pixel_ratio + style.corner_radius + style.offset));
+    auto half_length = round_up_to_power_of_two(shadow_reach + 1, whole_pixels_at_quarter_scales);
+    auto corner_extent = half_length - 1;
+    auto stretchable_length = 2 * half_length;
+    auto tile_surface_size = surface_size.boundedTo(QSize(stretchable_length, stretchable_length));
+    auto pixmap = floating_shadow_pixmap(tile_surface_size, margins, style, device_pixel_ratio);
+
+    struct Slice {
+        int target_start { 0 };
+        int target_length { 0 };
+        int source_start { 0 };
+        int source_length { 0 };
+    };
+    auto slice = [](int target_length, int source_length, int leading) -> Array<Slice, 3> {
+        leading = min(leading, source_length - 1);
+        auto trailing = source_length - leading - 1;
+        return {
+            Slice { 0, leading, 0, leading },
+            Slice { leading, target_length - leading - trailing, leading, 1 },
+            Slice { target_length - trailing, trailing, leading + 1, trailing },
+        };
+    };
+    auto target_size = surface_size.grownBy(margins);
+    auto source_size = tile_surface_size.grownBy(margins);
+    auto columns = slice(target_size.width(), source_size.width(), margins.left() + corner_extent);
+    auto rows = slice(target_size.height(), source_size.height(), margins.top() + corner_extent);
+    for (auto const& row : rows) {
+        for (auto const& column : columns) {
+            QRectF target(column.target_start, row.target_start, column.target_length, row.target_length);
+            QRectF source(column.source_start * device_pixel_ratio, row.source_start * device_pixel_ratio, column.source_length * device_pixel_ratio, row.source_length * device_pixel_ratio);
+            if (!target.isEmpty())
+                painter.drawPixmap(target, pixmap, source);
+        }
+    }
+}
 #endif
 
 class FloatingShadow final : public QWidget {
@@ -1048,17 +1116,12 @@ public:
                   : POPOVER_SHADOW_MARGINS)
         , m_corner_radius(corner_radius)
         , m_kind(kind)
-#if defined(AK_OS_MACOS)
         , m_tone(tone)
-#endif
     {
 #if !defined(AK_OS_MACOS)
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_ShowWithoutActivating);
         setAttribute(Qt::WA_TransparentForMouseEvents);
-        auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(m_margins);
-        layout->addWidget(new FloatingShadowCaster(*this, corner_radius, tone, kind));
 #endif
 
         watch_surface_and_its_ancestors();
@@ -1076,11 +1139,41 @@ private:
     static constexpr qreal FOCUS_RING_WIDTH = 2;
 
 #if !defined(AK_OS_MACOS)
+    // The shadow is darker over dark chrome.
+    FloatingShadowStyle shadow_style() const
+    {
+        auto is_dark = m_tone == FloatingShadowTone::Dark || Theme::is_dark();
+        auto is_sheet = m_kind == FloatingShadowKind::Sheet;
+        return {
+            .corner_radius = m_corner_radius,
+            .blur_radius = ChromeStyle::drop_shadow_blur_radius(is_sheet ? 40 : 36),
+            .offset = is_sheet ? 18.0 : 14.0,
+            .surface_color = m_tone == FloatingShadowTone::Dark ? QColor(28, 28, 30) : Theme::panel().surface,
+            .shadow_color = is_sheet ? QColor(0, 0, 0, is_dark ? 140 : 56) : QColor(0, 0, 0, is_dark ? 115 : 41),
+        };
+    }
+
+    virtual void changeEvent(QEvent* event) override
+    {
+        // The theme can change without changing the palette, so that only a ThemeChange arrives.
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::ThemeChange)
+            update();
+        QWidget::changeEvent(event);
+    }
+
     virtual void paintEvent(QPaintEvent*) override
     {
-        if (m_kind != FloatingShadowKind::FocusedField)
-            return;
         QPainter painter(this);
+        if (m_kind == FloatingShadowKind::FocusedField)
+            paint_focus_ring(painter);
+        auto surface_size = rect().marginsRemoved(m_margins).size();
+        if (!surface_size.isEmpty())
+            paint_floating_shadow(painter, surface_size, m_margins, shadow_style(), devicePixelRatioF());
+    }
+
+    void paint_focus_ring(QPainter& painter) const
+    {
+        painter.save();
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setBrush(Qt::NoBrush);
         auto surface_rect = QRectF(rect().marginsRemoved(m_margins));
@@ -1089,6 +1182,7 @@ private:
         painter.drawRoundedRect(surface_rect.adjusted(-ring_outset, -ring_outset, ring_outset, ring_outset), m_corner_radius + ring_outset, m_corner_radius + ring_outset);
         painter.setPen(QPen(Theme::focus_edge(), 1));
         painter.drawRoundedRect(surface_rect.adjusted(-0.5, -0.5, 0.5, 0.5), m_corner_radius + 0.5, m_corner_radius + 0.5);
+        painter.restore();
     }
 #endif
 
@@ -1167,8 +1261,8 @@ private:
     bool m_is_following { false };
     qreal m_corner_radius { 0 };
     FloatingShadowKind m_kind { FloatingShadowKind::Popover };
-#if defined(AK_OS_MACOS)
     FloatingShadowTone m_tone { FloatingShadowTone::FollowTheme };
+#if defined(AK_OS_MACOS)
     AppKitViewShadow m_view_shadow;
 #endif
 };

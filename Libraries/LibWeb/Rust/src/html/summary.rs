@@ -9,16 +9,13 @@
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::event::EventRef;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::BorrowedString;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The open attribute of details elements, a short string, which is its own interned string.
-const OPEN: usize = ak::utf16_short_string_raw("open").expect("open is a short string");
+/// The raw word of the interned string of the open attribute of details elements.
+const OPEN: BorrowedString<'static> = BorrowedString::constant("open");
 
 fn is_details_element(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLDetailsElement)
@@ -62,20 +59,6 @@ pub(crate) fn is_summary_for_its_parent_details(summary: NodeRef) -> bool {
     associated_details_element(summary).is_some()
 }
 
-/// Whether `summary`, a summary element, is the summary for its parent details, which C++ asks as it works out whether
-/// the element is focusable and whether a key activates it.
-/// https://html.spec.whatwg.org/multipage/interactive-elements.html#summary-for-its-parent-details
-///
-/// # Safety
-///
-/// The element must be a live summary element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_summary_is_summary_for_its_parent_details(summary: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, summary) = unsafe { main_thread_and_node(summary) };
-    is_summary_for_its_parent_details(summary)
-}
-
 /// The activation behavior of a summary element.
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#the-summary-element:activation-behaviour
 pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, summary: NodeRef, _event: EventRef, _: bool) {
@@ -91,9 +74,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, summary: Nod
 
     // 3. If the open attribute is present on parent, then remove it. Otherwise, set parent's open attribute to the empty
     //    string.
-    // SAFETY: The interned local name lives for as long as the program does.
-    let open = unsafe { BorrowedString::from_raw(OPEN) };
-    if !remove_an_attribute_by_name(main_thread, parent, open) {
-        set_an_attribute_value(main_thread, parent, OPEN, ak::Utf16String::default(), 0, 0);
+    if !remove_an_attribute_by_name(main_thread, parent, OPEN) {
+        set_an_attribute_value(main_thread, parent, OPEN, ak::Utf16String::default(), None, None);
     }
 }

@@ -15,6 +15,8 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     pub(crate) fn save(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The save() method steps are to push a copy of the current drawing state onto the drawing state stack.
         self.push_drawing_state(cx.vm());
+
+        self.record_if_ready(CanvasRecorder::save);
         Ok(())
     }
 
@@ -22,17 +24,13 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     pub(crate) fn restore(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The restore() method steps are to pop the top entry in the drawing state stack, and reset the drawing state
         // it describes. If there is no saved state, then the method must do nothing.
-        let (popped, had_compositor_save) = self.pop_drawing_state(cx.vm());
-        if !popped {
+        if !self.pop_drawing_state(cx.vm()) {
             return Ok(());
         }
         // NB: The current default path is not part of the drawing state.
         self.keep_path_in_place();
 
-        if had_compositor_save {
-            self.record_if_ready(CanvasRecorder::restore);
-            self.clear_flushed_transform();
-        }
+        self.record_if_ready(CanvasRecorder::restore);
         Ok(())
     }
 

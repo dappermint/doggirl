@@ -86,12 +86,16 @@ typed_numbers! {
     OffsetOption,
     /// An info that libcurl writes as a long.
     LongInfo,
+    StringInfo,
     /// An info that libcurl writes as a `curl_off_t`.
     OffsetInfo,
 }
 
 pub const CURLVERSION_NOW: c_int = 11;
+pub const CURL_VERSION_LIBZ: c_int = 1 << 3;
 pub const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
+pub const CURL_VERSION_BROTLI: c_int = 1 << 23;
+pub const CURL_VERSION_ZSTD: c_int = 1 << 26;
 
 pub const CURL_GLOBAL_DEFAULT: c_long = 3;
 
@@ -144,6 +148,9 @@ pub const CURLOPT_SSL_CTX_DATA: c_int = 10109;
 pub const CURLOPT_CLOSESOCKETDATA: c_int = 10209;
 pub const CURLOPT_CONNECT_ONLY: LongOption = LongOption(141);
 pub const CURLOPT_RESOLVE: ListOption = ListOption(10203);
+pub const CURLOPT_PROXY_CAINFO: StringOption = StringOption(10246);
+pub const CURLOPT_PROXY_SSLVERSION: LongOption = LongOption(250);
+pub const CURL_SSLVERSION_MAX_TLSV1_3: c_long = 7 << 16;
 pub const CURLOPT_PROXY_SSL_CIPHER_LIST: StringOption = StringOption(10259);
 pub const CURLOPT_SUPPRESS_CONNECT_HEADERS: LongOption = LongOption(265);
 pub const CURLOPT_TLS13_CIPHERS: StringOption = StringOption(10276);
@@ -169,6 +176,7 @@ pub const CURLSSLOPT_NATIVE_CA: c_long = 1 << 4;
 
 pub const CURLINFO_ACTIVESOCKET: c_int = 0x50_002c;
 pub const CURLINFO_RESPONSE_CODE: LongInfo = LongInfo(0x20_0002);
+pub const CURLINFO_PRIMARY_IP: StringInfo = StringInfo(0x10_0020);
 pub const CURLINFO_HTTP_VERSION: LongInfo = LongInfo(0x20_002e);
 pub const CURLINFO_SIZE_UPLOAD_T: OffsetInfo = OffsetInfo(0x60_0007);
 pub const CURLINFO_SIZE_DOWNLOAD_T: OffsetInfo = OffsetInfo(0x60_0008);
@@ -181,6 +189,12 @@ pub const CURLINFO_STARTTRANSFER_TIME_T: OffsetInfo = OffsetInfo(0x60_0036);
 pub const CURLINFO_APPCONNECT_TIME_T: OffsetInfo = OffsetInfo(0x60_0038);
 pub const CURLINFO_QUEUE_TIME_T: OffsetInfo = OffsetInfo(0x60_0041);
 pub const CURLINFO_POSTTRANSFER_TIME_T: OffsetInfo = OffsetInfo(0x60_0043);
+
+/// Makes a transfer connect and then leave its connection to the transfers after it.
+///
+/// NB: This comes from reuse-preconnected-connections.patch, so a curl without that patch refuses it. The number is far
+///     from curl's own values, so that a later curl does not take it for something else.
+pub const CURL_CONNECT_ONLY_REUSABLE: c_long = 0x4c42;
 
 pub const CURL_HTTP_VERSION_1_0: c_long = 1;
 pub const CURL_HTTP_VERSION_1_1: c_long = 2;

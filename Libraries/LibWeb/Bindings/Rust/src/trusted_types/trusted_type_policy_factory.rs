@@ -7,18 +7,13 @@
 
 //! TrustedTypePolicyFactory, https://w3c.github.io/trusted-types/dist/spec/#trustedtypepolicyfactory
 
-use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
+use core::cell::RefCell;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Realm, Trace, Utf16View, Vm, utf16_formatted};
+use libjs_rust::api::{Gc, Object, Realm, RecordedCell, Trace, Utf16View, Vm, utf16_formatted};
 
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::global_object::relevant_global_object;
-use crate::bindings::interface::{
-    Interface, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, implementation_if_wrapper,
-};
+use crate::bindings::interface::{Interface, Ref, Wrappable, allocate, implementation_if_wrapper};
 use crate::bindings::world::{self, BrandedCallContext};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::global_event_handlers::is_event_handler_content_attribute;
@@ -45,13 +40,13 @@ pub(crate) struct TrustedTypePolicyFactory {
     created_policy_names: RefCell<Vec<Utf16String>>,
 
     // https://w3c.github.io/trusted-types/dist/spec/#trustedtypepolicyfactory-default-policy
-    default_policy: Cell<Option<Ref<TrustedTypePolicy>>>,
+    default_policy: RecordedCell<Option<Ref<TrustedTypePolicy>>>,
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-emptyhtml
-    empty_html: Cell<Option<Ref<TrustedHTML>>>,
+    empty_html: RecordedCell<Option<Ref<TrustedHTML>>>,
 
     // https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicyfactory-emptyscript
-    empty_script: Cell<Option<Ref<TrustedScript>>>,
+    empty_script: RecordedCell<Option<Ref<TrustedScript>>>,
 }
 
 impl Wrappable for TrustedTypePolicyFactory {
@@ -65,9 +60,9 @@ impl TrustedTypePolicyFactory {
         allocate(vm, |_| Self {
             realm,
             created_policy_names: RefCell::new(Vec::new()),
-            default_policy: Cell::new(None),
-            empty_html: Cell::new(None),
-            empty_script: Cell::new(None),
+            default_policy: RecordedCell::new(None),
+            empty_html: RecordedCell::new(None),
+            empty_script: RecordedCell::new(None),
         })
     }
 
@@ -381,25 +376,4 @@ pub(crate) fn get_trusted_type_data_for_attribute(
         trusted_type: *trusted_type,
         sink: Utf16String::from_utf8(sink),
     })
-}
-
-/// A new TrustedTypePolicyFactory for the global object of the settings object.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_trusted_types_create_trusted_type_policy_factory(
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) -> *mut c_void {
-    let vm = settings_object.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
-    cell_into_abi(TrustedTypePolicyFactory::create(vm, realm))
-}
-
-/// The factory's default policy, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_trusted_types_trusted_type_policy_factory_default_policy(
-    factory: &InterfaceCell,
-) -> *mut c_void {
-    factory
-        .object::<TrustedTypePolicyFactory>()
-        .default_policy_value()
-        .map_or(core::ptr::null_mut(), cell_into_abi)
 }

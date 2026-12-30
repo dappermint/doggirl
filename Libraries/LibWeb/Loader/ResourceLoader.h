@@ -11,6 +11,7 @@
 #include <AK/ByteString.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/ImmutableBytes.h>
@@ -62,6 +63,10 @@ public:
 
     // A request keeps roots into the heap of the agent that made it.
     void stop_all_requests();
+    // See RequestClient::finish_websockets(). All calls on a thread together wait no longer than the time limit.
+    void finish_websockets();
+    // The browser kills a process that takes 5 seconds to exit.
+    static constexpr auto WEBSOCKET_FINISHING_TIME_LIMIT = AK::Duration::from_seconds(3);
 
     // The callbacks hold the cells they use in roots.
     // The page, if any, decides whether content blocking applies and reads local files.
@@ -75,7 +80,7 @@ public:
     RefPtr<Requests::RequestClient> take_client_for_testing(Optional<Utf16String> const& top_level_site);
 
     void prefetch_dns(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
-    void preconnect(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
+    void preconnect(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url, HTTP::Cookie::IncludeCredentials);
 
     // Whether a speculative connection, lookup or prefetch may be made now, which it then counts as made.
     static bool may_make_speculative_request();
@@ -85,6 +90,9 @@ public:
 
     // Calls back with true when no RequestServer serves the key's requests.
     void look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const&, String const& host, Function<void(bool is_known)> on_answer);
+    void look_up_authentication_entry(Optional<HTTP::NetworkIsolationKey> const&, URL::URL const&, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer);
+    Function<void()> prompt_for_credentials(Optional<HTTP::NetworkIsolationKey> const&, URL::URL const&, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete);
+    void store_url_credentials(Optional<HTTP::NetworkIsolationKey> const&, URL::URL const&, ByteString const& realm);
 
     // The engine the navigator claims to be. A process-wide setting, readable before the loader exists: the bindings
     // consult it while they build a realm's global object.
@@ -113,6 +121,7 @@ private:
 
     GC::Heap& m_heap;
     RefPtr<Requests::RequestClient> m_request_client;
+    Optional<MonotonicTime> m_websocket_finishing_deadline;
     HashMap<Utf16String, RefPtr<Requests::RequestClient>> m_site_request_clients;
     HashTable<NonnullRefPtr<Requests::Request>> m_active_requests;
 

@@ -7,28 +7,43 @@
 //! The members of SVGSVGElement that are implemented in Rust,
 //! https://svgwg.org/svg2-draft/struct.html#InterfaceSVGSVGElement
 
-use core::ffi::c_void;
-
+use libweb_rust::dom::bindings::Collection;
 use libweb_rust::svg_animation;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, wrapped_cpp_object};
-use crate::bindings::interface::{Ref, allocate};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, allocate, upcast, wrap};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::node_list::NodeList;
 use crate::geometry::dictionaries::DOMMatrix2DInit;
 use crate::geometry::dom_matrix::DOMMatrix;
 use crate::geometry::dom_matrix_read_only::DOMMatrixReadOnly;
 use crate::geometry::dom_point::DOMPoint;
+use crate::geometry::dom_point_read_only::DOMPointReadOnly;
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_read_only::AnyDOMRectReadOnly;
 use crate::geometry::matrix::Matrix4;
+use crate::svg::reflection::reflected_object;
+use crate::svg::reflection::reflecting_attributes;
 use crate::svg::svg_angle::{self, SVGAngle};
 use crate::svg::svg_animated_length::SVGAnimatedLength;
 use crate::svg::svg_length::{Directionality, LengthValue, SVGLength};
 use crate::svg::svg_number::SVGNumber;
 use crate::svg::svg_transform::{self, SVGTransform};
 use crate::svg::svg_transform_list;
+
+// https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentTranslate
+pub(crate) fn current_translate(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMPointReadOnly>> {
+    // On getting currentTranslate, the SVGSVGElement object's current translate point object is returned.
+    // NB: The element keeps the point with the objects of its reflecting IDL attributes, under the name of this one.
+    // NB: The point is a DOMPoint, whose coordinates can be set to pan the content of an outermost svg element.
+    let point: Ref<DOMPoint> = reflected_object(this, "currentTranslate", 0, None, |vm, element, _| {
+        allocate(vm, |_| DOMPoint::new_current_translate(element))
+    });
+    // NB: Wrapping the point as a DOMPoint first gives it the wrapper the DOMPointReadOnly it is returned as finds.
+    wrap(cx, point);
+    Ok(upcast(point))
+}
 
 // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGNumber
 pub(crate) fn create_svg_number(_: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SVGNumber>> {
@@ -87,21 +102,11 @@ pub(crate) fn create_svg_transform_from_matrix(
 pub(crate) use crate::dom::node::get_element_by_id;
 pub(crate) use crate::svg::svg_fit_to_view_box::{preserve_aspect_ratio, view_box};
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum SVGSVGElementNodeList {
-    Intersection = 0,
-    Enclosure = 1,
-}
-
-unsafe extern "C" {
-    fn web_svg_svg_element_node_list(element: *mut c_void, which: SVGSVGElementNodeList) -> *mut c_void;
-}
-
-fn node_list(this: &DomNode, cx: &BrandedCallContext<'_>, which: SVGSVGElementNodeList) -> CppInterface {
-    // SAFETY: The node is a live svg element, and LibWeb returns a live NodeList.
-    unsafe { wrapped_cpp_object(cx, web_svg_svg_element_node_list(this.as_ptr(), which)) }
-        .expect("the svg element returns a NodeList")
+fn empty_node_list(cx: &BrandedCallContext<'_>) -> Ref<NodeList> {
+    // SAFETY: There are no nodes, and a call context is only made on the main thread.
+    allocate(cx.vm(), |_| {
+        NodeList::new(unsafe { Collection::new_static(core::iter::empty()) })
+    })
 }
 
 // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentScale
@@ -118,22 +123,24 @@ pub(crate) fn set_current_scale(_: &DomNode, _: &BrandedCallContext<'_>, _: f32)
 
 // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__getIntersectionList
 pub(crate) fn get_intersection_list(
-    this: &DomNode,
+    _: &DomNode,
     cx: &BrandedCallContext<'_>,
     _: AnyDOMRectReadOnly,
     _: Option<DomNode>,
-) -> WebIdlResult<CppInterface> {
-    Ok(node_list(this, cx, SVGSVGElementNodeList::Intersection))
+) -> WebIdlResult<Ref<NodeList>> {
+    // FIXME: Implement the intersection list.
+    Ok(empty_node_list(cx))
 }
 
 // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__getEnclosureList
 pub(crate) fn get_enclosure_list(
-    this: &DomNode,
+    _: &DomNode,
     cx: &BrandedCallContext<'_>,
     _: AnyDOMRectReadOnly,
     _: Option<DomNode>,
-) -> WebIdlResult<CppInterface> {
-    Ok(node_list(this, cx, SVGSVGElementNodeList::Enclosure))
+) -> WebIdlResult<Ref<NodeList>> {
+    // FIXME: Implement the enclosure list.
+    Ok(empty_node_list(cx))
 }
 
 // https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__checkIntersection
@@ -218,42 +225,13 @@ pub(crate) fn set_current_time(this: &DomNode, cx: &BrandedCallContext<'_>, seco
     Ok(())
 }
 
-/// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__x
-pub(crate) fn x(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SVGAnimatedLength>> {
-    Ok(SVGAnimatedLength::reflect(
-        this,
-        "x",
-        Directionality::Horizontal,
-        LengthValue::number(0.0),
-    ))
-}
-
-/// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__y
-pub(crate) fn y(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SVGAnimatedLength>> {
-    Ok(SVGAnimatedLength::reflect(
-        this,
-        "y",
-        Directionality::Vertical,
-        LengthValue::number(0.0),
-    ))
-}
-
-/// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__width
-pub(crate) fn width(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SVGAnimatedLength>> {
-    Ok(SVGAnimatedLength::reflect(
-        this,
-        "width",
-        Directionality::Horizontal,
-        LengthValue::percentage(100.0),
-    ))
-}
-
-/// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__height
-pub(crate) fn height(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<SVGAnimatedLength>> {
-    Ok(SVGAnimatedLength::reflect(
-        this,
-        "height",
-        Directionality::Vertical,
-        LengthValue::percentage(100.0),
-    ))
+reflecting_attributes! {
+    /// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__x
+    x: SVGAnimatedLength("x", Directionality::Horizontal, LengthValue::Number(0.0));
+    /// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__y
+    y: SVGAnimatedLength("y", Directionality::Vertical, LengthValue::Number(0.0));
+    /// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__width
+    width: SVGAnimatedLength("width", Directionality::Horizontal, LengthValue::Percentage(100.0));
+    /// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__height
+    height: SVGAnimatedLength("height", Directionality::Vertical, LengthValue::Percentage(100.0));
 }

@@ -6,7 +6,7 @@
 
 //! Recording the elements whose style a size query container's new box moves.
 
-use super::bridge::FfiContainerEffectKind;
+use super::bridge::ContainerEffectKind;
 use super::container_queries::ContainerVerdict;
 use super::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use super::pipeline::Record;
@@ -143,10 +143,20 @@ impl StyleEngine {
             .insert(node);
     }
 
+    /// Whether an element of the document may remember its size, whether or not it has a box yet.
+    pub(crate) fn may_have_elements_remembering_size(&self) -> bool {
+        self.computed_group_sets.may_have_elements_remembering_size()
+    }
+
     /// Whether some element is a size container, or a size query or a container-relative unit resolved against one: the
     /// style that such a query or unit decides moves with the layout of the container.
     pub(crate) fn may_have_styles_decided_by_size_containers(&self) -> bool {
         self.retained.size_container_queries.has_any_container()
+    }
+
+    /// The elements that a size query or a container-relative unit resolved against.
+    pub(crate) fn queried_size_containers(&self) -> impl ExactSizeIterator<Item = StyleNodeID> {
+        self.retained.size_container_queries.queried_containers.iter().copied()
     }
 
     #[must_use]
@@ -173,8 +183,7 @@ impl StyleEngine {
         let read_a_box_given_since = verdict.effects.iter().any(|&(container, kind)| {
             matches!(
                 kind,
-                FfiContainerEffectKind::NeedsEvaluationAfterLayout
-                    | FfiContainerEffectKind::UnitsNeedEvaluationAfterLayout
+                ContainerEffectKind::NeedsEvaluationAfterLayout | ContainerEffectKind::UnitsNeedEvaluationAfterLayout
             ) && self
                 .retained
                 .layout_style_snapshot(container)

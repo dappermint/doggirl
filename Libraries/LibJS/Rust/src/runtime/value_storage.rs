@@ -11,14 +11,20 @@
 //! beyond the largest size class is a large cell (see gc_allocator_set_large()), with blocks of its own.
 //!
 //! The object that owns the storage visits the values it uses and the ValueStorage cell, which visits nothing itself.
-//! A cell is owned by one object at a time, and is collected once its object drops it. Storage allocation never
-//! collects garbage, so an object may grow its storage in the middle of a change (a new shape set
-//! before its storage grows), and callers may hold on to anything across the growth.
+//! An object can return large storage to the heap as soon as it replaces it. Smaller cells share a block
+//! and are collected normally. Storage allocation never collects garbage, so an object may grow its storage in the middle
+//! of a change (a new shape set before its storage grows).
 
-use crate::gc::class::{GcCell, define_cell};
+use core::cell::Cell;
+
+use libgc_api::layout::CARD_SHIFT;
+
+use crate::build_configuration::HEAP_REGION_OFFSET_MASK;
+use crate::gc::class::{BLOCK_SIZE, GcCell, define_cell};
 use crate::gc::heap::{Heap, SizeClassAllocator};
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::{EdgeStores, Trace, Visitor};
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::ValueStorageSlot;
 use crate::layout::object::INDEXED_ELEMENTS_HEADER_SIZE;
 use crate::layout::value::Value;
 
@@ -35,6 +41,11 @@ define_cell!(ValueStorage, Other);
 // SAFETY: The object that owns the storage visits the values it uses.
 unsafe impl Trace for ValueStorage {
     fn trace(&self, _: &mut Visitor) {}
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: store() and remember_range() record what goes into the values, and the collector reads the dirty parts itself.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 /// Where the values start in a ValueStorage cell.
@@ -47,11 +58,20 @@ const _: () = {
     assert!(VALUES_OFFSET == 16);
 };
 
+/// A block holds only three 512-value cells or one 1024-value cell once the headers are included.
+/// Add classes just below those capacities that fit four and two cells respectively. Allow for the
+/// alignment of the block header on all targets, see HeapBlock::cells_offset().
+const fn capacity_for_cells_per_block(cells: usize) -> u32 {
+    const BLOCK_HEADER: usize = 128;
+    let cell_size = (BLOCK_SIZE - BLOCK_HEADER) / cells;
+    ((cell_size - VALUES_OFFSET) / size_of::<Value>()) as u32
+}
+
 /// Larger storage is a large cell.
 pub const MAX_CELL_CAPACITY: u32 = 1024;
 
 /// The capacities of the size classes of ValueStorage cells, ending in MAX_CELL_CAPACITY.
-pub const SIZE_CLASS_CAPACITIES: [u32; 20] = [
+pub const SIZE_CLASS_CAPACITIES: [u32; 22] = [
     1,
     2,
     3,
@@ -69,8 +89,10 @@ pub const SIZE_CLASS_CAPACITIES: [u32; 20] = [
     192,
     256,
     384,
+    capacity_for_cells_per_block(4),
     512,
     768,
+    capacity_for_cells_per_block(2),
     MAX_CELL_CAPACITY,
 ];
 
@@ -83,6 +105,26 @@ const SIZE_CLASS_CELL_SIZES: [u32; SIZE_CLASS_CAPACITIES.len()] = {
     }
     cell_sizes
 };
+
+/// The first size class with room for each capacity up to MAX_CELL_CAPACITY.
+const SIZE_CLASS_INDICES: [u8; MAX_CELL_CAPACITY as usize + 1] = {
+    assert!(SIZE_CLASS_CAPACITIES.len() <= u8::MAX as usize + 1);
+    let mut indices = [0; MAX_CELL_CAPACITY as usize + 1];
+    let mut capacity = 0;
+    let mut index = 0;
+    while index < SIZE_CLASS_CAPACITIES.len() {
+        while capacity <= SIZE_CLASS_CAPACITIES[index] as usize {
+            indices[capacity] = index as u8;
+            capacity += 1;
+        }
+        index += 1;
+    }
+    assert!(capacity == indices.len());
+    indices
+};
+
+/// Compiled code reads the capacity of any storage as an int32.
+pub const MAX_CAPACITY: u32 = i32::MAX as u32;
 
 /// Where a ValueStorage cell keeps its capacity.
 pub const CAPACITY_OFFSET: usize = core::mem::offset_of!(ValueStorage, capacity);
@@ -110,52 +152,17 @@ pub fn cell_header_template() -> [u64; VALUES_OFFSET / 8] {
 
 /// The size classes of ValueStorage cells in `heap`, in the order of SIZE_CLASS_CAPACITIES, for JIT code that
 /// allocates storage itself.
-pub fn size_classes(heap: &Heap) -> &[SizeClassAllocator] {
-    heap.size_classes(ValueStorage::CLASS, &SIZE_CLASS_CELL_SIZES)
+pub fn size_classes(heap: &Heap) -> &[SizeClassAllocator<ValueStorage>] {
+    heap.size_classes(&SIZE_CLASS_CELL_SIZES)
 }
-
-#[inline(always)]
-const fn size_class_index(capacity: u32) -> Option<usize> {
-    if capacity <= 4 {
-        return Some(capacity.saturating_sub(1) as usize);
-    }
-    if capacity > MAX_CELL_CAPACITY {
-        return None;
-    }
-    let adjusted = capacity - 1;
-    let msb = 31 - adjusted.leading_zeros();
-    let second_bit = (adjusted >> (msb - 1)) & 1;
-    Some(((msb - 2) * 2 + 4 + second_bit) as usize)
-}
-
-const _: () = {
-    let mut capacity = 0u32;
-    while capacity <= MAX_CELL_CAPACITY + 4 {
-        let mut expected = None;
-        let mut index = 0usize;
-        while index < SIZE_CLASS_CAPACITIES.len() {
-            if capacity <= SIZE_CLASS_CAPACITIES[index] {
-                expected = Some(index);
-                break;
-            }
-            index += 1;
-        }
-        let actual = size_class_index(capacity);
-        match (actual, expected) {
-            (Some(a), Some(e)) => assert!(a == e),
-            (None, None) => {}
-            _ => panic!("size_class_index mismatch"),
-        }
-        capacity += 1;
-    }
-};
 
 /// Allocates storage for at least `capacity` values (rounded up to its size class), all set to `fill`, and returns the
 /// first value. Never collects garbage.
 pub fn allocate(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
-    let Some(index) = size_class_index(capacity) else {
+    let Some(&index) = SIZE_CLASS_INDICES.get(capacity as usize) else {
         return allocate_large(heap, capacity, fill);
     };
+    let index = usize::from(index);
     let storage = heap.allocate_storage_with_size_class(
         size_classes(heap)[index],
         ValueStorage {
@@ -174,142 +181,13 @@ pub fn allocate(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
         .cast::<Value>()
 }
 
-/// Allocates storage for at least `capacity` values, copies `values` into the prefix, and sets the remaining slots to
-/// `tail_fill`. Never collects garbage.
-pub fn allocate_from_slice_with_capacity(heap: &Heap, values: &[Value], capacity: u32, tail_fill: Value) -> *mut Value {
-    debug_assert!(values.len() <= capacity as usize);
-    let Some(index) = size_class_index(capacity) else {
-        let storage = allocate_large(heap, capacity, tail_fill);
-        if !values.is_empty() {
-            // SAFETY: `allocate_large` reserved `capacity >= values.len()` non-overlapping slots.
-            unsafe { core::ptr::copy_nonoverlapping(values.as_ptr(), storage, values.len()) };
-        }
-        return storage;
-    };
-    let cell_capacity = SIZE_CLASS_CAPACITIES[index] as usize;
-    // SAFETY: Every slot in `[0..cell_capacity)` is initialized once (copied prefix + filled tail).
-    let storage = unsafe {
-        heap.allocate_storage_with_size_class_init_tail(
-            size_classes(heap)[index],
-            ValueStorage {
-                header: CellHeader::for_class(ValueStorage::CLASS),
-                _padding: [0; 1],
-                capacity: SIZE_CLASS_CAPACITIES[index],
-                values: [],
-            },
-            |tail_start, tail_size| {
-                debug_assert_eq!(tail_size, cell_capacity * size_of::<Value>());
-                let dst = tail_start.cast::<Value>();
-                if !values.is_empty() {
-                    core::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
-                }
-                if values.len() < cell_capacity {
-                    let rem = ak::slice_from_raw_parts_mut(
-                        dst.add(values.len()).cast::<core::mem::MaybeUninit<Value>>(),
-                        cell_capacity - values.len(),
-                    );
-                    rem.fill(core::mem::MaybeUninit::new(tail_fill));
-                }
-            },
-        )
-    };
-    storage
-        .as_ptr()
-        .cast::<u8>()
-        .wrapping_add(VALUES_OFFSET)
-        .cast::<Value>()
-}
-
-/// Allocates storage for at least `prefix_len` values, initializes `[0..prefix_len)` via `init`, and sets any
-/// remaining size-class capacity to `tail_fill` in a single pass. Never collects garbage.
-pub fn allocate_initialized_with(
-    heap: &Heap,
-    prefix_len: u32,
-    tail_fill: Value,
-    init: impl FnOnce(&mut [core::mem::MaybeUninit<Value>]),
-) -> *mut Value {
-    let prefix = prefix_len as usize;
-    let Some(index) = size_class_index(prefix_len) else {
-        let storage = allocate_large(heap, prefix_len, tail_fill);
-        if prefix > 0 {
-            // SAFETY: `allocate_large` initialized `[0..prefix)` with `tail_fill`, safe to view as `MaybeUninit<Value>`.
-            init(unsafe { ak::slice_from_raw_parts_mut(storage.cast::<core::mem::MaybeUninit<Value>>(), prefix) });
-        }
-        return storage;
-    };
-    let cell_capacity = SIZE_CLASS_CAPACITIES[index] as usize;
-    // SAFETY: `init` initializes `[0..prefix)` and the tail fill initializes `[prefix..cell_capacity)`.
-    let storage = unsafe {
-        heap.allocate_storage_with_size_class_init_tail(
-            size_classes(heap)[index],
-            ValueStorage {
-                header: CellHeader::for_class(ValueStorage::CLASS),
-                _padding: [0; 1],
-                capacity: SIZE_CLASS_CAPACITIES[index],
-                values: [],
-            },
-            |tail_start, tail_size| {
-                debug_assert_eq!(tail_size, cell_capacity * size_of::<Value>());
-                let dst = tail_start.cast::<core::mem::MaybeUninit<Value>>();
-                init(ak::slice_from_raw_parts_mut(dst, prefix));
-                if prefix < cell_capacity {
-                    ak::slice_from_raw_parts_mut(dst.add(prefix), cell_capacity - prefix)
-                        .fill(core::mem::MaybeUninit::new(tail_fill));
-                }
-            },
-        )
-    };
-    storage
-        .as_ptr()
-        .cast::<u8>()
-        .wrapping_add(VALUES_OFFSET)
-        .cast::<Value>()
-}
-
-/// Allocates storage for at least `prefix_len` values, setting `[0..prefix_len)` to `prefix_fill` and any remaining
-/// size-class capacity to `tail_fill` in a single pass. Never collects garbage.
-pub fn allocate_with_prefix_fill(heap: &Heap, prefix_len: u32, prefix_fill: Value, tail_fill: Value) -> *mut Value {
-    let Some(index) = size_class_index(prefix_len) else {
-        return allocate_large(heap, prefix_len, prefix_fill);
-    };
-    let cell_capacity = SIZE_CLASS_CAPACITIES[index] as usize;
-    let prefix = prefix_len as usize;
-    // SAFETY: Every slot in `[0..cell_capacity)` is initialized once.
-    let storage = unsafe {
-        heap.allocate_storage_with_size_class_init_tail(
-            size_classes(heap)[index],
-            ValueStorage {
-                header: CellHeader::for_class(ValueStorage::CLASS),
-                _padding: [0; 1],
-                capacity: SIZE_CLASS_CAPACITIES[index],
-                values: [],
-            },
-            |tail_start, tail_size| {
-                debug_assert_eq!(tail_size, cell_capacity * size_of::<Value>());
-                let dst = tail_start.cast::<core::mem::MaybeUninit<Value>>();
-                if prefix > 0 {
-                    ak::slice_from_raw_parts_mut(dst, prefix).fill(core::mem::MaybeUninit::new(prefix_fill));
-                }
-                if prefix < cell_capacity {
-                    ak::slice_from_raw_parts_mut(dst.add(prefix), cell_capacity - prefix)
-                        .fill(core::mem::MaybeUninit::new(tail_fill));
-                }
-            },
-        )
-    };
-    storage
-        .as_ptr()
-        .cast::<u8>()
-        .wrapping_add(VALUES_OFFSET)
-        .cast::<Value>()
-}
-
 /// Allocates a large cell for `capacity` values.
 ///
 /// NB: The cell takes whole blocks, but its capacity stays the one asked for: objects store past their elements without
 ///     checking that they stay dense as long as the storage has room, so more room would change what stays dense.
 #[cold]
 fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
+    assert!(capacity <= MAX_CAPACITY);
     let size = libgc_api::capi::gc_large_cell_capacity(VALUES_OFFSET + capacity as usize * size_of::<Value>());
     let storage = heap.allocate_large_storage(
         size,
@@ -327,6 +205,103 @@ fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
         .cast::<u8>()
         .wrapping_add(VALUES_OFFSET)
         .cast::<Value>()
+}
+
+/// Tries to resize a large storage cell without copying it. Shrinking can return whole blocks,
+/// and growing only needs the extra blocks instead of space for both the old and new storage.
+///
+/// # Safety
+///
+/// `values` must point to the first value in a large storage cell owned exclusively by the caller.
+/// `fill` must not hold a cell.
+pub unsafe fn try_resize(heap: &Heap, values: *mut Value, new_capacity: u32, fill: Value) -> bool {
+    assert!(!fill.is_cell());
+    assert!((MAX_CELL_CAPACITY + 1..=MAX_CAPACITY).contains(&new_capacity));
+    // SAFETY: The caller owns the storage.
+    let old_capacity = unsafe { capacity(values) };
+    assert!(old_capacity > MAX_CELL_CAPACITY);
+    let size = libgc_api::capi::gc_large_cell_capacity(VALUES_OFFSET + new_capacity as usize * size_of::<Value>());
+    // SAFETY: The cell is a large ValueStorage of this heap. No other user can see it before initialization.
+    let storage = unsafe { cell(values) };
+    // SAFETY: As above. Nothing below accesses a released block.
+    if !unsafe { heap.try_resize_large_storage(storage, size) } {
+        return false;
+    }
+    // NB: For cells too large to record their exact size, a dirty card can still cover the rest of
+    //     the last block. Clear those slots when shrinking too.
+    let end = (size - VALUES_OFFSET) / size_of::<Value>();
+    for index in old_capacity.min(new_capacity) as usize..end {
+        // SAFETY: The resized cell contains exactly this many values.
+        unsafe { values.add(index).write(fill) };
+    }
+    // SAFETY: The caller has exclusive access to the storage.
+    unsafe { (*storage.as_ptr()).capacity = new_capacity };
+    true
+}
+
+/// Returns the blocks of outgrown storage without waiting for another allocation to trigger a
+/// collection. Smaller cells share a block and are collected normally.
+///
+/// # Safety
+///
+/// `values` must be null or point to the first value in a storage cell that nothing uses any more.
+#[inline]
+pub unsafe fn release(heap: &Heap, values: *mut Value) {
+    // SAFETY: The caller has relinquished the storage. The capacity determines if it has blocks of its own.
+    if !values.is_null() && unsafe { capacity(values) } > MAX_CELL_CAPACITY {
+        // SAFETY: The cell is a large ValueStorage of this heap, and no pointers into it remain.
+        assert!(unsafe { heap.try_resize_large_storage(cell(values), 0) });
+    }
+}
+
+/// Installs a new storage cell in a field of an object or environment. Even an object still being initialized
+/// may have survived a collection at the end of its allocation.
+#[inline(always)]
+pub fn install(field: &Cell<*mut Value>, values: *mut Value) {
+    // SAFETY: The field belongs to a cell of this thread.
+    unsafe { libgc_api::member::remember(field) };
+    field.set(values);
+}
+
+/// Writes one value into a cell, including inline properties and bindings. The card of the slot is enough
+/// whether it belongs to the owner or to a separate ValueStorage cell.
+///
+/// # Safety
+///
+/// `slot` must be a writable value slot in a live cell of this thread.
+#[inline(always)]
+pub unsafe fn store(slot: *mut Value, value: Value) {
+    // SAFETY: The caller has a writable slot in a cell.
+    unsafe {
+        slot.write(value);
+        if value.is_cell() {
+            libgc_api::member::remember(slot);
+        }
+    }
+}
+
+/// Dirties the cards of a range of slots after a bulk copy or a move between cards.
+///
+/// # Safety
+///
+/// The `count` values starting at `slots` must be in a live cell of this thread.
+#[inline]
+pub unsafe fn remember_range(slots: *const Value, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let offset = slots.addr() & HEAP_REGION_OFFSET_MASK as usize;
+    let first = offset >> CARD_SHIFT;
+    let last = (offset + count * size_of::<Value>() - 1) >> CARD_SHIFT;
+    // SAFETY: Only this thread touches the cards of the cell, and all the slots are within it.
+    unsafe {
+        let cards = libgc_api::capi::gc_card_table.add(first);
+        // OPTIMIZATION: Most ranges are the values of a small object or array on one card, which need no call to memset.
+        cards.write(1);
+        if last != first {
+            cards.add(1).write_bytes(1, last - first);
+        }
+    };
 }
 
 /// The number of values the storage has room for.
@@ -353,6 +328,39 @@ pub unsafe fn capacity(values: *const Value) -> u32 {
 pub unsafe fn cell(values: *mut Value) -> Gc<ValueStorage> {
     // SAFETY: The storage starts VALUES_OFFSET bytes in front of the values.
     unsafe { Gc::from_non_null(core::ptr::NonNull::new_unchecked(values.cast::<u8>().sub(VALUES_OFFSET)).cast()) }
+}
+
+impl ValueStorageSlot {
+    /// Replaces the storage with a new one of at least `capacity` values, all set to `fill`, and returns the first.
+    /// Never collects garbage.
+    pub fn allocate(&self, heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
+        let values = allocate(heap, capacity, fill);
+        // SAFETY: The storage is new, and allocate() initialized every value.
+        unsafe { self.set(values) };
+        values
+    }
+}
+
+// SAFETY: Visits the storage, the only cell the slot reaches itself, and every value in it.
+unsafe impl Trace for ValueStorageSlot {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        let values = self.get();
+        if values.is_null() {
+            return;
+        }
+        // SAFETY: set() only takes storage whose values are all initialized, and nothing writes them while they are
+        //         visited.
+        visitor.visit_values(unsafe { ak::slice_from_raw_parts(values, capacity(values) as usize) });
+        // SAFETY: set() only takes storage that allocate() returned.
+        let storage = unsafe { cell(values) };
+        // SAFETY: The visitor only rewrites the pointer when it moves the storage.
+        visitor.visit_interior_pointer(unsafe { self.as_cell() }, storage);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: set() records the storage. The collector reads the dirty parts of the storage itself.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 #[cfg(test)]

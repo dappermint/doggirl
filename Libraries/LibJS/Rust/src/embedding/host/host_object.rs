@@ -15,22 +15,23 @@
 )]
 
 use core::ffi::c_void;
-use core::ops::Deref;
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use crate::embedding::abi_types::{
-    JSRealm, cell_from_abi, completion_from_abi, object_into_abi, optional_cell_from_abi,
-    optional_object_into_abi, vm_from_abi,
+    JSRealm, cell_from_abi, completion_from_abi, object_into_abi, optional_cell_from_abi, optional_object_into_abi,
+    value_from_abi, vm_from_abi,
 };
 use crate::embedding::error::error_data_from_host_hook;
 use crate::embedding::hooks::lend_property_key_to_abi;
 use crate::embedding::host::class_table::{
-    bool_completion_from_hook, completion_without_result_from_hook, copy_host_class_flags_into_object,
+    add_host_class_flags_to_object, bool_completion_from_hook, completion_without_result_from_hook,
     get_cache_metadata_into_abi, host_class_from_abi, lend_object_to_hook, lookup_phase_into_abi,
-    optional_object_completion_from_hook, set_cache_metadata_into_abi,
+    object_flags_of_host_class, optional_object_completion_from_hook, set_cache_metadata_into_abi,
+    set_result_completion_from_hook,
 };
-use crate::embedding::host::host_array::{HostArray, as_host_array};
-use crate::embedding::host::host_function::{HostFunction, as_host_function};
+use crate::embedding::host::host_array::HostArray;
+use crate::embedding::host::host_function::HostFunction;
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::embedding::object::{property_descriptor_from_abi, property_descriptor_to_abi};
 use crate::gc::class::{Class, cast_ref, define_cell, downcast_ref};
@@ -38,7 +39,6 @@ use crate::gc::class_id::ClassId;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::heap::RuntimeClassAllocator;
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{
@@ -49,12 +49,14 @@ use crate::layout::host_class::{
     JS_PD_WRITABLE, JSHostClass, JSHostObjectHooks, JSObject, JSPropertyDescriptor, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::HostObject;
+use crate::layout::object::object_flag;
 use crate::layout::value::Value;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, allocate_object_in_allocator_of_subclass,
+    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, SetResult,
+    allocate_object_in_allocator_of_subclass,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -65,21 +67,27 @@ use crate::runtime::shape::Shape;
 // and no object has it as its class.
 define_cell!(HostObject, Object, extends: [Object], methods: ORDINARY_OBJECT_METHODS);
 
-// SAFETY: Visits the object and the embedder's two cells, which are all the cells a host object reaches.
-unsafe impl Trace for HostObject {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.wrappable.trace(visitor);
-        self.host_data.trace(visitor);
-    }
+// SAFETY: The object and the embedder's two cells are all the cells a host object reaches.
+libgc_api::trace_fields!(unsafe HostObject { base, wrappable, host_data; untraced: host_class });
+
+/// Whether the own lookup of the objects of a host class table can answer for a name itself, before their prototype
+/// chain does: the table has a hook for their own properties or for [[Get]].
+fn host_objects_answer_for_names(table: &'static JSHostClass) -> bool {
+    let hooks = table.host_object_hooks();
+    hooks.get_own_property.is_some() || hooks.get.is_some()
 }
 
-impl Deref for HostObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
+/// Whether the lookups of an array index on the objects of a host class table may find what their indexed storage does
+/// not say: the table has a hook for their own properties, [[HasProperty]], [[Get]], their indexed values or their
+/// prototype. Like the objects of the engine's exotic classes that do, they are created with the flag that tells the
+/// fast paths of indexed property access to use their internal methods.
+fn host_objects_answer_for_indices(table: &'static JSHostClass) -> bool {
+    let hooks = table.host_object_hooks();
+    hooks.get_own_property.is_some()
+        || hooks.has_property.is_some()
+        || hooks.get.is_some()
+        || hooks.get_indexed_value.is_some()
+        || hooks.get_prototype_of.is_some()
 }
 
 /// The internal methods of the objects of a host class table: those of an ordinary object, with each method that the
@@ -94,53 +102,55 @@ fn host_object_methods(table: &'static JSHostClass) -> ObjectMethods {
         methods.internal_get_prototype_of = Some(get_prototype_of_through_hook);
     }
     if hooks.set_prototype_of.is_some() {
-        methods.internal_set_prototype_of = set_prototype_of_through_hook;
+        methods.internal_set_prototype_of = Some(set_prototype_of_through_hook);
     } else if table.has_flag(JS_HOST_CLASS_IMMUTABLE_PROTOTYPE) {
-        methods.internal_set_prototype_of = Object::set_immutable_prototype;
+        methods.internal_set_prototype_of = Some(Object::set_immutable_prototype);
     }
     if hooks.is_extensible.is_some() {
-        methods.internal_is_extensible = is_extensible_through_hook;
+        methods.internal_is_extensible = Some(is_extensible_through_hook);
     }
     if hooks.prevent_extensions.is_some() {
-        methods.internal_prevent_extensions = prevent_extensions_through_hook;
+        methods.internal_prevent_extensions = Some(prevent_extensions_through_hook);
     }
     if hooks.get_own_property.is_some() {
-        methods.internal_get_own_property = get_own_property_through_hook;
+        methods.internal_get_own_property = Some(get_own_property_through_hook);
         if hooks.has_own_index.is_some() {
             methods.has_own_index = Some(has_own_index_through_hook);
         }
     }
     if hooks.define_own_property.is_some() {
-        methods.internal_define_own_property = define_own_property_through_hook;
+        methods.internal_define_own_property = Some(define_own_property_through_hook);
     }
     if hooks.has_property.is_some() {
-        methods.internal_has_property = has_property_through_hook;
+        methods.internal_has_property = Some(has_property_through_hook);
     }
     if hooks.get.is_some() {
-        methods.internal_get = get_through_hook;
+        methods.internal_get = Some(get_through_hook);
     }
     if hooks.set.is_some() {
-        methods.internal_set = set_through_hook;
+        methods.internal_set = Some(set_through_hook);
     }
     if hooks.delete_property.is_some() {
-        methods.internal_delete = delete_through_hook;
+        methods.internal_delete = Some(delete_through_hook);
     }
     if hooks.own_property_keys.is_some() {
-        methods.internal_own_property_keys = own_property_keys_through_hook;
+        methods.internal_own_property_keys = Some(own_property_keys_through_hook);
     }
     if hooks.preserve_identity.is_some() {
         methods.preserve_identity = Some(preserve_identity_through_hook);
     }
-    if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE) {
-        methods.is_cacheable_for_property_absence = false;
-    } else if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE) {
+    // NB: The objects of a class that is not cacheable for the absence of any property have a flag for that (see
+    //     object_flags_of_host_class()).
+    if !table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE)
+        && table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE)
+    {
         methods.is_cacheable_for_absence_of = |_, _, property_key| !property_key.is_number();
     }
     if hooks.is_cacheable_for_inherited_property.is_some() {
-        methods.is_cacheable_for_inherited_property = is_cacheable_for_inherited_property_through_hook;
+        methods.is_cacheable_for_inherited_property = Some(is_cacheable_for_inherited_property_through_hook);
     }
     if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS) {
-        methods.is_cacheable_across_realms = |_| false;
+        methods.is_cacheable_across_realms = false;
     }
     // The fast paths read keys, attributes and values straight from the shape and storage and follow the shape's
     // prototype, so they would bypass these hooks.
@@ -164,11 +174,14 @@ fn host_object_methods(table: &'static JSHostClass) -> ObjectMethods {
             hooks.get.is_none(),
             "a host class has a get_indexed_value hook or a [[Get]] hook"
         );
-        methods.internal_get = get_through_indexed_value_hook;
+        methods.internal_get = Some(get_through_indexed_value_hook);
         // Classes with both indexed hooks use indexed storage for the remaining indices. We can
         // combine HasProperty and Get as long as neither operation has to call another hook.
         if methods.has_own_index.is_some() && hooks.has_property.is_none() && hooks.get_prototype_of.is_none() {
             methods.get_own_index = Some(get_own_index_through_hook);
+            if hooks.index_of_object.is_some() {
+                methods.index_of_object = Some(index_of_object_through_hook);
+            }
         }
     }
     methods
@@ -329,57 +342,27 @@ fn has_property_through_hook(object: &Object, _vm: &Vm, key: &PropertyKey) -> Th
     bool_completion_from_hook(unsafe { hook(lend_object_to_hook(object), lend_property_key_to_abi(key)) })
 }
 
-/// Fast path for `[[Get]]` of a non-negative int32 index on a `HostObject` with a `get_indexed_value` hook.
-/// Returns `Some(Ok(value))` when the hook answers or when out-of-bounds absence is guaranteed across the object
-/// and its ordinary prototype chain, `Some(Err(throw))` on exception, or `None` when full `OrdinaryGet` is needed.
-#[inline]
-pub(crate) fn try_get_indexed_value_hook_fast(object: &Object, index: u32) -> Option<ThrowCompletionOr<Value>> {
-    if object.class().id != ClassId::HostObject {
-        return None;
-    }
-    let hook = hooks_of(object).get_indexed_value?;
-    // SAFETY: The hook takes an object of its class and an index.
-    match completion_from_abi(unsafe { hook(lend_object_to_hook(object), index) }) {
-        Ok(value) if !value.is_empty() => Some(Ok(value)),
-        Ok(_) => {
-            if indexed_property_guaranteed_absent_on_chain(object) {
-                Some(Ok(Value::UNDEFINED))
-            } else {
-                None
-            }
-        }
-        Err(throw) => Some(Err(throw)),
-    }
-}
-
-/// Whether an array index not answered by `get_indexed_value` is guaranteed absent on `object` and its entire
-/// prototype chain (WebIDL `LegacyPlatformObjectGetOwnProperty` step 1.3 sets `ignoreNamedProps = true` for array
-/// indices, so only ordinary indexed storage on `object` or a prototype could still supply a value).
-#[inline]
-fn indexed_property_guaranteed_absent_on_chain(object: &Object) -> bool {
-    if object.indexed_storage_kind() != crate::layout::object::IndexedStorageKind::None {
-        return false;
-    }
-    let mut proto = object.shape().prototype();
-    while let Some(current) = proto {
-        if !core::ptr::fn_addr_eq(
-            current.methods().internal_get_own_property,
-            ORDINARY_OBJECT_METHODS.internal_get_own_property,
-        ) || current.indexed_storage_kind() != crate::layout::object::IndexedStorageKind::None
-        {
-            return false;
-        }
-        proto = current.shape().prototype();
-    }
-    true
-}
-
 fn get_own_index_through_hook(object: &Object, index: u32) -> ThrowCompletionOr<Value> {
     let hook = hooks_of(object)
         .get_indexed_value
         .expect("the class has a get_indexed_value hook");
     // SAFETY: The hook takes an object of its class and an index.
     completion_from_abi(unsafe { hook(lend_object_to_hook(object), index) })
+}
+
+fn index_of_object_through_hook(object: &Object, value: Gc<Object>, indices: Range<u32>) -> Value {
+    let hook = hooks_of(object)
+        .index_of_object
+        .expect("the class has an index_of_object hook");
+    // SAFETY: The hook takes an object of its class and a live object.
+    value_from_abi(unsafe {
+        hook(
+            lend_object_to_hook(object),
+            lend_object_to_hook(&value),
+            indices.start,
+            indices.end,
+        )
+    })
 }
 
 /// [[Get]] of a class with a get_indexed_value hook: the hook's value for an array index it answers, and otherwise
@@ -396,9 +379,6 @@ fn get_through_indexed_value_hook(
         let value = get_own_index_through_hook(object, key.as_number())?;
         if !value.is_empty() {
             return Ok(value);
-        }
-        if indexed_property_guaranteed_absent_on_chain(object) {
-            return Ok(Value::UNDEFINED);
         }
     }
     object.ordinary_get(vm, key, receiver, cacheable_metadata, phase)
@@ -434,10 +414,10 @@ fn set_through_hook(
     receiver: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
     phase: PropertyLookupPhase,
-) -> ThrowCompletionOr<bool> {
+) -> ThrowCompletionOr<SetResult> {
     let hook = hooks_of(object).set.expect("the class has a [[Set]] hook");
     // SAFETY: As for [[Get]].
-    bool_completion_from_hook(unsafe {
+    set_result_completion_from_hook(unsafe {
         hook(
             lend_object_to_hook(object),
             lend_property_key_to_abi(key),
@@ -541,6 +521,18 @@ impl HostObject {
         if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS) {
             return None;
         }
+        assert!(
+            table.kind == JS_HOST_CLASS_OBJECT,
+            "the host class {} is not a class of host objects",
+            table.class_name()
+        );
+        if host_objects_answer_for_names(table) {
+            return Some(
+                realm
+                    .intrinsics()
+                    .shape_for_new_host_object_answering_for_names(vm, table, prototype),
+            );
+        }
         Some(Object::shape_for_new_object_with_prototype(vm, realm, prototype))
     }
 
@@ -589,17 +581,7 @@ impl HostObject {
             table.class_name()
         );
         // SAFETY: Guaranteed by the caller, and the allocator is the one of the table.
-        unsafe {
-            Self::create_with_shape_class_and_allocator(
-                vm,
-                table,
-                shape,
-                allocator.class,
-                allocator.allocator,
-                wrappable,
-                host_data,
-            )
-        }
+        unsafe { Self::create_with_shape_and_allocator(vm, allocator, shape, wrappable, host_data) }
     }
 
     /// # Safety
@@ -612,43 +594,52 @@ impl HostObject {
         wrappable: Option<NonNull<c_void>>,
         host_data: Option<NonNull<c_void>>,
     ) -> Gc<HostObject> {
-        let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
-        // SAFETY: Guaranteed by the caller, and the class and the allocator are those of the table.
-        unsafe { Self::create_with_shape_class_and_allocator(vm, table, shape, class, allocator, wrappable, host_data) }
+        let allocator = HostObjectAllocator::of(vm, table);
+        // SAFETY: Guaranteed by the caller, and the allocator is the one of the table.
+        unsafe { Self::create_with_shape_and_allocator(vm, allocator, shape, wrappable, host_data) }
     }
 
     /// # Safety
     ///
-    /// As for create_with_shape(), and `class` and `allocator` must be what runtime_class_and_allocator_of_host_class()
-    /// returned for the table in the VM.
-    unsafe fn create_with_shape_class_and_allocator(
+    /// As for create_with_shape(), with the table of the allocator as `table`, and the allocator must be one that
+    /// HostObjectAllocator::of() returned for the VM's heap.
+    unsafe fn create_with_shape_and_allocator(
         vm: &Vm,
-        table: &'static JSHostClass,
+        HostObjectAllocator {
+            table,
+            allocator,
+            object_flags,
+        }: HostObjectAllocator,
         shape: Gc<Shape>,
-        class: &'static Class,
-        allocator: RuntimeClassAllocator,
         wrappable: Option<NonNull<c_void>>,
         host_data: Option<NonNull<c_void>>,
     ) -> Gc<HostObject> {
+        // NB: An embedder that keeps the shared shape of a class passes it to the callers of this, so check that it is the one the
+        //     lineage of the class gives for the prototype. The objects of a class that is not cacheable across realms
+        //     each get a new shape, which no other object has.
+        debug_assert!(
+            table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS)
+                || Self::shared_shape_for_new_object(vm, shape.realm(), table, shape.prototype()) == Some(shape),
+            "a new host object of the class {} gets a shape of another lineage",
+            table.class_name()
+        );
         // OPTIMIZATION: The class of a host class table of this kind extends HostObject and has cells of its size, which
         //               was asserted once, when the allocator of the table was created (see
         //               runtime_class_and_allocator_of_host_class()), so neither the object nor its allocation walks the
         //               chain of the class's parents again.
         // SAFETY: The class extends HostObject, which extends Object.
-        let base =
-            unsafe { Object::new_with_shape_of_object_class(class, shape, MayInterfereWithIndexedPropertyAccess::No) };
-        copy_host_class_flags_into_object(vm, table, &base);
+        let base = unsafe {
+            Object::new_with_shape_of_object_class(allocator.class(), shape, MayInterfereWithIndexedPropertyAccess::No)
+        };
+        add_host_class_flags_to_object(vm, object_flags, &base);
         let host_object = HostObject {
             base,
             host_class: table,
-            wrappable: ForeignCellSlot::empty(),
-            host_data: ForeignCellSlot::empty(),
+            // SAFETY: The caller passes absent or live cells, which the slots then keep alive.
+            wrappable: unsafe { ForeignCellSlot::new(wrappable) },
+            // SAFETY: As above.
+            host_data: unsafe { ForeignCellSlot::new(host_data) },
         };
-        // SAFETY: The caller passes absent or live cells, which the slots then keep alive.
-        unsafe {
-            host_object.wrappable.set(wrappable);
-            host_object.host_data.set(host_data);
-        }
         // NB: The class of a host class table of this kind has the ordinary initialize method (see
         //     host_object_methods()), which does nothing, so the object is not initialized through its class.
         // SAFETY: The allocator's class extends HostObject and has cells of its size, as the allocators of host class
@@ -663,18 +654,25 @@ impl HostObject {
 #[derive(Clone, Copy)]
 pub struct HostObjectAllocator {
     table: &'static JSHostClass,
-    class: &'static Class,
     allocator: RuntimeClassAllocator,
+    /// The flags of each new object of the table, beside those that every object has.
+    /// OPTIMIZATION: They are the same for all objects of the table, so a new object does not look at the flags and
+    ///               the hooks of the table.
+    object_flags: u16,
 }
 
 impl HostObjectAllocator {
     /// The allocator of the objects of `table`, which must be of kind JS_HOST_CLASS_OBJECT, in the heap of the VM.
     pub fn of(vm: &Vm, table: &'static JSHostClass) -> Self {
-        let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
+        let (_, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
+        let mut object_flags = object_flags_of_host_class(table);
+        if host_objects_answer_for_indices(table) {
+            object_flags |= object_flag::MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS;
+        }
         Self {
             table,
-            class,
             allocator,
+            object_flags,
         }
     }
 
@@ -700,16 +698,13 @@ pub(crate) fn host_object_has_impure_lookup_internal_methods(object: &Object) ->
 }
 
 /// host_class_of(): the host class of an object of any host kind, or none for any other object.
+#[inline]
 pub fn host_class_of(object: &Object) -> Option<&'static JSHostClass> {
-    match object.class().id {
-        ClassId::HostObject => Some(as_host_object(object).host_class),
-        ClassId::HostFunction => Some(as_host_function(object).host_class),
-        ClassId::HostArray => Some(as_host_array(object).host_class),
-        _ => None,
-    }
+    host_class_and_data_slot_of(object).map(|(host_class, _)| host_class)
 }
 
 /// is_host_instance_of(): whether the object's host class is `table` or derives from it through JSHostClass::parent.
+#[inline]
 pub fn is_host_instance_of(object: &Object, table: &'static JSHostClass) -> bool {
     host_class_of(object).is_some_and(|host_class| host_class.is_or_derives_from(table))
 }
@@ -717,15 +712,29 @@ pub fn is_host_instance_of(object: &Object, table: &'static JSHostClass) -> bool
 /// The slot of an object of any host kind that holds the embedder's companion cell.
 #[inline]
 fn host_data_slot_of(object: &Object) -> Option<&ForeignCellSlot> {
+    host_class_and_data_slot_of(object).map(|(_, host_data)| host_data)
+}
+
+#[inline]
+fn host_class_and_data_slot_of(object: &Object) -> Option<(&'static JSHostClass, &ForeignCellSlot)> {
     // OPTIMIZATION: The class of the object, which every host class of a kind shares the layout of, tells its kind, so
     //               the object is not cast with another look at its class.
     let object = core::ptr::from_ref(object);
     // SAFETY: Each cast is to the layout of the kind of the object, which its class tells.
     unsafe {
         match (*object).class().id {
-            ClassId::HostObject => Some(&(*object.cast::<HostObject>()).host_data),
-            ClassId::HostFunction => Some(&(*object.cast::<HostFunction>()).host_data),
-            ClassId::HostArray => Some(&(*object.cast::<HostArray>()).host_data),
+            ClassId::HostObject => {
+                let object = &*object.cast::<HostObject>();
+                Some((object.host_class, &object.host_data))
+            }
+            ClassId::HostFunction => {
+                let object = &*object.cast::<HostFunction>();
+                Some((object.host_class, &object.host_data))
+            }
+            ClassId::HostArray => {
+                let object = &*object.cast::<HostArray>();
+                Some((object.host_class, &object.host_data))
+            }
             _ => None,
         }
     }

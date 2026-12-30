@@ -8,12 +8,12 @@
 #pragma once
 
 #include <AK/Forward.h>
-#include <LibWeb/Bindings/ReadableStream.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Streams/Algorithms.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWebCommon/Bindings/ReadableStream.h>
 
 namespace Web::Streams {
 
@@ -52,7 +52,6 @@ public:
     void set_up_with_byte_reading_support(GC::Ptr<PullAlgorithm> = {}, double high_water_mark = 0);
 
     // Whether the stream's controller is a ReadableByteStreamController.
-    bool is_readable_byte_stream() const;
 
     // https://streams.spec.whatwg.org/#readablestream-readable
     bool is_readable() const;
@@ -72,16 +71,9 @@ public:
     // Whether the stream's controller has been asked to close.
     bool close_requested() const;
 
-    // https://streams.spec.whatwg.org/#readablestream-get-the-desired-size
-    Optional<double> desired_size() const;
-
     // ReadableByteStreamControllerEnqueue on the stream's controller, a ReadableByteStreamController, with a chunk of
     // the bytes.
     WebIDL::ExceptionOr<void> enqueue_bytes(ReadonlyBytes);
-
-    // Enqueues a chunk of the bytes as enqueue_bytes() does, and if that throws, errors the stream with the exception
-    // and returns false.
-    [[nodiscard]] bool enqueue_bytes_or_error(ReadonlyBytes);
 
     // The byte length of https://streams.spec.whatwg.org/#readablestream-current-byob-request-view, if the stream,
     // which is set up with byte reading support, has one.
@@ -89,11 +81,8 @@ public:
 
     // https://streams.spec.whatwg.org/#readablestream-pull-from-bytes
     // NB: The stream is set up with byte reading support, and the caller removes the pulled bytes from its own buffer,
-    //     having sized them by the current BYOB request view.
-    WebIDL::ExceptionOr<void> pull_from_bytes(ReadonlyBytes);
-
-    // Pulls from the bytes into the stream as pull_from_bytes() does, and if that throws, errors the stream with the
-    // exception if it is readable and returns false.
+    //     having sized them by the current BYOB request view. If this throws, errors the stream with the exception if it is
+    //     readable and returns false.
     [[nodiscard]] bool pull_from_bytes_or_error_if_readable(ReadonlyBytes);
 
     // https://streams.spec.whatwg.org/#readablestream-close

@@ -8,21 +8,26 @@
 //! storage.session in memory, for as long as the extension is loaded.
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage
 //!
-//! Each value is kept as the JSON that the page sent. An item takes up the length of its key as a JSON string and of
-//! its value as JSON, which is what the quotas count.
+//! A value is either JSON or a base64-encoded structured clone. Large values of an area with a file stay in the
+//! file, and the Hub only keeps where they are there, so that an extension that stores much does not take as much
+//! memory. The quotas count a key and the JSON of its value, including any base64 encoding.
 //!
 //! Another process of the profile can change an area's file, so each call to an area with a file takes the file's
 //! lock, and works on what the file holds right then, which it reads again if the file was replaced since it last
 //! did. The directory of the files is made as the extension loads, and a call fails once it is gone, as when the
 //! extension was forgotten meanwhile, rather than make it again.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::profile_files::{self, MissingDirectory};
+use super::profile_files::{self, FileLock, MissingDirectory};
 use super::resource_path::{self, ResourcePathError};
 
 /// The quotas of a storage area, which the page sees as the constants of the area's object.
@@ -42,9 +47,10 @@ const SYNC_QUOTAS: Quotas = Quotas {
     items: Some(512),
 };
 // https://developer.chrome.com/docs/extensions/reference/api/storage#property-session
-const SESSION_QUOTA_BYTES: usize = 10 * 1024 * 1024;
+pub(super) const SESSION_QUOTA_BYTES: usize = 10 * 1024 * 1024;
 /// How much an extension with the unlimitedStorage permission may keep in storage.local. Other browsers bound it only by
-/// the disk; a bound keeps one extension from filling the disk and the memory of the Hub, which holds the items.
+/// the disk; a bound keeps one extension from filling the disk, and the memory of the Hub, which holds all of the items
+/// as it writes them.
 // FIXME: Write only the items that change, and not on the event loop, so that a large area does not cost a rewrite of
 //        its file on each change.
 const UNLIMITED_STORAGE_BYTES: usize = 256 * 1024 * 1024;
@@ -163,66 +169,278 @@ fn json_string(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }
 
+/// The largest JSON of a value that is kept in memory if it is in a file too, in bytes.
+const LARGEST_VALUE_IN_MEMORY: usize = 16 * 1024;
+
+/// The JSON of a value.
+#[derive(Clone, Debug)]
+enum StoredValue {
+    InMemory(String),
+    /// The bytes at the offset in the file that the items were last read from or written to, and their hash.
+    InFile {
+        offset: u64,
+        length: usize,
+        hash: u64,
+    },
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+impl StoredValue {
+    /// The value whose JSON is at the offset in the file of the area.
+    fn at(offset: usize, value_json: Cow<'_, str>) -> Self {
+        if value_json.len() <= LARGEST_VALUE_IN_MEMORY {
+            return Self::InMemory(value_json.into_owned());
+        }
+        Self::InFile {
+            offset: offset as u64,
+            length: value_json.len(),
+            hash: hash_of(value_json.as_bytes()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::InMemory(value_json) => value_json.len(),
+            Self::InFile { length, .. } => *length,
+        }
+    }
+}
+
+/// Why a value could not be read from the file of its area.
+#[derive(Debug, PartialEq)]
+enum ReadError {
+    /// The file does not have the value where it was, so it is not the one that the items were read from.
+    FileChanged,
+    Failed(String),
+}
+
+impl From<String> for ReadError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Reads the values of an area that are in its file, which it opens for the first of them. The caller holds the lock of
+/// the area, so nothing replaces the file meanwhile.
+struct ValueReader {
+    path: Option<PathBuf>,
+    file: Option<File>,
+}
+
+impl ValueReader {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path, file: None }
+    }
+
+    /// The JSON of the value of the key.
+    fn read<'a>(&mut self, key: &str, value: &'a StoredValue) -> Result<Cow<'a, str>, ReadError> {
+        let (offset, length, hash) = match value {
+            StoredValue::InMemory(value_json) => return Ok(Cow::Borrowed(value_json)),
+            StoredValue::InFile { offset, length, hash } => (*offset, *length, *hash),
+        };
+        let path = self.path.as_ref().expect("only an area with a file has values in it");
+        let read_error = |error: std::io::Error| match error.kind() {
+            ErrorKind::UnexpectedEof => ReadError::FileChanged,
+            // NB: The key tells the extension what to remove if the value stays unreadable, as every change of the area
+            //     needs the values that it does not touch.
+            _ => {
+                let message = format!("The value of {} could not be read", json_string(key));
+                ReadError::Failed(file_error(&message, path, error))
+            }
+        };
+        if self.file.is_none() {
+            self.file = Some(File::open(path).map_err(read_error)?);
+        }
+        let file = self.file.as_mut().expect("the file was opened");
+        let mut bytes = vec![0; length];
+        file.seek(SeekFrom::Start(offset)).map_err(read_error)?;
+        file.read_exact(&mut bytes).map_err(read_error)?;
+        // NB: The stamp of a file can be that of the one it replaced, where the time of a file is coarse.
+        if hash_of(&bytes) != hash {
+            return Err(ReadError::FileChanged);
+        }
+        let value_json = String::from_utf8(bytes).map_err(|_| ReadError::FileChanged)?;
+        Ok(Cow::Owned(value_json))
+    }
+}
+
+/// The representation of an item is separate from its value. No string, object or key of the extension itself
+/// can be mistaken for a structured clone, including in an existing profile.
+#[derive(Debug)]
+struct Item<T> {
+    data: T,
+    structured: bool,
+}
+
+impl<T> Item<T> {
+    fn new(data: T, structured: bool) -> Self {
+        Self { data, structured }
+    }
+}
+
+impl Item<StoredValue> {
+    // A null among the encoded strings stands for undefined. It is small enough to always be in memory.
+    fn is_undefined(&self) -> bool {
+        self.structured && matches!(&self.data, StoredValue::InMemory(text) if text == "null")
+    }
+}
+
+type StoredItems = BTreeMap<String, Item<StoredValue>>;
+type ReplacedItems = Vec<(String, Option<Item<StoredValue>>)>;
+type PendingChanges = Vec<(String, Option<Item<String>>)>;
+
+/// Both the file and the API carry an object of JSON items, or a pair of objects with the structured clones in
+/// the second. Keep the existing format as long as all of the items are JSON.
+struct ItemGroups<'a> {
+    json: &'a Map<String, Value>,
+    clones: Option<&'a Map<String, Value>>,
+}
+
+impl<'a> ItemGroups<'a> {
+    fn parse(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Object(json) => Some(Self { json, clones: None }),
+            Value::Array(groups) => {
+                let [Value::Object(json), Value::Object(clones)] = groups.as_slice() else {
+                    return None;
+                };
+                if clones
+                    .iter()
+                    .any(|(key, value)| json.contains_key(key) || !(value.is_string() || value.is_null()))
+                {
+                    return None;
+                }
+                Some(Self {
+                    json,
+                    clones: Some(clones),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<(&Value, bool)> {
+        if let Some(value) = self.json.get(key) {
+            Some((value, false))
+        } else {
+            Some((self.clones?.get(key)?, true))
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&String, &Value, bool)> {
+        let json = self.json.iter().map(|(key, value)| (key, value, false));
+        let clones = self.clones.into_iter().flatten().map(|(key, value)| (key, value, true));
+        json.chain(clones)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Items {
-    /// The JSON of each value, by key.
-    values: BTreeMap<String, String>,
+    values: StoredItems,
     bytes_in_use: usize,
 }
 
 /// The size of an item, for the quotas and getBytesInUse(): the length of its key and of the JSON of its value, in bytes
 /// of UTF-8.
 // INTEROP: The key counts without the quotes and escapes that it has in JSON, as in other browsers.
-fn item_size(key: &str, value_json: &str) -> usize {
-    key.len() + value_json.len()
+fn item_size(key: &str, value_length: usize) -> usize {
+    key.len() + value_length
 }
 
 impl Items {
+    /// The items of a file that holds the text.
     fn parse(text: &[u8]) -> Option<Self> {
-        let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(text) else {
-            return None;
-        };
+        let value: Value = serde_json::from_slice(text).ok()?;
+        let groups = ItemGroups::parse(&value)?;
         let mut items = Self::default();
-        for (key, value) in object {
+        // NB: The browser writes the items in the order of their keys, without spaces. In a file that something else
+        //     wrote in another form, the values from there on are not found where they would be, and stay in memory.
+        let mut rest = match (groups.clones.is_some(), groups.json.is_empty()) {
+            (false, _) => text.strip_prefix(b"{"),
+            (true, false) => text.strip_prefix(b"[{"),
+            (true, true) => text.strip_prefix(b"[{},{"),
+        };
+        for (key, value, structured) in groups.entries() {
             let value_json = value.to_string();
-            items.bytes_in_use += item_size(&key, &value_json);
-            items.values.insert(key, value_json);
+            items.bytes_in_use += item_size(key, value_json.len());
+            let at_value = rest
+                .and_then(|rest| rest.strip_prefix(json_string(key).as_bytes()))
+                .and_then(|rest| rest.strip_prefix(b":"));
+            rest = at_value
+                .and_then(|at_value| at_value.strip_prefix(value_json.as_bytes()))
+                .and_then(|rest| {
+                    rest.strip_prefix(b"},{")
+                        .or_else(|| rest.strip_prefix(b","))
+                        .or_else(|| rest.strip_prefix(b"}"))
+                });
+            let value = match at_value {
+                Some(at_value) if rest.is_some() => {
+                    StoredValue::at(text.len() - at_value.len(), Cow::Owned(value_json))
+                }
+                _ => StoredValue::InMemory(value_json),
+            };
+            items.values.insert(key.clone(), Item::new(value, structured));
         }
         Some(items)
     }
 
-    fn serialize(&self) -> String {
-        let mut text = String::from("{");
-        for (index, (key, value_json)) in self.values.iter().enumerate() {
-            if index > 0 {
-                text.push(',');
+    /// The text of a file that holds the items, and the values as they are kept once it was written.
+    fn serialize(&self, reader: &mut ValueReader) -> Result<(String, StoredItems), ReadError> {
+        let mut text = String::with_capacity(self.bytes_in_use + 8 * self.values.len() + 2);
+        let mut values = BTreeMap::new();
+        let has_clones = self.values.values().any(|item| item.structured);
+        let mut write_group = |text: &mut String, structured| -> Result<(), ReadError> {
+            text.push('{');
+            let group = self.values.iter().filter(|(_, item)| item.structured == structured);
+            for (index, (key, item)) in group.enumerate() {
+                if index > 0 {
+                    text.push(',');
+                }
+                text.push_str(&json_string(key));
+                text.push(':');
+                let offset = text.len();
+                let value_json = reader.read(key, &item.data)?;
+                text.push_str(&value_json);
+                values.insert(key.clone(), Item::new(StoredValue::at(offset, value_json), structured));
             }
-            text.push_str(&json_string(key));
-            text.push(':');
-            text.push_str(value_json);
+            text.push('}');
+            Ok(())
+        };
+        if has_clones {
+            text.push('[');
         }
-        text.push('}');
-        text
+        write_group(&mut text, false)?;
+        if has_clones {
+            text.push(',');
+            write_group(&mut text, true)?;
+            text.push(']');
+        }
+        Ok((text, values))
     }
 
-    /// Sets the value of the key, or removes the key, and returns the JSON of what it had.
-    fn replace(&mut self, key: &str, value_json: Option<String>) -> Option<String> {
-        if let Some(value_json) = &value_json {
-            self.bytes_in_use += item_size(key, value_json);
+    /// Sets the value of the key, or removes the key, and returns what it had.
+    fn replace(&mut self, key: &str, value: Option<Item<StoredValue>>) -> Option<Item<StoredValue>> {
+        if let Some(value) = &value {
+            self.bytes_in_use += item_size(key, value.data.len());
         }
-        let old_value = match value_json {
-            Some(value_json) => self.values.insert(key.to_owned(), value_json),
+        let old_value = match value {
+            Some(value) => self.values.insert(key.to_owned(), value),
             None => self.values.remove(key),
         };
         if let Some(old_value) = &old_value {
-            self.bytes_in_use -= item_size(key, old_value);
+            self.bytes_in_use -= item_size(key, old_value.data.len());
         }
         old_value
     }
 }
 
 /// A change of an item: its key, the JSON of what it had, and the JSON of what it has.
-type Change = (String, Option<String>, Option<String>);
+type Change = (String, Option<Item<String>>, Option<Item<String>>);
 
 fn changes_json(changes: &[Change], area: AreaName) -> Option<String> {
     if changes.is_empty() {
@@ -236,15 +454,23 @@ fn changes_json(changes: &[Change], area: AreaName) -> Option<String> {
         text.push_str(&json_string(key));
         text.push_str(":{");
         if let Some(old_value) = old_value {
-            text.push_str("\"oldValue\":");
-            text.push_str(old_value);
+            text.push_str(if old_value.structured {
+                "\"oldClone\":"
+            } else {
+                "\"oldValue\":"
+            });
+            text.push_str(&old_value.data);
         }
         if let Some(new_value) = new_value {
             if old_value.is_some() {
                 text.push(',');
             }
-            text.push_str("\"newValue\":");
-            text.push_str(new_value);
+            text.push_str(if new_value.structured {
+                "\"newClone\":"
+            } else {
+                "\"newValue\":"
+            });
+            text.push_str(&new_value.data);
         }
         text.push('}');
     }
@@ -293,6 +519,13 @@ fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
     }))
 }
 
+/// The message of an error with a file, for the extension and its content scripts. The path of the file, which can have
+/// the name of the user, only goes to the log of the browser.
+fn file_error(message: &str, file: &Path, error: impl std::fmt::Display) -> String {
+    eprintln!("{message}: {}: {error}", file.display());
+    message.to_owned()
+}
+
 struct Area {
     name: AreaName,
     quotas: Quotas,
@@ -316,12 +549,14 @@ impl Area {
         }
     }
 
-    /// Takes the lock of the area's file, if it has one, which is released when the returned file closes.
-    fn lock(&self) -> Result<Option<std::fs::File>, String> {
-        self.file
-            .as_ref()
-            .map(|file| profile_files::lock(&lock_path(file), MissingDirectory::Fail))
-            .transpose()
+    /// Takes the lock of the area's file, if it has one.
+    fn lock(&self) -> Result<Option<FileLock>, String> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        lock_storage_file(file)
+            .map(Some)
+            .map_err(|error| file_error("The storage could not be locked", file, error))
     }
 
     /// The items, under the lock of the area, which are read from the file if it was replaced since they last were. A
@@ -333,7 +568,7 @@ impl Area {
         let Some(file) = self.file.clone() else {
             return Ok(&mut self.items.get_or_insert_with(|| (Items::default(), None)).0);
         };
-        let read_error = |error: std::io::Error| format!("{} could not be read: {error}", file.display());
+        let read_error = |error: std::io::Error| file_error("The storage could not be read", &file, error);
         let stamp = file_stamp(&file).map_err(read_error)?;
         if self.items.as_ref().is_none_or(|(_, read_stamp)| *read_stamp != stamp) {
             self.items = None;
@@ -355,7 +590,13 @@ impl Area {
                         Items::default()
                     }
                     Err(ResourcePathError::NotFound) if !file.exists() => Items::default(),
-                    Err(_) => return Err(format!("{} could not be read", file.display())),
+                    Err(error) => {
+                        return Err(file_error(
+                            "The storage could not be read",
+                            &file,
+                            format_args!("{error:?}"),
+                        ));
+                    }
                 },
             };
             let stamp = file_stamp(&file).map_err(read_error)?;
@@ -364,17 +605,21 @@ impl Area {
         Ok(&mut self.items.as_mut().expect("the items were read").0)
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), ReadError> {
         let Some(file) = self.file.clone() else {
             return Ok(());
         };
-        let text = self.items()?.serialize();
+        // NB: The reader closes the file before it is replaced.
+        let (text, values) = self.items()?.serialize(&mut ValueReader::new(Some(file.clone())))?;
         profile_files::replace(&file, text.as_bytes(), MissingDirectory::Fail)
-            .map_err(|error| format!("Could not write {}: {error}", file.display()))?;
+            .map_err(|error| file_error("The storage could not be written", &file, error))?;
         // NB: The items are read again if the file cannot be told apart from another, which is never the case on a
         //     platform where each write makes a new file.
         match (file_stamp(&file), &mut self.items) {
-            (Ok(stamp), Some((_, read_stamp))) => *read_stamp = stamp,
+            (Ok(stamp), Some((items, read_stamp))) => {
+                items.values = values;
+                *read_stamp = stamp;
+            }
             _ => self.items = None,
         }
         Ok(())
@@ -383,23 +628,44 @@ impl Area {
     // Makes the changes, if the area can keep them, and writes them to the file. Nothing changes if that fails. A quota
     // fails only a change that adds bytes or items, so that an area over its quota, as one that lost the
     // unlimitedStorage permission, can still be made smaller.
-    fn change(&mut self, changes: Vec<(String, Option<String>)>) -> Result<Outcome, String> {
+    fn change(&mut self, changes: PendingChanges) -> Result<Outcome, ReadError> {
         let quotas = self.quotas;
+        let mut reader = ValueReader::new(self.file.clone());
         let items = self.items()?;
         let (bytes_before, items_before) = (items.bytes_in_use, items.values.len());
         let mut made: Vec<Change> = Vec::new();
+        let mut replaced: ReplacedItems = Vec::new();
         for (key, value_json) in changes {
             if let (Some(value_json), Some(bytes_per_item)) = (&value_json, quotas.bytes_per_item)
-                && item_size(&key, value_json) > bytes_per_item
+                && item_size(&key, value_json.data.len()) > bytes_per_item
             {
-                undo(items, made);
-                return Err("QUOTA_BYTES_PER_ITEM quota exceeded".to_owned());
+                undo(items, replaced);
+                return Err("QUOTA_BYTES_PER_ITEM quota exceeded".to_owned().into());
             }
-            if items.values.get(&key) == value_json.as_ref() {
-                continue;
-            }
-            let old_value = items.replace(&key, value_json.clone());
-            made.push((key, old_value, value_json));
+            let saved = items.values.get(&key);
+            let old_value_json = match saved.map(|item| reader.read(&key, &item.data)).transpose() {
+                Ok(old_value_json) => {
+                    let structured = saved.is_some_and(|item| item.structured);
+                    if old_value_json.as_deref() == value_json.as_ref().map(|item| item.data.as_str())
+                        && structured == value_json.as_ref().is_some_and(|item| item.structured)
+                    {
+                        continue;
+                    }
+                    old_value_json.map(|data| Item::new(data.into_owned(), structured))
+                }
+                Err(ReadError::FileChanged) => {
+                    undo(items, replaced);
+                    return Err(ReadError::FileChanged);
+                }
+                // NB: A value that cannot be read can still be replaced or removed. The change then goes without it.
+                Err(ReadError::Failed(_)) => None,
+            };
+            let new_value = value_json
+                .as_ref()
+                .map(|item| Item::new(StoredValue::InMemory(item.data.clone()), item.structured));
+            let old_value = items.replace(&key, new_value);
+            replaced.push((key.clone(), old_value));
+            made.push((key, old_value_json, value_json));
         }
         let error = if items.bytes_in_use > bytes_before && items.bytes_in_use > quotas.bytes {
             Some("QUOTA_BYTES quota exceeded".to_owned())
@@ -411,14 +677,16 @@ impl Area {
             None
         };
         if let Some(error) = error {
-            undo(items, made);
-            return Err(error);
+            undo(items, replaced);
+            return Err(error.into());
         }
+        // NB: The file is replaced below, which nothing may have open then.
+        drop(reader);
         if !made.is_empty()
             && let Err(error) = self.save()
         {
             if let Some((items, _)) = &mut self.items {
-                undo(items, made);
+                undo(items, replaced);
             }
             return Err(error);
         }
@@ -427,6 +695,20 @@ impl Area {
 
     fn handle(&mut self, function: &str, arguments: &[Value]) -> Result<Outcome, String> {
         let _lock = self.lock()?;
+        let mut result = self.handle_under_lock(function, arguments);
+        // NB: Nothing changed if the file turned out not to be the one that the items were read from, so the call can be
+        //     made again with what the file has now.
+        if result == Err(ReadError::FileChanged) {
+            self.items = None;
+            result = self.handle_under_lock(function, arguments);
+        }
+        result.map_err(|error| match error {
+            ReadError::FileChanged => "The storage changed while it was read".to_owned(),
+            ReadError::Failed(error) => error,
+        })
+    }
+
+    fn handle_under_lock(&mut self, function: &str, arguments: &[Value]) -> Result<Outcome, ReadError> {
         let argument = |count: usize| -> Result<&Value, String> {
             if arguments.len() != count {
                 return Err("Wrong number of arguments".to_owned());
@@ -439,21 +721,46 @@ impl Area {
             "get" => {
                 let (keys, defaults) = match arguments {
                     [keys] => (keys, None),
-                    [keys, Value::Object(defaults)] => (keys, Some(defaults)),
-                    [_, _] => return Err("The defaults are not an object".to_owned()),
-                    _ => return Err("Wrong number of arguments".to_owned()),
+                    [keys, defaults] => (
+                        keys,
+                        Some(ItemGroups::parse(defaults).ok_or_else(|| "The defaults are not an object".to_owned())?),
+                    ),
+                    _ => return Err("Wrong number of arguments".to_owned().into()),
                 };
+                // INTEROP: Firefox includes an undefined local item in get() and getKeys(), but an
+                //          explicit request for its key behaves as if that key were missing.
+                let skip_undefined = self.name == AreaName::Local && !keys.is_null();
+                let mut reader = ValueReader::new(self.file.clone());
                 let items = self.items()?;
-                let mut result = Map::new();
+                let mut result = String::from("{");
+                let mut clones = String::from("{");
                 for key in keys_of(keys, items)? {
-                    if let Some(value_json) = items.values.get(key) {
-                        let value = serde_json::from_str(value_json).map_err(|error| error.to_string())?;
-                        result.insert(key.to_owned(), value);
-                    } else if let Some(default) = defaults.and_then(|defaults| defaults.get(key)) {
-                        result.insert(key.to_owned(), default.clone());
+                    let item = items
+                        .values
+                        .get(key)
+                        .filter(|item| !skip_undefined || !item.is_undefined());
+                    let (value_json, structured) = if let Some(item) = item {
+                        (reader.read(key, &item.data)?, item.structured)
+                    } else if let Some((default, structured)) = defaults.as_ref().and_then(|defaults| defaults.get(key))
+                    {
+                        (Cow::Owned(default.to_string()), structured)
+                    } else {
+                        continue;
+                    };
+                    let output = if structured { &mut clones } else { &mut result };
+                    if output.len() > 1 {
+                        output.push(',');
                     }
+                    output.push_str(&json_string(key));
+                    output.push(':');
+                    output.push_str(&value_json);
                 }
-                Ok(Outcome::Result(Value::Object(result).to_string()))
+                result.push('}');
+                if clones.len() > 1 {
+                    clones.push('}');
+                    result = format!("[{result},{clones}]");
+                }
+                Ok(Outcome::Result(result))
             }
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/getKeys
             "getKeys" => {
@@ -469,19 +776,20 @@ impl Area {
                     Value::Null => items.bytes_in_use,
                     _ => keys_of(keys, items)?
                         .into_iter()
-                        .filter_map(|key| items.values.get(key).map(|value_json| item_size(key, value_json)))
+                        .filter_map(|key| items.values.get(key).map(|value| item_size(key, value.data.len())))
                         .sum(),
                 };
                 Ok(Outcome::Result(bytes.to_string()))
             }
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/set
             "set" => {
-                let Value::Object(values) = argument(1)? else {
-                    return Err("The items are not an object".to_owned());
-                };
+                let values = ItemGroups::parse(argument(1)?).ok_or_else(|| "The items are not an object".to_owned())?;
+                if self.name == AreaName::Sync && values.clones.is_some() {
+                    return Err("Synchronized values must be JSON".to_owned().into());
+                }
                 let changes = values
-                    .iter()
-                    .map(|(key, value)| (key.clone(), Some(value.to_string())))
+                    .entries()
+                    .map(|(key, value, structured)| (key.clone(), Some(Item::new(value.to_string(), structured))))
                     .collect();
                 self.change(changes)
             }
@@ -489,7 +797,7 @@ impl Area {
             "remove" => {
                 let keys = argument(1)?;
                 if keys.is_null() {
-                    return Err("The keys are not valid".to_owned());
+                    return Err("The keys are not valid".to_owned().into());
                 }
                 let items = self.items()?;
                 let changes = keys_of(keys, items)?
@@ -505,13 +813,16 @@ impl Area {
                 let changes = items.values.keys().map(|key| (key.clone(), None)).collect();
                 self.change(changes)
             }
-            _ => Err(format!("storage.{}.{function}() is not supported", self.name.as_str())),
+            _ => Err(format!("storage.{}.{function}() is not supported", self.name.as_str()).into()),
         }
     }
 }
 
-fn lock_path(file: &Path) -> PathBuf {
-    file.with_extension("json.lock")
+fn lock_storage_file(file: &Path) -> Result<FileLock, String> {
+    // Hold the first lock only while taking the second. A waiter can then take the first lock during a write,
+    // so the writer can't take the second lock again before the waiter gets it.
+    let _turn = profile_files::lock(&file.with_extension("json.wait.lock"), MissingDirectory::Fail)?;
+    profile_files::lock(&file.with_extension("json.lock"), MissingDirectory::Fail)
 }
 
 /// The areas whose items are kept in files.
@@ -526,7 +837,7 @@ fn file_of(directory: &Path, area: AreaName) -> PathBuf {
 pub fn delete_directory(directory: &Path) -> Result<(), String> {
     let mut locks = Vec::new();
     for area in AREAS_WITH_FILES {
-        match profile_files::lock(&lock_path(&file_of(directory, area)), MissingDirectory::Fail) {
+        match lock_storage_file(&file_of(directory, area)) {
             Ok(lock) => locks.push(lock),
             Err(_) if !directory.exists() => return Ok(()),
             Err(error) => return Err(error),
@@ -542,6 +853,7 @@ pub fn delete_directory(directory: &Path) -> Result<(), String> {
 
 /// Renames the file that is not valid to one that no other has, next to it.
 fn keep_aside(file: &Path) -> Result<(), String> {
+    const NOT_KEPT_ASIDE: &str = "The storage is not valid, and could not be kept aside";
     for number in 1..1000 {
         let mut name = file.file_name().unwrap_or_default().to_os_string();
         name.push(format!(".corrupt-{number}"));
@@ -549,14 +861,14 @@ fn keep_aside(file: &Path) -> Result<(), String> {
         if aside.exists() {
             continue;
         }
-        return std::fs::rename(file, &aside)
-            .map_err(|error| format!("{} is not valid, and could not be kept aside: {error}", file.display()));
+        return std::fs::rename(file, &aside).map_err(|error| file_error(NOT_KEPT_ASIDE, file, error));
     }
-    Err(format!("{} is not valid, and could not be kept aside", file.display()))
+    Err(file_error(NOT_KEPT_ASIDE, file, "every name is taken"))
 }
 
-fn undo(items: &mut Items, made: Vec<Change>) {
-    for (key, old_value, _) in made.into_iter().rev() {
+/// Puts back what the items had before the changes that replaced it, in the order that they were made.
+fn undo(items: &mut Items, replaced: ReplacedItems) {
+    for (key, old_value) in replaced.into_iter().rev() {
         items.replace(&key, old_value);
     }
 }
@@ -592,7 +904,7 @@ fn read_access_levels(file: &Path) -> ([Option<AccessLevel>; 3], Option<FileStam
 /// The access levels in the file, and its stamp, as `read_access_levels()` reads them, or an error if the file exists
 /// but cannot be read.
 fn try_read_access_levels(file: &Path) -> Result<([Option<AccessLevel>; 3], Option<FileStamp>), String> {
-    let read_error = |error: std::io::Error| format!("{} could not be read: {error}", file.display());
+    let read_error = |error: std::io::Error| file_error("The access levels could not be read", file, error);
     let stamp = file_stamp(file).map_err(read_error)?;
     if stamp.is_none() {
         return Ok(([None; 3], None));
@@ -607,7 +919,13 @@ fn try_read_access_levels(file: &Path) -> Result<([Option<AccessLevel>; 3], Opti
         {
             return Ok(([None; 3], None));
         }
-        Err(_) => return Err(format!("{} could not be read", file.display())),
+        Err(error) => {
+            return Err(file_error(
+                "The access levels could not be read",
+                file,
+                format_args!("{error:?}"),
+            ));
+        }
     };
     let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&text) else {
         return Ok((CLOSED_ACCESS_LEVELS, None));
@@ -689,7 +1007,8 @@ impl ExtensionStorage {
         };
         // NB: Other processes of the profile may set the levels of other areas, so the file is read again under its
         //     lock, and written with the one level changed.
-        let _lock = profile_files::lock(&lock_path(&file), MissingDirectory::Fail)?;
+        let _lock = lock_storage_file(&file)
+            .map_err(|error| file_error("The access levels could not be locked", &file, error))?;
         // NB: A file that cannot be read stays as it is, so that its levels come back once it can be read again. One that
         //     is not valid is replaced, with every other area kept from content scripts.
         let (mut levels, _) = try_read_access_levels(&file)?;
@@ -705,7 +1024,7 @@ impl ExtensionStorage {
             Value::Object(object).to_string().as_bytes(),
             MissingDirectory::Fail,
         )
-        .map_err(|error| format!("Could not write {}: {error}", file.display()))?;
+        .map_err(|error| file_error("The access levels could not be written", &file, error))?;
         *self.access_levels.get_mut() = read_access_levels(&file);
         Ok(())
     }
@@ -1047,7 +1366,8 @@ mod tests {
                 scope.spawn(move || {
                     for index in 0..50 {
                         let items = format!(r#"[{{"{writer} {index}":{index}}}]"#);
-                        assert!(call(&mut storage, AreaName::Local, "set", &items).is_ok());
+                        // The other writer can keep the lock busy until a call gives up, which changes nothing.
+                        assert!((0..30).any(|_| call(&mut storage, AreaName::Local, "set", &items).is_ok()));
                     }
                 });
             }
@@ -1098,5 +1418,146 @@ mod tests {
         assert!(call(&mut storage, AreaName::Sync, "get", "[null]").is_err());
         assert!(!storage_directory.exists());
         delete_directory(&storage_directory).unwrap();
+    }
+
+    /// The keys of the values that are only in the file, once the area was read.
+    fn keys_in_file(storage: &ExtensionStorage) -> Vec<String> {
+        let (items, _) = storage.local.items.as_ref().unwrap();
+        let in_file = |value: &StoredValue| matches!(value, StoredValue::InFile { .. });
+        let keys = items.values.iter().filter(|(_, value)| in_file(&value.data));
+        keys.map(|(key, _)| key.clone()).collect()
+    }
+
+    #[test]
+    fn large_values_stay_in_the_file() {
+        let directory = TemporaryDirectory::new("storage-large-values");
+        // NB: The escapes and the characters of several bytes make the length of the JSON differ from that of the text.
+        let large = |letter: &str| format!("{}\"\\\n\u{e9}\u{1f600}", letter.repeat(LARGEST_VALUE_IN_MEMORY));
+        let mut storage = ExtensionStorage::new(Some(directory.path.clone()), false);
+        let items = json!({"a": large("a"), "b": 1, "c": [large("c")], "d": large("d")}).to_string();
+        call(&mut storage, AreaName::Local, "set", &format!("[{items}]")).unwrap();
+        assert_eq!(keys_in_file(&storage), ["a", "c", "d"]);
+        assert_eq!(get(&mut storage, AreaName::Local, "null"), items);
+
+        // The values move in the file as items before them change, and the change has what the item had.
+        let outcome = call(&mut storage, AreaName::Local, "set", r#"[{"a": "small"}]"#).unwrap();
+        let changes = json!([{"a": {"oldValue": large("a"), "newValue": "small"}}, "local"]);
+        assert_eq!(outcome, Outcome::Changed(Some(changes.to_string())));
+        call(&mut storage, AreaName::Local, "remove", r#"["b"]"#).unwrap();
+        let items = json!({"a": "small", "c": [large("c")], "d": large("d")}).to_string();
+        assert_eq!(get(&mut storage, AreaName::Local, "null"), items);
+        assert_eq!(keys_in_file(&storage), ["c", "d"]);
+
+        // Setting what an item already has is no change.
+        let same = format!("[{}]", json!({"d": large("d")}));
+        assert_eq!(
+            call(&mut storage, AreaName::Local, "set", &same).unwrap(),
+            Outcome::Changed(None)
+        );
+
+        // A change that fails leaves the values where they are.
+        let too_large = format!("[{}]", json!({"c": 1, "z": "z".repeat(LOCAL_QUOTA_BYTES)}));
+        assert!(call(&mut storage, AreaName::Local, "set", &too_large).is_err());
+        assert_eq!(get(&mut storage, AreaName::Local, "null"), items);
+
+        let mut other = ExtensionStorage::new(Some(directory.path.clone()), false);
+        assert_eq!(get(&mut other, AreaName::Local, "null"), items);
+        assert_eq!(keys_in_file(&other), ["c", "d"]);
+        let bytes = |storage: &mut ExtensionStorage| call(storage, AreaName::Local, "getBytesInUse", "[null]").unwrap();
+        assert_eq!(bytes(&mut other), bytes(&mut storage));
+    }
+
+    #[test]
+    fn large_values_that_something_else_wrote_are_read_as_they_are_kept() {
+        let directory = TemporaryDirectory::new("storage-large-values-of-others");
+        let numbers = vec!["1"; LARGEST_VALUE_IN_MEMORY];
+        let text = format!(r#"{{ "a" : [ {} ], "b": 2 }}"#, numbers.join(" , "));
+        std::fs::write(file_of(&directory.path, AreaName::Local), text).unwrap();
+        let mut storage = ExtensionStorage::new(Some(directory.path.clone()), false);
+        let items = format!(r#"{{"a":[{}],"b":2}}"#, numbers.join(","));
+        assert_eq!(get(&mut storage, AreaName::Local, "null"), items);
+        assert!(keys_in_file(&storage).is_empty());
+        call(&mut storage, AreaName::Local, "set", r#"[{"b": 3}]"#).unwrap();
+        assert_eq!(keys_in_file(&storage), ["a"]);
+        assert_eq!(
+            get(&mut storage, AreaName::Local, "null"),
+            items.replace("\"b\":2", "\"b\":3")
+        );
+    }
+
+    #[test]
+    fn a_file_with_the_stamp_of_another_is_read_again() {
+        let directory = TemporaryDirectory::new("storage-same-stamp");
+        let mut first = ExtensionStorage::new(Some(directory.path.clone()), false);
+        let mut second = ExtensionStorage::new(Some(directory.path.clone()), false);
+        let [a, b] = ["a", "b"].map(|letter| letter.repeat(LARGEST_VALUE_IN_MEMORY));
+        let set = |items: &Value| format!("[{items}]");
+        call(&mut first, AreaName::Local, "set", &set(&json!({"x": a, "y": b}))).unwrap();
+        let swapped = json!({"x": b, "y": a});
+        let write_with_same_stamp = |first: &mut ExtensionStorage, second: &mut ExtensionStorage, items: &Value| {
+            call(second, AreaName::Local, "set", &set(items)).unwrap();
+            first.local.items.as_mut().unwrap().1 = file_stamp(&file_of(&directory.path, AreaName::Local)).unwrap();
+        };
+        write_with_same_stamp(&mut first, &mut second, &swapped);
+        assert_eq!(get(&mut first, AreaName::Local, "null"), swapped.to_string());
+
+        // A change keeps what the file has, too.
+        let items = json!({"x": a, "y": b});
+        write_with_same_stamp(&mut first, &mut second, &items);
+        call(&mut first, AreaName::Local, "set", r#"[{"z": 1}]"#).unwrap();
+        let items = json!({"x": a, "y": b, "z": 1}).to_string();
+        assert_eq!(get(&mut second, AreaName::Local, "null"), items);
+    }
+
+    #[test]
+    fn objects_keep_keys_that_a_json_library_could_give_a_meaning() {
+        let directory = TemporaryDirectory::new("storage-private-keys");
+        let mut storage = ExtensionStorage::new(Some(directory.path.clone()), false);
+        let items = r#"{"a":{"$serde_json::private::RawValue":"[1]"},"b":{"$serde_json::private::Number":"1"}}"#;
+        call(&mut storage, AreaName::Local, "set", &format!("[{items}]")).unwrap();
+        let mut other = ExtensionStorage::new(Some(directory.path.clone()), false);
+        assert_eq!(get(&mut other, AreaName::Local, "null"), items);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_is_named() {
+        let directory = TemporaryDirectory::new("storage-unreadable");
+        let mut reader = ValueReader::new(Some(directory.path.join("missing.json")));
+        let value = StoredValue::at(0, Cow::Owned("1".repeat(LARGEST_VALUE_IN_MEMORY + 1)));
+        let Err(ReadError::Failed(error)) = reader.read("the key", &value) else {
+            panic!("the value is read");
+        };
+        assert_eq!(error, r#"The value of "the key" could not be read"#);
+    }
+
+    #[test]
+    fn errors_do_not_tell_where_the_profile_is() {
+        let directory = TemporaryDirectory::new("storage-error-paths");
+        let storage_directory = directory.path.join("Storage");
+        let mut storage = ExtensionStorage::new(Some(storage_directory.clone()), false);
+        let error = |result: Result<Outcome, String>| result.err().expect("the call fails");
+
+        // A directory in the place of a file cannot be read.
+        std::fs::create_dir(file_of(&storage_directory, AreaName::Local)).unwrap();
+        std::fs::create_dir(storage_directory.join(ACCESS_LEVELS_FILE)).unwrap();
+        let unreadable = "The storage could not be read";
+        assert_eq!(error(call(&mut storage, AreaName::Local, "get", "[null]")), unreadable);
+        assert_eq!(
+            error(call(&mut storage, AreaName::Local, "set", r#"[{"a":1}]"#)),
+            unreadable
+        );
+        assert_eq!(
+            storage.set_access_level(AreaName::Local, AccessLevel::TrustedContexts),
+            Err("The access levels could not be read".to_owned())
+        );
+
+        // Nothing can be locked in a directory that is gone.
+        std::fs::remove_dir_all(&storage_directory).unwrap();
+        let unlocked = "The storage could not be locked";
+        assert_eq!(error(call(&mut storage, AreaName::Local, "get", "[null]")), unlocked);
+        assert_eq!(
+            storage.set_access_level(AreaName::Local, AccessLevel::TrustedContexts),
+            Err("The access levels could not be locked".to_owned())
+        );
     }
 }

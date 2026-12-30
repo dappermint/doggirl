@@ -16,8 +16,8 @@
 #include <AK/Time.h>
 #include <Compositor/Forward.h>
 #include <Compositor/VideoFrameView.h>
-#include <LibCompositing/DisplayList/DisplayListResourceIds.h>
 #include <LibCompositing/Forward.h>
+#include <LibCompositing/ResourceIds.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/Size.h>
@@ -42,7 +42,7 @@ namespace Compositor {
 struct TextBlobCacheKey {
     u64 font_id { 0 };
     u32 scale_bits { 0 };
-    u8 font_smoothing { 0 };
+    Compositing::FontSmoothing font_smoothing {};
     bool uses_lcd_text { false };
     u64 glyph_hash { 0 };
 
@@ -80,10 +80,10 @@ public:
     void forget_fonts(ReadonlySpan<u64> font_ids);
     // Drops everything made from these image frames, which are no longer drawn.
     void forget_image_frames(ReadonlySpan<u64> image_frame_ids);
-    // Drops the images made from the image frames, which are made again from the frames when they are next drawn.
-    void forget_images_of_image_frames();
-    // Drops the image made from the frame of a video sink that is no longer drawn.
-    void forget_video_sink(Media::VideoSinkHandle);
+    // Drops every image, which is made again from its image frame or video frame when that is next drawn.
+    void forget_images();
+    // Drops the images made from the frames of every video sink but these, which are the ones still drawn.
+    void keep_only_video_sinks(ReadonlySpan<u64> drawn_video_sink_handles);
 
     enum class ImageRendition {
         Primary,
@@ -93,7 +93,7 @@ public:
     // The image of the frame that the video sink shows. The image can be larger than the frame, whose visible size is
     // the part of it to draw.
     sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, RetainedVideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size);
-    sk_sp<SkTextBlob> text_blob(Gfx::Font const&, Compositing::FontResourceId, float scale, ReadonlySpan<Compositing::DisplayListGlyph>, u8 font_smoothing, bool uses_lcd_text = false);
+    sk_sp<SkTextBlob> text_blob(Gfx::FFI::FontFacts const&, Compositing::FontResourceId, float scale, ReadonlySpan<Compositing::DisplayListGlyph>, Compositing::FontSmoothing, bool uses_lcd_text = false);
 
     sk_sp<SkImageFilter> layer_image_filter(Compositing::ReplayLayer const&, Function<sk_sp<SkImageFilter>()> const& create);
     sk_sp<SkImageFilter> backdrop_image_filter(Compositing::ReplayLayer const&, Optional<Gfx::FloatRect> blur_edge, bool limited_to_region, Function<sk_sp<SkImageFilter>()> const& create);

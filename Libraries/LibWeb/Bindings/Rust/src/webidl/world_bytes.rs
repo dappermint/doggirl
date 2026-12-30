@@ -12,13 +12,13 @@ use libjs_rust::api::{
     ExternalPrimitiveStorage, ForeignCellSlot, Gc, GcRefCell, Object, OwnedBackingStore, Trace, Value, Vm,
 };
 
-use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::world::{BrandedCallContext, StoredValue};
+use crate::bindings::wrapper_world::WrapperWorld;
 
 /// The ArrayBuffer over the bytes that script of one wrapper world gets.
 #[derive(Trace)]
 struct WorldObject {
-    #[gc(untraced)]
     world: WrapperWorld,
     object: StoredValue,
 }
@@ -72,16 +72,10 @@ impl WorldBytes {
         self.store.size()
     }
 
-    /// A copy of the bytes as they are now. Script of each world writes them through its own buffer, but cannot detach
-    /// them: detaching a buffer over them takes a copy.
-    pub(crate) fn to_vec(&self) -> Vec<u8> {
-        let length = self.len();
-        let mut bytes = vec![0; length];
-        if length != 0 {
-            // SAFETY: The store has `length` bytes, and nothing writes them while they are copied.
-            unsafe { core::ptr::copy_nonoverlapping(self.store.data(), bytes.as_mut_ptr(), length) };
-        }
-        bytes
+    pub(crate) fn base64url_encode(&self) -> ak::Utf16String {
+        // SAFETY: The store owns these bytes and encoding cannot run script that would modify them.
+        let bytes = unsafe { ak::slice_from_raw_parts(self.store.data(), self.len()) };
+        ak::base64::encode(bytes, ak::base64::Alphabet::Url, true)
     }
 
     /// The ArrayBuffer over the bytes of the wrapper world of the call, which the first call in the world creates in

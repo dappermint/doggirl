@@ -8,23 +8,6 @@ use super::pipeline::projection::NoteChanges;
 use super::*;
 
 impl RetainedState {
-    /// Where the cascade of `node` weighs a match from `scope`. Each tree the element is in or slotted into stands at its depth, one deeper than the
-    /// last, so only the element's own shadow tree, after all of those, stands elsewhere.
-    pub(super) fn encapsulation_context(&self, node: StyleNodeID, scope: TreeScopeID) -> u32 {
-        if self.own_shadow_tree(node) != Some(scope) {
-            return self.tree_scope_depth(scope);
-        }
-        let slotted_into = self.scopes_slotted_into(node).count() as u32;
-        self.tree_scope_depth(self.projection.tree_scope(node)) + slotted_into + 1
-    }
-
-    /// The tree the element's shadow root roots, where its `:host` rules decide from.
-    fn own_shadow_tree(&self, node: StyleNodeID) -> Option<TreeScopeID> {
-        self.projection
-            .shadow_root_of(node)
-            .and_then(|shadow_root| self.scope_by_root.get(shadow_root))
-    }
-
     /// Every tree whose `::slotted()` can name this element.
     ///
     /// A slot is itself a slottable, so an element can be assigned to a slot that is assigned to
@@ -55,7 +38,7 @@ impl RetainedState {
 
     /// How deeply a tree scope is encapsulated: the document is zero, a shadow tree inside it one,
     /// and one inside that two. It is where an element's cascade weighs a tree it is in or slotted
-    /// into (`encapsulation_context`), outermost first for a normal declaration and innermost first
+    /// into, outermost first for a normal declaration and innermost first
     /// for an important one.
     #[must_use]
     pub(super) fn tree_scope_depth(&self, tree_scope: TreeScopeID) -> u32 {
@@ -87,7 +70,7 @@ impl RetainedState {
         let tree_scope = self.projection.tree_scope(node);
         let (origin, element_attachment) = match kind {
             ElementDeclarationKind::InlineStyle => (CascadeOrigin::Author, ElementAttachment::InlineStyle),
-            ElementDeclarationKind::PresentationalHint | ElementDeclarationKind::SvgPresentationAttribute => (
+            ElementDeclarationKind::PresentationalHint => (
                 CascadeOrigin::AuthorPresentationalHint,
                 ElementAttachment::PresentationalHint,
             ),
@@ -161,6 +144,9 @@ impl StyleEngine {
         if self.retained.rules.wants_letting_go_of_selectors() {
             self.retained.rules.let_go_of_unnamed_selectors();
         }
+        if self.retained.rules.has_departed_rules() {
+            self.retained.rules.let_go_of_departed_rules();
+        }
     }
 
     pub(super) fn collect_live_style_atoms(&self) -> (HashSet<StyleAtomID>, u64) {
@@ -175,6 +161,10 @@ impl StyleEngine {
         visited += self.retained.rules.collect_atoms(&mut atoms);
         if !self.retained.html_element_namespace.is_none() {
             atoms.insert(self.retained.html_element_namespace);
+        }
+        for (&name, classes) in &self.retained.view_transition_classes {
+            atoms.insert(name);
+            atoms.extend(classes.iter().copied());
         }
         (atoms, visited)
     }
@@ -193,32 +183,34 @@ impl StyleEngine {
                 break;
             }
         }
-        let reclaimable = self.retained.atoms.reclaimable_for_sweep(&live);
-        // NB: The host forgets what its catalogs spell of the reclaimed atoms as it learns of them.
-        self.retained.custom_property_environments.forget_names(&reclaimable);
-        let is_reclaimed = |atom: &StyleAtomID| reclaimable.binary_search(atom).is_ok();
-        if self.retained.tested_attribute_names.iter().any(is_reclaimed) {
-            Arc::make_mut(&mut self.retained.tested_attribute_names).retain(|atom| !is_reclaimed(atom));
-        }
-        let relational_arrival_key_is_reclaimed =
-            |key: &DispatchKey| key.atom().is_some_and(|atom| is_reclaimed(&atom));
-        if self
-            .retained
-            .relational_arrival_keys
-            .keys
-            .iter()
-            .any(relational_arrival_key_is_reclaimed)
-        {
-            let mut keys = self.retained.relational_arrival_keys.keys.clone();
-            keys.extend(self.retained.unresolved_relational_arrival_keys.drain());
-            keys.retain(|key| !relational_arrival_key_is_reclaimed(key));
-            self.retained.replace_relational_arrival_keys(keys);
-        }
-        if self.retained.attribute_value_text_names.iter().any(is_reclaimed) {
-            Arc::make_mut(&mut self.retained.attribute_value_text_names).retain(|atom| !is_reclaimed(atom));
-            self.retained.attribute_value_text_requirements_version += 1;
-        }
-        let reclaimed = self.retained.atoms.finish_sweep(&reclaimable);
+        let retained = &mut self.retained;
+        let reclaimed = retained.atoms.sweep(&live, |reclaimable| {
+            // NB: The host forgets what its catalogs spell of the reclaimed atoms as it learns of them.
+            retained.custom_property_environments.forget_names(reclaimable);
+            let is_reclaimed = |atom: &StyleAtomID| reclaimable.binary_search(atom).is_ok();
+            if retained.tested_attribute_names.iter().any(is_reclaimed) {
+                Arc::make_mut(&mut retained.tested_attribute_names).retain(|atom| !is_reclaimed(atom));
+            }
+            let relational_arrival_key_is_reclaimed =
+                |key: &DispatchKey| key.atom().is_some_and(|atom| is_reclaimed(&atom));
+            if retained
+                .relational_arrival_keys
+                .keys
+                .iter()
+                .any(relational_arrival_key_is_reclaimed)
+            {
+                let mut keys = retained.relational_arrival_keys.keys.clone();
+                keys.extend(retained.unresolved_relational_arrival_keys.drain());
+                keys.retain(|key| !relational_arrival_key_is_reclaimed(key));
+                retained.relational_arrival_keys = Arc::default();
+                retained.unresolved_relational_arrival_keys = keys;
+                retained.relational_arrival_keys_version += 1;
+            }
+            if retained.attribute_value_text_names.iter().any(is_reclaimed) {
+                Arc::make_mut(&mut retained.attribute_value_text_names).retain(|atom| !is_reclaimed(atom));
+                retained.attribute_value_text_requirements_version += 1;
+            }
+        });
         self.retained.counters.bump(Counter::AtomSweeps);
         self.retained.counters.add(Counter::AtomSweepRootSlotsVisited, visited);
         self.retained.counters.add(
@@ -254,6 +246,18 @@ impl StyleEngine {
         transaction.rule_changes = self.commit_staged_program();
         self.settle_tree_at_barrier();
         self.retained.projection.commit_noting(note_changes);
+        if let Some(mut texts) = self.retained.projection.texts.take() {
+            let document = self.retained.document_matching();
+            if texts.needs_update(&self.retained.projection, note_changes) {
+                std::sync::Arc::make_mut(&mut texts).update(
+                    &self.retained.tree,
+                    &mut self.retained.projection,
+                    document,
+                    note_changes,
+                );
+            }
+            self.retained.projection.texts = Some(texts);
+        }
     }
 
     /// Normalize and apply the staged inputs into one transaction. A required style observation

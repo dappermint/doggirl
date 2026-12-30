@@ -8,9 +8,7 @@
 
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
-#include <LibIPC/Forward.h>
 #include <LibURL/Origin.h>
-#include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
@@ -28,24 +26,11 @@ struct PostedMessageDescriptor {
     SerializedTransferRecord serialize_with_transfer_result;
     Variant<Utf16String, URL::Origin> target_origin;
     EnvironmentId incumbent_settings_id;
-    URL::Origin source_origin;
+    // Another environment the posting process shows that is same origin with the incumbent settings object.
+    Optional<EnvironmentId> same_origin_settings_id;
     Optional<CrossProcessId> source_navigable_id;
 };
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::MessageDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::MessageDescriptor> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::PostedMessageDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::PostedMessageDescriptor> decode(Decoder&);
-
-}
+#include <LibWebCommon/HTML/PostedMessageDescriptorCodecs.h>

@@ -237,12 +237,10 @@ impl<K, V> Clone for CowMap<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> CowMap<K, V> {
-    #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -261,8 +259,7 @@ impl<K: Clone + Eq + Hash, V: Clone> CowMap<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let root = self.root.as_deref()?;
-        Node::get(root, hash_of(key), key)
+        Node::get(self.root.as_deref()?, hash_of(key), key)
     }
 
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
@@ -279,8 +276,7 @@ impl<K: Clone + Eq + Hash, V: Clone> CowMap<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let root = self.root.as_mut()?;
-        Node::get_mut(root, hash_of(key), 0, key)
+        Node::get_mut(self.root.as_mut()?, hash_of(key), 0, key)
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
@@ -295,7 +291,6 @@ impl<K: Clone + Eq + Hash, V: Clone> CowMap<K, V> {
         previous
     }
 
-    #[inline]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -351,9 +346,8 @@ impl<K: Clone + Eq + Hash, V: Clone> CowMap<K, V> {
     }
 
     /// Keeps the entries `keep` answers true for.
-    #[inline]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        if self.root.is_none() {
+        if self.is_empty() {
             return;
         }
         let gone: Vec<K> = self
@@ -423,7 +417,6 @@ impl<T: Clone + Eq + Hash> CowSet<T> {
         self.0.heap_size()
     }
 
-    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -446,7 +439,6 @@ impl<T: Clone + Eq + Hash> CowSet<T> {
     }
 
     /// Answers whether the set held `value`.
-    #[inline]
     pub(crate) fn remove<Q>(&mut self, value: &Q) -> bool
     where
         T: Borrow<Q>,

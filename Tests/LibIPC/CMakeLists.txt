@@ -12,7 +12,7 @@ if (UNIX AND NOT APPLE)
     list(APPEND TEST_SOURCES TestTransportSocket.cpp)
 endif()
 if (WIN32)
-    list(APPEND TEST_SOURCES TestHandleBrokerWindows.cpp TestTransportWindows.cpp)
+    list(APPEND TEST_SOURCES TestFileWindows.cpp TestHandleBrokerWindows.cpp TestTransportWindows.cpp)
 endif()
 if (APPLE)
     list(APPEND TEST_SOURCES TestTransportMachPort.cpp)
@@ -41,8 +41,8 @@ list(APPEND TEST_SOURCES
 add_dependencies(TestLibIPC generate_RustConnectionClientEndpoint.h generate_RustConnectionServerEndpoint.h)
 
 if (NOT WIN32)
-    test_rust_crate(MANIFEST_PATH RustEchoServer/Cargo.toml CRATE_NAME rust_echo_server ENVIRONMENT ${rust_echo_environment})
-    add_dependencies(rust_echo_server-test generate_RustEchoServerEndpoint.h)
+    test_rust_crate(MANIFEST_PATH RustEchoServer/Cargo.toml CRATE_NAME rust_echo_server
+        DEPENDS generate_RustEchoServerEndpoint.h)
     test_rust_crate(MANIFEST_PATH ../../Libraries/LibIPC/Rust/Cargo.toml CRATE_NAME libipc_rust)
 endif()
 

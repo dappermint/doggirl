@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The [HTMLConstructor] steps of the interfaces of the HTML elements, which are implemented in C++:
+//! The [HTMLConstructor] steps of the interfaces of the HTML elements:
 //! https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor. The generated bindings of each interface give the
 //! steps what they need of the interface, and Rust/src/html/custom_element_algorithms.rs has
 //! the steps that only change the state of the new element.
@@ -15,40 +15,23 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{ErrorKind, Gc, Object, RawNativeFunctionResult, ThrowCompletionOr, Value, Vm, object_from_abi};
 use libweb_rust::dom::bindings as dom_bindings;
-use libweb_rust::html::custom_element_registry::{RawCustomElementDefinition, RawCustomElementRegistry};
+use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::custom_element_prototype::remember_custom_element_definition_prototype;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::global_object::realm_window_associated_document;
-use crate::bindings::interface::{InterfaceCell, prototype_from_new_target, set_prototype_from_new_target};
+use crate::bindings::interface::{prototype_from_new_target, set_prototype_from_new_target};
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::{set_prototype_of_main_world_wrapper, wrap_wrappable_in_realm};
-use crate::dom::document_or_shadow_root::{NodeObject, web_dom_node_object};
-use crate::html::custom_element_algorithms::take_active_custom_element_constructor_registry;
-use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_algorithms::active_custom_element_constructor_registry;
+use crate::html::custom_element_registry::{handle_of_definition, handle_of_registry, registry_of};
 
-/// What the [HTMLConstructor] steps of an interface need of it, as the HTMLConstructorInterface of
-/// Libraries/LibWeb/HTML/CustomElements/CustomElementAlgorithms.h has it.
-#[repr(C)]
+/// What the [HTMLConstructor] steps of an interface need of it, which its generated bindings give.
 pub struct HtmlConstructorInterface {
-    /// The name of the interface, in ASCII.
-    name: *const u8,
-    name_length: usize,
+    pub name: &'static str,
     /// The Web::Bindings::InterfaceName of the interface.
-    interface_name: u16,
-    /// A new element of the interface in the document, whose namespace is the HTML namespace, whose namespace prefix is
-    /// null and whose local name is the raw AK::Utf16FlyString `local_name`.
-    create_element: unsafe extern "C" fn(document: *mut c_void, local_name: usize) -> *mut c_void,
-    /// Whether the raw AK::Utf16FlyString `local_name` is a local name of an element that uses the interface as its
-    /// element interface.
-    is_valid_local_name: unsafe extern "C" fn(local_name: usize) -> bool,
-}
-
-impl HtmlConstructorInterface {
-    fn name(&self) -> &[u8] {
-        // SAFETY: The generated bindings give the name and its length.
-        unsafe { ak::slice_from_raw_parts(self.name, self.name_length) }
-    }
+    pub interface_name: u16,
+    pub element_class: NodeClassId,
 }
 
 fn throw_type_error<T>(vm: &Vm, message: &str) -> ThrowCompletionOr<T> {
@@ -90,30 +73,19 @@ fn html_constructor(
     }
 
     // 2. Let registry be null.
-    // 3. If the surrounding agent's active custom element constructor map[NewTarget] exists:
-    //    1. Set registry to the surrounding agent's active custom element constructor map[NewTarget].
-    //    2. Remove the surrounding agent's active custom element constructor map[NewTarget].
-    let registry = match take_active_custom_element_constructor_registry(new_target) {
-        Some(registry) => registry.as_ptr(),
-        // 4. Otherwise, set registry to current global object's associated Document's custom element registry.
+    // 3. If the surrounding agent's active custom element constructor map[NewTarget] exists, then set registry to the
+    //    surrounding agent's active custom element constructor map[NewTarget].
+    // 4. Otherwise, set registry to current global object's associated Document's custom element registry.
+    let registry = active_custom_element_constructor_registry(new_target).or_else(|| {
         // SAFETY: The current global object is a Window, whose associated Document is live.
-        None => unsafe {
-            web_dom_node_object(
-                realm_window_associated_document(realm),
-                NodeObject::CustomElementRegistry,
-            )
-        },
-    };
+        let document = unsafe { DomNode::from_ptr(realm_window_associated_document(realm)) };
+        let document = document.expect("a Window has an associated Document");
+        dom_bindings::look_up_a_custom_element_registry(on_main_thread(vm), document.cell()).map(registry_of)
+    });
 
     // 5. Let definition be the item in registry's custom element definition set with constructor equal to NewTarget.
     //    If there is no such item, then throw a TypeError.
-    // SAFETY: A registry is a live CustomElementRegistry.
-    let definition = NonNull::new(registry.cast::<InterfaceCell>()).and_then(|registry| unsafe {
-        registry
-            .as_ref()
-            .implementation::<CustomElementRegistry>()
-            .definition_with_constructor(new_target)
-    });
+    let definition = registry.and_then(|registry| registry.definition_with_constructor(new_target));
     let Some(definition) = definition else {
         return throw_type_error(
             vm,
@@ -125,10 +97,9 @@ fn html_constructor(
     let mut is_value = None;
 
     // 7. If definition's local name is equal to definition's name (i.e., definition is for an autonomous custom element):
-    let local_name = definition.local_name().raw_identity();
     if definition.local_name() == definition.name() {
         // 1. If the active function object is not HTMLElement, then throw a TypeError.
-        if interface.name() != b"HTMLElement" {
+        if interface.name != "HTMLElement" {
             return throw_type_error(vm, "Autonomous custom elements can only inherit from HTMLElement");
         }
     }
@@ -136,13 +107,19 @@ fn html_constructor(
     else {
         // 1. Let valid local names be the list of local names for elements defined in this specification or in other
         //    applicable specifications that use the active function object as their element interface.
+        let valid_local_names =
+            dom_bindings::valid_local_names_for_given_html_element_interface(interface.name.as_bytes());
+
         // 2. If valid local names does not contain definition's local name, then throw a TypeError.
-        // SAFETY: The local name is a live string.
-        if !unsafe { (interface.is_valid_local_name)(local_name) } {
+        let local_name = definition.local_name().to_utf16();
+        if !valid_local_names
+            .iter()
+            .any(|name| name.encode_utf16().eq(local_name.iter().copied()))
+        {
             let mut message: Vec<u16> = "Local name '".encode_utf16().collect();
-            message.extend_from_slice(&definition.local_name().to_utf16());
+            message.extend_from_slice(&local_name);
             message.extend("' of customized built-in element is not a valid local name for ".encode_utf16());
-            message.extend(interface.name().iter().map(|&byte| u16::from(byte)));
+            message.extend(interface.name.encode_utf16());
             return vm.throw_completion_with_utf16_message(ErrorKind::TypeError, Utf16String::from_utf16(&message));
         }
 
@@ -158,12 +135,19 @@ fn html_constructor(
         // 3. Set element's namespace to the HTML namespace.
         // 4. Set element's namespace prefix to null.
         // 5. Set element's local name to definition's local name.
-        // SAFETY: The document and the local name are live, and C++ returns the live new element.
-        let element =
-            NonNull::new(unsafe { (interface.create_element)(realm_window_associated_document(realm), local_name) })
-                .expect("C++ creates an element");
+        // SAFETY: The current global object is a Window, whose associated Document is live.
+        let document = unsafe {
+            DomNode::from_ptr(realm_window_associated_document(realm)).expect("a Window has an associated Document")
+        };
+        let element = dom_bindings::create_element_for_html_constructor(
+            on_main_thread(vm),
+            document.cell(),
+            interface.element_class,
+            definition.local_name(),
+        );
+        let element = NonNull::from(element.cell());
         // SAFETY: The element is a live Bindings::Wrappable.
-        let wrapper = unsafe { wrap_wrappable_in_realm(vm, realm, element) };
+        let wrapper = unsafe { wrap_wrappable_in_realm(vm, realm, element.cast()) };
 
         // https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface
         set_prototype_from_new_target(vm, wrapper, new_target, interface.interface_name)?;
@@ -176,11 +160,9 @@ fn html_constructor(
         unsafe {
             dom_bindings::finish_html_element_constructor(
                 on_main_thread(vm),
-                DomNode::from_ptr(element.as_ptr())
-                    .expect("C++ creates an element")
-                    .cell(),
-                RawCustomElementRegistry::from_raw(registry),
-                RawCustomElementDefinition::from_raw(definition.as_ptr().cast()),
+                element.as_ref(),
+                registry.map(handle_of_registry),
+                handle_of_definition(definition),
                 is_value,
             );
         }

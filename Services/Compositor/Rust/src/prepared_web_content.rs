@@ -11,14 +11,20 @@ use crate::context_state::PreparedDisplayListInstallation;
 use crate::display_list_chunk_stores::{DisplayListChunkStores, chunks_of_list_sent_whole};
 use crate::host::WebContentClientId;
 use crate::raster_host::FfiSharedMemoryMapper;
+use libcompositing_rust::display_list::canvas_2d::{Canvas2DTapeSummary, drop_overwritten_draws_of_canvas_2d_tape};
+use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::display_list::raster_inside_context::RasterInsideContext;
 use libcompositing_rust::display_list::storage::{DisplayListStorage, ListChunk, PackedChunkSize};
+use libcompositing_rust::display_list::validate::{ValidationError, validate_canvas_2d_tape};
 use libcompositing_rust::display_list::window::RecordedWindow;
+use libcompositing_rust::font_description::FontDescription;
 use libcompositing_rust::ipc_types::compositor_web_content_server::{self, messages::*};
-use libcompositing_rust::ipc_types::{Core_AnonymousBuffer, SharedDisplayList};
+use libcompositing_rust::ipc_types::{
+    Compositing_Canvas2DCommandStreamSegment, Core_AnonymousBuffer, Gfx_ShareableBitmap, SharedDisplayList,
+};
 use libcompositing_rust::scrolling::{CompositorContextId, DisplayList, KeyboardScrollState, ScrollStateSnapshot};
 use libcompositing_rust::visual_context::VisualContextTree;
-use libgfx_rust::{Color, FloatPoint};
+use libgfx_rust::{Color, FloatPoint, IntSize};
 use libipc_rust::wire::decode_message_header;
 use libipc_rust::{Attachment, DecodeError, Decoder, EndpointMessage};
 use std::sync::Arc;
@@ -26,8 +32,13 @@ use std::sync::Arc;
 pub enum PreparedWebContentMessage {
     DisplayList(Box<PreparedDisplayListUpdate>),
     VisualContextTree(Box<PreparedVisualContextUpdate>),
-    RasterizeDisplayList(Box<PreparedRasterization>),
-    Canvas2dStream(UpdateCanvas2dStream),
+    RasterizeDisplayList(Gfx_ShareableBitmap, Box<PreparedRasterization>),
+    RasterizeDisplayListWithoutReply(Gfx_ShareableBitmap, Box<PreparedRasterization>),
+    CreateSnapshot(Box<PreparedSnapshot>),
+    Canvas2dStream(
+        Vec<FontDescription>,
+        Result<Vec<PreparedCanvas2DSegment>, ValidationError>,
+    ),
 }
 
 type PrepareMessage = fn(
@@ -54,12 +65,55 @@ impl PreparedWebContentMessage {
                 ))))
             },
             RasterizeDisplayList::MESSAGE_ID => |decoder, _, _, mapper| {
-                Ok(Self::RasterizeDisplayList(Box::new(PreparedRasterization::new(
-                    decoder.decode()?,
-                    mapper,
-                ))))
+                let message: RasterizeDisplayList = decoder.decode()?;
+                Ok(Self::RasterizeDisplayList(
+                    message.target_bitmap,
+                    Box::new(PreparedRasterization::new(
+                        message.fonts,
+                        message.display_list,
+                        message.visual_context_tree,
+                        message.scroll_offsets,
+                        None,
+                        mapper,
+                    )),
+                ))
             },
-            UpdateCanvas2dStream::MESSAGE_ID => |decoder, _, _, _| Ok(Self::Canvas2dStream(decoder.decode()?)),
+            RasterizeDisplayListWithoutReply::MESSAGE_ID => |decoder, _, _, mapper| {
+                let message: RasterizeDisplayListWithoutReply = decoder.decode()?;
+                Ok(Self::RasterizeDisplayListWithoutReply(
+                    message.target_bitmap,
+                    Box::new(PreparedRasterization::new(
+                        message.fonts,
+                        message.display_list,
+                        message.visual_context_tree,
+                        message.scroll_offsets,
+                        None,
+                        mapper,
+                    )),
+                ))
+            },
+            CreateSnapshot::MESSAGE_ID => |decoder, _, _, mapper| {
+                let message: CreateSnapshot = decoder.decode()?;
+                Ok(Self::CreateSnapshot(Box::new(PreparedSnapshot {
+                    token: message.token,
+                    size: message.size,
+                    rasterization: PreparedRasterization::new(
+                        message.fonts,
+                        message.display_list,
+                        message.visual_context_tree,
+                        message.scroll_offsets,
+                        message.inside_context,
+                        mapper,
+                    ),
+                })))
+            },
+            UpdateCanvas2dStream::MESSAGE_ID => |decoder, _, _, _| {
+                let message: UpdateCanvas2dStream = decoder.decode()?;
+                Ok(Self::Canvas2dStream(
+                    message.fonts,
+                    message.segments.into_iter().map(PreparedCanvas2DSegment::new).collect(),
+                ))
+            },
             _ => return None,
         })
     }
@@ -85,8 +139,30 @@ impl PreparedWebContentMessage {
     }
 }
 
+pub struct PreparedCanvas2DSegment {
+    pub canvas_id: CanvasId,
+    pub tape: Vec<u8>,
+    pub summary: Canvas2DTapeSummary,
+    /// Whether the canvas shows what it drew once the tape is played.
+    pub present: bool,
+}
+
+impl PreparedCanvas2DSegment {
+    fn new(mut segment: Compositing_Canvas2DCommandStreamSegment) -> Result<Self, ValidationError> {
+        validate_canvas_2d_tape(&segment.tape)?;
+        drop_overwritten_draws_of_canvas_2d_tape(&mut segment.tape);
+        Ok(Self {
+            canvas_id: segment.canvas_id,
+            summary: Canvas2DTapeSummary::of(&segment.tape),
+            tape: segment.tape,
+            present: segment.present,
+        })
+    }
+}
+
 pub struct PreparedDisplayListUpdate {
     pub context_id: CompositorContextId,
+    pub fonts: Vec<FontDescription>,
     pub list: Result<Option<ListForContext>, DisplayListReceptionFailure>,
 }
 
@@ -115,13 +191,14 @@ pub struct ListForResources {
 
 impl PreparedDisplayListUpdate {
     pub fn new(
-        message: UpdateDisplayList,
+        mut message: UpdateDisplayList,
         client: WebContentClientId,
         stores: &DisplayListChunkStores,
         receive: impl FnOnce(Core_AnonymousBuffer, &[PackedChunkSize]) -> Result<Vec<ListChunk>, &'static str>,
     ) -> Self {
         Self {
             context_id: message.context_id,
+            fonts: std::mem::take(&mut message.fonts),
             list: Self::prepare_list(message, client, stores, receive),
         }
     }
@@ -234,7 +311,7 @@ impl PreparedVisualContextUpdate {
 }
 
 pub struct PreparedRasterization {
-    pub token: u64,
+    pub fonts: Vec<FontDescription>,
     pub rasterization: Result<Rasterization, RasterizationFailure>,
 }
 
@@ -253,8 +330,21 @@ pub struct Rasterization {
     pub root_group_color: Color,
 }
 
+pub struct PreparedSnapshot {
+    pub token: u64,
+    pub size: IntSize,
+    pub rasterization: PreparedRasterization,
+}
+
 impl PreparedRasterization {
-    pub fn new(message: RasterizeDisplayList, mapper: FfiSharedMemoryMapper) -> Self {
+    fn new(
+        fonts: Vec<FontDescription>,
+        display_list: SharedDisplayList,
+        tree: Arc<VisualContextTree>,
+        scroll_offsets: Vec<FloatPoint>,
+        inside_context: Option<RasterInsideContext>,
+        mapper: FfiSharedMemoryMapper,
+    ) -> Self {
         use RasterizationFailure::{Misbehavior, Receive, Skip};
 
         let SharedDisplayList {
@@ -263,15 +353,13 @@ impl PreparedRasterization {
             packed_chunk_sizes,
             properties,
             ..
-        } = message.display_list;
+        } = display_list;
         let rasterization = (|| {
             let storage = mapper
                 .receive_display_list_chunks(packed_chunks, &packed_chunk_sizes)
                 .and_then(|sent| chunks_of_list_sent_whole(sent, &chunks_in_paint_order))
                 .and_then(DisplayListStorage::of_chunks)
                 .map_err(Receive)?;
-            let tree = message.visual_context_tree;
-            let scroll_offsets = message.scroll_offsets;
             if !scroll_offsets
                 .iter()
                 .all(|offset| offset.x.is_finite() && offset.y.is_finite())
@@ -285,7 +373,7 @@ impl PreparedRasterization {
             {
                 return Err(Skip("Display list does not match its visual context tree"));
             }
-            if let Some(inside_context) = message.inside_context {
+            if let Some(inside_context) = inside_context {
                 if !inside_context.is_valid_under(&tree) {
                     return Err(Misbehavior(
                         "WebContent asked to rasterize what a display list draws inside a context its tree does not hold",
@@ -298,9 +386,8 @@ impl PreparedRasterization {
                     return Err(Skip("Display list draws nothing inside the context to rasterize"));
                 }
             }
-            let inside_context = message
-                .inside_context
-                .map(|inside_context| (inside_context, inside_context.clips_left_to_composite(&tree)));
+            let inside_context =
+                inside_context.map(|inside_context| (inside_context, inside_context.clips_left_to_composite(&tree)));
             let image_frame_ids = image_frames_drawn(Some(&storage), &tree);
             Ok(Rasterization {
                 storage,
@@ -311,10 +398,7 @@ impl PreparedRasterization {
                 root_group_color: properties.root_group_color,
             })
         })();
-        Self {
-            token: message.token,
-            rasterization,
-        }
+        Self { fonts, rasterization }
     }
 }
 

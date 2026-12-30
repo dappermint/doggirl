@@ -9,7 +9,7 @@ use smallvec::{SmallVec, smallvec};
 use crate::css::computed_value_types::{ComputedFilter, ComputedStyleValueHandle, MaskValues};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{
-    backface_visibility, content_visibility, isolation, line_style, mix_blend_mode, outline_style, overflow,
+    backface_visibility, content_visibility, isolation, keyword, line_style, mix_blend_mode, outline_style, overflow,
     positioning, transform_style,
 };
 use crate::css::css_pixels::CssPixels;
@@ -19,6 +19,7 @@ use crate::css::style_value::StyleValueData;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts::{self, NodeShape};
 use crate::painting::paint_read::{PaintRead, PaintRow};
+use libgfx_rust::Color;
 
 pub(crate) const SEPARATOR_COMMA: u8 = 1;
 
@@ -51,14 +52,7 @@ pub(crate) fn comma_items(value: &StyleValueData) -> SmallVec<[&StyleValueData; 
 }
 
 pub(crate) fn is_abstract_image(value: &StyleValueData) -> bool {
-    matches!(
-        value,
-        StyleValueData::Image { .. }
-            | StyleValueData::ImageSet { .. }
-            | StyleValueData::LinearGradient { .. }
-            | StyleValueData::ConicGradient { .. }
-            | StyleValueData::RadialGradient { .. }
-    )
+    value.is_image()
 }
 
 pub(crate) fn has_css_borders(style: ComputedValuesView<'_>) -> bool {
@@ -151,6 +145,12 @@ pub(crate) fn will_change_promotes_effects_node(style: ComputedValuesView<'_>) -
     will_change_has_any_property(style, &[b"opacity".as_slice(), b"filter".as_slice()])
 }
 
+/// Whether this box can make an enclosing group need isolation from the backdrop.
+pub(crate) fn may_isolate_ancestors(style: ComputedValuesView<'_>) -> bool {
+    let effects = style.effects();
+    effects.mix_blend_mode != mix_blend_mode::NORMAL || filter_has_filters(&effects.backdrop_filter)
+}
+
 // https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
 // Whether the element is a Backdrop Root, which the backdrop of a backdrop-filter below it does not read past.
 pub(crate) fn is_backdrop_root(style: ComputedValuesView<'_>) -> bool {
@@ -184,7 +184,7 @@ fn filter_has_filters(filter: &ComputedFilter) -> bool {
     filter.operations.length != 0
 }
 
-fn mask_layers_reference_url(mask: &MaskValues) -> bool {
+pub(crate) fn mask_layers_reference_url(mask: &MaskValues) -> bool {
     let Some(value) = handle_value(&mask.mask_image) else {
         return false;
     };
@@ -203,9 +203,15 @@ pub(crate) fn mask_border_has_image(mask: &MaskValues) -> bool {
     handle_value(&mask.mask_border_source).is_some_and(StyleValueData::is_image)
 }
 
+/// Whether the box has more than one mask layer, and one of them names a mask by URL. Such layers paint with the rest,
+/// rather than as the lone SVG mask that [`mask_source_is_url`] tells of.
+pub(crate) fn is_multi_layer_mask_with_url(mask: &MaskValues) -> bool {
+    handle_value(&mask.mask_image).is_some_and(|value| comma_items(value).len() > 1) && mask_layers_reference_url(mask)
+}
+
 /// Whether the box is masked by its mask layers or by its mask border.
 pub(crate) fn has_css_mask_image(mask: &MaskValues) -> bool {
-    mask_layers_have_image(mask) || mask_border_has_image(mask)
+    mask_layers_have_image(mask) || mask_border_has_image(mask) || is_multi_layer_mask_with_url(mask)
 }
 
 pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
@@ -217,13 +223,29 @@ pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
     })
 }
 
+pub(crate) fn mask_source_is_url(mask: &MaskValues) -> bool {
+    match handle_value(&mask.mask_image) {
+        Some(StyleValueData::ValueList { values, .. }) => {
+            let [item] = values.as_slice() else { return false };
+            matches!(item.data(), StyleValueData::Url { .. })
+        }
+        value => matches!(value, Some(StyleValueData::Url { .. })),
+    }
+}
+
+pub(crate) fn references_svg_resource(mask: &MaskValues) -> bool {
+    clip_path_is_url(mask) || mask_layers_reference_url(mask)
+}
+
 pub(crate) fn clip_path_is_url(mask: &MaskValues) -> bool {
     matches!(handle_value(&mask.clip_path), Some(StyleValueData::Url { .. }))
 }
 
 fn view_transition_name_has_value(style: ComputedValuesView<'_>) -> bool {
-    handle_value(&style.misc_interaction().view_transition_name)
-        .is_some_and(|value| matches!(value, StyleValueData::CustomIdent { .. }))
+    handle_value(&style.misc_interaction().view_transition_name).is_some_and(|value| match value {
+        StyleValueData::Keyword { keyword } => *keyword != crate::css::css_enums::keyword::NONE,
+        _ => true,
+    })
 }
 
 fn containment_applies_to_display(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -266,7 +288,8 @@ pub(crate) fn has_style_containment(style: ComputedValuesView<'_>) -> bool {
     box_values.style_containment
         || box_values.is_size_container
         || box_values.is_inline_size_container
-        || style.content_visibility() == content_visibility::AUTO
+        // NB: content-visibility has no effect on an element without a principal box.
+        || (style.content_visibility() == content_visibility::AUTO && !box_values.display.is_contents())
 }
 
 pub(crate) fn has_paint_containment(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -276,6 +299,23 @@ pub(crate) fn has_paint_containment(arena: &impl PaintRead, node: NodeSlotId, st
 
 pub(crate) fn kind_is_svg_element_box(kind: NodeKind) -> bool {
     node_facts::kind_is_svg_box(kind) || matches!(kind, NodeKind::SVGSVGBox | NodeKind::SVGForeignObjectBox)
+}
+
+/// Whether an svg element whose parent box is of kind `kind` is nested in SVG content, rather than the outermost svg
+/// element. Like ownerSVGElement, this takes an svg element in a foreignObject for an outermost one.
+pub(crate) fn kind_nests_svg_element(kind: NodeKind) -> bool {
+    kind_is_svg_element_box(kind) && kind != NodeKind::SVGForeignObjectBox
+}
+
+/// The box of the outermost svg element around `node` if that is SVG content, or else `node`.
+pub(crate) fn closest_css_box(arena: &impl PaintRead, node: NodeSlotId) -> NodeSlotId {
+    let mut node = node;
+    while let Some(parent) = arena.node_parent_if_live(node)
+        && arena.node_kind_if_live(parent).is_some_and(kind_nests_svg_element)
+    {
+        node = parent;
+    }
+    node
 }
 
 /// Whether `node` is clipped by a clip-path as a CSS box is: in its own border box space rather than an SVG user space.
@@ -291,7 +331,7 @@ pub(crate) fn is_clipped_as_css_box(arena: &impl PaintRead, node: NodeSlotId) ->
         && arena
             .node_parent_if_live(node)
             .and_then(|parent| arena.node_kind_if_live(parent))
-            .is_none_or(|parent_kind| !kind_is_svg_element_box(parent_kind))
+            .is_none_or(|parent_kind| !kind_nests_svg_element(parent_kind))
 }
 
 /// The document element's box among `parent`'s children, looking through anonymous wrappers.
@@ -315,6 +355,12 @@ pub(crate) fn node_is_root_element(arena: &impl PaintRead, node: NodeSlotId) -> 
     flags & NodeFlag::Anonymous as u32 == 0
         && flags & NodeFlag::IsHtmlHtmlElement as u32 != 0
         && flags & NodeFlag::IsDocumentElement as u32 != 0
+}
+
+/// Whether `node` is the box of an svg element that is the document element, as of a standalone SVG document.
+pub(crate) fn is_svg_document_element(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena.node_kind_if_live(node) == Some(NodeKind::SVGSVGBox)
+        && arena.node_flags_if_live(node) & NodeFlag::IsDocumentElement as u32 != 0
 }
 
 fn style_establishes_fixed_positioning_containing_block(
@@ -398,16 +444,15 @@ fn inline_establishes_absolute_position_containing_block(style: ComputedValuesVi
         || will_change_has_any_property(style, &[b"position", b"filter", b"backdrop-filter"])
 }
 
-/// Whether a box with `style` may establish a containing block for absolutely or fixed positioned boxes, which
-/// [`establishes_positioning_containing_blocks`] answers for the box. A box this answers no for establishes neither,
-/// unless it is the viewport or a `<foreignObject>`'s box, which establish them whatever their style.
-pub(crate) fn style_may_establish_positioning_containing_blocks(style: ComputedValuesView<'_>) -> bool {
+/// Whether anything besides `position` in this style might establish a positioning
+/// containing block. The viewport and a foreignObject establish one regardless of style.
+/// See [`establishes_positioning_containing_blocks`] for the test on the attached box.
+pub(crate) fn style_may_establish_containing_block_apart_from_position(style: ComputedValuesView<'_>) -> bool {
     use crate::css::css_enums::{backface_visibility, content_visibility};
     let transform = style.transform();
     let effects = style.effects();
     let box_values = style.box_values();
-    style.position() != positioning::STATIC
-        || has_any_will_change(style)
+    has_any_will_change(style)
         || !transform.transformations.pointer.is_null()
         || !transform.translate.pointer.is_null()
         || !transform.rotate.pointer.is_null()
@@ -446,7 +491,7 @@ pub(crate) fn establishes_positioning_containing_blocks(arena: &impl PaintRead, 
     let Some(style) = row.style() else {
         return (false, false);
     };
-    if !style_may_establish_positioning_containing_blocks(style) {
+    if style.position() == positioning::STATIC && !style_may_establish_containing_block_apart_from_position(style) {
         return (kind == NodeKind::Viewport, false);
     }
     if style_establishes_fixed_positioning_containing_block(arena, node, style) {
@@ -653,9 +698,20 @@ pub(crate) fn outline_geometry(style: ComputedValuesView<'_>) -> Option<OutlineG
     Some(OutlineGeometry { line_style, width })
 }
 
-pub(crate) fn auto_outline_data(auto_outline_color: u32) -> OutlineData {
+/// The system color the CSS keyword `keyword_code` names in a dark or a light color scheme.
+pub(crate) fn system_color(keyword_code: u16, dark: bool) -> Color {
+    let rgba = crate::css::color_resolution::system_color_for_keyword(keyword_code, dark)
+        .expect("system color keyword resolves");
+    Color::from_rgba(rgba.r, rgba.g, rgba.b, rgba.a)
+}
+
+pub(crate) fn auto_outline_color() -> Color {
+    system_color(keyword::ACCENTCOLOR, false)
+}
+
+pub(crate) fn auto_outline_data() -> OutlineData {
     OutlineData {
-        color: auto_outline_color,
+        color: auto_outline_color().0,
         geometry: OutlineGeometry {
             line_style: line_style::SOLID,
             width: CssPixels::from_integer(2),
@@ -668,7 +724,6 @@ pub(crate) fn outline_data(
     arena: &impl PaintRead,
     node: NodeSlotId,
     window_is_focused: impl FnOnce() -> bool,
-    auto_outline_color: u32,
 ) -> Option<OutlineData> {
     let style = arena.node_style_if_live(node)?;
     let is_auto = style.misc_layout().outline_style == outline_style::AUTO;
@@ -677,7 +732,7 @@ pub(crate) fn outline_data(
     }
     let geometry = outline_geometry(style)?;
     let color = if is_auto {
-        auto_outline_color
+        auto_outline_color().0
     } else {
         style.outline_color()
     };
@@ -722,26 +777,27 @@ pub(crate) fn is_text_decoration_propagation_boundary(arena: &impl PaintRead, no
 pub(crate) const TOP_LAYER_STACK_LEVEL: i32 = i32::MAX;
 
 pub(crate) fn z_index(arena: &impl PaintRead, node: NodeSlotId) -> Option<i32> {
+    z_index_for_row(arena, node, arena.node(node)?)
+}
+
+pub(crate) fn z_index_for_row<'a>(arena: &impl PaintRead, node: NodeSlotId, row: impl PaintRow<'a>) -> Option<i32> {
     // https://drafts.csswg.org/css-position-4/#top-layer
     // The top layer is painted in its own order, above everything else in the root stacking context, so z-index has
     // no effect on an element or ::backdrop in it.
     // NB: Every top-layer box takes the highest stack level. Boxes of one stack level paint in tree order, and the top
     //     layer's boxes follow the root element's box among the viewport's children, in the order they were shown.
-    if is_rendered_in_top_layer(arena, node) {
+    if is_rendered_in_top_layer(arena, node, row.parent()) {
         return Some(TOP_LAYER_STACK_LEVEL);
     }
-    let style = arena.node_style_if_live(node)?;
+    let style = row.style()?;
     let box_values = style.box_values();
     box_values.has_z_index.then_some(box_values.z_index)
 }
 
 // NB: The boxes of the top layer, and their ::backdrop boxes, are the children of the viewport after the root element's
 //     box.
-fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId) -> bool {
-    let Some(parent) = arena.node_parent_if_live(node) else {
-        return false;
-    };
-    if arena.node_kind_if_live(parent) != Some(NodeKind::Viewport) {
+fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId, parent: NodeSlotId) -> bool {
+    if parent.is_invalid() || arena.node_kind_if_live(parent) != Some(NodeKind::Viewport) {
         return false;
     }
     let Some(document_element_box) = document_element_box_under(arena, parent) else {
@@ -767,7 +823,7 @@ fn is_rendered_in_top_layer(arena: &impl PaintRead, node: NodeSlotId) -> bool {
         return false;
     };
     if row.generated_for() == crate::layout::node_data::GENERATED_FOR_BACKDROP
-        && row.style_node() == arena.node(document_element_box).and_then(|root| root.style_node())
+        && arena.node_style_node(generated_box) == arena.node_style_node(document_element_box)
     {
         return false;
     }
@@ -816,6 +872,10 @@ pub(crate) fn is_anonymous(arena: &impl PaintRead, node: NodeSlotId) -> bool {
     has_flag(arena, node, NodeFlag::Anonymous)
 }
 
+pub(crate) fn is_break(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena.node_kind_if_live(node) == Some(NodeKind::BreakNode)
+}
+
 pub(crate) fn is_replaced_box(arena: &impl PaintRead, node: NodeSlotId) -> bool {
     arena
         .node_kind_if_live(node)
@@ -843,7 +903,7 @@ pub(crate) fn establishes_stacking_context(arena: &impl PaintRead, node: NodeSlo
 
     // https://drafts.csswg.org/css-position-4/#top-layer
     // Each element and ::backdrop in the top layer establishes a stacking context.
-    if is_rendered_in_top_layer(arena, node) {
+    if is_rendered_in_top_layer(arena, node, row.parent()) {
         return true;
     }
 

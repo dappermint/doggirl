@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::{Cell, OnceCell};
-use core::ops::{ControlFlow, Deref};
+use core::cell::{Cell, OnceCell, Ref};
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -17,7 +17,7 @@ use crate::gc::class::{Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{Environment, PrivateEnvironment};
@@ -28,16 +28,14 @@ use crate::layout::member::NullableMember;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{create_unmapped_arguments_object, new_call_environment};
-use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
-use crate::runtime::async_generator::AsyncGenerator;
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldDefinition};
-use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::function_prototype::FunctionPrototype;
-use crate::runtime::generator_object::{GeneratingFunction, GeneratorObject};
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ObjectMethods, PrivateElement, StackFrameInfo, allocate_object,
 };
@@ -59,10 +57,6 @@ struct ClassData {
     private_methods: Vec<PrivateElement>, // [[PrivateMethods]]
     /// The [[ClassFieldInitializerName]] of an initializer of a field whose key is computed.
     class_field_initializer_name: ClassFieldInitializerName,
-    /// The shape of the objects InitializeInstanceElements initialized for this derived constructor, while it was
-    /// always the same one (see record_instance_elements_shape()).
-    instance_elements_shape: Option<Gc<Shape>>,
-    instance_elements_shape_varies: bool,
 }
 
 /// The parts of a class constructor, or of a field initializer, that the interpreter does not read.
@@ -83,14 +77,19 @@ unsafe impl Trace for EcmascriptFunctionObjectStorage {
             unsafe { visitor.visit_owned_slots(&**class_data) };
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The class data is outside the heap, and class_data_to_add_to() dirties the function before it changes.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: EcmascriptFunctionObject::internal_get_own_property,
+    internal_get_own_property: Some(EcmascriptFunctionObject::internal_get_own_property),
     // NB: Functions answer for "length", "name" and "prototype" before creating them lazily, whatever their shape
     //     holds. They answer for other names like ordinary objects.
-    is_cacheable_for_absence_of: |_, vm, property_key| {
-        *property_key != vm.names.prototype && *property_key != vm.names.length && *property_key != vm.names.name
+    is_cacheable_for_absence_of: |_, _, property_key| {
+        *property_key != NAMES.prototype && *property_key != NAMES.length && *property_key != NAMES.name
     },
     // NB: The non-enumerable lazy properties shadow enumerable ones of the prototype chain.
     eligible_for_own_property_enumeration_fast_path: Some(|object| {
@@ -99,7 +98,7 @@ pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
                 | ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION,
         )
     }),
-    internal_own_property_keys: EcmascriptFunctionObject::internal_own_property_keys,
+    internal_own_property_keys: Some(EcmascriptFunctionObject::internal_own_property_keys),
     internal_call: Some(EcmascriptFunctionObject::internal_call),
     internal_construct: Some(EcmascriptFunctionObject::internal_construct),
     has_constructor: |object| as_ecmascript_function(object).has_constructor(),
@@ -127,6 +126,11 @@ unsafe impl Trace for EcmascriptFunctionObject {
         self.fields().environment.trace(visitor);
         visitor.visit_member(&self.fields().shared_data);
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The environment and the shared data are members, and the rest is the FunctionObject's.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 define_cell!(
@@ -144,21 +148,13 @@ unsafe impl Trace for EcmascriptFunctionObjectWithRareData {
         self.home_object.trace(visitor);
         self.storage.trace(visitor);
     }
-}
 
-impl Deref for EcmascriptFunctionObjectWithRareData {
-    type Target = EcmascriptFunctionObject;
-
-    fn deref(&self) -> &EcmascriptFunctionObject {
-        &self.base
-    }
-}
-
-impl Deref for EcmascriptFunctionObject {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([
+            EcmascriptFunctionObject::edge_stores(),
+            NullableMember::<Object>::edge_stores(),
+            EcmascriptFunctionObjectStorage::edge_stores(),
+        ])
     }
 }
 
@@ -180,13 +176,16 @@ pub fn value_as_ecmascript_function_object(value: Value) -> Option<Gc<Ecmascript
     as_ecmascript_function_object(value.as_object())
 }
 
-fn performs_prepare_for_tail_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
+/// Whether `function` is one of the builtins that forward their call to another function, whose frames the legacy
+/// `caller` property and stack traces skip: JIT code calls and constructs their targets without them.
+pub(crate) fn forwards_its_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
     let Some(function) = function.upcast::<Object>().downcast::<RawNativeFunction>() else {
         return false;
     };
     FunctionPrototype::is_call_function(vm, &function)
         || FunctionPrototype::is_apply_function(vm, &function)
         || ReflectObject::is_apply_function(vm, &function)
+        || ReflectObject::is_construct_function(vm, &function)
 }
 
 fn prototype_for_function_kind(realm: Gc<Realm>, kind: FunctionKind) -> Gc<Object> {
@@ -254,7 +253,7 @@ impl EcmascriptFunctionObject {
         if shared_data.closure_count() == ClosureCount::None {
             shared_data.script_or_module.set(vm.get_active_script_or_module());
         }
-        shared_data.note_closure_created();
+        shared_data.note_closure_created(vm);
         let is_method = home_object.is_some();
         let function = if private_environment.is_some() || is_method || shared_data.is_class_constructor() {
             let function = allocate_object(vm, |defer_gc| EcmascriptFunctionObjectWithRareData {
@@ -447,7 +446,7 @@ impl EcmascriptFunctionObject {
         self.insert_properties(
             vm,
             0,
-            &[(&vm.names.length, attributes), (&vm.names.name, attributes)],
+            &[(&NAMES.length, attributes), (&NAMES.name, attributes)],
             &[Value::from_i32(self.function_length()), Value::from_string(name_string)],
         );
     }
@@ -475,46 +474,52 @@ impl EcmascriptFunctionObject {
         } else {
             let shape = self.shape();
             debug_assert!(
-                shape
-                    .lookup(&vm.names.length)
-                    .is_some_and(|metadata| metadata.offset == 0)
-                    && shape
-                        .lookup(&vm.names.name)
-                        .is_some_and(|metadata| metadata.offset == 1),
+                shape.lookup(&NAMES.length).is_some_and(|metadata| metadata.offset == 0)
+                    && shape.lookup(&NAMES.name).is_some_and(|metadata| metadata.offset == 1),
                 "a function with a lazy prototype has its length and name first"
             );
             2
         };
         if self.shape().property_count() == index {
-            self.define_direct_property(vm, &vm.names.prototype, Value::from_object(prototype), attributes);
+            self.define_direct_property(vm, &NAMES.prototype, Value::from_object(prototype), attributes);
             return;
         }
         self.insert_properties(
             vm,
             index,
-            &[(&vm.names.prototype, attributes)],
+            &[(&NAMES.prototype, attributes)],
             &[Value::from_object(prototype)],
         );
     }
 
     /// Whether the function has the property `property_key` without having made it yet, which looking it up makes.
-    #[cfg(feature = "jit")]
-    pub(crate) fn has_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) -> bool {
+    pub(crate) fn has_lazy_property(&self, property_key: &PropertyKey) -> bool {
         (self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
-            && (*property_key == vm.names.length || *property_key == vm.names.name))
+            && (*property_key == NAMES.length || *property_key == NAMES.name))
             || (self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
-                && *property_key == vm.names.prototype)
+                && *property_key == NAMES.prototype)
+    }
+
+    /// The values of "length" and "name" while the function has not made them yet, which are the values making them
+    /// gives them, or `None`.
+    #[inline(always)]
+    pub(crate) fn lazy_length_and_name(&self, vm: &Vm) -> Option<(Value, Value)> {
+        if !self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
+            return None;
+        }
+        let name = PrimitiveString::create_from_fly_string(vm, &self.name());
+        Some((Value::from_i32(self.function_length()), Value::from_string(name)))
     }
 
     pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
         if self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
-            && (*property_key == vm.names.length || *property_key == vm.names.name)
+            && (*property_key == NAMES.length || *property_key == NAMES.name)
         {
             self.reify_lazy_length_and_name(vm);
         }
 
         if self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
-            && *property_key == vm.names.prototype
+            && *property_key == NAMES.prototype
         {
             self.instantiate_lazy_prototype(vm);
         }
@@ -536,9 +541,9 @@ impl EcmascriptFunctionObject {
                 vm,
                 0,
                 &[
-                    (&vm.names.length, length_and_name_attributes),
-                    (&vm.names.name, length_and_name_attributes),
-                    (&vm.names.prototype, PropertyAttributes::new(Attribute::WRITABLE)),
+                    (&NAMES.length, length_and_name_attributes),
+                    (&NAMES.name, length_and_name_attributes),
+                    (&NAMES.prototype, PropertyAttributes::new(Attribute::WRITABLE)),
                 ],
                 &[
                     Value::from_i32(self.function_length()),
@@ -555,7 +560,7 @@ impl EcmascriptFunctionObject {
     /// The object a lazy "prototype" property holds, made as MakeConstructor would make it.
     fn create_prototype_object(&self, vm: &Vm) -> Gc<Object> {
         debug_assert!(
-            self.shape().lookup(&vm.names.prototype).is_none(),
+            self.shape().lookup(&NAMES.prototype).is_none(),
             "a function with a lazy prototype does not have one yet"
         );
         let realm = self.realm().expect("an ECMAScript function has a realm");
@@ -654,7 +659,7 @@ impl EcmascriptFunctionObject {
     pub(crate) fn frame_info_for_executable(&self, executable: &Executable, argument_count: usize) -> StackFrameInfo {
         StackFrameInfo {
             registers_and_locals_count: executable.registers_and_locals_count(),
-            constant_count: u32::try_from(executable.constants().len()).expect("the constant count fits in u32"),
+            constant_count: executable.constant_count(),
             argument_count: u32::try_from(argument_count)
                 .expect("the argument count fits in u32")
                 .max(self.formal_parameter_count()),
@@ -702,7 +707,7 @@ impl EcmascriptFunctionObject {
         }
 
         // 6. Let result be Completion(OrdinaryCallEvaluateBody(F, argumentsList)).
-        let result = function.ordinary_call_evaluate_body(vm, callee_context);
+        let result = function.ordinary_call_evaluate_body(vm);
 
         // 7. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
         vm.pop_execution_context();
@@ -757,24 +762,17 @@ impl EcmascriptFunctionObject {
             }
 
             // b. Let initializeResult be Completion(InitializeInstanceElements(thisArgument, F)).
-            let initialize_result =
-                this_argument.initialize_instance_elements(vm, function.as_ecmascript_function_gc());
-
             // c. If initializeResult is an abrupt completion, then
-            if let Err(throw) = initialize_result {
-                // i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
-                vm.pop_execution_context();
-
-                // ii. Return ? initializeResult.
-                return Err(throw);
-            }
+            //    i. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
+            //    ii. Return ? initializeResult.
+            // NB: The bytecode of the constructor does this before anything else.
         }
 
         // 7. Let constructorEnv be the LexicalEnvironment of calleeContext.
         let constructor_env = callee_context.lexical_environment.get();
 
         // 8. Let result be Completion(OrdinaryCallEvaluateBody(F, argumentsList)).
-        let result = function.ordinary_call_evaluate_body(vm, callee_context);
+        let result = function.ordinary_call_evaluate_body(vm);
 
         // 9. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
         vm.pop_execution_context();
@@ -897,37 +895,35 @@ impl EcmascriptFunctionObject {
 
     // 10.2.1.2 OrdinaryCallBindThis ( F, calleeContext, thisArgument ), https://tc39.es/ecma262/#sec-ordinarycallbindthis
     pub fn ordinary_call_bind_this(&self, vm: &Vm, callee_context: &ExecutionContext, this_argument: Value) {
-        if let Some(this_value) =
-            self.resolve_and_bind_this(vm, callee_context.lexical_environment.get(), this_argument)
-        {
-            callee_context.this_value.set(this_value);
-        }
+        let this_value = self.resolve_and_bind_this(vm, callee_context.lexical_environment.get(), this_argument);
+        callee_context.this_value.set(this_value);
     }
 
-    /// OrdinaryCallBindThis() for a call whose callee context has `local_env` as its LexicalEnvironment: binds and
-    /// returns the this value, or returns nothing if the function's this is lexical.
-    #[inline]
-    pub fn resolve_and_bind_this(
-        &self,
-        vm: &Vm,
-        local_env: Option<Gc<Environment>>,
-        this_argument: Value,
-    ) -> Option<Value> {
-        // 1. Let thisMode be F.[[ThisMode]].
-        // If thisMode is lexical, return unused.
-        let this_mode = self.this_mode();
-        if this_mode == ThisMode::Lexical {
-            return None;
+    /// Binds and returns the this value for a call that uses its receiver and has `local_env` as its LexicalEnvironment.
+    pub fn resolve_and_bind_this(&self, vm: &Vm, local_env: Option<Gc<Environment>>, this_argument: Value) -> Value {
+        // 1. Let thisMode be func.[[ThisMode]].
+        // 2. If thisMode is lexical, return unused.
+        // NB: Callers skip OrdinaryCallBindThis for functions that do not use the supplied receiver, including arrows.
+        debug_assert!(self.uses_this() && self.this_mode() != ThisMode::Lexical);
+
+        // OPTIMIZATION: An object is the this value in both of the other modes, and most functions have no environment
+        //               that keeps it.
+        if this_argument.is_object() && !self.shared_data().function_environment_has_this_binding() {
+            return this_argument;
         }
 
+        // 3. Let calleeRealm be F.[[Realm]].
+        let callee_realm = self.realm().expect("an ECMAScript function has a realm");
+
+        // 4. Let localEnv be the LexicalEnvironment of calleeContext.
+        // NB: The caller passes it.
+
         // 5. If thisMode is strict, let thisValue be thisArgument.
-        let this_value = if this_mode == ThisMode::Strict {
+        let this_value = if self.this_mode() == ThisMode::Strict {
             this_argument
         }
         // 6. Else,
         else {
-            // 3. Let calleeRealm be F.[[Realm]].
-            let callee_realm = self.shape().realm();
             // a. If thisArgument is undefined or null, then
             if this_argument.is_nullish() {
                 // i. Let globalEnv be calleeRealm.[[GlobalEnv]].
@@ -936,9 +932,7 @@ impl EcmascriptFunctionObject {
                 Value::from_object(callee_realm.global_environment().global_this_value())
             }
             // b. Else,
-            else if this_argument.is_object() {
-                this_argument
-            } else {
+            else {
                 // i. Let thisValue be ! ToObject(thisArgument).
                 let this_value = Value::from_object(this_argument.to_object(vm).must());
 
@@ -953,37 +947,24 @@ impl EcmascriptFunctionObject {
         // 8. Assert: The next step never returns an abrupt completion because localEnv.[[ThisBindingStatus]] is not initialized.
         // 9. Perform ! localEnv.BindThisValue(thisValue).
         if self.shared_data().function_environment_has_this_binding() {
-            Self::bind_this_in_function_environment(vm, local_env, this_value);
+            local_env
+                .and_then(|environment| environment.downcast::<FunctionEnvironment>())
+                .expect("the lexical environment of the call is a function environment")
+                .bind_this_value(vm, this_value)
+                .must();
         }
 
         // 10. Return unused.
-        Some(this_value)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn bind_this_in_function_environment(vm: &Vm, local_env: Option<Gc<Environment>>, this_value: Value) {
-        local_env
-            .and_then(|environment| environment.downcast::<FunctionEnvironment>())
-            .expect("the lexical environment of the call is a function environment")
-            .bind_this_value(vm, this_value)
-            .must();
+        this_value
     }
 
     /// The LexicalEnvironment and VariableEnvironment of a call of the function in an inline frame: a new function
     /// environment (steps 7 to 9 of PrepareForOrdinaryCall) if the function needs one, and its [[Environment]]
     /// otherwise.
-    #[inline(always)]
     pub fn inline_call_environment(&self, vm: &Vm, new_target: Option<Gc<Object>>) -> Option<Gc<Environment>> {
         if !self.function_environment_needed() {
             return self.environment();
         }
-        self.create_inline_call_environment(vm, new_target)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn create_inline_call_environment(&self, vm: &Vm, new_target: Option<Gc<Object>>) -> Option<Gc<Environment>> {
         let local_environment = new_call_environment(vm, self.as_ecmascript_function_gc(), new_target);
         Some(local_environment.upcast())
     }
@@ -1000,56 +981,16 @@ impl EcmascriptFunctionObject {
 
     // 10.2.1.4 OrdinaryCallEvaluateBody ( F, argumentsList ), https://tc39.es/ecma262/#sec-ordinarycallevaluatebody
     // 15.8.4 Runtime Semantics: EvaluateAsyncFunctionBody, https://tc39.es/ecma262/#sec-runtime-semantics-evaluatefunctionbody
-    fn ordinary_call_evaluate_body(&self, vm: &Vm, context: &ExecutionContext) -> ThrowCompletionOr<Value> {
+    fn ordinary_call_evaluate_body(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
         // NB: The function was compiled before the call, but its code may have been flushed since (see
         //     `bytecode::flushing`), as nothing held it while the call allocated.
         let executable = self.compiled_executable(vm)?;
-        let result = vm.run_executable(NonNull::from(context), executable, 0);
-
-        // NOTE: Running the bytecode should eventually return a completion.
-        // Until it does, we assume "return" and include the undefined fallback from the call site.
-        if self.kind() == FunctionKind::Normal {
-            return result.map_err(Throw::new);
-        }
-
-        // NB: The context is the running one, so its realm is the current realm.
-        let realm = vm.current_realm().expect("a function runs in a realm");
-        if self.kind() == FunctionKind::Async {
-            return Ok(Value::from_object(AsyncFunctionDriverWrapper::start(
-                vm,
-                realm,
-                GeneratingFunction::Ecmascript(self.as_ecmascript_function_gc()),
-                context,
-                result,
-            )));
-        }
-        result.map_err(Throw::new)?;
-
-        if self.kind() == FunctionKind::AsyncGenerator {
-            return Ok(Value::from_object(AsyncGenerator::create(
-                vm,
-                realm,
-                GeneratingFunction::Ecmascript(self.as_ecmascript_function_gc()),
-                context.copy(),
-            )));
-        }
-
-        debug_assert!(self.kind() == FunctionKind::Generator);
-        Ok(Value::from_object(GeneratorObject::create(
-            vm,
-            realm,
-            GeneratingFunction::Ecmascript(self.as_ecmascript_function_gc()),
-            context.copy(),
-        )))
+        vm.run_function_body(executable, self.kind())
     }
 
     pub fn set_name(&self, vm: &Vm, name: &Utf16FlyString) {
-        let name_string = PrimitiveString::create_from_fly_string(vm, name);
-        self.set_name_string(vm, name_string);
-    }
-
-    fn set_name_string(&self, vm: &Vm, name_string: Gc<PrimitiveString>) {
         self.set_flag(ecmascript_function_flags::HAS_CUSTOM_NAME, true);
+        let name_string = PrimitiveString::create_from_fly_string(vm, name);
         if self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
             self.reify_lazy_length_and_name_with_name(vm, name_string);
             return;
@@ -1061,13 +1002,12 @@ impl EcmascriptFunctionObject {
             configurable: Some(true),
             ..Default::default()
         };
-        self.define_property_or_throw(vm, &vm.names.name, &mut descriptor)
-            .must();
+        self.define_property_or_throw(vm, &NAMES.name, &mut descriptor).must();
     }
 
     pub fn set_inferred_name(&self, vm: &Vm, name: &ClassElementName, prefix: Option<&str>) {
         let function_name = self.make_function_name(vm, name, prefix);
-        self.set_name_string(vm, function_name);
+        self.set_name(vm, &to_utf16_fly_string(&function_name.utf16_string()));
     }
 
     pub fn name_for_call_stack(&self) -> Utf16String {
@@ -1086,7 +1026,7 @@ impl EcmascriptFunctionObject {
 
     pub fn name(&self) -> Utf16FlyString {
         if self.has_flag(ecmascript_function_flags::HAS_CUSTOM_NAME)
-            && let Some(metadata) = self.shape().lookup(&Vm::of_cell(self).names.name)
+            && let Some(metadata) = self.shape().lookup(&NAMES.name)
         {
             let name = self.get_direct(metadata.offset);
             if name.is_string() {
@@ -1110,6 +1050,9 @@ impl EcmascriptFunctionObject {
     }
 
     fn class_data_to_add_to(&self) -> &GcRefCell<ClassData> {
+        // NB: The class data is outside the heap, where its own barrier records nothing.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         self.with_rare_data()
             .expect("a class constructor or a field initializer has rare data")
             .storage
@@ -1117,48 +1060,15 @@ impl EcmascriptFunctionObject {
             .get_or_init(Box::default)
     }
 
-    /// Remembers that InitializeInstanceElements for this derived constructor initializes an object of `shape`, which
-    /// JIT code can rely on while it is always the same one (see instance_elements_shape()).
-    pub fn record_instance_elements_shape(&self, vm: &Vm, shape: Gc<Shape>) {
-        let Some(class_data) = self.class_data() else {
-            return;
-        };
-        {
-            let class_data = class_data.borrow();
-            if class_data.instance_elements_shape_varies || class_data.instance_elements_shape == Some(shape) {
-                return;
-            }
-        }
-        let mut class_data = class_data.borrow_mut(vm);
-        if class_data.instance_elements_shape.is_some() {
-            class_data.instance_elements_shape = None;
-            class_data.instance_elements_shape_varies = true;
-        } else {
-            class_data.instance_elements_shape = Some(shape);
-        }
-    }
-
-    /// The shape of every object InitializeInstanceElements initialized for this derived constructor so far, if there
-    /// was one and it was always the same.
-    pub fn instance_elements_shape(&self) -> Option<Gc<Shape>> {
-        self.class_data()?.borrow().instance_elements_shape
-    }
-
-    pub fn has_class_data(&self) -> bool {
-        self.class_data().is_some_and(|class_data| {
-            let class_data = class_data.borrow();
-            !class_data.fields.is_empty() || !class_data.private_methods.is_empty()
-        })
-    }
-
     pub fn fields_count(&self) -> usize {
         self.class_data()
             .map_or(0, |class_data| class_data.borrow().fields.len())
     }
 
-    /// A copy of the field record at `index` of [[Fields]].
-    pub fn field(&self, index: usize) -> ClassFieldDefinition {
-        self.class_data().expect("the function has class data").borrow().fields[index].clone()
+    /// The field record at `index` of [[Fields]], to which nothing adds once the class is defined.
+    pub fn field(&self, index: usize) -> Ref<'_, ClassFieldDefinition> {
+        let class_data = self.class_data().expect("the function has class data").borrow();
+        Ref::map(class_data, |class_data| &class_data.fields[index])
     }
 
     pub fn add_field(&self, vm: &Vm, field: ClassFieldDefinition) {
@@ -1170,13 +1080,10 @@ impl EcmascriptFunctionObject {
             .map_or(0, |class_data| class_data.borrow().private_methods.len())
     }
 
-    /// A copy of the element at `index` of [[PrivateMethods]].
-    pub fn private_method(&self, index: usize) -> PrivateElement {
-        self.class_data()
-            .expect("the function has class data")
-            .borrow()
-            .private_methods[index]
-            .clone()
+    /// The element at `index` of [[PrivateMethods]], to which nothing adds once the class is defined.
+    pub fn private_method(&self, index: usize) -> Ref<'_, PrivateElement> {
+        let class_data = self.class_data().expect("the function has class data").borrow();
+        Ref::map(class_data, |class_data| &class_data.private_methods[index])
     }
 
     pub fn add_private_method(&self, vm: &Vm, method: PrivateElement) {
@@ -1209,8 +1116,12 @@ impl EcmascriptFunctionObject {
         self.shared_data().can_inline_call()
     }
 
+    pub fn can_inline_async_call(&self) -> bool {
+        self.shared_data().can_inline_async_call()
+    }
+
     pub fn inline_call_executable(&self) -> Gc<Executable> {
-        assert!(self.can_inline_call());
+        assert!(self.can_inline_call() || self.can_inline_async_call());
         self.shared_data()
             .executable()
             .expect("a function that can be called inline has an executable")
@@ -1353,9 +1264,11 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             };
 
-            // NB: The spec has these built-ins perform PrepareForTailCall(), which discards their execution context
-            //     before they call this function. We don't implement it, so skip the frames we keep for them.
-            if performs_prepare_for_tail_call(vm, function) {
+            // NB: The spec has call, apply and Reflect.apply perform PrepareForTailCall(), which discards their
+            //     execution context before they call this function. We don't implement it, so skip the frames we keep
+            //     for them. JIT code calls and constructs the targets of these builtins and of Reflect.construct
+            //     without a frame of the builtin, so the frame of Reflect.construct is skipped too.
+            if forwards_its_call(vm, function) {
                 return ControlFlow::Continue(());
             }
 
@@ -1427,7 +1340,7 @@ impl EcmascriptFunctionObject {
         if self.has_simple_parameter_list() {
             arguments_object.define_direct_property(
                 vm,
-                &vm.names.callee,
+                &NAMES.callee,
                 Value::from_object(self.as_function_object_gc()),
                 PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
             );

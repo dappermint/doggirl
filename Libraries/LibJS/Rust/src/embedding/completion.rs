@@ -19,13 +19,13 @@ use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use crate::bytecode::executable::Executable;
 use crate::embedding::abi_types::{JSByteSink, value_from_abi, vm_from_abi};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{JSVM, JSValue};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::utf16::Utf16View;
 
 static LOG_ALL_EXCEPTIONS: AtomicBool = AtomicBool::new(false);
@@ -129,13 +129,13 @@ fn log_exception(vm: &Vm, value: Value) {
 // shows as the object stores it. Throws while the message is read are logged too, but read no message with a getter,
 // so that a getter that throws its own object cannot recurse.
 fn message_of_thrown_object(vm: &Vm, object: Gc<Object>) -> Value {
-    let stored_message = || object.get_without_side_effects(vm, &vm.names.message);
+    let stored_message = || object.get_without_side_effects(vm, &NAMES.message);
     // The embedder can throw before entering JavaScript. A getter needs a running execution context.
     if vm.running_execution_context().is_none() || IS_READING_MESSAGE_OF_THROWN_OBJECT.get() {
         return stored_message();
     }
     IS_READING_MESSAGE_OF_THROWN_OBJECT.set(true);
-    let message = object.get(vm, &vm.names.message);
+    let message = object.get(vm, &NAMES.message);
     IS_READING_MESSAGE_OF_THROWN_OBJECT.set(false);
     message.unwrap_or_else(|_| stored_message())
 }
@@ -153,17 +153,15 @@ fn exception_log_lines(vm: &Vm, value: Value) -> Vec<String> {
     }
 
     let mut lines = vec![throw_line(message_of_thrown_object(vm, value.as_object()))];
-    vm.for_each_execution_context_top_to_bottom(|context| {
-        let function_name = context
+    vm.for_each_stack_frame_top_to_bottom(|frame| {
+        let function_name = frame
             .function
-            .get()
             .map(|function| function.name_for_call_stack())
             .unwrap_or_default();
         let function_name = Utf16View::of_string(&function_name).to_utf8();
-        let source_range = context
+        let source_range = frame
             .executable
-            .get()
-            .and_then(|executable| Executable::from_head(executable).source_range_at(context.program_counter.get()));
+            .and_then(|executable| executable.source_range_at(frame.program_counter));
         lines.push(match source_range {
             Some(source_range) => format!(
                 "-> {function_name} @ {}:{},{}",

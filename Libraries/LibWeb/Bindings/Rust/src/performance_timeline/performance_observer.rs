@@ -136,11 +136,9 @@ impl PerformanceObserver {
             //    "InvalidModificationError".
             ObserverType::Single => {
                 if options.entry_types.is_some() {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "InvalidModificationError",
-                        Utf16String::from_utf8(
-                            "Cannot change a PerformanceObserver from observing a single type to observing multiple types",
-                        ),
+                        "Cannot change a PerformanceObserver from observing a single type to observing multiple types",
                     ));
                 }
             }
@@ -148,11 +146,9 @@ impl PerformanceObserver {
             //    "InvalidModificationError".
             ObserverType::Multiple => {
                 if options.r#type.is_some() {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "InvalidModificationError",
-                        Utf16String::from_utf8(
-                            "Cannot change a PerformanceObserver from observing multiple types to observing a single type",
-                        ),
+                        "Cannot change a PerformanceObserver from observing multiple types to observing a single type",
                     ));
                 }
             }
@@ -340,19 +336,17 @@ impl PerformanceObserver {
             if let Some(dropped_entries_count) = dropped_entries_count {
                 callback_options.create_data_property(
                     vm,
-                    &PropertyKey::from_utf8("droppedEntriesCount"),
+                    const { &PropertyKey::from_constant_string("droppedEntriesCount") },
                     dropped_entries_count.to_js(cx)?,
                     None,
                     None,
                 )?;
             }
-            this.callback
-                .invoke_detached(
-                    vm,
-                    this,
-                    (observer_entry_list, this, Value::from_object(callback_options)),
-                )
-                .map_err(|exception| exception.throw(cx))?;
+            this.callback.invoke_and_report(
+                vm,
+                this,
+                (observer_entry_list, this, Value::from_object(callback_options)),
+            );
             Ok(())
         })
     }

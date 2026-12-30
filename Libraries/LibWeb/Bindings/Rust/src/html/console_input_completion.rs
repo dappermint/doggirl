@@ -14,18 +14,12 @@ use std::collections::HashSet;
 use ak::Utf16FlyString;
 use libjs_rust::api::{
     Gc, NativeFunction, Object, PropertyKey, Realm, StringObject, Utf16View, Value, Vm, call, utf16_from_wtf8,
-    wrappable_of,
 };
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::with_temporary_execution_context;
-
-unsafe extern "C" {
-    /// Whether the implementation object of LibWeb's C++, given as its Bindings::Wrappable, is a NodeList or an
-    /// HTMLCollection.
-    fn web_html_wrappable_is_node_list_or_html_collection(wrappable: *mut c_void) -> bool;
-}
+use crate::dom::collection::{is_html_collection, is_node_list};
 
 // Enough for any list someone reads through, and a bound on the work for an object with a huge number of properties.
 const MAX_MATCHES: usize = 1500;
@@ -147,7 +141,7 @@ fn read_property_without_running_script(vm: &Vm, base: Value, name: &[u8]) -> Op
 
     let object = base.to_object(vm).ok()?;
 
-    let key = PropertyKey::from(Utf16FlyString::from_utf16(&utf16_from_wtf8(name)?));
+    let key = PropertyKey::from(Utf16FlyString::from_wtf8(name)?);
     let mut holder = Some(object);
     while let Some(object) = holder {
         if object.is_proxy_object() {
@@ -176,7 +170,7 @@ fn read_property_without_running_script(vm: &Vm, base: Value, name: &[u8]) -> Op
 /// The value of the global named `name`, read without running any page script.
 fn read_global_without_running_script(vm: &Vm, realm: Gc<Realm>, name: &[u8]) -> Option<Value> {
     let declarative_record = realm.global_environment().declarative_record();
-    let binding_name = Utf16FlyString::from_utf16(&utf16_from_wtf8(name)?);
+    let binding_name = Utf16FlyString::from_wtf8(name)?;
     if declarative_record.bindings().contains(&binding_name) {
         return declarative_record.get_binding_value(vm, &binding_name, false).ok();
     }
@@ -189,10 +183,8 @@ fn indexed_key_count(vm: &Vm, object: Gc<Object>) -> Option<f64> {
     let lists_index_keys = object.has_magical_length_property()
         || object.is_typed_array()
         || object.is::<StringObject>()
-        || wrappable_of(&object).is_some_and(|wrappable| {
-            // SAFETY: The object keeps its wrappable alive.
-            unsafe { web_html_wrappable_is_node_list_or_html_collection(wrappable.as_ptr()) }
-        });
+        || is_node_list(object)
+        || is_html_collection(object);
     if !lists_index_keys {
         return None;
     }
@@ -258,12 +250,12 @@ impl Matches {
 }
 
 /// The names that complete the input, in the order a console lists them, and the end of the input that each replaces.
-struct ConsoleInputCompletion {
-    matches: Vec<Vec<u8>>,
+pub(crate) struct ConsoleInputCompletion {
+    pub(crate) matches: Vec<Vec<u8>>,
     match_prop: Vec<u8>,
 }
 
-fn complete_console_input(vm: &Vm, realm: Gc<Realm>, input: &[u8]) -> Option<ConsoleInputCompletion> {
+pub(crate) fn complete_console_input(vm: &Vm, realm: Gc<Realm>, input: &[u8]) -> Option<ConsoleInputCompletion> {
     // NB: The names are cut out of the input as it is, so that a lone surrogate in one still matches a property. Only
     //     finding where the names are looks at characters, where a lone surrogate counts as U+FFFD.
     let input_code_points = code_points_of_input(input);

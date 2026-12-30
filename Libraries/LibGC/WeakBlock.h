@@ -16,7 +16,7 @@ namespace GC {
 class GC_API WeakBlock {
 public:
     static constexpr size_t BLOCK_SIZE = 16 * KiB;
-    static constexpr size_t BITMAP_WORDS = 11;
+    static constexpr size_t BITMAP_WORDS = 16;
 
     static WeakBlock* create();
     static void destroy(WeakBlock*);
@@ -28,7 +28,8 @@ public:
     bool is_empty() const { return m_allocated_count == 0; }
     bool has_referenced_impls() const;
 
-    void sweep();
+    // Returns whether any of the block's impls are still in use.
+    [[nodiscard]] bool sweep();
 
     // Points every weak pointer at the cell that its cell moved to, which forwarding_address returns, or null if the
     // cell did not move.

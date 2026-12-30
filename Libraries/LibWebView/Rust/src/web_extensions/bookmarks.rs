@@ -4,21 +4,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The bookmarks API, which reads the bookmarks of the browser. The UI keeps the bookmarks, so the Hub checks a call
-//! here, asks the UI for its bookmarks, and builds the answer here from them.
+//! The bookmarks API. The Hub checks the call here, asks the UI for the tree or to make one edit, and builds
+//! the answer here from the tree or the item that changed.
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks
 
 use serde_json::{Map, Value, json};
 
 use liburl_rust::url::ExcludeFragment;
 
+use super::api::expect_properties;
 use super::parse_url;
+use super::tabs::optional_string;
 
 /// The longest JSON of the bookmarks that the Hub reads from the UI.
 pub const MAX_TREE_JSON_LENGTH: usize = 64 * 1024 * 1024;
 
 /// The most bookmarks and folders that the Hub reads from the UI.
 const MAX_NODES: usize = 100_000;
+
+/// The UI stores toolbar children; reserve the root and standard folders for the extension reader.
+pub const MAX_BOOKMARK_ITEMS: usize = 99_995;
+const _: () = assert!(MAX_BOOKMARK_ITEMS + 1 + STANDARD_FOLDERS.len() == MAX_NODES);
 
 /// The most IDs that bookmarks.get() takes. The other browser gives a node for each ID, also for an ID given twice.
 const MAX_IDS: usize = 10_000;
@@ -73,6 +79,98 @@ struct Node {
     children: Option<Vec<usize>>,
 }
 
+// A node as the API gives it, without its children. The node of a removal event has no dates.
+fn node_json(
+    id: &str,
+    title: &str,
+    index: usize,
+    parent: Option<&str>,
+    url: Option<&str>,
+    dates: Option<(i64, i64)>,
+) -> Value {
+    let mut object = json!({ "id": id, "title": title, "index": index });
+    if let Some((added, _)) = dates {
+        object["dateAdded"] = json!(added);
+    }
+    if let Some(parent) = parent {
+        object["parentId"] = json!(parent);
+    }
+    if let Some(url) = url {
+        object["type"] = json!("bookmark");
+        object["url"] = json!(url);
+    } else {
+        object["type"] = json!("folder");
+        if let Some((_, modified)) = dates {
+            object["dateGroupModified"] = json!(modified);
+        }
+    }
+    object
+}
+
+// A single item returned by the UI after editing it, or included in a bookmark event.
+fn edited_node(item: &Value, with_dates: bool) -> Option<Value> {
+    let text = |key: &str| item.get(key).and_then(Value::as_str);
+    let time = |key: &str| item.get(key).and_then(Value::as_i64).unwrap_or_default();
+    Some(node_json(
+        text("id")?,
+        text("title").unwrap_or_default(),
+        item.get("index")?.as_u64()? as usize,
+        Some(text("parentId").unwrap_or(TOOLBAR_ID)),
+        text("url"),
+        with_dates.then(|| (time("dateAdded"), time("lastModified"))),
+    ))
+}
+
+/// The events for one edit reported by the UI. Items at the top level belong to the toolbar folder.
+/// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks#events
+pub fn events(change_json: &str, mut emit: impl FnMut(&str, String)) {
+    if change_json.len() > MAX_ANSWER_LENGTH {
+        return;
+    }
+    let Ok(change @ Value::Object(_)) = serde_json::from_str(change_json) else {
+        return;
+    };
+    let text = |key: &str| change.get(key).and_then(Value::as_str);
+    let Some(id) = text("id") else { return };
+    let kind = text("kind");
+    if kind == Some("changed") {
+        // Firefox reports changes to the title and URL separately, including when both changed in one edit.
+        for key in ["title", "url"] {
+            if let Some(value) = text(key) {
+                emit("bookmarks.onChanged", json!([id, { (key): value }]).to_string());
+            }
+        }
+        return;
+    }
+    let Some(index) = change.get("index").and_then(Value::as_u64) else {
+        return;
+    };
+    let parent = text("parentId").unwrap_or(TOOLBAR_ID);
+    let location = || json!({ "parentId": parent, "index": index });
+    match kind {
+        Some("created") => {
+            if let Some(item) = edited_node(&change, true) {
+                emit("bookmarks.onCreated", json!([id, item]).to_string());
+            }
+        }
+        Some("removed") => {
+            let mut info = location();
+            info["node"] = edited_node(&change, false).unwrap_or_default();
+            emit("bookmarks.onRemoved", json!([id, info]).to_string());
+        }
+        Some("moved") => {
+            let Some(old_index) = change.get("oldIndex").and_then(Value::as_u64) else {
+                return;
+            };
+            let mut info = location();
+            info["oldParentId"] = json!(text("oldParentId").unwrap_or(TOOLBAR_ID));
+            info["oldIndex"] = json!(old_index);
+            emit("bookmarks.onMoved", json!([id, info]).to_string());
+        }
+        _ => {}
+    }
+}
+
 /// The bookmarks of the browser, as a tree of nodes in the order of a walk, the root first.
 struct Tree {
     nodes: Vec<Node>,
@@ -90,12 +188,15 @@ impl Tree {
         };
         let mut tree = Tree { nodes: Vec::new() };
         tree.add_folder(ROOT_ID, None, 0, "", (0, 0));
+        let mut toolbar = None;
         for (id, index, title) in STANDARD_FOLDERS {
             let folder = tree.add_folder(id, Some(0), index, title, (0, 0));
             if id == TOOLBAR_ID {
-                tree.add_items(folder, &items).ok_or_else(unreadable)?;
+                toolbar = Some(folder);
             }
         }
+        tree.add_items(toolbar.ok_or_else(unreadable)?, &items)
+            .ok_or_else(unreadable)?;
         Ok(tree)
     }
 
@@ -167,26 +268,18 @@ impl Tree {
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/BookmarkTreeNode
     fn json(&self, position: usize, with_children: bool) -> Value {
         let node = &self.nodes[position];
-        let mut object = Map::new();
-        object.insert("id".to_owned(), json!(node.id));
-        object.insert("title".to_owned(), json!(node.title));
-        object.insert("index".to_owned(), json!(node.index));
-        object.insert("dateAdded".to_owned(), json!(node.date_added));
-        if let Some(parent) = node.parent {
-            object.insert("parentId".to_owned(), json!(self.nodes[parent].id));
+        let mut object = node_json(
+            &node.id,
+            &node.title,
+            node.index,
+            node.parent.map(|parent| self.nodes[parent].id.as_str()),
+            node.url.as_deref(),
+            Some((node.date_added, node.date_modified)),
+        );
+        if with_children && let Some(children) = &node.children {
+            object["children"] = Value::Array(children.iter().map(|&child| self.json(child, true)).collect());
         }
-        if let Some(url) = &node.url {
-            object.insert("type".to_owned(), json!("bookmark"));
-            object.insert("url".to_owned(), json!(url));
-        } else {
-            object.insert("type".to_owned(), json!("folder"));
-            object.insert("dateGroupModified".to_owned(), json!(node.date_modified));
-            if with_children {
-                let children = node.children.iter().flatten().map(|&child| self.json(child, true));
-                object.insert("children".to_owned(), Value::Array(children.collect()));
-            }
-        }
-        Value::Object(object)
+        object
     }
 
     /// Adds the most bytes of JSON of the node, with its children if `with_children`, to `length`. Stops once `length`
@@ -239,6 +332,7 @@ fn id_argument(arguments: &[Value]) -> Result<&str, String> {
 fn ids_of(arguments: &[Value]) -> Result<Vec<&str>, String> {
     match arguments {
         [Value::String(id)] => Ok(vec![id]),
+        [Value::Array(ids)] if ids.is_empty() => Err("At least one bookmark ID is required".to_owned()),
         [Value::Array(ids)] if ids.len() <= MAX_IDS => ids
             .iter()
             .map(|id| id.as_str().ok_or_else(|| "An ID is not a string".to_owned()))
@@ -277,14 +371,18 @@ fn text_of(value: Option<&Value>, name: &str) -> Result<Option<String>, String> 
 fn search_of(arguments: &[Value]) -> Result<Search, String> {
     let (query, url, title) = match arguments {
         [query @ Value::String(_)] => (text_of(Some(query), "query")?, None, None),
-        [Value::Object(object)] => (
-            text_of(object.get("query"), "query")?,
-            text_of(object.get("url"), "URL")?,
-            text_of(object.get("title"), "title")?,
-        ),
+        [Value::Object(object)] => {
+            expect_properties(object, &["query", "url", "title"])?;
+            (
+                text_of(object.get("query"), "query")?,
+                text_of(object.get("url"), "URL")?,
+                text_of(object.get("title"), "title")?,
+            )
+        }
         _ => return Err("Query must be an object or a string".to_owned()),
     };
-    let url = match url.filter(|url| !url.is_empty()) {
+    let url = match url {
+        Some(url) if url.is_empty() => return Err("The URL is empty".to_owned()),
         Some(url) => Some(
             parse_url(&url)
                 .ok_or_else(|| format!("Invalid URL: {url}"))?
@@ -320,21 +418,106 @@ impl Search {
     }
 }
 
-/// Checks the arguments of the function of the bookmarks API before the Hub asks the UI for the bookmarks.
-pub fn check(function: &str, arguments: &[Value]) -> Result<(), String> {
+fn destination(details: &Map<String, Value>) -> Result<(Option<&str>, Option<u32>), String> {
+    let index = match details.get("index") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("Invalid bookmark index")?,
+        ),
+    };
+    let parent = match optional_string(details, "parentId")? {
+        // The store uses the top level for the toolbar. An omitted parent leaves the choice to the operation.
+        Some(TOOLBAR_ID) => Some(""),
+        Some("") => return Err(NOT_FOUND.to_owned()),
+        Some(id) if id == ROOT_ID || STANDARD_FOLDERS.iter().any(|folder| folder.0 == id) => {
+            return Err("Cannot write to this bookmark folder".to_owned());
+        }
+        other => other,
+    };
+    Ok((parent, index))
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/create
+fn create(arguments: &[Value]) -> Result<Value, String> {
+    let [Value::Object(details)] = arguments else {
+        return Err("bookmarks.create() takes a bookmark object".to_owned());
+    };
+    expect_properties(details, &["title", "url", "type", "parentId", "index"])?;
+    let (parent, index) = destination(details)?;
+    let title = optional_string(details, "title")?.unwrap_or_default();
+    let url = optional_string(details, "url")?;
+    let url = match optional_string(details, "type")? {
+        Some("folder") => None,
+        Some("bookmark") if url.is_none() => return Err("A bookmark needs a URL".to_owned()),
+        Some("bookmark") | None => url,
+        _ => return Err("Unsupported bookmark type".to_owned()),
+    };
+    Ok(json!({ "operation": "create", "parentId": parent, "index": index, "title": title, "url": url }))
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/update
+fn update(arguments: &[Value]) -> Result<Value, String> {
+    let [Value::String(id), Value::Object(changes)] = arguments else {
+        return Err("bookmarks.update() takes an ID and a changes object".to_owned());
+    };
+    expect_properties(changes, &["title", "url"])?;
+    let title = optional_string(changes, "title")?;
+    let url = optional_string(changes, "url")?;
+    if title.is_none() && url.is_none() {
+        return Err("Expected a title or a URL".to_owned());
+    }
+    Ok(json!({ "operation": "update", "id": id, "title": title, "url": url }))
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/move
+fn move_bookmark(arguments: &[Value]) -> Result<Value, String> {
+    let [Value::String(id), Value::Object(details)] = arguments else {
+        return Err("bookmarks.move() takes an ID and a destination".to_owned());
+    };
+    expect_properties(details, &["parentId", "index"])?;
+    let (parent, index) = destination(details)?;
+    Ok(json!({ "operation": "move", "id": id, "parentId": parent, "index": index }))
+}
+
+/// Checks a call before asking the UI for the bookmark tree. For a write, returns the edit to send instead.
+pub fn request(function: &str, arguments: &[Value]) -> Result<Option<Value>, String> {
     match function {
+        "create" => return create(arguments).map(Some),
+        "update" => return update(arguments).map(Some),
+        "move" => return move_bookmark(arguments).map(Some),
+        "remove" | "removeTree" => {
+            let id = id_argument(arguments)?;
+            return Ok(Some(json!({ "operation": function, "id": id })));
+        }
         "getTree" => Ok(()),
         "getSubTree" | "getChildren" => id_argument(arguments).map(|_| ()),
         "get" => ids_of(arguments).map(|_| ()),
         "search" => search_of(arguments).map(|_| ()),
         "getRecent" => count_of(arguments).map(|_| ()),
         _ => Err(format!("bookmarks.{function}() is not supported")),
+    }?;
+    Ok(None)
+}
+
+fn edit_result(function: &str, json: &str) -> Result<Value, String> {
+    let item: Value = serde_json::from_str(json).map_err(|_| "Could not read the edited bookmark")?;
+    if let Some(error) = item.get("error").and_then(Value::as_str) {
+        return Err(error.to_owned());
     }
+    if matches!(function, "remove" | "removeTree") && item.as_object().is_some_and(Map::is_empty) {
+        return Ok(Value::Null);
+    }
+    edited_node(&item, true).ok_or_else(|| "Could not read the edited bookmark".to_owned())
 }
 
 /// Runs the function of the bookmarks API with its arguments on the bookmarks that the UI gave, see Tree::read().
 pub fn handle(function: &str, arguments: &[Value], items_json: &str) -> Result<Value, String> {
-    check(function, arguments)?;
+    if request(function, arguments)?.is_some() {
+        return edit_result(function, items_json);
+    }
     let tree = Tree::read(items_json)?;
     match function {
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/getTree
@@ -359,9 +542,11 @@ pub fn handle(function: &str, arguments: &[Value], items_json: &str) -> Result<V
         // NB: The root is never found.
         "search" => {
             let search = search_of(arguments)?;
-            let found: Vec<usize> = (1..tree.nodes.len())
+            let mut found: Vec<usize> = (1..tree.nodes.len())
                 .filter(|&position| search.matches(&tree.nodes[position]))
                 .collect();
+            // Search results are in creation order, even after a bookmark has moved.
+            found.sort_by_key(|&position| tree.nodes[position].date_added);
             tree.answer(&found, false)
         }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks/getRecent
@@ -465,16 +650,20 @@ mod tests {
     fn bad_or_huge_bookmarks_are_not_read() {
         assert!(handle("getTree", &[], "{}").is_err());
         assert!(handle("getTree", &[], r#"[{"id":"x","type":"separator"}]"#).is_err());
-        let many: Vec<Value> = (0..MAX_NODES)
-            .map(|i| json!({ "id": i.to_string(), "type": "bookmark", "url": "https://a.example/" }))
-            .collect();
-        assert!(handle("getTree", &[], &Value::Array(many).to_string()).is_err());
+        let item = r#"{"id":"x","type":"folder","children":[]}"#;
+        let mut many = format!("[{}]", vec![item; MAX_BOOKMARK_ITEMS].join(","));
+        assert_eq!(Tree::read(&many).unwrap().nodes.len(), MAX_NODES);
+        many.pop();
+        many.push(',');
+        many.push_str(item);
+        many.push(']');
+        assert!(Tree::read(&many).is_err());
         let mut deep = json!([]);
         for _ in 0..200 {
             deep = json!([{ "id": "d", "type": "folder", "children": deep }]);
         }
         assert!(handle("getTree", &[], &deep.to_string()).is_err());
-        assert!(check("create", &[]).is_err());
+        assert!(request("create", &[]).is_err());
     }
 
     #[test]

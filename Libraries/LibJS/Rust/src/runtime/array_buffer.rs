@@ -7,7 +7,6 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
@@ -17,20 +16,24 @@ use libgc_api::Trace;
 use libgc_api::capi::{GC_PRIMITIVE_STORAGE_NULL_HANDLE, GCPrimitiveStorageHandle, gc_cell_type_info};
 use num_bigint::BigInt as NumBigInt;
 
-use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell, downcast_ref};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::heap::Heap;
 use crate::gc::primitive_storage::{ForeignPrimitiveStorage, OwnedPrimitiveStorage};
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::gc::weak::GcWeak;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::object::Object;
+use crate::layout::member::RecordedCell;
+use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, ViewWindow};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::ordinary_create_from_constructor_of;
 use crate::runtime::big_int::BigInt;
+use crate::runtime::byte_length::ByteLength;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::data_view::DataView;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
@@ -39,11 +42,12 @@ use crate::runtime::math_object::round_to_binary16;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_backing_store::SharedBackingStore;
-use crate::runtime::typed_array::TypedArrayBase;
+use crate::runtime::typed_array::typed_array_of_object;
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use ak::waiter_list::{self, AgentWaiter, AtomicWaitResult, WaitWord};
+use smallvec::SmallVec;
 
 pub use crate::gc::primitive_storage::cage_base as primitive_storage_cage_base;
 pub use crate::gc::primitive_storage::{OutOfMemory, ZeroFillNewBytes};
@@ -306,6 +310,10 @@ unsafe impl Trace for DataBlock {
             storage.owner.trace(visitor);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        ForeignCellSlot::edge_stores()
+    }
 }
 
 impl DataBlock {
@@ -404,23 +412,6 @@ impl DataBlock {
         unsafe {
             move_bytes(
                 destination.as_mut_ptr(),
-                self.data_at_or_null(offset),
-                destination.len(),
-            );
-        };
-    }
-
-    /// Like `copy_to()`, for a destination that may not be initialized yet. Every byte of it is initialized when this
-    /// returns.
-    #[inline]
-    pub fn copy_to_uninitialized(&self, offset: usize, destination: &mut [MaybeUninit<u8>]) {
-        let size = self.size();
-        assert!(offset <= size);
-        assert!(destination.len() <= size - offset);
-        // SAFETY: The block has the bytes, and the destination is a distinct Rust buffer.
-        unsafe {
-            move_bytes(
-                destination.as_mut_ptr().cast::<u8>(),
                 self.data_at_or_null(offset),
                 destination.len(),
             );
@@ -595,6 +586,26 @@ impl DataBlock {
         core::ptr::eq(self.data(), other.data())
     }
 
+    /// The first byte of the element of `size` bytes at `byte_index`, which the block has all bytes of.
+    fn element_at(&self, byte_index: usize, size: usize) -> *mut u8 {
+        assert!(byte_index <= self.size() && size <= self.size() - byte_index);
+        self.data_at(byte_index)
+    }
+
+    /// Loads the element of `size` bytes at `byte_index`, which needs no alignment, as a little-endian integer.
+    fn load(&self, byte_index: usize, size: usize) -> u64 {
+        // SAFETY: The block has the element's bytes.
+        // FIXME: Another agent may access them at the same time if a DataView of a shared block gets here.
+        unsafe { read_element_bits(self.element_at(byte_index, size), size) }
+    }
+
+    /// Stores the low `size` bytes of `value`, little-endian, at `byte_index`, which needs no alignment.
+    fn store(&self, byte_index: usize, size: usize, value: u64) {
+        // SAFETY: The block has the element's bytes.
+        // FIXME: Another agent may access them at the same time if a DataView of a shared block gets here.
+        unsafe { write_element_bits(self.element_at(byte_index, size), size, value) };
+    }
+
     fn atomic_load(&self, byte_index: usize, size: usize, ordering: Ordering) -> u64 {
         match size {
             1 => u64::from(self.atomic_at::<AtomicU8>(byte_index).load(ordering)),
@@ -690,19 +701,106 @@ fn allocate_or_retry_after_gc<T>(heap: &Heap, allocate: impl Fn() -> Result<T, O
     result
 }
 
+/// The views that cache the data offset of a buffer. Most buffers have one view, which needs no storage of its own.
+type CachedViews = SmallVec<[GcWeak<Object>; 1]>;
+const _: () = assert!(size_of::<CachedViews>() == size_of::<Vec<GcWeak<Object>>>());
+
 #[repr(C)]
 #[derive(Trace)]
 pub struct ArrayBuffer {
     base: Object,
     data_block: GcRefCell<DataBlock>,
     max_byte_length: Cell<Option<usize>>,
+    /// The offset in the cage of the bytes of a fixed-length Shared Data Block in a shared store, which never move, and
+    /// `TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID` for every other buffer. The views of such a block cache no data offset,
+    /// so that the plain loads and stores of the interpreter and of compiled code take the slow path, but the atomic
+    /// accesses of compiled code reach the bytes through this (see `update_shared_store_data_offset()`).
+    pub(crate) shared_store_data_offset: Cell<usize>,
     // The various detach related members of ArrayBuffer are not used by any ECMA262 functionality,
     // but are required to be available for the use of various harnesses like the Test262 test runner.
-    detach_key: Cell<Value>,
+    detach_key: RecordedCell<Value>,
     /// The views that cache the offset of this buffer's data in the cage, which has to be invalidated once the data
     /// moves or goes away.
     #[gc(untraced)]
-    cached_views: RefCell<Vec<GcWeak<TypedArrayBase>>>,
+    cached_views: RefCell<CachedViews>,
+}
+
+impl ViewWindow {
+    pub fn new(length: ByteLength, byte_offset: usize) -> Self {
+        let (length_alternative, length) = length.into_parts();
+        Self {
+            length: Cell::new(length),
+            indexable_length: Cell::new(0),
+            length_alternative: Cell::new(length_alternative),
+            byte_offset: Cell::new(byte_offset),
+            cached_data_offset: Cell::new(TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID),
+        }
+    }
+
+    pub fn length(&self) -> ByteLength {
+        ByteLength::from_parts(self.length_alternative.get(), self.length.get())
+    }
+
+    pub fn set_length(&self, length: ByteLength) {
+        let (length_alternative, length) = length.into_parts();
+        self.length.set(length);
+        self.length_alternative.set(length_alternative);
+        self.update_indexable_length();
+    }
+
+    /// NB: Everything that changes the length or the cached offset ends with this.
+    fn update_indexable_length(&self) {
+        const LENGTH_CAP: usize = 1 << 31;
+        self.indexable_length.set(match self.cached_data_offset.get() {
+            TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID => 0,
+            _ => self.length.get().min(LENGTH_CAP) as u32,
+        });
+    }
+
+    /// The window of `view` if it is a typed array or a DataView, with the buffer it views.
+    fn of_view(view: &Object) -> Option<(&ViewWindow, Gc<ArrayBuffer>)> {
+        if view.is_typed_array() {
+            let typed_array = typed_array_of_object(view);
+            return Some((&typed_array.window, typed_array.viewed_array_buffer()));
+        }
+        let data_view = downcast_ref::<Object, DataView>(view)?;
+        Some((data_view.window(), data_view.viewed_array_buffer()))
+    }
+
+    /// Caches the offset of the data of `buffer`, the buffer of the view `view` whose window this is, where the buffer
+    /// can say where that is, and registers the view with the buffer so that the buffer invalidates it once the data
+    /// moves or goes away. Invalidates the cached offset otherwise. The code that makes a view calls this once all its
+    /// slots are set, and so does code that changes them.
+    pub fn update_cached_data_offset(&self, vm: &Vm, view: Gc<Object>, buffer: Option<Gc<ArrayBuffer>>) {
+        // NB: Compiled code takes the length it reads where the offset is cached as the length of the view, which it
+        //     is for views of fixed-length buffers, whose length is never auto.
+        let Some((buffer, cached_data_offset)) = buffer
+            .filter(|_| !self.length().is_auto())
+            .and_then(|buffer| Some((buffer, buffer.cacheable_view_data_offset(self.byte_offset.get())?)))
+        else {
+            self.invalidate_cached_data_offset(vm, view);
+            return;
+        };
+        // NB: A view with a cached offset is registered with its buffer, so only one without needs registering.
+        if self.cached_data_offset.get() == TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
+            buffer.register_cached_view(GcWeak::new(vm.heap(), view));
+        }
+        self.set_cached_data_offset(vm, view, cached_data_offset);
+    }
+
+    /// Forgets the cached offset of the data of the view `view` whose window this is.
+    pub fn invalidate_cached_data_offset(&self, vm: &Vm, view: Gc<Object>) {
+        self.set_cached_data_offset(vm, view, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID);
+    }
+
+    /// NB: Nothing else changes the cached offset of a view, on which compiled code may depend.
+    fn set_cached_data_offset(&self, vm: &Vm, view: Gc<Object>, offset: usize) {
+        let old_offset = self.cached_data_offset.replace(offset);
+        self.update_indexable_length();
+        if old_offset != offset && old_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
+            crate::jit::dependencies::note_moved_view_storage(vm, view, old_offset);
+        }
+    }
 }
 
 define_cell!(
@@ -713,18 +811,11 @@ define_cell!(
     external_memory_size: external_memory_size
 );
 
-impl Deref for ArrayBuffer {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
-
 impl Finalize for ArrayBuffer {
     fn finalize(&self) {
         let is_shared = self.data_block.borrow().is_shared;
         drop(self.data_block.replace(DataBlock::empty(is_shared)));
+        self.update_shared_store_data_offset();
     }
 }
 
@@ -759,8 +850,9 @@ impl ArrayBuffer {
             ),
             data_block: GcRefCell::new(DataBlock::new(buffer, is_shared)),
             max_byte_length: Cell::new(None),
-            detach_key: Cell::new(Value::UNDEFINED),
-            cached_views: RefCell::new(Vec::new()),
+            shared_store_data_offset: Cell::new(TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID),
+            detach_key: RecordedCell::new(Value::UNDEFINED),
+            cached_views: RefCell::new(CachedViews::new()),
         }
     }
 
@@ -775,8 +867,9 @@ impl ArrayBuffer {
             ),
             data_block: GcRefCell::new(DataBlock::empty(is_shared)),
             max_byte_length: Cell::new(None),
-            detach_key: Cell::new(Value::UNDEFINED),
-            cached_views: RefCell::new(Vec::new()),
+            shared_store_data_offset: Cell::new(TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID),
+            detach_key: RecordedCell::new(Value::UNDEFINED),
+            cached_views: RefCell::new(CachedViews::new()),
         }
     }
 
@@ -831,10 +924,30 @@ impl ArrayBuffer {
         is_shared: Shared,
         write: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
     ) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
+        Self::try_create_written_prefix(vm, realm, byte_length, is_shared, |output| {
+            let written = write(output);
+            assert_eq!(
+                written, byte_length,
+                "the writer initializes every byte of the new buffer"
+            );
+            Ok(written)
+        })
+    }
+
+    /// Like try_create_written_by, but a decoder may know only an upper bound on the size.
+    /// Only publish the initialized prefix, and discard the whole allocation on an error.
+    pub(crate) fn try_create_written_prefix(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        byte_length: usize,
+        is_shared: Shared,
+        write: impl FnOnce(&mut [MaybeUninit<u8>]) -> ThrowCompletionOr<usize>,
+    ) -> ThrowCompletionOr<Gc<ArrayBuffer>> {
         if exceeds_max_array_buffer_byte_length(byte_length, None) {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"array buffer"]);
         }
-        let Ok(buffer) = allocate_or_retry_after_gc(vm.heap(), || OwnedBackingStore::create_uninitialized(byte_length))
+        let Ok(mut buffer) =
+            allocate_or_retry_after_gc(vm.heap(), || OwnedBackingStore::create_uninitialized(byte_length))
         else {
             return vm.throw_completion(
                 ErrorKind::RangeError,
@@ -842,23 +955,26 @@ impl ArrayBuffer {
                 &[&byte_length],
             );
         };
+        // SAFETY: Only this writer can access the new backing store until we publish the buffer.
+        let output = unsafe { ak::slice_from_raw_parts_mut(buffer.data().cast(), byte_length) };
+        let written = write(output)?;
+        assert!(written <= byte_length);
+        // NB: set_size keeps the entire allocation. If whitespace left more unused bytes than
+        //     decoded ones, try to keep just the initialized prefix. The smallest nonempty
+        //     primitive storage slot already holds 16 bytes.
+        if written < byte_length - written
+            && (written == 0 || byte_length > 16)
+            && let Ok(compact) = OwnedBackingStore::create_uninitialized(written)
+        {
+            // SAFETY: The writer initialized this prefix and the new store has room for it.
+            unsafe { move_bytes(compact.data(), buffer.data(), written) };
+            buffer = compact;
+        } else if written < byte_length {
+            buffer.set_size(written, ZeroFillNewBytes::No);
+        }
         let prototype = prototype_for_shared_state(vm, realm, is_shared);
         let array_buffer = realm.create_object(vm, |_| {
             ArrayBuffer::new_with_buffer(vm, realm, buffer, is_shared, prototype)
-        });
-        array_buffer.with_data_block(|data_block| {
-            let written = if byte_length == 0 {
-                write(&mut [])
-            } else {
-                let data = data_block.data_at(0).cast::<MaybeUninit<u8>>();
-                assert!(!data.is_null() && data_block.size() == byte_length);
-                // SAFETY: The new block has `byte_length` bytes, which nothing else references yet.
-                write(unsafe { ak::slice_from_raw_parts_mut(data, byte_length) })
-            };
-            assert_eq!(
-                written, byte_length,
-                "the writer initializes every byte of the new buffer"
-            );
         });
         vm.heap()
             .did_allocate_external_memory(array_buffer.external_memory_size());
@@ -894,10 +1010,6 @@ impl ArrayBuffer {
         self.data_block.borrow().copy_to(offset, destination);
     }
 
-    pub fn copy_to_uninitialized(&self, offset: usize, destination: &mut [MaybeUninit<u8>]) {
-        self.data_block.borrow().copy_to_uninitialized(offset, destination);
-    }
-
     pub fn copy_to_byte_buffer(&self, offset: usize, count: usize) -> Vec<u8> {
         self.data_block.borrow().copy_to_byte_buffer(offset, count)
     }
@@ -907,6 +1019,7 @@ impl ArrayBuffer {
         data_block.copy_to_byte_buffer(0, data_block.size())
     }
 
+    #[inline(always)]
     pub fn copy_data_to(
         &self,
         destination: &ArrayBuffer,
@@ -993,6 +1106,71 @@ impl ArrayBuffer {
             .move_data(destination_offset, source_offset, count);
     }
 
+    /// The first byte of `count` elements of `size` bytes from `offset` of `block`, which is not shared, for writing
+    /// them all.
+    pub(super) fn unshared_elements(block: &DataBlock, offset: usize, size: usize, count: usize) -> *mut u8 {
+        assert!(block.is_shared == Shared::No);
+        assert!(
+            count
+                .checked_mul(size)
+                .and_then(|length| length.checked_add(offset))
+                .is_some_and(|end| end <= block.size())
+        );
+        block.data_at(offset)
+    }
+
+    /// Writes the low `size` bytes of `bits` little-endian to each of `count` elements of `size` bytes from `offset` of
+    /// this buffer, which is not shared: SetValueInBuffer of one value to each of them, unordered, as the fill() of a
+    /// typed array does it.
+    pub fn fill_elements(&self, offset: usize, size: usize, bits: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let block = self.data_block.borrow();
+        let data = Self::unshared_elements(&block, offset, size, count);
+        // SAFETY: The block has the elements' bytes, which only this thread accesses, and nothing makes a reference to
+        //         them.
+        unsafe {
+            match size {
+                1 => core::ptr::write_bytes(data, bits as u8, count),
+                2 => (0..count)
+                    .for_each(|index| data.add(index * 2).cast::<u16>().write_unaligned((bits as u16).to_le())),
+                4 => (0..count)
+                    .for_each(|index| data.add(index * 4).cast::<u32>().write_unaligned((bits as u32).to_le())),
+                8 => (0..count).for_each(|index| data.add(index * 8).cast::<u64>().write_unaligned(bits.to_le())),
+                _ => unreachable!("elements have 1, 2, 4 or 8 bytes"),
+            }
+        }
+    }
+
+    /// SetValueInBuffer of each of `numbers` as an element of `element_type`, unordered and little-endian, one after
+    /// the other from `offset` of this buffer, which is not shared.
+    pub fn write_number_elements(
+        &self,
+        offset: usize,
+        element_type: ElementType,
+        numbers: impl ExactSizeIterator<Item = f64>,
+    ) {
+        let count = numbers.len();
+        if count == 0 {
+            return;
+        }
+        let size = element_type.size();
+        let block = self.data_block.borrow();
+        let data = Self::unshared_elements(&block, offset, size, count);
+        for (index, number) in numbers.enumerate() {
+            // SAFETY: The block has the elements' bytes, which only this thread accesses, and nothing makes a
+            //         reference to them.
+            unsafe {
+                write_element_bits(
+                    data.add(index * size),
+                    size,
+                    number_to_element_bits(element_type, number),
+                );
+            }
+        }
+    }
+
     pub fn is_external(&self) -> bool {
         self.data_block.borrow().is_external()
     }
@@ -1043,7 +1221,8 @@ impl ArrayBuffer {
         let old_external_memory_size = self.external_memory_size();
         let is_shared = self.data_block.borrow().is_shared;
         let block = self.data_block.replace(DataBlock::empty(is_shared));
-        self.invalidate_cached_typed_array_view_offsets();
+        self.update_shared_store_data_offset();
+        self.invalidate_cached_typed_array_view_offsets(vm);
         self.account_external_memory_change(vm, old_external_memory_size, 0);
         Ok(copy_of_external_storage.unwrap_or(block))
     }
@@ -1057,9 +1236,10 @@ impl ArrayBuffer {
 
     /// Makes the buffer resizable, or growable if it is shared. Only views of fixed-length buffers cache the offset of
     /// the data, so the views that did stop doing so.
-    pub fn set_max_byte_length(&self, max_byte_length: usize) {
+    pub fn set_max_byte_length(&self, vm: &Vm, max_byte_length: usize) {
         self.max_byte_length.set(Some(max_byte_length));
-        self.invalidate_cached_typed_array_view_offsets();
+        self.update_shared_store_data_offset();
+        self.invalidate_cached_typed_array_view_offsets(vm);
     }
 
     fn account_external_memory_change(
@@ -1068,6 +1248,9 @@ impl ArrayBuffer {
         old_external_memory_size: usize,
         new_external_memory_size: usize,
     ) {
+        // NB: LibGC keeps the sizes of old buffers until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         if new_external_memory_size > old_external_memory_size {
             vm.heap()
                 .did_allocate_external_memory(new_external_memory_size - old_external_memory_size);
@@ -1083,8 +1266,9 @@ impl ArrayBuffer {
         let old_external_memory_size = self.external_memory_size();
         let old_data_offset = self.data_offset();
         drop(self.data_block.replace(block));
+        self.update_shared_store_data_offset();
         if self.data_offset() != old_data_offset {
-            self.invalidate_cached_typed_array_view_offsets();
+            self.invalidate_cached_typed_array_view_offsets(vm);
         }
         self.account_external_memory_change(vm, old_external_memory_size, self.external_memory_size());
     }
@@ -1115,7 +1299,7 @@ impl ArrayBuffer {
             .borrow_mut(vm)
             .try_resize(new_size, zero_fill_new_bytes)?;
         if self.data_offset() != old_data_offset {
-            self.invalidate_cached_typed_array_view_offsets();
+            self.invalidate_cached_typed_array_view_offsets(vm);
         }
         self.did_change_data_block_capacity(vm, old_external_memory_size);
         Ok(())
@@ -1126,7 +1310,7 @@ impl ArrayBuffer {
         let old_data_offset = self.data_offset();
         self.data_block.borrow_mut(vm).try_ensure_capacity(new_capacity)?;
         if self.data_offset() != old_data_offset {
-            self.invalidate_cached_typed_array_view_offsets();
+            self.invalidate_cached_typed_array_view_offsets(vm);
         }
         self.did_change_data_block_capacity(vm, old_external_memory_size);
         Ok(())
@@ -1142,9 +1326,10 @@ impl ArrayBuffer {
 
     pub fn detach_buffer(&self, vm: &Vm) {
         let old_external_memory_size = self.external_memory_size();
-        self.invalidate_cached_typed_array_view_offsets();
+        self.invalidate_cached_typed_array_view_offsets(vm);
         let is_shared = self.data_block.borrow().is_shared;
         drop(self.data_block.replace(DataBlock::empty(is_shared)));
+        self.update_shared_store_data_offset();
         self.account_external_memory_change(vm, old_external_memory_size, 0);
     }
 
@@ -1162,8 +1347,7 @@ impl ArrayBuffer {
         self.max_byte_length.get().is_none()
     }
 
-    pub fn register_cached_typed_array_view(&self, vm: &Vm, view: Gc<TypedArrayBase>) {
-        let view = GcWeak::new(vm.heap(), view);
+    fn register_cached_view(&self, view: GcWeak<Object>) {
         let mut cached_views = self.cached_views.borrow_mut();
         // NB: Views that died stay in the list until it is full, which keeps registering amortized constant time.
         if cached_views.len() == cached_views.capacity() {
@@ -1172,15 +1356,55 @@ impl ArrayBuffer {
         cached_views.push(view);
     }
 
-    fn invalidate_cached_typed_array_view_offsets(&self) {
-        let cached_views = self.cached_views.replace(Vec::new());
-        for cached_view in &cached_views {
-            if let Some(view) = cached_view.get()
-                && core::ptr::eq(view.viewed_array_buffer().as_ptr(), self)
+    #[inline]
+    fn invalidate_cached_typed_array_view_offsets(&self, vm: &Vm) {
+        // NB: A new buffer has no views yet.
+        if !self.cached_views.borrow().is_empty() {
+            self.invalidate_cached_typed_array_view_offsets_of_views(vm);
+        }
+    }
+
+    #[inline(never)]
+    fn invalidate_cached_typed_array_view_offsets_of_views(&self, vm: &Vm) {
+        let cached_views = self.cached_views.replace(CachedViews::new());
+        for view in cached_views.iter().filter_map(GcWeak::get) {
+            // NB: A typed array may view another buffer by now, with which it registered then.
+            if let Some((window, buffer)) = ViewWindow::of_view(&view)
+                && core::ptr::eq(buffer.as_ptr(), self)
             {
-                view.invalidate_cached_data_offset();
+                window.invalidate_cached_data_offset(vm, view);
             }
         }
+    }
+
+    /// Sets `shared_store_data_offset` from the data block and the length. The code that replaces the data block or
+    /// makes the buffer growable calls this. Only the views of a fixed-length buffer have a length that is never auto,
+    /// which compiled code reads as the length of a view whose data it reaches through this offset.
+    fn update_shared_store_data_offset(&self) {
+        let data_block = self.data_block.borrow();
+        let offset = if data_block.is_in_shared_store() && self.is_fixed_length() {
+            data_block.offset()
+        } else {
+            TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID
+        };
+        self.shared_store_data_offset.set(offset);
+    }
+
+    /// The offset in the cage of the data at `byte_offset` of this buffer, which a view at that offset may cache, if
+    /// it may cache one (see `can_cache_typed_array_view_data_offset()`).
+    fn cacheable_view_data_offset(&self, byte_offset: usize) -> Option<usize> {
+        if !self.can_cache_typed_array_view_data_offset() {
+            return None;
+        }
+        let data_offset = self.data_offset();
+        if data_offset == INVALID_DATA_OFFSET {
+            return None;
+        }
+        Some(
+            data_offset
+                .checked_add(byte_offset)
+                .expect("the cached data offset does not overflow"),
+        )
     }
 
     pub fn can_cache_typed_array_view_data_offset(&self) -> bool {
@@ -1220,8 +1444,7 @@ impl ArrayBuffer {
         order: Order,
         is_little_endian: bool,
     ) -> Value {
-        let mut raw_value = [0u8; 8];
-        {
+        let raw_value = {
             let data_block = self.data_block.borrow();
 
             // 1. Assert: IsDetachedBuffer(arrayBuffer) is false.
@@ -1257,18 +1480,17 @@ impl ArrayBuffer {
                     } else {
                         Ordering::Relaxed
                     };
-                    let atomic_value = data_block.atomic_load(byte_index, element_size, ordering);
-                    raw_value = atomic_value.to_le_bytes();
+                    data_block.atomic_load(byte_index, element_size, ordering)
                 } else {
-                    data_block.copy_to(byte_index, &mut raw_value[..element_size]);
+                    data_block.load(byte_index, element_size)
                 }
             }
             // 6. Else,
             else {
                 // a. Let rawValue be a List whose elements are bytes from block at indices in the interval from byteIndex (inclusive) to byteIndex + elementSize (exclusive).
-                data_block.copy_to(byte_index, &mut raw_value[..element_size]);
+                data_block.load(byte_index, element_size)
             }
-        }
+        };
 
         // 7. Assert: The number of elements in rawValue is elementSize.
 
@@ -1276,12 +1498,7 @@ impl ArrayBuffer {
         //    NOTE: Done by default parameter at declaration of this function.
 
         // 9. Return RawBytesToNumeric(type, rawValue, isLittleEndian).
-        raw_bytes_to_numeric(
-            vm,
-            element_type,
-            &mut raw_value[..element_type.size()],
-            is_little_endian,
-        )
+        raw_bytes_to_numeric(vm, element_type, raw_value, is_little_endian)
     }
 
     // 25.1.3.18 SetValueInBuffer ( arrayBuffer, byteIndex, type, value, isTypedArray, order [ , isLittleEndian ] ), https://tc39.es/ecma262/#sec-setvalueinbuffer
@@ -1296,12 +1513,14 @@ impl ArrayBuffer {
         order: Order,
         is_little_endian: bool,
     ) {
+        let data_block = self.data_block.borrow();
+
         // 1. Assert: IsDetachedBuffer(arrayBuffer) is false.
-        assert!(!self.is_detached());
+        assert!(!matches!(data_block.byte_buffer, DataBlockStorage::Empty));
 
         // 2. Assert: There are sufficient bytes in arrayBuffer starting at byteIndex to represent a value of type.
-        assert!(byte_index <= self.byte_length());
-        assert!(element_type.size() <= self.byte_length() - byte_index);
+        assert!(byte_index <= data_block.size());
+        assert!(element_type.size() <= data_block.size() - byte_index);
 
         // 3. Assert: value is a BigInt if IsBigIntElementType(type) is true; otherwise, value is a Number.
         if element_type.is_bigint() {
@@ -1317,9 +1536,7 @@ impl ArrayBuffer {
 
         // 7. Let rawBytes be NumericToRawBytes(type, value, isLittleEndian).
         let raw_bytes = numeric_to_raw_bytes(vm, element_type, value, is_little_endian);
-        let raw_bytes = &raw_bytes[..element_type.size()];
-
-        let data_block = self.data_block.borrow();
+        let element_size = element_type.size();
 
         // 8. If IsSharedArrayBuffer(arrayBuffer) is true, then
         if data_block.is_shared == Shared::Yes {
@@ -1339,17 +1556,15 @@ impl ArrayBuffer {
                 } else {
                     Ordering::Relaxed
                 };
-                let mut atomic_value = [0u8; 8];
-                atomic_value[..raw_bytes.len()].copy_from_slice(raw_bytes);
-                data_block.atomic_store(byte_index, raw_bytes.len(), u64::from_le_bytes(atomic_value), ordering);
+                data_block.atomic_store(byte_index, element_size, raw_bytes, ordering);
             } else {
-                data_block.overwrite(byte_index, raw_bytes);
+                data_block.store(byte_index, element_size, raw_bytes);
             }
         }
         // 9. Else,
         else {
             // a. Store the individual bytes of rawBytes into block, starting at block[byteIndex].
-            data_block.overwrite(byte_index, raw_bytes);
+            data_block.store(byte_index, element_size, raw_bytes);
         }
 
         // 10. Return unused.
@@ -1369,20 +1584,12 @@ impl ArrayBuffer {
 
         // The operation performs the read-modify-write atomically on the live buffer bytes (which may be shared cross-agent
         // memory), and returns the bytes that were read.
-        let raw_bytes_read = self.data_block.borrow().atomic_read_modify_write(
-            byte_index,
-            element_type.size(),
-            operation,
-            u64::from_le_bytes(raw_bytes),
-        );
+        let raw_bytes_read =
+            self.data_block
+                .borrow()
+                .atomic_read_modify_write(byte_index, element_type.size(), operation, raw_bytes);
 
-        let mut raw_bytes_read = raw_bytes_read.to_le_bytes();
-        raw_bytes_to_numeric(
-            vm,
-            element_type,
-            &mut raw_bytes_read[..element_type.size()],
-            is_little_endian,
-        )
+        raw_bytes_to_numeric(vm, element_type, raw_bytes_read, is_little_endian)
     }
 
     /// A sequentially consistent compare-exchange on the live block, which returns the bytes it read: the
@@ -1392,18 +1599,12 @@ impl ArrayBuffer {
         &self,
         byte_index: usize,
         element_size: usize,
-        expected_bytes: [u8; 8],
-        replacement_bytes: [u8; 8],
-    ) -> [u8; 8] {
+        expected_bytes: u64,
+        replacement_bytes: u64,
+    ) -> u64 {
         self.data_block
             .borrow()
-            .atomic_compare_exchange(
-                byte_index,
-                element_size,
-                u64::from_le_bytes(expected_bytes),
-                u64::from_le_bytes(replacement_bytes),
-            )
-            .to_le_bytes()
+            .atomic_compare_exchange(byte_index, element_size, expected_bytes, replacement_bytes)
     }
 
     /// waiter_list::atomic_wait() on the word at `byte_index`.
@@ -1457,21 +1658,49 @@ fn exceeds_max_array_buffer_byte_length(size: usize, capacity: Option<usize>) ->
     capacity.unwrap_or(size).max(size) > MAX_ARRAY_BUFFER_BYTE_LENGTH
 }
 
+/// Why CreateByteDataBlock or CreateSharedByteDataBlock throws a RangeError.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataBlockError {
+    /// The length is too large for a Data Block.
+    InvalidLength,
+    /// A Data Block of the length, or of its capacity, cannot be allocated.
+    NotEnoughMemory(usize),
+}
+
+impl DataBlockError {
+    /// Throws the RangeError of a Data Block of a buffer of `kind` ("array buffer" or "shared array buffer").
+    fn throw<T>(self, vm: &Vm, kind: &str) -> ThrowCompletionOr<T> {
+        match self {
+            DataBlockError::InvalidLength => {
+                vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&kind])
+            }
+            DataBlockError::NotEnoughMemory(size) => {
+                vm.throw_completion(ErrorKind::RangeError, ErrorType::NotEnoughMemoryToAllocate, &[&size])
+            }
+        }
+    }
+}
+
 // 6.2.9.1 CreateByteDataBlock ( size ), https://tc39.es/ecma262/#sec-createbytedatablock
 pub fn create_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> ThrowCompletionOr<DataBlock> {
+    try_create_byte_data_block(vm, size, capacity).or_else(|error| error.throw(vm, "array buffer"))
+}
+
+/// CreateByteDataBlock, with the RangeError it throws as an error value.
+fn try_create_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> Result<DataBlock, DataBlockError> {
     // 1. If size > 2^53 - 1, throw a RangeError exception.
     if size as f64 > MAX_ARRAY_LIKE_INDEX {
-        return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"array buffer"]);
+        return Err(DataBlockError::InvalidLength);
     }
     if let Some(capacity) = capacity
         && capacity as f64 > MAX_ARRAY_LIKE_INDEX
     {
-        return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"array buffer"]);
+        return Err(DataBlockError::InvalidLength);
     }
 
     // AD-HOC: See MAX_ARRAY_BUFFER_BYTE_LENGTH.
     if exceeds_max_array_buffer_byte_length(size, capacity) {
-        return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"array buffer"]);
+        return Err(DataBlockError::InvalidLength);
     }
 
     // 2. Let db be a new Data Block value consisting of size bytes. If it is impossible to create such a Data Block, throw a RangeError exception.
@@ -1481,11 +1710,7 @@ pub fn create_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> 
         None => OwnedBackingStore::create_zeroed(size),
     });
     let Ok(data_block) = data_block else {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::NotEnoughMemoryToAllocate,
-            &[&capacity.unwrap_or(size)],
-        );
+        return Err(DataBlockError::NotEnoughMemory(capacity.unwrap_or(size)));
     };
 
     // 4. Return db.
@@ -1495,13 +1720,18 @@ pub fn create_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> 
 // FIXME: The returned DataBlock is not shared in the sense that the standard specifies it.
 // 6.2.9.2 CreateSharedByteDataBlock ( size ), https://tc39.es/ecma262/#sec-createsharedbytedatablock
 fn create_shared_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> ThrowCompletionOr<DataBlock> {
+    try_create_shared_byte_data_block(vm, size, capacity).or_else(|error| error.throw(vm, "shared array buffer"))
+}
+
+/// CreateSharedByteDataBlock, with the RangeError it throws as an error value.
+fn try_create_shared_byte_data_block(
+    vm: &Vm,
+    size: usize,
+    capacity: Option<usize>,
+) -> Result<DataBlock, DataBlockError> {
     // AD-HOC: See MAX_ARRAY_BUFFER_BYTE_LENGTH.
     if exceeds_max_array_buffer_byte_length(size, capacity) {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::InvalidLength,
-            &[&"shared array buffer"],
-        );
+        return Err(DataBlockError::InvalidLength);
     }
 
     let capacity = capacity.unwrap_or(size);
@@ -1513,18 +1743,11 @@ fn create_shared_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) 
     if capacity == size && size > 0 {
         // AD-HOC: Cap the shared allocation, as Chromium caps its shared regions at INT_MAX.
         if size > i32::MAX as usize {
-            return vm.throw_completion(
-                ErrorKind::RangeError,
-                ErrorType::InvalidLength,
-                &[&"shared array buffer"],
-            );
+            return Err(DataBlockError::InvalidLength);
         }
 
         let block = allocate_or_retry_after_gc(vm.heap(), || Ok(DataBlock::shared(SharedBackingStore::create(size)?)));
-        let Ok(block) = block else {
-            return vm.throw_completion(ErrorKind::RangeError, ErrorType::NotEnoughMemoryToAllocate, &[&size]);
-        };
-        return Ok(block);
+        return block.map_err(|_| DataBlockError::NotEnoughMemory(size));
     }
 
     // 1. Let db be a new Shared Data Block value consisting of size bytes. If it is impossible to create such a Shared Data Block, throw a RangeError exception.
@@ -1532,11 +1755,7 @@ fn create_shared_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) 
         OwnedBackingStore::create_zeroed_with_capacity(size, capacity)
     });
     let Ok(data_block) = data_block else {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::NotEnoughMemoryToAllocate,
-            &[&capacity],
-        );
+        return Err(DataBlockError::NotEnoughMemory(capacity));
     };
 
     // 2. Let execution be the [[CandidateExecution]] field of the surrounding agent's Agent Record.
@@ -1600,11 +1819,40 @@ pub fn allocate_array_buffer(
         // b. NOTE: Resizable ArrayBuffers are designed to be implementable with in-place growth. Implementations may throw if, for example, virtual memory cannot be reserved up front.
 
         // c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
-        object.set_max_byte_length(max_byte_length);
+        object.set_max_byte_length(vm, max_byte_length);
     }
 
     // 9. Return obj.
     Ok(object)
+}
+
+/// `new ArrayBuffer(byteLength)`, or `new SharedArrayBuffer(byteLength)` for `Shared::Yes`, of `constructor`, that
+/// constructor of `realm`, being its own NewTarget, for a byteLength whose ToIndex runs no code, as JIT code takes it:
+/// the buffer that AllocateArrayBuffer or AllocateSharedArrayBuffer makes, zeroed, or None, having made nothing
+/// observable, where they throw.
+#[cfg(feature = "jit")]
+pub(crate) fn construct_array_buffer_of_length(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    constructor: Gc<Object>,
+    is_shared: Shared,
+    byte_length: usize,
+) -> Option<Gc<ArrayBuffer>> {
+    let block = match is_shared {
+        Shared::No => try_create_byte_data_block(vm, byte_length, None),
+        Shared::Yes => try_create_shared_byte_data_block(vm, byte_length, Some(byte_length)),
+    }
+    .ok()?;
+    // NB: The Get of "prototype" in OrdinaryCreateFromConstructor runs no code: the constructors have it as an own
+    //     data property, which is neither writable nor configurable.
+    let metadata = constructor.shape().lookup(&NAMES.prototype)?;
+    let prototype = constructor.get_direct(metadata.offset);
+    if !prototype.is_object() {
+        return None;
+    }
+    let object = realm.create_object(vm, |_| ArrayBuffer::new(vm, realm, is_shared, prototype.as_object()));
+    object.set_data_block(vm, block);
+    Some(object)
 }
 
 // 25.1.3.3 ArrayBufferCopyAndDetach ( arrayBuffer, newLength, preserveResizability ), https://tc39.es/ecma262/#sec-arraybuffercopyanddetach
@@ -1741,7 +1989,7 @@ pub fn get_array_buffer_max_byte_length_option(vm: &Vm, options: Value) -> Throw
     }
 
     // 2. Let maxByteLength be ? Get(options, "maxByteLength").
-    let max_byte_length = options.as_object().get(vm, &vm.names.maxByteLength)?;
+    let max_byte_length = options.as_object().get(vm, &NAMES.maxByteLength)?;
 
     // 3. If maxByteLength is undefined, return empty.
     if max_byte_length.is_undefined() {
@@ -1812,7 +2060,7 @@ pub fn allocate_shared_array_buffer(
         // FIXME: d. Set obj.[[ArrayBufferByteLengthData]] to byteLengthBlock.
 
         // e. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
-        object.set_max_byte_length(max_byte_length);
+        object.set_max_byte_length(vm, max_byte_length);
     }
 
     // 10. Else,
@@ -1933,19 +2181,17 @@ unsafe fn write_element_bits(address: *mut u8, size: usize, bits: u64) {
 }
 
 // 25.1.3.14 RawBytesToNumeric ( type, rawBytes, isLittleEndian ), https://tc39.es/ecma262/#sec-rawbytestonumeric
-pub fn raw_bytes_to_numeric(vm: &Vm, element_type: ElementType, raw_value: &mut [u8], is_little_endian: bool) -> Value {
+/// `raw_bytes` holds the raw bytes as a little-endian integer.
+pub fn raw_bytes_to_numeric(vm: &Vm, element_type: ElementType, raw_bytes: u64, is_little_endian: bool) -> Value {
     // 1. Let elementSize be the Element Size value specified in Table 70 for Element Type type.
     //    NOTE: Used in step 7, but not needed with our implementation of that step.
 
     // 2. If isLittleEndian is false, reverse the order of the elements of rawBytes.
-    if !is_little_endian {
-        assert!(raw_value.len().is_multiple_of(2));
-        raw_value.reverse();
-    }
-
-    let mut bytes = [0u8; 8];
-    bytes[..raw_value.len()].copy_from_slice(raw_value);
-    let little_endian_value = u64::from_le_bytes(bytes);
+    let little_endian_value = if is_little_endian {
+        raw_bytes
+    } else {
+        reverse_raw_bytes(element_type, raw_bytes)
+    };
 
     match element_type {
         // 8. If IsBigIntElementType(type) is true, return the BigInt value that corresponds to intValue.
@@ -2023,8 +2269,8 @@ fn number_from_element_bits(element_type: ElementType, little_endian_value: u64)
 }
 
 // 25.1.3.17 NumericToRawBytes ( type, value, isLittleEndian ), https://tc39.es/ecma262/#sec-numerictorawbytes
-/// The raw bytes in the first Element Size bytes of the result.
-pub fn numeric_to_raw_bytes(vm: &Vm, element_type: ElementType, value: Value, is_little_endian: bool) -> [u8; 8] {
+/// The result holds the raw bytes as a little-endian integer, in its low Element Size bytes.
+pub fn numeric_to_raw_bytes(vm: &Vm, element_type: ElementType, value: Value, is_little_endian: bool) -> u64 {
     assert!(value.is_number() || value.is_bigint());
     let little_endian_bytes: u64 = match element_type {
         ElementType::BigInt64 => value.to_bigint_int64(vm).must() as u64,
@@ -2043,10 +2289,14 @@ pub fn numeric_to_raw_bytes(vm: &Vm, element_type: ElementType, value: Value, is
         }
         _ => number_to_element_bits(element_type, value.to_double(vm).must()),
     };
-    let mut raw_bytes = little_endian_bytes.to_le_bytes();
-    let element_size = element_type.size();
-    if !is_little_endian && element_size >= 2 {
-        raw_bytes[..element_size].reverse();
+    if is_little_endian {
+        little_endian_bytes
+    } else {
+        reverse_raw_bytes(element_type, little_endian_bytes)
     }
-    raw_bytes
+}
+
+/// Reverses the order of the raw bytes of an element, which are the low Element Size bytes of `raw_bytes`.
+fn reverse_raw_bytes(element_type: ElementType, raw_bytes: u64) -> u64 {
+    raw_bytes.swap_bytes() >> (64 - 8 * element_type.size())
 }

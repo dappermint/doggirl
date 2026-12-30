@@ -11,7 +11,9 @@ use super::pipeline::compute::RootFontInputs;
 use super::*;
 use crate::css::cascaded_properties::NO_PSEUDO_ELEMENT;
 use crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE;
+use crate::css::computed_value_types::{AnimationValues, ComputedStyleValueHandle};
 use crate::css::computed_value_views::QuoteTransfer;
+use crate::css::table_group_builder::group_index::ANIMATION;
 use animations::DeclarationScope;
 pub(crate) use demand::{PendingDemandInput, RecordDemand, RecordDemandAnswer};
 
@@ -139,12 +141,19 @@ impl RetainedState {
     ) -> bool {
         // An element the host holds no record for, its style cleared under display:none and its
         // animations with it, starts the animations its record names as a first record does.
-        let old = if self.held_style_records.contains(node) { old } else { 0 };
-        self.record_owes_an_animation_plan(old, new, || self.record_declares_animations(new))
-            || (self.css_defined_animations.node_runs_a_css_animation(node)
-                && self
-                    .animation_plan_of_record(node, NO_PSEUDO_ELEMENT, new_record)
-                    .is_some())
+        let old = if old != 0 && self.held_style_records.contains(node) {
+            old
+        } else {
+            0
+        };
+        self.record_owes_an_animation_plan(old, new, || {
+            StyleRecordView::of_host_record(new_record)
+                .longhands()
+                .declares_css_animations()
+        }) || (self.css_defined_animations.node_runs_a_css_animation(node)
+            && self
+                .animation_plan_of_record(node, NO_PSEUDO_ELEMENT, new_record)
+                .is_some())
     }
 
     /// The animation plan `record` decides for an element, or for its pseudo-element `pseudo_kind`,
@@ -218,31 +227,7 @@ impl RetainedState {
     /// in the animation group, beside the `transition-*` ones: a group that moved with only
     /// transitions in it decides a plan that changes nothing.
     fn animation_declarations_moved(&self, old: u64, new: u64) -> bool {
-        use crate::css::computed_value_types::{AnimationValues, ComputedStyleValueHandle};
-        use crate::css::table_group_builder::group_index::ANIMATION;
-        if old == new {
-            return false;
-        }
-        let animation_group = |record| {
-            self.computed_group_sets
-                .style_record_payloads(record)
-                .map(|payloads| payloads[ANIMATION].as_ptr())
-        };
-        let (old_group, new_group) = (animation_group(old), animation_group(new));
-        if old_group == new_group {
-            return false;
-        }
-        let (Some(old_group), Some(new_group)) = (old_group, new_group) else {
-            return true;
-        };
-        // SAFETY: A live record's animation group payload is an `AnimationValues`.
-        let (old_values, new_values) = unsafe {
-            (
-                &*old_group.cast::<AnimationValues>(),
-                &*new_group.cast::<AnimationValues>(),
-            )
-        };
-        fn declarations(values: &AnimationValues) -> [&ComputedStyleValueHandle; 16] {
+        self.animation_group_declarations_moved(old, new, |values| {
             [
                 &values.animation_name,
                 &values.animation_composition,
@@ -261,15 +246,31 @@ impl RetainedState {
                 &values.view_timeline_axis,
                 &values.view_timeline_inset,
             ]
-        }
-        declarations(old_values) != declarations(new_values)
+        })
     }
 
     /// Whether moving an element from the `old` record to the `new` one moves the `transition-*`
     /// longhands declaring its transitions.
     pub(super) fn transition_declarations_moved(&self, old: u64, new: u64) -> bool {
-        use crate::css::computed_value_types::{AnimationValues, ComputedStyleValueHandle};
-        use crate::css::table_group_builder::group_index::ANIMATION;
+        self.animation_group_declarations_moved(old, new, |values| {
+            [
+                &values.transition_property,
+                &values.transition_duration,
+                &values.transition_timing_function,
+                &values.transition_delay,
+                &values.transition_behavior,
+            ]
+        })
+    }
+
+    /// Whether moving an element from the `old` record to the `new` one moves the longhands of the
+    /// animation group that `declarations` names.
+    fn animation_group_declarations_moved<const N: usize>(
+        &self,
+        old: u64,
+        new: u64,
+        declarations: impl Fn(&AnimationValues) -> [&ComputedStyleValueHandle; N],
+    ) -> bool {
         if old == new {
             return false;
         }
@@ -292,15 +293,6 @@ impl RetainedState {
                 &*new_group.cast::<AnimationValues>(),
             )
         };
-        fn declarations(values: &AnimationValues) -> [&ComputedStyleValueHandle; 5] {
-            [
-                &values.transition_property,
-                &values.transition_duration,
-                &values.transition_timing_function,
-                &values.transition_delay,
-                &values.transition_behavior,
-            ]
-        }
         declarations(old_values) != declarations(new_values)
     }
 
@@ -349,7 +341,7 @@ impl RetainedState {
         let Some(root_inputs) = self.root_font_inputs_from_record(record) else {
             return;
         };
-        root_inputs.apply_to(&mut self.document_style_computation_inputs);
+        self.document_fonts.root = root_inputs;
     }
 
     /// Whether no record the style engine holds may change a counter or the quote depth, which no element then does.
@@ -481,6 +473,24 @@ impl RetainedState {
         self.published_pseudo_record(node, pseudo_kind::FIRST_LETTER).is_some()
     }
 
+    /// Whether the element holding `style_record` matches rules for `::first-line`.
+    pub(crate) fn style_record_matches_first_line_rules(&self, style_record: u64) -> bool {
+        self.host_record(style_record)
+            .is_some_and(|record| record.matches_first_line_rules())
+    }
+
+    /// Whether `style_record` takes the value of a property that is not inherited by default from its parent.
+    pub(crate) fn style_record_reads_parent_reset_values(&self, style_record: u64) -> bool {
+        self.host_record(style_record)
+            .is_some_and(|record| record.rare().reads.parent_reset_groups != 0)
+    }
+
+    /// Whether `style_record` is a sample of the animations of what holds it.
+    pub(crate) fn style_record_shows_animations(&self, style_record: u64) -> bool {
+        self.style_record_view(style_record)
+            .is_some_and(|view| view.animated_overlay.is_some())
+    }
+
     /// Whether publishing sampled custom properties requires another style computation.
     /// The sample has already resolved the target's custom declarations that read animated values,
     /// which `moved` holds with the animated ones.
@@ -574,7 +584,8 @@ impl RetainedState {
         if pseudo_kind == Some(pseudo_kind::FIRST_LETTER) {
             return node;
         }
-        self.backed_host_pseudo_element(node).map_or(node, |(_, host)| host)
+        self.backed_host_pseudo_element(node, self.projection.host_facts(node))
+            .map_or(node, |(_, host)| host)
     }
 
     /// Where `node` stands among its element siblings, as the tree-counting functions count: an
@@ -593,62 +604,29 @@ impl RetainedState {
         };
         // OPTIMIZATION: Each element of a run of many siblings asks for its place as a style pass reaches it, which
         //               counting the run every time would make quadratic: the places of a long run are kept until
-        //               the tree's DOM order changes. Use a read lock on cache hits and count outside any lock on
-        //               misses so parallel style workers never serialize on short sibling runs.
-        let dom_order_version = self.tree.dom_order_version();
-        {
-            let cache = self
-                .sibling_positions
-                .read()
-                .expect("the sibling position memo is never held across a panic");
-            if cache.is_at(dom_order_version)
-                && let Some(position) = cache.position_of(parent, node)
-            {
-                return Some(position);
-            }
+        //               the tree's DOM order changes.
+        let mut cache = self
+            .sibling_positions
+            .lock()
+            .expect("the sibling position memo is never held across a panic");
+        cache.forget_unless_at(self.tree.dom_order_version());
+        if let Some(position) = cache.position_of(parent, node) {
+            return Some(position);
         }
-        let mut inline_children = [StyleNodeID::from_raw(1).unwrap(); SiblingPositionCache::MIN_CHILDREN];
-        let mut overflow_children: Option<Vec<StyleNodeID>> = None;
-        let mut count = 0usize;
-        let mut index = 0u32;
-        for child in self.tree.dom_children(parent) {
-            if child.text_index().is_some() {
-                continue;
-            }
-            if child == node {
-                index = count as u32 + 1;
-            }
-            if let Some(children) = overflow_children.as_mut() {
-                children.push(child);
-            } else if count < SiblingPositionCache::MIN_CHILDREN {
-                inline_children[count] = child;
-            } else {
-                let mut children = Vec::with_capacity(SiblingPositionCache::MIN_CHILDREN * 2);
-                children.extend_from_slice(&inline_children);
-                children.push(child);
-                overflow_children = Some(children);
-            }
-            count += 1;
+        let children: Vec<StyleNodeID> = self
+            .tree
+            .dom_children(parent)
+            .filter(|child| child.text_index().is_none())
+            .collect();
+        let count = u32::try_from(children.len()).expect("sibling count space exhausted");
+        if children.len() >= SiblingPositionCache::MIN_CHILDREN {
+            cache.insert(parent, &children);
         }
-        let count_u32 = u32::try_from(count).expect("sibling count space exhausted");
-        if count >= SiblingPositionCache::MIN_CHILDREN {
-            let children_slice: &[StyleNodeID] = match overflow_children.as_deref() {
-                Some(children) => children,
-                None => &inline_children[..count],
-            };
-            let mut cache = self
-                .sibling_positions
-                .write()
-                .expect("the sibling position memo is never held across a panic");
-            cache.forget_unless_at(dom_order_version);
-            if !cache.contains_parent(parent) {
-                cache.insert(parent, children_slice);
-            }
-        }
-        Some(SiblingPosition {
-            count: count_u32,
-            index,
-        })
+        let index = children
+            .iter()
+            .position(|&child| child == node)
+            .map_or(0, |index| index as u32 + 1);
+        Some(SiblingPosition { count, index })
     }
 
     /// Install a record of `table`'s values, or of the initial ones where it has none, holding
@@ -713,10 +691,6 @@ impl RetainedState {
     /// The record the host holds for the live record `style_record`.
     pub(crate) fn host_record(&self, style_record: u64) -> Option<&std::sync::Arc<super::pipeline::Record>> {
         self.computed_group_sets.host_record(style_record)
-    }
-
-    pub(crate) fn take_released_animation_overlay_records(&mut self) -> computed::ReleasedAnimationOverlayRecords {
-        self.computed_group_sets.take_released_animation_overlay_records()
     }
 
     pub(crate) fn pin_style_record(&mut self, style_record: u64) {
@@ -911,14 +885,6 @@ impl SiblingPositionCache {
     /// as quickly as they are looked up.
     const MIN_CHILDREN: usize = 32;
 
-    fn is_at(&self, dom_order_version: u64) -> bool {
-        self.dom_order_version == dom_order_version
-    }
-
-    fn contains_parent(&self, parent: StyleNodeID) -> bool {
-        self.counts.contains_key(&parent)
-    }
-
     /// Forgets the places counted at a version of the DOM order other than `dom_order_version`.
     fn forget_unless_at(&mut self, dom_order_version: u64) {
         if self.dom_order_version != dom_order_version {
@@ -984,6 +950,15 @@ pub(super) mod pseudo_kind {
             kind,
             SEARCH_TEXT | SEARCH_TEXT_CURRENT | SELECTION | SPELLING_ERROR | HIGHLIGHT
         )
+    }
+
+    /// https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo
+    pub(in crate::css::style) const fn is_named_view_transition(kind: u8) -> bool {
+        use crate::css::selector::PseudoElementType;
+        kind == PseudoElementType::ViewTransitionGroup as u8
+            || kind == PseudoElementType::ViewTransitionImagePair as u8
+            || kind == PseudoElementType::ViewTransitionOld as u8
+            || kind == PseudoElementType::ViewTransitionNew as u8
     }
 }
 
@@ -1051,7 +1026,7 @@ impl StyleEngine {
 impl RetainedState {
     /// The resolution of `request`: the one the cache holds, or, on a thread of a pass that resolves as it goes, one of
     /// the pass.
-    pub(super) fn resolved_font(&self, request: bridge::FfiFontResolutionRequest) -> Option<bridge::FfiResolvedFont> {
+    pub(super) fn resolved_font(&self, request: bridge::FontResolutionRequest) -> Option<bridge::ResolvedFont> {
         self.font_resolution
             .as_ref()
             .and_then(|resolutions| resolutions.lookup(request))

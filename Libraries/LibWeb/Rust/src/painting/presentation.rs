@@ -15,12 +15,14 @@ use crate::paint_stage::Presenting;
 use crate::painting::display_list::chunks::{Chunk, ChunkId, KeptChunks};
 use crate::painting::display_list::commands::CompositorContextId;
 use crate::painting::display_list_resources::DisplayListResources;
+use crate::painting::drawn_image::DrawnImage;
 use crate::painting::paint_passes::ClockTickVisualContexts;
 use crate::painting::record::RecordingOutput;
 use crate::painting::record::order_tree::RecordedChunk;
 use crate::painting::vector_image_records::{VectorImageRecords, chunk_holding_vector_image_records};
 use crate::painting::visual_context::VisualContextTree;
 use libcompositing_rust::display_list::window::RecordedWindow;
+use libcompositing_rust::font_description::FontDescription;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     ApplyScrollRequests, PresentFrame, UpdateDisplayList, UpdateScrollState, UpdateVisualContextTree,
 };
@@ -31,7 +33,6 @@ use libcompositing_rust::ipc_types::{
 use libcompositing_rust::scrolling::ScrollStateSnapshot;
 use libgfx_rust::IntRect;
 use libgfx_rust::font::FontHandle;
-use libgfx_rust::image_frame::ImageFrameHandle;
 use libipc_rust::wire::{Decode, Decoder};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -134,7 +135,7 @@ pub struct FfiSeal {
     pub has_visual_context_tree_structural_epoch: bool,
     pub visual_context_tree_structural_epoch: u64,
     pub sends_visual_context_tree: bool,
-    /// The scroll requests, IPC-encoded as a `Vector<Compositing::ScrollRequest>`.
+    /// The scroll requests, IPC-encoded as a `Vector<Compositing::ScrollRequest>`, or no bytes if there are none.
     pub encoded_scroll_requests: *const u8,
     pub encoded_scroll_requests_size: usize,
     /// The keyboard scroll state, IPC-encoded as an `Optional<Compositing::KeyboardScrollState>`.
@@ -182,13 +183,14 @@ struct CompositorFrame {
     scroll_state_update: Option<ScrollStateUpdate>,
     scroll_requests: Vec<Compositing_ScrollRequest>,
     present_viewport_rect: Option<IntRect>,
+    generation: u64,
 }
 
-/// The fonts and the image frames that a display list or a visual context tree draws, which the compositor is told of
+/// The fonts and the images that a display list or a visual context tree draws, which the compositor is told of
 /// ahead of it.
 struct DrawnResources {
     fonts: Vec<FontHandle>,
-    image_frames: Vec<ImageFrameHandle>,
+    images: Vec<DrawnImage>,
 }
 
 struct DisplayListUpdate {
@@ -267,27 +269,27 @@ impl PresenterState {
         }
     }
 
-    /// The image frames that the filters of `visual_context_tree` draw and `drawn` lacks, as the display list the
+    /// The images that the filters of `visual_context_tree` draw and `drawn` lacks, as the display list the
     /// compositor has holds them.
-    fn filter_image_frames_missing_from(
+    fn filter_images_missing_from(
         &self,
         drawn: &DisplayListResources,
         visual_context_tree: &VisualContextTree,
-    ) -> Vec<ImageFrameHandle> {
-        let mut image_frames = Vec::new();
+    ) -> Vec<DrawnImage> {
+        let mut images = Vec::new();
         visual_context_tree.for_each_effects_filter_image_frame_id(&mut |id| {
-            if drawn.image_frames.contains_key(&id) {
+            if drawn.images.contains_key(&id) {
                 return;
             }
             let held = self
                 .compositor_display_list
                 .as_ref()
-                .and_then(|display_list| display_list.command_resources.image_frames.get(&id));
-            if let Some(image_frame) = held {
-                image_frames.push(image_frame.clone());
+                .and_then(|display_list| display_list.command_resources.images.get(&id));
+            if let Some(image) = held {
+                images.push(image.clone());
             }
         });
-        image_frames
+        images
     }
 
     /// Builds the frame that brings the compositor context `seal` names up to date with `published`, the display list a
@@ -317,6 +319,7 @@ impl PresenterState {
             scroll_state_update: None,
             scroll_requests: Vec::new(),
             present_viewport_rect: seal.present_viewport_rect,
+            generation: seal.generation,
         };
         let display_list_is_unchanged = published.is_some_and(|published| {
             self.compositor_display_list
@@ -326,11 +329,11 @@ impl PresenterState {
         if let Some(published) = published.filter(|_| !display_list_is_unchanged) {
             let output = published.clone();
             let command_resources = output.resources.with_vector_image_resources();
-            let mut image_frames: Vec<ImageFrameHandle> = command_resources.image_frames.values().cloned().collect();
-            image_frames.extend(self.filter_image_frames_missing_from(&command_resources, visual_context_tree));
+            let mut images: Vec<DrawnImage> = command_resources.images.values().cloned().collect();
+            images.extend(self.filter_images_missing_from(&command_resources, visual_context_tree));
             let resources = DrawnResources {
                 fonts: command_resources.fonts.values().cloned().collect(),
-                image_frames,
+                images,
             };
             let async_scrolling_metadata = output
                 .async_scrolling_metadata
@@ -368,8 +371,7 @@ impl PresenterState {
             );
             let resources = DrawnResources {
                 fonts: Vec::new(),
-                image_frames: self
-                    .filter_image_frames_missing_from(&DisplayListResources::default(), visual_context_tree),
+                images: self.filter_images_missing_from(&DisplayListResources::default(), visual_context_tree),
             };
             frame.visual_context_tree_update = Some(VisualContextTreeUpdate {
                 visual_context_tree: visual_context_tree.clone(),
@@ -416,9 +418,11 @@ impl Presentation {
                     .then_some(ffi.visual_context_tree_structural_epoch),
                 sends_visual_context_tree: ffi.sends_visual_context_tree,
                 presented_other_scroll_offsets: false,
-                // SAFETY: Guaranteed by the caller.
-                scroll_requests: unsafe {
-                    decode_ipc_bytes(ffi.encoded_scroll_requests, ffi.encoded_scroll_requests_size)
+                scroll_requests: if ffi.encoded_scroll_requests_size == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: Guaranteed by the caller.
+                    unsafe { decode_ipc_bytes(ffi.encoded_scroll_requests, ffi.encoded_scroll_requests_size) }
                 },
                 // SAFETY: Guaranteed by the caller.
                 keyboard_scroll_state: unsafe {
@@ -591,16 +595,6 @@ impl Presentation {
     }
 }
 
-/// What a display list or a visual context tree draws goes ahead of it, in messages the C++ of the compositor takes,
-/// which C++ encodes. Answers whether the compositor could still be reached.
-fn post_resources_ahead(
-    poster: &crate::paint_stage::CompositorPoster,
-    context_id: CompositorContextId,
-    resources: &DrawnResources,
-) -> bool {
-    poster.post_fonts_and_image_frames(context_id, &resources.fonts, &resources.image_frames)
-}
-
 impl Presenting<'_> {
     /// Hands `frame` to the compositor, or drops it while the compositor cannot be reached or where its context was
     /// destroyed.
@@ -673,10 +667,11 @@ fn post_frame_through(
         scroll_state_update,
         scroll_requests,
         present_viewport_rect,
+        generation,
     } = frame;
     let sent = sent_display_list_chunks.entry(context_id).or_default();
     if let Some(update) = display_list_update {
-        if !post_resources_ahead(poster, context_id, &update.resources) {
+        if !poster.register_fonts_and_images(&update.resources.fonts, &update.resources.images) {
             return false;
         }
         // The compositor replays chunks with the records of the SVG images they draw in them.
@@ -698,6 +693,7 @@ fn post_frame_through(
             Some(display_list) => {
                 let message = UpdateDisplayList {
                     context_id,
+                    fonts: update.resources.fonts.iter().map(FontDescription::of).collect(),
                     display_list,
                     visual_context_tree: update.visual_context_tree,
                     scroll_state: update.scroll_state,
@@ -717,7 +713,7 @@ fn post_frame_through(
         }
     }
     if let Some(update) = visual_context_tree_update {
-        if !post_resources_ahead(poster, context_id, &update.resources) {
+        if !poster.register_fonts_and_images(&update.resources.fonts, &update.resources.images) {
             return false;
         }
         let message = UpdateVisualContextTree {
@@ -753,6 +749,7 @@ fn post_frame_through(
         && !poster.post(PresentFrame {
             context_id,
             viewport_rect,
+            generation,
         })
     {
         return false;

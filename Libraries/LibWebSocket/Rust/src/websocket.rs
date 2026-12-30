@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::connection_info::ConnectionInfo;
 use crate::handshake;
-use crate::message::Message;
 
 // NB: The WebSocket protocol is defined by RFC 6455, found at https://datatracker.ietf.org/doc/html/rfc6455
 //     In this file, section numbers refer to RFC 6455.
@@ -21,6 +21,16 @@ pub const CLOSING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The longest message we accept, in a single frame or in fragments.
 const MAXIMUM_MESSAGE_SIZE: u64 = i32::MAX as u64;
+
+/// How many pongs may wait for the transport to write them. Any further ping is answered once there is room again, and
+/// then only the latest one is.
+pub(crate) const MAXIMUM_UNWRITTEN_PONGS: usize = 16;
+
+/// How much of the messages to send may wait for the transport to write it. Whoever provides them keeps the rest.
+// NB: These must match Requests::WebSocket::MAXIMUM_UNWRITTEN_SIZE and FRAGMENT_OVERHEAD.
+pub const MAXIMUM_UNWRITTEN_MESSAGE_SIZE: u64 = 1024 * 1024;
+/// What a fragment counts for on top of its data, so that empty ones count too.
+pub const FRAGMENT_OVERHEAD: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -64,9 +74,19 @@ pub enum Event {
     /// The server chose this subprotocol in the opening handshake.
     Subprotocol(Vec<u8>),
     Open,
-    Message(Message),
-    /// This many bytes of sent messages have been written to the transport, frame headers aside.
-    MessageBytesTransmitted(u64),
+    /// The next part of a message from the server. What arrives of a message is reported right away, so a part has no
+    /// relation to the fragments that the server sent, and the message may still turn out to be invalid.
+    MessagePart {
+        is_text: bool,
+        data: Vec<u8>,
+        is_final: bool,
+    },
+    /// This many bytes of sent messages have been written to the transport, frame headers aside, and with them the rest
+    /// of this many fragments.
+    MessageBytesTransmitted {
+        byte_count: u64,
+        fragment_count: u64,
+    },
     Error(Error),
     /// The connection is over, and the transport is to be discarded once the outgoing bytes that remain have been
     /// offered to it.
@@ -112,10 +132,46 @@ enum FrameResult {
     Failed,
 }
 
-/// Where the bytes of a sent message lie among all the bytes passed to the transport, until they are written.
-struct MessageBytes {
+/// Where the data of a sent fragment lies among all the bytes passed to the transport, until it is written.
+struct UnwrittenFragment {
     start: u64,
     end: u64,
+}
+
+struct IncomingMessage {
+    is_text: bool,
+    /// The size of all the fragments so far, including what has not arrived yet of the last one.
+    size: u64,
+    /// The bytes at the end of the last part that begin a character, if the message is text.
+    incomplete_character: Vec<u8>,
+}
+
+impl IncomingMessage {
+    /// Whether the message is valid UTF-8 up to the end of these bytes, which come after the ones that were passed
+    /// here before.
+    fn continues_with_valid_text(&mut self, bytes: &[u8], is_final: bool) -> bool {
+        let text = if self.incomplete_character.is_empty() {
+            Cow::Borrowed(bytes)
+        } else {
+            Cow::Owned([&self.incomplete_character, bytes].concat())
+        };
+        match str::from_utf8(&text) {
+            Ok(_) => {
+                self.incomplete_character.clear();
+                true
+            }
+            Err(error) if error.error_len().is_none() && !is_final => {
+                self.incomplete_character = text[error.valid_up_to()..].to_vec();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+struct IncomingDataFrame {
+    unread_size: usize,
+    is_final: bool,
 }
 
 const MASKING_KEY_POOL_SIZE: usize = 1024;
@@ -128,7 +184,7 @@ pub struct WebSocket {
     masking_key_pool: [u8; MASKING_KEY_POOL_SIZE],
     masking_key_pool_offset: usize,
 
-    websocket_key: String,
+    websocket_key: Option<handshake::HandshakeKey>,
     subprotocol_in_use: Vec<u8>,
 
     /// Whether the server sent a Close frame, which may be one without a status code.
@@ -136,15 +192,20 @@ pub struct WebSocket {
     last_close_code: u16,
     last_close_message: Vec<u8>,
 
-    unwritten_message_bytes: VecDeque<MessageBytes>,
+    is_sending_message: bool,
+    unwritten_fragments: VecDeque<UnwrittenFragment>,
+    unwritten_message_size: u64,
+    /// Where each pong that the transport has not written yet ends among all the bytes passed to the transport.
+    unwritten_pong_ends: VecDeque<u64>,
+    /// The payload of the latest ping that arrived with no room for its pong.
+    unanswered_ping: Option<Vec<u8>>,
     bytes_passed_to_connection: u64,
     bytes_written: u64,
 
     buffered_data: Vec<u8>,
     buffered_data_offset: usize,
-    fragmented_data_buffer: Vec<u8>,
-    initial_fragment_opcode: OpCode,
-    has_fragmented_message: bool,
+    incoming_message: Option<IncomingMessage>,
+    incoming_data_frame: Option<IncomingDataFrame>,
 
     outgoing_bytes: Vec<u8>,
     events: VecDeque<Event>,
@@ -167,26 +228,25 @@ impl WebSocket {
             random_source,
             masking_key_pool: [0; MASKING_KEY_POOL_SIZE],
             masking_key_pool_offset: MASKING_KEY_POOL_SIZE,
-            websocket_key: String::new(),
+            websocket_key: None,
             subprotocol_in_use: Vec::new(),
             has_received_close_frame: false,
             last_close_code: CloseStatusCode::NoStatusReceived as u16,
             last_close_message: Vec::new(),
-            unwritten_message_bytes: VecDeque::new(),
+            is_sending_message: false,
+            unwritten_fragments: VecDeque::new(),
+            unwritten_message_size: 0,
+            unwritten_pong_ends: VecDeque::new(),
+            unanswered_ping: None,
             bytes_passed_to_connection: 0,
             bytes_written: 0,
             buffered_data: Vec::new(),
             buffered_data_offset: 0,
-            fragmented_data_buffer: Vec::new(),
-            initial_fragment_opcode: OpCode::Continuation,
-            has_fragmented_message: false,
+            incoming_message: None,
+            incoming_data_frame: None,
             outgoing_bytes: Vec::new(),
             events: VecDeque::new(),
         }
-    }
-
-    pub fn connection(&self) -> &ConnectionInfo {
-        &self.connection
     }
 
     pub fn ready_state(&self) -> ReadyState {
@@ -225,23 +285,22 @@ impl WebSocket {
             return;
         }
 
-        let key = self.opening_handshake_key().to_owned();
+        let key = self.opening_handshake_key();
         let request = handshake::build_request(&self.connection, &key);
         self.set_state(InternalState::WaitingForServerHandshake);
-        self.send_bytes(request, 0);
+        self.send_bytes(request);
     }
 
     /// The value of the `Sec-WebSocket-Key` header of the opening handshake, for a transport that sends the opening
     /// handshake itself.
-    pub fn opening_handshake_key(&mut self) -> &str {
-        if self.websocket_key.is_empty() {
+    pub fn opening_handshake_key(&mut self) -> [u8; 24] {
+        *self.websocket_key.get_or_insert_with(|| {
             // 7. The request MUST include a header field with the name |Sec-WebSocket-Key|. The value of this header
             //    field MUST be a nonce consisting of a randomly selected 16-byte value that has been base64-encoded.
             let mut nonce = [0; 16];
             (self.random_source)(&mut nonce);
-            self.websocket_key = handshake::key_for_nonce(&nonce);
-        }
-        &self.websocket_key
+            handshake::key_for_nonce(&nonce)
+        })
     }
 
     /// The transport is connected to the server, and has itself sent the opening handshake with the key from
@@ -290,22 +349,38 @@ impl WebSocket {
         let written_before = self.bytes_written;
         self.bytes_written += byte_count as u64;
 
-        let mut message_byte_count = 0;
-        while let Some(message_bytes) = self.unwritten_message_bytes.front() {
-            let start = message_bytes.start.max(written_before);
-            let end = message_bytes.end.min(self.bytes_written);
+        let mut byte_count = 0;
+        let mut fragment_count = 0;
+        while let Some(fragment) = self.unwritten_fragments.front() {
+            let start = fragment.start.max(written_before);
+            let end = fragment.end.min(self.bytes_written);
             if end > start {
-                message_byte_count += end - start;
+                byte_count += end - start;
             }
-            if message_bytes.end > self.bytes_written {
+            if fragment.end > self.bytes_written {
                 break;
             }
-            self.unwritten_message_bytes.pop_front();
+            fragment_count += 1;
+            self.unwritten_fragments.pop_front();
         }
 
-        if message_byte_count > 0 {
-            self.events
-                .push_back(Event::MessageBytesTransmitted(message_byte_count));
+        self.unwritten_message_size -= byte_count + fragment_count * FRAGMENT_OVERHEAD;
+        if byte_count > 0 || fragment_count > 0 {
+            self.events.push_back(Event::MessageBytesTransmitted {
+                byte_count,
+                fragment_count,
+            });
+        }
+
+        while self
+            .unwritten_pong_ends
+            .pop_front_if(|end| *end <= self.bytes_written)
+            .is_some()
+        {}
+        if self.state == InternalState::Open
+            && let Some(payload) = self.unanswered_ping.take()
+        {
+            self.answer_ping(payload);
         }
     }
 
@@ -356,12 +431,48 @@ impl WebSocket {
         );
     }
 
+    pub fn unwritten_message_size(&self) -> u64 {
+        self.unwritten_message_size
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.buffered_data.shrink_to_fit();
+        self.unwritten_fragments.shrink_to_fit();
+        self.events.shrink_to_fit();
+    }
+
+    /// Whether a fragment with this much data fits in [`MAXIMUM_UNWRITTEN_MESSAGE_SIZE`], along with what the transport
+    /// has not written yet.
+    pub fn has_room_for_fragment(&self, size: usize) -> bool {
+        self.unwritten_message_size + size as u64 + FRAGMENT_OVERHEAD <= MAXIMUM_UNWRITTEN_MESSAGE_SIZE
+    }
+
+    /// Sends the next fragment of a message, which may be all of it. `is_text` only matters for the first one.
+    ///
     /// This can only be used if the ready state is [`ReadyState::Open`].
-    pub fn send(&mut self, message: &Message) {
+    pub fn send(&mut self, data: &[u8], is_text: bool, is_final_fragment: bool) {
         // Calling send on a socket that is not opened is not allowed
         assert!(self.state == InternalState::Open);
-        let op_code = if message.is_text { OpCode::Text } else { OpCode::Binary };
-        self.send_frame(op_code, &message.data);
+        // https://datatracker.ietf.org/doc/html/rfc6455#section-5.4
+        // "A fragmented message consists of a single frame with the FIN bit clear and an opcode other than 0, followed
+        // by zero or more frames with the FIN bit clear and the opcode set to 0, and terminated by a single frame with
+        // the FIN bit set and an opcode of 0."
+        let op_code = match (self.is_sending_message, is_text) {
+            (true, _) => OpCode::Continuation,
+            (false, true) => OpCode::Text,
+            (false, false) => OpCode::Binary,
+        };
+        self.is_sending_message = !is_final_fragment;
+        self.send_frame(op_code, data, is_final_fragment);
+    }
+
+    /// Fails the connection, as its server doesn't take the messages that are to be sent before it closes.
+    pub fn give_up(&mut self) {
+        self.fail_connection(
+            CloseStatusCode::AbnormalClosure,
+            Error::ServerClosedSocket,
+            "The server stopped reading",
+        );
     }
 
     /// Starts the closing handshake, or fails a connection that is not established yet. A `code` of
@@ -393,14 +504,18 @@ impl WebSocket {
                     close_payload.extend_from_slice(&code.to_be_bytes());
                     close_payload.extend_from_slice(reason);
                 }
-                self.send_frame(OpCode::ConnectionClose, &close_payload);
+                self.send_frame(OpCode::ConnectionClose, &close_payload, true);
                 self.set_state(InternalState::Closing);
             }
         }
     }
 
     fn read_server_handshake(&mut self) {
-        match handshake::parse_response(&self.buffered_data, &self.connection, &self.websocket_key) {
+        let key = self
+            .websocket_key
+            .as_ref()
+            .expect("the transport sent the opening handshake");
+        match handshake::parse_response(&self.buffered_data, &self.connection, key) {
             // If needed, we will keep reading the handshake when more bytes arrive.
             handshake::Response::Incomplete => {}
             handshake::Response::Accepted { length, subprotocol } => {
@@ -409,6 +524,8 @@ impl WebSocket {
                     self.subprotocol_in_use.clone_from(&subprotocol);
                     self.events.push_back(Event::Subprotocol(subprotocol));
                 }
+                // Only the opening handshake needs this, and a page decides how large it is.
+                self.connection = ConnectionInfo::default();
                 self.set_state(InternalState::Open);
                 self.notify_open();
             }
@@ -430,7 +547,12 @@ impl WebSocket {
                 break;
             }
 
-            if self.read_frame() != FrameResult::Processed {
+            let result = if self.incoming_data_frame.is_some() {
+                self.read_message_data()
+            } else {
+                self.read_frame()
+            };
+            if result != FrameResult::Processed {
                 break;
             }
         }
@@ -516,29 +638,32 @@ impl WebSocket {
             return self.fail_frame(CloseStatusCode::ProtocolError, "Server sent an invalid control frame");
         }
 
-        // A message that arrives in fragments gets the same limit as one that arrives in a single frame, so a server
-        // can't make the fragment buffer grow without bound.
-        if !is_control_frame && payload_length as u64 > MAXIMUM_MESSAGE_SIZE - self.fragmented_data_buffer.len() as u64
-        {
-            return self.fail_frame(CloseStatusCode::MessageTooBig, "Server sent a message that's too long");
+        if !is_control_frame {
+            if (op_code == OpCode::Continuation) != self.incoming_message.is_some() {
+                return self.fail_frame(CloseStatusCode::ProtocolError, "Peer sent an unexpected fragment");
+            }
+            let message = self.incoming_message.get_or_insert_with(|| IncomingMessage {
+                is_text: op_code == OpCode::Text,
+                size: 0,
+                incomplete_character: Vec::new(),
+            });
+            message.size += payload_length as u64;
+            if message.size > MAXIMUM_MESSAGE_SIZE {
+                return self.fail_frame(CloseStatusCode::MessageTooBig, "Server sent a message that's too long");
+            }
+            self.incoming_data_frame = Some(IncomingDataFrame {
+                unread_size: payload_length,
+                is_final: is_final_frame,
+            });
+            self.advance_buffered_data_to(cursor);
+            return self.read_message_data();
         }
 
-        // Wait until the whole payload has arrived before allocating anything for it, so a frame header on its own
-        // can't make us allocate.
         let Some(payload_bytes) = self.buffered_bytes(&mut cursor, payload_length) else {
             return FrameResult::Incomplete;
         };
-        let mut payload = payload_bytes.to_vec();
-
-        self.buffered_data_offset = cursor;
-        if cursor == self.buffered_data.len() {
-            self.buffered_data.clear();
-            self.buffered_data_offset = 0;
-        }
-
-        if !is_control_frame && (op_code == OpCode::Continuation) != self.has_fragmented_message {
-            return self.fail_frame(CloseStatusCode::ProtocolError, "Peer sent an unexpected fragment");
-        }
+        let payload = payload_bytes.to_vec();
+        self.advance_buffered_data_to(cursor);
 
         match op_code {
             OpCode::ConnectionClose => {
@@ -573,7 +698,6 @@ impl WebSocket {
                 //     is the one to close the connection.
                 let close_message = self.last_close_message.clone();
                 self.close(self.last_close_code, &close_message);
-                return FrameResult::Processed;
             }
             OpCode::Ping => {
                 // https://datatracker.ietf.org/doc/html/rfc6455#section-5.5.2
@@ -581,44 +705,61 @@ impl WebSocket {
                 // received a Close frame."
                 // AD-HOC: We also don't reply once we've sent a Close frame of our own.
                 if self.state == InternalState::Open {
-                    self.send_frame(OpCode::Pong, &payload);
+                    self.answer_ping(payload);
                 }
-                return FrameResult::Processed;
             }
-            OpCode::Pong => {
-                // We can safely ignore the pong
-                return FrameResult::Processed;
-            }
-            OpCode::Continuation | OpCode::Text | OpCode::Binary => {}
+            // We can safely ignore the pong
+            OpCode::Pong => {}
+            OpCode::Continuation | OpCode::Text | OpCode::Binary => unreachable!("these are not control frames"),
         }
+        FrameResult::Processed
+    }
 
-        let mut op_code = op_code;
-        if !is_final_frame {
-            if op_code != OpCode::Continuation {
-                // First fragmented message
-                self.initial_fragment_opcode = op_code;
-                self.has_fragmented_message = true;
-            }
-            // First and next fragmented message
-            self.fragmented_data_buffer.extend_from_slice(&payload);
-            return FrameResult::Processed;
+    fn read_message_data(&mut self) -> FrameResult {
+        let (Some(message), Some(frame)) = (&mut self.incoming_message, &mut self.incoming_data_frame) else {
+            unreachable!("a fragment is being read, and belongs to a message");
+        };
+
+        let start = self.buffered_data_offset;
+        let end = start + frame.unread_size.min(self.buffered_data.len() - start);
+        if start == end && frame.unread_size > 0 {
+            return FrameResult::Incomplete;
         }
-        if op_code == OpCode::Continuation {
-            // Last fragmented message
-            self.fragmented_data_buffer.extend_from_slice(&payload);
-            op_code = self.initial_fragment_opcode;
-            payload = std::mem::take(&mut self.fragmented_data_buffer);
-            self.has_fragmented_message = false;
+        let data = self.buffered_data[start..end].to_vec();
+        frame.unread_size -= data.len();
+
+        let is_text = message.is_text;
+        let is_end_of_frame = frame.unread_size == 0;
+        let is_final = is_end_of_frame && frame.is_final;
+        let is_valid = !is_text || message.continues_with_valid_text(&data, is_final);
+        if is_end_of_frame {
+            self.incoming_data_frame = None;
         }
-        if op_code == OpCode::Text && str::from_utf8(&payload).is_err() {
+        if is_final {
+            self.incoming_message = None;
+        }
+        self.advance_buffered_data_to(end);
+
+        if !is_valid {
             return self.fail_frame(CloseStatusCode::InvalidPayload, "Peer sent invalid UTF-8 text");
         }
         // NB: Messages that arrive after we have sent a Close frame are dropped.
-        if self.state != InternalState::Closing {
-            self.events
-                .push_back(Event::Message(Message::new(payload, op_code == OpCode::Text)));
+        if self.state != InternalState::Closing && (is_final || !data.is_empty()) {
+            self.events.push_back(Event::MessagePart {
+                is_text,
+                data,
+                is_final,
+            });
         }
         FrameResult::Processed
+    }
+
+    fn advance_buffered_data_to(&mut self, offset: usize) {
+        self.buffered_data_offset = offset;
+        if offset == self.buffered_data.len() {
+            self.buffered_data.clear();
+            self.buffered_data_offset = 0;
+        }
     }
 
     /// The next `count` buffered bytes after `cursor`, which then moves past them, if that many have arrived.
@@ -638,13 +779,24 @@ impl WebSocket {
         FrameResult::Failed
     }
 
-    /// Sends an unfragmented frame.
-    fn send_frame(&mut self, op_code: OpCode, payload: &[u8]) {
+    fn answer_ping(&mut self, payload: Vec<u8>) {
+        // https://datatracker.ietf.org/doc/html/rfc6455#section-5.5.3
+        // "If an endpoint receives a Ping frame and has not yet sent Pong frame(s) in response to previous Ping
+        // frame(s), the endpoint MAY elect to send a Pong frame for only the most recently processed Ping frame."
+        if self.unwritten_pong_ends.len() == MAXIMUM_UNWRITTEN_PONGS {
+            self.unanswered_ping = Some(payload);
+            return;
+        }
+        self.send_frame(OpCode::Pong, &payload, true);
+        self.unwritten_pong_ends.push_back(self.bytes_passed_to_connection);
+    }
+
+    fn send_frame(&mut self, op_code: OpCode, payload: &[u8], is_final_fragment: bool) {
         assert!(self.state == InternalState::Open);
 
         const FINAL_BIT: u8 = 0x80;
         let mut frame = Vec::with_capacity(1 + 9 + 4 + payload.len());
-        frame.push(FINAL_BIT | op_code as u8);
+        frame.push(if is_final_fragment { FINAL_BIT } else { 0 } | op_code as u8);
 
         // Section 5.1: a client MUST mask all frames that it sends to the server
         const MASK_BIT: u8 = 0x80;
@@ -687,19 +839,20 @@ impl WebSocket {
         }
 
         let is_message_frame = matches!(op_code, OpCode::Text | OpCode::Binary | OpCode::Continuation);
-        self.send_bytes(frame, if is_message_frame { payload.len() as u64 } else { 0 });
-    }
-
-    fn send_bytes(&mut self, bytes: Vec<u8>, message_byte_count: u64) {
-        // A frame's message bytes come last.
-        let end = self.bytes_passed_to_connection + bytes.len() as u64;
-        if message_byte_count > 0 {
-            self.unwritten_message_bytes.push_back(MessageBytes {
-                start: end - message_byte_count,
+        if is_message_frame {
+            // A frame's data comes last.
+            let end = self.bytes_passed_to_connection + frame.len() as u64;
+            self.unwritten_fragments.push_back(UnwrittenFragment {
+                start: end - payload.len() as u64,
                 end,
             });
+            self.unwritten_message_size += payload.len() as u64 + FRAGMENT_OVERHEAD;
         }
-        self.bytes_passed_to_connection = end;
+        self.send_bytes(frame);
+    }
+
+    fn send_bytes(&mut self, bytes: Vec<u8>) {
+        self.bytes_passed_to_connection += bytes.len() as u64;
         // OPTIMIZATION: With nothing queued ahead of them, the bytes are moved instead of copied.
         if self.outgoing_bytes.is_empty() {
             self.outgoing_bytes = bytes;
@@ -718,7 +871,9 @@ impl WebSocket {
             return self.fail_connection(CloseStatusCode::AbnormalClosure, Error::ServerClosedSocket, "");
         }
         self.set_state(InternalState::Closed);
-        self.notify_close(self.last_close_code, self.last_close_message.clone(), true);
+        // AD-HOC: By RFC 6455, any close after a closing handshake is clean, but this one isn't if it lost messages.
+        let was_clean = self.unwritten_message_size == 0;
+        self.notify_close(self.last_close_code, self.last_close_message.clone(), was_clean);
     }
 
     fn fail_connection(&mut self, close_status_code: CloseStatusCode, error: Error, reason: &str) {

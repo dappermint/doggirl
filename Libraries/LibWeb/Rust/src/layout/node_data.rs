@@ -70,12 +70,6 @@ impl LayoutStyleRef {
         self.0.as_ptr().cast_const()
     }
 
-    /// A style no read reaches, for a row a test lays out without reading its style.
-    #[cfg(test)]
-    pub(crate) fn dangling() -> Self {
-        Self(std::ptr::NonNull::dangling())
-    }
-
     /// The style's computed values.
     ///
     /// # Safety
@@ -276,6 +270,9 @@ pub(crate) enum ElementFact {
     IsHtmlSelectElement = 1 << 0,
     IsDropDownSelectElement = 1 << 1,
     RendersFieldsetLegend = 1 << 2,
+    /// The element skips its contents, so layout treats its box as empty and nothing below it is laid out or painted.
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    SkipsContents = 1 << 3,
 }
 
 /// Facts a node takes from its ancestors. They are derived when the node is attached or its
@@ -328,6 +325,7 @@ pub enum DomPaintFact {
     /// The node is an element HTML classifies as a devolvable widget.
     /// https://drafts.csswg.org/css-ui/#devolvable
     DevolvableWidget = 1 << 4,
+    Placeholder = 1 << 5,
 }
 
 #[cfg(test)]
@@ -360,6 +358,9 @@ pub(crate) struct NodeData {
     /// The [`ElementFact`]s of the element the row is the principal box of, which no style change changes. It sits in
     /// what would otherwise be padding before `flags`.
     pub element_facts: ShapeCell<u8>,
+    /// The part of block formatting context establishment decided by the style alone, for
+    /// block containers that layout asks about repeatedly. Occupies the last byte before flags.
+    pub style_establishes_block_context: Option<bool>,
     pub flags: ShapeCell<u32>,
     /// Advanced on every layout invalidation that reaches this node or its
     /// subtree, with no propagation boundary: unlike intrinsic size resets,
@@ -388,6 +389,7 @@ impl Default for NodeData {
             kind: ShapeCell::new(NodeKind::Unset),
             generated_for: ShapeCell::new(0),
             element_facts: ShapeCell::new(0),
+            style_establishes_block_context: None,
             flags: ShapeCell::new(0),
             slot_generation: ShapeCell::new(0),
             compositor_animation_frame_kinds: ShapeCell::new(0),
@@ -411,6 +413,19 @@ pub(crate) struct UnpublishedNodeFactsMut<'a> {
 }
 
 impl NodeData {
+    pub(crate) fn set_style(&mut self, style: Option<LayoutStyleRef>) {
+        *self.style.get_mut() = style;
+        self.style_establishes_block_context = match self.kind.get() {
+            NodeKind::BlockContainer | NodeKind::ListItemBox => super::node_facts::node_style_view(self)
+                .map(|style| style.own_style_establishes_block_formatting_context()),
+            _ => None,
+        };
+    }
+
+    pub(crate) fn skips_contents(&self) -> bool {
+        self.element_facts.get() & ElementFact::SkipsContents as u8 != 0
+    }
+
     pub(crate) fn is_rendered_legend(&self) -> bool {
         self.element_facts.get() & ElementFact::RendersFieldsetLegend as u8 != 0
     }
@@ -430,6 +445,7 @@ impl NodeData {
 pub(crate) struct PaintNode {
     pub(crate) generation: u8,
     pub(crate) is_rendered_legend: bool,
+    pub(crate) skips_contents: bool,
     pub(crate) kind: NodeKind,
     pub(crate) generated_for: u8,
     pub(crate) dom_paint_facts: u8,
@@ -454,6 +470,7 @@ impl Default for PaintNode {
         Self {
             generation: 0,
             is_rendered_legend: false,
+            skips_contents: false,
             kind: NodeKind::Unset,
             generated_for: 0,
             dom_paint_facts: 0,
@@ -484,6 +501,7 @@ impl PaintNode {
         Self {
             generation: data.slot_generation.get(),
             is_rendered_legend: data.is_rendered_legend(),
+            skips_contents: data.skips_contents(),
             kind: data.kind.get(),
             generated_for: data.generated_for.get(),
             dom_paint_facts: data.dom_paint_facts.get(),
@@ -522,6 +540,7 @@ mod tests {
     fn node_data_keeps_its_size_and_field_offsets() {
         assert_eq!(std::mem::size_of::<NodeData>(), 48);
         assert_eq!(std::mem::offset_of!(NodeData, element_facts), 22);
+        assert_eq!(std::mem::offset_of!(NodeData, style_establishes_block_context), 23);
         assert_eq!(std::mem::offset_of!(NodeData, flags), 24);
         assert_eq!(std::mem::offset_of!(NodeData, fragment_cache_epoch), 28);
         assert_eq!(std::mem::offset_of!(NodeData, slot_generation), 32);

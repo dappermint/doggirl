@@ -54,6 +54,8 @@ pub struct CompiledCode {
     pub has_array_iterator_watchpoints: bool,
     /// Constant-pool slots to rebind when installing a template in a different realm.
     pub executable_addresses: Column<(u32, crate::relocation::ExecutableAddress)>,
+    /// Inlined executables whose immutable bytecode or property names the code embeds.
+    pub required_executables: Column<u32>,
     /// The tables of the code (see `artifact()`), which have `layout`.
     pub words: Column<u32>,
     pub layout: Layout,
@@ -86,6 +88,7 @@ impl CompiledCode {
             non_relinkable_reasons: 0,
             has_array_iterator_watchpoints: false,
             executable_addresses: Column::new(Self::MAX_EXECUTABLE_ADDRESSES, c"JIT executable addresses"),
+            required_executables: Column::new(crate::snapshot::Snapshot::MAX_EXECUTABLES, c"JIT required executables"),
             words: Column::new(MAX_WORDS, c"JIT compiled tables"),
             layout: Layout::default(),
             dump: None,
@@ -105,6 +108,7 @@ impl CompiledCode {
         self.non_relinkable_reasons = 0;
         self.has_array_iterator_watchpoints = false;
         self.executable_addresses.clear();
+        self.required_executables.clear();
         for text in [&mut self.dump, &mut self.coverage].into_iter().flatten() {
             text.clear();
         }
@@ -141,6 +145,7 @@ impl CompiledCode {
         self.code.trim(code_bytes);
         self.words.trim(words);
         self.executable_addresses.trim(0);
+        self.required_executables.trim(0);
         for text in [&mut self.dump, &mut self.coverage].into_iter().flatten() {
             text.trim(0);
         }
@@ -196,12 +201,11 @@ impl fmt::Write for TextWriter<'_> {
             return Err(fmt::Error);
         }
         // NB: The room for the last line of a dump that does not fit stays free.
-        let room = (self.column.limit() - self.column.len()).saturating_sub(Self::CUT.len() + 1);
-        if text.len() <= room {
-            return self
-                .column
-                .try_extend_from_slice(text.as_bytes())
-                .map_err(|_| fmt::Error);
+        let limit = |column: &Column<u8>| column.limit().saturating_sub(Self::CUT.len() + 1);
+        if text.len() <= limit(self.column).saturating_sub(self.column.len())
+            && self.column.try_extend_from_slice(text.as_bytes()).is_ok()
+        {
+            return Ok(());
         }
         self.full = true;
         if self.whole_lines {
@@ -213,11 +217,14 @@ impl fmt::Write for TextWriter<'_> {
             self.column.truncate(end);
             return Err(fmt::Error);
         }
-        let mut end = room;
-        while !text.is_char_boundary(end) {
-            end -= 1;
+        let end = limit(self.column);
+        if self.column.len() > end {
+            // NB: The first write can fill a smaller reservation, leaving no room for the last line.
+            self.column.truncate(text_of(self.column).floor_char_boundary(end));
+        } else {
+            let count = text.floor_char_boundary(end - self.column.len());
+            let _ = self.column.try_extend_from_slice(&text.as_bytes()[..count]);
         }
-        let _ = self.column.try_extend_from_slice(&text.as_bytes()[..end]);
         if self.column.last().is_some_and(|byte| *byte != b'\n') {
             let _ = self.column.try_push(b'\n');
         }
@@ -258,6 +265,10 @@ pub enum ExitKind {
     /// A call inlined for the callee its call feedback had seen called
     /// another function.
     BadCallTarget,
+    /// A call inlined for the closures of one function that its call feedback
+    /// had seen called something else. This is not `BadCallTarget`, as a site
+    /// where one closure turned into several may still inline their function.
+    BadClosure,
     /// A value the compiled code had folded to the constant it held at
     /// compile time (a method on a prototype, the key of a keyed access)
     /// was another value.
@@ -309,15 +320,21 @@ pub enum ExitKind {
     /// the call, in the executable of the function. Recompiles allocate the
     /// objects among the function's arguments at that call.
     LegacyArgumentsRead,
+    /// An object left a shape that the code relied on objects to keep (see
+    /// `Dependency::StableShape`), so the code was invalidated. No code exits
+    /// with this kind: the runtime records it at the start of the executable.
+    /// Recompiles check shapes again after other code ran instead.
+    UnstableShape,
 }
 
 impl ExitKind {
     /// Every kind, each at the index that is its discriminant.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::NoFeedback,
         Self::NotObject,
         Self::BadShape,
         Self::BadCallTarget,
+        Self::BadClosure,
         Self::UnexpectedValue,
         Self::SlowPath,
         Self::ArgumentsIndex,
@@ -331,6 +348,7 @@ impl ExitKind {
         Self::Invalidated,
         Self::Interrupted,
         Self::LegacyArgumentsRead,
+        Self::UnstableShape,
     ];
 }
 
@@ -364,12 +382,22 @@ pub enum Dependency {
     /// no other object while it is a dictionary, so that nothing but the
     /// runtime writes to the property until it is assigned.
     GlobalPropertyUnassigned { object: CellId, offset: u32 },
+    /// The typed array `array` keeps its data at `offset` in the primitive
+    /// storage cage: its buffer is not detached, and its data does not move.
+    TypedArrayStorage { array: CellId, offset: u64 },
     /// No object has the `[[IsHTMLDDA]]` internal slot (`document.all`), so
     /// no object is falsy, loosely equal to null, or of type "undefined".
     NoHtmlDdaObjects,
     /// The shape stays stable: no object leaves it, so objects that have it
     /// keep it while other code runs.
     StableShape(CellId),
+    /// The function with the shared data in the cell keeps being the only
+    /// one with it, so that all frames of its code are in its environment.
+    OnlyClosure(CellId),
+    /// Binding `index` of the declarative environment `environment`, which
+    /// is not a global one, is never assigned again. The runtime knows from
+    /// the bytecode it compiles which bindings may be, before that runs.
+    CapturedBindingUnassigned { environment: CellId, index: u32 },
 }
 
 /// What a site of compiled code is. The runtime translates the state of
@@ -415,16 +443,6 @@ pub enum VirtualObjectDescriptorKind {
     Closure { sample_slot: SampleSlot },
 }
 
-/// Set in the return pc (`ExecutionContext::caller_return_pc`) of the frame of
-/// a callee that a call in an inlined callee made without the frames of the
-/// inlined calls it is in (see `SiteKind::Call`): the other bits are the
-/// index of the call's site in the code of the caller frame, which runs the
-/// compiled function. The frame's destination
-/// (`ExecutionContext::caller_dst_raw`) is then the low half of the JIT
-/// frame's frame pointer, from which the site's stack slots are, while the
-/// call runs.
-pub const INLINED_CALL_SITE_BIT: u32 = 1 << 31;
-
 /// Where the interpreter resumes a frame after an exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeMode {
@@ -469,6 +487,7 @@ pub enum ValueLocation {
 pub enum Repr {
     /// A NaN-boxed JS value.
     Tagged,
+    /// The bits of an int32, with zeros in the high 32 bits, so that indices need no extension.
     Int32,
     Float64,
     Bool,
@@ -519,6 +538,60 @@ mod tests {
         assert!(writeln!(writer, "{}", "x".repeat(100)).is_err());
         assert!(writeln!(writer, "Jump").is_err());
         assert_eq!(text_of(&column), "Phi\nReturn\n");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn text_is_cut_at_a_smaller_reservation() {
+        const CHILD: &str = "JIT_TEST_IN_LIMITED_ADDRESS_SPACE";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{module}::text_is_cut_at_a_smaller_reservation"))
+                .arg("--exact")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        const ROOM: usize = 1 << 20;
+        let text = "x".repeat(2 * ROOM);
+        let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages = statm.split_whitespace().next().unwrap().parse::<usize>().unwrap();
+        // SAFETY: sysconf() has no preconditions.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let bytes = (pages * page_size + ROOM + ROOM / 2) as libc::rlim_t;
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        };
+        // SAFETY: The limit applies only to this child process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+
+        let mut column = Column::new(CompiledCode::MAX_TEXT_BYTES, c"test");
+        let mut writer = TextWriter::dump(&mut column);
+        writer.write_str("b0:\n").unwrap();
+        assert!(writer.write_str(&text).is_err());
+        let dump = text_of(&column);
+        let cut = (dump.len(), dump.ends_with(TextWriter::CUT));
+
+        column.clear();
+        let mut writer = TextWriter::lines(&mut column);
+        writer.write_str("Phi\nExit.").unwrap();
+        assert!(writer.write_str(&text).is_err());
+        assert_eq!((cut, text_of(&column)), ((ROOM, true), "Phi\n"));
+        assert_eq!(column.limit(), ROOM);
+        drop(column);
+
+        let mut column = Column::new(CompiledCode::MAX_TEXT_BYTES, c"test");
+        let mut writer = TextWriter::dump(&mut column);
+        writer.write_str(&text[..ROOM]).unwrap();
+        assert!(writer.write_str("more").is_err());
+        assert_eq!(column.len(), ROOM);
+        assert!(text_of(&column).ends_with(TextWriter::CUT));
     }
 
     #[test]

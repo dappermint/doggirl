@@ -23,15 +23,8 @@
 
 namespace WebView {
 
-class CanonicalSessionHistoryEntry;
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#nested-history
-struct CanonicalNestedHistory {
-    Web::HTML::CrossProcessId id;
-    Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> entries;
-};
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-2
+// NB: TraversableSessionHistory knows the nested histories, which are of the entries its visits select.
 class WEBVIEW_API CanonicalDocumentState final : public RefCounted<CanonicalDocumentState> {
 public:
     static NonnullRefPtr<CanonicalDocumentState> create(Web::HTML::CrossProcessId);
@@ -40,7 +33,11 @@ public:
 
     ~CanonicalDocumentState();
 
+    // The descriptor leaves out the nested histories. Entries of the same document share its document state, so with
+    // them, the descriptors of n entries would hold n copies of each nested history, and that at every level.
     Web::HTML::SessionHistoryDocumentStateDescriptor descriptor() const;
+    // A copy under another identity, without the documents.
+    NonnullRefPtr<CanonicalDocumentState> copy_with_id(Web::HTML::CrossProcessId) const;
 
     // NB: The identity the processes hosting the document state's documents give it.
     Web::HTML::CrossProcessId id;
@@ -57,6 +54,12 @@ public:
     Web::Fetch::Infrastructure::RequestReferrerType request_referrer { Web::Fetch::Infrastructure::RequestReferrer::Client };
     Web::ReferrerPolicy::ReferrerPolicy request_referrer_policy { Web::ReferrerPolicy::DEFAULT_REFERRER_POLICY };
     Optional<URL::Origin> initiator_origin;
+    // The origin that content scripts match for an opaque initiator origin, kept with the origin it stands for.
+    struct InitiatorContentScriptPrecursor {
+        URL::Origin initiator_origin;
+        String precursor;
+    };
+    Optional<InitiatorContentScriptPrecursor> initiator_content_script_precursor;
     Optional<URL::Origin> origin;
     Optional<URL::URL> about_base_url;
     Web::HTML::DocumentResource resource;
@@ -66,7 +69,6 @@ public:
     bool ever_populated { false };
     Web::HTML::UserAgentInitiated user_agent_initiated { Web::HTML::UserAgentInitiated::No };
     Utf16String navigable_target_name;
-    Vector<CanonicalNestedHistory> nested_histories;
 
     // Whether the UI process populated local file content for this document state.
     bool held_local_file_content { false };
@@ -80,6 +82,7 @@ private:
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
+// NB: An entry's step is TraversableSessionHistory::step_of(entry).
 class WEBVIEW_API CanonicalSessionHistoryEntry final : public RefCounted<CanonicalSessionHistoryEntry> {
 public:
     // Entries that name one document state share it, as they share the specification's document state object.
@@ -98,10 +101,10 @@ public:
 
     ~CanonicalSessionHistoryEntry();
 
-    Web::HTML::SessionHistoryEntryDescriptor descriptor() const;
+    Web::HTML::SessionHistoryEntryDescriptor descriptor(i32 step) const;
+    NonnullRefPtr<CanonicalSessionHistoryEntry> copy_with_document_state(NonnullRefPtr<CanonicalDocumentState>) const;
     Web::HTML::SessionHistoryEntryIdentity identity() const { return { document_state->id, navigation_api_id }; }
 
-    i32 step { 0 };
     URL::URL url;
     NonnullRefPtr<CanonicalDocumentState> document_state;
     Web::HTML::StorageSerializationRecord classic_history_api_state;

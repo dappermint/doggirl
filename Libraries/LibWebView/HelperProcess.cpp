@@ -20,6 +20,7 @@
 #include <LibCore/File.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
+#include <LibGfx/Font/FontService.h>
 #include <LibSandbox/ConnectBroker.h>
 #include <LibSandbox/Sandbox.h>
 #include <LibURL/Parser.h>
@@ -29,16 +30,16 @@
 #include <LibWebView/CameraServerControlClient.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/ExtensionWebRequests.h>
-#include <LibWebView/FontService.h>
-#include <LibWebView/FontServiceHost.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/ImageDecoderControlClient.h>
 #include <LibWebView/RecentLossCounter.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ScreenCaptureServerControlClient.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/VideoDecoderServerControlClient.h>
 #include <MediaServer/SandboxPolicy.h>
 #include <RequestServer/SandboxPolicy.h>
+#include <ScreenCaptureServer/SandboxPolicy.h>
 #include <Services/RendererSandboxPolicy.h>
 #include <VideoDecoderServer/SandboxPolicy.h>
 #include <WebRTCClient/SandboxPolicy.h>
@@ -193,21 +194,30 @@ static Optional<PlatformFeatures::FeatureProcess> feature_process_for(ProcessTyp
 }
 #endif
 
+// Whether a helper is one that --profile-process and --debug-process can name. The first helper of the named type gets
+// the CPU profiler, and each waits for a debugger, neither of which is meant for one that answers a question and exits.
+enum class MayBeInspected : u8 {
+    No,
+    Yes,
+};
+
 // Spawns the helper with the given function, which returns the Process to keep track of, and returns the helper's
 // identity. The policy is the one the helper enters once it runs, read here for the systems that confine a process from
 // outside.
 template<typename SpawnFunction>
-static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vector<ByteString> arguments, Sandbox::Policy const& sandbox_policy, IsPrivate is_private, SpawnFunction&& spawn)
+static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vector<ByteString> arguments, Sandbox::Policy const& sandbox_policy, IsPrivate is_private, SpawnFunction&& spawn, MayBeInspected may_be_inspected = MayBeInspected::Yes)
 {
     auto process_type = WebView::process_type_from_name(server_name).value();
     auto const& browser_options = WebView::Application::browser_options();
+    auto is_profiled = may_be_inspected == MayBeInspected::Yes && browser_options.profile_helper_process == process_type;
+    auto runs_under_callgrind = is_profiled && browser_options.profile_tool == ProfileTool::Callgrind;
 
     // A policy handed to the wrong helper would confine it as the other one.
     VERIFY(server_name == ByteString::formatted("ladybird-{}", sandbox_policy.name));
 
     auto candidates = TRY(Application::the().helper_process_paths(server_name));
 
-    if (browser_options.profile_helper_process == process_type && browser_options.profile_tool == ProfileTool::Callgrind) {
+    if (runs_under_callgrind) {
         arguments.prepend({
             "--tool=callgrind"sv,
             "--instr-atstart=no"sv,
@@ -215,7 +225,7 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
         });
     }
 
-    if (browser_options.debug_helper_processes.contains_slow(process_type))
+    if (may_be_inspected == MayBeInspected::Yes && browser_options.debug_helper_processes.contains_slow(process_type))
         arguments.append("--wait-for-debugger"sv);
 
     // Every helper is told whether to do without its sandbox, and where to find the Browser on a system that has it
@@ -236,7 +246,7 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
         Core::ProcessSpawnOptions options { .name = server_name };
         options.sandbox = launch_sandbox;
 
-        if (browser_options.profile_helper_process == process_type && browser_options.profile_tool == ProfileTool::Callgrind) {
+        if (runs_under_callgrind) {
             options.executable = "valgrind"sv;
             options.search_for_executable_in_path = true;
             process_arguments[2] = path;
@@ -249,6 +259,9 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
 
         OwnPtr<CrashReport> crash_report;
         OwnPtr<Core::File> crash_report_child_file;
+#if defined(AK_OS_LINUX)
+        Core::Handle crash_report_child_handle;
+#endif
 #if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
         if (WebView::Application::web_content_options().is_test_mode == IsTestMode::No) {
             auto report = CrashReport::create(process_type);
@@ -261,13 +274,23 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
 #    if defined(AK_OS_WINDOWS)
                 options.inherited_handles.append({ "crash-report"sv, crash_report->handle() });
 #    else
-                // Reserve a distinct destination so dup2 clears close-on-exec
-                // in the child, including on the Linux fork/exec path.
-                auto child_fd = TRY(Core::System::fcntl(crash_report->fd(), F_DUPFD_CLOEXEC, 0));
-                crash_report_child_file = TRY(Core::File::adopt_fd(child_fd, Core::File::OpenMode::Write));
-                options.file_actions.append(Core::FileAction::DupFd { .write_fd = crash_report->fd(), .fd = child_fd });
-                process_arguments.append("--crash-report-fd"sv);
-                process_arguments.append(ByteString::number(crash_report_child_file->fd()));
+#        if defined(AK_OS_LINUX)
+                // A renderer may be made as a copy of the zygote, whose arguments are those of every renderer, so what
+                // belongs to one renderer goes to it as a handle.
+                if (process_type == ProcessType::WebContent) {
+                    crash_report_child_handle = Core::Handle::adopt(TRY(Core::System::fcntl(crash_report->fd(), F_DUPFD_CLOEXEC, 0)));
+                    options.inherited_handles.append({ "crash-report"sv, crash_report_child_handle });
+                } else
+#        endif
+                {
+                    // Reserve a distinct destination so dup2 clears close-on-exec
+                    // in the child, including on the Linux fork/exec path.
+                    auto child_fd = TRY(Core::System::fcntl(crash_report->fd(), F_DUPFD_CLOEXEC, 0));
+                    crash_report_child_file = TRY(Core::File::adopt_fd(child_fd, Core::File::OpenMode::Write));
+                    options.file_actions.append(Core::FileAction::DupFd { .write_fd = crash_report->fd(), .fd = child_fd });
+                    process_arguments.append("--crash-report-fd"sv);
+                    process_arguments.append(ByteString::number(crash_report_child_file->fd()));
+                }
 #    endif
             }
         }
@@ -314,14 +337,14 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
             if (launch_sandbox)
                 process.set_launch_sandbox(launch_sandbox.release_nonnull());
 
-            if (WebView::Application::the().claim_cpu_profiler(process_type)) {
+            if (is_profiled && WebView::Application::the().claim_cpu_profiler(process_type)) {
                 auto profiler = TRY(launch_cpu_profiler(server_name, process.pid(), browser_options.profile_output));
                 WebView::Application::the().set_cpu_profiler_process(move(profiler.process), move(profiler.control_socket));
             }
 
             auto identity = WebView::Application::the().add_child_process(move(process));
 
-            if (browser_options.profile_helper_process == process_type && browser_options.profile_tool == ProfileTool::Callgrind) {
+            if (runs_under_callgrind) {
                 dbgln();
                 dbgln("\033[1;34mLaunched {} process under callgrind!\033[0m", server_name);
                 dbgln("\033[1;36mRun `\033[4mcallgrind_control -i on\033[24m` to start instrumentation and `\033[4mcallgrind_control -i off\033[24m` stop it again.\033[0m");
@@ -362,17 +385,18 @@ static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process(
 
 // Launches a server that works for the given process, so that the server is listed with it, or with the site if it has one.
 template<typename ClientType>
-static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process_for(u64 owner_child_id, IsPrivate is_private, StringView server_name, Vector<ByteString> arguments, Sandbox::Policy const& sandbox_policy, Optional<Utf16String> const& site = {})
+static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process_for(Optional<u64> owner_child_id, IsPrivate is_private, StringView server_name, Vector<ByteString> arguments, Sandbox::Policy const& sandbox_policy, Optional<Utf16String> const& site = {}, MayBeInspected may_be_inspected = MayBeInspected::Yes)
 {
     RefPtr<ClientType> client;
-    auto identity = TRY(launch_helper_process(server_name, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
+    auto spawn = [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
         auto [process, new_client] = TRY(WebView::Process::spawn<ClientType>(WebView::process_type_from_name(server_name).value(), options, capture_output));
         process.set_owner_child_id(owner_child_id);
         if (site.has_value())
             process.set_site_url(URL::Parser::basic_parse(*site));
         client = move(new_client);
         return move(process);
-    }));
+    };
+    auto identity = TRY(launch_helper_process(server_name, move(arguments), sandbox_policy, is_private, spawn, may_be_inspected));
 
     if constexpr (requires { client->set_child_identity(ChildIdentity {}); })
         client->set_child_identity(identity);
@@ -385,7 +409,7 @@ template<typename ClientType>
 static ErrorOr<void> connect_to_font_service(ClientType& client)
 {
     auto font_catalog = TRY(Application::font_service().clone_catalog());
-    client.async_set_font_service(TRY(Application::font_service_host().connect()), move(font_catalog.file), font_catalog.size, font_catalog.generation);
+    client.async_set_font_service(TRY(Application::font_service().connect()), move(font_catalog.file), font_catalog.size, font_catalog.generation);
     return {};
 }
 
@@ -438,14 +462,12 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
     TRY(connect_to_font_service(*client));
 
     // The test-only messages live on their own endpoint pair, over a transport that only exists in test mode.
-    if (web_content_options.is_test_mode == WebView::IsTestMode::Yes) {
-        auto test_transport = TRY(IPC::Transport::create_paired());
-        client->async_connect_to_test_endpoint(move(test_transport.remote_handle));
-        client->connect_test_endpoint(move(test_transport.local));
-    }
+    if (web_content_options.is_test_mode == WebView::IsTestMode::Yes)
+        TRY(client->connect_test_endpoint());
 
     if (auto system_font_family = WebView::Application::the().system_font_family(); system_font_family.has_value())
         client->async_set_system_font_family(system_font_family.release_value());
+    WebView::Application::the().send_system_time_zone_to(*client);
     return client;
 }
 
@@ -454,7 +476,7 @@ ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u
     return launch_server_process_for<ImageDecoderControlClient>(owner_child_id, is_private, "ladybird-image"sv, {}, ImageDecoder::sandbox_policy(), site);
 }
 
-ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& client)
+ErrorOr<void> launch_webrtc_client_process(WebContentClient& client, IPC::ChannelEnd<WebRTCClientServerEndpoint> const& helper_end)
 {
     // A renderer only asks again once it has lost its helper, so one that is still around is on its way out. Never let
     // a renderer hold more than one.
@@ -475,17 +497,13 @@ ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& cli
         network_access = WebRTCClient::NetworkAccess::Denied;
     }
 
-    // NB: The renderer's sandbox does not let it spawn processes, so the Browser launches the helper and hands its end
-    //     of the transport over.
-    OwnPtr<IPC::Transport> transport;
+    // NB: The renderer's sandbox does not let it spawn processes, so the Browser launches the helper.
     TRY(launch_helper_process("ladybird-webrtc"sv, move(arguments), WebRTCClient::sandbox_policy(network_access), client.is_private(), [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
-        auto [process, new_transport] = TRY(WebView::Process::spawn_with_transport(ProcessType::WebRTCClient, options, capture_output));
+        auto process = TRY(WebView::Process::spawn_with_startup_channel(ProcessType::WebRTCClient, options, capture_output, helper_end.handle()));
         process.set_owner_child_id(client.child_id());
-        transport = move(new_transport);
-        return move(process);
+        return process;
     }));
-
-    return transport->release_for_transfer();
+    return {};
 }
 
 ErrorOr<NonnullRefPtr<AudioServerControlClient>> launch_audio_server_process(u64 owner_child_id, IsPrivate is_private)
@@ -510,6 +528,21 @@ static ErrorOr<NonnullRefPtr<CameraServerControlClient>> launch_camera_server_pr
     return launch_server_process_for<CameraServerControlClient>(owner_child_id, is_private, "ladybird-camera"sv, arguments, CameraServer::sandbox_policy());
 }
 
+// NB: Tests script the synthetic sources, which a server that captures the screen would take for misbehaviour.
+bool screen_capture_server_uses_synthetic_sources()
+{
+    return WebView::Application::browser_options().headless_mode.has_value() || WebView::Application::web_content_options().is_test_mode == IsTestMode::Yes;
+}
+
+ErrorOr<NonnullRefPtr<ScreenCaptureServerControlClient>> launch_screen_capture_server_process(u64 owner_child_id, IsPrivate is_private)
+{
+    Vector<ByteString> arguments;
+    if (screen_capture_server_uses_synthetic_sources())
+        arguments.append("--headless"sv);
+
+    return launch_server_process_for<ScreenCaptureServerControlClient>(owner_child_id, is_private, "ladybird-screen"sv, arguments, ScreenCaptureServer::sandbox_policy());
+}
+
 ErrorOr<NonnullRefPtr<MediaClient::MediaServerControllerClient>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)
 {
     Vector<ByteString> arguments;
@@ -524,25 +557,38 @@ static NeverDestroyed<Vector<WeakPtr<VideoDecoderServerControlClient>>> s_video_
 static NeverDestroyed<RecentLossCounter> s_recent_video_decoder_server_losses {
     3u, AK::Duration::from_seconds(45), AK::Duration::from_seconds(15)
 };
-static NeverDestroyed<HashMap<u64, RecentLossCounter::Epoch>> s_launch_epochs_of_video_decoder_servers;
+
+// A server that is only asked what it can decode has a count of its own, so that losing it does not keep pages from
+// decoding. The next one is asked only once the last one is given up, so each loss counts.
+static NeverDestroyed<RecentLossCounter> s_recent_video_decoder_capabilities_query_losses {
+    3u, AK::Duration::from_seconds(45), AK::Duration::zero()
+};
+
+struct VideoDecoderServerLaunch {
+    RecentLossCounter* recent_losses { nullptr };
+    RecentLossCounter::Epoch epoch { 0 };
+};
+static NeverDestroyed<HashMap<u64, VideoDecoderServerLaunch>> s_video_decoder_server_launches;
 
 static void video_decoder_server_was_lost(u64 child_id)
 {
-    if (auto launch_epoch = s_launch_epochs_of_video_decoder_servers->take(child_id); launch_epoch.has_value())
-        s_recent_video_decoder_server_losses->record_loss(MonotonicTime::now_coarse(), *launch_epoch);
+    if (auto launch = s_video_decoder_server_launches->take(child_id); launch.has_value())
+        launch->recent_losses->record_loss(MonotonicTime::now_coarse(), launch->epoch);
 }
 
 void video_decoder_server_exited(u64 child_id, bool was_lost)
 {
     if (was_lost)
         video_decoder_server_was_lost(child_id);
-    s_launch_epochs_of_video_decoder_servers->remove(child_id);
+    s_video_decoder_server_launches->remove(child_id);
 }
 
-ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate is_private, Optional<Gfx::GpuDeviceIdentity> const& gpu_device_identity, Optional<Gfx::DrmRenderNode> gpu_render_node)
+ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(Optional<u64> owner_child_id, IsPrivate is_private, Optional<Gfx::GpuDeviceIdentity> const& gpu_device_identity, Optional<Gfx::DrmRenderNode> gpu_render_node, VideoDecoderServerPurpose purpose)
 {
     // The MediaServers decode in software instead until enough time has passed without losses.
-    if (s_recent_video_decoder_server_losses->is_at_maximum(MonotonicTime::now_coarse()))
+    auto is_for_decoding = purpose == VideoDecoderServerPurpose::Decoding;
+    auto& recent_losses = is_for_decoding ? *s_recent_video_decoder_server_losses : *s_recent_video_decoder_capabilities_query_losses;
+    if (recent_losses.is_at_maximum(MonotonicTime::now_coarse()))
         return Error::from_string_literal("VideoDecoderServers were lost too often recently");
 
     auto const& browser_options = WebView::Application::browser_options();
@@ -560,11 +606,31 @@ ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_ser
     }
     arguments.append(ByteString::formatted("--platform-features={}", WebView::Application::the().platform_features_for(PlatformFeatures::FeatureProcess::VideoDecoderServer).to_byte_string()));
 
-    auto server = TRY(launch_server_process_for<VideoDecoderServerControlClient>(owner_child_id, is_private, "ladybird-video"sv, arguments, VideoDecoderServer::sandbox_policy()));
-    s_launch_epochs_of_video_decoder_servers->set(server->child_id(), s_recent_video_decoder_server_losses->current_epoch());
+    auto server = TRY(launch_server_process_for<VideoDecoderServerControlClient>(owner_child_id, is_private, "ladybird-video"sv, arguments, VideoDecoderServer::sandbox_policy(), {}, is_for_decoding ? MayBeInspected::Yes : MayBeInspected::No));
+    s_video_decoder_server_launches->set(server->child_id(), { &recent_losses, recent_losses.current_epoch() });
     s_video_decoder_servers->remove_all_matching([](auto const& weak_server) { return !weak_server; });
     s_video_decoder_servers->append(server->make_weak_ptr<VideoDecoderServerControlClient>());
     return server;
+}
+
+ErrorOr<void> query_video_decoder_capabilities(Optional<Gfx::GpuDeviceIdentity> const& gpu_device_identity, Optional<Gfx::DrmRenderNode> gpu_render_node, Function<void(IPC::ReplyOr<ByteBuffer>)> on_reply)
+{
+    auto server = TRY(launch_video_decoder_server_process({}, IsPrivate::No, gpu_device_identity, gpu_render_node, VideoDecoderServerPurpose::CapabilitiesQuery));
+    IPC::RequestTerms terms;
+    terms.time_limit = helper_response_timeout;
+    auto end_server_on_reply = [server, on_reply = move(on_reply)](IPC::ReplyOr<ByteBuffer> reply) {
+        if (reply.is_error() && reply.error() == IPC::ReplyError::TimedOut) {
+            end_unresponsive_helper(*server);
+        } else {
+            // The server exits with this connection, unless it is stuck in the driver. It can be if it has not answered
+            // yet, as when shut_down_video_decoder_servers() ended the connection, and also in letting go of the GPU.
+            Application::process_manager().force_exit_after_timeout(server->child_id(), helper_response_timeout.to_milliseconds());
+            server->shutdown();
+        }
+        on_reply(move(reply));
+    };
+    server->async_decoder_capabilities({ move(end_server_on_reply), move(terms) });
+    return {};
 }
 
 void shut_down_video_decoder_servers()
@@ -725,7 +791,11 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
         client->async_set_top_level_site(*site);
     client->async_set_disk_cache_settings(Application::settings().disk_cache_settings());
     auto observed_events = ExtensionWebRequests::observed_events(is_private);
-    client->async_set_web_request_interception(observed_events.before_request, observed_events.before_send_headers, observed_events.headers_received, observed_events.finished, observed_events.request_body_url_patterns);
+    // NB: This is the first answer that the process gives. One that ends before it has to fail to launch, as it would
+    //     otherwise be replaced over and over.
+    auto response = send_sync_to_helper<Messages::RequestServerControl::SetWebRequestInterception>(*client, observed_events.before_request, observed_events.before_send_headers, observed_events.headers_received, observed_events.finished, observed_events.request_body_url_patterns, observed_events.observed_url_patterns);
+    if (!response)
+        return Error::from_string_literal("The RequestServer ended as it was launched");
     client->async_set_proxy_configuration(request_server_options.proxy_configuration);
     if (!Application::settings().dns_settings().has<SystemDNS>())
         apply_dns_settings(*client);
@@ -766,6 +836,23 @@ void end_unresponsive_helper(IPC::ConnectionBase& connection)
     connection.shutdown();
 }
 
+IPC::ReplyCallback<void> expect_helper_to_reply(IPC::ConnectionBase& connection, Function<void()> on_reply)
+{
+    IPC::RequestTerms terms;
+    // NB: A helper that waits for a debugger does not reply until the user lets it go on.
+    if (Application::browser_options().debug_helper_processes.is_empty())
+        terms.time_limit = helper_response_timeout;
+    return { [connection = connection.make_weak_ptr<IPC::ConnectionBase>(), on_reply = move(on_reply)](IPC::ReplyOr<void> reply) {
+                if (!reply.is_error()) {
+                    if (on_reply)
+                        on_reply();
+                } else if (auto strong_connection = connection.strong_ref(); strong_connection && reply.error() == IPC::ReplyError::TimedOut) {
+                    end_unresponsive_helper(*strong_connection);
+                }
+            },
+        move(terms) };
+}
+
 u64 allocate_audio_tab_id()
 {
     static u64 s_next_audio_tab_id { 1 };
@@ -774,38 +861,32 @@ u64 allocate_audio_tab_id()
 
 ErrorOr<void> ensure_audio_server_is_running(RefPtr<AudioServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private)
 {
-    if (!controller || !controller->is_open())
+    if (!is_helper_running(controller))
         controller = TRY(launch_audio_server_process(owner_child_id, is_private));
     return {};
 }
 
-ErrorOr<IPC::TransportHandle> connect_new_audio_server_client(AudioServerControlClient& controller, u64 audio_tab_id)
+ErrorOr<void> connect_new_audio_server_client(AudioServerControlClient& controller, u64 audio_tab_id, IPC::ChannelEnd<AudioServerEndpoint> client)
 {
     if (!controller.is_open())
         return Error::from_string_literal("The AudioServer is gone");
-
-    auto response = send_sync_to_helper<Messages::AudioServerControl::ConnectNewClient>(controller, audio_tab_id);
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("Failed to connect to AudioServer");
-    return response->take_handle().release_value();
+    controller.async_connect_new_client(audio_tab_id, client, expect_helper_to_reply(controller));
+    return {};
 }
 
 ErrorOr<void> ensure_camera_server_is_running(RefPtr<CameraServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private)
 {
-    if (!controller || !controller->is_open())
+    if (!is_helper_running(controller))
         controller = TRY(launch_camera_server_process(owner_child_id, is_private));
     return {};
 }
 
-ErrorOr<IPC::TransportHandle> connect_new_camera_server_client(CameraServerControlClient& controller, u64 tab_id)
+ErrorOr<void> connect_new_camera_server_client(CameraServerControlClient& controller, u64 tab_id, IPC::ChannelEnd<CameraServerEndpoint> client)
 {
     if (!controller.is_open())
         return Error::from_string_literal("The CameraServer is gone");
-
-    auto response = send_sync_to_helper<Messages::CameraServerControl::ConnectNewClient>(controller, tab_id);
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("Failed to connect to CameraServer");
-    return response->take_handle().release_value();
+    controller.async_connect_new_client(tab_id, client, expect_helper_to_reply(controller));
+    return {};
 }
 
 namespace {
@@ -827,72 +908,55 @@ static void end_unresponsive_video_decoder_server(RefPtr<VideoDecoderServerContr
     controller = nullptr;
 }
 
-static ErrorOr<IPC::TransportHandle> connect_new_video_decoder_server_client(RefPtr<VideoDecoderServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private, Application::CompositorGpuDevice const& gpu_device)
+static ErrorOr<void> connect_new_video_decoder_server_client(RefPtr<VideoDecoderServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private, Application::CompositorGpuDevice const& gpu_device, IPC::ChannelEnd<VideoDecoderServerEndpoint> client, IPC::Reply<> reply)
 {
-    if (!controller || !controller->is_open())
-        controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device.identity, gpu_device.render_node));
-
-    auto response = send_sync_to_helper<Messages::VideoDecoderServerControl::ConnectNewClient>(*controller);
-    // A server exits once its one client has gone, which this process only notices later, so a server that is exiting
-    // or still holds its old client can get the request. One that does not hand out a client is replaced by a new one.
-    if (!response || !response->handle().has_value()) {
-        controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device.identity, gpu_device.render_node));
-        response = send_sync_to_helper<Messages::VideoDecoderServerControl::ConnectNewClient>(*controller);
-    }
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("Failed to connect to VideoDecoderServer");
-    return response->take_handle().release_value();
+    // A server serves one client and exits with it, so each client gets a server of its own.
+    controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device.identity, gpu_device.render_node, VideoDecoderServerPurpose::Decoding));
+    controller->async_connect_new_client(client, expect_helper_to_reply(*controller, move(reply)));
+    return {};
 }
 
 namespace {
 
 struct AudioServerConnectorHolder : public RefCounted<AudioServerConnectorHolder> {
-    explicit AudioServerConnectorHolder(Function<ErrorOr<IPC::TransportHandle>()> connect)
+    explicit AudioServerConnectorHolder(AudioServerConnector connect)
         : connect(move(connect))
     {
     }
 
-    Function<ErrorOr<IPC::TransportHandle>()> connect;
+    AudioServerConnector connect;
 };
 
 }
 
-ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<MediaClient::MediaServerControllerClient>& controller, u64 owner_child_id, IsPrivate is_private, Function<ErrorOr<IPC::TransportHandle>()> connect_audio_server)
+ErrorOr<void> connect_new_media_server_client(RefPtr<MediaClient::MediaServerControllerClient>& controller, u64 owner_child_id, IsPrivate is_private, IPC::ChannelEnd<MediaServerEndpoint> client, AudioServerConnector connect_audio_server)
 {
+    // A server serves one client and exits with it, so each client gets a server of its own.
+    controller = TRY(launch_media_server_process(owner_child_id, is_private));
+
     auto audio_server_connector = make_ref_counted<AudioServerConnectorHolder>(move(connect_audio_server));
-    auto launch = [&]() -> ErrorOr<void> {
-        controller = TRY(launch_media_server_process(owner_child_id, is_private));
-        controller->on_request_audio_server_connection = [audio_server_connector] { return audio_server_connector->connect(); };
-        // Each MediaServer has a VideoDecoderServer of its own, which lives as long as the controller holding it. The
-        // server is launched once the Compositor has named the GPU that hardware decoders must output to, and once this
-        // launch's probe has decided what the server may use there.
-        auto video_decoder_server = make_ref_counted<VideoDecoderServerHolder>();
-        controller->on_video_decoder_server_unresponsive = [video_decoder_server] {
-            end_unresponsive_video_decoder_server(video_decoder_server->controller);
-        };
-        controller->on_request_video_decoder_server_connection = [video_decoder_server, owner_child_id, is_private](auto answer) {
-            Application::the().when_compositor_gpu_device_is_known([video_decoder_server, owner_child_id, is_private, answer = move(answer)](auto const& gpu_device) mutable {
-                Application::the().when_platform_features_are_current([video_decoder_server, owner_child_id, is_private, gpu_device, answer = move(answer)] {
-                    answer(connect_new_video_decoder_server_client(video_decoder_server->controller, owner_child_id, is_private, gpu_device));
-                });
+    controller->on_request_audio_server_connection = [audio_server_connector](auto client) { return audio_server_connector->connect(move(client)); };
+    // Each MediaServer has a VideoDecoderServer of its own, which lives as long as the controller holding it. The
+    // server is launched once the Compositor has named the GPU that hardware decoders must output to, and once this
+    // launch's probe has decided what the server may use there.
+    auto video_decoder_server = make_ref_counted<VideoDecoderServerHolder>();
+    controller->on_video_decoder_server_unresponsive = [video_decoder_server] {
+        end_unresponsive_video_decoder_server(video_decoder_server->controller);
+    };
+    controller->on_request_video_decoder_server_connection = [video_decoder_server, owner_child_id, is_private](auto client, auto reply) {
+        Application::the().when_compositor_gpu_device_is_known([video_decoder_server, owner_child_id, is_private, client = move(client), reply = move(reply)](auto const& gpu_device) mutable {
+            Application::the().when_platform_features_are_current([video_decoder_server, owner_child_id, is_private, gpu_device, client = move(client), reply = move(reply)] mutable {
+                if (auto result = connect_new_video_decoder_server_client(video_decoder_server->controller, owner_child_id, is_private, gpu_device, move(client), move(reply)); result.is_error())
+                    warnln("Unable to connect a MediaServer to a VideoDecoderServer: {}", result.error());
             });
-        };
-        return {};
+        });
     };
 
-    if (!controller || !controller->is_open())
-        TRY(launch());
+    controller->on_request_video_decoder_capabilities = [](auto reply) { Application::the().request_video_decoder_capabilities(move(reply)); };
 
-    auto response = send_sync_to_helper<Messages::MediaServerControl::ConnectNewClient>(*controller);
-    // A server exits once its last renderer has gone, which this process only notices later, so a server that is
-    // already exiting can get the request. One that does not answer is replaced by a new one, which is asked instead.
-    if (!response) {
-        TRY(launch());
-        response = send_sync_to_helper<Messages::MediaServerControl::ConnectNewClient>(*controller);
-    }
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("Failed to connect to MediaServer");
-    return MediaServerClientConnection { response->take_handle().release_value(), response->client_id() };
+    controller->async_set_video_decoder_capabilities(Application::the().video_decoder_capabilities());
+    controller->async_connect_new_client(client, expect_helper_to_reply(*controller));
+    return {};
 }
 
 }

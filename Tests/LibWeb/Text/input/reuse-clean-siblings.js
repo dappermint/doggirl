@@ -43,6 +43,15 @@ const reuseScenarios = [
         () => ($("a").style.height = "60px"),
     ],
     [
+        "a collapsed top margin moves siblings past a float",
+        `<div style="padding-top: 1px"><div style="float: left; width: 40px; height: 31px"></div>
+         <div><div id=a class=b style="margin-top: 16px"></div><div id=b2 style="margin-bottom: 5px"><span id=text>two</span></div>
+         <div id=b3>three</div><div id=b4>four</div></div></div>`,
+        () => ($("a").style.marginTop = "30px"),
+        undefined,
+        () => `text left ${$("text").offsetLeft - stage.offsetLeft}`,
+    ],
+    [
         "a float after the moved boxes",
         `<div id=a class=b></div><div id=b2 class=b></div><div style="float: left; width: 10px; height: 10px"></div><div id=b4>text</div>`,
         () => ($("a").style.height = "20px"),
@@ -66,6 +75,8 @@ const reuseScenarios = [
         "a percentage block inset",
         `<div style="height: 100px"><div id=a class=b></div><div id=r class=b style="position: relative; top: 10%"></div><div id=b3 class=b></div></div>`,
         () => ($("a").style.height = "20px"),
+        undefined,
+        () => `r top ${$("r").getBoundingClientRect().top - stage.getBoundingClientRect().top}`,
     ],
     [
         "an abspos box after the changed box",
@@ -481,10 +492,33 @@ const parallelReuseScenarios = [
         undefined,
         () => `c top ${$("c").offsetTop - stage.offsetTop}`,
     ],
+    [
+        "an empty child and an independent flow between two siblings",
+        `<div id=a class=b></div><div id=first><div>x</div></div><div style="height: 0"><div></div></div><div style="display: flow-root"><div>y</div></div><div id=last><div>z</div></div>`,
+        () => ($("a").style.height = "20px"),
+        undefined,
+        () => `last top ${$("last").offsetTop - stage.offsetTop}`,
+    ],
+    [
+        "a positioned child that adds overflow and has a fixed descendant",
+        `<div id=a class=b></div><div id=row style="position: relative; width: 70px; height: 20px"><div style="position: absolute; top: 50%; left: 80%; width: 30px; height: 40px" id=child><div id=fixed style="position: fixed; top: 3px"></div></div></div><div class=b><div>x</div></div>`,
+        () => ($("a").style.height = "20px"),
+        undefined,
+        () =>
+            `child top ${$("child").getBoundingClientRect().top}, fixed top ${$("fixed").getBoundingClientRect().top}, scroll size ${$("row").scrollWidth}x${$("row").scrollHeight}`,
+    ],
 ];
 
 function $(id) {
     return document.getElementById(id);
+}
+
+function reusedBoxes(mutate) {
+    return layoutWork(mutate)
+        .boxes({ event: "reuse in-flow subtree" })
+        .map(box => box.replace(/^.*#/, "#"))
+        .filter(box => box !== "#out")
+        .join(" ");
 }
 
 function runReuseScenarios(label, scenarios = reuseScenarios) {
@@ -498,12 +532,7 @@ function runReuseScenarios(label, scenarios = reuseScenarios) {
         stage.style.width = "";
         stage.offsetHeight;
         setUp?.();
-        const work = layoutWork(mutate);
-        const reused = work
-            .boxes({ event: "reuse in-flow subtree" })
-            .map(box => box.replace(/^.*#/, "#"))
-            .filter(box => box !== "#out");
-        let line = `${label} ${name}: reused [${reused.join(" ")}]`;
+        let line = `${label} ${name}: reused [${reusedBoxes(mutate)}]`;
         if (describe) line += `, ${describe()}`;
         const result = internals.compareLayoutTreeWithFullRebuild();
         println(`${line}, ${result.matches ? "matches a full rebuild" : "DIFFERS from a full rebuild"}`);
@@ -515,10 +544,18 @@ function runReuseScenarios(label, scenarios = reuseScenarios) {
     if (scenarios !== reuseScenarios) return;
     // Reads after each of several writes, as a script moving rows one by one does.
     stage.innerHTML = `<div id=a class=b></div><div id=b2 class=b></div><div id=b3 class=b></div><div id=b4 class=b></div>`;
-    const tops = [];
     for (let i = 1; i <= 5; ++i) {
-        $(i % 2 ? "a" : "b3").style.height = `${10 + i}px`;
-        tops.push($("b4").offsetTop - stage.offsetTop);
+        const reused = reusedBoxes(() => ($(i % 2 ? "a" : "b3").style.height = `${10 + i}px`));
+        println(`${label} write ${i}: reused [${reused}], b4 top ${$("b4").offsetTop - stage.offsetTop}`);
     }
-    println(`${label} reads after each write: ${tops.join(" ")}`);
+
+    // The line must move around the float even when we reuse the empty sibling and collapse its margins.
+    stage.innerHTML = `<div style="float: left; width: 40px; height: 30px"></div>
+        <div id=a style="height: 10px; margin-bottom: 8px"></div>
+        <div id=empty style="margin: 12px 0 -5px"></div><div id=p><span id=line>text</span></div>`;
+    stage.offsetHeight;
+    for (const height of [25, 10, 23, 22]) {
+        const reused = reusedBoxes(() => ($("a").style.height = `${height}px`));
+        println(`${label} height ${height}: reused [${reused}], line left ${$("line").offsetLeft - stage.offsetLeft}`);
+    }
 }

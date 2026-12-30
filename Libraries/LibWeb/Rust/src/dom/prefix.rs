@@ -27,10 +27,6 @@
 //! | WrappablePrefix | preservation_flags | GC::Cell's embedder flags, which Bindings::GCAllocatedWrappable keeps its wrapper preservation flags in, and DOM::EventTarget whether it is an event target that is no node | wrapper preservation in Rust |
 //! | WrappablePrefix | main_world_wrapper | Bindings::Wrappable::m_main_world_wrapper, a GC::Weak<JS::HostObject> | the GC API crate's weak references |
 //! | ElementPrefix | animations | Animations::Animatable::m_animations, a pointer to the element's animations in Rust | the animations kept in a typed field |
-//! | ElementPrefix | installed_style | DOM::Element::m_installed_style, a CSS::InstalledStyle | the style engine reaching the element's record |
-//! | ElementPrefix | animation_subtree_style_generation | DOM::Element::m_animation_subtree_style_generation, a u64 | the animation bookkeeping in Rust |
-//! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_is_being_activated to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
-//! | ElementPrefix | inline_style | DOM::Element::m_inline_style, a GC::Member<CSS::CSSStyleProperties> | the GC API crate |
 //!
 //! Each level starts after all of the level above it, padding included, which is where #[repr(C)] places a nested
 //! struct's successor, and where every C++ ABI places the members of a derived class. The Itanium ABI could also place
@@ -50,12 +46,15 @@ use libgc_api::Trace;
 use libgc_api::capi::GCHeap;
 use libgc_api::cell::{CELL_KIND_OTHER, CELL_STATE_LIVE};
 use libgc_api::layout::CELL_IDENTITY_HASH_STATE_OFFSET;
+use libgc_api::visitor::EdgeStores;
+use liburl_rust::Url;
 
-use super::attr::AttrCore;
 use super::element_core::ElementCore;
+use super::element_core::ElementRareCore;
 use super::event_target::EventTargetCore;
 use super::event_target::EventTargetDataField;
 use super::event_target::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE;
+use super::event_target::WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED;
 use super::mutation_observers::RareDataField;
 use super::node_class::NodeClassId;
 use super::node_core::CharacterDataCore;
@@ -66,7 +65,6 @@ use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_core::TreeVersions;
 use super::slots::ShadowRootCore;
-use super::strings::OptionalStringField;
 use crate::css::style::pipeline::Record;
 
 /// The prefix `P` of the object whose cell starts at `cell`, read for `'a`.
@@ -91,6 +89,13 @@ pub struct OpaqueCxx<T, const N: usize>(UnsafeCell<MaybeUninit<[T; N]>>);
 unsafe impl<T, const N: usize> Trace for OpaqueCxx<T, N> {
     #[inline(always)]
     fn trace(&self, _: &mut libgc_api::Visitor<'_>) {}
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Three slots can reach cells. The wrapper records its stores in set_main_world_wrapper() and
+        //         set_preservation_flag(), the inline style is a GC::Member, and an element with animations stays
+        //         remembered, see trace_cxx_members() in element_objects.rs.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 impl<T, const N: usize> OpaqueCxx<T, N> {
@@ -163,7 +168,6 @@ pub struct WrappablePrefix {
 
 impl WrappablePrefix {
     pub(super) const CLASS_ID_OFFSET: usize = offset_of!(WrappablePrefix, class_id);
-    pub(super) const FLAGS_OFFSET: usize = offset_of!(WrappablePrefix, preservation_flags);
 
     /// The offset of Bindings::Wrappable::m_main_world_wrapper in a wrappable.
     pub(super) const MAIN_WORLD_WRAPPER_OFFSET: usize = offset_of!(WrappablePrefix, main_world_wrapper);
@@ -211,12 +215,8 @@ impl WrappablePrefix {
     #[inline]
     pub(crate) unsafe fn set_main_world_wrapper(&self, wrapper: Option<NonNull<c_void>>) {
         let weak_impl = match wrapper {
-            // SAFETY: Guaranteed by the caller; marking destruction keeps conditionally-destroyed cells from leaking
-            //         the non-null `WeakImpl` refcount on sweep.
-            Some(wrapper) => unsafe {
-                libgc_api::capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(self).cast());
-                libgc_api::WeakImpl::for_cell(wrapper)
-            },
+            // SAFETY: Guaranteed by the caller.
+            Some(wrapper) => unsafe { libgc_api::WeakImpl::for_cell(wrapper) },
             None => libgc_api::WeakImpl::null(),
         };
         let new_weak_impl = weak_impl.into_raw().as_ptr().expose_provenance() as u64;
@@ -224,6 +224,10 @@ impl WrappablePrefix {
         //         its address, which this hands to a WeakImpl to drop once the member holds the new one.
         unsafe {
             let old_weak_impl = self.main_world_wrapper.read()[0];
+            // NB: A preserved wrapper is an edge of the wrappable, unlike one it only holds weakly.
+            if self.preservation_flags.read()[0] & WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED != 0 {
+                libgc_api::member::remember(self);
+            }
             self.main_world_wrapper.write([new_weak_impl]);
             drop(libgc_api::WeakImpl::from_raw(NonNull::new_unchecked(
                 core::ptr::with_exposed_provenance_mut(old_weak_impl as usize),
@@ -276,6 +280,8 @@ impl WrappablePrefix {
         // SAFETY: Guaranteed by the caller. The embedder flags of a cell are plain bits that only its thread touches.
         unsafe {
             let flags = self.preservation_flags.read()[0];
+            // NB: The wrappable visits its wrapper from now on, which may be younger than it is.
+            libgc_api::member::remember(self);
             self.preservation_flags.write([flags | flag]);
         }
     }
@@ -325,30 +331,11 @@ pub struct CharacterDataPrefix {
     pub(super) core: CharacterDataCore,
 }
 
-/// The start of every DOM::Text node, which keeps the rest of its state in the TextCore of its rare data.
+/// The start of every DOM::Text node, which keeps the rest of its state in its extras, see rare_extras.rs.
+#[derive(Trace)]
 #[repr(C)]
 pub struct TextPrefix {
     pub(super) character_data: CharacterDataPrefix,
-}
-
-// SAFETY: Traces the fields of the prefix, and the TextCore in the node's rare data, which lives as long as the node.
-unsafe impl Trace for TextPrefix {
-    #[inline(always)]
-    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
-        self.character_data.trace(visitor);
-        // SAFETY: The prefix is that of a Text node, whose rare data is a DOM::Text::RareData.
-        if let Some(core) = unsafe { self.character_data.node.rare_data.text_core() } {
-            core.trace(visitor);
-        }
-    }
-}
-
-/// The start of every DOM::Attr node.
-#[derive(Trace)]
-#[repr(C)]
-pub struct AttrPrefix {
-    pub(super) node: NodePrefix,
-    pub(super) core: AttrCore,
 }
 
 /// The start of every DOM::DocumentFragment.
@@ -387,19 +374,6 @@ pub struct ElementPrefix {
     /// Animations::Animatable::m_animations, the element's lists of its animations, or null.
     pub(super) animations: OpaqueCxx<u64, 1>,
     pub(super) core: ElementCore,
-    installed_style: OpaqueCxx<u64, 1>,
-    animation_subtree_style_generation: OpaqueCxx<u64, 1>,
-    style_flags: OpaqueCxx<u8, 2>,
-    /// DOM::Element::m_custom_element_state, a CustomElementState, which Rust writes, see element.rs, and C++ reads.
-    /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
-    pub(super) custom_element_state: Cell<u8>,
-    /// DOM::Element::m_html_element_state, the state of an HTML::HTMLElement that fits in bits, see the
-    /// HTML_ELEMENT_STATE_* masks. Only an HTML element reads or writes it.
-    pub(super) html_element_state: Cell<u8>,
-    inline_style: OpaqueCxx<u32, 1>,
-    /// DOM::Element::m_lang_value, the cached language of the element, which C++ destroys, and only Rust reads and
-    /// writes, see language.rs.
-    lang_value: OpaqueCxx<u64, 1>,
 }
 
 /// The start of every HTML::HTMLElement.
@@ -409,8 +383,8 @@ pub struct HTMLElementPrefix {
     pub(super) element: ElementPrefix,
 }
 
-/// The bits of ElementPrefix::html_element_state, which DOM::Element::HTMLElementState mirrors. The content editable
-/// state is a CONTENT_EDITABLE_STATE_* number in the low bits.
+/// The bits of ElementCore::html_element_state. The content editable state is a CONTENT_EDITABLE_STATE_* number in the
+/// low bits.
 pub const HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK: u8 = 0b11;
 pub const HTML_ELEMENT_STATE_CLICK_IN_PROGRESS: u8 = 1 << 2;
 pub const HTML_ELEMENT_STATE_POPOVER_SHOWING: u8 = 1 << 3;
@@ -467,28 +441,6 @@ impl NodePrefix {
         }
     }
 
-    /// Whether C++ keeps cells in the slots of the node: a preserved wrapper, event target data, or rare data.
-    ///
-    /// # Safety
-    ///
-    /// The prefix must be that of a live node, which C++ does not change during the call.
-    #[inline(always)]
-    pub(super) unsafe fn has_cxx_edges(&self) -> bool {
-        let event_target = &self.event_target;
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !event_target.wrappable.preservation_flags.holds([0])
-                || !event_target.data.is_null()
-                || !self.rare_data.is_null()
-        }
-    }
-
-    /// Whether the node has rare data, which C++ keeps.
-    #[inline(always)]
-    pub(super) fn has_rare_data(&self) -> bool {
-        !self.rare_data.is_null()
-    }
-
     /// Whether a C++ member in the slots of the finalized node holds anything the destructor of DOM::Node has to
     /// release: its event target data or its rare data. The caller releases the weak reference to its wrapper first,
     /// see WrappablePrefix::release_main_world_wrapper().
@@ -509,7 +461,7 @@ impl NodePrefix {
 }
 
 impl ParentNodePrefix {
-    /// The prefix of a new ParentNode that starts with `node`, as the constructor of DOM::ParentNode makes it.
+    /// The prefix of a new ParentNode that starts with `node`.
     #[inline(always)]
     pub(super) fn new(node: NodePrefix) -> Self {
         Self { node }
@@ -517,15 +469,15 @@ impl ParentNodePrefix {
 }
 
 /// The custom element state that C++ gives a new element, CustomElementState::Undefined.
-pub const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
+pub(super) const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
 /// CustomElementState::Failed.
 pub(super) const CUSTOM_ELEMENT_STATE_FAILED: u8 = 1;
 /// CustomElementState::Uncustomized.
-pub const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
+pub(super) const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
 /// CustomElementState::Precustomized.
-pub const CUSTOM_ELEMENT_STATE_PRECUSTOMIZED: u8 = 3;
+pub(super) const CUSTOM_ELEMENT_STATE_PRECUSTOMIZED: u8 = 3;
 /// CustomElementState::Custom.
-pub const CUSTOM_ELEMENT_STATE_CUSTOM: u8 = 4;
+pub(super) const CUSTOM_ELEMENT_STATE_CUSTOM: u8 = 4;
 /// The states of the contenteditable attribute, as HTML::ContentEditableState numbers them.
 pub(crate) const CONTENT_EDITABLE_STATE_TRUE: u8 = 0;
 pub(crate) const CONTENT_EDITABLE_STATE_FALSE: u8 = 1;
@@ -539,18 +491,10 @@ impl ElementPrefix {
     pub(super) fn new(parent_node: ParentNodePrefix, core: ElementCore) -> Self {
         Self {
             parent_node,
-            // NB: Null pointers, an empty CSS::InstalledStyle, generations of 0, clear flags, a null GC::Member and an
-            //     empty Optional, as DOM::Element's default member initializers make them, which
+            // NB: A null pointer, as Animations::Animatable's default member initializer makes it, which
             //     holds_new_slots() checks against an element C++ constructs.
             animations: OpaqueCxx::new([0]),
             core,
-            installed_style: OpaqueCxx::new([0]),
-            animation_subtree_style_generation: OpaqueCxx::new([0]),
-            style_flags: OpaqueCxx::new([0; 2]),
-            custom_element_state: Cell::new(CUSTOM_ELEMENT_STATE_UNDEFINED),
-            html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
-            inline_style: OpaqueCxx::new([0]),
-            lang_value: OpaqueCxx::new([0]),
         }
     }
 
@@ -562,76 +506,29 @@ impl ElementPrefix {
     /// The prefix must be that of an element C++ constructed, which it does not change during the call.
     pub(super) unsafe fn holds_new_slots(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            self.animations.holds([0])
-                && self.installed_style.holds([0])
-                && self.animation_subtree_style_generation.holds([0])
-                && self.style_flags.holds([0; 2])
-                && self.custom_element_state.get() == CUSTOM_ELEMENT_STATE_UNDEFINED
-                && self.html_element_state.get() == HTML_ELEMENT_STATE_OF_NEW_ELEMENT
-                && self.inline_style.holds([0])
-                && self.lang_value.holds([0])
-        }
+        unsafe { self.animations.holds([0]) }
     }
 
-    /// The cached language of the element.
+    /// The state that few elements have, or none where the element has no rare data.
     #[inline(always)]
-    pub(super) fn lang_value(&self) -> &OptionalStringField {
-        // SAFETY: The slot holds an AK::Optional<AK::Utf16String>, whose layout an OptionalStringField has.
-        unsafe { &*core::ptr::from_ref(&self.lang_value).cast::<OptionalStringField>() }
+    pub(super) fn rare_core(&self) -> Option<&ElementRareCore> {
+        // SAFETY: The rare data is that of an element.
+        unsafe { self.parent_node.node.rare_data.element_rare_core() }
     }
 
-    /// The record DOM::Element::m_installed_style, a CSS::InstalledStyle, holds a reference to, or none while it holds
-    /// no style.
+    /// The record of the style the element installed, or none while it holds no style.
     ///
     /// # Safety
     ///
     /// The prefix must be that of a live element C++ constructed, or whose prefix Rust made, on which C++ installs no
     /// style during the borrow.
     pub(super) unsafe fn installed_style(&self) -> Option<&Record> {
-        // SAFETY: Guaranteed by the caller: the member is a pointer to a record the element keeps alive, or null.
-        unsafe {
-            let [record] = self.installed_style.read();
-            core::ptr::with_exposed_provenance::<Record>(record as usize).as_ref()
-        }
-    }
-
-    /// The record DOM::Element::m_installed_style holds, or none while it holds none.
-    ///
-    /// # Safety
-    ///
-    /// The prefix must be that of a live element, whose installed style C++ does not replace meanwhile.
-    #[inline(always)]
-    pub(super) unsafe fn installed_style_ptr(&self) -> *const crate::css::style::pipeline::Record {
         // SAFETY: Guaranteed by the caller.
-        let [record] = unsafe { self.installed_style.read() };
-        core::ptr::with_exposed_provenance(record as usize)
+        unsafe { self.core.installed_style().get() }
     }
 
-    /// Clears DOM::Element::m_installed_style to null, returning nothing (the caller drops any prior Arc reference).
-    ///
-    /// # Safety
-    ///
-    /// The prefix must be that of a live element, and no C++ code holds a reference to the slot.
-    #[inline(always)]
-    pub(super) unsafe fn clear_installed_style(&self) {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { self.installed_style.write([0]) };
-    }
-
-    /// Whether the element has an animations object in its prefix, which C++ keeps.
-    ///
-    /// # Safety
-    ///
-    /// As for has_cxx_edges().
-    #[inline(always)]
-    pub(super) unsafe fn has_animations(&self) -> bool {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { !self.animations.holds([0]) }
-    }
-
-    /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, its rare data,
-    /// its animations or the CSSOM object of its style attribute.
+    /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, its rare data
+    /// or its animations.
     ///
     /// # Safety
     ///
@@ -645,12 +542,12 @@ impl ElementPrefix {
             !event_target.wrappable.preservation_flags.holds([0])
                 || !node.rare_data.is_null()
                 || !self.animations.holds([0])
-                || !self.inline_style.holds([0])
         }
     }
 
     /// Whether the element holds memory outside the heap that only C++ measures, on the main thread: its event target
-    /// data or its rare data. Inline declarations are measured directly by Rust during parallel STW marking.
+    /// data, its rare data, or the declarations of its style attribute, which its data keeps, and whose block only the
+    /// main thread may read.
     ///
     /// # Safety
     ///
@@ -660,13 +557,14 @@ impl ElementPrefix {
         let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
         let has_event_target_data = unsafe { !node.event_target.data.is_null() };
-        has_event_target_data || !node.rare_data.is_null()
+        has_event_target_data || !node.rare_data.is_null() || self.core.data().inline_declarations().is_some()
     }
 
-    /// Whether DOM::Element::finalize() has anything to do for the dead element: its animations to destroy.
-    /// NB: `destroy()` releases any `node_directory_slot` directly in Rust, a preserved wrapper is only visited so it
-    ///     needs no finalize, and a class whose payload overrides finalize() says so with
-    ///     NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE, which the caller tests.
+    /// Whether DOM::Element::finalize() has anything to do for the dead element: a node directory slot to free, or its
+    /// animations to destroy. NB: Those are all it does. DOM::Node::finalize() frees the slot, and the classes it
+    ///     derives from, DOM::EventTarget, Bindings::GCAllocatedWrappable, Bindings::Wrappable and JS::Cell, keep the
+    ///     empty GC::Cell::finalize(). A preserved wrapper is only visited, so it needs no finalize, and a class whose
+    ///     payload overrides finalize() says so with NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE, which the caller tests.
     ///
     /// # Safety
     ///
@@ -674,13 +572,13 @@ impl ElementPrefix {
     #[inline(always)]
     pub(super) unsafe fn needs_cxx_finalize(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
-        unsafe { !self.animations.holds([0]) }
+        self.parent_node.node.node_directory_slot.get() != 0 || unsafe { !self.animations.holds([0]) }
     }
 
     /// Whether a C++ member in the slots of the finalized element holds anything its destructor has to release: its
-    /// event target data, its rare data, its animations, its installed style or its lang value. The caller releases the
-    /// weak reference to its wrapper first, see WrappablePrefix::release_main_world_wrapper(), after which that member
-    /// holds the null impl, whose destructor does nothing.
+    /// event target data, its rare data or its animations. The caller releases the weak reference to its wrapper first,
+    /// see WrappablePrefix::release_main_world_wrapper(), after which that member holds the null impl, whose destructor
+    /// does nothing.
     ///
     /// # Safety
     ///
@@ -688,12 +586,18 @@ impl ElementPrefix {
     #[inline(always)]
     pub(super) unsafe fn needs_cxx_destroy(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            self.parent_node.node.needs_cxx_destroy()
-                || !self.animations.holds([0])
-                || !self.installed_style.holds([0])
-                || !self.lang_value.holds([0])
-        }
+        unsafe { self.parent_node.node.needs_cxx_destroy() || !self.animations.holds([0]) }
+    }
+
+    /// Whether the element has animations, which C++ keeps as DOM::Element::element_animations_if_created().
+    ///
+    /// # Safety
+    ///
+    /// As for has_cxx_edges().
+    #[inline(always)]
+    pub(super) unsafe fn has_animations(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { !self.animations.holds([0]) }
     }
 
     /// Whether the element has rare data, which C++ keeps.
@@ -705,18 +609,6 @@ impl ElementPrefix {
     pub(super) unsafe fn has_rare_data(&self) -> bool {
         !self.parent_node.node.rare_data.is_null()
     }
-
-    /// Whether the element's style attribute has declarations, which its data keeps, or a CSSOM object of them, which
-    /// C++ keeps.
-    ///
-    /// # Safety
-    ///
-    /// As for has_cxx_edges().
-    #[inline(always)]
-    pub(super) unsafe fn has_inline_style(&self) -> bool {
-        // SAFETY: Guaranteed by the caller.
-        self.core.data().inline_declarations().is_some() || unsafe { !self.inline_style.holds([0]) }
-    }
 }
 
 impl HTMLElementPrefix {
@@ -726,31 +618,29 @@ impl HTMLElementPrefix {
         Self { element }
     }
 
-    /// Whether the state of HTML::HTMLElement in the prefix holds what a new element has, see
-    /// ElementPrefix::holds_new_slots().
-    pub(super) fn holds_new_slots(&self) -> bool {
-        self.element.html_element_state.get() == HTML_ELEMENT_STATE_OF_NEW_ELEMENT
-    }
-
     #[inline(always)]
     fn has_state(&self, mask: u8) -> bool {
-        self.element.html_element_state.get() & mask != 0
+        self.element.core.html_element_state() & mask != 0
     }
 
     #[inline(always)]
     fn set_state(&self, mask: u8, value: bool) {
-        let state = self.element.html_element_state.get();
+        let state = self.element.core.html_element_state();
         self.element
-            .html_element_state
-            .set(if value { state | mask } else { state & !mask });
+            .core
+            .set_html_element_state(if value { state | mask } else { state & !mask });
     }
 
-    /// HTML::HTMLElement::content_editable_state(), a CONTENT_EDITABLE_STATE_* number, which C++ writes as the
-    /// contenteditable attribute changes, and Rust reads.
+    /// The state of the contenteditable attribute, a CONTENT_EDITABLE_STATE_* number.
     /// https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
     #[inline(always)]
     pub(crate) fn content_editable_state(&self) -> u8 {
-        self.element.html_element_state.get() & HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK
+        self.element.core.html_element_state() & HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK
+    }
+
+    pub(crate) fn set_content_editable_state(&self, content_editable_state: u8) {
+        let state = self.element.core.html_element_state() & !HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK;
+        self.element.core.set_html_element_state(state | content_editable_state);
     }
 
     /// The click in progress flag, which only Rust reads and writes.
@@ -795,14 +685,14 @@ impl MathMLElementPrefix {
 }
 
 impl DocumentPrefix {
-    /// The prefix of a new document allocated in `heap` that starts with `parent_node`, as the constructor of
-    /// DOM::Document makes it.
+    /// The prefix of a new document with the URL `url` allocated in `heap` that starts with `parent_node`, as the
+    /// constructor of DOM::Document makes it.
     #[inline(always)]
-    pub(super) fn new(parent_node: ParentNodePrefix, heap: *mut GCHeap) -> Self {
+    pub(super) fn new(parent_node: ParentNodePrefix, heap: *mut GCHeap, url: Url) -> Self {
         Self {
             parent_node,
             tree_versions: TreeVersions::new(),
-            core: DocumentCore::new(heap),
+            core: DocumentCore::new(heap, url),
         }
     }
 }
@@ -870,13 +760,6 @@ impl ElementPrefix {
             parent_node,
             animations: OpaqueCxx::zeroed_for_test(),
             core,
-            installed_style: OpaqueCxx::zeroed_for_test(),
-            animation_subtree_style_generation: OpaqueCxx::zeroed_for_test(),
-            style_flags: OpaqueCxx::zeroed_for_test(),
-            custom_element_state: Cell::new(0),
-            html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
-            inline_style: OpaqueCxx::zeroed_for_test(),
-            lang_value: OpaqueCxx::zeroed_for_test(),
         }
     }
 }
@@ -904,15 +787,14 @@ const _: () = assert!(
 const _: () = assert!(size_of::<ParentNodePrefix>() == 96);
 const _: () = assert!(size_of::<CharacterDataPrefix>() == 104 && offset_of!(CharacterDataPrefix, core) == 96);
 const _: () = assert!(size_of::<TextPrefix>() == 104);
-const _: () = assert!(size_of::<AttrPrefix>() == 120 && offset_of!(AttrPrefix, core) == 96);
 const _: () = assert!(
     size_of::<DocumentFragmentPrefix>() == 120
         && offset_of!(DocumentFragmentPrefix, tree_versions) == 96
         && offset_of!(DocumentFragmentPrefix, core) == 112
 );
-const _: () = assert!(size_of::<ShadowRootPrefix>() == 176 && offset_of!(ShadowRootPrefix, core) == 120);
+const _: () = assert!(size_of::<ShadowRootPrefix>() == 216 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 368
+    size_of::<DocumentPrefix>() == 912
         && offset_of!(DocumentPrefix, tree_versions) == 96
         && offset_of!(DocumentPrefix, core) == 112
 );
@@ -920,13 +802,6 @@ const _: () = assert!(
     size_of::<ElementPrefix>() == 184
         && offset_of!(ElementPrefix, animations) == 96
         && offset_of!(ElementPrefix, core) == 104
-        && offset_of!(ElementPrefix, installed_style) == 152
-        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 160
-        && offset_of!(ElementPrefix, style_flags) == 168
-        && offset_of!(ElementPrefix, custom_element_state) == 170
-        && offset_of!(ElementPrefix, html_element_state) == 171
-        && offset_of!(ElementPrefix, inline_style) == 172
-        && offset_of!(ElementPrefix, lang_value) == 176
 );
 const _: () = assert!(size_of::<HTMLElementPrefix>() == 184);
 const _: () = assert!(size_of::<MathMLElementPrefix>() == 184);

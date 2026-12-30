@@ -6,38 +6,33 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
-use libjs_rust::api::{Gc, Trace, Value};
+use libjs_rust::api::{Gc, RecordedCell, Trace, Value};
 use libjs_rust::api::{TypedArrayBase, TypedArrayKind, create_typed_array};
-use libweb_rust::web_audio::control_message::ControlMessage;
-use libweb_rust::web_audio::rendering::audio_data::WaveShaperCurve;
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetWaveShaperParameters};
-use libweb_rust::web_audio::rendering::render_nodes::create_wave_shaper_render_node;
+use libweb_webaudio::control_message::ControlMessage;
+use libweb_webaudio::rendering::audio_data::WaveShaperCurve;
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetWaveShaperParameters};
+use libweb_webaudio::rendering::render_nodes::create_wave_shaper_render_node;
 
 use super::audio_array::{copy_float32_array, float32_array_length, overwrite_float32_array};
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::{Exception, WebIdlResult};
 
-pub(crate) use libweb_rust::web_audio::rendering::node_message::OverSampleType;
+pub(crate) use libweb_webaudio::rendering::node_message::OverSampleType;
 
 // https://webaudio.github.io/web-audio-api/#WaveShaperNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WaveShaperNode {
     node: AudioNode,
 
     // https://webaudio.github.io/web-audio-api/#dom-waveshapernode-curve
-    curve: Cell<StoredValue>,
+    curve: RecordedCell<StoredValue>,
 
     // When this attribute is set, an internal copy of the curve is created by the WaveShaperNode.
     #[gc(untraced)]
@@ -51,29 +46,7 @@ pub(crate) struct WaveShaperNode {
     oversample: Cell<OverSampleType>,
 }
 
-impl Inherits<AudioNode> for WaveShaperNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for WaveShaperNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for WaveShaperNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(WaveShaperNode, AudioNode);
 
 pub(crate) struct WaveShaperOptions {
     pub parent: AudioNodeOptions,
@@ -91,7 +64,7 @@ impl WaveShaperNode {
         // initialize the AudioNode this, with context and options as arguments.
         let node = allocate(cx.vm(), |defer_gc| Self {
             node: AudioNode::new(defer_gc, context, 2),
-            curve: Cell::new(StoredValue::NULL),
+            curve: RecordedCell::new(StoredValue::NULL),
             curve_copy: RefCell::new(None),
             curve_set: Cell::new(false),
             oversample: Cell::new(OverSampleType::None),
@@ -100,15 +73,9 @@ impl WaveShaperNode {
         node.node.event_target().set_owner(node);
 
         // https://webaudio.github.io/web-audio-api/#WaveShaperNode
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
-
         // FIXME: Set tail-time to yes when the oversample attribute is "2x" or "4x".
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
         node.node.queue_render_node_creation(create_wave_shaper_render_node(
             node.node.node_id(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
@@ -145,9 +112,9 @@ impl WaveShaperNode {
     ) -> WebIdlResult<()> {
         // A InvalidStateError MUST be thrown if this attribute is set with a Float32Array that has a length less than 2.
         if new_curve.is_some_and(|curve| float32_array_length(&curve) < 2) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"The curve must have at least two values"),
+                "The curve must have at least two values",
             ));
         }
 
@@ -155,10 +122,7 @@ impl WaveShaperNode {
         // 1. Let new curve be a Float32Array to be assigned to curve or null. .
         // 2. If new curve is not null and [[curve set]] is true, throw an InvalidStateError and abort these steps.
         if new_curve.is_some() && self.curve_set.get() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"The curve has already been set"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The curve has already been set"));
         }
 
         // 3. If new curve is not null, set [[curve set]] to true.

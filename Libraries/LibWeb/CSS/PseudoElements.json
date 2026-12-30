@@ -6,6 +6,9 @@
     "spec": "https://drafts.csswg.org/css-forms-1/#vendor-pseudo-element-compatibility",
     "implementation": "element-reference"
   },
+  "-webkit-file-upload-button": {
+    "alias-for": "file-selector-button"
+  },
   "-webkit-input-placeholder": {
     "alias-for": "placeholder"
   },
@@ -130,7 +133,8 @@
       "#inline-typesetting-properties",
       "#text-decoration-properties",
       "#custom-properties",
-      "ruby-position"
+      "ruby-position",
+      "text-align"
     ],
     "implementation": "element-reference"
   },
@@ -216,7 +220,6 @@
   },
   "view-transition": {
     "spec": "https://drafts.csswg.org/css-view-transitions-1/#selectordef-view-transition",
-    "is-pseudo-root": true,
     "implementation": "synthetic"
   },
   "view-transition-group": {

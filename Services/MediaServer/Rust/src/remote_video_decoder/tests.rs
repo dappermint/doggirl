@@ -14,10 +14,14 @@ use crate::decoders::raw_yuv_video_decoder::tests::{planes_of, planes_of_frame};
 use crate::decoders::raw_yuv_video_decoder::{RawYUVVideoDecoder, VideoFramePool};
 use crate::decoders::registry::tests::lock_installed_decoders_for_test;
 use crate::decoders::registry::{create_video_decoder, install_video_decoders};
+use crate::ipc_types::video_decoder_server::messages::{
+    CreateDecoder, CreateDecoderResponse, SignalEndOfStream, SignalEndOfStreamResponse, SubmitCodedFrameResponse,
+};
 use crate::tests::withholding_video_decoder::{WithheldOutputs, WithholdingVideoDecoder};
 use crate::tests::{HEVC_HDR10_PLUS_IN_SEI_SCENE_PEAKS, ScenePeakChecker, TimeLimit};
 use libcore_rust::anonymous_buffer::SharedMemoryMapping;
 use libcore_rust::test_support::ManuallyPumpedEventLoop;
+use libipc_rust::Reply;
 use libipc_rust::{Arrival, DispatchStatus};
 use libmedia_rust::codec_id::CodecID;
 use libmedia_rust::decoder_capabilities::CodecQuery;
@@ -27,7 +31,6 @@ use libmedia_rust::gfx::Size;
 use libmedia_rust::subsampling::Subsampling;
 use libmedia_rust::video_decoder_registry::{
     CreatedVideoDecoder, VideoDecoderRegistration, VideoDecoderSet, VideoStreamTraits, create_video_decoder_in_set,
-    video_decoder_set_capabilities,
 };
 use libmedia_rust::video_frame::VideoFramePixels;
 use libmedia_rust::video_frame_metadata::VideoFrameMetadata;
@@ -172,7 +175,7 @@ impl VideoDecoder for EchoingVideoDecoder {
             8,
             Subsampling::yuv420(),
             color_metadata,
-            buffer.storage,
+            buffer.into_storage(),
             None,
         ));
         self.frames.pop_front();
@@ -229,8 +232,8 @@ struct Submission {
 }
 
 enum Command {
-    Submission(Submission),
-    EndOfStream { generation: u32 },
+    Submission(Submission, Reply<SubmitCodedFrameResponse>),
+    EndOfStream(Reply<SignalEndOfStreamResponse>),
     Flush { generation: u32 },
     ReplaceRing { ring: AnonymousBuffer },
 }
@@ -261,34 +264,30 @@ struct DecoderSession {
 impl DecoderSession {
     fn create(
         server: &Arc<TestServer>,
-        decoder_id: u64,
-        generation: u32,
-        codec: ParsedCodec,
-        first_hosted_decoder_index: u32,
-        decoder_search: DecoderSearch,
-        codec_initialization_data: Vec<u8>,
+        message: CreateDecoder,
+        reply: Reply<CreateDecoderResponse>,
     ) -> Arc<DecoderSession> {
         let wait_state = Arc::new(WaitState::default());
-        wait_state.mutex.lock().unwrap().newest_requested_generation = generation;
+        wait_state.mutex.lock().unwrap().newest_requested_generation = message.generation;
         let mut session_thread = DecoderSessionThread {
             server: server.clone(),
-            decoder_id,
-            codec,
-            first_hosted_decoder_index,
-            decoder_search,
-            codec_initialization_data,
+            decoder_id: message.decoder_id,
+            codec: message.codec,
             wait_state: wait_state.clone(),
             decoder: None,
             reported_decoder_name: String::new(),
             failure: None,
             any_decode_was_reported_in_progress: false,
-            generation,
+            generation: message.generation,
             output_target: None,
             ring: None,
         };
         let thread = std::thread::Builder::new()
             .name("Video Decoder".to_string())
-            .spawn(move || session_thread.run())
+            .spawn(move || {
+                session_thread.create_decoder(message, reply);
+                session_thread.run();
+            })
             .unwrap();
         Arc::new(DecoderSession {
             wait_state,
@@ -329,9 +328,6 @@ struct DecoderSessionThread {
     server: Arc<TestServer>,
     decoder_id: u64,
     codec: ParsedCodec,
-    first_hosted_decoder_index: u32,
-    decoder_search: DecoderSearch,
-    codec_initialization_data: Vec<u8>,
     wait_state: Arc<WaitState>,
 
     decoder: Option<Box<dyn VideoDecoder>>,
@@ -346,7 +342,6 @@ struct DecoderSessionThread {
 
 impl DecoderSessionThread {
     fn run(&mut self) {
-        self.create_decoder();
         loop {
             let mut command = None;
             let decode_completed;
@@ -368,8 +363,12 @@ impl DecoderSessionThread {
                 self.take_outputs();
             }
             match command {
-                Some(Command::Submission(submission)) => self.decode_submission(&submission),
-                Some(Command::EndOfStream { generation }) => self.drain_to_end_of_stream(generation),
+                Some(Command::Submission(submission, reply)) => {
+                    self.decode_submission(&submission);
+                    self.report_whether_any_decode_is_in_progress();
+                    reply.send(SubmitCodedFrameResponse);
+                }
+                Some(Command::EndOfStream(reply)) => self.drain_to_end_of_stream(reply),
                 Some(Command::Flush { generation }) => self.apply_flush(generation),
                 Some(Command::ReplaceRing { ring }) => self.ring = ring.map_read_only().ok(),
                 None => {}
@@ -379,17 +378,20 @@ impl DecoderSessionThread {
         self.decoder = None;
     }
 
-    fn create_decoder(&mut self) {
+    fn create_decoder(&mut self, message: CreateDecoder, reply: Reply<CreateDecoderResponse>) {
         let decoder = match create_video_decoder_in_set(
             self.server.hosted_decoders,
             &CodecQuery::new(&self.codec),
-            &self.codec_initialization_data,
-            self.first_hosted_decoder_index,
-            self.decoder_search,
+            &message.codec_initialization_data,
+            message.first_hosted_decoder_index,
+            message.decoder_search,
         ) {
             Ok(decoder) => decoder,
             Err(error) => {
-                self.fail(error);
+                self.failure = Some(error.clone());
+                reply.send(CreateDecoderResponse {
+                    result: crate::ipc_types::Media_DecoderCreationResult::Failed(error),
+                });
                 return;
             }
         };
@@ -399,11 +401,12 @@ impl DecoderSessionThread {
         if MISREPORT_THE_NEXT_CREATED_DECODER_INDEX.swap(false, Ordering::SeqCst) {
             index = MAXIMUM_DECODER_COUNT_IN_SET;
         }
-        self.server.post(video_decoder_client::messages::DecoderCreated {
-            decoder_id: self.decoder_id,
-            hosted_decoder_index: index,
-            name: self.reported_decoder_name.as_str().into(),
-            restricts_to_base_layer: false,
+        reply.send(CreateDecoderResponse {
+            result: crate::ipc_types::Media_DecoderCreationResult::Created(crate::ipc_types::Media_HostedDecoderInfo {
+                hosted_decoder_index: index,
+                name: self.reported_decoder_name.as_str().into(),
+                restricts_to_base_layer: false,
+            }),
         });
         let wait_state = self.wait_state.clone();
         decoder.set_storage_freed_callback(Some(Box::new(move || {
@@ -466,13 +469,6 @@ impl DecoderSessionThread {
         });
     }
 
-    fn acknowledge_submission(&mut self) {
-        self.report_whether_any_decode_is_in_progress();
-        self.server.post(video_decoder_client::messages::CodedFrameConsumed {
-            decoder_id: self.decoder_id,
-        });
-    }
-
     fn coded_frame_for_submission(&self, submission: &Submission) -> DecoderErrorOr<CodedFrame> {
         let end = submission.ring_offset.checked_add(submission.size);
         let ring = self
@@ -516,7 +512,6 @@ impl DecoderSessionThread {
 
     fn decode_submission(&mut self, submission: &Submission) {
         if self.failure.is_some() || self.is_superseded_by_flush(submission.generation) {
-            self.acknowledge_submission();
             return;
         }
 
@@ -524,7 +519,6 @@ impl DecoderSessionThread {
             Ok(coded_frame) => coded_frame,
             Err(error) => {
                 self.fail(error);
-                self.acknowledge_submission();
                 return;
             }
         };
@@ -541,11 +535,10 @@ impl DecoderSessionThread {
             self.output_target = submission.output_target;
             self.take_outputs();
         }
-        self.acknowledge_submission();
     }
 
-    fn drain_to_end_of_stream(&mut self, generation: u32) {
-        if self.is_superseded_by_flush(generation) {
+    fn drain_to_end_of_stream(&mut self, reply: Reply<SignalEndOfStreamResponse>) {
+        if self.is_superseded_by_flush(self.generation) {
             return;
         }
         if self.failure.is_none() {
@@ -555,10 +548,7 @@ impl DecoderSessionThread {
                 return;
             }
         }
-        self.server.post(video_decoder_client::messages::DecoderDrained {
-            decoder_id: self.decoder_id,
-            generation: self.generation,
-        });
+        reply.send(SignalEndOfStreamResponse {});
     }
 
     fn apply_flush(&mut self, generation: u32) {
@@ -624,6 +614,24 @@ impl DecoderSessionThread {
     }
 
     fn send_frame(&mut self, frame: Arc<VideoFrame>) {
+        let failures = std::mem::take(&mut *FAILURES_INSTEAD_OF_THE_NEXT_FRAME.lock().unwrap());
+        if !failures.is_empty() {
+            for category in failures {
+                self.server.post(video_decoder_client::messages::DecoderFailed {
+                    decoder_id: self.decoder_id,
+                    generation: self.generation,
+                    error: DecoderError::with_description(category, "A failure sent in place of a frame"),
+                });
+            }
+            return;
+        }
+        if FAIL_INSTEAD_OF_SENDING_THE_NEXT_FRAME_AS_ABORTED.swap(false, Ordering::SeqCst) {
+            self.fail(DecoderError::with_description(
+                DecoderErrorCategory::Aborted,
+                "A failure that only a media stream reports",
+            ));
+            return;
+        }
         let metadata = VideoFrameMetadata::for_frame(&frame);
         let mut pixels = frame.storage().pixels().duplicate().unwrap();
         if SEND_THE_NEXT_FRAME_WITHOUT_ITS_PIXELS.swap(false, Ordering::SeqCst) {
@@ -748,20 +756,11 @@ struct ServerHandler {
 }
 
 impl video_decoder_server::Handler for ServerHandler {
-    fn decoder_capabilities(
+    fn create_decoder(
         &mut self,
-        message: video_decoder_server::messages::DecoderCapabilities,
-    ) -> Result<video_decoder_server::messages::DecoderCapabilitiesResponse, Misbehavior> {
-        SERVER_LOG.lock().unwrap().capabilities_request_count += 1;
-        let mut capabilities = None;
-        if track_type_from_codec_id(message.codec.codec_id()) == TrackType::Video {
-            capabilities =
-                video_decoder_set_capabilities(self.server.hosted_decoders, &CodecQuery::new(&message.codec));
-        }
-        Ok(video_decoder_server::messages::DecoderCapabilitiesResponse { capabilities })
-    }
-
-    fn create_decoder(&mut self, message: video_decoder_server::messages::CreateDecoder) -> Result<(), Misbehavior> {
+        message: CreateDecoder,
+        reply: Reply<CreateDecoderResponse>,
+    ) -> Result<(), Misbehavior> {
         let mut sessions = self.server.sessions.lock().unwrap();
         if sessions.contains_key(&message.decoder_id) {
             return Err(Misbehavior("create_decoder: decoder ID already exists"));
@@ -771,16 +770,9 @@ impl video_decoder_server::Handler for ServerHandler {
             .unwrap()
             .create_requests
             .push((message.first_hosted_decoder_index, message.decoder_search));
-        let session = DecoderSession::create(
-            &self.server,
-            message.decoder_id,
-            message.generation,
-            message.codec,
-            message.first_hosted_decoder_index,
-            message.decoder_search,
-            message.codec_initialization_data,
-        );
-        sessions.insert(message.decoder_id, session);
+        let decoder_id = message.decoder_id;
+        let session = DecoderSession::create(&self.server, message, reply);
+        sessions.insert(decoder_id, session);
         Ok(())
     }
 
@@ -805,12 +797,13 @@ impl video_decoder_server::Handler for ServerHandler {
     fn submit_coded_frame(
         &mut self,
         message: video_decoder_server::messages::SubmitCodedFrame,
+        reply: Reply<SubmitCodedFrameResponse>,
     ) -> Result<(), Misbehavior> {
         let sessions = self.server.sessions.lock().unwrap();
         let Some(session) = sessions.get(&message.decoder_id) else {
             return Ok(());
         };
-        session.enqueue(Command::Submission(Submission {
+        let submission = Submission {
             generation: message.generation,
             ring_offset: message.ring_offset,
             size: message.size,
@@ -822,18 +815,18 @@ impl video_decoder_server::Handler for ServerHandler {
             new_codec_configuration: message.new_codec_configuration,
             intent: message.intent,
             output_target: message.output_target,
-        }));
+        };
+        session.enqueue(Command::Submission(submission, reply));
         Ok(())
     }
 
     fn signal_end_of_stream(
         &mut self,
-        message: video_decoder_server::messages::SignalEndOfStream,
+        message: SignalEndOfStream,
+        reply: Reply<SignalEndOfStreamResponse>,
     ) -> Result<(), Misbehavior> {
         if let Some(session) = self.server.sessions.lock().unwrap().get(&message.decoder_id) {
-            session.enqueue(Command::EndOfStream {
-                generation: message.generation,
-            });
+            session.enqueue(Command::EndOfStream(reply));
         }
         Ok(())
     }
@@ -865,19 +858,19 @@ impl video_decoder_server::Handler for ServerHandler {
 
 #[derive(Default)]
 struct ServerLog {
-    capabilities_request_count: usize,
     create_requests: Vec<(u32, DecoderSearch)>,
     released_frame_ids: Vec<u64>,
 }
 
 static SERVER_LOG: Mutex<ServerLog> = Mutex::new(ServerLog {
-    capabilities_request_count: 0,
     create_requests: Vec::new(),
     released_frame_ids: Vec::new(),
 });
 
 static MISREPORT_THE_NEXT_CREATED_DECODER_INDEX: AtomicBool = AtomicBool::new(false);
 static SEND_THE_NEXT_FRAME_WITHOUT_ITS_PIXELS: AtomicBool = AtomicBool::new(false);
+static FAIL_INSTEAD_OF_SENDING_THE_NEXT_FRAME_AS_ABORTED: AtomicBool = AtomicBool::new(false);
+static FAILURES_INSTEAD_OF_THE_NEXT_FRAME: Mutex<Vec<DecoderErrorCategory>> = Mutex::new(Vec::new());
 
 static SERVER_LAUNCH_COUNT: AtomicU32 = AtomicU32::new(0);
 // The broker refuses to launch a server once this runs out, as the Browser does after losing servers too often.
@@ -1175,6 +1168,10 @@ fn install_transport_requester_on_its_own_thread() {
                         running_server.stall_every_server_after_frames = 0;
                         UNRESPONSIVE_SERVER_REPORT_COUNT.fetch_add(1, Ordering::SeqCst);
                     })),
+                    // The answer comes from the test, which expects this.
+                    Some(Box::new(|callback| {
+                        CAPABILITIES_REQUESTS.lock().unwrap().push_back(callback);
+                    })),
                 );
                 installed_sender.send(()).unwrap();
                 loop {
@@ -1184,6 +1181,14 @@ fn install_transport_requester_on_its_own_thread() {
             .unwrap();
         installed.recv().unwrap();
     });
+}
+
+#[test]
+#[should_panic(expected = "The server broker is set only once")]
+fn the_server_broker_cannot_be_replaced() {
+    let _guard = set_up();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    RemoteVideoDecoder::set_server_broker(event_loop.handle(), None, None, None);
 }
 
 // Whether the broker launches the real server, which the tests of real_server decode through, or the server of this file.
@@ -1217,6 +1222,8 @@ fn set_up() -> MutexGuard<'static, ()> {
     ECHOING_DECODER_IS_HOSTED.store(false, Ordering::SeqCst);
     MISREPORT_THE_NEXT_CREATED_DECODER_INDEX.store(false, Ordering::SeqCst);
     SEND_THE_NEXT_FRAME_WITHOUT_ITS_PIXELS.store(false, Ordering::SeqCst);
+    FAIL_INSTEAD_OF_SENDING_THE_NEXT_FRAME_AS_ABORTED.store(false, Ordering::SeqCst);
+    FAILURES_INSTEAD_OF_THE_NEXT_FRAME.lock().unwrap().clear();
     WithholdingVideoDecoder::set_withheld_outputs_for_new_decoders(None);
     RemoteVideoDecoder::set_time_without_progress_until_server_is_stuck(Duration::from_seconds(10));
     guard
@@ -1879,45 +1886,122 @@ fn requests_for_a_transport_are_answered_by_one_server() {
     assert_eq!(SERVER_LAUNCH_COUNT.load(Ordering::SeqCst) - launches_before, 1);
 }
 
-#[test]
-fn capabilities_are_asked_of_the_server_once_unless_it_could_not_be_reached() {
-    let _guard = set_up();
-    let raw = test_codec();
-    let vp8 = ParsedCodec::new(CodecID::VP8);
-    assert!(RemoteVideoDecoder::capabilities(&ParsedCodec::new(CodecID::Vorbis)).is_none());
+static CAPABILITIES_REQUESTS: Mutex<VecDeque<CapabilitiesCallback>> = Mutex::new(VecDeque::new());
 
-    REMAINING_SERVER_LAUNCHES.store(0, Ordering::SeqCst);
-    close_the_running_server();
-    assert!(RemoteVideoDecoder::capabilities(&raw).is_none());
-    REMAINING_SERVER_LAUNCHES.store(u32::MAX, Ordering::SeqCst);
-
-    // An unanswered query is asked again, which this would otherwise never get past.
+fn wait_for_capabilities_request() -> CapabilitiesCallback {
     let time_limit = TimeLimit::start_with_limit(Duration::from_seconds(5));
-    let mut capabilities = None;
-    while capabilities.is_none() {
+    loop {
+        if let Some(request) = CAPABILITIES_REQUESTS.lock().unwrap().pop_front() {
+            return request;
+        }
         assert!(
             !time_limit.has_passed(),
-            "Timed out waiting for the server's capabilities"
+            "Timed out waiting for a request for the capabilities"
         );
-        capabilities = RemoteVideoDecoder::capabilities(&raw);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(capabilities, RawYUVVideoDecoder::capabilities(&raw));
+}
 
-    let requests_before = SERVER_LOG.lock().unwrap().capabilities_request_count;
-    assert_eq!(RemoteVideoDecoder::capabilities(&raw), capabilities);
-    assert_eq!(SERVER_LOG.lock().unwrap().capabilities_request_count, requests_before);
+fn capabilities_of_raw_decoder() -> Vec<u8> {
+    VideoDecoderCapabilitiesTable::create(RawYUVVideoDecoder::capabilities)
+        .to_bytes()
+        .unwrap()
+}
 
-    // That the server cannot decode a format is an answer as well.
-    assert!(RemoteVideoDecoder::capabilities(&vp8).is_none());
+#[test]
+fn capabilities_are_those_the_browser_last_gave() {
+    let _guard = set_up();
+    let raw = test_codec();
+
+    RemoteVideoDecoder::set_capabilities(Some(&capabilities_of_raw_decoder()));
+    assert!(RemoteVideoDecoder::capabilities(&raw).is_some());
     assert_eq!(
-        SERVER_LOG.lock().unwrap().capabilities_request_count,
-        requests_before + 1
+        RemoteVideoDecoder::capabilities(&raw),
+        RawYUVVideoDecoder::capabilities(&raw)
     );
-    assert!(RemoteVideoDecoder::capabilities(&vp8).is_none());
-    assert_eq!(
-        SERVER_LOG.lock().unwrap().capabilities_request_count,
-        requests_before + 1
-    );
+    assert!(RemoteVideoDecoder::capabilities(&ParsedCodec::new(CodecID::VP8)).is_none());
+
+    let table_of_no_decoders = VideoDecoderCapabilitiesTable::create(|_| None);
+    RemoteVideoDecoder::set_capabilities(Some(&table_of_no_decoders.to_bytes().unwrap()));
+    assert!(RemoteVideoDecoder::capabilities(&raw).is_none());
+    assert!(CAPABILITIES_REQUESTS.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_question_waits_for_capabilities_that_are_not_known() {
+    let _guard = set_up();
+    let raw = test_codec();
+    RemoteVideoDecoder::set_capabilities(None);
+    let expected = RawYUVVideoDecoder::capabilities(&raw);
+    assert!(expected.is_some());
+
+    // An answer that says nothing, or cannot be read, is not remembered, so the next question asks again.
+    for (answer, expected) in [
+        (None, None),
+        (Some(vec![1]), None),
+        (Some(capabilities_of_raw_decoder()), expected),
+    ] {
+        std::thread::scope(|scope| {
+            let question = scope.spawn(|| RemoteVideoDecoder::capabilities(&raw));
+            let request = wait_for_capabilities_request();
+            assert!(!question.is_finished());
+            request(answer);
+            assert_eq!(question.join().unwrap(), expected);
+        });
+    }
+
+    // Nobody is there to ask.
+    std::thread::scope(|scope| {
+        let question = scope.spawn(|| RemoteVideoDecoder::capabilities(&raw));
+        drop(wait_for_capabilities_request());
+        assert_eq!(question.join().unwrap(), None);
+    });
+}
+
+#[test]
+fn a_question_waits_for_its_own_answer() {
+    let _guard = set_up();
+    let raw = test_codec();
+    let table = capabilities_of_raw_decoder();
+    let expected = RawYUVVideoDecoder::capabilities(&raw);
+
+    // Capabilities that are forgotten again, and an update from before the question that says that none are known.
+    let updates_during_the_wait: [&[Option<&[u8]>]; 2] = [&[Some(&table), None], &[None]];
+    for updates in updates_during_the_wait {
+        RemoteVideoDecoder::set_capabilities(None);
+        std::thread::scope(|scope| {
+            let question = scope.spawn(|| RemoteVideoDecoder::capabilities(&raw));
+            let request = wait_for_capabilities_request();
+            for update in updates {
+                RemoteVideoDecoder::set_capabilities(*update);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!question.is_finished());
+            request(Some(table.clone()));
+            assert_eq!(question.join().unwrap(), expected);
+        });
+    }
+}
+
+#[test]
+fn the_event_loop_lets_a_codec_through_while_the_capabilities_are_not_known() {
+    let _guard = set_up();
+    let is_supported_on_the_event_loop = |codec_id: CodecID| {
+        let (sender, answers) = mpsc::channel();
+        let broker = server_broker().unwrap();
+        broker.transport_requester_event_loop.deferred_invoke(move || {
+            let codec = ParsedCodec::new(codec_id);
+            sender.send(RemoteVideoDecoder::capabilities(&codec).is_some()).unwrap();
+        });
+        answers.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+    };
+
+    RemoteVideoDecoder::set_capabilities(None);
+    assert!(is_supported_on_the_event_loop(CodecID::VP8));
+    // The server decodes no audio, which is known without the table.
+    assert!(!is_supported_on_the_event_loop(CodecID::Vorbis));
+    RemoteVideoDecoder::set_capabilities(Some(&capabilities_of_raw_decoder()));
+    assert!(!is_supported_on_the_event_loop(CodecID::VP8));
 }
 
 #[test]
@@ -2007,6 +2091,113 @@ fn a_server_that_sends_a_frame_its_pixels_cannot_hold_is_treated_as_lost() {
 }
 
 #[test]
+fn a_server_that_fails_with_a_media_stream_category_is_treated_as_lost() {
+    let _guard = set_up();
+    let stream = test_stream();
+    let expected = decode_every_frame_locally(&stream[..1]);
+
+    let mut decoder = create_remote_decoder(&stream).decoder;
+    let launches_before = SERVER_LAUNCH_COUNT.load(Ordering::SeqCst);
+    FAIL_INSTEAD_OF_SENDING_THE_NEXT_FRAME_AS_ABORTED.store(true, Ordering::SeqCst);
+    decoder.receive_coded_data(&stream[0], DecodeIntent::Output).unwrap();
+    take_output_until_answered(&mut *decoder, DecoderErrorCategory::NeedsResubmission);
+    decoder.flush();
+
+    let mut next_frame_index = 0;
+    assert_eq!(take_frame(&mut *decoder, &stream, &mut next_frame_index), expected[0]);
+    assert_eq!(SERVER_LAUNCH_COUNT.load(Ordering::SeqCst) - launches_before, 1);
+}
+
+// Takes outputs until the decoder answers with the category or reports the given number of failures, returning the
+// categories of the failures.
+fn take_failures(
+    decoder: &mut dyn VideoDecoder,
+    until: DecoderErrorCategory,
+    failure_count: usize,
+) -> Vec<DecoderErrorCategory> {
+    let time_limit = TimeLimit::start_with_limit(Duration::from_seconds(5));
+    let mut failures = Vec::new();
+    while failures.len() < failure_count {
+        assert!(!time_limit.has_passed(), "Timed out waiting for the decoder's answer");
+        let Err(error) = take_next_output(decoder) else {
+            continue;
+        };
+        if error.category() == until {
+            break;
+        }
+        if error.category() == DecoderErrorCategory::NeedsMoreInput {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        failures.push(error.category());
+    }
+    failures
+}
+
+#[test]
+fn a_server_that_fails_with_a_category_that_is_not_a_failure_is_treated_as_lost() {
+    let _guard = set_up();
+    let stream = test_stream();
+    let expected = decode_every_frame_locally(&stream[..1]);
+
+    for category in [
+        DecoderErrorCategory::NeedsMoreInput,
+        DecoderErrorCategory::TryAgain,
+        DecoderErrorCategory::EndOfStream,
+        DecoderErrorCategory::NeedsResubmission,
+    ] {
+        let mut decoder = create_remote_decoder(&stream).decoder;
+        let launches_before = SERVER_LAUNCH_COUNT.load(Ordering::SeqCst);
+        *FAILURES_INSTEAD_OF_THE_NEXT_FRAME.lock().unwrap() = vec![category];
+        decoder.receive_coded_data(&stream[0], DecodeIntent::Output).unwrap();
+        let failures = take_failures(&mut *decoder, DecoderErrorCategory::NeedsResubmission, 1);
+        assert!(failures.is_empty(), "{category:?}");
+        decoder.flush();
+
+        let mut next_frame_index = 0;
+        assert_eq!(take_frame(&mut *decoder, &stream, &mut next_frame_index), expected[0]);
+        assert_eq!(
+            SERVER_LAUNCH_COUNT.load(Ordering::SeqCst) - launches_before,
+            1,
+            "{category:?}"
+        );
+    }
+}
+
+#[test]
+fn a_server_that_reports_more_failures_than_frames_submitted_is_treated_as_lost() {
+    let _guard = set_up();
+    let stream = test_stream();
+    let expected = decode_every_frame_locally(&stream[..2]);
+
+    // A frame and the session may each fail once.
+    let mut decoder = create_remote_decoder(&stream).decoder;
+    let launches_before = SERVER_LAUNCH_COUNT.load(Ordering::SeqCst);
+    *FAILURES_INSTEAD_OF_THE_NEXT_FRAME.lock().unwrap() = vec![DecoderErrorCategory::Corrupted; 2];
+    decoder.receive_coded_data(&stream[0], DecodeIntent::Output).unwrap();
+    let failures = take_failures(&mut *decoder, DecoderErrorCategory::NeedsResubmission, 2);
+    assert_eq!(failures, [DecoderErrorCategory::Corrupted; 2]);
+    // NB: No frame may be left with the server, which would send the failures below in place of that one.
+    let mut next_frame_index = 1;
+    assert_eq!(
+        take_frame(&mut *decoder, &stream[..2], &mut next_frame_index),
+        expected[1]
+    );
+    assert_eq!(SERVER_LAUNCH_COUNT.load(Ordering::SeqCst), launches_before);
+
+    decoder.flush();
+    *FAILURES_INSTEAD_OF_THE_NEXT_FRAME.lock().unwrap() = vec![DecoderErrorCategory::Corrupted; 3];
+    decoder.receive_coded_data(&stream[0], DecodeIntent::Output).unwrap();
+    let failures = take_failures(&mut *decoder, DecoderErrorCategory::NeedsResubmission, 3);
+    assert!(failures.len() < 3);
+    decoder.flush();
+
+    let mut next_frame_index = 0;
+    assert_eq!(take_frame(&mut *decoder, &stream, &mut next_frame_index), expected[0]);
+    assert_eq!(SERVER_LAUNCH_COUNT.load(Ordering::SeqCst) - launches_before, 1);
+}
+
+#[test]
 fn the_output_target_reaches_the_server_with_the_next_submission() {
     let _guard = set_up();
     let stream = test_stream();
@@ -2080,6 +2271,50 @@ fn a_coded_frame_that_does_not_fit_the_ring_is_submitted_in_a_larger_one() {
             *expected_digest
         );
     }
+}
+
+// A decoder that is replaced on a new server is created with the last configuration that was submitted, so a frame
+// that fails to be submitted leaves that configuration as it was.
+#[test]
+fn a_coded_frame_that_is_not_submitted_does_not_change_the_configuration_for_a_new_server() {
+    let mut decoder = RemoteVideoDecoder::new(
+        test_codec(),
+        b"first".to_vec(),
+        0,
+        DecoderSearch::FromIndexOnward,
+        Arc::new(SharedState::new()),
+    );
+    decoder.bitstream_analysis = Some(VideoBitstreamAnalysis::new(CodecID::RawYUV, &[], false).unwrap());
+    let frame_with_configuration = |data: Box<[u8]>, configuration: &[u8]| {
+        CodedFrame::new(
+            CodecID::RawYUV,
+            Duration::zero(),
+            Duration::zero(),
+            TEST_FRAME_DURATION,
+            FrameFlags::Keyframe,
+            data,
+            Some(configuration.into()),
+        )
+    };
+
+    // The data is never read, so its pages are never touched.
+    let oversized_data = vec![0u8; MAXIMUM_RING_SIZE + 1].into_boxed_slice();
+    let error = decoder
+        .receive_coded_data(
+            &frame_with_configuration(oversized_data, b"second"),
+            DecodeIntent::Output,
+        )
+        .unwrap_err();
+    assert_eq!(error.category(), DecoderErrorCategory::Memory);
+    assert_eq!(decoder.codec_configuration, b"first");
+
+    decoder
+        .receive_coded_data(
+            &frame_with_configuration(Box::new([0u8; 16]), b"third"),
+            DecodeIntent::Output,
+        )
+        .unwrap();
+    assert_eq!(decoder.codec_configuration, b"third");
 }
 
 struct RingWriter {
@@ -2180,6 +2415,15 @@ fn coded_frames_are_written_where_no_frame_in_flight_lies() {
     assert_eq!(writer.submit(3 * MEBIBYTE), 0);
     assert_eq!(writer.decoder.ring_size(), 4 * MINIMUM_RING_SIZE);
     assert_eq!(writer.submit(0), (3 * MEBIBYTE) as u64);
+}
+
+#[test]
+fn a_replaced_ring_grows_no_larger_than_the_maximum() {
+    assert_eq!(size_of_ring_to_replace(0, 0), MINIMUM_RING_SIZE);
+    assert_eq!(size_of_ring_to_replace(MINIMUM_RING_SIZE, 0), 2 * MINIMUM_RING_SIZE);
+    assert_eq!(size_of_ring_to_replace(MAXIMUM_RING_SIZE / 2, 0), MAXIMUM_RING_SIZE);
+    assert_eq!(size_of_ring_to_replace(MAXIMUM_RING_SIZE, 0), MAXIMUM_RING_SIZE);
+    assert_eq!(size_of_ring_to_replace(0, MAXIMUM_RING_SIZE), MAXIMUM_RING_SIZE);
 }
 
 #[test]

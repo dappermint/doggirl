@@ -11,12 +11,14 @@ use core::cell::Cell;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use super::indexed_bindings::IndexedBindings;
+use super::object_memory::ObjectKind;
 use super::state::ContextState;
 use super::web_gl_buffer::WebGLBuffer;
 use super::web_gl_object::WebGLObject;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WebGLTransformFeedback {
     object: WebGLObject,
     /// NB: The indexed TRANSFORM_FEEDBACK_BUFFER bindings are state of the transform feedback object.
@@ -47,13 +49,18 @@ impl Wrappable for WebGLTransformFeedback {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
     }
-}
 
-impl Inherits<WebGLObject> for WebGLTransformFeedback {
-    fn parent(&self) -> &WebGLObject {
-        &self.object
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        // NB: GL refuses to delete an active transform feedback object.
+        if !object.activity.active.get() {
+            object.object.finalize(ObjectKind::TransformFeedback);
+        }
     }
 }
+
+inherits!(WebGLTransformFeedback, WebGLObject, object);
 
 impl WebGLTransformFeedback {
     pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> {

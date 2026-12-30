@@ -12,11 +12,11 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::Trace;
+use libjs_rust::api::{RecordedCell, Trace};
 
 use super::speech_synthesis_voice::SpeechSynthesisVoice;
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 
@@ -27,7 +27,7 @@ pub(crate) struct SpeechSynthesisUtterance {
     text: RefCell<Utf16String>,
     #[gc(untraced)]
     lang: RefCell<Utf16String>,
-    voice: Cell<Option<Ref<SpeechSynthesisVoice>>>,
+    voice: RecordedCell<Option<Ref<SpeechSynthesisVoice>>>,
     volume: Cell<f32>,
     rate: Cell<f32>,
     pitch: Cell<f32>,
@@ -36,12 +36,6 @@ pub(crate) struct SpeechSynthesisUtterance {
 impl Wrappable for SpeechSynthesisUtterance {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for SpeechSynthesisUtterance {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -55,7 +49,7 @@ impl SpeechSynthesisUtterance {
             event_target: CppEventTarget::new(),
             text: RefCell::new(text),
             lang: RefCell::new(Utf16String::default()),
-            voice: Cell::new(None),
+            voice: RecordedCell::new(None),
             volume: Cell::new(1.0),
             rate: Cell::new(1.0),
             pitch: Cell::new(1.0),

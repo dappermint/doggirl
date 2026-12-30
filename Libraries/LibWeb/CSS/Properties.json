@@ -53,6 +53,9 @@
   "-webkit-background-size": {
     "legacy-alias-for": "background-size"
   },
+  "-webkit-border-after": {
+    "legacy-alias-for": "border-block-end"
+  },
   "-webkit-border-after-color": {
     "legacy-alias-for": "border-block-end-color"
   },
@@ -61,6 +64,9 @@
   },
   "-webkit-border-after-width": {
     "legacy-alias-for": "border-block-end-width"
+  },
+  "-webkit-border-before": {
+    "legacy-alias-for": "border-block-start"
   },
   "-webkit-border-before-color": {
     "legacy-alias-for": "border-block-start-color"
@@ -77,6 +83,9 @@
   "-webkit-border-bottom-right-radius": {
     "legacy-alias-for": "border-bottom-right-radius"
   },
+  "-webkit-border-end": {
+    "legacy-alias-for": "border-inline-end"
+  },
   "-webkit-border-end-color": {
     "legacy-alias-for": "border-inline-end-color"
   },
@@ -88,6 +97,9 @@
   },
   "-webkit-border-radius": {
     "legacy-alias-for": "border-radius"
+  },
+  "-webkit-border-start": {
+    "legacy-alias-for": "border-inline-start"
   },
   "-webkit-border-start-color": {
     "legacy-alias-for": "border-inline-start-color"
@@ -169,6 +181,33 @@
   "-webkit-clip-path": {
     "legacy-alias-for": "clip-path"
   },
+  "-webkit-column-count": {
+    "legacy-alias-for": "column-count"
+  },
+  "-webkit-column-gap": {
+    "legacy-alias-for": "column-gap"
+  },
+  "-webkit-column-rule": {
+    "legacy-alias-for": "column-rule"
+  },
+  "-webkit-column-rule-color": {
+    "legacy-alias-for": "column-rule-color"
+  },
+  "-webkit-column-rule-style": {
+    "legacy-alias-for": "column-rule-style"
+  },
+  "-webkit-column-rule-width": {
+    "legacy-alias-for": "column-rule-width"
+  },
+  "-webkit-column-span": {
+    "legacy-alias-for": "column-span"
+  },
+  "-webkit-column-width": {
+    "legacy-alias-for": "column-width"
+  },
+  "-webkit-columns": {
+    "legacy-alias-for": "columns"
+  },
   "-webkit-filter": {
     "legacy-alias-for": "filter"
   },
@@ -206,6 +245,9 @@
     "valid-types": [
       "font-smoothing"
     ]
+  },
+  "-webkit-hyphenate-character": {
+    "legacy-alias-for": "hyphenate-character"
   },
   "-webkit-justify-content": {
     "legacy-alias-for": "justify-content"
@@ -298,6 +340,9 @@
   "-webkit-min-logical-width": {
     "legacy-alias-for": "min-inline-size"
   },
+  "-webkit-opacity": {
+    "legacy-alias-for": "opacity"
+  },
   "-webkit-order": {
     "legacy-alias-for": "order"
   },
@@ -319,13 +364,33 @@
   "-webkit-perspective-origin": {
     "legacy-alias-for": "perspective-origin"
   },
+  "-webkit-shape-image-threshold": {
+    "legacy-alias-for": "shape-image-threshold"
+  },
+  "-webkit-shape-margin": {
+    "legacy-alias-for": "shape-margin"
+  },
+  "-webkit-shape-outside": {
+    "legacy-alias-for": "shape-outside"
+  },
+  "-webkit-text-emphasis": {
+    "legacy-alias-for": "text-emphasis"
+  },
+  "-webkit-text-emphasis-color": {
+    "legacy-alias-for": "text-emphasis-color"
+  },
+  "-webkit-text-emphasis-position": {
+    "legacy-alias-for": "text-emphasis-position"
+  },
+  "-webkit-text-emphasis-style": {
+    "legacy-alias-for": "text-emphasis-style"
+  },
   "-webkit-text-fill-color": {
     "style-group": "InheritedTextValues",
     "affects-layout": false,
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "currentColor",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -358,7 +423,6 @@
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "currentColor",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -560,7 +624,6 @@
     "inherited": false,
     "initial": "auto",
     "multiplicity": "coordinating-list",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "time [0,∞]"
@@ -606,7 +669,7 @@
     "inherited": false,
     "initial": "none",
     "multiplicity": "coordinating-list",
-    "requires-computation": "cascaded-value",
+    "requires-computation": "never",
     "valid-types": [
       "string",
       "custom-ident ![none]"
@@ -718,7 +781,6 @@
     "animation-type": "custom",
     "inherited": false,
     "initial": "none",
-    "needs-layout-node-for-resolved-value": true,
     "__comment": "FIXME: List `filter-value-list` as a valid-type once it's generically supported.",
     "multiplicity": "list",
     "typed-om-multiplicity": "single",
@@ -761,7 +823,7 @@
     "inherited": false,
     "initial": "scroll",
     "multiplicity": "coordinating-list",
-    "requires-computation": "always",
+    "requires-computation": "never",
     "valid-types": [
       "background-attachment"
     ]
@@ -786,7 +848,7 @@
     "initial": "border-box",
     "multiplicity": "coordinating-list",
     "__comment": "FIXME: Support `border-area`",
-    "requires-computation": "always",
+    "requires-computation": "never",
     "valid-types": [
       "background-box"
     ]
@@ -797,7 +859,6 @@
     "animation-type": "by-computed-value",
     "inherited": false,
     "initial": "transparent",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "non-inherited-value",
     "valid-types": [
       "color"
@@ -828,10 +889,11 @@
     "inherited": false,
     "initial": "padding-box",
     "multiplicity": "coordinating-list",
-    "__comment": "FIXME: This shouldn't allow `text`",
-    "requires-computation": "always",
-    "valid-types": [
-      "background-box"
+    "requires-computation": "non-inherited-value",
+    "valid-identifiers": [
+      "border-box",
+      "content-box",
+      "padding-box"
     ]
   },
   "background-position": {
@@ -858,7 +920,7 @@
     "inherited": false,
     "initial": "0%",
     "multiplicity": "coordinating-list",
-    "requires-computation": "always",
+    "requires-computation": "cascaded-value",
     "valid-types": [
       "length [-∞,∞]",
       "percentage [-∞,∞]"
@@ -877,7 +939,7 @@
     "inherited": false,
     "initial": "0%",
     "multiplicity": "coordinating-list",
-    "requires-computation": "always",
+    "requires-computation": "cascaded-value",
     "valid-types": [
       "length [-∞,∞]",
       "percentage [-∞,∞]"
@@ -897,7 +959,7 @@
     "initial": "repeat",
     "multiplicity": "coordinating-list",
     "max-values": 2,
-    "requires-computation": "always",
+    "requires-computation": "never",
     "valid-types": [
       "repetition"
     ],
@@ -914,7 +976,7 @@
     "initial": "auto",
     "multiplicity": "coordinating-list",
     "max-values": 2,
-    "requires-computation": "always",
+    "requires-computation": "cascaded-value",
     "valid-types": [
       "length [0,∞]",
       "percentage [0,∞]"
@@ -978,8 +1040,7 @@
       "mapping": "block-size"
     },
     "initial": "auto",
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "border": {
     "initial": "medium currentcolor none",
@@ -988,8 +1049,7 @@
       "border-style",
       "border-color",
       "border-image"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-block": {
     "initial": "medium currentcolor none",
@@ -997,8 +1057,7 @@
       "border-block-width",
       "border-block-style",
       "border-block-color"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-block-color": {
     "affects-layout": false,
@@ -1018,8 +1077,7 @@
       "border-block-end-width",
       "border-block-end-style",
       "border-block-end-color"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-block-end-color": {
     "logical-alias-for": {
@@ -1040,8 +1098,7 @@
       "group": "border-width",
       "mapping": "block-end"
     },
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "border-block-start": {
     "initial": "medium currentcolor none",
@@ -1049,8 +1106,7 @@
       "border-block-start-width",
       "border-block-start-style",
       "border-block-start-color"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-block-start-color": {
     "logical-alias-for": {
@@ -1071,8 +1127,7 @@
       "group": "border-width",
       "mapping": "block-start"
     },
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "border-block-style": {
     "initial": "none",
@@ -1095,8 +1150,7 @@
     "valid-types": [
       "length [0,∞]",
       "line-width"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-bottom": {
     "initial": "medium currentcolor none",
@@ -1104,8 +1158,7 @@
       "border-bottom-width",
       "border-bottom-style",
       "border-bottom-color"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-bottom-color": {
     "style-group": "BorderValues",
@@ -1113,7 +1166,6 @@
     "animation-type": "by-computed-value",
     "initial": "currentcolor",
     "inherited": false,
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -1176,9 +1228,7 @@
     ],
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true,
-    "needs-layout-node-for-resolved-value": true
+    ]
   },
   "border-collapse": {
     "animation-type": "discrete",
@@ -1268,8 +1318,7 @@
     "valid-types": [
       "number [0,∞]",
       "percentage [0,∞]"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-image-source": {
     "style-group": "BorderValues",
@@ -1301,8 +1350,7 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "border-inline": {
     "initial": "medium currentcolor none",
@@ -1310,8 +1358,7 @@
       "border-inline-width",
       "border-inline-style",
       "border-inline-color"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-inline-color": {
     "affects-layout": false,
@@ -1331,8 +1378,7 @@
       "border-inline-end-width",
       "border-inline-end-style",
       "border-inline-end-color"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "border-inline-end-color": {
     "logical-alias-for": {
@@ -1421,7 +1467,6 @@
     "animation-type": "by-computed-value",
     "initial": "currentcolor",
     "inherited": false,
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -1452,8 +1497,7 @@
     ],
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-node-for-resolved-value": true
+    ]
   },
   "border-radius": {
     "affects-layout": false,
@@ -1484,7 +1528,6 @@
     "animation-type": "by-computed-value",
     "initial": "currentcolor",
     "inherited": false,
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -1515,8 +1558,7 @@
     ],
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-node-for-resolved-value": true
+    ]
   },
   "border-shape": {
     "style-group": "BorderValues",
@@ -1584,7 +1626,6 @@
     "animation-type": "by-computed-value",
     "initial": "currentcolor",
     "inherited": false,
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -1647,8 +1688,7 @@
     ],
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-node-for-resolved-value": true
+    ]
   },
   "border-width": {
     "initial": "medium",
@@ -1684,8 +1724,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "box-decoration-break": {
     "style-group": "MiscLayoutValues",
@@ -1703,7 +1742,6 @@
     "animation-type": "custom",
     "inherited": false,
     "initial": "none",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "multiplicity": "list",
     "valid-identifiers": [
@@ -1765,7 +1803,6 @@
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "auto",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-identifiers": [
       "auto"
@@ -1961,7 +1998,6 @@
     "animation-type": "by-computed-value",
     "inherited": false,
     "initial": "currentColor",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -2508,10 +2544,7 @@
       "length [-∞,∞]",
       "percentage [-∞,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "cy": {
     "style-group": "SVGResetValues",
@@ -2524,10 +2557,7 @@
       "length [-∞,∞]",
       "percentage [-∞,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "d": {
     "style-group": "SVGResetValues",
@@ -2640,7 +2670,6 @@
     "animation-type": "custom",
     "inherited": false,
     "initial": "none",
-    "needs-layout-node-for-resolved-value": true,
     "__comment": "FIXME: List `filter-value-list` as a valid-type once it's generically supported.",
     "multiplicity": "list",
     "typed-om-multiplicity": "single",
@@ -3090,7 +3119,6 @@
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "normal",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "non-inherited-value",
     "valid-types": [
       "percentage [0,∞]",
@@ -3302,8 +3330,7 @@
       "grid-template-areas",
       "grid-template-rows",
       "grid-template-columns"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "grid-template-areas": {
     "style-group": "GridValues",
@@ -3333,8 +3360,7 @@
       "percentage [0,∞]",
       "string"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "grid-template-rows": {
     "style-group": "GridValues",
@@ -3351,8 +3377,7 @@
       "percentage [0,∞]",
       "string"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "height": {
     "style-group": "SizingValues",
@@ -3375,8 +3400,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "hyphenate-character": {
     "__comment": "FIXME: Use this string, not just its auto hyphen, at a hyphenation opportunity.",
@@ -3417,8 +3441,7 @@
       "mapping": "inline-size"
     },
     "initial": "auto",
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "inset": {
     "initial": "auto",
@@ -3436,8 +3459,7 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "inset-block": {
     "initial": "auto",
@@ -3453,24 +3475,21 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "inset-block-end": {
     "logical-alias-for": {
       "group": "inset",
       "mapping": "block-end"
     },
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "inset-block-start": {
     "logical-alias-for": {
       "group": "inset",
       "mapping": "block-start"
     },
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "inset-inline": {
     "initial": "auto",
@@ -3486,24 +3505,21 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "inset-inline-end": {
     "logical-alias-for": {
       "group": "inset",
       "mapping": "inline-end"
     },
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "inset-inline-start": {
     "logical-alias-for": {
       "group": "inset",
       "mapping": "inline-start"
     },
-    "max-values": 1,
-    "needs-layout-for-getcomputedstyle": true
+    "max-values": 1
   },
   "interpolate-size": {
     "style-group": "InheritedUIValues",
@@ -3574,15 +3590,13 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "letter-spacing": {
     "style-group": "InheritedTextValues",
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "normal",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "non-inherited-value",
     "valid-types": [
       "length [-∞,∞]",
@@ -3624,7 +3638,6 @@
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "normal",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "length [0,∞]",
@@ -3634,8 +3647,7 @@
     "valid-identifiers": [
       "normal"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "list-style": {
     "initial": "outside none disc",
@@ -3700,8 +3712,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "margin-block": {
     "initial": "0",
@@ -3717,22 +3728,19 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "margin-block-end": {
     "logical-alias-for": {
       "group": "margin",
       "mapping": "block-end"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "margin-block-start": {
     "logical-alias-for": {
       "group": "margin",
       "mapping": "block-start"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "margin-bottom": {
     "style-group": "SurroundValues",
@@ -3750,8 +3758,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "margin-inline": {
     "initial": "0",
@@ -3767,22 +3774,19 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "margin-inline-end": {
     "logical-alias-for": {
       "group": "margin",
       "mapping": "inline-end"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "margin-inline-start": {
     "logical-alias-for": {
       "group": "margin",
       "mapping": "inline-start"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "margin-left": {
     "style-group": "SurroundValues",
@@ -3800,8 +3804,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "margin-right": {
     "style-group": "SurroundValues",
@@ -3819,8 +3822,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "margin-top": {
     "style-group": "SurroundValues",
@@ -3838,8 +3840,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "marker": {
     "initial": "none",
@@ -3965,8 +3966,7 @@
     "valid-types": [
       "number [0,∞]",
       "percentage [0,∞]"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "mask-border-source": {
     "style-group": "MaskValues",
@@ -4000,8 +4000,7 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "mask-clip": {
     "style-group": "MaskValues",
@@ -4009,7 +4008,7 @@
     "inherited": false,
     "affects-layout": false,
     "multiplicity": "coordinating-list",
-    "requires-computation": "never",
+    "requires-computation": "non-inherited-value",
     "valid-types": [
       "coord-box"
     ],
@@ -4050,6 +4049,7 @@
   },
   "mask-mode": {
     "style-group": "MaskValues",
+    "affects-accumulated-visual-contexts": true,
     "animation-type": "discrete",
     "inherited": false,
     "affects-layout": false,
@@ -4066,7 +4066,7 @@
     "inherited": false,
     "affects-layout": false,
     "multiplicity": "coordinating-list",
-    "requires-computation": "never",
+    "requires-computation": "non-inherited-value",
     "valid-types": [
       "coord-box"
     ],
@@ -4139,7 +4139,6 @@
     "animation-type": "by-computed-value",
     "inherited": true,
     "initial": "0",
-    "needs-layout-node-for-resolved-value": true,
     "__comment": "FIXME: `add(<integer>)` is also valid but we can't represent that here yet.",
     "requires-computation": "cascaded-value",
     "valid-types": [
@@ -4316,7 +4315,6 @@
   },
   "object-fit": {
     "style-group": "MiscLayoutValues",
-    "affects-layout": false,
     "animation-type": "discrete",
     "inherited": false,
     "initial": "fill",
@@ -4480,7 +4478,6 @@
     "inherited": false,
     "__comment": "FIXME: We don't yet support `invert`. Until we do, the spec directs us to use `currentColor` as the default instead, and reject `invert`",
     "initial": "currentColor",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -4745,8 +4742,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "padding-block": {
     "initial": "0",
@@ -4759,22 +4755,19 @@
       "length [0,∞]",
       "percentage [0,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "padding-block-end": {
     "logical-alias-for": {
       "group": "padding",
       "mapping": "block-end"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "padding-block-start": {
     "logical-alias-for": {
       "group": "padding",
       "mapping": "block-start"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "padding-bottom": {
     "style-group": "SurroundValues",
@@ -4789,8 +4782,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "padding-inline": {
     "initial": "0",
@@ -4803,8 +4795,7 @@
       "length [0,∞]",
       "percentage [0,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "needs-layout-for-getcomputedstyle": true
+    "percentages-resolve-to": "length"
   },
   "padding-inline-end": {
     "logical-alias-for": {
@@ -4816,8 +4807,7 @@
     "logical-alias-for": {
       "group": "padding",
       "mapping": "inline-start"
-    },
-    "needs-layout-for-getcomputedstyle": true
+    }
   },
   "padding-left": {
     "style-group": "SurroundValues",
@@ -4832,8 +4822,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "padding-right": {
     "style-group": "SurroundValues",
@@ -4848,8 +4837,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "padding-top": {
     "style-group": "SurroundValues",
@@ -4864,8 +4852,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "page-break-after": {
     "legacy-shorthand": true,
@@ -4923,7 +4910,6 @@
     "affects-layout": false,
     "inherited": false,
     "initial": "50% 50%",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "position"
@@ -5075,10 +5061,7 @@
       "length [0,∞]",
       "percentage [0,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "resize": {
     "affects-hit-testing": true,
@@ -5109,8 +5092,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "rotate": {
     "style-group": "TransformValues",
@@ -5166,7 +5148,6 @@
     "animation-type": "by-computed-value",
     "inherited": false,
     "initial": "currentColor",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -5452,10 +5433,7 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "ry": {
     "style-group": "SVGResetValues",
@@ -5471,10 +5449,7 @@
     "valid-identifiers": [
       "auto"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "scale": {
     "style-group": "TransformValues",
@@ -6050,6 +6025,24 @@
       "text-anchor"
     ]
   },
+  "text-autospace": {
+    "style-group": "InheritedTextValues",
+    "animation-type": "discrete",
+    "inherited": true,
+    "initial": "no-autospace",
+    "__comment": "AD-HOC: The spec's initial value is normal. Other engines ship no-autospace, so that text keeps its spacing unless a page asks for it.",
+    "requires-computation": "never",
+    "valid-identifiers": [
+      "normal",
+      "auto",
+      "no-autospace",
+      "ideograph-alpha",
+      "ideograph-numeric",
+      "punctuation",
+      "insert",
+      "replace"
+    ]
+  },
   "text-box": {
     "initial": "normal",
     "longhands": [
@@ -6078,6 +6071,15 @@
       "text-box-trim"
     ]
   },
+  "text-combine-upright": {
+    "animation-type": "none",
+    "inherited": true,
+    "initial": "none",
+    "requires-computation": "never",
+    "valid-types": [
+      "text-combine-upright"
+    ]
+  },
   "text-decoration": {
     "affects-layout": false,
     "initial": "none",
@@ -6094,7 +6096,6 @@
     "animation-type": "by-computed-value",
     "inherited": false,
     "initial": "currentcolor",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "color"
@@ -6150,8 +6151,26 @@
     ],
     "percentages-resolve-to": "length"
   },
+  "text-emphasis": {
+    "initial": "none",
+    "longhands": [
+      "text-emphasis-style",
+      "text-emphasis-color"
+    ]
+  },
+  "text-emphasis-color": {
+    "style-group": "InheritedTextValues",
+    "affects-layout": false,
+    "animation-type": "by-computed-value",
+    "inherited": true,
+    "initial": "currentcolor",
+    "requires-computation": "cascaded-value",
+    "valid-types": [
+      "color"
+    ]
+  },
   "text-emphasis-position": {
-    "__comment": "FIXME: Use this position when text emphasis rendering is implemented.",
+    "style-group": "InheritedTextValues",
     "animation-type": "discrete",
     "inherited": true,
     "initial": "over right",
@@ -6161,6 +6180,26 @@
       "under",
       "left",
       "right"
+    ]
+  },
+  "text-emphasis-style": {
+    "style-group": "InheritedTextValues",
+    "animation-type": "discrete",
+    "inherited": true,
+    "initial": "none",
+    "requires-computation": "non-inherited-value",
+    "valid-types": [
+      "string"
+    ],
+    "valid-identifiers": [
+      "none",
+      "filled",
+      "open",
+      "dot",
+      "circle",
+      "double-circle",
+      "triangle",
+      "sesame"
     ]
   },
   "text-indent": {
@@ -6202,6 +6241,9 @@
     "requires-computation": "never",
     "valid-types": [
       "text-orientation"
+    ],
+    "valid-identifiers": [
+      "sideways-right>sideways"
     ]
   },
   "text-overflow": {
@@ -6231,7 +6273,6 @@
     "animation-type": "custom",
     "inherited": true,
     "initial": "none",
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-identifiers": [
       "none"
@@ -6327,8 +6368,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "touch-action": {
     "style-group": "MiscInteractionValues",
@@ -6351,7 +6391,6 @@
     "affects-layout": false,
     "affects-scrollable-overflow": true,
     "affects-stacking-context": true,
-    "needs-layout-node-for-resolved-value": true,
     "percentages-resolve-to": "length",
     "requires-computation": "cascaded-value",
     "valid-types": [
@@ -6383,7 +6422,6 @@
     "inherited": false,
     "initial": "50% 50%",
     "max-values": 3,
-    "needs-layout-node-for-resolved-value": true,
     "requires-computation": "cascaded-value",
     "valid-types": [
       "length [-∞,∞]",
@@ -6626,9 +6664,10 @@
     "initial": "none",
     "requires-computation": "never",
     "valid-types": [
-      "custom-ident ![auto,none]"
+      "custom-ident ![auto,match-element,none]"
     ],
     "valid-identifiers": [
+      "match-element",
       "none"
     ]
   },
@@ -6707,8 +6746,7 @@
     "percentages-resolve-to": "length",
     "quirks": [
       "unitless-length"
-    ],
-    "needs-layout-for-getcomputedstyle": true
+    ]
   },
   "will-change": {
     "style-group": "MiscInteractionValues",
@@ -6790,10 +6828,7 @@
       "length [-∞,∞]",
       "percentage [-∞,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "y": {
     "style-group": "SVGResetValues",
@@ -6806,10 +6841,7 @@
       "length [-∞,∞]",
       "percentage [-∞,∞]"
     ],
-    "percentages-resolve-to": "length",
-    "quirks": [
-      "unitless-length"
-    ]
+    "percentages-resolve-to": "length"
   },
   "z-index": {
     "style-group": "BoxValues",

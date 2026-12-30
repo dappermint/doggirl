@@ -31,12 +31,6 @@ static Utf16FlyString const& web_ui_message_event()
     return *event;
 }
 
-ErrorOr<NonnullRefPtr<WebUIConnection>> WebUIConnection::connect(IPC::TransportHandle handle, Web::DOM::Document& document)
-{
-    auto transport = TRY(handle.create_transport());
-    return adopt_ref(*new WebUIConnection(move(transport), document));
-}
-
 WebUIConnection::WebUIConnection(NonnullOwnPtr<IPC::Transport> transport, Web::DOM::Document& document)
     : IPC::ConnectionFromClient<WebUIClientEndpoint, WebUIServerEndpoint>(*this, move(transport), 1)
     , m_document(document)
@@ -44,7 +38,7 @@ WebUIConnection::WebUIConnection(NonnullOwnPtr<IPC::Transport> transport, Web::D
     Web::Internals::install_web_ui(*m_document);
 
     Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, m_document, GC::create_function(GC::Heap::the(), GC::captures(*m_document), [](auto& document) {
-        document.dispatch_event(Web::DOM::Event::create(Web::HTML::relevant_settings_object(document), web_ui_loaded_event()));
+        document.dispatch_event(Web::DOM::Event::create(web_ui_loaded_event()));
     }));
 }
 

@@ -39,6 +39,7 @@ use crate::layout::cell::Gc;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::parser_error::ParserError;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::Throw;
 use crate::runtime::promise::PromiseState;
 use crate::runtime::source_text_module::SourceTextModule;
@@ -565,22 +566,20 @@ fn describe_thrown_value(vm: &Vm, error_value: Value) -> TestError {
     };
     if error_value.is_object() {
         let object = error_value.as_object();
-        let name = object.get_without_side_effects(vm, &vm.names.name);
+        let name = object.get_without_side_effects(vm, &NAMES.name);
         if !name.is_undefined() && !name.is_accessor() {
             error.error_type = value_to_utf8_string_without_side_effects(name);
         } else {
-            let constructor_value = object.get_without_side_effects(vm, &vm.names.constructor);
+            let constructor_value = object.get_without_side_effects(vm, &NAMES.constructor);
             if constructor_value.is_object() {
-                let name = constructor_value
-                    .as_object()
-                    .get_without_side_effects(vm, &vm.names.name);
+                let name = constructor_value.as_object().get_without_side_effects(vm, &NAMES.name);
                 if !name.is_undefined() {
                     error.error_type = value_to_utf8_string_without_side_effects(name);
                 }
             }
         }
 
-        let message = object.get_without_side_effects(vm, &vm.names.message);
+        let message = object.get_without_side_effects(vm, &NAMES.message);
         if !message.is_undefined() && !message.is_accessor() {
             error.details = value_to_utf8_string_without_side_effects(message);
         }
@@ -1146,9 +1145,11 @@ impl TestSource {
             with_strict.extend_from_slice(code_units);
             with_strict
         });
+        let text = String::from_utf8_lossy(contents);
         Self {
-            text: String::from_utf8_lossy(contents).into_owned(),
-            is_valid_utf8: core::str::from_utf8(contents).is_ok(),
+            // Conversion borrows valid UTF-8 and allocates only when replacing errors.
+            is_valid_utf8: matches!(text, std::borrow::Cow::Borrowed(_)),
+            text: text.into_owned(),
             code_units,
             code_units_with_strict,
         }

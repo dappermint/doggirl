@@ -621,10 +621,12 @@ fn lower_blocks(
     }
     super::optimize::propagate_single_assignment_copies(&mut body);
     super::optimize::eliminate_duplicate_nonzero_assertions(&mut body);
+    super::optimize::assert_nonnull_before_decompression(&mut body);
     super::optimize::fuse_scaled_addresses(&mut body);
     super::optimize::select_copy_add_immediates(&mut body);
     super::optimize::fuse_indexed_offset_stores(&mut body);
     super::optimize::fuse_adjacent_sequence_stores(&mut body);
+    super::optimize::fuse_adjacent_zero_stores(&mut body);
     super::optimize::select_zero_moves(&mut body);
     super::optimize::fuse_or32_sign_branches(&mut body);
     Ok(body)
@@ -2379,6 +2381,12 @@ fn lower_instruction(
                 } => [destination.clone(), bit.clone()];
             );
         }
+        Operation::Intrinsic(Intrinsic::LowLevel(LowLevelOperation::AndCageOffsetMask)) => {
+            let [destination] = require_results(&results, "and_cage_offset_mask")?;
+            let [source] = require_inputs(&inputs, "and_cage_offset_mask")?;
+            emit!(output; MachineOperation::Move(IntegerWidth::U64) => [destination.clone(), source.clone()];);
+            emit!(output; MachineOperation::AndCageOffsetMask => [destination.clone()];);
+        }
         Operation::Intrinsic(Intrinsic::LowLevel(LowLevelOperation::Negate)) => {
             let [destination] = require_results(&results, "neg")?;
             let [source] = require_inputs(&inputs, "neg")?;
@@ -3557,6 +3565,7 @@ fn low_level_machine_operation(operation: LowLevelOperation) -> MachineOperation
         LowLevelOperation::Move => MachineOperation::Move(IntegerWidth::U64),
         LowLevelOperation::LoadEffectiveAddress => MachineOperation::LoadEffectiveAddress,
         LowLevelOperation::LoadVm => MachineOperation::LoadVm,
+        LowLevelOperation::AndCageOffsetMask => MachineOperation::AndCageOffsetMask,
         LowLevelOperation::Increment32Memory => MachineOperation::Increment32Memory,
         LowLevelOperation::Or8Memory => MachineOperation::MemoryUpdate {
             operation: BinaryOperation::Or,

@@ -7,20 +7,18 @@
 //! %Temporal.ZonedDateTime%.
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::abstract_operations::get_available_named_time_zone_identifier;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -31,42 +29,14 @@ use crate::runtime::temporal::zoned_date_time::{create_temporal_zoned_date_time,
 use crate::utf16::Utf16View;
 
 // 6.1 The Temporal.ZonedDateTime Constructor, https://tc39.es/proposal-temporal/#sec-temporal-zoneddatetime-constructor
-#[repr(C)]
-#[derive(Trace)]
-pub struct ZonedDateTimeConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ZonedDateTimeConstructor,
-    initialize: ZonedDateTimeConstructor::initialize,
-    call: ZonedDateTimeConstructor::call,
-    construct: ZonedDateTimeConstructor::construct
-);
+define_constructor!(ZonedDateTimeConstructor, ZonedDateTime, requires_new: "Temporal.ZonedDateTime");
 
 impl ZonedDateTimeConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ZonedDateTimeConstructor> {
-        realm.create_object(vm, |_| ZonedDateTimeConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.ZonedDateTime.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 6.2.1 Temporal.ZonedDateTime.prototype, https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().temporal_zoned_date_time_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().temporal_zoned_date_time_prototype(vm));
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name: &PropertyKey, function, length| {
@@ -75,26 +45,14 @@ impl ZonedDateTimeConstructor {
         define_native_function(&names.from, raw_native!(ZonedDateTimeConstructor::from), 1);
         define_native_function(&names.compare, raw_native!(ZonedDateTimeConstructor::compare), 2);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 6.1.1 Temporal.ZonedDateTime ( epochNanoseconds, timeZone [ , calendar ] ), https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Temporal.ZonedDateTime"],
-        )
+        object.define_function_length(vm, 2);
     }
 
     // 6.1.1 Temporal.ZonedDateTime ( epochNanoseconds, timeZone [ , calendar ] ), https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let epoch_nanoseconds_value = vm.argument(0);
         let time_zone_value = vm.argument(1);
         let mut calendar_value = vm.argument(2);
@@ -147,7 +105,7 @@ impl ZonedDateTimeConstructor {
 
         // 8. If calendar is undefined, set calendar to "iso8601".
         if calendar_value.is_undefined() {
-            calendar_value = Value::from_string(PrimitiveString::create_from_utf8(vm, "iso8601"));
+            calendar_value = Value::from_utf8(vm, "iso8601");
         }
 
         // 9. If calendar is not a String, throw a TypeError exception.

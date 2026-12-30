@@ -128,11 +128,11 @@ fn record_display_list_impl<O: Observer>(
         ink_bounds_audit: super::ink_bounds::InkBoundsAudit::new(),
         source_recording,
         run_draws_vector_image_placeholders: false,
-        run_image_draws: Vec::new(),
         live_producer: false,
         producer_reads_window_focus: std::cell::Cell::new(false),
         producer_reads_accumulated_scale: std::cell::Cell::new(false),
         line_root_positions: None,
+        cells_by_column: Default::default(),
         blocking_wheel_event_region_count: 0,
         records_per_box_wheel_hit_test_targets: frame_inputs.records_per_box_wheel_hit_test_targets(),
         observer: O::default(),
@@ -151,10 +151,9 @@ fn record_display_list_impl<O: Observer>(
     let prologue = recorder.take_run_chunk();
     let prologue_id = prologue.as_ref().map(|chunk| chunk.recorded().id);
     let has_inspector_overlays = inputs.inspector_highlight.is_some()
-        || inputs.grid_overlays.is_some()
+        || !inputs.grid_overlays.is_empty()
         || !inputs.flex_overlays.is_empty()
-        || inputs.caret_debug_rect.is_some()
-        || inputs.drag_image.is_some();
+        || inputs.caret_debug_rect.is_some();
     let find_in_page_current_match_bounces =
         inputs.dims_page_for_find_in_page && inputs.find_in_page_current_match_scale != 1.0;
     let root_scope = PaintScope::stacking_context(viewport);
@@ -264,8 +263,6 @@ fn record_display_list_impl<O: Observer>(
         accumulated_scales,
         capture_log: recorder.observer.finish(),
         vector_image_ids_by_request: Vec::new(),
-        // The publication gathers these from the chunks, which include those reused from the recording before.
-        image_draw_scales: Arc::default(),
         resources: Default::default(),
         display_list_id: 0,
         surface_clear_color: None,
@@ -472,7 +469,7 @@ fn require_same_recording(assembled: &RecordingOutput, from_scratch: &RecordingO
             .collect()
     };
     assert!(
-        chunk_ends(assembled_list) == chunk_ends(scratch_list),
+        chunk_ends(&assembled_list) == chunk_ends(&scratch_list),
         "A recording cut its tape into other chunks than recording from scratch does"
     );
     for (chunk, bytes, runs) in chunks_of(
@@ -511,14 +508,20 @@ impl<O: Observer> PaintRecorder<'_, O> {
 
         // For elements with SVG filters, emit a transparent FillRect to trigger filter application.
         // This ensures content-generating filters (feFlood, feImage) work even with empty source.
-        if let Some(svg_filter_bounds) = self.source.committed_side_data(svg_box).svg_filter_bounds {
+        if let Some(svg_filter_bounds) = self
+            .source
+            .committed_side_data(svg_box)
+            .svg_filter_bounds
+            .as_deref()
+            .copied()
+        {
             let device_rect = self
                 .converter
                 .enclosing_device_rect(crate::css::css_pixels::CssPixelRect::from(svg_filter_bounds));
             self.recorder.fill_rect_transparent(device_rect);
         }
 
-        if self.declare_mask_contents(svg_box, MaskLayerSet::SvgOnly) {
+        if !self.has_stacking_context(svg_box) && self.declare_mask_contents(svg_box, MaskLayerSet::SvgOnly) {
             return;
         }
         self.trace_paint(Operation::Producer(svg_box, ProducerKind::DrawForeground), |this| {

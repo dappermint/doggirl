@@ -16,6 +16,7 @@
 #include <QColor>
 #include <QCoreApplication>
 #include <QCursor>
+#include <QDialog>
 #include <QDrag>
 #include <QEnterEvent>
 #include <QGuiApplication>
@@ -339,9 +340,8 @@ static void handle_quick_look_in_qt_views()
 
 static bool background_windows_ignore_pointer()
 {
-    if (!Application::has_settings())
-        return WebView::config_variable_definition(WebView::ConfigVariableID::IgnorePointerInBackgroundWindows).default_value.as_bool();
-    return Application::settings().config_variable_as_bool(WebView::ConfigVariableID::IgnorePointerInBackgroundWindows);
+    // NB: This is on by default.
+    return !Application::has_settings() || Application::settings().config_variable_as_bool(WebView::ConfigVariableID::IgnorePointerInBackgroundWindows);
 }
 
 static QWidget* native_widget_at(NSWindow* window, NSPoint location_in_window)
@@ -930,6 +930,27 @@ void disable_appkit_window_animations(QWidget& widget)
     view.window.animationBehavior = NSWindowAnimationBehaviorNone;
 }
 
+void open_appkit_sheet_without_background(QDialog& dialog)
+{
+    // AppKit puts a visual effect view behind the content of a sheet, even if the window is borderless and clear. It is
+    // there by the time this notification is sent, which is before the sheet animates in. Opening the dialog returns
+    // only after that animation, so hiding the view then would let it show for a moment.
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillBeginSheetNotification
+                                                                  object:nil
+                                                                   queue:nil
+                                                              usingBlock:^(NSNotification*) {
+                                                                  auto* window = appkit_window_for(dialog);
+                                                                  if (!window.isSheet)
+                                                                      return;
+                                                                  for (NSView* view in window.contentView.superview.subviews) {
+                                                                      if ([view isKindOfClass:NSVisualEffectView.class])
+                                                                          view.hidden = YES;
+                                                                  }
+                                                              }];
+    ScopeGuard remove_observer = [&] { [NSNotificationCenter.defaultCenter removeObserver:observer]; };
+    dialog.open();
+}
+
 // Qt shows a cursor that a widget sets right away only in the key window. A popup never becomes the key window, so the
 // pointing hand over its links would only show once the pointer leaves the popup and comes back.
 void show_appkit_link_cursor(bool is_over_link)
@@ -1024,6 +1045,27 @@ bool start_appkit_window_drag(QWidget& widget)
 
     [window performWindowDragWithEvent:event];
     return true;
+}
+
+void raise_window_after_fullscreen_exit(QWidget& window, QWidget& window_leaving_fullscreen)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return;
+    auto* leaving_window = appkit_window_for(window_leaving_fullscreen);
+    if (!leaving_window)
+        return;
+
+    QPointer raised_window = &window;
+    __block id observer = nil;
+    observer = [[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidExitFullScreenNotification
+                                                                object:leaving_window
+                                                                 queue:nil
+                                                            usingBlock:^(NSNotification*) {
+                                                                [NSNotificationCenter.defaultCenter removeObserver:observer];
+                                                                [observer autorelease];
+                                                                if (raised_window && raised_window->isActiveWindow())
+                                                                    raised_window->raise();
+                                                            }] retain];
 }
 
 Qt::DropAction execute_appkit_tab_drag(QWidget& widget, QDrag& drag)

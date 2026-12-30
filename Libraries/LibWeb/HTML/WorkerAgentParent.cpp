@@ -8,8 +8,6 @@
 #include <AK/Diagnostics.h>
 #include <AK/HashMap.h>
 #include <LibGC/Heap.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/Document.h>
@@ -24,7 +22,6 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/Worker.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
@@ -99,12 +96,7 @@ void WorkerAgentParent::start()
     //        so let's do it here for now.
     m_outside_port->enable();
 
-    auto serialized_outside_settings = m_outside_settings->serialize();
-
-    // 8. Let callerIsSecureContext be true if outside settings is a secure context; otherwise, false.
-    // 9. Let outsideStorageKey be the result of running obtain a storage key for non-storage purposes
-    //    given outsideSettings.
-    // NB: The browser process obtains outsideStorageKey from outsideSettings, as it holds that environment too.
+    // NB: The browser process runs steps 8 and 9 on its record of outsideSettings.
     WorkerAgentStartRequest request {
         .url = m_url,
         .agent_type = m_agent_type,
@@ -113,8 +105,7 @@ void WorkerAgentParent::start()
         .name = m_worker_options.name.to_utf8(),
         .extended_lifetime = m_extended_lifetime,
         .outside_port = move(data_holder),
-        .outside_settings = serialized_outside_settings,
-        .caller_is_secure_context = is_secure_context(*m_outside_settings),
+        .outside_settings = m_outside_settings->settings_for_the_hub(),
         .owner_token = m_owner_token,
     };
 
@@ -223,13 +214,9 @@ void WorkerAgentParent::dispatch_error_event()
 {
     // See: https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model, onComplete handler for fetching script.
     // 1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
-    auto outside_settings = GC::Ref { *m_outside_settings };
-    auto event_target = GC::Ref { *m_worker_event_target };
-    queue_global_task(Task::Source::DOMManipulation, *outside_settings,
-        GC::create_function(GC::Heap::the(), GC::captures(event_target, outside_settings), [](auto& event_target, auto& outside_settings) {
-            event_target->dispatch_event(DOM::Event::create(
-                EventNames::error,
-                HighResolutionTime::current_high_resolution_time(*outside_settings)));
+    queue_global_task(Task::Source::DOMManipulation, *m_outside_settings,
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *m_worker_event_target }), [](auto& event_target) {
+            event_target->dispatch_event(DOM::Event::create(EventNames::error));
         }));
 }
 

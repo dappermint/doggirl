@@ -16,11 +16,12 @@ use super::child_list::ChildPosition;
 use super::content_items::{ContentCounters, ContentPlan, PendingContent, PendingKind, QuoteStep, RetainedQuotes};
 use super::counter_walk::{CounterFrame, CounterPlan, CounterWalk, PlacedOwner, ResolvedCounters};
 use super::{
-    OneByOneRowSource, PlanNode, PlanTree, RowCommittedOneByOne, box_fact, box_facts_of_display, box_facts_of_style,
+    OneByOneRowSource, PlanNode, PlanTree, PlannedBox, RowCommittedOneByOne, box_fact, box_facts_of_display,
+    box_facts_of_style,
 };
-use crate::css::style::RetainedState;
 use crate::css::style::bridge::{ElementBoxKind, element_adjustment_fact, element_construction_fact};
 use crate::css::style::tree::StyleNodeID;
+use crate::css::style::{LayoutPseudoElements, RetainedState};
 use crate::layout::ComputedValuesView;
 use crate::layout::FfiDisplay;
 use crate::layout::commit::{FfiCommitMessage, FfiCommitMessageKind};
@@ -28,8 +29,8 @@ use crate::layout::counters::CounterOwner;
 use crate::layout::layout_node_arena::LayoutNodeArena;
 use crate::layout::math_formatting_context::MathLayoutKind;
 use crate::layout::node_data::{
-    GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER, NodeFlag, NodeKind,
-    pseudo_kind_of,
+    GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, GENERATED_FOR_FIRST_LETTER,
+    GENERATED_FOR_MARKER, NodeFlag, NodeKind, pseudo_kind_of,
 };
 use crate::layout::node_facts;
 use crate::layout::parallel_layout::run_tree_build_jobs;
@@ -57,6 +58,8 @@ pub(crate) enum StaleSubtreeScope {
 /// What the walk after the commit does, in tree order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlanEvent {
+    /// The plan resolved counters for a display: contents element that can change them.
+    CounterWithoutBox,
     /// Resolve the counters of an element of the top layer or of SVG resource content, which the walk plans away from
     /// its place in tree order (see `counter_walk.rs`), now that its box, if it has one, is in the tree, and whether its
     /// style may change a counter.
@@ -310,12 +313,8 @@ impl SubtreePlan {
 
     /// Replays what the walk found out about counters, once its jobs ran, see [`CounterPlan::replay`].
     fn replay_counters(&mut self) {
-        let job_plans: Vec<Option<&CounterPlan>> = self
-            .jobs
-            .iter()
-            .map(|job| job.plan.as_ref().map(|plan| &plan.counters))
-            .collect();
-        self.counters.replay(&job_plans);
+        self.counters
+            .replay(|job| self.jobs[job].plan.as_ref().map(|plan| &plan.counters));
     }
 
     /// Spells every text of the generated content of the plan and of its jobs that waits for the quote depth or counter
@@ -640,57 +639,14 @@ impl SubtreePlan {
     }
 }
 
-/// Fetches what the walk reads of the elements of a child list some children ahead of planning them, a stage of
-/// [`crate::css::style::LayoutInputsPrefetch`] at a time, each closer to the child the walk plans than the one it reads.
-/// OPTIMIZATION: The walk reads each element through a chain of loads that miss the cache where the style pass left
-///               the element's style long ago; asking for the loads of the children ahead overlaps their misses.
-struct ChildReadAhead {
-    /// The child each stage fetches next, the stages in the order of [`Self::STAGES`].
-    cursors: [Option<StyleNodeID>; 3],
-}
-
-impl ChildReadAhead {
-    const STAGES: [(crate::css::style::LayoutInputsPrefetch, usize); 3] = [
-        (crate::css::style::LayoutInputsPrefetch::Rows, 8),
-        (crate::css::style::LayoutInputsPrefetch::Record, 4),
-        (crate::css::style::LayoutInputsPrefetch::Groups, 2),
-    ];
-
-    fn new(engine: &RetainedState, first_child: Option<StyleNodeID>) -> Self {
-        let mut read_ahead = Self {
-            cursors: [first_child; 3],
-        };
-        for (stage, &(kind, distance)) in Self::STAGES.iter().enumerate() {
-            for _ in 0..distance {
-                read_ahead.fetch(engine, stage, kind);
-            }
-        }
-        read_ahead
-    }
-
-    /// Fetches the stages of the children one child further ahead.
-    fn advance(&mut self, engine: &RetainedState) {
-        for (stage, &(kind, _)) in Self::STAGES.iter().enumerate() {
-            self.fetch(engine, stage, kind);
-        }
-    }
-
-    fn fetch(&mut self, engine: &RetainedState, stage: usize, kind: crate::css::style::LayoutInputsPrefetch) {
-        let Some(child) = self.cursors[stage] else {
-            return;
-        };
-        engine.prefetch_element_layout_inputs(child, kind);
-        self.cursors[stage] = engine.next_sibling_in_dom_order(child);
-    }
-}
-
 /// What planning the descendants of an element's box reads of the element, besides its box.
 #[derive(Clone, Copy)]
 struct DescendantFacts {
+    /// See `bridge::element_adjustment_fact`.
+    type_facts: u32,
     /// See `bridge::element_construction_fact`.
     construction_facts: u32,
-    content_visibility: u8,
-    publishes_no_pseudo_element_records: bool,
+    pseudos: LayoutPseudoElements,
     may_change_counters: bool,
     /// See [`crate::painting::style_queries::has_style_containment`].
     has_style_containment: bool,
@@ -905,6 +861,7 @@ enum PrecedingBox {
 }
 
 pub(crate) struct Planner<'a> {
+    summaries: StyleSummaries,
     engine: &'a RetainedState,
     arena: &'a LayoutNodeArena,
     shared: &'a JobShared<'a>,
@@ -1001,7 +958,7 @@ fn child_list_child_may_change_counters(engine: &RetainedState, arena: &LayoutNo
     {
         return false;
     }
-    let prepared = prepare_element(engine, arena, child, false, false);
+    let prepared = prepare_element(engine, arena, child, false, false, None);
     let has = |fact: u32| prepared.type_facts & fact != 0;
     // NB: See plan_element(): a top layer member is skipped at its place, and an SVG element outside an `<svg>` gets no
     //     box.
@@ -1053,6 +1010,7 @@ impl<'a> Planner<'a> {
             arena,
             shared,
             tree: PlanTree::new(shared.claims.clone()),
+            summaries: StyleSummaries::default(),
             events: Vec::new(),
             stale_subtrees: Vec::new(),
             answered_marks: Vec::new(),
@@ -1214,11 +1172,10 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Whether the commit gives the row of `node`, just placed, what the lists do not one by one for its place in the
+    /// Whether the commit gives the `planned` row, just placed, what the lists do not one by one for its place in the
     /// tree: it is derived as the commit attaches it, or attached to the root of the build, which notes what it changes
     /// for the boxes above.
-    fn placed_row_is_committed_one_by_one(&self, node: NodeSlotId) -> bool {
-        let planned = self.tree.node(node);
+    fn placed_row_is_committed_one_by_one(&self, planned: PlannedBox<'_>) -> bool {
         let parent = planned.parent();
         // NB: The parent of a row placed in a child list planned again may be an anonymous box the list had before.
         planned.has_fact(box_fact::DERIVED_ON_COMMIT) || parent == self.shared.root_row || self.in_unit_list
@@ -1226,7 +1183,14 @@ impl<'a> Planner<'a> {
 
     /// Lists what the commit does for `node`, the principal box of `element` the walk just placed, with `record`, whose
     /// facts are `style_facts`: see [`CommitLists`].
-    fn list_element_row(&mut self, node: NodeSlotId, element: StyleNodeID, record: u64, style_facts: u32) {
+    fn list_element_row(
+        &mut self,
+        node: NodeSlotId,
+        element: StyleNodeID,
+        record: u64,
+        style_facts: u32,
+        construction_facts: u32,
+    ) {
         use crate::layout::layout_node_arena::{
             OwedImageResources, planned_element_row_notes_its_style, planned_style_may_have_facts,
         };
@@ -1237,18 +1201,28 @@ impl<'a> Planner<'a> {
             self.answered_marks.push(element);
         }
         let stamped_by_builder = facts & box_fact::STAMPED_BY_BUILDER != 0;
-        self.owed_images.push((
-            slot,
-            OwedImageResources::StyleResources {
-                owns_content_replacement_image: stamped_by_builder
-                    && facts & box_fact::OWNS_CONTENT_REPLACEMENT_IMAGE != 0,
-            },
-        ));
-        let mut one_by_one = self.placed_row_is_committed_one_by_one(node)
-            || stamped_by_builder
-            || facts & box_fact::HOLDS_HIGHLIGHT_STYLE != 0
-            // NB: An element whose box is built again loses the pseudo-element boxes it held.
-            || self.arena.has_bound_pseudo_element_rows(element);
+        // A row stamped with the element's own style starts with no images
+        // to clear. Only ask the host to visit it if it has images to load
+        // or takes paint facts from its element. An img may have a map even
+        // when it gets an ordinary box for its alt text. Leave viewport
+        // propagation and boxes stamped by the builder to the finished build.
+        if stamped_by_builder
+            || construction_facts
+                & (element_construction_fact::IS_HTML_IMAGE_ELEMENT
+                    | element_construction_fact::IS_DOCUMENT_ELEMENT
+                    | element_construction_fact::IS_BODY)
+                != 0
+            || node_facts::kind_takes_paint_facts_from_element(planned.kind())
+            || self.engine.style_record_holds_image_values(record)
+        {
+            self.owed_images.push((
+                slot,
+                OwedImageResources::StyleResources {
+                    owns_content_replacement_image: stamped_by_builder
+                        && facts & box_fact::OWNS_CONTENT_REPLACEMENT_IMAGE != 0,
+                },
+            ));
+        }
         if !stamped_by_builder {
             let lists = &mut self.commit_lists;
             lists.bindings.push((element, slot));
@@ -1257,9 +1231,14 @@ impl<'a> Planner<'a> {
                 _ => lists.pins.push((record, 1)),
             }
             lists.style_may_have_facts |= planned_style_may_have_facts(style_facts);
-            one_by_one |= planned_element_row_notes_its_style(planned.row(), style_facts);
         }
-        if one_by_one {
+        if self.placed_row_is_committed_one_by_one(planned)
+            || stamped_by_builder
+            || facts & box_fact::HOLDS_HIGHLIGHT_STYLE != 0
+            || planned_element_row_notes_its_style(planned.row(), style_facts)
+            // NB: An element whose box is built again loses the pseudo-element boxes it held.
+            || self.arena.has_bound_pseudo_element_rows(element)
+        {
             self.commit_one_by_one(
                 node,
                 OneByOneRowSource::Element {
@@ -1278,8 +1257,8 @@ impl<'a> Planner<'a> {
         }
         self.commit_lists.bindings.push((text, node));
         self.commit_lists.text_rows.push(node);
-        if self.placed_row_is_committed_one_by_one(node)
-            || self.tree.node(node).has_fact(box_fact::PARENT_HOLDS_HIGHLIGHT_STYLE)
+        let planned = self.tree.node(node);
+        if self.placed_row_is_committed_one_by_one(planned) || planned.has_fact(box_fact::PARENT_HOLDS_HIGHLIGHT_STYLE)
         {
             self.commit_one_by_one(node, OneByOneRowSource::Text(text));
         }
@@ -1287,10 +1266,10 @@ impl<'a> Planner<'a> {
 
     /// Lists `node`, a row the walk just placed, for the commit to give it what the lists do not one by one.
     fn commit_one_by_one(&mut self, node: NodeSlotId, source: OneByOneRowSource) {
-        let facts = self.tree.node(node).facts();
         self.tree.rows_committed_one_by_one.push(RowCommittedOneByOne {
             slot: node,
-            facts,
+            // The walk can still change these. into_plan reads the final facts.
+            facts: 0,
             source,
         });
     }
@@ -1336,9 +1315,9 @@ impl<'a> Planner<'a> {
         context: PlanContext<'a>,
         unit: Option<UnitPlanning>,
     ) -> SubtreePlan {
-        let mut fork_budget = None;
-        if crate::layout::parallel_layout::tree_build_forks_jobs(engine) {
-            let planned_elements = planned_element_count(
+        let forced = arena.forces_parallel_layout();
+        let threads = crate::layout::parallel_layout::tree_build_thread_count(engine, forced, || {
+            planned_element_count(
                 engine,
                 arena,
                 identity,
@@ -1346,24 +1325,17 @@ impl<'a> Planner<'a> {
                 unit.is_some(),
                 unit.and_then(|unit| unit.window)
                     .map(|window| (window.start, window.end)),
-            );
-            let threads = crate::layout::parallel_layout::tree_build_thread_count(
-                engine,
-                planned_elements,
-                arena.forces_parallel_layout(),
-            );
-            if threads > 1 {
-                fork_budget = Some(ForkBudget {
-                    jobs_left: std::sync::atomic::AtomicUsize::new(threads * ForkBudget::JOBS_PER_THREAD),
-                    threads,
-                    splits: if arena.forces_parallel_layout() {
-                        ListSplits::FORCED
-                    } else {
-                        ListSplits::DEFAULT
-                    },
-                });
-            }
-        }
+            )
+        });
+        let fork_budget = (threads > 1).then(|| ForkBudget {
+            jobs_left: std::sync::atomic::AtomicUsize::new(threads * ForkBudget::JOBS_PER_THREAD),
+            threads,
+            splits: if forced {
+                ListSplits::FORCED
+            } else {
+                ListSplits::DEFAULT
+            },
+        });
         let shared = JobShared {
             claims: super::ChunkClaims::new(arena.chunk_count(), context.free_slots),
             fork_budget,
@@ -1436,7 +1408,7 @@ impl<'a> Planner<'a> {
                     // NB: The viewport's list is the document element's box and the top layer members' boxes.
                     planner.in_unit_list = unit.is_some();
                     planner.counters.start_root(&CounterFrame::default());
-                    planner.plan_dom_children(identity);
+                    planner.plan_dom_children(identity, engine.first_dom_child(identity));
                     // Elements in the top layer do not lay out normally based on their position in the document; instead they
                     // generate boxes as if they were siblings of the root element.
                     planner.layout_top_layer = true;
@@ -1471,9 +1443,9 @@ impl<'a> Planner<'a> {
                     let inputs = engine.element_layout_inputs(identity);
                     let summary = inputs.record.map(|record| record.summary());
                     let descendant_facts = DescendantFacts {
+                        type_facts: inputs.adjustment_facts,
                         construction_facts: inputs.construction_facts,
-                        content_visibility: summary.map_or(0, |summary| summary.content_visibility),
-                        publishes_no_pseudo_element_records: engine.publishes_no_pseudo_element_records(identity),
+                        pseudos: engine.layout_pseudo_elements(identity),
                         may_change_counters: summary.is_none_or(|summary| summary.may_change_counters),
                         has_style_containment: shared
                             .root_style
@@ -1545,34 +1517,34 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Whether the walk may leave the descendants of `node`, an element's box it just placed, to a job: the box keeps
-    /// the boxes below it, as a box that is not an inline box does, and nothing above it in SVG content or the top
-    /// layer decides how they are built.
-    fn may_defer_descendants_of(&self, element: StyleNodeID, node: NodeSlotId) -> bool {
-        let kind = self.tree.node(node).kind();
-        self.batch.is_some()
-            && (self.engine.first_dom_child(element).is_some() || self.engine.shadow_root_of(element).is_some())
-            && !self.inside_svg_content
-            && !self.has_svg_root
-            && !self.layout_svg_resource_with_forced_root
-            && !self.layout_svg_pattern
-            && !self.layout_top_layer
-            && kind != NodeKind::InlineNode
-            && !node_facts::kind_is_svg_content(kind)
-    }
-
     /// Leaves the descendants of `node`, the box of `element`, to the job of the child list the walk is in, if it can
     /// make one, and answers whether it did.
     fn defer_descendants(
         &mut self,
         element: StyleNodeID,
         node: NodeSlotId,
+        kind: NodeKind,
         descendant_facts: DescendantFacts,
-        counter_frame: Option<CounterFrame>,
+        counters: &OwnerCounters,
     ) -> bool {
         let Some(mut batch) = self.batch else {
             return false;
         };
+        // The box must keep the boxes below it, with nothing above it in SVG content or the top layer
+        // deciding how they are built.
+        debug_assert_eq!(kind, self.tree.node(node).kind());
+        if kind == NodeKind::InlineNode
+            || node_facts::kind_is_svg_content(kind)
+            || self.inside_svg_content
+            || self.has_svg_root
+            || self.layout_svg_resource_with_forced_root
+            || self.layout_svg_pattern
+            || self.layout_top_layer
+            || (self.engine.first_dom_child(element).is_none() && self.engine.shadow_root_of(element).is_none())
+        {
+            return false;
+        }
+        debug_assert!(!matches!(counters, OwnerCounters::AfterCommit { in_tree_order: false }));
         let job = match batch.job {
             Some(job) if batch.roots_left > 0 => job,
             _ => {
@@ -1594,6 +1566,11 @@ impl<'a> Planner<'a> {
         batch.job = Some(job);
         batch.roots_left -= 1;
         self.batch = Some(batch);
+        let counter_frame = match counters {
+            OwnerCounters::Placed(placed) => Some(placed.frame()),
+            OwnerCounters::AfterCommit { .. } => None,
+            OwnerCounters::Entered => unreachable!("only a job's walk starts below an element"),
+        };
         let element_boxes_above = self.element_boxes_open();
         let roots = &mut self.jobs[job as usize].roots;
         let root = roots.len() as u32;
@@ -1757,7 +1734,7 @@ impl<'a> Planner<'a> {
         (roots, plan)
     }
 
-    fn plan_dom_children(&mut self, parent: StyleNodeID) {
+    fn plan_dom_children(&mut self, parent: StyleNodeID, first_dom_child: Option<StyleNodeID>) {
         let may_split = std::mem::take(&mut self.child_list_may_split);
         let enclosing_batch = self.batch.take();
         let first_job = self.jobs.len();
@@ -1777,9 +1754,7 @@ impl<'a> Planner<'a> {
                     start,
                 ));
         }
-        let first_child = window
-            .and_then(|window| window.start)
-            .or_else(|| self.engine.first_dom_child(parent));
+        let first_child = window.and_then(|window| window.start).or(first_dom_child);
         // NB: A window that ends at a child the list keeps plans no child after it.
         let last_child = window.and_then(|window| window.end);
         let engine = self.engine;
@@ -1788,49 +1763,29 @@ impl<'a> Planner<'a> {
                 .then(|| engine.next_sibling_in_dom_order(child))
                 .flatten()
         };
-        let mut child_count = 0;
-        // OPTIMIZATION: The walk goes along a long list once, into the list its runs or windows are cut from.
-        let mut long_list = Vec::new();
+        let siblings = std::iter::successors(first_child, |&child| next_child(child));
         if let Some(budget) = &self.shared.fork_budget {
-            let siblings = || std::iter::successors(first_child, |&child| next_child(child));
-            let children_of_a_long_list = budget.splits.children_of_a_long_list();
-            child_count = siblings().take(children_of_a_long_list).count();
-            if child_count == children_of_a_long_list {
-                long_list = siblings().collect::<Vec<_>>();
-                child_count = long_list.len();
+            // Counting children to split the work already visits every sibling. Keep the
+            // identities for the walk, with short lists on the stack.
+            let children = siblings.collect::<smallvec::SmallVec<[StyleNodeID; 8]>>();
+            let splits = budget.splits;
+            self.start_child_list_batch(children.len());
+            if may_split
+                && children.len() >= splits.children_to_plan_in_runs
+                && self.plan_dom_children_in_runs(parent, &children)
+            {
+                // NB: The runs after the first are jobs.
+            } else if children.len() >= splits.children_of_a_long_list()
+                && !self.layout_svg_resource_with_forced_root
+                && !self.layout_svg_pattern
+                && !self.in_unit_list
+            {
+                self.plan_prepared_dom_children(&children);
+            } else {
+                self.plan_siblings(children.iter().copied());
             }
-            if child_count >= budget.splits.children_to_split {
-                let capacity = child_count.div_ceil(budget.threads * ForkBudget::CHILD_LIST_JOBS_PER_THREAD);
-                self.batch = Some(ChildListBatch {
-                    job: None,
-                    roots_left: 0,
-                    capacity: capacity.clamp(budget.splits.minimum_roots_per_job, ForkBudget::MAXIMUM_ROOTS_PER_JOB),
-                });
-            }
-        }
-        if may_split
-            && self
-                .shared
-                .fork_budget
-                .as_ref()
-                .is_some_and(|budget| child_count >= budget.splits.children_to_plan_in_runs)
-            && self.plan_dom_children_in_runs(parent, &long_list)
-        {
-            // NB: The runs after the first are jobs.
-        } else if !long_list.is_empty()
-            && !self.layout_svg_resource_with_forced_root
-            && !self.layout_svg_pattern
-            && !self.in_unit_list
-        {
-            self.plan_prepared_dom_children(&long_list);
         } else {
-            let mut child = first_child;
-            let mut read_ahead = ChildReadAhead::new(engine, child);
-            while let Some(current) = child {
-                read_ahead.advance(engine);
-                self.plan_node(current);
-                child = next_child(current);
-            }
+            self.plan_siblings(siblings);
         }
         // NB: The jobs of the list run once the walk is past it, as its boxes are then final.
         self.seal_jobs_from(first_job);
@@ -1841,26 +1796,53 @@ impl<'a> Planner<'a> {
     fn plan_children(&mut self, children: &[StyleNodeID]) {
         let enclosing_batch = self.batch.take();
         let first_job = self.jobs.len();
+        self.start_child_list_batch(children.len());
+        self.plan_siblings(children.iter().copied());
+        self.seal_jobs_from(first_job);
+        self.batch = enclosing_batch;
+    }
+
+    fn start_child_list_batch(&mut self, child_count: usize) {
         if let Some(budget) = &self.shared.fork_budget
-            && children.len() >= budget.splits.children_to_split
+            && child_count >= budget.splits.children_to_split
         {
-            let capacity = children
-                .len()
-                .div_ceil(budget.threads * ForkBudget::CHILD_LIST_JOBS_PER_THREAD);
+            let capacity = child_count.div_ceil(budget.threads * ForkBudget::CHILD_LIST_JOBS_PER_THREAD);
             self.batch = Some(ChildListBatch {
                 job: None,
                 roots_left: 0,
                 capacity: capacity.clamp(budget.splits.minimum_roots_per_job, ForkBudget::MAXIMUM_ROOTS_PER_JOB),
             });
         }
-        // OPTIMIZATION: The children are siblings in DOM order: the walk reads ahead along them as along a child list.
-        let mut read_ahead = ChildReadAhead::new(self.engine, children.first().copied());
-        for &child in children {
-            read_ahead.advance(self.engine);
-            self.plan_node(child);
+    }
+
+    /// Read the child list once. On long lists overlap the cache misses of reading the
+    /// rows, records and groups by prefetching each stage closer to the child we plan.
+    /// On short lists there is little distance to prefetch across.
+    fn plan_siblings(&mut self, mut children: impl Iterator<Item = StyleNodeID>) {
+        use crate::css::style::LayoutInputsPrefetch::{Groups, Record, Rows};
+        const DISTANCE: usize = 8;
+        let mut ahead = [None; DISTANCE];
+        for entry in &mut ahead {
+            let Some(child) = children.next() else {
+                for child in ahead.into_iter().flatten() {
+                    self.plan_node(child);
+                }
+                return;
+            };
+            *entry = Some(child);
         }
-        self.seal_jobs_from(first_job);
-        self.batch = enclosing_batch;
+
+        let mut first = 0;
+        while let Some(child) = ahead[first] {
+            ahead[first] = children.next();
+            for (stage, distance) in [(Rows, DISTANCE), (Record, 4), (Groups, 2)] {
+                if let Some(upcoming) = ahead[(first + distance) % DISTANCE] {
+                    self.engine.prefetch_element_layout_inputs(upcoming, stage);
+                }
+            }
+            self.plan_node(child);
+            first = (first + 1) % DISTANCE;
+        }
     }
 
     /// Plans the children of `parent`, a long child list of the box the walk is in, in runs whose boxes are placed
@@ -1912,9 +1894,9 @@ impl<'a> Planner<'a> {
                     element_boxes_above,
                     element: parent,
                     descendant_facts: DescendantFacts {
+                        type_facts: 0,
                         construction_facts: 0,
-                        content_visibility: 0,
-                        publishes_no_pseudo_element_records: true,
+                        pseudos: LayoutPseudoElements::default(),
                         may_change_counters: false,
                         has_style_containment: false,
                     },
@@ -1984,7 +1966,7 @@ impl<'a> Planner<'a> {
         if child.text_index().is_some() {
             return false;
         }
-        let prepared = prepare_element(self.engine, self.arena, child, false, false);
+        let prepared = prepare_element(self.engine, self.arena, child, false, false, None);
         if prepared.type_facts
             & (element_adjustment_fact::RENDERED_IN_TOP_LAYER
                 | element_adjustment_fact::IS_SVG_CONTAINER
@@ -2025,9 +2007,11 @@ impl<'a> Planner<'a> {
         for window in children.chunks(splits.prepared_children_per_window) {
             let tasks: Vec<&[StyleNodeID]> = window.chunks(splits.prepared_children_per_task).collect();
             let prepared = run_tree_build_jobs(arena, engine, &self.shared.progress, tasks, |task| {
+                let mut summaries = StyleSummaries::default();
                 task.iter()
                     .map(|&child| {
-                        (child.text_index().is_none()).then(|| prepare_element(engine, arena, child, false, false))
+                        (child.text_index().is_none())
+                            .then(|| prepare_element(engine, arena, child, false, false, Some(&mut summaries)))
                     })
                     .collect::<Vec<_>>()
             });
@@ -2123,6 +2107,7 @@ impl<'a> Planner<'a> {
         if is_restyled && !self.restyled_box_may_stay(element, row, entry_top) {
             return false;
         }
+        let mut fresh_kind = kind;
         // NB: The builder adjusts the display of a fieldset and of a replaced element, which their styles do not show.
         let display_is_adjusted = kind == NodeKind::FieldSetBox || flags & NodeFlag::IsReplacedElement as u32 != 0;
         let mut facts = if entry_top == row && !display_is_adjusted && !is_restyled {
@@ -2141,14 +2126,23 @@ impl<'a> Planner<'a> {
                 element,
                 self.layout_svg_resource_with_forced_root,
                 self.layout_svg_pattern,
+                None,
             );
             let Some(style) = prepared.style else {
                 return false;
             };
-            if fresh_box_shape(&style).is_none_or(|shape| Some(shape) != row_box_shape(arena, row)) {
+            let (Some(fresh), Some(shown)) = (fresh_box_shape(&style), row_box_shape(arena, row)) else {
+                return false;
+            };
+            if fresh != shown
+                && !(is_restyled
+                    && fresh.differs_in_layout_of_children_only(shown)
+                    && !self.may_hold_first_letter(element))
+            {
                 return false;
             }
             let principal_box = style.principal_box.expect("a box shape is that of a principal box");
+            fresh_kind = principal_box.kind;
             if entry_top == row {
                 principal_box.box_facts
             } else {
@@ -2163,7 +2157,14 @@ impl<'a> Planner<'a> {
         let node = PlanNode {
             style: top.style.get(),
             generated_for: top.generated_for.get(),
-            ..PlanNode::new(top.kind.get(), top.flags.get(), facts)
+            // NB: A box that is to lay out its children another way takes its new kind when its own list is planned.
+            // NB: Whether the box is a flex or grid item is up to where the list places it, as for a new box: the list's
+            //     box may have come to lay out its children another way.
+            ..PlanNode::new(
+                if entry_top == row { fresh_kind } else { top.kind.get() },
+                top.flags.get() & !(NodeFlag::IsFlexItem as u32 | NodeFlag::IsGridItem as u32),
+                facts,
+            )
         };
         if let Some((backdrop, backdrop_node)) = backdrop {
             let parent = self.current_parent();
@@ -2254,6 +2255,7 @@ impl<'a> Planner<'a> {
             element,
             self.layout_svg_resource_with_forced_root,
             self.layout_svg_pattern,
+            None,
         );
         assert_eq!(
             fresh.style.as_ref().and_then(fresh_box_shape),
@@ -2264,10 +2266,10 @@ impl<'a> Planner<'a> {
 
     /// Whether the box `row` of `element`, whose style changed in a way its box is built again for (see
     /// [`layout_tree_update_reuse_reason::RESTYLE`]), may stay where a fresh build gives it a box of the same shape: its
-    /// change moves no counter, quote or list item count, and the box still shows the record the build stamped it with,
-    /// which its shape is read from. Its own list and pseudo-elements are planned again where it stays, which installs
-    /// its new record. A table, a fieldset, a replaced element, an SVG element, a top layer member, a shadow host and
-    /// the boxes of a shadow tree the user agent made are built again, as their boxes follow more than their styles.
+    /// change moves no counter, quote or list item count, no `::first-letter` is involved, and the box shows a record its
+    /// element published. Its own list and pseudo-elements are planned again where it stays, which installs its new
+    /// record. A table, a fieldset, a replaced element, an SVG element, a top layer member, a shadow host and the boxes
+    /// of a shadow tree the user agent made are built again, as their boxes follow more than their styles.
     fn restyled_box_may_stay(&self, element: StyleNodeID, row: NodeSlotId, entry_top: NodeSlotId) -> bool {
         let (engine, arena) = (self.engine, self.arena);
         let marks = arena.layout_tree_update_marks();
@@ -2275,10 +2277,11 @@ impl<'a> Planner<'a> {
         entry_top == row
             && !marks.generated_content_changed(element)
             && !marks.list_item_changed(element)
-            && arena.node_style_record_is_stamped(row)
+            && !arena.node_shows_style_of_arena(row)
+            && !self.has_first_letter(element)
             // Keeping this box can also keep its grandchildren. Their marker wrappers
             // depend on whether this box lays out its descendants in columns.
-            && arena.style_view(row).is_some_and(|style| node_facts::node_lays_out_in_columns(data, style))
+            && arena.layout_children_were_built_for(row).is_some_and(|layout| layout.in_columns)
                 == engine.published_style_view(element, None).is_some_and(|style| node_facts::node_lays_out_in_columns(data, style))
             && engine.shadow_root_of(element).is_none()
             && engine.element_construction_facts(element) & element_construction_fact::IS_IN_USER_AGENT_SHADOW_TREE == 0
@@ -2289,6 +2292,22 @@ impl<'a> Planner<'a> {
             && data.flags.get() & NodeFlag::IsReplacedElement as u32 == 0
     }
 
+    /// Whether the box of `element` may hold a `::first-letter`, its own or that of a box above it. Which text that is
+    /// taken from depends on how the boxes around the text lay out their children.
+    fn may_hold_first_letter(&self, element: StyleNodeID) -> bool {
+        std::iter::successors(Some(element), |&current| self.arena.flat_tree_parent(current))
+            .any(|current| self.has_first_letter(current))
+    }
+
+    /// Whether `element` has a `::first-letter`, or had one when a build last planned its child list.
+    fn has_first_letter(&self, element: StyleNodeID) -> bool {
+        self.engine.has_published_first_letter_style(element)
+            || !self
+                .arena
+                .bound_pseudo_element_row(element, GENERATED_FOR_FIRST_LETTER)
+                .is_invalid()
+    }
+
     fn plan_element(&mut self, element: StyleNodeID, prepared: Option<PreparedElement>) {
         let prepared = prepared.unwrap_or_else(|| {
             prepare_element(
@@ -2297,6 +2316,7 @@ impl<'a> Planner<'a> {
                 element,
                 self.layout_svg_resource_with_forced_root,
                 self.layout_svg_pattern,
+                Some(&mut self.summaries),
             )
         });
         let type_facts = prepared.type_facts;
@@ -2365,14 +2385,16 @@ impl<'a> Planner<'a> {
         } = prepared_style;
         // https://html.spec.whatwg.org/multipage/rendering.html#frames-and-framesets
         // A frameset's grid holds only the frame and frameset elements that are its children.
-        let frameset_refuses_element = self.tree.node(self.current_parent()).kind() == NodeKind::FrameSetBox
+        let parent = self.current_parent();
+        let parent_kind = self.tree.node(parent).kind();
+        let frameset_refuses_element = parent_kind == NodeKind::FrameSetBox
             && !matches!(box_kind, ElementBoxKind::Frame | ElementBoxKind::FrameSet);
         if display.is_none() || frameset_refuses_element {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
             return;
         }
         if display.is_contents() {
-            return self.plan_display_contents(element);
+            return self.plan_display_contents(element, may_change_counters);
         }
         match layout_kind {
             // Only direct mask, clip-path and marker uses inherit this construction mode.
@@ -2386,7 +2408,7 @@ impl<'a> Planner<'a> {
         let Some(PreparedBox {
             mut kind,
             construction_facts,
-            publishes_no_pseudo_element_records,
+            pseudos,
             has_style_containment,
             flags,
             mut box_facts,
@@ -2403,11 +2425,9 @@ impl<'a> Planner<'a> {
         // A clipPath's content is shape elements, text and use elements. Any other child, a container such as g
         // included, gets no box and draws nothing into the clipping path. The clipPath that clips a clipPath has its
         // box there too.
-        if self.tree.node(self.current_parent()).kind() == NodeKind::SVGClipBox
+        if parent_kind == NodeKind::SVGClipBox
             && type_facts & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT == 0
-            && self.engine.element_construction_facts(element)
-                & element_construction_fact::IS_SVG_CLIP_PATH_CONTENT_ELEMENT
-                == 0
+            && construction_facts & element_construction_fact::IS_SVG_CLIP_PATH_CONTENT_ELEMENT == 0
         {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
             return;
@@ -2417,7 +2437,6 @@ impl<'a> Planner<'a> {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
             return;
         }
-        let parent = self.current_parent();
         // https://html.spec.whatwg.org/multipage/rendering.html#rendered-legend
         // If the element's box has a child box that matches the conditions in the list below, then the first such
         // child box is the 'fieldset' element's rendered legend:
@@ -2427,7 +2446,7 @@ impl<'a> Planner<'a> {
         if box_kind == ElementBoxKind::Legend
             && layout_kind == ElementLayoutKind::Normal
             && box_facts & (box_fact::FLOATING | box_fact::ABSOLUTELY_POSITIONED) == 0
-            && self.tree.node(parent).kind() == NodeKind::FieldSetBox
+            && parent_kind == NodeKind::FieldSetBox
             && !self.tree.node(parent).has_fact(box_fact::HAS_RENDERED_LEGEND)
         {
             *self.tree.facts_mut(parent) |= box_fact::HAS_RENDERED_LEGEND;
@@ -2437,13 +2456,37 @@ impl<'a> Planner<'a> {
             box_facts = (box_facts & !box_fact::OF_DISPLAY) | box_facts_of_display(display) | box_fact::RENDERED_LEGEND;
         }
         self.places_boxes_of_unbound_nodes |= is_unbound;
-        let node = self.tree.push(PlanNode {
+        // SAFETY: The style record the row is planned with stays pinned while the plan is made.
+        let skips_contents = content_visibility != crate::css::css_enums::content_visibility::VISIBLE
+            && self
+                .arena
+                .element_box_skips_contents(kind, flags, unsafe { payloads.view() }, Some(element));
+        let planned = PlanNode {
             style: Some(payloads),
             ..PlanNode::new(kind, flags, box_facts)
+        };
+        let node = self.tree.push_with(planned, |row| {
+            let Some(stamp) = stamped_row else {
+                return super::RowColumns::default();
+            };
+            *row.flags.get_mut() |= stamp.flags;
+            *row.element_facts.get_mut() = stamp.element_facts;
+            if skips_contents {
+                *row.element_facts.get_mut() |= crate::layout::node_data::ElementFact::SkipsContents as u8;
+            }
+            if matches!(kind, NodeKind::BlockContainer | NodeKind::ListItemBox) {
+                row.style_establishes_block_context = Some(stamp.establishes_block_context);
+            }
+            *row.dom_paint_facts.get_mut() = stamp.dom_paint_facts;
+            row.table_column_span = stamp.spans.column_span;
+            row.table_row_span = stamp.spans.row_span;
+            super::RowColumns {
+                style_record: record,
+                style_node: Some(element),
+                unique_node_id: stamp.unique_node_id,
+                ..Default::default()
+            }
         });
-        if let Some(stamped_row) = stamped_row {
-            self.stamp_element_row(node, flags, element, record, payloads, stamped_row);
-        }
         let math_layout_kind = MathLayoutKind::from_construction_facts(construction_facts);
         if math_layout_kind != MathLayoutKind::NotMathML && stamped_row.is_some() {
             self.tree.math_layout_kinds.insert(node, math_layout_kind);
@@ -2461,7 +2504,7 @@ impl<'a> Planner<'a> {
         }
         // A backdrop is a sibling of its originating top-layer element, placed before it.
         if is_active_top_layer_member {
-            self.plan_pseudo_element(element, GENERATED_FOR_BACKDROP, parent, ChildPosition::Append, None);
+            self.plan_pseudo_element(element, GENERATED_FOR_BACKDROP, parent, ChildPosition::Append);
         }
         // https://drafts.csswg.org/css-tables-3/#fixup-algorithm
         // 3. Generate missing parents:
@@ -2487,67 +2530,26 @@ impl<'a> Planner<'a> {
         } else {
             self.place(parent, node, is_inline_outside, ChildPosition::Append);
         }
-        self.list_element_row(node, element, record, style_facts);
+        self.list_element_row(node, element, record, style_facts, construction_facts);
         if let Some(wrapper) = table_wrapper {
             self.tree.note_table_wrapper(wrapper, node);
         }
 
         let descendant_facts = DescendantFacts {
+            type_facts,
             construction_facts,
-            content_visibility,
-            publishes_no_pseudo_element_records,
+            pseudos,
             may_change_counters,
             has_style_containment,
         };
         let counters = self.element_counters(element, may_change_counters);
-        let counter_frame = match &counters {
-            OwnerCounters::Placed(placed) => Some(placed.frame()),
-            OwnerCounters::AfterCommit { in_tree_order } => {
-                debug_assert!(*in_tree_order || !self.may_defer_descendants_of(element, node));
-                None
-            }
-            OwnerCounters::Entered => unreachable!("only a job's walk starts below an element"),
-        };
-        if !self.may_defer_descendants_of(element, node)
-            || !self.defer_descendants(element, node, descendant_facts, counter_frame)
-        {
+        if !self.defer_descendants(element, node, kind, descendant_facts, &counters) {
             // NB: The child lists below a box planned here are its own, which no job of this one's takes.
             let enclosing_batch = self.batch.take();
             self.plan_element_box_descendants(element, node, descendant_facts, counters);
             self.batch = enclosing_batch;
         }
         self.preceding_content.push(PrecedingContent::Box(node));
-    }
-
-    /// Writes the row of `node`, the principal box of `element`, as stamping it with `record`, whose groups are
-    /// `payloads`, writes a row: its flags, its style, the paint facts and table spans its element published, and what
-    /// the arena keeps beside it.
-    fn stamp_element_row(
-        &mut self,
-        node: NodeSlotId,
-        flags: u32,
-        element: StyleNodeID,
-        record: u64,
-        payloads: crate::layout::node_data::LayoutStyleRef,
-        stamped_row: StampedRow,
-    ) {
-        let flags = flags | stamped_row.flags;
-        let row = self.tree.row_mut(node);
-        *row.flags.get_mut() = flags;
-        *row.element_facts.get_mut() = stamped_row.element_facts;
-        *row.style.get_mut() = Some(payloads);
-        *row.dom_paint_facts.get_mut() = stamped_row.dom_paint_facts;
-        row.table_column_span = stamped_row.spans.column_span;
-        row.table_row_span = stamped_row.spans.row_span;
-        self.tree.set_columns(
-            node,
-            super::RowColumns {
-                style_record: record,
-                style_node: Some(element),
-                unique_node_id: stamped_row.unique_node_id,
-                ..Default::default()
-            },
-        );
     }
 
     fn plan_element_box_descendants(
@@ -2558,9 +2560,9 @@ impl<'a> Planner<'a> {
         counters: OwnerCounters,
     ) {
         let DescendantFacts {
+            type_facts,
             construction_facts,
-            content_visibility,
-            publishes_no_pseudo_element_records,
+            pseudos,
             may_change_counters,
             has_style_containment,
         } = descendant_facts;
@@ -2570,27 +2572,17 @@ impl<'a> Planner<'a> {
             &mut self.in_unit_list,
             self.unit.is_some() && node == self.shared.root_row,
         );
-        let has_assigned_nodes = engine.assigned_node_count(element) != 0;
-        let shadow_root = engine.shadow_root_of(element);
+        let (shadow_root, assigned_nodes) = engine.shadow_root_and_assigned_nodes(element);
+        let has_assigned_nodes = !assigned_nodes.is_empty();
         let planned = self.tree.node(node);
         let (kind, flags, facts) = (planned.kind(), planned.flags(), planned.facts());
-        // https://drafts.csswg.org/css-contain-2/#content-visibility
-        // content-visibility applies to elements for which layout containment can apply, which an inline box is not. An
-        // inline fieldset is one, as it behaves as an inline-block, and so is any replaced box.
-        let content_visibility_hidden = content_visibility == crate::css::css_enums::content_visibility::HIDDEN
-            && self.tree.style_of(node).is_none_or(|style| {
-                crate::layout::node_facts::kind_is_replaced_box(kind)
-                    || crate::css::computed_value_views::containment_applies_to_principal_box(
-                        crate::layout::tree_builder::used_display_of_box(kind, flags, style.display()),
-                    )
-            });
         // https://drafts.csswg.org/css-tables-3/#fixup-algorithm
         // 1. Remove irrelevant boxes:
         // The following boxes are discarded as if they were display:none:
         //     1. Children of a table-column.
         //     2. Children of a table-column-group which are not a table-column.
         let table_display = (facts & box_fact::TABLE_NON_ROOT != 0)
-            .then(|| self.tree.style_of(node).map(|style| style.display()))
+            .then(|| planned.style().map(|style| style.display()))
             .flatten();
         let is_table_column = table_display.is_some_and(|display| display.is_table_column());
         let is_table_column_group = table_display.is_some_and(|display| display.is_table_column_group());
@@ -2600,17 +2592,27 @@ impl<'a> Planner<'a> {
         // that the box is clipped or masked as one above it is.
         let plans_svg_resources = element_box_depth <= MAX_ELEMENT_BOX_DEPTH;
         // NB: Neither the children nor the pseudo-elements of a box whose children are discarded get a box.
-        let children_are_discarded = content_visibility_hidden || is_table_column || is_at_depth_limit;
+        // NB: A box whose element skips its contents keeps the boxes of its contents, which layout leaves out.
+        let children_are_discarded = is_table_column || is_at_depth_limit;
         let enclosing_in_column_group_list = std::mem::replace(&mut self.in_column_group_list, is_table_column_group);
         // https://w3c.github.io/mathml-core/#space-mspace
         // The mspace empty element represents a blank space of any desired size, as set by its attributes.
         // NB: Its children therefore generate no boxes.
         let can_have_children = kind_can_have_children(kind, flags)
             && MathLayoutKind::from_construction_facts(construction_facts) != MathLayoutKind::Mspace;
-        let may_have_pseudo_elements =
-            can_have_children && !children_are_discarded && !self.has_svg_root && !publishes_no_pseudo_element_records;
-        let can_have_generated_children =
-            may_have_pseudo_elements && box_can_have_generated_children(kind, flags, construction_facts);
+        // FIXME: Clip fragmented inline boxes, table boxes and replaced boxes with a clipPath element too.
+        // FIXME: Support SVG masks on pseudo-elements, table boxes, and replaced boxes other than an outermost svg.
+        let may_reference_resource = can_have_children
+            && facts & (box_fact::TABLE_INSIDE | box_fact::TABLE_NON_ROOT) == 0
+            && type_facts & element_adjustment_fact::IS_SVG_ELEMENT == 0
+            && planned
+                .style()
+                .is_some_and(|style| crate::painting::style_queries::references_svg_resource(style.mask()));
+
+        let may_have_pseudo_elements = can_have_children && !children_are_discarded && !self.has_svg_root;
+        let can_have_generated_children = may_have_pseudo_elements
+            && (pseudos.before || pseudos.after)
+            && box_can_have_generated_children(kind, flags, construction_facts);
 
         // https://www.w3.org/TR/css-contain-2/#containment-style
         // The effects of the 'content' property's 'open-quote', 'close-quote', 'no-open-quote' and 'no-close-quote'
@@ -2620,7 +2622,7 @@ impl<'a> Planner<'a> {
         }
 
         // Resolve counters now that we exist in the layout tree.
-        let enters_counter_children = match &counters {
+        let enters_counter_children = match counters {
             OwnerCounters::Placed(placed) => {
                 self.counters.enter_children(placed);
                 true
@@ -2630,7 +2632,7 @@ impl<'a> Planner<'a> {
                 self.events.push(PlanEvent::ResolveCounters {
                     element,
                     may_change_counters,
-                    in_tree_order: *in_tree_order,
+                    in_tree_order,
                 });
                 false
             }
@@ -2639,46 +2641,40 @@ impl<'a> Planner<'a> {
         let plans_window = self.in_unit_list && self.unit.is_some_and(|unit| unit.window.is_some());
         // NB: A ::marker comes first among its element's pseudo-elements and children in tree order, so its counters
         //     are resolved, and its content made, before theirs, but its box is placed once the children's are.
-        let marker_event = self.events.len();
-        let mut marker_counters = ContentCounters::AfterCommit;
-        let mut marker_quote_step = None;
-        if may_have_pseudo_elements && kind == NodeKind::ListItemBox {
+        let marker = if may_have_pseudo_elements
+            && pseudos.marker
+            && kind == NodeKind::ListItemBox
+            && !plans_window
+            && let Some(shape) = self.pseudo_element_box_shape(element, GENERATED_FOR_MARKER, node)
+        {
+            let event = self.events.len();
             self.events.push(PlanEvent::Nothing);
             self.events.push(PlanEvent::Nothing);
-            marker_quote_step = Some(self.content.reserve_quote_step());
-            if !self.resolves_counters_after_commit
-                && !plans_window
-                && let Some(shape) = self.pseudo_element_box_shape(element, GENERATED_FOR_MARKER, node)
-            {
-                marker_counters =
-                    self.place_pseudo_element_counters(element, GENERATED_FOR_MARKER, shape.is_list_item_marker);
-            }
-        }
+            let quote_step = self.content.reserve_quote_step();
+            let counters = self.place_pseudo_element_counters(element, GENERATED_FOR_MARKER, shape.is_list_item_marker);
+            Some((shape, event, counters, quote_step))
+        } else {
+            None
+        };
 
         let enclosing_preceding_content_start = self.preceding_content_start;
         self.preceding_content_start = self.preceding_content.len();
-        if can_have_generated_children && !plans_window {
-            self.plan_pseudo_element(element, GENERATED_FOR_BEFORE, node, ChildPosition::Prepend, None);
+        if can_have_generated_children && pseudos.before && !plans_window {
+            self.plan_pseudo_element(element, GENERATED_FOR_BEFORE, node, ChildPosition::Prepend);
         }
 
         // A copy of SVG resource content that only the depth limit empties leaves the boxes of the other copies bound.
-        if content_visibility_hidden || is_table_column || (is_at_depth_limit && !self.in_svg_resource_content) {
+        if is_table_column || (is_at_depth_limit && !self.in_svg_resource_content) {
             self.stale_subtrees
                 .push((element, StaleSubtreeScope::DescendantsBoundedToRoot));
         }
 
-        // FIXME: Clip fragmented inline boxes, table boxes and replaced boxes with a clipPath element too.
-        let may_reference_clip_path = can_have_children
-            && kind != NodeKind::InlineNode
-            && facts & (box_fact::TABLE_INSIDE | box_fact::TABLE_NON_ROOT) == 0
-            && engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_ELEMENT == 0
-            && self
-                .tree
-                .style_of(node)
-                .is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()));
-
-        let lays_out_dom_children = !has_assigned_nodes && engine.first_dom_child(element).is_some();
-        if (shadow_root.is_some() || lays_out_dom_children) && can_have_children && !children_are_discarded {
+        let first_child = if has_assigned_nodes && shadow_root.is_none() {
+            None
+        } else {
+            engine.first_dom_child(shadow_root.unwrap_or(element))
+        };
+        if (shadow_root.is_some() || first_child.is_some()) && can_have_children && !children_are_discarded {
             self.tree.open_parent(node);
             if let Some(shadow_root) = shadow_root {
                 // For replaced elements with shadow DOM children, wrap the children in an anonymous BlockContainer so
@@ -2694,12 +2690,12 @@ impl<'a> Planner<'a> {
                         };
                     self.tree.open_parent(wrapper);
                 }
-                self.plan_dom_children(shadow_root);
+                self.plan_dom_children(shadow_root, first_child);
                 self.answer_marks_of_flattened_node(shadow_root);
                 if is_replaced_box_with_children {
                     self.tree.close_parent();
                 }
-            } else if engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_SWITCH_ELEMENT != 0 {
+            } else if type_facts & element_adjustment_fact::IS_SVG_SWITCH_ELEMENT != 0 {
                 self.plan_svg_switch_children(element);
             } else {
                 // NB: Only the box's ::after and the box of a clip path it references go after its children here, and
@@ -2718,61 +2714,57 @@ impl<'a> Planner<'a> {
                     && flags & NodeFlag::UsesButtonLayout as u32 == 0
                     && facts & box_fact::TABULAR_CONTAINER == 0
                     && !is_table_column_group
-                    && !may_reference_clip_path
-                    && (!can_have_generated_children
-                        || engine
-                            .pseudo_published_style_record(element, pseudo_kind_of(GENERATED_FOR_AFTER))
-                            .is_none());
-                self.plan_dom_children(element);
+                    && !may_reference_resource
+                    && (!can_have_generated_children || !pseudos.after);
+                self.plan_dom_children(element, first_child);
             }
             self.tree.close_parent();
         }
 
         if has_assigned_nodes {
             if children_are_discarded {
-                self.clear_assigned_slottables(element);
+                self.clear_assigned_slottables(assigned_nodes);
             } else {
                 self.tree.open_parent(node);
-                self.plan_assigned_slottables(element);
+                self.plan_assigned_slottables(assigned_nodes);
                 self.tree.close_parent();
             }
         }
 
-        let svg_attributes = self.arena.style_node_svg_attribute_facts(element);
-        if plans_svg_resources && svg_attributes.is_graphics_element {
-            let svg_attributes = *svg_attributes;
-            // NB: The box of an SVG resource a graphics element references is built again with the element's list.
-            let in_unit_list = std::mem::take(&mut self.in_unit_list);
-            self.plan_svg_resources(element, node, svg_attributes);
-            self.in_unit_list = in_unit_list;
-        } else if plans_svg_resources
-            && self.engine.element_adjustment_facts(element) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
-            && let Some(clip_path) = self
-                .arena
-                .element_by_svg_reference(element, svg_attributes.clip_path_reference_atom)
-                .filter(|&resolved| {
-                    self.engine.element_adjustment_facts(resolved) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT
-                        != 0
-                })
-        {
-            // NB: A <clipPath> is clipped by the clipping path its own clip-path references.
-            //     https://drafts.fxtf.org/css-masking/#ClipPathElement
-            let in_unit_list = std::mem::take(&mut self.in_unit_list);
-            self.plan_svg_resource_with_forced_root(element, node, clip_path);
-            self.in_unit_list = in_unit_list;
+        if plans_svg_resources && type_facts & element_adjustment_fact::IS_SVG_ELEMENT != 0 {
+            let svg_attributes = self.arena.style_node_svg_attribute_facts(element);
+            if svg_attributes.is_graphics_element {
+                // NB: The box of an SVG resource a graphics element references is built again with the element's list.
+                let in_unit_list = std::mem::take(&mut self.in_unit_list);
+                self.plan_svg_resources(element, node, svg_attributes.style_references());
+                self.in_unit_list = in_unit_list;
+            } else if type_facts & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
+                && let Some(clip_path) = self
+                    .arena
+                    .element_by_svg_reference(element, svg_attributes.style_references().clip_path_reference_atom)
+                    .filter(|&resolved| {
+                        self.engine.element_adjustment_facts(resolved)
+                            & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT
+                            != 0
+                    })
+            {
+                // NB: A <clipPath> is clipped by the clipping path its own clip-path references.
+                //     https://drafts.fxtf.org/css-masking/#ClipPathElement
+                let in_unit_list = std::mem::take(&mut self.in_unit_list);
+                self.plan_svg_resource_with_forced_root(element, node, clip_path);
+                self.in_unit_list = in_unit_list;
+            }
         }
         if can_have_children && !children_are_discarded && !self.has_svg_root && !plans_window {
             // Add ::marker and ::after once normal children are complete.
-            if may_have_pseudo_elements && kind == NodeKind::ListItemBox {
-                self.plan_pseudo_element(
+            if let Some((shape, marker_event, counters, quote_step)) = marker {
+                self.plan_pseudo_element_box(
                     element,
                     GENERATED_FOR_MARKER,
                     node,
                     ChildPosition::Prepend,
-                    Some((
-                        marker_counters,
-                        marker_quote_step.expect("a list item's marker has a quote step"),
-                    )),
+                    Some((counters, quote_step)),
+                    shape,
                 );
                 if let Some(&PlanEvent::FillGeneratedContent {
                     generated_for: GENERATED_FOR_MARKER,
@@ -2785,16 +2777,12 @@ impl<'a> Planner<'a> {
                     self.events[marker_event + 1] = self.events.pop().expect("the marker's box is to be filled");
                 }
             }
-            if can_have_generated_children {
-                self.plan_pseudo_element(element, GENERATED_FOR_AFTER, node, ChildPosition::Append, None);
+            if can_have_generated_children && pseudos.after {
+                self.plan_pseudo_element(element, GENERATED_FOR_AFTER, node, ChildPosition::Append);
             }
             // NB: The first letter of a box whose child list the walk plans again is split out again once the build
             //     is over, as every child list below the box may have changed.
-            if !publishes_no_pseudo_element_records
-                && !self.in_unit_list
-                && node_facts::kind_is_block_container(kind)
-                && engine.has_published_first_letter_style(element)
-            {
+            if pseudos.first_letter && !self.in_unit_list && node_facts::kind_is_block_container(kind) {
                 self.events.push(PlanEvent::SplitFirstLetter(element));
             }
             if self.shared.writing_suggestion_parent == Some(element) {
@@ -2808,12 +2796,18 @@ impl<'a> Planner<'a> {
         if flags & NodeFlag::UsesButtonLayout as u32 != 0 {
             self.wrap_button_contents_if_needed(node);
         }
-        if may_reference_clip_path && plans_svg_resources {
-            let atom = self
-                .arena
-                .style_node_svg_attribute_facts(element)
-                .clip_path_reference_atom;
-            self.plan_css_box_clip_path(element, node, atom);
+        if may_reference_resource && plans_svg_resources {
+            let references = self.arena.style_node_svg_attribute_facts(element).style_references();
+            let mask = references.mask_reference_atom;
+            let clip = references.clip_path_reference_atom;
+            if mask != 0 {
+                self.plan_css_box_resource(element, node, mask, element_adjustment_fact::IS_SVG_MASK_ELEMENT);
+            } else {
+                self.plan_css_box_mask_layer_resources(element, node);
+            }
+            if kind != NodeKind::InlineNode && clip != 0 {
+                self.plan_css_box_resource(element, node, clip, element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT);
+            }
         }
         if has_style_containment {
             self.content.note_quote_step(QuoteStep::Restore, None);
@@ -2908,21 +2902,18 @@ impl<'a> Planner<'a> {
         );
     }
 
-    fn plan_display_contents(&mut self, element: StyleNodeID) {
+    fn plan_display_contents(&mut self, element: StyleNodeID, may_change_counters: bool) {
+        if may_change_counters {
+            self.events.push(PlanEvent::CounterWithoutBox);
+        }
         let engine = self.engine;
-        let has_assigned_nodes = engine.assigned_node_count(element) != 0;
-        let lays_out_dom_children = !has_assigned_nodes && engine.first_dom_child(element).is_some();
-        let (content_visibility_hidden, may_change_counters) =
-            engine
-                .element_layout_inputs(element)
-                .record
-                .map_or((false, true), |record| {
-                    let summary = record.summary();
-                    (
-                        summary.content_visibility == crate::css::css_enums::content_visibility::HIDDEN,
-                        summary.may_change_counters,
-                    )
-                });
+        let (shadow_root, assigned_nodes) = engine.shadow_root_and_assigned_nodes(element);
+        let has_assigned_nodes = !assigned_nodes.is_empty();
+        let first_child = if has_assigned_nodes && shadow_root.is_none() {
+            None
+        } else {
+            engine.first_dom_child(shadow_root.unwrap_or(element))
+        };
         // The element's subtree loses whatever boxes it had before its children are built again.
         // NB: In a child list planned again, the boxes of its children are entries of the list, which the list keeps or
         //     drops.
@@ -2930,36 +2921,31 @@ impl<'a> Planner<'a> {
             self.stale_subtrees.push((element, StaleSubtreeScope::Inclusive));
         }
         let counters = self.element_counters(element, may_change_counters);
-        match &counters {
+        let enters_counter_children = matches!(counters, OwnerCounters::Placed(_));
+        match counters {
             OwnerCounters::Placed(placed) => self.counters.enter_children(placed),
             OwnerCounters::AfterCommit { in_tree_order } => self.events.push(PlanEvent::ResolveCounters {
                 element,
                 may_change_counters,
-                in_tree_order: *in_tree_order,
+                in_tree_order,
             }),
             OwnerCounters::Entered => unreachable!("only a job's walk starts below an element"),
         }
         let parent = self.current_parent();
-        if !content_visibility_hidden {
-            self.plan_pseudo_element(element, GENERATED_FOR_BEFORE, parent, ChildPosition::Append, None);
-            if let Some(shadow_root) = engine.shadow_root_of(element) {
-                self.plan_dom_children(shadow_root);
-                self.answer_marks_of_flattened_node(shadow_root);
-            } else if lays_out_dom_children {
-                self.plan_dom_children(element);
-            }
+        // NB: content-visibility has no effect on an element without a principal box, so the children get their boxes
+        //     whatever its value.
+        self.plan_pseudo_element(element, GENERATED_FOR_BEFORE, parent, ChildPosition::Append);
+        if let Some(shadow_root) = shadow_root {
+            self.plan_dom_children(shadow_root, first_child);
+            self.answer_marks_of_flattened_node(shadow_root);
+        } else if first_child.is_some() {
+            self.plan_dom_children(element, first_child);
         }
         if has_assigned_nodes {
-            if content_visibility_hidden {
-                self.clear_assigned_slottables(element);
-            } else {
-                self.plan_assigned_slottables(element);
-            }
+            self.plan_assigned_slottables(assigned_nodes);
         }
-        if !content_visibility_hidden {
-            self.plan_pseudo_element(element, GENERATED_FOR_AFTER, parent, ChildPosition::Append, None);
-        }
-        if matches!(counters, OwnerCounters::Placed(_)) {
+        self.plan_pseudo_element(element, GENERATED_FOR_AFTER, parent, ChildPosition::Append);
+        if enters_counter_children {
             self.counters
                 .leave_children(self.arena, self.engine, self.arena.counters_sets());
         }
@@ -2994,7 +2980,7 @@ impl<'a> Planner<'a> {
         &mut self,
         referrer: StyleNodeID,
         node: NodeSlotId,
-        svg_attributes: crate::layout::svg_formatting_context::SvgAttributeFacts,
+        references: &crate::layout::svg_formatting_context::SvgStyleReferences,
     ) {
         let reference = |atom, required_fact: u32| {
             self.arena
@@ -3003,31 +2989,33 @@ impl<'a> Planner<'a> {
         };
         let masks = [
             reference(
-                svg_attributes.mask_reference_atom,
+                references.mask_reference_atom,
                 element_adjustment_fact::IS_SVG_MASK_ELEMENT,
             ),
             reference(
-                svg_attributes.clip_path_reference_atom,
+                references.clip_path_reference_atom,
                 element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT,
             ),
         ];
         let patterns = [
             reference(
-                svg_attributes.fill_reference_atom,
+                references.fill_reference_atom,
                 element_adjustment_fact::IS_SVG_PATTERN_ELEMENT,
             ),
             reference(
-                svg_attributes.stroke_reference_atom,
+                references.stroke_reference_atom,
                 element_adjustment_fact::IS_SVG_PATTERN_ELEMENT,
             ),
         ];
         for resource in masks.into_iter().flatten() {
             self.plan_svg_resource_with_forced_root(referrer, node, resource);
         }
+        // NB: Only an outermost svg element publishes the masks of more than one mask layer.
+        self.plan_css_box_mask_layer_resources(referrer, node);
         let marker_fragments = [
-            svg_attributes.marker_start_reference_atom,
-            svg_attributes.marker_mid_reference_atom,
-            svg_attributes.marker_end_reference_atom,
+            references.marker_start_reference_atom,
+            references.marker_mid_reference_atom,
+            references.marker_end_reference_atom,
         ];
         for (index, &fragment) in marker_fragments.iter().enumerate() {
             // NB: Marker positions that reference the same fragment share one resource box.
@@ -3084,17 +3072,38 @@ impl<'a> Planner<'a> {
         self.layout_svg_resource_with_forced_root = enclosing_mode;
     }
 
-    /// Plans the box of the `<clipPath>` that `atom` names, which the `clip-path` of `element` or of one of its
-    /// pseudo-elements references, as a child of `node`, the CSS box that references it.
-    fn plan_css_box_clip_path(&mut self, element: StyleNodeID, node: NodeSlotId, atom: u32) {
-        let Some(clip_path) = self.arena.element_by_svg_reference(element, atom).filter(|&resolved| {
-            self.engine.element_adjustment_facts(resolved) & element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT != 0
-        }) else {
+    /// Plans the box of each mask that the mask layers of `element`, a CSS box with more than one mask layer, name, as a
+    /// child of its box, `node`. Layers that name the same mask share its box.
+    fn plan_css_box_mask_layer_resources(&mut self, element: StyleNodeID, node: NodeSlotId) {
+        let mut masks: smallvec::SmallVec<[StyleNodeID; 2]> = smallvec::SmallVec::new();
+        for &atom in self.arena.style_node_css_box_mask_layer_references(element) {
+            if let Some(mask) = self.arena.element_by_svg_reference(element, atom).filter(|&resolved| {
+                self.engine.element_adjustment_facts(resolved) & element_adjustment_fact::IS_SVG_MASK_ELEMENT != 0
+            }) && !masks.contains(&mask)
+            {
+                masks.push(mask);
+            }
+        }
+        for mask in masks {
+            let in_unit_list = std::mem::take(&mut self.in_unit_list);
+            let preceding_content_length = self.preceding_content.len();
+            self.plan_svg_resource_with_forced_root(element, node, mask);
+            self.preceding_content.truncate(preceding_content_length);
+            self.in_unit_list = in_unit_list;
+        }
+    }
+
+    fn plan_css_box_resource(&mut self, element: StyleNodeID, node: NodeSlotId, atom: u32, required_fact: u32) {
+        let Some(resource) = self
+            .arena
+            .element_by_svg_reference(element, atom)
+            .filter(|&resolved| self.engine.element_adjustment_facts(resolved) & required_fact != 0)
+        else {
             return;
         };
         let in_unit_list = std::mem::take(&mut self.in_unit_list);
         let preceding_content_length = self.preceding_content.len();
-        self.plan_svg_resource_with_forced_root(element, node, clip_path);
+        self.plan_svg_resource_with_forced_root(element, node, resource);
         self.preceding_content.truncate(preceding_content_length);
         self.in_unit_list = in_unit_list;
     }
@@ -3156,17 +3165,16 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Plans the nodes assigned to the slot `slot`, in flat tree order.
-    fn plan_assigned_slottables(&mut self, slot: StyleNodeID) {
-        for index in 0..self.engine.assigned_node_count(slot) {
-            self.plan_node(self.engine.assigned_node(slot, index));
+    /// Plans the nodes assigned to a slot, in flat tree order.
+    fn plan_assigned_slottables(&mut self, nodes: &[StyleNodeID]) {
+        for &node in nodes {
+            self.plan_node(node);
         }
     }
 
-    /// Clears what the nodes assigned to the slot `slot` held, for a slot whose own box hides its content.
-    fn clear_assigned_slottables(&mut self, slot: StyleNodeID) {
-        for index in 0..self.engine.assigned_node_count(slot) {
-            let node = self.engine.assigned_node(slot, index);
+    /// Clears what the nodes assigned to a slot held, for a slot whose own box hides its content.
+    fn clear_assigned_slottables(&mut self, nodes: &[StyleNodeID]) {
+        for &node in nodes {
             self.stale_subtrees
                 .push((node, StaleSubtreeScope::InclusiveBoundedToRoot));
         }
@@ -3181,12 +3189,11 @@ impl<'a> Planner<'a> {
         generated_for: u8,
         parent: NodeSlotId,
         position: ChildPosition,
-        marker: Option<(ContentCounters, usize)>,
     ) {
         let Some(shape) = self.pseudo_element_box_shape(element, generated_for, parent) else {
             return;
         };
-        self.plan_pseudo_element_box(element, generated_for, parent, position, marker, shape);
+        self.plan_pseudo_element_box(element, generated_for, parent, position, None, shape);
     }
 
     // NB: Kept out of line, as most elements have no pseudo-element box, so that the walk over them stays small.
@@ -3345,7 +3352,7 @@ impl<'a> Planner<'a> {
             && box_facts & (box_fact::TABLE_INSIDE | box_fact::TABLE_NON_ROOT) == 0
             && style_view.is_some_and(|style| crate::painting::style_queries::clip_path_is_url(style.mask()))
         {
-            let references = self.arena.style_node_svg_attribute_facts(element);
+            let references = self.arena.style_node_svg_attribute_facts(element).style_references();
             let atom = if generated_for == GENERATED_FOR_BEFORE {
                 references.before_clip_path_reference_atom
             } else {
@@ -3354,7 +3361,7 @@ impl<'a> Planner<'a> {
             // The box the pseudo-element's box goes in counts too, unless the walk is in its child list already.
             let element_box_above = u32::from(!self.tree.is_open_parent(parent));
             self.element_boxes_above_walk += element_box_above;
-            self.plan_css_box_clip_path(element, node, atom);
+            self.plan_css_box_resource(element, node, atom, element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT);
             self.element_boxes_above_walk -= element_box_above;
         }
     }
@@ -3382,6 +3389,7 @@ impl<'a> Planner<'a> {
         let tree_scope = engine.counter_style_tree_scope(element);
         let display = view.display();
         let keeps_empty_text = display.is_inline_outside() && display.is_flow_inside();
+        let combines_text_upright = view.combines_text_upright();
 
         if shape.kind == NodeKind::ListItemBox {
             self.plan_nested_list_marker(element, generated_for, node, view, counters, tree_scope);
@@ -3395,6 +3403,7 @@ impl<'a> Planner<'a> {
                 owner,
                 ContentRecord {
                     shows_counter_value,
+                    names_list_item_counter: false,
                     accessible_text: AccessibleText::Unchanged,
                 },
             ));
@@ -3412,8 +3421,13 @@ impl<'a> Planner<'a> {
                 }
                 MarkerContent::String(string) => {
                     if keeps_empty_text || !string.is_empty() {
-                        let row = self.push_generated_text_row(element, generated_for);
-                        self.place(node, row, true, ChildPosition::Append);
+                        let row = self.place_generated_text(
+                            element,
+                            generated_for,
+                            node,
+                            combines_text_upright && !string.is_empty(),
+                            &mut None,
+                        );
                         self.content.texts.push((row, string.to_vec()));
                     }
                     None
@@ -3422,8 +3436,7 @@ impl<'a> Planner<'a> {
                     if shows_counter_value {
                         self.report_list_item_counter_rendering(element);
                     }
-                    let row = self.push_generated_text_row(element, generated_for);
-                    self.place(node, row, true, ChildPosition::Append);
+                    let row = self.place_generated_text(element, generated_for, node, combines_text_upright, &mut None);
                     Some(self.push_pending_content(PendingContent {
                         owner,
                         kind: PendingKind::MarkerCounter(counter_style),
@@ -3453,6 +3466,7 @@ impl<'a> Planner<'a> {
             generates_content && resolved.is_list && shape.decision != PseudoElementDecision::ContentReplacement;
         let flags_before_items = self.tree.node(node).flags();
         let mut rows = Vec::new();
+        let mut composition = None;
         let mut is_pending = matches!(resolved.accessible_text, AccessibleText::Pending);
         for item in &resolved.items {
             if !decision_makes_items {
@@ -3464,24 +3478,30 @@ impl<'a> Planner<'a> {
                         rows.push(NodeSlotId::INVALID);
                         continue;
                     }
-                    let row = self.push_generated_text_row(element, generated_for);
-                    self.place(node, row, true, ChildPosition::Append);
+                    let row = self.place_generated_text(
+                        element,
+                        generated_for,
+                        node,
+                        combines_text_upright && !text.is_empty(),
+                        &mut composition,
+                    );
                     self.content.texts.push((row, text.clone()));
                     row
                 }
                 ContentItem::Text { text: None, .. } => {
                     is_pending = true;
-                    let row = self.push_generated_text_row(element, generated_for);
-                    self.place(node, row, true, ChildPosition::Append);
-                    row
+                    self.place_generated_text(element, generated_for, node, combines_text_upright, &mut composition)
                 }
-                ContentItem::Image(content_index) => self.place_generated_image(
-                    element,
-                    generated_for,
-                    node,
-                    node,
-                    super::GeneratedImage::Content(*content_index as u32),
-                ),
+                ContentItem::Image(content_index) => {
+                    composition = None;
+                    self.place_generated_image(
+                        element,
+                        generated_for,
+                        node,
+                        node,
+                        super::GeneratedImage::Content(*content_index as u32),
+                    )
+                }
             };
             rows.push(row);
         }
@@ -3493,6 +3513,7 @@ impl<'a> Planner<'a> {
                 owner,
                 ContentRecord {
                     shows_counter_value: resolved.shows_counter_value,
+                    names_list_item_counter: resolved.renders_list_item_counter_value,
                     accessible_text: resolved.accessible_text,
                 },
             ));
@@ -3582,7 +3603,14 @@ impl<'a> Planner<'a> {
             }
             MarkerContent::String(string) => {
                 let row = self.push_generated_text_row(element, generated_for);
-                self.tree.attach(marker, row, NodeSlotId::INVALID);
+                let holder = if marker_style.combines_text_upright() && !string.is_empty() {
+                    let composition = self.push_generated_text_combine(element, marker);
+                    self.tree.attach(marker, composition, NodeSlotId::INVALID);
+                    composition
+                } else {
+                    marker
+                };
+                self.tree.attach(holder, row, NodeSlotId::INVALID);
                 self.content.texts.push((row, string.to_vec()));
                 row
             }
@@ -3595,7 +3623,14 @@ impl<'a> Planner<'a> {
                     self.report_list_item_counter_rendering(element);
                 }
                 let row = self.push_generated_text_row(element, generated_for);
-                self.tree.attach(marker, row, NodeSlotId::INVALID);
+                let holder = if marker_style.combines_text_upright() {
+                    let composition = self.push_generated_text_combine(element, marker);
+                    self.tree.attach(marker, composition, NodeSlotId::INVALID);
+                    composition
+                } else {
+                    marker
+                };
+                self.tree.attach(holder, row, NodeSlotId::INVALID);
                 self.push_pending_content(PendingContent {
                     owner: CounterOwner { element, generated_for },
                     kind: PendingKind::MarkerCounter(counter_style),
@@ -3610,7 +3645,7 @@ impl<'a> Planner<'a> {
                 row
             }
         };
-        debug_assert_eq!(self.tree.node(item).parent(), marker);
+        debug_assert!(!self.tree.node(item).parent().is_invalid());
         self.tree.set_flag(marker, NodeFlag::ChildrenAreInline, true);
     }
 
@@ -3628,17 +3663,57 @@ impl<'a> Planner<'a> {
             box_fact::INLINE_OUTSIDE,
         );
         text_node.generated_for = generated_for;
-        let row = self.tree.push(text_node);
-        self.tree.set_columns(
-            row,
-            super::RowColumns {
-                style_record: 0,
-                style_node: Some(element),
-                unique_node_id: self.engine.element_unique_node_id(element),
-                ..Default::default()
+        let row = self.tree.push_with(text_node, |_| super::RowColumns {
+            style_node: Some(element),
+            unique_node_id: self.engine.element_unique_node_id(element),
+            ..Default::default()
+        });
+        self.content.text_rows.push(row);
+        row
+    }
+
+    /// Makes the row of a composition that generated text of a pseudo-element of `element` is set in, which takes its
+    /// style from that of `style_parent`.
+    fn push_generated_text_combine(&mut self, element: StyleNodeID, style_parent: NodeSlotId) -> NodeSlotId {
+        let kind = super::TextWrapperKind::TextCombine;
+        let node_kind = kind.node_kind();
+        let composition = self.tree.push(PlanNode::new(
+            node_kind,
+            node_facts::construction_flags(node_kind, true, 0) | NodeFlag::ChildrenAreInline as u32,
+            kind.box_facts(),
+        ));
+        self.commit_one_by_one(
+            composition,
+            OneByOneRowSource::GeneratedTextCombine {
+                generator: element,
+                style_parent,
             },
         );
-        self.content.text_rows.push(row);
+        composition
+    }
+
+    /// Makes the row of a text of generated content and places it in `node`, a pseudo-element's box. Consecutive
+    /// texts that are combined upright share the box in `composition`.
+    fn place_generated_text(
+        &mut self,
+        element: StyleNodeID,
+        generated_for: u8,
+        node: NodeSlotId,
+        combines_text_upright: bool,
+        composition: &mut Option<NodeSlotId>,
+    ) -> NodeSlotId {
+        let row = self.push_generated_text_row(element, generated_for);
+        // NB: An empty text makes no composition, but stays in one that texts before it made.
+        if !combines_text_upright && composition.is_none() {
+            self.place(node, row, true, ChildPosition::Append);
+            return row;
+        }
+        let holder = *composition.get_or_insert_with(|| {
+            let holder = self.push_generated_text_combine(element, node);
+            self.place(node, holder, true, ChildPosition::Append);
+            holder
+        });
+        self.tree.attach(holder, row, NodeSlotId::INVALID);
         row
     }
 
@@ -3844,36 +3919,60 @@ impl<'a> Planner<'a> {
     fn plan_text(&mut self, text: StyleNodeID) {
         let engine = self.engine;
         let parent = self.current_parent();
+        let parent_box = self.tree.node(parent);
+        let dom_parent = engine.text_parent(text);
+        let text_flags = engine.text_flags(text);
+        let text_is_ascii_whitespace = text_flags.is_ascii_whitespace();
+        let collapses = text_is_ascii_whitespace && engine.text_collapses_white_space(text, dom_parent) == Some(true);
         // NB: See plan_element_box_descendants(): a table-column-group keeps only its table-column children.
-        if self.tree.node(parent).kind() == NodeKind::FrameSetBox || self.in_column_group_list {
-            self.note_text_without_box(text);
+        if parent_box.kind() == NodeKind::FrameSetBox
+            || self.in_column_group_list
+            || (text_is_ascii_whitespace
+                && !self.whitespace_text_needs_box(
+                    parent_box,
+                    dom_parent,
+                    collapses,
+                    text_flags.is_in_user_agent_shadow_tree(),
+                ))
+        {
+            // Even without a box, nonempty collapsing white space affects the next text.
+            if collapses && !text_flags.is_empty() {
+                self.preceding_content.push(PrecedingContent::Text {
+                    ends_in_collapsible_white_space: true,
+                });
+            }
             self.note_stale_text(text);
             return;
         }
-        let text_is_ascii_whitespace = engine.text_is_ascii_whitespace(text);
-        if text_is_ascii_whitespace && !self.whitespace_text_needs_box(parent, text) {
-            self.note_text_without_box(text);
-            self.note_stale_text(text);
-            return;
-        }
-        let facts = engine.text_style_parent_facts(text);
+        // A kept text and a new one affect the next sibling in the same way.
+        self.preceding_content.push(PrecedingContent::Text {
+            ends_in_collapsible_white_space: text_flags.ends_in_white_space()
+                && engine.text_collapses_white_space(text, dom_parent) == Some(true),
+        });
+        let facts = engine.text_style_parent_facts(text, dom_parent);
         let needs_style_wrapper = crate::layout::tree_builder::display_contents_text_needs_style_wrapper(
             facts.has_style_parent,
             facts.parent_display_is_contents,
             text_is_ascii_whitespace,
             facts.parent_collapses_whitespace,
         );
-        if self.in_unit_list && self.plan_kept_text(text, needs_style_wrapper) {
+        // NB: SVG lays out its text by itself, without compositions.
+        let combines_text_upright = facts.parent_combines_text_upright
+            && (needs_style_wrapper || !facts.parent_display_is_contents)
+            && !self.tree.node(parent).is_svg_content();
+        let wrapper_kind = if combines_text_upright {
+            Some(super::TextWrapperKind::TextCombine)
+        } else {
+            needs_style_wrapper.then_some(super::TextWrapperKind::DisplayContents)
+        };
+        if self.in_unit_list && self.plan_kept_text(text, wrapper_kind) {
             return;
         }
-        let construction_facts = engine.element_construction_facts(text);
-        let mut flags = node_facts::construction_flags(NodeKind::TextNode, false, construction_facts);
-        let is_in_user_agent_shadow_tree =
-            construction_facts & element_construction_fact::IS_IN_USER_AGENT_SHADOW_TREE != 0;
+        let mut flags = node_facts::construction_flags(NodeKind::TextNode, false, text_flags.construction_facts());
         if crate::layout::tree_builder::text_produces_line_box_fragment_when_empty(
             engine,
-            text,
-            is_in_user_agent_shadow_tree,
+            dom_parent,
+            text_flags.is_in_user_agent_shadow_tree(),
         ) {
             flags |= NodeFlag::ProducesLineBoxFragmentWhenEmpty as u32;
         }
@@ -3881,44 +3980,36 @@ impl<'a> Planner<'a> {
             flags |= NodeFlag::HasScrollOffset as u32;
         }
         let mut text_facts = box_fact::INLINE_OUTSIDE;
-        if let Some(parent) = engine
-            .text_parent(text)
-            .filter(|parent| parent.element_index().is_some())
-            && !engine.publishes_no_pseudo_element_records(parent)
+        if let Some(parent) = dom_parent.filter(|parent| parent.element_index().is_some())
             && self.engine.publishes_highlight_style(parent)
         {
             text_facts |= box_fact::PARENT_HOLDS_HIGHLIGHT_STYLE;
         }
         self.places_boxes_of_unbound_nodes |= self.arena.bound_row(text).is_invalid();
-        let text_node = self.tree.push(PlanNode::new(NodeKind::TextNode, flags, text_facts));
-        *self.tree.row_mut(text_node).dom_paint_facts.get_mut() = engine.node_dom_paint_facts(text);
-        self.tree.set_columns(
-            text_node,
-            super::RowColumns {
-                style_record: 0,
-                style_node: Some(text),
-                unique_node_id: 0,
-                ..Default::default()
-            },
-        );
-        if needs_style_wrapper {
+        let text_node = self
+            .tree
+            .push_with(PlanNode::new(NodeKind::TextNode, flags, text_facts), |row| {
+                *row.dom_paint_facts.get_mut() = engine.node_dom_paint_facts(text);
+                super::RowColumns {
+                    style_node: Some(text),
+                    ..Default::default()
+                }
+            });
+        if let Some(kind) = wrapper_kind {
             // NB: The children of the wrapper are derived as the commit attaches them, as the wrapper's style is.
+            let node_kind = kind.node_kind();
             let wrapper = self.tree.push(PlanNode::new(
-                NodeKind::InlineNode,
-                node_facts::construction_flags(NodeKind::InlineNode, true, 0) | NodeFlag::ChildrenAreInline as u32,
-                box_facts_of_display(FfiDisplay::outside_and_inside(
-                    crate::css::css_enums::display_outside::INLINE,
-                    crate::css::css_enums::display_inside::FLOW,
-                    false,
-                )) | box_fact::HAS_STYLE
-                    | box_fact::OWN_CHILDREN_DERIVED_ON_COMMIT,
+                node_kind,
+                node_facts::construction_flags(node_kind, true, 0) | NodeFlag::ChildrenAreInline as u32,
+                kind.box_facts(),
             ));
             self.place(parent, wrapper, true, ChildPosition::Append);
             self.commit_one_by_one(
                 wrapper,
-                OneByOneRowSource::DisplayContentsTextWrapper {
+                OneByOneRowSource::TextWrapper {
                     text,
                     record: facts.style_record,
+                    kind,
                 },
             );
             self.tree.attach(wrapper, text_node, NodeSlotId::INVALID);
@@ -3926,13 +4017,12 @@ impl<'a> Planner<'a> {
             self.place(parent, text_node, true, ChildPosition::Append);
         }
         self.list_text_row(text_node, text);
-        self.note_text_with_box(text);
     }
 
     /// Plans `text`, an entry of the child list the walk plans again that renders, as the box it has, if the walk can keep
     /// it (see [`Self::keepable_row`]), and answers whether it did. A text whose box a `::first-letter` or a writing
     /// suggestion split is built again, which splits it again.
-    fn plan_kept_text(&mut self, text: StyleNodeID, needs_style_wrapper: bool) -> bool {
+    fn plan_kept_text(&mut self, text: StyleNodeID, wrapper_kind: Option<super::TextWrapperKind>) -> bool {
         let Some((row, entry_top)) = self.keepable_row(text) else {
             return false;
         };
@@ -3940,31 +4030,24 @@ impl<'a> Planner<'a> {
         if arena.text_has_source_range(row) || arena.data(row).kind.get() != NodeKind::TextNode {
             return false;
         }
-        let has_style_wrapper = entry_top != row;
-        if has_style_wrapper != needs_style_wrapper {
+        let kept_wrapper_kind = (entry_top != row).then(|| arena.text_wrapper_kind(entry_top)).flatten();
+        if kept_wrapper_kind != wrapper_kind {
+            // NB: A restyle of the parent that starts or stops combining its text doesn't mark the text.
+            let combining_changed =
+                [kept_wrapper_kind, wrapper_kind].contains(&Some(super::TextWrapperKind::TextCombine));
             assert!(
-                !self.unit.is_some_and(|unit| unit.verifies_kept_boxes),
+                combining_changed || !self.unit.is_some_and(|unit| unit.verifies_kept_boxes),
                 "the kept layout box of {text:?} is not in the style wrapper a fresh build makes"
             );
             return false;
         }
         let top = arena.data(entry_top);
-        let facts = if has_style_wrapper {
-            box_facts_of_display(FfiDisplay::outside_and_inside(
-                crate::css::css_enums::display_outside::INLINE,
-                crate::css::css_enums::display_inside::FLOW,
-                false,
-            )) | box_fact::HAS_STYLE
-                | box_fact::OWN_CHILDREN_DERIVED_ON_COMMIT
-        } else {
-            box_fact::INLINE_OUTSIDE
-        };
+        let facts = wrapper_kind.map_or(box_fact::INLINE_OUTSIDE, super::TextWrapperKind::box_facts);
         let node = PlanNode {
             style: top.style.get(),
             ..PlanNode::new(top.kind.get(), top.flags.get(), facts)
         };
         self.place_kept_row(entry_top, node, false);
-        self.note_text_with_box(text);
         true
     }
 
@@ -3996,7 +4079,7 @@ impl<'a> Planner<'a> {
     fn layout_parent_holds_no_children(&self, element: StyleNodeID) -> bool {
         let mut ancestor = self.arena.flat_tree_parent(element);
         while let Some(current) = ancestor {
-            let prepared = prepare_element(self.engine, self.arena, current, false, false);
+            let prepared = prepare_element(self.engine, self.arena, current, false, false, None);
             let Some(style) = prepared.style else {
                 return false;
             };
@@ -4012,26 +4095,6 @@ impl<'a> Planner<'a> {
         false
     }
 
-    /// A text's contribution to what comes before later white space texts among its layout parent's boxes.
-    fn text_preceding_content(&self, text: StyleNodeID, has_box: bool) -> Option<PrecedingContent> {
-        let engine = self.engine;
-        let (is_empty, ends_in_white_space) = engine.text_data_ends(text);
-        let is_collapsing_whitespace =
-            engine.text_is_ascii_whitespace(text) && !is_empty && engine.text_collapses_white_space(text) == Some(true);
-        if is_collapsing_whitespace {
-            return Some(PrecedingContent::Text {
-                ends_in_collapsible_white_space: true,
-            });
-        }
-        if !has_box {
-            return None;
-        }
-        Some(PrecedingContent::Text {
-            ends_in_collapsible_white_space: ends_in_white_space
-                && engine.text_collapses_white_space(text) == Some(true),
-        })
-    }
-
     /// Notes that the text node `text` gets no box, which clears what it held. A text that holds no box and no layout
     /// tree update mark holds nothing to clear.
     fn note_stale_text(&mut self, text: StyleNodeID) {
@@ -4040,20 +4103,8 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn note_text_with_box(&mut self, text: StyleNodeID) {
-        if let Some(content) = self.text_preceding_content(text, true) {
-            self.preceding_content.push(content);
-        }
-    }
-
-    fn note_text_without_box(&mut self, text: StyleNodeID) {
-        if let Some(content) = self.text_preceding_content(text, false) {
-            self.preceding_content.push(content);
-        }
-    }
-
-    /// The nearest box before a text among the boxes of `layout_parent`.
-    fn preceding_box(&self, layout_parent: NodeSlotId) -> PrecedingBox {
+    /// The nearest box before a text among the boxes of `parent`.
+    fn preceding_box(&self, parent: PlannedBox<'_>) -> PrecedingBox {
         for content in self.preceding_content[self.preceding_content_start..].iter().rev() {
             match *content {
                 PrecedingContent::Text {
@@ -4066,7 +4117,7 @@ impl<'a> Planner<'a> {
                 PrecedingContent::Box(node) => {
                     let data = self.tree.node(node);
                     if crate::layout::tree_builder::node_kind_is_node_with_style(data.kind())
-                        && self.tree.is_out_of_flow_child_of(layout_parent, node)
+                        && data.is_out_of_flow_child_of(&parent)
                     {
                         continue;
                     }
@@ -4086,16 +4137,19 @@ impl<'a> Planner<'a> {
         PrecedingBox::Nothing
     }
 
-    /// Whether the text node `text`, which holds nothing but white space, gets a box among the children of
-    /// `layout_parent`.
-    fn whitespace_text_needs_box(&self, layout_parent: NodeSlotId, text: StyleNodeID) -> bool {
+    /// Whether a text node holding only white space gets a box among the children of this layout parent.
+    fn whitespace_text_needs_box(
+        &self,
+        parent: PlannedBox<'_>,
+        dom_parent: Option<StyleNodeID>,
+        collapses: bool,
+        is_in_user_agent_shadow_tree: bool,
+    ) -> bool {
         let engine = self.engine;
-        let parent = self.tree.node(layout_parent);
         if parent.is_svg_content() {
             // SVG renders text only inside a text content element.
-            let mut ancestor = layout_parent;
+            let mut node = parent;
             loop {
-                let node = self.tree.node(ancestor);
                 match node.kind() {
                     NodeKind::SVGTextBox | NodeKind::SVGTextPathBox => return true,
                     NodeKind::SVGSVGBox => return false,
@@ -4104,7 +4158,7 @@ impl<'a> Planner<'a> {
                 if node.parent().is_invalid() {
                     break;
                 }
-                ancestor = node.parent();
+                node = self.tree.node(node.parent());
             }
             // Above the plan's root, the ancestors are rows of the tree.
             let mut row = self.arena.data(self.shared.root_row).parent.get();
@@ -4117,16 +4171,16 @@ impl<'a> Planner<'a> {
             }
             return false;
         }
-        if engine.text_collapses_white_space(text) != Some(true)
+        if !collapses
             || crate::layout::tree_builder::text_produces_line_box_fragment_when_empty(
                 engine,
-                text,
-                engine.text_is_in_user_agent_shadow_tree(text),
+                dom_parent,
+                is_in_user_agent_shadow_tree,
             )
         {
             return true;
         }
-        let preceding = self.preceding_box(layout_parent);
+        let preceding = self.preceding_box(parent);
         if parent.has_fact(box_fact::FLEX_OR_GRID_INSIDE | box_fact::MATH_INSIDE) {
             // Only white space that continues a run of text joins an item; a run of nothing but white space is none.
             return preceding
@@ -4176,6 +4230,14 @@ pub(crate) struct PreparedElement {
     style: Option<PreparedStyle>,
 }
 
+/// Published records are immutable throughout the walk. Reuse their box facts
+/// across elements of a list, keeping the facts of each element and box separate.
+/// Each job has its own entries, indexed by slot and checked by full identity.
+#[derive(Default)]
+struct StyleSummaries {
+    entries: [Option<(u64, super::style_summary::StyleBoxSummary)>; 16],
+}
+
 #[derive(Clone, Copy)]
 struct PreparedStyle {
     record: u64,
@@ -4193,7 +4255,7 @@ struct PreparedStyle {
 struct PreparedBox {
     kind: NodeKind,
     construction_facts: u32,
-    publishes_no_pseudo_element_records: bool,
+    pseudos: LayoutPseudoElements,
     has_style_containment: bool,
     flags: u32,
     /// See [`box_fact`].
@@ -4214,6 +4276,7 @@ struct StampedRow {
     flags: u32,
     element_facts: u8,
     dom_paint_facts: u8,
+    establishes_block_context: bool,
     spans: crate::css::style::tree::TableSpans,
     unique_node_id: i64,
 }
@@ -4228,6 +4291,38 @@ struct BoxShape {
     display: FfiDisplay,
 }
 
+impl BoxShape {
+    /// Whether a box of this shape differs from one of the shape `other` in how it lays out its children alone: as
+    /// blocks and lines, as flex items or as grid items. Such a box can become the other in place, as the build plans
+    /// its child list again.
+    fn differs_in_layout_of_children_only(self, other: Self) -> bool {
+        let lays_out_children_as_flow_or_items = |shape: Self| {
+            matches!(shape.kind, NodeKind::BlockContainer | NodeKind::Box)
+                && shape.display.is_outside_and_inside()
+                && !shape.display.is_list_item()
+                && (shape.display.is_flow_inside()
+                    || shape.display.is_flow_root_inside()
+                    || shape.display.is_flex_inside()
+                    || shape.display.is_grid_inside())
+        };
+        self.flags == other.flags
+            && self.flags & NodeFlag::UsesButtonLayout as u32 == 0
+            && self.display.outside == other.display.outside
+            && lays_out_children_as_flow_or_items(self)
+            && lays_out_children_as_flow_or_items(other)
+    }
+}
+
+/// The kind of the principal box a fresh build makes for `element`, if any.
+pub(crate) fn fresh_box_kind(
+    engine: &RetainedState,
+    arena: &LayoutNodeArena,
+    element: StyleNodeID,
+) -> Option<NodeKind> {
+    let prepared = prepare_element(engine, arena, element, false, false, None);
+    Some(prepared.style?.principal_box?.kind)
+}
+
 /// The shape of the principal box a fresh build makes from `style`, if any.
 fn fresh_box_shape(style: &PreparedStyle) -> Option<BoxShape> {
     let principal_box = style.principal_box.as_ref()?;
@@ -4238,11 +4333,11 @@ fn fresh_box_shape(style: &PreparedStyle) -> Option<BoxShape> {
     })
 }
 
-/// The shape of the box `row` as the style it shows makes it.
+/// The shape of the box `row` as the build that last planned its children made it.
 fn row_box_shape(arena: &LayoutNodeArena, row: NodeSlotId) -> Option<BoxShape> {
     let data = arena.data(row);
     let (kind, flags) = (data.kind.get(), data.flags.get() & NodeFlag::CONSTRUCTION);
-    let display = arena.style_view(row)?.display();
+    let display = arena.layout_children_were_built_for(row)?.display;
     Some(BoxShape {
         kind,
         flags,
@@ -4258,6 +4353,7 @@ fn prepare_element(
     element: StyleNodeID,
     layout_svg_resource_with_forced_root: bool,
     layout_svg_pattern: bool,
+    summaries: Option<&mut StyleSummaries>,
 ) -> PreparedElement {
     let inputs = engine.element_layout_inputs(element);
     let type_facts = inputs.adjustment_facts;
@@ -4267,8 +4363,20 @@ fn prepare_element(
             style: None,
         };
     };
-    let summary = published.summary();
     let record = published.raw;
+    let summary = if let Some(summaries) = summaries {
+        let slot = &mut summaries.entries[record as usize % 16];
+        match *slot {
+            Some((key, summary)) if key == record => summary,
+            _ => {
+                let summary = published.summary();
+                *slot = Some((record, summary));
+                summary
+            }
+        }
+    } else {
+        published.summary()
+    };
     let box_kind = inputs.box_kind;
     let mut published_display = summary.display;
 
@@ -4333,8 +4441,7 @@ fn prepare_element(
             style: Some(prepared_style),
         };
     };
-    let publishes_no_pseudo_element_records = engine.publishes_no_pseudo_element_records(element);
-    let holds_highlight_style = !publishes_no_pseudo_element_records && engine.publishes_highlight_style(element);
+    let pseudos = engine.layout_pseudo_elements(element);
     let groups = published.payloads;
     let mut flags = node_facts::construction_flags(kind, false, construction_facts);
     // A media element renders the children of its shadow root, such as its controls.
@@ -4343,25 +4450,40 @@ fn prepare_element(
     }
     let mut box_facts = summary.box_facts;
     let display = used_display_of_box(kind, flags, published_display);
-    box_facts = (box_facts & !box_fact::OF_DISPLAY) | box_facts_of_display(display);
+    // The style summary already describes the computed display. Only a box
+    // using a different display needs to replace those facts.
+    if display != summary.display {
+        box_facts = (box_facts & !box_fact::OF_DISPLAY) | box_facts_of_display(display);
+    }
     box_facts |= item_context_facts(kind, flags, display);
-    // NB: A row of a kind its element asks for itself, or whose display the build adjusts, is made by the builder's
-    //     own steps, which the planned row's facts do not cover.
-    if box_kind != ElementBoxKind::FromDisplay
-        || layout_kind != ElementLayoutKind::Normal
-        || display != published_display
-        || flags & NodeFlag::IsReplacedElement as u32 != 0
-    {
+    // Leave display adjustments and special construction steps to the builder.
+    // Checkboxes and radio buttons take their widget kind and replaced-element
+    // flags from construction. The plan already writes these and enrolls the
+    // row for replaced content sync, including when appearance hides the widget.
+    let can_stamp_kind = match box_kind {
+        ElementBoxKind::FromDisplay
+        | ElementBoxKind::SvgGraphics
+        | ElementBoxKind::SvgGeometry
+        | ElementBoxKind::SvgText
+        | ElementBoxKind::SvgTextPath => flags & NodeFlag::IsReplacedElement as u32 == 0,
+        ElementBoxKind::InputCheckBox | ElementBoxKind::InputRadioButton => {
+            matches!(
+                kind,
+                NodeKind::CheckBox | NodeKind::RadioButton | NodeKind::BlockContainer
+            )
+        }
+        _ => false,
+    };
+    if !can_stamp_kind || layout_kind != ElementLayoutKind::Normal || display != published_display {
         box_facts |= box_fact::STAMPED_BY_BUILDER;
     }
-    // NB: The builder's own steps adjust a replaced element's display, which its children are derived from.
-    if box_facts & box_fact::STAMPED_BY_BUILDER != 0 && flags & NodeFlag::IsReplacedElement as u32 != 0 {
+    if flags & NodeFlag::IsReplacedElement as u32 != 0 {
         box_facts |= box_fact::OWN_CHILDREN_DERIVED_ON_COMMIT;
     }
     if has_content_replacement {
         box_facts |= box_fact::OWNS_CONTENT_REPLACEMENT_IMAGE;
     }
-    if holds_highlight_style {
+    if pseudos.highlight {
         box_facts |= box_fact::HOLDS_HIGHLIGHT_STYLE;
     }
     let style_facts = summary.style_facts(kind);
@@ -4374,6 +4496,7 @@ fn prepare_element(
             flags,
             element_facts: node_facts::construction_element_facts(construction_facts),
             dom_paint_facts: engine.node_dom_paint_facts(element),
+            establishes_block_context: summary.establishes_block_context,
             spans: engine.element_table_spans(element),
             unique_node_id: engine.element_unique_node_id(element),
         }
@@ -4381,7 +4504,7 @@ fn prepare_element(
     prepared_style.principal_box = Some(PreparedBox {
         kind,
         construction_facts,
-        publishes_no_pseudo_element_records,
+        pseudos,
         has_style_containment: summary.has_style_containment,
         flags,
         box_facts,

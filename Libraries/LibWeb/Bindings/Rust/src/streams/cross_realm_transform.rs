@@ -6,11 +6,10 @@
 
 //! Transferable streams, https://streams.spec.whatwg.org/#transferrable-streams, which MessagePorts carry.
 
-use core::cell::Cell;
-
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, PrimitiveString, PropertyKey, Realm,
-    Trace, Value, Vm,
+    RecordedCell, Trace, Value, Vm,
 };
 
 use crate::bindings::interface::{Ref, allocate, implementation_of, wrap};
@@ -66,7 +65,7 @@ fn add_handlers<C: Trace + Copy + 'static>(
             Ok(Value::UNDEFINED)
         },
         1,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
         None,
@@ -83,7 +82,7 @@ fn add_handlers<C: Trace + Copy + 'static>(
             Ok(Value::UNDEFINED)
         },
         1,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
         None,
@@ -109,13 +108,11 @@ fn pack_and_post_message(
     // 2. Perform ! CreateDataProperty(message, "type", type).
     let r#type = Value::from_string(PrimitiveString::create_from_ascii(vm, r#type.as_bytes()));
     message
-        .create_data_property(vm, &vm.names.type_, r#type, None, None)
+        .create_data_property(vm, &NAMES.type_, r#type, None, None)
         .must();
 
     // 3. Perform ! CreateDataProperty(message, "value", value).
-    message
-        .create_data_property(vm, &vm.names.value, value, None, None)
-        .must();
+    message.create_data_property(vm, &NAMES.value, value, None, None).must();
 
     // 4. Let targetPort be the port with which port is entangled, if any; otherwise let it be null.
     let target_port = port.entangled_port();
@@ -231,10 +228,10 @@ fn type_and_value_of_message(vm: &Vm, data: Value) -> (Gc<PrimitiveString>, Valu
     let data = data.as_object();
 
     // 3. Let type be ! Get(data, "type").
-    let r#type = data.get(vm, &vm.names.type_).must();
+    let r#type = data.get(vm, &NAMES.type_).must();
 
     // 4. Let value be ! Get(data, "value").
-    let value = data.get(vm, &vm.names.value).must();
+    let value = data.get(vm, &NAMES.value).must();
 
     // 5. Assert: type is a String.
     assert!(r#type.is_string());
@@ -246,10 +243,7 @@ fn data_clone_error(cx: &BrandedCallContext<'_>) -> Value {
     exception_value(
         cx.vm(),
         cx.realm(),
-        Exception::Dom(
-            "DataCloneError",
-            ak::Utf16String::from_ascii(b"Unable to transfer stream"),
-        ),
+        Exception::dom("DataCloneError", "Unable to transfer stream"),
     )
 }
 
@@ -365,7 +359,7 @@ pub(crate) struct CrossRealmWritableState {
     port: Ref<MessagePort>,
     controller: Ref<WritableStreamDefaultController>,
     // backpressurePromise
-    backpressure_promise: Cell<Option<StoredPromise>>,
+    backpressure_promise: RecordedCell<Option<StoredPromise>>,
 }
 
 static CROSS_REALM_WRITABLE_STATE_CLASS: EmbedderClass<CrossRealmWritableState> =
@@ -454,7 +448,7 @@ pub(crate) fn set_up_cross_realm_transform_writable(
     let state = CROSS_REALM_WRITABLE_STATE_CLASS.allocate(cx.vm(), |_| CrossRealmWritableState {
         port,
         controller,
-        backpressure_promise: Cell::new(Some(StoredPromise::create(cx.vm(), cx.realm()))),
+        backpressure_promise: RecordedCell::new(Some(StoredPromise::create(cx.vm(), cx.realm()))),
     });
 
     // 4. Add a handler for port’s message event with the following steps:

@@ -7,21 +7,19 @@
 //! AnimationEvent, https://drafts.csswg.org/css-animations-2/#interface-animationevent
 
 use core::cell::RefCell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Visitor, Vm};
+use libjs_rust::api::{Gc, Trace, Visitor, Vm};
 use libweb_rust::AnimationRecordRef;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use super::css_animation::CSSAnimation;
 use crate::animations::animation::{Animation, AnyAnimation, animation_object};
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::Inherits;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 /// The animation an event names, as its record. The event visits what keeps the record's object, or the elements the
 /// record names, alive.
@@ -78,8 +76,9 @@ pub(crate) struct AnimationEventInit {
 
 // https://drafts.csswg.org/css-animations-2/#interface-animationevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AnimationEvent {
-    event: CppEvent,
+    event: Event,
     #[gc(untraced)]
     animation_name: Utf16String,
     elapsed_time: f64,
@@ -88,12 +87,10 @@ pub(crate) struct AnimationEvent {
     animation: Option<EventAnimation>,
 }
 
+inherits_event!(AnimationEvent, Event, event);
+
 impl Wrappable for AnimationEvent {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-
     const FINALIZES: bool = true;
 
     fn finalize(object: Ref<Self>) {
@@ -104,43 +101,30 @@ impl Wrappable for AnimationEvent {
 }
 
 impl AnimationEvent {
-    pub(crate) fn create(
-        vm: &Vm,
-        realm: Gc<Realm>,
-        event_name: &Utf16String,
-        event_init: AnimationEventInit,
-    ) -> Ref<AnimationEvent> {
+    pub(crate) fn create(vm: &Vm, event_name: &Utf16String, event_init: AnimationEventInit) -> Ref<AnimationEvent> {
         let animation = event_init
             .animation
             .as_ref()
-            .map(|animation| EventAnimation::of_object(animation.parent()));
-        Self::create_for_animation(vm, realm, event_name, event_init, animation)
+            .map(|animation| EventAnimation::of_object(animation));
+        Self::create_for_animation(vm, unsafe_shared_current_time(), event_name, event_init, animation)
     }
 
     /// A new event that names `animation` in place of the animation of `event_init`.
     pub(crate) fn create_for_animation(
         vm: &Vm,
-        realm: Gc<Realm>,
+        unsafe_creation_time: f64,
         event_name: &Utf16String,
         event_init: AnimationEventInit,
         animation: Option<EventAnimation>,
     ) -> Ref<AnimationEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.parent.bubbles,
-            event_init.parent.cancelable,
-            event_init.parent.composed,
-        );
-        let object = allocate(vm, |_| AnimationEvent {
+        let event = Event::new_at::<AnimationEvent>(unsafe_creation_time, event_name, &event_init.parent);
+        allocate(vm, |_| AnimationEvent {
             event,
             animation_name: event_init.animation_name,
             elapsed_time: event_init.elapsed_time,
             pseudo_element: event_init.pseudo_element,
             animation,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
@@ -148,11 +132,7 @@ impl AnimationEvent {
         r#type: Utf16String,
         animation_event_init_dict: AnimationEventInit,
     ) -> WebIdlResult<Ref<AnimationEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, animation_event_init_dict))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(cx.vm(), &r#type, animation_event_init_dict))
     }
 
     pub(crate) fn animation_name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {

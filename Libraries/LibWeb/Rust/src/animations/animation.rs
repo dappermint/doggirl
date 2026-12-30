@@ -90,6 +90,10 @@ pub enum CssAnimationFlag {
     ScriptSetRangeStart = 1 << 2,
     /// Script set the end of the attachment range, which `animation-range-end` no longer changes.
     ScriptSetRangeEnd = 1 << 3,
+    /// See [`AnimationRecord::is_dropped_by_style`].
+    DroppedByStyle = 1 << 4,
+    /// See [`AnimationRecord::is_revived_by_script`].
+    RevivedByScript = 1 << 5,
 }
 
 /// The state of a CSS animation.
@@ -169,6 +173,10 @@ pub(crate) struct CssTransitionState {
     pub(crate) initial_ready_time: Option<f64>,
     /// Whether the transition is one the hover of a clock lane started, which the host took in.
     pub(crate) adopted_from_lane: bool,
+    /// See [`AnimationRecord::is_dropped_by_style`].
+    pub(crate) dropped_by_style: bool,
+    /// See [`AnimationRecord::is_revived_by_script`].
+    pub(crate) revived_by_script: bool,
     /// The effect the transition was started with, which it keeps whatever script sets as its associated effect. Its
     /// timing function shapes the transition's interval.
     pub(crate) effect_started_with: Option<EffectHandle>,
@@ -182,6 +190,20 @@ impl CssTransitionState {
         }
         Cow::Owned(property_name(self.property_id).encode_utf16().collect())
     }
+}
+
+/// The end of a rendering update that a CSS animation which began beside one waits for, before which its pending task does
+/// not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitsForUpdate {
+    /// None: the end of any update may run the task, and so may its update of the timelines.
+    No,
+    /// The end of the update in flight, which does not run the task. The timelines are updated next in the update after.
+    EndOfThis,
+    /// The end of the update after the one in flight.
+    EndOfNext,
+    /// The end of the update that runs next, which runs the task.
+    EndOfNextOnly,
 }
 
 /// What kind of animation an animation is, with the state of its kind.
@@ -253,6 +275,7 @@ pub(crate) struct AnimationRecord {
     pub(crate) auto_align_start_time: bool,
     /// Whether the animation is disassociated from its target once it is inert.
     pub(crate) disassociation_from_target_pending: bool,
+    pub(crate) waits_for_update: WaitsForUpdate,
     /// https://www.w3.org/TR/web-animations-1/#dom-animation-id
     /// None where it is the empty string.
     pub(crate) dom_id: RetainedUtf16FlyString,
@@ -285,6 +308,7 @@ impl AnimationRecord {
             play_state_when_disassociated_from_target: None,
             auto_align_start_time: false,
             disassociation_from_target_pending: false,
+            waits_for_update: WaitsForUpdate::No,
             dom_id: RetainedUtf16FlyString::none(),
             global_animation_list_order: GlobalAnimationListOrder::mint(),
             // NB: The initial edges, normal, are the start and the end of the entire timeline.
@@ -421,6 +445,48 @@ impl AnimationRecord {
         })
     }
 
+    /// Whether the style of the owning element no longer has the CSS animation or transition. It still names the element
+    /// for the events it owes.
+    #[must_use]
+    pub(crate) fn is_dropped_by_style(&self) -> bool {
+        match &self.kind {
+            AnimationKind::CssAnimation(state) => state.has_flag(CssAnimationFlag::DroppedByStyle),
+            AnimationKind::CssTransition(state) => state.dropped_by_style,
+            AnimationKind::Script | AnimationKind::Smil { .. } => false,
+        }
+    }
+
+    pub(crate) fn note_dropped_by_style(&mut self) {
+        match &mut self.kind {
+            AnimationKind::CssAnimation(state) => state.set_flag(CssAnimationFlag::DroppedByStyle),
+            AnimationKind::CssTransition(state) => state.dropped_by_style = true,
+            AnimationKind::Script | AnimationKind::Smil { .. } => {}
+        }
+    }
+
+    /// Whether script changed the play state of the CSS animation or transition after the style of the owning element
+    /// dropped it. It sends the element no CSS events as it runs, as one without an owning element.
+    #[must_use]
+    pub(crate) fn is_revived_by_script(&self) -> bool {
+        match &self.kind {
+            AnimationKind::CssAnimation(state) => state.has_flag(CssAnimationFlag::RevivedByScript),
+            AnimationKind::CssTransition(state) => state.revived_by_script,
+            AnimationKind::Script | AnimationKind::Smil { .. } => false,
+        }
+    }
+
+    /// Notes that script changed the play state of the animation other than by canceling it.
+    pub(crate) fn note_revived_by_script(&mut self) {
+        if !self.is_dropped_by_style() {
+            return;
+        }
+        match &mut self.kind {
+            AnimationKind::CssAnimation(state) => state.set_flag(CssAnimationFlag::RevivedByScript),
+            AnimationKind::CssTransition(state) => state.revived_by_script = true,
+            AnimationKind::Script | AnimationKind::Smil { .. } => {}
+        }
+    }
+
     pub(crate) fn set_owning_element(&mut self, owning_element: Option<OwningElement>) {
         self.owning_element = owning_element.map(|owner| owner.element);
         self.owning_pseudo_element = owning_element.and_then(|owner| owner.pseudo_element);
@@ -509,8 +575,8 @@ impl AnimationCell {
     /// only as the host sweeps it.
     /// NB: A CSS animation or transition gets an object only once script asks for one. Until then it is alive while it
     ///     has its owning element, which whatever holds the record keeps alive. The animation of an SVG animation
-    ///     element never has an object. It is alive while a holder its record notes holds it, each of which keeps the
-    ///     elements the record names alive while it does.
+    ///     element never has an object. It is alive while a holder its record notes holds it, each of which keeps what
+    ///     the record names alive while it does.
     pub(crate) fn is_alive(&self) -> bool {
         if self.object_cell().is_some() {
             return true;
@@ -534,22 +600,16 @@ impl AnimationCell {
         }
     }
 
-    /// Calls `visit` with each GC cell of the host that keeps alive the elements the record names: the animation's
-    /// object, or, for an animation without one, the cells the record names.
+    /// Calls `visit` with each GC cell of the host that keeps alive what the record names: the animation's object, or,
+    /// for an animation without one, the cells the record names.
     pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>, HostCellKind)) {
         if let Some(object_cell) = self.object_cell() {
             visit(object_cell, HostCellKind::Cell);
             return;
         }
-        let record = self.borrow();
-        if let AnimationKind::Smil { animation_element, .. } = record.kind() {
-            visit(*animation_element, HostCellKind::Element);
-            if let Some(target) = record.effect().and_then(|effect| effect.borrow().target_element()) {
-                visit(target, HostCellKind::Element);
-            }
-            return;
+        if let AnimationKind::Smil { animation_element, .. } = *self.borrow().kind() {
+            visit(animation_element, HostCellKind::Element);
         }
-        drop(record);
         self.for_each_named_cell(visit);
     }
 
@@ -593,6 +653,10 @@ pub struct AnimationRecordRef(AnimationHandle);
 impl AnimationRecordRef {
     pub(crate) fn from_handle(animation: AnimationHandle) -> Self {
         Self(animation)
+    }
+
+    pub(crate) fn into_handle(self) -> AnimationHandle {
+        self.0
     }
 
     /// Takes a reference of its own to an animation the host holds a reference to.

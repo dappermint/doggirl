@@ -75,6 +75,9 @@ fn codec_id_from_sample_entry_format(format: FourCC) -> CodecID {
     if format == VP9_SAMPLE_ENTRY {
         return CodecID::VP9;
     }
+    if format == MP3_SAMPLE_ENTRY {
+        return CodecID::MP3;
+    }
     if format == OPUS_SAMPLE_ENTRY {
         return CodecID::Opus;
     }
@@ -1032,14 +1035,21 @@ impl Reader {
                     );
                 }
             } else if child.r#type == OPUS_CONFIGURATION_BOX {
+                require_sample_entry_codec(&entry, &[CodecID::Opus])?;
                 let configuration = read_configuration(streamer, content_size)?;
                 entry.codec_initialization_data =
                     opus::codec_initialization_data_from_isobmff_configuration(&configuration)?;
             } else if child.r#type == FLAC_CONFIGURATION_BOX {
+                require_sample_entry_codec(&entry, &[CodecID::FLAC])?;
                 let configuration = read_configuration(streamer, content_size)?;
                 entry.codec_initialization_data =
                     flac::codec_initialization_data_from_isobmff_configuration(&configuration)?;
             } else if child.r#type == ELEMENTARY_STREAM_DESCRIPTOR_BOX {
+                if codec_id_from_sample_entry_format(entry.format) != CodecID::Unknown {
+                    return Err(DecoderError::corrupted(
+                        "Codec configuration box does not match its sample entry's format",
+                    ));
+                }
                 let mut object_type_indication: u8 = 0;
                 entry.codec_initialization_data = Self::parse_elementary_stream_descriptor_box(
                     streamer,
@@ -1360,6 +1370,11 @@ impl Reader {
                         "Track Fragment box contains multiple Track Fragment Decode Time boxes",
                     ));
                 }
+                if !is_first_track_run {
+                    return Err(DecoderError::corrupted(
+                        "Track Fragment Decode Time box appeared after a Track Run box",
+                    ));
+                }
                 let full_box = Self::read_full_box_header(streamer)?;
                 let base_media_decode_time: i64 = if full_box.version == 0 {
                     i64::from(streamer.read_u32()?)
@@ -1483,6 +1498,11 @@ impl Reader {
                 let mut total_data_size: u64 = 0;
                 let mut total_duration: u64 = 0;
                 if bytes_per_sample == 0 {
+                    if sample_count > 0 && defaults.sample_size == 0 {
+                        return Err(DecoderError::corrupted(
+                            "Track Run box declares samples that are all empty",
+                        ));
+                    }
                     // Every sample takes its fields from the defaults, so the run is described without reading any.
                     total_data_size = u64::from(sample_count).wrapping_mul(u64::from(defaults.sample_size));
                     total_duration = u64::from(sample_count).wrapping_mul(u64::from(defaults.sample_duration));

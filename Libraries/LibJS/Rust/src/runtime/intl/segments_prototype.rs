@@ -4,73 +4,42 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::intl::segment_iterator::SegmentIterator;
 use crate::runtime::intl::segmenter::{Direction, create_segment_data_object, find_boundary};
 use crate::runtime::intl::segments::Segments;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::utf16::Utf16View;
 
-/// 19.5.2 The %IntlSegmentsPrototype% Object, https://tc39.es/ecma402/#sec-%intlsegmentsprototype%-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct SegmentsPrototype {
-    base: Object,
-}
-
-define_object_class!(SegmentsPrototype, extends: [Object], methods: {
-    initialize: SegmentsPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 19.5.2 The %IntlSegmentsPrototype% Object, https://tc39.es/ecma402/#sec-%intlsegmentsprototype%-object
+define_prototype!(SegmentsPrototype);
 
 fn typed_this_segments(vm: &Vm) -> ThrowCompletionOr<Gc<Segments>> {
     typed_this_object::<Segments>(vm, "Segments")
 }
 
 impl SegmentsPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SegmentsPrototype> {
-        realm.create_prototype_object(vm, |_| SegmentsPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &PropertyKey::from(vm.well_known_symbols().iterator),
-            raw_native!(SegmentsPrototype::symbol_iterator),
-            0,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.containing,
-            raw_native!(SegmentsPrototype::containing),
-            1,
-            attr,
-            None,
+            &[
+                (
+                    &PropertyKey::from(vm.well_known_symbols().iterator),
+                    raw_native!(SegmentsPrototype::symbol_iterator),
+                    0,
+                ),
+                (&NAMES.containing, raw_native!(SegmentsPrototype::containing), 1),
+            ],
         );
     }
 

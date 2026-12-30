@@ -15,35 +15,35 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
-use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, Set, Trace, Value, Vm};
+use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, RecordedCell, Set, Trace, Value, Vm};
+use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::strings::equals_ignoring_ascii_case;
+use libweb_rust::fonts::font_face_rules_of_document;
 use libweb_rust::typed_om::font_family_names;
 
-use super::font_face::{CppFontFaceState, FontFace, FontFaceLoadStatus};
+use super::font_face::{FontFace, FontFaceLoadStatus};
 use super::font_face_set_load_event::FontFaceSetLoadEvent;
-use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Ref, Wrappable, allocate, cell_into_abi, implementation_of, with_temporary_execution_context,
+    Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
     with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::{TaskSource, get_promise_for_wait_for_all, queue_a_task};
 use crate::bindings::setlike::with_context_of_set;
 use crate::bindings::setlike::{Setlike, WorldEntries};
 use crate::bindings::world::with_call_context;
-use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::dom::document::CppDocument;
 use crate::dom::event::EventInit;
 
 unsafe extern "C" {
-    fn web_css_font_face_set_record_loading_fonts(set: *mut c_void, count: usize);
-    fn web_css_font_face_set_update_layout(set: *mut c_void, skip_if_running: bool);
-    fn web_css_font_face_set_for_each_font_face_rule(
-        set: *mut c_void,
-        context: *mut c_void,
-        callback: unsafe extern "C" fn(*mut c_void, u64, usize),
-    ) -> bool;
-    fn web_css_font_face_set_synchronize_font_computer(set: *mut c_void, font_faces: *const *mut c_void, count: usize);
+    /// Records with the rendering statistics of `document`, where they are kept, that it waits for `count` fonts.
+    fn web_css_record_loading_fonts(document: *mut c_void, count: usize);
+    /// Whether `document` keeps its fonts pending on the environment, given if it did at its last rendering update.
+    fn web_css_fonts_are_pending_on_the_environment(document: *const c_void, was_pending: bool) -> bool;
 }
 
 /// The enumeration FontFaceSetLoadStatus of CSS/FontFaceSet.idl.
@@ -53,11 +53,7 @@ pub(crate) enum FontFaceSetLoadStatus {
     Loaded,
 }
 
-fn contains(font_faces: &[CppFontFaceState], font_face: &CppFontFaceState) -> bool {
-    font_faces.iter().any(|entry| entry.is(font_face))
-}
-
-fn take_font_faces<'vm>(vm: &'vm Vm, list: &GcRefCell<Vec<CppFontFaceState>>) -> MarkedVec<'vm, CppFontFaceState> {
+fn take_font_faces<'vm>(vm: &'vm Vm, list: &GcRefCell<Vec<Ref<FontFace>>>) -> MarkedVec<'vm, Ref<FontFace>> {
     let font_faces = MarkedVec::with_capacity(vm, list.borrow().len());
     font_faces.extend_from_slice(&list.borrow());
     list.borrow_mut(vm).clear();
@@ -69,17 +65,17 @@ fn take_font_faces<'vm>(vm: &'vm Vm, list: &GcRefCell<Vec<CppFontFaceState>>) ->
 pub(crate) struct FontFaceSet {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
-    environment: CppCell,
-    this: Cell<Option<Ref<FontFaceSet>>>,
+    environment: CppEnvironmentSettingsObject,
+    this: RecordedCell<Option<Ref<FontFaceSet>>>,
 
     /// The set entries of this setlike object, in insertion order.
-    font_faces: GcRefCell<Vec<CppFontFaceState>>,
+    font_faces: GcRefCell<Vec<Ref<FontFace>>>,
     set_entries: WorldEntries<Set>,
 
-    ready_promise: Cell<Option<StoredPromise>>,      // [[ReadyPromise]]
-    loading_fonts: GcRefCell<Vec<CppFontFaceState>>, // [[LoadingFonts]]
-    loaded_fonts: GcRefCell<Vec<CppFontFaceState>>,  // [[LoadedFonts]]
-    failed_fonts: GcRefCell<Vec<CppFontFaceState>>,  // [[FailedFonts]]
+    ready_promise: RecordedCell<Option<StoredPromise>>, // [[ReadyPromise]]
+    loading_fonts: GcRefCell<Vec<Ref<FontFace>>>,       // [[LoadingFonts]]
+    loaded_fonts: GcRefCell<Vec<Ref<FontFace>>>,        // [[LoadedFonts]]
+    failed_fonts: GcRefCell<Vec<Ref<FontFace>>>,        // [[FailedFonts]]
 
     #[gc(untraced)]
     status: Cell<FontFaceSetLoadStatus>,
@@ -98,22 +94,16 @@ impl Wrappable for FontFaceSet {
     }
 }
 
-impl GetTheParent for FontFaceSet {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl FontFaceSet {
-    pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, environment: CppCell) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, environment: CppEnvironmentSettingsObject) -> Ref<Self> {
         let object = allocate(vm, |_| FontFaceSet {
             event_target: CppEventTarget::new(),
             realm,
             environment,
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             font_faces: GcRefCell::new(Vec::new()),
             set_entries: WorldEntries::default(),
-            ready_promise: Cell::new(None),
+            ready_promise: RecordedCell::new(None),
             loading_fonts: GcRefCell::new(Vec::new()),
             loaded_fonts: GcRefCell::new(Vec::new()),
             failed_fonts: GcRefCell::new(Vec::new()),
@@ -135,15 +125,16 @@ impl FontFaceSet {
         self.this.get().expect("a FontFaceSet knows itself once it is created")
     }
 
-    fn as_abi(&self) -> *mut c_void {
-        cell_into_abi(self.this())
+    /// The document whose fonts these are, if they are those of one.
+    fn document(&self) -> Option<CppDocument> {
+        Some(window_from_global_object(self.environment.global_object())?.associated_document())
     }
 
     fn ready_promise(&self) -> StoredPromise {
         self.ready_promise.get().expect("a FontFaceSet has a [[ReadyPromise]]")
     }
 
-    pub(crate) fn relevant_settings_object(&self) -> &CppCell {
+    pub(crate) fn relevant_settings_object(&self) -> &CppEnvironmentSettingsObject {
         &self.environment
     }
 
@@ -156,11 +147,29 @@ impl FontFaceSet {
     }
 
     fn did_change_loading_fonts(&self) {
-        // SAFETY: The set is live.
-        unsafe { web_css_font_face_set_record_loading_fonts(self.as_abi(), self.loading_fonts.borrow().len()) };
+        if let Some(document) = self.document()
+            && document.font_computer().fonts() == self.this()
+        {
+            // SAFETY: The document is live.
+            unsafe { web_css_record_loading_fonts(document.as_ptr(), self.loading_fonts.borrow().len()) };
+        }
     }
 
-    fn entries<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, CppFontFaceState> {
+    fn update_layout(&self, cx: impl OnMainThread, skip_if_running: bool) {
+        if let Some(document) = self.document() {
+            libweb_rust::dom::document::update_layout_for_fonts(cx, document.cell(), skip_if_running);
+        }
+    }
+
+    fn is_still_pending_on_the_environment(&self) -> bool {
+        let was_pending = self.is_pending_on_the_environment.get();
+        // SAFETY: The document is live.
+        self.document().map_or(was_pending, |document| unsafe {
+            web_css_fonts_are_pending_on_the_environment(document.as_ptr(), was_pending)
+        })
+    }
+
+    fn entries<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Ref<FontFace>> {
         let entries = MarkedVec::with_capacity(vm, self.font_faces.borrow().len());
         entries.extend_from_slice(&self.font_faces.borrow());
         entries
@@ -168,18 +177,16 @@ impl FontFaceSet {
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add
     pub(crate) fn add(&self, cx: &BrandedCallContext<'_>, font: Ref<FontFace>) -> WebIdlResult<Ref<FontFaceSet>> {
-        let font = font.state().clone();
-
         // 1. If font is already in the FontFaceSet’s set entries, skip to the last step of this algorithm immediately.
-        if contains(&self.font_faces.borrow(), &font) {
+        if self.font_faces.borrow().contains(&font) {
             return Ok(self.this());
         }
 
         // 2. If font is CSS-connected, throw an InvalidModificationError exception and exit this algorithm immediately.
         if font.is_css_connected() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidModificationError",
-                Utf16String::from_ascii(b"Cannot add a CSS-connected FontFace to a FontFaceSet"),
+                "Cannot add a CSS-connected FontFace to a FontFaceSet",
             ));
         }
 
@@ -191,13 +198,13 @@ impl FontFaceSet {
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add
-    pub(crate) fn add_css_connected_font(&self, vm: &Vm, font: CppFontFaceState) {
+    pub(crate) fn add_css_connected_font(&self, vm: &Vm, font: Ref<FontFace>) {
         // 3. Add the font argument to the FontFaceSet’s set entries.
-        if contains(&self.font_faces.borrow(), &font) {
+        if self.font_faces.borrow().contains(&font) {
             return;
         }
 
-        self.font_faces.borrow_mut(vm).push(font.clone());
+        self.font_faces.borrow_mut(vm).push(font);
         if !font.is_hidden() {
             with_call_context(vm, self.realm, |cx| {
                 self.set_entries.for_each_live(vm, |set| {
@@ -205,21 +212,21 @@ impl FontFaceSet {
                 });
             });
         }
-        font.did_join_set(self.this());
+        font.did_join_set(vm, self.this());
 
         // 4. If font’s status attribute is "loading"
-        if font.status() == FontFaceLoadStatus::Loading {
+        if font.load_status() == FontFaceLoadStatus::Loading {
             self.font_started_loading(vm, font);
         }
     }
 
     /// Removes the font face of a CSS @font-face rule from the set entries.
-    pub(crate) fn remove_css_connected_font(&self, vm: &Vm, font: &CppFontFaceState) {
+    pub(crate) fn remove_css_connected_font(&self, vm: &Vm, font: Ref<FontFace>) {
         self.remove_font_face(vm, font, AllowCSSConnected::Yes);
     }
 
     /// What every FontFaceSet does when a font in it starts to load, or when a font that is loading joins it.
-    pub(crate) fn font_started_loading(&self, vm: &Vm, font: CppFontFaceState) {
+    pub(crate) fn font_started_loading(&self, vm: &Vm, font: Ref<FontFace>) {
         if font.is_hidden() {
             return;
         }
@@ -235,7 +242,7 @@ impl FontFaceSet {
     }
 
     /// What every FontFaceSet does when a font in it loaded, or failed to.
-    pub(crate) fn font_finished_loading(&self, vm: &Vm, font: CppFontFaceState, succeeded: bool) {
+    pub(crate) fn font_finished_loading(&self, vm: &Vm, font: Ref<FontFace>, succeeded: bool) {
         if font.is_hidden() {
             return;
         }
@@ -246,11 +253,11 @@ impl FontFaceSet {
         } else {
             &self.failed_fonts
         };
-        list.borrow_mut(vm).push(font.clone());
+        list.borrow_mut(vm).push(font);
 
         // 2. Remove font face from the FontFaceSet’s [[LoadingFonts]] list. If font was the last item in that list
         //    (and so the list is now empty), switch the FontFaceSet to loaded.
-        self.loading_fonts.borrow_mut(vm).retain(|entry| !entry.is(&font));
+        self.loading_fonts.borrow_mut(vm).retain(|entry| *entry != font);
         self.did_change_loading_fonts();
         if self.loading_fonts.borrow().is_empty() {
             self.switch_to_loaded(vm);
@@ -263,11 +270,6 @@ impl FontFaceSet {
     // document order. As @font-face rules are added or removed, the corresponding objects must be added or removed and
     // maintain this ordering. Any manually-added FontFace objects must be ordered after the CSS-connected ones.
     pub(crate) fn synchronize_css_connected_font_order(&self, vm: &Vm) {
-        unsafe extern "C" fn append_identity(context: *mut c_void, identity: u64, layer_rank: usize) {
-            // SAFETY: The context is the list below, which outlives the call.
-            unsafe { &mut *context.cast::<Vec<(u64, usize)>>() }.push((identity, layer_rank));
-        }
-
         let font_faces = self.entries(vm);
         let font_faces = font_faces.values();
         if font_faces.len() < 2 {
@@ -281,19 +283,12 @@ impl FontFaceSet {
         }
 
         // Every sheet added or removed asks again. Without a face from a rule the walk over their rules finds nothing.
-        let mut rule_identities: Vec<(u64, usize)> = Vec::new();
+        let mut rule_identities = Vec::new();
         if !connected_font_faces.is_empty() {
-            // SAFETY: The set is live, and the list outlives the call.
-            let has_window = unsafe {
-                web_css_font_face_set_for_each_font_face_rule(
-                    self.as_abi(),
-                    (&raw mut rule_identities).cast(),
-                    append_identity,
-                )
-            };
-            if !has_window {
+            let Some(document) = self.document() else {
                 return;
-            }
+            };
+            rule_identities = font_face_rules_of_document(on_main_thread(vm), document.cell());
         }
 
         let ordered_font_faces = MarkedVec::with_capacity(vm, font_faces.len());
@@ -301,23 +296,23 @@ impl FontFaceSet {
         let mut layer_ranks = HashMap::new();
         for (identity, rank) in rule_identities {
             if let Some(index) = connected_font_faces.get(&identity)
-                && seen.insert(font_faces[*index].as_ptr())
+                && seen.insert(font_faces[*index].id())
             {
                 let face = &font_faces[*index];
-                if rank != usize::MAX {
-                    layer_ranks.insert(face.as_ptr(), rank);
+                if let Some(rank) = rank {
+                    layer_ranks.insert(face.id(), rank);
                 }
-                ordered_font_faces.push(face.clone());
+                ordered_font_faces.push(*face);
             }
         }
         for font_face in font_faces.iter() {
-            if font_face.is_css_connected() && seen.insert(font_face.as_ptr()) {
-                ordered_font_faces.push(font_face.clone());
+            if font_face.is_css_connected() && seen.insert(font_face.id()) {
+                ordered_font_faces.push(*font_face);
             }
         }
         for font_face in font_faces.iter() {
             if !font_face.is_css_connected() {
-                ordered_font_faces.push(font_face.clone());
+                ordered_font_faces.push(*font_face);
             }
         }
 
@@ -326,7 +321,7 @@ impl FontFaceSet {
                 .values()
                 .iter()
                 .zip(font_faces.iter())
-                .any(|(ordered, entry)| !ordered.is(entry));
+                .any(|(ordered, entry)| ordered != entry);
         if order_changed {
             *self.font_faces.borrow_mut(vm) = ordered_font_faces.to_vec();
             with_call_context(vm, self.realm, |cx| {
@@ -342,55 +337,61 @@ impl FontFaceSet {
                 });
             });
         }
-        let mut cells: Vec<*mut c_void> = ordered_font_faces
-            .values()
-            .iter()
-            .map(CppFontFaceState::as_ptr)
-            .collect();
         // Layer precedence affects rendering. FontFaceSet iteration keeps its document order.
-        if !layer_ranks.is_empty() {
-            cells.sort_by_key(|cell| layer_ranks.get(cell).copied().unwrap_or(usize::MAX));
+        let rank = |font_face: &Ref<FontFace>| layer_ranks.get(&font_face.id()).copied().unwrap_or(usize::MAX);
+        let mut positions: Vec<usize> = (0..ordered_font_faces.len()).collect();
+        positions.sort_by_key(|position| rank(&ordered_font_faces.values()[*position]));
+        let font_source_order = MarkedVec::with_capacity(vm, positions.len());
+        for position in positions {
+            font_source_order.push(ordered_font_faces.values()[position]);
         }
-        // SAFETY: The set and the FontFaces are live, and the list outlives the call.
-        unsafe { web_css_font_face_set_synchronize_font_computer(self.as_abi(), cells.as_ptr(), cells.len()) };
+        if let Some(document) = self.document() {
+            document
+                .font_computer()
+                .synchronize_font_face_order(vm, &font_source_order);
+        }
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-delete
     pub(crate) fn delete(&self, cx: &BrandedCallContext<'_>, font: Ref<FontFace>) -> WebIdlResult<bool> {
-        let font = font.state().clone();
-        Ok(self.remove_font_face(cx.vm(), &font, AllowCSSConnected::No))
+        Ok(self.remove_font_face(cx.vm(), font, AllowCSSConnected::No))
     }
 
-    fn remove_font_face(&self, vm: &Vm, font: &CppFontFaceState, allow_css_connected: AllowCSSConnected) -> bool {
+    fn remove_font_face(&self, vm: &Vm, font: Ref<FontFace>, allow_css_connected: AllowCSSConnected) -> bool {
         // 1. If font is CSS-connected, return false and exit this algorithm immediately.
         if allow_css_connected == AllowCSSConnected::No && font.is_css_connected() {
             return false;
         }
 
         // 2. Let deleted be the result of removing font from the FontFaceSet’s set entries.
-        if !contains(&self.font_faces.borrow(), font) {
+        if !self.font_faces.borrow().contains(&font) {
             return false;
         }
-        self.font_faces.borrow_mut(vm).retain(|entry| !entry.is(font));
+        self.font_faces.borrow_mut(vm).retain(|entry| *entry != font);
         self.did_remove_from_set_entries(vm, font);
 
         // 3. If font is present in the FontFaceSet’s [[LoadedFonts]], or [[FailedFonts]] lists, remove it.
-        self.loaded_fonts.borrow_mut(vm).retain(|entry| !entry.is(font));
-        self.failed_fonts.borrow_mut(vm).retain(|entry| !entry.is(font));
+        self.loaded_fonts.borrow_mut(vm).retain(|entry| *entry != font);
+        self.failed_fonts.borrow_mut(vm).retain(|entry| *entry != font);
 
         // 4. If font is present in the FontFaceSet’s [[LoadingFonts]] list, remove it.
         //    If font was the last item in that list (and so the list is now empty), switch the FontFaceSet to loaded.
-        let was_in_loading_fonts = contains(&self.loading_fonts.borrow(), font);
-        self.loading_fonts.borrow_mut(vm).retain(|entry| !entry.is(font));
+        let was_in_loading_fonts = self.loading_fonts.borrow().contains(&font);
+        self.loading_fonts.borrow_mut(vm).retain(|entry| *entry != font);
         self.did_change_loading_fonts();
         if was_in_loading_fonts && self.loading_fonts.borrow().is_empty() {
-            self.switch_to_loaded(vm);
+            match allow_css_connected {
+                AllowCSSConnected::No => self.switch_to_loaded(vm),
+                // AD-HOC: The spec switches the FontFaceSet at once here too. But that can run script, and the style
+                //         sheet of the font is still in the middle of its removal. So, the status changes later too.
+                AllowCSSConnected::Yes => self.queue_a_task_to_switch_to_loaded(vm),
+            }
         }
 
         true
     }
 
-    fn did_remove_from_set_entries(&self, vm: &Vm, font: &CppFontFaceState) {
+    fn did_remove_from_set_entries(&self, vm: &Vm, font: Ref<FontFace>) {
         if !font.is_hidden() {
             with_call_context(vm, self.realm, |cx| {
                 self.set_entries.for_each_live(vm, |set| {
@@ -398,7 +399,7 @@ impl FontFaceSet {
                 });
             });
         }
-        font.did_leave_set(self.this());
+        font.did_leave_set(vm, self.this());
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-clear
@@ -413,17 +414,17 @@ impl FontFaceSet {
             .iter()
             .filter(|font_face| !font_face.is_css_connected())
         {
-            self.did_remove_from_set_entries(vm, font_face);
+            self.did_remove_from_set_entries(vm, *font_face);
         }
         self.font_faces
             .borrow_mut(vm)
-            .retain(CppFontFaceState::is_css_connected);
+            .retain(|font_face| font_face.is_css_connected());
         self.loaded_fonts
             .borrow_mut(vm)
-            .retain(CppFontFaceState::is_css_connected);
+            .retain(|font_face| font_face.is_css_connected());
         self.failed_fonts
             .borrow_mut(vm)
-            .retain(CppFontFaceState::is_css_connected);
+            .retain(|font_face| font_face.is_css_connected());
 
         // 2. If the FontFaceSet's [[LoadingFonts]] list is non-empty, remove all items from it,
         //    then switch the FontFaceSet to loaded.
@@ -441,7 +442,7 @@ impl FontFaceSet {
         vm: &'vm Vm,
         font: &Utf16String,
         text: &Utf16String,
-    ) -> WebIdlResult<MarkedVec<'vm, CppFontFaceState>> {
+    ) -> WebIdlResult<MarkedVec<'vm, Ref<FontFace>>> {
         // 1. Parse font using the CSS value syntax of the font property. If a syntax error occurs, return a syntax
         //    error.
         // If the parsed value is a CSS-wide keyword, return a syntax error.
@@ -457,10 +458,7 @@ impl FontFaceSet {
         //    style attributes parsed from font.
         // NB: The generic font family keywords are skipped.
         let Some(font_family_list) = font_family_names(font) else {
-            return Err(Exception::Dom(
-                "SyntaxError",
-                Utf16String::from_ascii(b"Unable to parse font"),
-            ));
+            return Err(Exception::dom("SyntaxError", "Unable to parse font"));
         };
 
         // 5. Let matched font faces initially be an empty list.
@@ -473,19 +471,19 @@ impl FontFaceSet {
         let font_faces = MarkedVec::with_capacity(vm, self.font_faces.borrow().len());
         for font_face in self.entries(vm).values().iter() {
             if !font_face.is_hidden() {
-                font_faces.push(font_face.clone());
+                font_faces.push(*font_face);
             }
         }
         let font_faces = font_faces.values();
-        let family_names: Vec<_> = font_faces.iter().map(CppFontFaceState::family_name).collect();
+        let family_names: Vec<_> = font_faces.iter().map(|font_face| font_face.family_name()).collect();
         for font_family_name in &font_family_list {
             // FIXME: The matching below is super basic. We currently just match font family names ASCII
             //        case-insensitively.
             for (font_face, family_name) in font_faces.iter().zip(&family_names) {
                 if equals_ignoring_ascii_case(family_name.as_units(), font_family_name.as_units())
-                    && !contains(&matched_font_faces.values(), font_face)
+                    && !matched_font_faces.values().contains(font_face)
                 {
-                    matched_font_faces.push(font_face.clone());
+                    matched_font_faces.push(*font_face);
                 }
             }
         }
@@ -497,7 +495,7 @@ impl FontFaceSet {
         let remaining_font_faces = MarkedVec::with_capacity(vm, matched_font_faces.len());
         for font_face in matched_font_faces.values().iter() {
             if font_face.unicode_ranges_include_any_of(text) {
-                remaining_font_faces.push(font_face.clone());
+                remaining_font_faces.push(*font_face);
             }
         }
 
@@ -543,7 +541,7 @@ impl FontFaceSet {
             with_call_context(vm, realm, |cx| {
                 for font_face in font_face_list.values().iter() {
                     wrappers.push(font_face.wrapper(cx));
-                    promises.push(font_face.font_face().load_font_face(vm).raw());
+                    promises.push(font_face.load_font_face(vm).raw());
                 }
                 let font_face_list = Array::create_from_list(vm, realm, &wrappers);
 
@@ -588,7 +586,7 @@ impl FontFaceSet {
         Ok(font_face_list
             .values()
             .iter()
-            .all(|font_face| font_face.status() == FontFaceLoadStatus::Loaded))
+            .all(|font_face| font_face.load_status() == FontFaceLoadStatus::Loaded))
     }
 
     // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
@@ -596,8 +594,7 @@ impl FontFaceSet {
         // Pending style or layout changes can start a deferred font load. Flush them before returning an already
         // fulfilled promise so switching the FontFaceSet to loading can replace it with a new pending promise.
         if self.ready_promise_is_resolved.get() {
-            // SAFETY: The set is live.
-            unsafe { web_css_font_face_set_update_layout(self.as_abi(), false) };
+            self.update_layout(&*cx, false);
         }
 
         Ok(self.ready_promise().load(cx))
@@ -608,24 +605,20 @@ impl FontFaceSet {
     }
 
     // https://drafts.csswg.org/css-font-loading/#fire-a-font-load-event
-    fn fire_a_font_load_event(&self, vm: &Vm, name: &str, font_faces: &MarkedVec<'_, CppFontFaceState>) {
+    fn fire_a_font_load_event(&self, vm: &Vm, name: &str, font_faces: &MarkedVec<'_, Ref<FontFace>>) {
         // To fire a font load event named e at a FontFaceSet target with optional font faces means to fire a simple
         // event named e using the FontFaceSetLoadEvent interface that also meets these conditions:
         // 1. The fontfaces attribute is initialized to the result of filtering font faces to only contain FontFace
         //    objects contained in target.
         let fontfaces = MarkedVec::with_capacity(vm, font_faces.len());
         for font_face in font_faces.values().iter() {
-            if contains(&self.font_faces.borrow(), font_face) {
-                fontfaces.push(font_face.clone());
+            if self.font_faces.borrow().contains(font_face) {
+                fontfaces.push(*font_face);
             }
         }
-        let event_init = EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        };
-        let event = FontFaceSetLoadEvent::create(vm, self.realm, &Utf16String::from_utf8(name), event_init, &fontfaces);
-        self.event_target.dispatch_event(event.event());
+        let event_init = EventInit::default();
+        let event = FontFaceSetLoadEvent::create(vm, &Utf16String::from_utf8(name), event_init, &fontfaces);
+        self.event_target.dispatch_event(event);
     }
 
     // https://drafts.csswg.org/css-font-loading/#ref-for-fontfaceset-pending-on-the-environment%E2%91%A1
@@ -679,18 +672,36 @@ impl FontFaceSet {
         });
     }
 
+    /// Called when the document may have stopped being pending, other than in a rendering update.
+    pub(crate) fn did_change_environment(&self, vm: &Vm) {
+        if self.is_waiting_to_switch_to_loaded() {
+            self.queue_a_task_to_switch_to_loaded(vm);
+        }
+    }
+
+    fn is_waiting_to_switch_to_loaded(&self) -> bool {
+        !self.ready_promise_is_resolved.get() && self.loading_fonts.borrow().is_empty()
+    }
+
+    fn queue_a_task_to_switch_to_loaded(&self, vm: &Vm) {
+        queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
+            if this.is_waiting_to_switch_to_loaded() {
+                this.switch_to_loaded(vm);
+            }
+        });
+    }
+
     // https://drafts.csswg.org/css-font-loading/#switch-the-fontfaceset-to-loaded
     fn switch_to_loaded(&self, vm: &Vm) {
         // 1. Let font face set be the given FontFaceSet.
         // 2. If font face set is pending on the environment, mark it as stuck on the environment, and exit this
         //    algorithm.
-        if self.is_pending_on_the_environment.get() {
+        if self.is_still_pending_on_the_environment() {
             return;
         }
 
         // NB: Pending style or layout changes can depend on a recently loaded font or start another deferred font load.
-        // SAFETY: The set is live.
-        unsafe { web_css_font_face_set_update_layout(self.as_abi(), true) };
+        self.update_layout(on_main_thread(vm), true);
         if !self.loading_fonts.borrow().is_empty() {
             return;
         }
@@ -699,34 +710,37 @@ impl FontFaceSet {
         let was_loading = self.status.get() == FontFaceSetLoadStatus::Loading;
         self.status.set(FontFaceSetLoadStatus::Loaded);
 
-        // 4. Fulfill font face set’s [[ReadyPromise]] attribute’s value with font face set.
-        let realm = self.realm;
         self.ready_promise_is_resolved.set(true);
-        with_temporary_execution_context_and_callbacks(realm, || self.ready_promise().resolve(vm, self.this()));
+        // NB: Without a script running, the reactions of the promise run as soon as these steps end. A reaction can start
+        //     another load, whose loading event has to come after the events of step 5.
+        with_temporary_execution_context_and_callbacks(self.realm, || {
+            // 4. Fulfill font face set’s [[ReadyPromise]] attribute’s value with font face set.
+            self.ready_promise().resolve(vm, self.this());
 
-        // AD-HOC: A set that never switched to loading only fulfills its ready promise. Firing loadingdone for it would
-        //         report a load that never happened.
-        if !was_loading {
-            return;
-        }
+            // AD-HOC: A set that never switched to loading only fulfills its ready promise. Firing loadingdone for it
+            //         would report a load that never happened.
+            if !was_loading {
+                return;
+            }
 
-        // 5. Queue a task to perform the following steps synchronously:
-        queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
-            with_temporary_execution_context_and_callbacks(this.realm, || {
-                // 1. Let loaded fonts be the (possibly empty) contents of font face set’s [[LoadedFonts]] slot.
-                // 2. Let failed fonts be the (possibly empty) contents of font face set’s [[FailedFonts]] slot.
-                // 3. Reset the [[LoadedFonts]] and [[FailedFonts]] slots to empty lists.
-                let loaded_fonts = take_font_faces(vm, &this.loaded_fonts);
-                let failed_fonts = take_font_faces(vm, &this.failed_fonts);
+            // 5. Queue a task to perform the following steps synchronously:
+            queue_a_task(vm, TaskSource::FontLoading, self.this(), |vm, this| {
+                with_temporary_execution_context_and_callbacks(this.realm, || {
+                    // 1. Let loaded fonts be the (possibly empty) contents of font face set’s [[LoadedFonts]] slot.
+                    // 2. Let failed fonts be the (possibly empty) contents of font face set’s [[FailedFonts]] slot.
+                    // 3. Reset the [[LoadedFonts]] and [[FailedFonts]] slots to empty lists.
+                    let loaded_fonts = take_font_faces(vm, &this.loaded_fonts);
+                    let failed_fonts = take_font_faces(vm, &this.failed_fonts);
 
-                // 4. Fire a font load event named loadingdone at font face set with loaded fonts.
-                this.fire_a_font_load_event(vm, "loadingdone", &loaded_fonts);
+                    // 4. Fire a font load event named loadingdone at font face set with loaded fonts.
+                    this.fire_a_font_load_event(vm, "loadingdone", &loaded_fonts);
 
-                // 5. If font face set’s failed fonts is non-empty, fire a font load event named loadingerror at font face
-                //    set with failed fonts.
-                if !failed_fonts.is_empty() {
-                    this.fire_a_font_load_event(vm, "loadingerror", &failed_fonts);
-                }
+                    // 5. If font face set’s failed fonts is non-empty, fire a font load event named loadingerror at font
+                    //    face set with failed fonts.
+                    if !failed_fonts.is_empty() {
+                        this.fire_a_font_load_event(vm, "loadingerror", &failed_fonts);
+                    }
+                });
             });
         });
     }
@@ -756,7 +770,7 @@ impl Setlike for FontFaceSet {
     }
 
     fn set_entries_contain(&self, value: Value) -> bool {
-        let font_face = implementation_of::<FontFace>(value.as_object()).state().clone();
-        !font_face.is_hidden() && contains(&self.font_faces.borrow(), &font_face)
+        let font_face = implementation_of::<FontFace>(value.as_object());
+        !font_face.is_hidden() && self.font_faces.borrow().contains(&font_face)
     }
 }

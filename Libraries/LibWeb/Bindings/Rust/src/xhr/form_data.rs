@@ -15,13 +15,12 @@ use libweb_rust::dom::bindings::{self as dom_bindings, FormDataError};
 use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{DomNode, dom_exception};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, Wrappable, allocate, interface_cell};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::file_api::blob::{AnyBlob, BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
-use crate::html::form_submission::EntryList;
 
 /// https://xhr.spec.whatwg.org/#formdataentryvalue
 #[derive(Clone, Trace)]
@@ -63,9 +62,8 @@ pub(crate) fn create_an_entry(vm: &Vm, name: &Utf16String, value: StringOrBlob, 
             //    attribute is filename.
             let file = match filename {
                 Some(filename) => {
-                    let blob = file.parent();
-                    let options = file_property_bag(blob.type_string().clone(), Some(file.last_modified_value()));
-                    let file = File::create(blob.raw_bytes().to_vec(), filename.into_utf16_string(), &options);
+                    let options = file_property_bag(file.type_string().clone(), Some(file.last_modified_value()));
+                    let file = File::create(file.raw_bytes().to_vec(), filename.into_utf16_string(), &options);
                     allocate(vm, |_| file)
                 }
                 None => file,
@@ -131,16 +129,15 @@ impl FormData {
         // NB: libweb_rust runs the substeps, see Rust/src/html/form_submission.rs, and constructs the entry list, whose
         //     clone is the FormData object that no one else references, which becomes this.
         match dom_bindings::form_data_entry_list(cx, form.cell(), submitter.as_ref().map(DomNode::cell)) {
-            // SAFETY: libweb_rust hands over the entry list.
-            Ok(entry_list) => Ok(unsafe { EntryList::from_raw(entry_list) }.into_form_data()),
+            Ok(entry_list) => Ok(interface_cell(&entry_list.form_data()).object()),
             Err(FormDataError::NotASubmitButton) => {
                 Err(Exception::type_error("Submitter is not a valid submit button."))
             }
-            Err(FormDataError::NotOwnedByForm) => Err(dom_exception(
+            Err(FormDataError::NotOwnedByForm) => Err(Exception::dom(
                 "NotFoundError",
                 "Submitter does not belong to the provided form.",
             )),
-            Err(FormDataError::ConstructingEntryList) => Err(dom_exception(
+            Err(FormDataError::ConstructingEntryList) => Err(Exception::dom(
                 "InvalidStateError",
                 "Form element does not contain any entries.",
             )),

@@ -4,25 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::painting::display_list::recorder::ImageBlend;
+use crate::painting::display_list::device_pixels::rounded_device_position;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
+use crate::painting::paintable_geometry;
 use crate::painting::record::trace::Observer;
 
 use crate::css::css_enums::{image_rendering, object_fit};
+use crate::css::css_pixels::CssPixelSize;
 use crate::css::css_pixels::CssPixels;
-use crate::css::css_pixels::{CssPixelRect, CssPixelSize};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
-use crate::layout::replaced_sizing::{Fraction, run_default_sizing_algorithm};
+use crate::layout::replaced_sizing::run_default_sizing_algorithm;
 use crate::painting::border_radii::border_radii;
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::{
-    CanvasId, CompositorContextId, CompositorNestedContextWheelRegion, VideoSinkHandle,
+    Blend, CanvasId, CompositorContextId, CompositorNestedContextWheelRegion, VideoSinkHandle,
 };
 use crate::painting::force_dark::ForceDarkRole;
-use crate::painting::paintable_geometry::{absolute_border_box_rect, absolute_padding_box_rect, absolute_rect};
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::background::{paint_image_content, to_gfx_scaling_mode};
-use crate::painting::replaced_paint_facts::{ReplacedPaintFacts, VideoPaintFacts};
+use crate::painting::replaced_paint_facts::{ImagePaintFacts, ReplacedPaintFacts, VideoPaintFacts};
 use libgfx_rust::{Color, CornerRadii, CornerRadius, FloatRect, IntRect, ScalingMode};
 
 /// The content box of a replaced box in device pixels: the inner edges of its border as the border painter draws them,
@@ -31,9 +31,9 @@ use libgfx_rust::{Color, CornerRadii, CornerRadius, FloatRect, IntRect, ScalingM
 /// and the replaced content then covers a row of the border or leaves a gap beside it.
 fn replaced_content_device_rect<O: Observer>(recorder: &PaintRecorder<'_, O>, paintable: NodeSlotId) -> IntRect {
     let converter = &recorder.converter;
-    let border_box = absolute_border_box_rect(recorder.source, paintable);
-    let padding_box = absolute_padding_box_rect(recorder.source, paintable);
-    let content_box = absolute_rect(recorder.source, paintable);
+    let border_box = recorder.border_box_rect(paintable);
+    let padding_box = recorder.padding_box_rect(paintable);
+    let content_box = recorder.content_box_rect(paintable);
     let padding_edges = converter.rounded_device_rect(border_box).shrunken(
         converter.border_width_device_pixels(padding_box.y - border_box.y),
         converter.border_width_device_pixels(border_box.right() - padding_box.right()),
@@ -43,8 +43,9 @@ fn replaced_content_device_rect<O: Observer>(recorder: &PaintRecorder<'_, O>, pa
     // Each edge of the content box is rounded where it lies, rather than inset by a padding width rounded on its own:
     // A padding that rounds up on both sides would otherwise empty a content box that has room for a device pixel.
     let scale = converter.device_pixels_per_css_pixel();
-    let rounded_edge =
-        |edge: i32, css_inset: CssPixels| (f64::from(edge) + css_inset.to_double() * scale).round() as i32;
+    let rounded_edge = |edge: i32, css_inset: CssPixels| {
+        rounded_device_position(f64::from(edge) + css_inset.to_double() * scale) as i32
+    };
     let left = rounded_edge(padding_edges.x, content_box.x - padding_box.x);
     let top = rounded_edge(padding_edges.y, content_box.y - padding_box.y);
     let right = rounded_edge(padding_edges.right(), content_box.right() - padding_box.right());
@@ -61,7 +62,7 @@ fn replaced_content_clip_geometry<O: Observer>(
     // device pixels, each inset by the device pixels between the snapped border box and the content box.
     let border_box = recorder
         .converter
-        .rounded_device_rect(absolute_border_box_rect(recorder.source, paintable));
+        .rounded_device_rect(recorder.border_box_rect(paintable));
     let (left, top) = (content_rect.x - border_box.x, content_rect.y - border_box.y);
     let (right, bottom) = (
         border_box.right() - content_rect.right(),
@@ -89,88 +90,23 @@ fn replaced_content_clip_geometry<O: Observer>(
 pub(crate) fn get_replaced_box_painting_area<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     paintable: NodeSlotId,
-    mut object_fit: u8,
+    object_fit: u8,
     content_size: CssPixelSize,
 ) -> IntRect {
     if content_size.is_empty() {
         return IntRect::default();
     }
-    let paintable_rect = absolute_rect(recorder.source, paintable);
+    let paintable_rect = recorder.content_box_rect(paintable);
     if paintable_rect.is_empty() {
         return IntRect::default();
     }
     let converter = recorder.converter;
 
-    let bitmap_aspect_ratio = Fraction::of(content_size.height, content_size.width);
-    let image_aspect_ratio = Fraction::of(paintable_rect.height, paintable_rect.width);
-
-    let mut scale_x = Fraction::one();
-    let mut scale_y = Fraction::one();
-
-    if object_fit == object_fit::SCALE_DOWN {
-        if content_size.width > paintable_rect.width || content_size.height > paintable_rect.height {
-            object_fit = object_fit::CONTAIN;
-        } else {
-            object_fit = object_fit::NONE;
-        }
-    }
-
-    match object_fit {
-        object_fit::FILL => {
-            scale_x = Fraction::of(paintable_rect.width, content_size.width);
-            scale_y = Fraction::of(paintable_rect.height, content_size.height);
-        }
-        object_fit::CONTAIN => {
-            if bitmap_aspect_ratio.ge(image_aspect_ratio) {
-                scale_x = Fraction::of(paintable_rect.height, content_size.height);
-            } else {
-                scale_x = Fraction::of(paintable_rect.width, content_size.width);
-            }
-            scale_y = scale_x;
-        }
-        object_fit::COVER => {
-            if bitmap_aspect_ratio.ge(image_aspect_ratio) {
-                scale_x = Fraction::of(paintable_rect.width, content_size.width);
-            } else {
-                scale_x = Fraction::of(paintable_rect.height, content_size.height);
-            }
-            scale_y = scale_x;
-        }
-        _ => {}
-    }
-
-    let scaled_bitmap_width = scale_x.multiply(content_size.width);
-    let scaled_bitmap_height = scale_y.multiply(content_size.height);
-
-    let residual_horizontal = paintable_rect.width - scaled_bitmap_width;
-    let residual_vertical = paintable_rect.height - scaled_bitmap_height;
-
-    // https://drafts.csswg.org/css-images/#the-object-position
-    // The computed object-position stores offsets normalized to the left/top edges.
-    let (offset_x, offset_y) = {
-        let style = recorder.source.node_style_if_live(paintable);
-        let zero = crate::css::css_pixels::CssPixels::from_raw(0);
-        match style {
-            Some(style) => {
-                let misc = style.misc_layout();
-                (
-                    misc.object_position_x
-                        .length_percentage()
-                        .map_or(zero, |offset| offset.to_px(residual_horizontal)),
-                    misc.object_position_y
-                        .length_percentage()
-                        .map_or(zero, |offset| offset.to_px(residual_vertical)),
-                )
-            }
-            None => (zero, zero),
-        }
-    };
-
-    let css_draw_rect = CssPixelRect::new(
-        paintable_rect.x + offset_x,
-        paintable_rect.y + offset_y,
-        scaled_bitmap_width,
-        scaled_bitmap_height,
+    let css_draw_rect = paintable_geometry::fitted_object_rect(
+        recorder.source.node_style_if_live(paintable),
+        paintable_rect,
+        object_fit,
+        content_size,
     );
     // NB: Each edge of the content that reaches an edge of the content box moves with that edge as
     //     replaced_content_device_rect() snaps it — so content that fills the content box fills the snapped rect,
@@ -213,7 +149,7 @@ pub(crate) fn paint_replaced_image_content<O: Observer>(
         dest_rect,
         object_size,
         image_rendering,
-        ImageBlend::NORMAL,
+        Blend::NORMAL,
         ForceDarkRole::Foreground,
     );
 }
@@ -227,6 +163,87 @@ fn replaced_style<O: Observer>(recorder: &PaintRecorder<'_, O>, paintable: NodeS
         })
 }
 
+/// The zoom of the content box of a replaced box, which the natural size of its content lacks.
+fn effective_zoom<O: Observer>(recorder: &PaintRecorder<'_, O>, paintable: NodeSlotId) -> f32 {
+    recorder
+        .source
+        .node_style_if_live(paintable)
+        .map_or(1.0, |style| style.effective_zoom())
+}
+
+/// Whether `object_fit` scales the content to the content box whatever its size is. The natural size is best left
+/// without the zoom then, as rounding a small zoomed size changes its aspect ratio, or makes it empty.
+fn scales_to_content_box(object_fit: u8) -> bool {
+    matches!(object_fit, object_fit::FILL | object_fit::CONTAIN | object_fit::COVER)
+}
+
+/// The natural size `size` of the content of a replaced box as `object_fit` takes it, with the zoom of the box.
+fn zoomed_size<O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
+    object_fit: u8,
+    size: CssPixelSize,
+) -> CssPixelSize {
+    if scales_to_content_box(object_fit) {
+        return size;
+    }
+    let zoom = f64::from(effective_zoom(recorder, paintable));
+    CssPixelSize::new(size.width.scaled(zoom), size.height.scaled(zoom))
+}
+
+/// Paints the image `facts` describes into the content box of a replaced box, as object-fit and object-position place
+/// it.
+fn paint_fitted_image<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
+    facts: &ImagePaintFacts,
+    object_fit: u8,
+    image_rendering: u8,
+) {
+    let image_rect = recorder.content_box_rect(paintable);
+    let image_rect_device_pixels = replaced_content_device_rect(recorder, paintable);
+    // https://drafts.csswg.org/css-images/#the-object-fit
+    let concrete_object_size = if object_fit == object_fit::FILL
+        && matches!(
+            facts.content,
+            crate::painting::image_content::ImageContent::Vector { .. }
+        ) {
+        // NB: An SVG image fills the content box with its viewport, even where its natural size is zero in an
+        //     axis, which leaves no concrete object size to scale.
+        image_rect.size()
+    } else {
+        let natural_size = if scales_to_content_box(object_fit) && facts.natural.aspect_ratio.is_some() {
+            &facts.natural
+        } else {
+            &facts.natural.zoomed(effective_zoom(recorder, paintable))
+        };
+        run_default_sizing_algorithm(None, None, natural_size, image_rect.size())
+    };
+
+    let draw_rect = get_replaced_box_painting_area(recorder, paintable, object_fit, concrete_object_size);
+    if !draw_rect.is_empty() {
+        let (content_rect, corner_radii) = replaced_content_clip_geometry(recorder, paintable);
+        let mut inline_clips = Vec::new();
+        if let Some(corner_radii) = corner_radii {
+            inline_clips.push(PendingInlineClip::intersecting_rounded_rect(content_rect, corner_radii));
+        }
+        if !image_rect_device_pixels.contains_rect(draw_rect) {
+            inline_clips.push(PendingInlineClip::intersecting_float_rect(content_rect));
+        }
+        let dest_rect = draw_rect.to_float();
+        recorder.record_with_inline_clips(&inline_clips, |recorder| {
+            paint_replaced_image_content(
+                recorder,
+                paintable,
+                &facts.content,
+                dest_rect,
+                (object_fit == object_fit::FILL).then_some(image_rect.size()),
+                image_rendering,
+            );
+        });
+    }
+}
+
 pub(crate) fn paint_image_foreground<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId) {
     let facts = recorder
         .source
@@ -234,44 +251,10 @@ pub(crate) fn paint_image_foreground<O: Observer>(recorder: &mut PaintRecorder<'
         .and_then(|facts| facts.image())
         .unwrap_or_default();
     let (object_fit, image_rendering) = replaced_style(recorder, paintable);
-    let image_rect = absolute_rect(recorder.source, paintable);
+    let image_rect = recorder.content_box_rect(paintable);
     let image_rect_device_pixels = replaced_content_device_rect(recorder, paintable);
     if facts.content != crate::painting::image_content::ImageContent::None {
-        // https://drafts.csswg.org/css-images/#the-object-fit
-        let concrete_object_size = if object_fit == object_fit::FILL
-            && matches!(
-                facts.content,
-                crate::painting::image_content::ImageContent::Vector { .. }
-            ) {
-            // NB: An SVG image fills the content box with its viewport, even where its natural size is zero in an
-            //     axis, which leaves no concrete object size to scale.
-            image_rect.size()
-        } else {
-            run_default_sizing_algorithm(None, None, &facts.natural, image_rect.size())
-        };
-
-        let draw_rect = get_replaced_box_painting_area(recorder, paintable, object_fit, concrete_object_size);
-        if !draw_rect.is_empty() {
-            let (content_rect, corner_radii) = replaced_content_clip_geometry(recorder, paintable);
-            let mut inline_clips = Vec::new();
-            if let Some(corner_radii) = corner_radii {
-                inline_clips.push(PendingInlineClip::intersecting_rounded_rect(content_rect, corner_radii));
-            }
-            if !image_rect_device_pixels.contains_rect(draw_rect) {
-                inline_clips.push(PendingInlineClip::intersecting_float_rect(content_rect));
-            }
-            let dest_rect = draw_rect.to_float();
-            recorder.record_with_inline_clips(&inline_clips, |recorder| {
-                paint_replaced_image_content(
-                    recorder,
-                    paintable,
-                    &facts.content,
-                    dest_rect,
-                    (object_fit == object_fit::FILL).then_some(image_rect.size()),
-                    image_rendering,
-                );
-            });
-        }
+        paint_fitted_image(recorder, paintable, &facts, object_fit, image_rendering);
     } else if !image_rect_device_pixels.is_empty()
         && let Some(parent) = recorder.source.node_parent_if_live(paintable)
         && recorder.source.node_kind_if_live(parent) == Some(NodeKind::ListItemMarkerBox)
@@ -285,7 +268,7 @@ pub(crate) fn paint_image_foreground<O: Observer>(recorder: &mut PaintRecorder<'
             recorder.converter,
             &paint,
             image_rect_device_pixels.to_float(),
-            ImageBlend::NORMAL,
+            Blend::NORMAL,
             ForceDarkRole::Foreground,
         );
     }
@@ -377,14 +360,7 @@ pub(crate) fn paint_canvas_foreground<O: Observer>(recorder: &mut PaintRecorder<
     };
     let (object_fit, image_rendering) = replaced_style(recorder, paintable);
     let canvas_rect = replaced_content_device_rect(recorder, paintable);
-    let zoom = recorder
-        .source
-        .node_style_if_live(paintable)
-        .map_or(1.0, |style| style.effective_zoom());
-    let natural_size = CssPixelSize::new(
-        CssPixels::nearest_value_for(natural_size.width.to_double() * f64::from(zoom)),
-        CssPixels::nearest_value_for(natural_size.height.to_double() * f64::from(zoom)),
-    );
+    let natural_size = zoomed_size(recorder, paintable, object_fit, natural_size);
     let draw_rect = if natural_size.is_empty() {
         canvas_rect
     } else {
@@ -438,6 +414,10 @@ pub(crate) fn paint_video_foreground<O: Observer>(recorder: &mut PaintRecorder<'
         .and_then(|facts| facts.video())
         .unwrap_or_default();
     let (object_fit, image_rendering) = replaced_style(recorder, paintable);
+    if let VideoPaintFacts::PosterFrame(Some(poster_frame)) = &facts {
+        paint_fitted_image(recorder, paintable, poster_frame, object_fit, image_rendering);
+        return;
+    }
     let video_rect = replaced_content_device_rect(recorder, paintable);
     let (content_rect, corner_radii) = replaced_content_clip_geometry(recorder, paintable);
     let mut inline_clips = vec![PendingInlineClip::intersecting_float_rect(content_rect)];
@@ -447,15 +427,12 @@ pub(crate) fn paint_video_foreground<O: Observer>(recorder: &mut PaintRecorder<'
     recorder.record_with_inline_clips(&inline_clips, |recorder| match &facts {
         VideoPaintFacts::VideoFrame(Some(video_frame)) => {
             let src_size = (video_frame.src_width, video_frame.src_height);
-            let dst_rect = get_replaced_box_painting_area(
-                recorder,
-                paintable,
-                object_fit,
-                CssPixelSize::new(
-                    CssPixels::from_integer(src_size.0 as i64),
-                    CssPixels::from_integer(src_size.1 as i64),
-                ),
+            let natural_size = CssPixelSize::new(
+                CssPixels::from_integer(src_size.0 as i64),
+                CssPixels::from_integer(src_size.1 as i64),
             );
+            let natural_size = zoomed_size(recorder, paintable, object_fit, natural_size);
+            let dst_rect = get_replaced_box_painting_area(recorder, paintable, object_fit, natural_size);
             if !dst_rect.is_empty() {
                 let scaling_mode = to_gfx_scaling_mode(image_rendering, src_size, (dst_rect.width, dst_rect.height));
                 recorder
@@ -463,29 +440,7 @@ pub(crate) fn paint_video_foreground<O: Observer>(recorder: &mut PaintRecorder<'
                     .draw_video_frame(dst_rect, VideoSinkHandle(video_frame.sink_handle), scaling_mode);
             }
         }
-        VideoPaintFacts::PosterFrame(Some(poster_frame)) => {
-            let frame_size = (poster_frame.width(), poster_frame.height());
-            let dst_rect = get_replaced_box_painting_area(
-                recorder,
-                paintable,
-                object_fit,
-                CssPixelSize::new(
-                    CssPixels::from_integer(frame_size.0 as i64),
-                    CssPixels::from_integer(frame_size.1 as i64),
-                ),
-            );
-            if !dst_rect.is_empty() {
-                crate::painting::record::paint::background::paint_decoded_image_frame(
-                    recorder,
-                    poster_frame,
-                    dst_rect.to_float(),
-                    image_rendering,
-                    ImageBlend::NORMAL,
-                    ForceDarkRole::Foreground,
-                );
-            }
-        }
-        VideoPaintFacts::VideoFrame(None) | VideoPaintFacts::PosterFrame(None) => {}
+        VideoPaintFacts::VideoFrame(None) | VideoPaintFacts::PosterFrame(_) => {}
         VideoPaintFacts::TransparentBlack => {
             recorder
                 .recorder
@@ -506,7 +461,14 @@ pub(crate) fn paint_navigable_container_foreground<O: Observer>(
     if !facts.has_composited_context {
         return;
     }
-    let absolute_rect = absolute_rect(recorder.source, paintable);
+    let content_box_rect = recorder.content_box_rect(paintable);
+    let absolute_rect = paintable_geometry::fitted_content_navigable_rect(
+        recorder.source,
+        paintable,
+        content_box_rect,
+        &facts.natural_size,
+    )
+    .unwrap_or(content_box_rect);
     let (content_rect, corner_radii) = replaced_content_clip_geometry(recorder, paintable);
     let mut inline_clips = vec![PendingInlineClip::intersecting_float_rect(content_rect)];
     if let Some(corner_radii) = corner_radii {
@@ -537,7 +499,8 @@ pub(crate) fn paint_navigable_container_foreground<O: Observer>(
     recorder
         .recorder
         .compositor_nested_context_wheel_region(CompositorNestedContextWheelRegion {
-            rect: destination_rect,
+            rect: content_rect,
+            viewport_rect: destination_rect,
             corner_radii: corner_radii.unwrap_or_default(),
             child_context_id,
         });

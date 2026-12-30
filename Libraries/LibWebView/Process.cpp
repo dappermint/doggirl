@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllocationTrace.h>
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
@@ -20,6 +22,10 @@
 #include <LibWebView/ProcessManager.h>
 
 #include <fcntl.h>
+
+#if defined(AK_OS_LINUX)
+#    include <LibCore/Zygote.h>
+#endif
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
@@ -234,6 +240,8 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
             is_allowed |= is_one_of(entry.name, audio_names);
         if (type == ProcessType::CameraServer)
             is_allowed |= is_one_of(entry.name, camera_names);
+        if (first_is_one_of(type, ProcessType::WebContent, ProcessType::Compositor))
+            is_allowed |= entry.name == "XDG_CURRENT_DESKTOP"sv;
         if (uses_gpu_driver) {
             is_allowed |= starts_with_one_of(entry.name, gpu_prefixes);
             is_allowed &= !starts_with_one_of(entry.name, driver_shader_cache_prefixes);
@@ -267,6 +275,12 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
         for (auto setting : driver_shader_cache_settings)
             environment.append(setting);
     }
+#if defined(AK_OS_MACOS)
+    // The system's malloc otherwise never returns the pages that the glyphs, pipelines and driver objects of closed
+    // pages were in. It reads this only when a process starts.
+    if (type == ProcessType::Compositor)
+        environment.append("MallocSpaceEfficient=1"sv);
+#endif
     return environment;
 }
 
@@ -302,24 +316,19 @@ static void watch_with_process_reaper(pid_t pid)
 }
 #endif
 
-ErrorOr<Process::ProcessAndTransport> Process::spawn_with_transport(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
+ErrorOr<Process> Process::spawn_with_startup_channel(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output, IPC::TransportHandle const& helper_end)
 {
-    auto [core_process, transport, output_capture] = TRY(spawn_and_connect_to_process(type, options, capture_output));
+    auto [core_process, output_capture] = TRY(spawn_process(type, options, capture_output, helper_end));
 
     Process process { type, nullptr, move(core_process) };
     process.m_output_capture = move(output_capture);
-    return ProcessAndTransport { move(process), move(transport) };
+    return process;
 }
 
 // The lifetime, environment and input that every helper is spawned with, whether or not it is connected to over IPC.
 static void apply_helper_spawn_options([[maybe_unused]] ProcessType type, Core::ProcessSpawnOptions& spawn_options)
 {
-#if defined(LADYBIRD_PGO_GENERATE)
-    // Dying with its parent would keep an instrumented helper from writing its profile at exit.
-    spawn_options.die_with_parent = false;
-#else
     spawn_options.die_with_parent = true;
-#endif
     // Ctrl+C in the terminal that the Browser was started from must reach only the Browser, which ends its helpers once
     // it has quit. A helper that died of it first would look like a crash to a Browser that is still running.
     spawn_options.new_process_group = true;
@@ -363,7 +372,47 @@ ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::
     return process;
 }
 
-ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
+#if defined(AK_OS_LINUX)
+// Makes a renderer as a copy of the zygote, which is started for the first one. Returns nothing for a process that the
+// zygote does not make, which is then spawned from its executable.
+static Optional<Core::Process> fork_from_zygote(ProcessType type, Core::ProcessSpawnOptions const& options)
+{
+    static NeverDestroyed<OwnPtr<Core::Zygote>> s_zygote_storage;
+    auto& s_zygote = *s_zygote_storage;
+    static bool s_tried_to_start_zygote = false;
+
+    if (type != ProcessType::WebContent || Application::browser_options().disable_zygote == DisableZygote::Yes)
+        return {};
+    // A trace must start before the renderer's first allocation. Forking
+    // would inherit both the zygote's live objects and its open trace file.
+    if (AK::AllocationTrace::is_requested())
+        return {};
+    // NB: A renderer that runs under another program, such as a profiler, is not a copy of anything.
+    if (options.search_for_executable_in_path)
+        return {};
+
+    if (!s_tried_to_start_zygote) {
+        s_tried_to_start_zygote = true;
+        auto zygote = Core::Zygote::start(options);
+        if (zygote.is_error())
+            warnln("Could not start the zygote: {}", zygote.error());
+        else
+            s_zygote = zygote.release_value();
+    }
+    if (!s_zygote || !s_zygote->makes_the_process_of(options))
+        return {};
+
+    auto process = s_zygote->fork_process(options);
+    if (process.is_error()) {
+        warnln("Could not fork a renderer from the zygote: {}", process.error());
+        s_zygote = nullptr;
+        return {};
+    }
+    return process.release_value();
+}
+#endif
+
+ErrorOr<Process::ProcessAndOutputCapture> Process::spawn_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output, IPC::TransportHandle const& helper_end)
 {
     // Set up pipes for stdout/stderr capture if requested
     ProcessOutputCapture output_capture;
@@ -404,33 +453,21 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     } };
 
 #if defined(AK_OS_MACOS)
-    auto port_a_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
-    auto port_a_send = TRY(port_a_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
-    auto port_b_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
-    auto port_b_send = TRY(port_b_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
-
-    // The child may receive startup messages before it has constructed its transport.
-    IPC::Transport::raise_receive_queue_limit(port_b_recv);
-
     MutexLocker child_registration_locker(Application::transport_bootstrap_server().child_registration_lock());
     process = TRY(Core::Process::spawn(spawn_options));
     watch_with_process_reaper(process->pid());
 
-    Application::transport_bootstrap_server().register_child_transport(process->pid(), IPC::TransportBootstrapMachPorts { move(port_b_recv), move(port_a_send) });
-
-    auto transport = TRY(IPC::Transport::create(move(port_a_recv), move(port_b_send)));
+    Application::transport_bootstrap_server().register_child_transport(process->pid(), helper_end.take_startup_ports());
 #elif defined(AK_OS_WINDOWS)
     // A Windows pipe cannot carry a handle, so the helper also gets a line to the Browser's handle broker.
-    auto channel = TRY(Core::System::duplex_pipe());
+    auto helper_handle = TRY(helper_end.duplicate_startup_handle());
     auto broker_channel = TRY(Core::System::duplex_pipe());
 
     // Only the helper's ends reach the helper, and only this helper.
-    spawn_options.inherited_handles.append({ "ipc"sv, channel[1] });
+    spawn_options.inherited_handles.append({ "ipc"sv, helper_handle });
     spawn_options.inherited_handles.append({ "handle-broker"sv, broker_channel[1] });
 
     process = TRY(Core::Process::spawn(spawn_options));
-
-    auto transport = TRY(IPC::Transport::adopt_pipe(move(channel[0])));
 
     // A helper in a sandbox may be kept from opening anything by name, and then the broker opens what its sandbox
     // lets it read.
@@ -439,14 +476,16 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
         files_of_helper = spawn_options.sandbox->file_access();
     Application::handle_broker_server().add_child(process->handle(), move(broker_channel[0]), move(files_of_helper));
 #else
-    auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    auto helper_handle = TRY(helper_end.duplicate_startup_handle());
 
     // Only the helper's end reaches the helper, and only this helper.
-    spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
+    spawn_options.inherited_handles.append({ "ipc"sv, helper_handle });
 
-    process = TRY(Core::Process::spawn(spawn_options));
-
-    auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
+#    if defined(AK_OS_LINUX)
+    process = fork_from_zygote(type, spawn_options);
+    if (!process.has_value())
+#    endif
+        process = TRY(Core::Process::spawn(spawn_options));
 #endif
 
     if (capture_output) {
@@ -460,7 +499,7 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     }
 
     terminate_process_on_failure.disarm();
-    return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture) };
+    return ProcessAndOutputCapture { process.release_value(), move(output_capture) };
 }
 
 ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)

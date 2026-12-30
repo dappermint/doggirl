@@ -44,8 +44,8 @@ pub(crate) struct SharedWithHost {
     /// The flag the state's arena raises while any row has enrolled an SVG paint resource.
     pub(super) svg_paint_resources_enrolled: Arc<AtomicBool>,
     /// The flag the state's arena raises once any `::first-letter` box takes a style derived from the element
-    /// containing its letter, and never lowers.
-    pub(super) first_letter_styles_derived: Arc<AtomicBool>,
+    /// containing its letter, or any element matches rules for `::first-line`, and never lowers.
+    pub(super) line_and_letter_styles_derived: Arc<AtomicBool>,
     /// The flag the state's arena raises while any text row waits for paint timing to look at it.
     pub(super) text_rows_noted_for_first_paint: Arc<AtomicBool>,
     /// The flag the state's style engine raises while it keeps any row's container effects for the host.
@@ -144,7 +144,6 @@ static SLOT: LazyLock<Slot> = LazyLock::new(|| Slot {
 /// ask for this when they go idle, as either can stay busy for long while the workers have nothing to do.
 #[cfg(feature = "allocator")]
 pub(crate) fn release_unused_memory_of_style_layout_threads() {
-    crate::css::style::pipeline::traversal::clear_scratch_buffer_pool();
     if let Some(pool) = SLOT.style_layout_pool.started() {
         pool.spawn_broadcast(|_| ak::release_unused_allocator_memory());
     }
@@ -152,22 +151,7 @@ pub(crate) fn release_unused_memory_of_style_layout_threads() {
 
 /// Standalone Rust tests do not link the C++ allocator, so there is nothing to release.
 #[cfg(not(feature = "allocator"))]
-pub(crate) fn release_unused_memory_of_style_layout_threads() {
-    crate::css::style::pipeline::traversal::clear_scratch_buffer_pool();
-}
-
-/// Has the style and layout threads of the process let go of what they keep to work faster, and give that memory
-/// back, for a process that is short of memory. Each does so between its jobs, and this does not wait for them.
-pub(crate) fn release_caches_of_style_layout_threads() {
-    crate::css::style::pipeline::traversal::clear_scratch_buffer_pool();
-    if let Some(pool) = SLOT.style_layout_pool.started() {
-        pool.spawn_broadcast(|_| {
-            libgfx_rust::text_layout::clear_shaping_cache();
-            #[cfg(feature = "allocator")]
-            ak::release_unused_allocator_memory();
-        });
-    }
-}
+pub(crate) fn release_unused_memory_of_style_layout_threads() {}
 
 /// The style data every document's style engine shares with the others, which any thread reaches without the slot: only
 /// what it guards itself is written once it is made.
@@ -353,43 +337,6 @@ pub(super) fn with_lanes<R>(
         let lanes = unsafe { &*lanes };
         let mut taken = lanes.take();
         let answer = job(&mut taken);
-        lanes.set(taken);
-        Some(answer)
-    })
-}
-
-/// On the owner: runs `job` on the render state and lanes of `document`, where a job made its render state.
-pub(super) fn with_state_and_lanes<R>(
-    document: DocumentId,
-    job: impl FnOnce(&mut RenderState, &mut Option<Box<super::clock::LaneSlot>>) -> R,
-) -> Option<R> {
-    hold(|| {
-        let (state_ptr, job_runs_on_state_ptr, lanes_ptr) = with_states(|states| {
-            let entry = states.get(&document)?;
-            Some((
-                entry.state.get(),
-                std::ptr::from_ref(&entry.job_runs_on_state),
-                std::ptr::from_ref(&entry.lanes),
-            ))
-        })?;
-        // SAFETY: The entry stays boxed in the map until a job retires it, which no job of the document runs inside of.
-        let job_runs_on_state = unsafe { &*job_runs_on_state_ptr };
-        assert!(
-            !job_runs_on_state.replace(true),
-            "a job reached the render state of its own document again"
-        );
-        struct JobEnds<'a>(&'a Cell<bool>);
-        impl Drop for JobEnds<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _job_ends = JobEnds(job_runs_on_state);
-        // SAFETY: As above.
-        let lanes = unsafe { &*lanes_ptr };
-        let mut taken = lanes.take();
-        // SAFETY: As above, and the assertion makes this the only reference to the state while the job runs.
-        let answer = job(unsafe { &mut *state_ptr }, &mut taken);
         lanes.set(taken);
         Some(answer)
     })

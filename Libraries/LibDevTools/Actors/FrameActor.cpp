@@ -171,10 +171,8 @@ void FrameActor::handle_message(Message const& message)
 
     if (message.type == "detach"sv) {
         if (auto tab = m_tab.strong_ref()) {
-            devtools().delegate().stop_listening_for_dom_properties(tab->description());
             devtools().delegate().stop_listening_for_dom_mutations(tab->description());
             devtools().delegate().stop_listening_for_console_messages(tab->description());
-            devtools().delegate().stop_listening_for_style_sheet_sources(tab->description());
             tab->reset_selected_node();
         }
 
@@ -408,6 +406,9 @@ void FrameActor::send_thread_state_resource_available_message(JsonObject resourc
     JsonObject message;
     set_resources_available_message(message, "thread-state"sv, move(resources));
     send_message(move(message));
+
+    if (auto thread = m_thread.strong_ref(); thread && !thread->is_paused())
+        schedule_target_switch();
 }
 
 static JsonArray serialize_console_stacktrace(Vector<WebView::StackFrame> const& stack)
@@ -430,6 +431,16 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
     JsonArray error_messages;
 
     JsonObject message;
+
+    auto set_location = [&](WebView::StackFrame const& location) {
+        if (location.file.has_value()) {
+            if (auto id = devtools().delegate().extension_id_for_source(*location.file); id.has_value())
+                message.set("addonId"sv, id.release_value());
+        }
+        message.set("filename"sv, location.file.value_or("unknown"_string));
+        message.set("lineNumber"sv, static_cast<i64>(location.line.value_or(0)));
+        message.set("columnNumber"sv, static_cast<i64>(location.column.value_or(0)));
+    };
 
     console_output.output.visit(
         [&](WebView::ConsoleLog& log) {
@@ -489,9 +500,7 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
             }
 
             if (log.location.has_value()) {
-                message.set("filename"sv, log.location->file.value_or("unknown"_string));
-                message.set("lineNumber"sv, static_cast<i64>(log.location->line.value_or(0)));
-                message.set("columnNumber"sv, static_cast<i64>(log.location->column.value_or(0)));
+                set_location(*log.location);
             } else {
                 message.set("filename"sv, "<eval>"sv);
                 message.set("lineNumber"sv, 1);
@@ -525,10 +534,7 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
                 message.set("lineNumber"sv, 0);
                 message.set("columnNumber"sv, 0);
             } else {
-                auto const& first_frame = trace.stack.first();
-                message.set("filename"sv, first_frame.file.value_or("unknown"_string));
-                message.set("lineNumber"sv, static_cast<i64>(first_frame.line.value_or(0)));
-                message.set("columnNumber"sv, static_cast<i64>(first_frame.column.value_or(0)));
+                set_location(trace.stack.first());
             }
 
             console_messages.must_append(move(message));
@@ -567,6 +573,18 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
             exception.set("preview"sv, move(preview));
 
             JsonObject page_error;
+            for (auto const& frame : error.trace) {
+                if (!frame.file.has_value())
+                    continue;
+                auto id = devtools().delegate().extension_id_for_source(*frame.file);
+                if (!id.has_value())
+                    continue;
+                page_error.set("addonId"sv, id.release_value());
+                page_error.set("sourceName"sv, *frame.file);
+                page_error.set("lineNumber"sv, static_cast<i64>(frame.line.value_or(0)));
+                page_error.set("columnNumber"sv, static_cast<i64>(frame.column.value_or(0)));
+                break;
+            }
             page_error.set("error"sv, true);
             page_error.set("exception"sv, move(exception));
             page_error.set("hasException"sv, !error.trace.is_empty());
@@ -638,9 +656,6 @@ void FrameActor::on_network_response_headers_received(DevToolsDelegate::NetworkR
         return;
 
     auto& actor = *it->value;
-    actor.set_response_start(data.status_code, data.reason_phrase);
-    auto loaded_from_cache = data.cache_state != Requests::CacheState::NotCached;
-    actor.set_loaded_from_cache(loaded_from_cache);
 
     // Extract Content-Type before moving headers
     String mime_type;
@@ -659,7 +674,7 @@ void FrameActor::on_network_response_headers_received(DevToolsDelegate::NetworkR
     resource_updates.set("statusText"sv, data.reason_phrase.value_or(String {}));
     resource_updates.set("headersSize"sv, headers_size);
     resource_updates.set("mimeType"sv, mime_type);
-    resource_updates.set("fromCache"sv, loaded_from_cache);
+    resource_updates.set("fromCache"sv, data.cache_state != Requests::CacheState::NotCached);
     // FIXME: Get actual HTTP version from response
     resource_updates.set("httpVersion"sv, "HTTP/1.1"sv);
     // FIXME: Get actual remote address and port from connection
@@ -709,7 +724,7 @@ void FrameActor::on_network_request_finished(DevToolsDelegate::NetworkRequestCom
         return;
 
     auto& actor = *it->value;
-    actor.set_request_complete(data.body_size, data.timing_info, data.network_error);
+    actor.set_request_complete(data.body_size, data.timing_info);
 
     // NB: Every timing is an offset from the start of the request, so the total time is when the response ended.
     auto total_time = max<i64>(data.timing_info.response_end_microseconds, 0) / 1000;
@@ -779,6 +794,7 @@ void FrameActor::send_document_event(StringView name, String const& url, Optiona
 
 void FrameActor::on_navigation_started(String url)
 {
+    m_finished_navigation.clear();
     if (auto thread = m_thread.strong_ref())
         thread->resume(WebView::DebuggerResumeMode::Continue);
 
@@ -800,14 +816,27 @@ void FrameActor::on_navigation_finished(String url, String title)
     if (auto inspector = m_inspector.strong_ref())
         inspector->on_navigation_finished();
 
-    auto finished_url = url;
-    auto finished_title = title;
+    m_finished_navigation = PendingNavigationDocumentEvents { move(url), move(title) };
+    schedule_target_switch();
+}
 
-    Core::deferred_invoke([watcher = m_watcher, target = make_weak_ptr<FrameActor>(), url = move(finished_url), title = move(finished_title)] {
-        auto strong_watcher = watcher.strong_ref();
-        auto strong_target = target.strong_ref();
-        if (strong_watcher && strong_target)
-            strong_watcher->switch_frame_target(*strong_target, url, title);
+void FrameActor::schedule_target_switch()
+{
+    if (!m_finished_navigation.has_value())
+        return;
+
+    Core::deferred_invoke([weak_self = make_weak_ptr<FrameActor>()] {
+        auto self = weak_self.strong_ref();
+        if (!self || !self->m_finished_navigation.has_value())
+            return;
+
+        auto thread = self->m_thread.strong_ref();
+        if (thread && thread->is_paused())
+            return;
+
+        auto navigation = self->m_finished_navigation.release_value();
+        if (auto watcher = self->m_watcher.strong_ref())
+            watcher->switch_frame_target(*self, navigation.url, navigation.title);
     });
 }
 

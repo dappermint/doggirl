@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/EnumBits.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
@@ -40,17 +41,13 @@ namespace Web::CSS {
 
 class StyleScope;
 
-// What a StyleEngine rule identity has to be turned back into before it can decide anything: the
-// declaration it carries and where that declaration sits in the cascade.
-struct StyleEngineRuleTarget {
-    u64 rule_identity;
-    u32 declaration_version;
-    RustDeclarationBlockSnapshot declaration;
-    RefPtr<StyleSheetState const> source_style_sheet;
-    bool has_container_conditions { false };
-    Utf16FlyString qualified_layer_name;
-    CascadeOrigin cascade_origin { CascadeOrigin::Author };
+enum class NamespaceStyleSheets : u8 {
+    None = 0,
+    SVG = 1 << 0,
+    MathML = 1 << 1,
+    All = SVG | MathML,
 };
+AK_ENUM_BITWISE_OPERATORS(NamespaceStyleSheets);
 
 // The style sheets and what is collected from them of a document or shadow root, which the node keeps in Rust. This is
 // a handle to that state, made on demand.
@@ -69,19 +66,12 @@ public:
     // Calls the callback with each of those sheets, then with each adopted sheet.
     WEB_API void for_each_css_and_adopted_style_sheet(Function<void(StyleSheetState&)> const&) const;
 
-    enum class OriginClean : u8 {
-        No,
-        Yes,
-    };
-
-    // What the scope holds that is about the program rather than about any element, which Rust collects and keeps, or
-    // null for nothing.
-    [[nodiscard]] StyleEngineFFI::StyleRuleCache const* rule_cache() const;
-
     void invalidate_style_cache() const;
 
     void invalidate_user_style_sheet() const;
     [[nodiscard]] StyleSheetState* user_style_sheet() const;
+    [[nodiscard]] StyleSheetState* content_blocker_sheet() const;
+    [[nodiscard]] StyleSheetState* site_compatibility_sheet() const;
 
     // Style sheets that are added to a document from outside of it, such as by a WebExtension. They take part in the
     // cascade with their origin, but are not in any StyleSheetList and no script of the document can reach them. Those
@@ -102,23 +92,20 @@ public:
     // Has the process keep the rules of the default user agent sheet and index them on a thread of their own, before the
     // first document needing them does, once a task after this one runs.
     static void prepare_user_agent_rules(DOM::Document&);
+    // The same, at once and on the calling thread, for a process that has no document yet and must not start a thread:
+    // one whose copies are to share the rules and their index. The index is that of a page with scripting.
+    static WEB_API void prepare_user_agent_rules_before_any_document();
     // Lets go of the parsed sheets and sheet segments only the process keeps, past the documents that used them.
     static WEB_API void release_kept_data();
-    // Lets go of the shaped texts that this thread and the style and layout threads keep, for a process short of memory.
+    // Lets go of the shaped texts that the process keeps, for a process short of memory.
     static WEB_API void release_shaped_texts();
-    static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, bool include_mathml_and_svg_stylesheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
+    static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, NamespaceStyleSheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
 
     void build_user_style_sheet_if_needed() const;
-    void build_rule_cache_if_needed() const;
-
-    [[nodiscard]] TreeScopeID style_engine_tree_scope() const;
 
     void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
 
     void invalidate_counter_style_cache() const;
-    u64 counter_style_environment_identity(Layout::BegunRead const& read) const;
-    // Whether the marker text of a list item with this `list-style-type` value differs between counter values.
-    bool list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const;
 
 private:
     void injected_user_style_sheets_did_change() const;

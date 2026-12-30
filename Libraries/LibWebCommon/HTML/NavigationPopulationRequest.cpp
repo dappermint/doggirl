@@ -10,46 +10,25 @@
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SerializationRecords.h>
+#include <LibWebCommon/RustFFI.h>
 
 namespace Web::HTML {
 
 // https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive
 Optional<String> remove_the_fragment_directive(URL::URL& url)
 {
-    // 1. Let raw fragment be equal to url's fragment.
-    auto const& raw_fragment = url.fragment();
-
-    // 2. Let fragment directive be null.
-    Optional<String> fragment_directive;
-
-    // 3. If raw fragment is non-null and contains the fragment directive delimiter as a substring:
-    if (raw_fragment.has_value()) {
-        // 1. Let position be the string position variable pointing to the first code point of the first instance,
-        //    if one exists, of the fragment directive delimiter in raw fragment, or past the end of raw fragment
-        //    otherwise.
-        auto position = raw_fragment->find(":~:"sv);
-        if (position.has_value()) {
-            // 2. Let new fragment be the code point substring by positions of raw fragment from the start of raw
-            //    fragment to position.
-            auto new_fragment = raw_fragment->substring_view(0, *position);
-
-            // 3. Advance position by the code point length of the fragment directive delimiter.
-            *position += 3;
-
-            // 4. If position does not point past the end of raw fragment:
-            if (*position < raw_fragment->length()) {
-                // 1. Set fragment directive to the code point substring to the end of the string raw fragment
-                //    starting from position.
-                fragment_directive = MUST(String::from_utf8(raw_fragment->substring_view(*position)));
-            }
-
-            // 5. Set url's fragment to new fragment.
-            url.set_fragment(new_fragment);
-        }
-    }
-
-    // 4. Return fragment directive.
-    return fragment_directive;
+    struct Result {
+        URL::URL& url;
+        Optional<String> fragment_directive;
+    } result { url, {} };
+    auto rust_url = url.to_rust();
+    FFI::html_remove_the_fragment_directive(&rust_url, &result, [](void* context, URL::FFI::RustUrl const* url, ReadonlyBytes const* fragment_directive) {
+        auto& result = *static_cast<Result*>(context);
+        result.url.set_from_rust(*url);
+        if (fragment_directive)
+            result.fragment_directive = MUST(String::from_utf8(StringView { *fragment_directive }));
+    });
+    return move(result.fragment_directive);
 }
 
 static Utf16String generate_a_random_uuid()
@@ -58,20 +37,19 @@ static Utf16String generate_a_random_uuid()
     return Utf16String::from_ascii_without_validation(uuid.bytes());
 }
 
-NavigationPopulationRequest create_navigation_population_request(NavigationStartRequest start_request, CrossProcessId document_state_id, Utf16String navigable_target_name)
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+NavigationPopulationRequest create_navigation_population_request(CrossProcessId navigable_id, URL::URL url, Utf16String navigation_id, NavigationStartRequest start_request, CrossProcessId document_state_id, Utf16String navigable_target_name)
 {
-    auto url = start_request.url;
     auto directive_state_value = remove_the_fragment_directive(url);
 
-    // 4. Let documentState be a new document state with
-    //    request referrer policy: referrerPolicy
-    //    initiator origin: initiatorOriginSnapshot
-    //    resource: documentResource
-    //    navigable target name: navigable's target name
+    // 25.4. Let documentState be a new document state with
+    //       request referrer policy: referrerPolicy
+    //       initiator origin: initiatorOriginSnapshot
+    //       resource: documentResource
+    //       navigable target name: navigable's target name
     SessionHistoryDocumentStateDescriptor document_state {
         .id = document_state_id,
         .history_policy_container = DocumentStateClient::Tag,
-        .request_referrer = move(start_request.request_referrer),
         .request_referrer_policy = start_request.request_referrer_policy,
         .initiator_origin = start_request.initiator_origin,
         .origin = {},
@@ -87,7 +65,7 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
         .nested_histories = {},
     };
 
-    // 5. If url matches about:blank or is about:srcdoc, then:
+    // 25.5. If url matches about:blank or is about:srcdoc:
     // FIXME: Is calling url_matches_about_srcdoc() correct? https://github.com/whatwg/html/issues/10900
     if (url_matches_about_blank(url) || url_matches_about_srcdoc(url)) {
         // 1. Set documentState's origin to initiatorOriginSnapshot.
@@ -97,7 +75,8 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
         document_state.about_base_url = move(start_request.initiator_base_url);
     }
 
-    // 6. Let historyEntry be a new session history entry, with its URL set to url and its document state set to documentState.
+    // 25.6. Let historyEntry be a new session history entry, with its URL set to url and its document state set to
+    //       documentState.
     PendingSessionHistoryEntryDescriptor history_entry {
         .url = move(url),
         .document_state = move(document_state),
@@ -112,14 +91,14 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
     };
 
     return {
-        .navigable_id = start_request.navigable_id,
+        .navigable_id = navigable_id,
         .history_entry = move(history_entry),
         .source_snapshot_params = move(start_request.source_snapshot_params),
         .target_snapshot_params = start_request.target_snapshot_params,
         .csp_navigation_type = start_request.csp_navigation_type,
         .history_handling = start_request.history_handling,
         .user_involvement = start_request.user_involvement,
-        .navigation_id = move(start_request.navigation_id),
+        .navigation_id = move(navigation_id),
         .navigation_timing_type = Bindings::NavigationTimingType::Navigate,
     };
 }
@@ -129,14 +108,32 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
 namespace IPC {
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::JavaScriptURLTarget const& target)
+{
+    TRY(encoder.encode(target.document_id));
+    TRY(encoder.encode(target.target_snapshot_params.sandboxing_flags));
+    TRY(encoder.encode(target.target_snapshot_params.iframe_element_referrer_policy));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::JavaScriptURLTarget> decode(Decoder& decoder)
+{
+    return Web::HTML::JavaScriptURLTarget {
+        .document_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
+        .target_snapshot_params = {
+            .sandboxing_flags = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
+            .iframe_element_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
+        },
+    };
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationStartRequest const& request)
 {
-    TRY(encoder.encode(request.navigable_id));
-    TRY(encoder.encode(request.url));
     TRY(encoder.encode(request.document_resource));
-    TRY(encoder.encode(request.request_referrer));
     TRY(encoder.encode(request.request_referrer_policy));
-    TRY(encoder.encode(request.initiator_origin));
+    // NB: The initiator origin is not sent, as the Hub takes it from its record of the source document.
     TRY(encoder.encode(request.initiator_base_url));
     TRY(encoder.encode(request.source_snapshot_params));
     TRY(encoder.encode(request.target_snapshot_params.sandboxing_flags));
@@ -144,7 +141,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationStartRequest const& 
     TRY(encoder.encode(request.csp_navigation_type));
     TRY(encoder.encode(request.history_handling));
     TRY(encoder.encode(request.user_involvement));
-    TRY(encoder.encode(request.navigation_id));
+    TRY(encoder.encode(request.checked_if_unloading_is_canceled));
     return {};
 }
 
@@ -152,12 +149,9 @@ template<>
 ErrorOr<Web::HTML::NavigationStartRequest> decode(Decoder& decoder)
 {
     return Web::HTML::NavigationStartRequest {
-        .navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
-        .url = TRY(decoder.decode<URL::URL>()),
         .document_resource = TRY(decoder.decode<Web::HTML::DocumentResource>()),
-        .request_referrer = TRY(decoder.decode<Web::Fetch::Infrastructure::RequestReferrerType>()),
         .request_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
-        .initiator_origin = TRY(decoder.decode<URL::Origin>()),
+        .initiator_origin = URL::Origin::create_opaque(),
         .initiator_base_url = TRY(decoder.decode<Optional<URL::URL>>()),
         .source_snapshot_params = TRY(decoder.decode<Web::HTML::NavigationSourceSnapshot>()),
         .target_snapshot_params = {
@@ -167,108 +161,7 @@ ErrorOr<Web::HTML::NavigationStartRequest> decode(Decoder& decoder)
         .csp_navigation_type = TRY(decoder.decode<Web::ContentSecurityPolicy::Directives::NavigationType>()),
         .history_handling = TRY(decoder.decode<Web::HTML::HistoryHandlingBehavior>()),
         .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
-        .navigation_id = TRY(decoder.decode<Utf16String>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationResponseLoadsADocument const& handling)
-{
-    TRY(encoder.encode(handling.algorithm));
-    TRY(encoder.encode(handling.type));
-    return {};
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationResponseLoadsADocument> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationResponseLoadsADocument {
-        .algorithm = TRY(decoder.decode<Web::HTML::DocumentLoadingAlgorithm>()),
-        .type = TRY(decoder.decode<String>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationErrorPage const& page)
-{
-    TRY(encoder.encode(page.failed_url));
-    return encoder.encode(page.message);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationErrorPage> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationErrorPage {
-        .failed_url = TRY(decoder.decode<URL::URL>()),
-        .message = TRY(decoder.decode<Utf16String>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationPDFViewer const& viewer)
-{
-    TRY(encoder.encode(viewer.response));
-    return encoder.encode(viewer.fetch_timing_info);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationPDFViewer> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationPDFViewer {
-        .response = TRY(decoder.decode<Web::HTML::NavigationResponseDescriptor>()),
-        .fetch_timing_info = TRY(decoder.decode<Optional<Web::HTML::NavigationFetchTimingInfoDescriptor>>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationDocument const& document)
-{
-    TRY(encoder.encode(document.navigation_id));
-    TRY(encoder.encode(document.initialization));
-    TRY(encoder.encode(document.response));
-    TRY(encoder.encode(document.fetch_timing_info));
-    TRY(encoder.encode(document.policy_container));
-    TRY(encoder.encode(document.iframe_element_referrer_policy));
-    TRY(encoder.encode(document.about_base_url));
-    return encoder.encode(document.content);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationDocument> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationDocument {
-        .navigation_id = TRY(decoder.decode<Optional<Utf16String>>()),
-        .initialization = TRY(decoder.decode<Web::HTML::DocumentInitialization>()),
-        .response = TRY(decoder.decode<Web::HTML::NavigationResponseDescriptor>()),
-        .fetch_timing_info = TRY(decoder.decode<Optional<Web::HTML::NavigationFetchTimingInfoDescriptor>>()),
-        .policy_container = TRY(decoder.decode<Web::HTML::SerializedPolicyContainer>()),
-        .iframe_element_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
-        .about_base_url = TRY(decoder.decode<Optional<URL::URL>>()),
-        .content = TRY(decoder.decode<Web::HTML::NavigationDocumentContent>()),
-    };
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationPopulation const& population)
-{
-    TRY(encoder.encode(population.navigable_id));
-    TRY(encoder.encode(population.navigation_id));
-    TRY(encoder.encode(population.navigation_timing_type));
-    TRY(encoder.encode(population.history_handling));
-    TRY(encoder.encode(population.user_involvement));
-    return encoder.encode(population.document);
-}
-
-template<>
-ErrorOr<Web::HTML::NavigationPopulation> decode(Decoder& decoder)
-{
-    return Web::HTML::NavigationPopulation {
-        .navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
-        .navigation_id = TRY(decoder.decode<Optional<Utf16String>>()),
-        .navigation_timing_type = TRY(decoder.decode<Web::Bindings::NavigationTimingType>()),
-        .history_handling = TRY(decoder.decode<Web::HTML::HistoryHandlingBehavior>()),
-        .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
-        .document = TRY(decoder.decode<Optional<Web::HTML::NavigationDocument>>()),
+        .checked_if_unloading_is_canceled = TRY(decoder.decode<bool>()),
     };
 }
 

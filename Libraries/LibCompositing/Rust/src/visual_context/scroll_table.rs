@@ -7,7 +7,6 @@
 use super::{SpatialData, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree};
 use crate::css_pixels::{FfiCssPixelPoint, FfiCssPixelRect};
 use crate::display_list::commands::UniqueNodeId;
-use crate::ffi_enum_bytes;
 use libgfx_rust::{FloatPoint, IntRect};
 use libipc_rust::wire::{Decode, Encode};
 use std::sync::Arc;
@@ -31,7 +30,6 @@ pub enum CompositorScrollNodeKind {
     Element,
     PseudoElement,
 }
-ffi_enum_bytes!(CompositorScrollNodeKind as u8);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
 #[repr(C)]
@@ -40,6 +38,7 @@ pub struct CompositorScrollNodeRecord {
     pub scroll_node_index: SpatialNodeIndex,
     pub parent_scroll_node_index: SpatialNodeIndex,
     pub scrollport_rect: IntRect,
+    pub page_step: FloatPoint,
     pub min_scroll_offset: FloatPoint,
     pub max_scroll_offset: FloatPoint,
     pub scroll_node_kind: CompositorScrollNodeKind,
@@ -109,6 +108,8 @@ impl CompositorScrollTable {
                     .get(node.scroll_node_index.0 as usize)
                     .is_some_and(|spatial| matches!(spatial.data, SpatialData::Scroll(_)))
                     && [
+                        node.page_step.x,
+                        node.page_step.y,
                         node.min_scroll_offset.x,
                         node.min_scroll_offset.y,
                         node.max_scroll_offset.x,

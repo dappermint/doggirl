@@ -13,7 +13,6 @@ use crate::css::style::boundary::StyleChange;
 use crate::css::style::tree::TableSpans;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::pre_insert::PreInsertValidity;
@@ -24,8 +23,6 @@ use crate::html::microsyntaxes::{table_cell_column_span, table_cell_row_span, ta
 use crate::html::presentational_hints::attribute;
 use crate::render_state::ArenaChange;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The exception that a member of a table, table section or tr element throws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,10 +713,10 @@ pub(crate) fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
     let value = |name| attribute(attributes, name).map(|value| value.units());
     let (column_span, row_span) = match class {
         NodeClassId::HTMLTableCellElement => (
-            table_cell_column_span(value("colspan")),
-            table_cell_row_span(value("rowspan")),
+            table_cell_column_span(value(ak::fly_string_raw!("colspan"))),
+            table_cell_row_span(value(ak::fly_string_raw!("rowspan"))),
         ),
-        NodeClassId::HTMLTableColElement => (table_column_span(value("span")), 1),
+        NodeClassId::HTMLTableColElement => (table_column_span(value(ak::fly_string_raw!("span"))), 1),
         _ => return,
     };
     let spans = TableSpans {
@@ -727,17 +724,4 @@ pub(crate) fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
         row_span: u16::try_from(row_span).expect("a row span is clamped to 65534"),
     };
     host.queue_change(ArenaChange::Style(StyleChange::SetElementTableSpans { node, spans }));
-}
-
-/// Publishes the spans the attributes of `element` give it, see publish_spans(), as it arrives in the style engine or
-/// as one of the attributes changes.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_table_publish_spans(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
-    publish_spans(&main_thread, element);
 }

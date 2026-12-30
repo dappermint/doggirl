@@ -100,3 +100,108 @@ test("an unused separator is still converted for empty and single-element joins"
     expect(["element"].join(separator)).toBe("element");
     expect(calls).toBe(2);
 });
+
+test("plain objects among other elements", () => {
+    class Tagged {
+        get [Symbol.toStringTag]() {
+            return "Tag";
+        }
+    }
+    const join = array => array.join("-");
+    const mixed = [{}, 1, null, { a: 1 }, "s"];
+    // NB: The first conversion of an object of a shape is what later ones may take their string from.
+    for (let i = 0; i < 3; ++i) {
+        expect(join(mixed)).toBe("[object Object]-1--[object Object]-s");
+        expect(join([{}, new Tagged(), {}])).toBe("[object Object]-[object Tag]-[object Object]");
+        expect(join([{}, [1, 2], {}])).toBe("[object Object]-1,2-[object Object]");
+    }
+
+    let calls = 0;
+    mixed[3].toString = () => `own ${++calls}`;
+    expect(join(mixed)).toBe("[object Object]-1--own 1-s");
+    expect(calls).toBe(1);
+
+    const originalToString = Object.prototype.toString;
+    try {
+        Object.prototype.toString = () => "changed";
+        expect(join([{}, 1, {}])).toBe("changed-1-changed");
+    } finally {
+        Object.prototype.toString = originalToString;
+    }
+    expect(join([{}, 1, {}])).toBe("[object Object]-1-[object Object]");
+});
+
+describe("objects with the default conversion", () => {
+    test("among strings, numbers and nullish values", () => {
+        const array = [{ a: 1 }, "s", { a: 2 }, 3, null, { b: 1 }, new Map(), () => 1];
+        for (let i = 0; i < 3; ++i) {
+            expect(array.join("-")).toBe("[object Object]-s-[object Object]-3--[object Object]-[object Map]-() => 1");
+        }
+    });
+
+    test("conversions that change between joins", () => {
+        class Item {}
+        const array = [new Item(), new Item(), new Item()];
+        const joined = () => array.join("|");
+        for (let i = 0; i < 3; ++i) {
+            expect(joined()).toBe("[object Object]|[object Object]|[object Object]");
+        }
+        array[1].toString = () => "own";
+        expect(joined()).toBe("[object Object]|own|[object Object]");
+        Item.prototype[Symbol.toStringTag] = "Item";
+        expect(joined()).toBe("[object Item]|own|[object Item]");
+        Item.prototype.toString = () => "item";
+        expect(joined()).toBe("item|own|item");
+        Item.prototype[Symbol.toPrimitive] = () => "primitive";
+        expect(joined()).toBe("primitive|primitive|primitive");
+    });
+
+    test("a conversion that changes the ones after it", () => {
+        class Item {}
+        const array = [new Item(), new Item(), new Item()];
+        expect(array.join()).toBe("[object Object],[object Object],[object Object]");
+        array[1] = {
+            toString() {
+                Item.prototype.toString = () => "late";
+                return "changer";
+            },
+        };
+        expect(array.join()).toBe("[object Object],changer,late");
+    });
+
+    test("runs of objects that convert alike", () => {
+        class Tagged {}
+        Tagged.prototype[Symbol.toStringTag] = "Tägged Ω";
+        for (const count of [1, 2, 3, 4, 5, 8, 9, 40]) {
+            for (const separator of [",", "", " and ", "é", "Ω"]) {
+                const array = [];
+                const strings = [];
+                const add = (create, string) => {
+                    for (let i = 0; i < count; ++i) {
+                        array.push(create());
+                        strings.push(string);
+                    }
+                };
+                add(() => ({}), "[object Object]");
+                add(() => "text", "text");
+                add(() => ({ a: 1 }), "[object Object]");
+                add(() => null, "");
+                add(() => new Tagged(), "[object Tägged Ω]");
+                add(() => ({}), "[object Object]");
+
+                let expected = strings[0];
+                for (let i = 1; i < strings.length; ++i) expected += separator + strings[i];
+                expect(array.join(separator)).toBe(expected);
+            }
+        }
+    });
+
+    test("objects of different classes without a prototype of their own", () => {
+        const array = [{}, [], new Date(NaN), new Error("e"), {}].map(object =>
+            Object.setPrototypeOf(object, Object.prototype)
+        );
+        for (let i = 0; i < 3; ++i) {
+            expect(array.join()).toBe("[object Object],[object Array],[object Date],[object Error],[object Object]");
+        }
+    });
+});

@@ -20,18 +20,22 @@
 //! node's list holds registered observers, transient ones too; and on each document, which record types its observers
 //! have ever asked for, and whether something but its observers hears of every mutation in it.
 //!
-//! The MutationObserver objects, their record queues and the MutationRecord objects are the bindings crate's, which
-//! changes the lists through the functions here, and the mutation observer microtask is C++'s: queuing a mutation record
-//! works out the interested observers here, and calls into C++ only when there are some, or when something but the
-//! observers hears of the mutation.
+//! The MutationObserver objects, their record queues, the MutationRecord objects and the mutation observer microtask
+//! are the bindings crate's, which changes the lists through the functions here: queuing a mutation record works out
+//! the interested observers here, and calls into the bindings, see [`MutationObserverHooks`], only when there are some.
 
+use crate::bindings_hooks::bindings_hooks;
+use crate::dom::entry_node::EntryNode;
+use crate::html::document_accessibility;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
-use core::ffi::c_void;
 
 use libgc_api::Trace;
-use libgc_api::member::write_barrier;
+use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 
+use super::element_core::ElementRareCore;
+use super::element_core::RARE_DATA_ELEMENT_CORE_OFFSET;
 use super::hooks;
 use super::node::NodeCell;
 use super::node::heap_region_base;
@@ -40,16 +44,12 @@ use super::node_core::DOCUMENT_OBSERVES_ATTRIBUTES;
 use super::node_core::DOCUMENT_OBSERVES_CHARACTER_DATA;
 use super::node_core::DOCUMENT_OBSERVES_CHILD_LIST;
 use super::node_core::NodeMember;
-use super::node_core::TEXT_RARE_DATA_CORE_OFFSET;
-use super::node_core::TextCore;
 use super::node_ref::NodeRef;
 use super::rare_extras::RARE_DATA_EXTRAS_OFFSET;
 use super::rare_extras::RareExtrasField;
 use super::raw_buffer::RawBuffer;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 // The options of a registered observer, a bit each in its options byte. Each is set where the option is true, and clear
 // where it does not exist or is false.
@@ -99,14 +99,44 @@ pub struct MutationRecordFacts {
     pub old_value_is_null: bool,
 }
 
+/// What a mutation record is made of, which is the same for all its interested observers but for the oldValue.
+pub struct NewMutationRecord<'a> {
+    pub record_type: MutationRecordType,
+    pub target: NodeRef,
+    pub attribute_name: Option<ak::Utf16FlyString>,
+    pub attribute_namespace: Option<ak::Utf16FlyString>,
+    /// The oldValue of the records whose observers map to it rather than to null.
+    pub old_value: Option<ak::Utf16String>,
+    pub added_nodes: &'a [NodeRef],
+    pub removed_nodes: &'a [NodeRef],
+    pub previous_sibling: Option<NodeRef>,
+    pub next_sibling: Option<NodeRef>,
+}
+
 /// An observer that is interested in a mutation record, and whether its record's oldValue is the old value rather
-/// than null, as C++ reads it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct InterestedObserver {
-    /// The DOM::MutationObserver, which the registered observer lists keep alive.
-    pub observer: *const c_void,
+/// than null.
+#[derive(Clone, Copy)]
+pub struct InterestedObserver<'a> {
+    pub observer: &'a MutationObserverCell,
     pub mapped_old_value: bool,
+}
+
+/// What the Rust bindings, which keep the state of the observers and of the agent, do for mutation observers. None
+/// of the functions runs script or changes the tree.
+pub struct MutationObserverHooks {
+    /// Steps 5 and 6 of queuing a mutation record, for the interested observers, of which there is one at least.
+    /// https://dom.spec.whatwg.org/#queue-a-mutation-record
+    pub enqueue_mutation_records: fn(&NewMutationRecord<'_>, &[InterestedObserver<'_>]),
+    /// Steps 1.6 to 1.8 of adding transient registered observers, for the observer of a new transient registered
+    /// observer of the node.
+    /// https://dom.spec.whatwg.org/#add-transient-registered-observers
+    pub transient_registered_observer_added: fn(&MutationObserverCell, &NodeCell),
+    /// https://dom.spec.whatwg.org/#signal-a-slot-change
+    pub signal_a_slot_change: fn(slot: &NodeCell),
+}
+
+pub(super) fn hooks() -> &'static MutationObserverHooks {
+    &bindings_hooks().mutation_observers
 }
 
 /// An opaque MutationObserver, a cell of the bindings crate.
@@ -116,7 +146,7 @@ pub struct MutationObserverCell {
     _owned_by_cpp: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
 
-/// A field that holds a MutationObserver, laid out as C++'s GC::Member<DOM::MutationObserver>.
+/// A field that holds a MutationObserver, laid out as a compressed pointer to a cell of the bindings crate.
 #[repr(transparent)]
 pub struct MutationObserverMember(Cell<u32>);
 
@@ -130,8 +160,7 @@ impl MutationObserverMember {
 
     #[inline(always)]
     fn set(&self, compressed: u32) {
-        write_barrier(self.0.as_ptr(), compressed);
-        self.0.set(compressed);
+        store_member(&self.0, compressed);
     }
 }
 
@@ -139,12 +168,6 @@ impl MutationObserverMember {
 #[inline(always)]
 fn compress_observer(observer: &MutationObserverCell) -> u32 {
     libgc_api::member::compress(heap_region_base(), core::ptr::from_ref(observer).addr())
-}
-
-/// The start of the cell of the MutationObserver whose compressed pointer is `compressed`.
-#[inline(always)]
-fn observer_address(compressed: u32) -> *const c_void {
-    member_cell_address(compressed).map_or(core::ptr::null(), |address| address.as_ptr().cast_const())
 }
 
 /// A registered observer, as an entry of a [`RegisteredObserverList`].
@@ -210,6 +233,14 @@ impl RegisteredObserver {
                 && (!self.attribute_filter().contains(&facts.name) || facts.namespace_uri != 0))
             || (record_type == MutationRecordType::CharacterData && options & OBSERVE_CHARACTER_DATA == 0)
             || (record_type == MutationRecordType::ChildList && options & OBSERVE_CHILD_LIST == 0))
+    }
+
+    /// The observer, which the entry keeps alive.
+    #[inline(always)]
+    fn observer(&self) -> &MutationObserverCell {
+        let cell = member_cell_address(self.observer.compressed()).expect("a registered observer has an observer");
+        // SAFETY: The field holds the cell of a MutationObserver, which it keeps alive.
+        unsafe { cell.cast().as_ref() }
     }
 
     #[inline(always)]
@@ -356,6 +387,13 @@ pub struct RareDataField(Cell<*mut u8>);
 unsafe impl Trace for RareDataField {
     #[inline(always)]
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        if self.is_null() {
+            return;
+        }
+        // NB: C++ and Rust store into the rare data all over, which is outside the heap, so a node that has some stays
+        //     remembered. Whatever gives a node its rare data dirties it for the first time.
+        // SAFETY: The field is in a live node, which is traced on the thread that owns its heap once it has rare data.
+        unsafe { libgc_api::member::remember(self) };
         if let Some(list) = self.registered_observer_list() {
             // SAFETY: See above.
             unsafe { visitor.visit_owned_slots(list) };
@@ -363,6 +401,11 @@ unsafe impl Trace for RareDataField {
         if let Some(extras) = self.extras_field() {
             extras.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: trace() dirties the field while there is rare data, so every minor collection visits such a node.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -375,7 +418,7 @@ impl RareDataField {
 
     /// Whether the node has no rare data.
     #[inline(always)]
-    pub(super) fn is_null(&self) -> bool {
+    pub(crate) fn is_null(&self) -> bool {
         self.0.get().is_null()
     }
 
@@ -401,20 +444,32 @@ impl RareDataField {
         Some(unsafe { &*rare_data.add(RARE_DATA_EXTRAS_OFFSET).cast() })
     }
 
-    /// The core of a Text node in its rare data, or none where the node has no rare data.
-    ///
-    /// # Safety
-    ///
-    /// The field must be that of a Text node, whose rare data is a DOM::Text::RareData.
+    /// The GC::Member at `offset` in the rare data, one of the collections it keeps, or none where the node has no rare
+    /// data.
     #[inline(always)]
-    pub(super) unsafe fn text_core<'a>(&self) -> Option<&'a TextCore> {
+    pub(super) fn collection_slot<'a>(&self, offset: usize) -> Option<&'a Cell<u32>> {
         let rare_data = self.0.get();
         if rare_data.is_null() {
             return None;
         }
-        // SAFETY: Guaranteed by the caller: Text::RareData keeps the core at the offset, which Text.cpp asserts, and
-        //         lives as long as its node.
-        Some(unsafe { &*rare_data.add(TEXT_RARE_DATA_CORE_OFFSET).cast() })
+        // SAFETY: Node::RareData keeps the member at the offset, which Node.cpp asserts, and lives as long as its node.
+        Some(unsafe { &*rare_data.add(offset).cast() })
+    }
+
+    /// The core of the rare data of an element, or none where it has no rare data.
+    ///
+    /// # Safety
+    ///
+    /// The field must be that of an element.
+    #[inline(always)]
+    pub(super) unsafe fn element_rare_core<'a>(&self) -> Option<&'a ElementRareCore> {
+        let rare_data = self.0.get();
+        if rare_data.is_null() {
+            return None;
+        }
+        // SAFETY: Element::RareData keeps the core at the offset, which Element.cpp asserts, and lives as long as its
+        //         element.
+        Some(unsafe { &*rare_data.add(RARE_DATA_ELEMENT_CORE_OFFSET).cast() })
     }
 
     /// Points the field at `rare_data`, for a test tree, which owns it.
@@ -565,15 +620,9 @@ fn queue_a_mutation_record_for_listeners_or_observers(
     // AD-HOC: An assistive technology, the document's translator and DevTools hear of every mutation in the document,
     //         whether or not any MutationObserver is registered.
     if target.document_core().flags() & DOCUMENT_HAS_MUTATION_LISTENER != 0 {
-        hooks::mutation_side_effects(
-            main_thread,
-            target,
-            facts,
-            added_nodes,
-            removed_nodes,
-            previous_sibling,
-            next_sibling,
-        );
+        document_accessibility::invalidate(main_thread, target, facts.name, added_nodes, removed_nodes);
+        hooks::mutation_side_effects(main_thread, target, facts, added_nodes, removed_nodes);
+        crate::translation::did_mutate(main_thread, target, facts);
     }
 
     // OPTIMIZATION: Without an observer of this type in the document, or without registered observers on an inclusive
@@ -586,7 +635,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
 
     // 1. Let interestedObservers be an empty map.
     // NB: In the order the observers are set in it, with whether each maps to oldValue rather than null.
-    let mut interested_observers: Vec<(u32, bool)> = Vec::new();
+    let mut interested_observers: Vec<InterestedObserver<'_>> = Vec::new();
 
     // 2. Let nodes be the inclusive ancestors of target.
     // 3. For each node of nodes, and then for each registered of node's registered observer list:
@@ -602,13 +651,19 @@ fn queue_a_mutation_record_for_listeners_or_observers(
             }
 
             // 1. Let mo be registered's observer.
-            let mo = registered.observer.compressed();
+            let mo = registered.observer();
 
             // 2. If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
-            let index = match interested_observers.iter().position(|&(observer, _)| observer == mo) {
+            let index = match interested_observers
+                .iter()
+                .position(|interested| core::ptr::eq(interested.observer, mo))
+            {
                 Some(index) => index,
                 None => {
-                    interested_observers.push((mo, false));
+                    interested_observers.push(InterestedObserver {
+                        observer: mo,
+                        mapped_old_value: false,
+                    });
                     interested_observers.len() - 1
                 }
             };
@@ -618,7 +673,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
             if (record_type == MutationRecordType::Attributes && options & OBSERVE_ATTRIBUTE_OLD_VALUE != 0)
                 || (record_type == MutationRecordType::CharacterData && options & OBSERVE_CHARACTER_DATA_OLD_VALUE != 0)
             {
-                interested_observers[index].1 = true;
+                interested_observers[index].mapped_old_value = true;
             }
         }
         current = node.parent();
@@ -637,29 +692,33 @@ fn queue_a_mutation_record_for_listeners_or_observers(
     //    2. Enqueue record to observer's record queue.
     //    3. Append observer to the surrounding agent's pending mutation observers.
     // 6. Queue a mutation observer microtask.
-    // NB: The callback does these steps, which make objects C++ keeps.
-    let interested_observers: Vec<InterestedObserver> = interested_observers
-        .into_iter()
-        .map(|(observer, mapped_old_value)| InterestedObserver {
-            observer: observer_address(observer),
-            mapped_old_value,
-        })
-        .collect();
-    hooks::enqueue_mutation_records(
-        main_thread,
+    // NB: The bindings, which keep the records and the agent's pending mutation observers, do these steps.
+    // SAFETY: The caller holds the strings of the facts.
+    let (attribute_name, attribute_namespace, old_value) = unsafe {
+        (
+            (facts.name != 0).then(|| ak::Utf16FlyString::from_raw_borrowed(facts.name)),
+            (facts.namespace_uri != 0).then(|| ak::Utf16FlyString::from_raw_borrowed(facts.namespace_uri)),
+            (!facts.old_value_is_null).then(|| ak::Utf16String::from_raw_borrowed(facts.old_value)),
+        )
+    };
+    let record = NewMutationRecord {
+        record_type,
         target,
-        facts,
+        attribute_name,
+        attribute_namespace,
+        old_value,
         added_nodes,
         removed_nodes,
         previous_sibling,
         next_sibling,
-        &interested_observers,
-    );
+    };
+    (hooks().enqueue_mutation_records)(&record, &interested_observers);
 }
 
 /// https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
 ///
 /// The caller roots the nodes of `added_nodes` and `removed_nodes`.
+#[inline]
 pub(crate) fn queue_a_tree_mutation_record(
     main_thread: &mut MainThread<'_>,
     target: NodeRef,
@@ -765,8 +824,8 @@ pub(crate) fn add_transient_registered_observers(main_thread: &mut MainThread<'_
             // 6. Append a weak reference to node to observer's transient node set.
             // 7. Append observer to the surrounding agent's pending mutation observers.
             // 8. Queue a mutation observer microtask.
-            // NB: The callback does these steps, on the state of the observer and the agent that C++ keeps.
-            hooks::transient_registered_observer_added(main_thread, observer_address(observer), node);
+            // NB: The bindings, which keep the state of the observer and of the agent, do these steps.
+            (hooks().transient_registered_observer_added)(registered.observer(), node.cell());
         }
         current = inclusive_ancestor.parent();
     }
@@ -780,11 +839,10 @@ pub(crate) fn add_transient_registered_observers(main_thread: &mut MainThread<'_
 /// The element and the name must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_attribute_mutation_reaches_an_observer(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     local_name: usize,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, target) = unsafe { main_thread_and_node(element) };
+    let (_, target) = element.enter();
     if !record_may_reach_an_observer(target, MutationRecordType::Attributes) {
         return false;
     }
@@ -818,9 +876,11 @@ pub unsafe extern "C" fn rust_dom_attribute_mutation_reaches_an_observer(
 ///
 /// The element and the strings of the facts must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_queue_an_attribute_mutation_record(element: &NodeCell, facts: &MutationRecordFacts) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, target) = unsafe { main_thread_and_node(element) };
+pub unsafe extern "C" fn rust_dom_queue_an_attribute_mutation_record(
+    element: EntryNode<'_>,
+    facts: &MutationRecordFacts,
+) {
+    let (mut main_thread, target) = element.enter();
     debug_assert!(facts.record_type == MutationRecordType::Attributes);
     queue_a_mutation_record(&mut main_thread, target, facts, &[], &[], None, None);
 }
@@ -851,29 +911,19 @@ pub fn has_registered_observer_of(cx: impl OnMainThread, target: &NodeCell, obse
 }
 
 /// Sets the options of the registered observer in `target`'s registered observer list that is not transient and whose
-/// observer is `observer` to `options`, OBSERVE_* flags, and `attribute_filter`, the raw words of interned strings,
-/// for step 8.2 of observe(), or, where there is no such registered observer, appends a new one whose observer is
-/// `observer` and options is those, for step 9.1. The document of `target` notes the record types the options ask for.
+/// observer is `observer` to `options`, OBSERVE_* flags, and `attribute_filter`, for step 8.2 of observe(), or, where
+/// there is no such registered observer, appends a new one whose observer is `observer` and options is those, for step
+/// 9.1. The document of `target` notes the record types the options ask for.
 /// https://dom.spec.whatwg.org/#dom-mutationobserver-observe
-///
-/// # Safety
-///
-/// The node and the observer must be live, the strings must be live for the call.
-pub unsafe fn set_registered_observer(
+pub fn set_registered_observer(
     cx: impl OnMainThread,
     target: &NodeCell,
     observer: &MutationObserverCell,
     options: u8,
-    attribute_filter: ak::Span<'_, usize>,
+    attribute_filter: Vec<ak::Utf16FlyString>,
 ) {
     let (mut main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
     let observer = compress_observer(observer);
-    let attribute_filter: Vec<ak::Utf16FlyString> = attribute_filter
-        .as_slice()
-        .iter()
-        // SAFETY: The caller lends the strings for the call.
-        .map(|&raw| unsafe { ak::Utf16FlyString::from_raw_borrowed(raw) })
-        .collect();
     let registered = registered_observer_list(target).and_then(|list| {
         list.entries()
             .iter()

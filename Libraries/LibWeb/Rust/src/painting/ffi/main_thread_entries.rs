@@ -9,6 +9,7 @@
 //! a token nor call an entry that does.
 
 use super::*;
+use crate::dom::entry_node::EntryHost;
 use crate::painting::host::FfiCaretAt;
 use crate::painting::host::FfiVisualContextTreeInputs;
 use crate::painting::paint_passes::{PassEffect, run as run_paint_pass};
@@ -28,14 +29,13 @@ fn read_measured_rows<R>(
 
 /// The cursor over the resizer of the box in `slot`, or none where the box has no committed box.
 /// https://drafts.csswg.org/css-ui#resize
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_resizer_cursor(
+pub(crate) fn resizer_cursor(
     host: &crate::render_state::DocumentHost,
     slot: NodeSlotId,
-) -> crate::render_state::StandardCursor {
+) -> Option<crate::render_state::StandardCursor> {
     use crate::css::css_enums::cursor_predefined;
     use crate::painting::chrome_geometry::{is_chrome_mirrored, physical_resize_axes};
-    let cursor = read_measured_rows(host, super::node_read(), |rows| {
+    read_measured_rows(host, super::node_read(), |rows| {
         if !rows.paintable_row_is_populated(slot) {
             return None;
         }
@@ -46,11 +46,8 @@ pub extern "C" fn render_state_resizer_cursor(
             (false, true) => cursor_predefined::NS_RESIZE,
             _ => cursor_predefined::EW_RESIZE,
         })
-    });
-    cursor.map_or(
-        crate::render_state::StandardCursor::None,
-        crate::render_state::standard_cursor_for_css_cursor,
-    )
+    })
+    .map(crate::render_state::standard_cursor_for_css_cursor)
 }
 
 #[unsafe(no_mangle)]
@@ -121,63 +118,27 @@ fn snap_areas(
     })
 }
 
-/// # Safety
-///
-/// `receive` must copy what it keeps of the destination synchronously.
-unsafe fn receive_snap_destination(
-    destination: libcompositing_rust::scrolling::SnapDestination,
-    receiver: *mut c_void,
-    receive: unsafe extern "C" fn(*mut c_void, &crate::painting::host::FfiSnapDestination<'_>),
-) {
-    use crate::painting::host::{FfiSnapAreaIdentity, FfiSnapDestination};
-    let x: Vec<FfiSnapAreaIdentity> = destination.snapped_areas.x.into_iter().map(Into::into).collect();
-    let y: Vec<FfiSnapAreaIdentity> = destination.snapped_areas.y.into_iter().map(Into::into).collect();
-    let destination = FfiSnapDestination {
-        position: destination.position.into(),
-        snapped_x: destination.snapped_x,
-        snapped_y: destination.snapped_y,
-        evaluated_x: destination.evaluated_x,
-        evaluated_y: destination.evaluated_y,
-        snapped_areas_x: ak::Span::new(&x),
-        snapped_areas_y: ak::Span::new(&y),
-    };
-    // SAFETY: The caller copies what it keeps of the destination synchronously.
-    unsafe { receive(receiver, &destination) };
-}
-
-/// Answers false, without calling `receive`, for a box that snaps along none of the axes the scroll selects a snap
-/// position in.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread. `receive` must copy what it keeps of the
-/// destination synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_select_snap_destination(
+/// The snap position of the scroll container `snap_container` for a scroll to `destination`, or none for a box that
+/// snaps along none of the axes the scroll selects a snap position in.
+pub(crate) fn select_snap_destination(
     host: &crate::render_state::DocumentHost,
     snap_container: NodeSlotId,
-    destination: FfiCssPixelPoint,
-    strategy: &crate::painting::host::FfiSnapSelectionStrategy,
-    receiver: *mut c_void,
-    receive: unsafe extern "C" fn(*mut c_void, &crate::painting::host::FfiSnapDestination<'_>),
-) -> bool {
-    use libcompositing_rust::scrolling::scroll_snap_selection::{axes_to_evaluate, select_snap_destination};
-    let Some(geometry) = snap_container_geometry(host, snap_container) else {
-        return false;
-    };
-    let strategy = strategy.into();
-    if axes_to_evaluate(geometry.axes, &strategy).is_empty() {
-        return false;
+    destination: libcompositing_rust::css_pixels::CssPixelPoint,
+    strategy: &libcompositing_rust::scrolling::scroll_snap_selection::SnapSelectionStrategy,
+) -> Option<libcompositing_rust::scrolling::SnapDestination> {
+    use libcompositing_rust::scrolling::scroll_snap_selection::axes_to_evaluate;
+    let geometry = snap_container_geometry(host, snap_container)?;
+    if axes_to_evaluate(geometry.axes, strategy).is_empty() {
+        return None;
     }
-    let destination = select_snap_destination(
-        &geometry,
-        &snap_areas(host, snap_container),
-        destination.into(),
-        &strategy,
-    );
-    // SAFETY: The caller copies what it keeps of the destination synchronously.
-    unsafe { receive_snap_destination(destination, receiver, receive) };
-    true
+    Some(
+        libcompositing_rust::scrolling::scroll_snap_selection::select_snap_destination(
+            &geometry,
+            &snap_areas(host, snap_container),
+            destination,
+            strategy,
+        ),
+    )
 }
 
 /// What resnap selection asks of the DOM about snap areas, answered from the DOM with the focused node and the targeted
@@ -257,75 +218,43 @@ impl crate::painting::scroll_resnap::SnapAreaDomRelations for SnapAreaDomRelatio
 
 /// Answers false, without calling `receive`, for a box that snaps along no axis.
 ///
-/// # Safety
-///
-/// `host` must be the live host of the live document `document`, on the main thread. `focused_node` and
-/// `targeted_element` must each be null or live, and `receive` must copy what it keeps of the destination synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_select_resnap_destination(
+/// The snap position the scroll container `snap_container`, snapped to the areas of `selection`, re-snaps to from
+/// `current_offset`, or none for a box that snaps along no axis.
+pub(crate) fn select_resnap_destination(
+    main_thread: &mut crate::stage::MainThread<'_>,
     host: &crate::render_state::DocumentHost,
     snap_container: NodeSlotId,
-    current_offset: FfiCssPixelPoint,
-    document: &crate::dom::node::NodeCell,
-    scroll_container_node_id: i64,
-    scroll_container_kind: u8,
-    scroll_container_pseudo_element_type: u8,
-    focused_node: Option<&crate::dom::node::NodeCell>,
-    targeted_element: Option<&crate::dom::node::NodeCell>,
-    receiver: *mut c_void,
-    receive: unsafe extern "C" fn(*mut c_void, &crate::painting::host::FfiSnapDestination<'_>),
-) -> bool {
-    let Some(geometry) = snap_container_geometry(host, snap_container) else {
-        return false;
-    };
+    current_offset: libcompositing_rust::css_pixels::CssPixelPoint,
+    selection: &libcompositing_rust::scrolling::SnappedAreas,
+    focused_node: Option<crate::dom::node_ref::NodeRef>,
+    targeted_element: Option<crate::dom::node_ref::NodeRef>,
+) -> Option<libcompositing_rust::scrolling::SnapDestination> {
+    let geometry = snap_container_geometry(host, snap_container)?;
     if geometry.axes.is_empty() {
-        return false;
+        return None;
     }
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live, as the caller guarantees.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
-    let scroll_container = crate::dom::box_description::FfiAsyncScrollNodeStableId {
-        node_id: scroll_container_node_id,
-        kind: scroll_container_kind,
-        pseudo_element_type: scroll_container_pseudo_element_type,
-    };
-    let selection = crate::css::scroll_state::snapped_areas_of_scroll_container(document, &scroll_container);
-    // SAFETY: The nodes are live, as the caller guarantees.
-    let focused_node = focused_node.map(|node| unsafe { crate::dom::node_ref::NodeRef::from_cell(node, &main_thread) });
-    // SAFETY: As above.
-    let targeted_element =
-        targeted_element.map(|node| unsafe { crate::dom::node_ref::NodeRef::from_cell(node, &main_thread) });
     let relations = SnapAreaDomRelationsOfDocument {
-        main_thread: core::cell::RefCell::new(&mut main_thread),
+        main_thread: core::cell::RefCell::new(main_thread),
         focused_node,
         targeted_element,
     };
-    let destination = crate::painting::scroll_resnap::select_resnap_destination(
+    Some(crate::painting::scroll_resnap::select_resnap_destination(
         &geometry,
         &snap_areas(host, snap_container),
-        current_offset.into(),
-        &selection,
+        current_offset,
+        selection,
         &relations,
-    );
-    // SAFETY: The caller copies what it keeps of the destination synchronously.
-    unsafe { receive_snap_destination(destination, receiver, receive) };
-    true
+    ))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_scroll_snapport_rect(
+pub(crate) fn layout_row_scroll_snapport_rect(
     host: &crate::render_state::DocumentHost,
     snap_container: NodeSlotId,
-    scrollport: FfiCssPixelRect,
-    out: &mut FfiCssPixelRect,
-) {
-    *out = {
-        read_measured_rows(host, super::node_read(), |rows| {
-            crate::painting::scroll_snap::scroll_snapport_rect(rows, snap_container, scrollport.into())
-        })
-    }
-    .into();
+    scrollport: CssPixelRect,
+) -> CssPixelRect {
+    read_measured_rows(host, super::node_read(), |rows| {
+        crate::painting::scroll_snap::scroll_snapport_rect(rows, snap_container, scrollport)
+    })
 }
 
 /// Whether the root element of `document` has a scroll snap type in the style it installed, which the viewport snaps
@@ -342,28 +271,32 @@ fn root_element_snaps(main_thread: &crate::stage::MainThread<'_>, document: crat
         .unwrap_or(false)
 }
 
+/// Whether the box in `slot` is a scroll snap container of `document`, the document of `host`. Runs no script.
+pub(crate) fn is_scroll_snap_container(
+    main_thread: &crate::stage::MainThread<'_>,
+    document: crate::dom::node_ref::NodeRef,
+    host: &crate::render_state::DocumentHost,
+    slot: NodeSlotId,
+) -> bool {
+    let root_element_snaps = root_element_snaps(main_thread, document);
+    // NB: The kind and style of a box say whether it snaps, without the rows being measured.
+    host.read_rows(super::node_read(), false, |rows| {
+        crate::painting::scroll_snap::is_scroll_snap_container(rows, slot, root_element_snaps)
+    })
+}
+
 /// Whether the box in `slot` is a scroll snap container, which the host registers for the next re-snap to snap where
 /// `register` says so. Runs no script.
-///
-/// # Safety
-///
-/// `host` must be the live document host of the live document `document`, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_is_scroll_snap_container(
+pub extern "C" fn render_state_is_scroll_snap_container(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     slot: NodeSlotId,
     register: bool,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
-    let root_element_snaps = root_element_snaps(&main_thread, document);
-    // NB: The kind and style of a box say whether it snaps, without the rows being measured.
-    let is_scroll_snap_container = host.read_rows(super::node_read(), false, |rows| {
-        crate::painting::scroll_snap::is_scroll_snap_container(rows, slot, root_element_snaps)
-    });
+    let (main_thread, host) = host.enter();
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
+    let is_scroll_snap_container = is_scroll_snap_container(&main_thread, document, host, slot);
     if is_scroll_snap_container
         && register
         && let Some(host_tables) = main_thread.host_tables()
@@ -384,13 +317,12 @@ pub unsafe extern "C" fn render_state_is_scroll_snap_container(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_collect_scroll_snap_containers(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     sink: *mut c_void,
     visit: unsafe extern "C" fn(*mut c_void, NodeSlotId),
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
+    let (main_thread, host) = host.enter();
     let Some(host_tables) = main_thread.host_tables() else {
         return;
     };
@@ -400,8 +332,7 @@ pub unsafe extern "C" fn render_state_collect_scroll_snap_containers(
     registered.retain(|&slot| rows.shell_facts(slot).is_some());
     let candidates = registered.clone();
     host_tables.scroll_snap_containers.replace(registered);
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let root_element_snaps = root_element_snaps(&main_thread, document);
     for slot in candidates {
         // The scroll snap properties of a registered box can stop making it a snap container without its row being
@@ -495,24 +426,21 @@ pub extern "C" fn render_state_first_wheel_scrollable_box_in_containing_block_ch
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_first_wheel_scrollable_box_along_axis_in_containing_block_chain(
+/// The nearest box in the containing block chain from `start`, the box included, that the wheel can scroll along the
+/// axis, and where there is none, whether the chain passes those scrolls on past its end.
+pub(crate) fn first_wheel_scrollable_box_along_axis_in_containing_block_chain(
     host: &crate::render_state::DocumentHost,
     start: NodeSlotId,
     vertical: bool,
-    chain_passes_scrolls_on_out: &mut bool,
-) -> NodeSlotId {
-    let (node, chain_passes_scrolls_on) =
-        read_arena(host, node_read(), (start, vertical), |arena, (start, vertical)| {
-            arena.settle_scrollable_overflow();
-            crate::painting::scroll_chain::first_wheel_scrollable_box_along_axis_in_containing_block_chain(
-                &arena.paintable_rows(),
-                start,
-                vertical,
-            )
-        });
-    *chain_passes_scrolls_on_out = chain_passes_scrolls_on;
-    node
+) -> (NodeSlotId, bool) {
+    read_arena(host, node_read(), (start, vertical), |arena, (start, vertical)| {
+        arena.settle_scrollable_overflow();
+        crate::painting::scroll_chain::first_wheel_scrollable_box_along_axis_in_containing_block_chain(
+            &arena.paintable_rows(),
+            start,
+            vertical,
+        )
+    })
 }
 
 /// Brings the paint and hit testing properties of `host`'s document up to date, for an entry of this module that hands
@@ -545,8 +473,8 @@ pub unsafe extern "C" fn render_state_take_visual_context_tree_compositor_update
         .replace(false)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_update_visual_viewport_transform(
+/// Moves and scales what `host`'s document paints to its visual viewport as `inputs` have it.
+pub(crate) fn update_visual_viewport_transform(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     inputs: FfiVisualContextTreeInputs,
@@ -634,8 +562,7 @@ pub(crate) unsafe fn main_visual_context_tree(
 /// # Safety
 ///
 /// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_translations_snap_to_device_pixels(
+pub(crate) unsafe fn render_state_translations_snap_to_device_pixels(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
     slot: NodeSlotId,
@@ -708,114 +635,29 @@ pub(crate) unsafe fn render_state_sticky_device_offset(
     true
 }
 
-/// Hands `append_line` each node of the prepared visual context tree the box in `slot` owns, as the tree dump describes
-/// it: its kind (0 for spatial, 1 for clip, 2 for effect), its index and its description.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append_line` must copy the bytes synchronously.
+/// Publishes the recording of `host`'s document `document` that has landed and stands, if any.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_dump_box_visual_context_nodes(
-    host: &crate::render_state::DocumentHost,
-    slot: NodeSlotId,
-    context: *mut std::ffi::c_void,
-    append_line: unsafe extern "C" fn(*mut std::ffi::c_void, u8, u32, *const u8, usize),
-) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { prepare_paint_properties(host, host.begun_read_of_held_node(super::node_read())) };
-    let lines = read_arena(host, super::node_read(), slot, |arena, slot| {
-        use crate::painting::visual_context::dump::VisualContextTreeDump;
-        let Some(tree) = arena.paint_state().visual_context.tree.clone() else {
-            return Vec::new();
-        };
-        arena.with_paintable_visual_context_node_handles(slot, |handles| {
-            let spatial = handles
-                .spatial
-                .iter()
-                .map(|&index| (0, index.0, tree.dump_spatial_node(index)));
-            let clips = handles
-                .clip_handles()
-                .map(|index| (1, index.0, tree.dump_clip_node(index)));
-            let effects = handles
-                .effects
-                .iter()
-                .map(|&index| (2, index.0, tree.dump_effect_node(index)));
-            spatial.chain(clips).chain(effects).collect::<Vec<_>>()
-        })
-    });
-    for (kind, index, text) in lines {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { append_line(context, kind, index, text.as_ptr(), text.len()) };
-    }
-}
-
-/// Brings the paint and hit testing properties of `host`'s document up to date.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_prepare_paint_properties(
-    host: &crate::render_state::DocumentHost,
+pub extern "C" fn render_state_publish_recording(
+    document: &crate::dom::node::NodeCell,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { prepare_paint_properties(host, read) };
-}
-
-/// Where the stacking context structure below the viewport of `host`'s document differs from what paint preparation
-/// recorded, handed to `consume` unless it does not.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `consume` must copy the bytes synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_stacking_context_structure_verification_report(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    viewport: NodeSlotId,
-    context: *mut c_void,
-    consume: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { prepare_paint_properties(host, read) };
-    let report = read_arena(host, read, viewport, |arena, viewport| {
-        crate::painting::stacking_context::verify::verification_report(arena, viewport)
-    });
-    if !report.is_empty() {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { consume(context, report.as_ptr(), report.len()) };
-    }
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread; the callbacks in `publish` are called
-/// synchronously with their context while the recording's resources are live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_publish_recording(
-    host: &crate::render_state::DocumentHost,
-    publish: crate::painting::host::FfiRecordingPublishCallbacks,
-) {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+    let (mut main_thread, host) = host.enter();
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let mut recording = host.recording();
     if let Some(publication) = recording.take_publication() {
-        crate::painting::record::publish::publish_recording(host, publication, &main_thread, &publish);
+        crate::painting::record::publish::publish_recording(publication, &mut main_thread, document, host, read);
     }
 }
 
 /// Adds the trace of the recording that landed last, if it left one, to the recording traces of `host`.
-///
-/// # Safety
-///
-/// `host` must be the live document host of the live document `document`, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_take_recording_trace(
+pub extern "C" fn render_state_take_recording_trace(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
 ) {
+    let (main_thread, host) = host.enter();
     let Some(pending) = host.recording().take_pending_recording_trace() else {
         return;
     };
@@ -823,15 +665,12 @@ pub unsafe extern "C" fn render_state_take_recording_trace(
     let Some(log) = recording.as_ref().and_then(|recording| recording.capture_log.as_ref()) else {
         return;
     };
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    // SAFETY: The document is live.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let mut name = |slot| {
         if slot == pending.viewport {
             return "@viewport".into();
         }
-        crate::dom::box_description::describe_box(&mut main_thread, document, host, read, slot)
+        crate::dom::box_description::describe_box(&main_thread, document, host, read, slot)
     };
     let text = format!(
         "recording (overlay={})\n{}",
@@ -883,28 +722,17 @@ fn frame_inputs(
 /// # Safety
 ///
 /// `host` must be the live document host of the live document `document`, on its document's thread, and the text
-/// fragment ranges must be live. Input arrays and byte buffers must be valid and immutable for this call; fonts for
-/// enabled overlays must be live `Gfx::Font`s.
+/// fragment ranges must be live. Input arrays and byte buffers must be valid and immutable for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_record_display_list(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     inputs: crate::painting::host::FfiRecordingInputs,
-    text_fragment_ranges: ak::Span<'_, crate::dom::range::RangeRef>,
 ) -> FfiRecordingStart {
-    let document_facts = {
-        // SAFETY: Guaranteed by the caller.
-        let mut main_thread = unsafe { main_thread(host) };
-        crate::dom::highlight_states::document_recording_facts(
-            &mut main_thread,
-            document,
-            host,
-            read,
-            text_fragment_ranges.as_slice(),
-        )
-    };
+    let (mut main_thread, host) = host.enter();
+    let document_facts = crate::dom::highlight_states::document_recording_facts(&mut main_thread, document, host, read);
     let recorder = take_recorder_for_recording(host, read);
     let frame_inputs = frame_inputs(viewport, &inputs, &recorder);
     // SAFETY: The host lends the input arrays and buffers for this call, and the inputs copy what they read of them.
@@ -918,12 +746,7 @@ pub unsafe extern "C" fn render_state_record_display_list(
         host.recording().give_back_recorder(recorder);
         return FfiRecordingStart::NothingToRecord;
     };
-    let inputs = inputs.for_frame(
-        frame.tree_inputs,
-        frame.root_background_source,
-        frame.viewport_keeps_horizontal_scrolls,
-        frame.viewport_keeps_vertical_scrolls,
-    );
+    let inputs = inputs.for_frame(frame.tree_inputs, frame.root_background_source);
     let answer =
         crate::painting::recording_slot::RecordingJob::new(frame, recorder, viewport, None).run_on_paint_thread(inputs);
     host.recording().accept_recording_answer(answer);
@@ -931,60 +754,37 @@ pub unsafe extern "C" fn render_state_record_display_list(
 }
 
 /// Records the box `subtree` of `host`'s document alone, with `inputs` and the viewport `viewport`, and has the
-/// compositor rasterize it under `token` into a bitmap `target` allocates, without the transforms, effects and clips
-/// around the box. The raster covers the box and what it draws, scaled down to fit in `maximum_size`, if given, and in
-/// 8192 device pixels on a side. Answers the raster's size in `out_size` and where `point_in_viewport`, if given, lands
-/// in it in `out_point`, in CSS pixels. The recording is not published.
+/// compositor keep a snapshot of it, without the transforms, effects and clips around the box. Answers the token that
+/// names it, or 0 if there is none. The snapshot covers the box and what it draws, scaled down to fit in
+/// `maximum_size`, if given, and in 8192 device pixels on a side. Answers the snapshot's size in `out_size` and where
+/// `point_in_viewport`, if given, lands in it in `out_point`, in CSS pixels. The recording is not published.
 ///
 /// # Safety
 ///
-/// As for [`render_state_record_display_list`]. `connection` must hold one reference to the live connection to the
-/// compositor of this thread, and `poster` one reference to a live poster on its transport, which the caller gives up,
-/// and a bitmap `target` allocates must be live for the call.
+/// As for [`render_state_record_display_list`].
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn render_state_rasterize_element(
-    connection: libipc_rust::cpp_connection::FfiConnection,
-    poster: libipc_rust::cpp_connection::FfiThreadSafeMessagePoster,
-    token: u64,
+pub unsafe extern "C" fn render_state_snapshot_element(
+    connection: &crate::compositor::connection::CompositorConnection,
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     inputs: crate::painting::host::FfiRecordingInputs,
-    text_fragment_ranges: ak::Span<'_, crate::dom::range::RangeRef>,
     subtree: NodeSlotId,
-    publish: crate::painting::host::FfiRecordingPublishCallbacks,
     maximum_size: Option<&crate::layout::used_values::FfiCssPixelSize>,
     point_in_viewport: Option<&crate::layout::used_values::FfiCssPixelPoint>,
-    target: crate::painting::rasterize::FfiElementRasterTarget,
     out_size: &mut crate::layout::used_values::FfiCssPixelSize,
     out_point: &mut crate::layout::used_values::FfiCssPixelPoint,
-) -> crate::painting::rasterize::RasterizationOutcome {
-    use crate::painting::rasterize::{RasterizationOutcome, context_around_subtree, point_in_space_of_viewport_point};
+) -> u64 {
+    let (mut main_thread, host) = host.enter();
+    use crate::painting::rasterize::{context_around_subtree, point_in_space_of_viewport_point};
     use libcompositing_rust::display_list::raster_inside_context::{
-        RasterInsideContext, bounds_of_runs_inside_context, geometry_inside_context,
+        MAXIMUM_SNAPSHOT_LENGTH, RasterInsideContext, bounds_of_runs_inside_context, geometry_inside_context,
     };
     use libcompositing_rust::display_list::reach::Reach;
 
-    const MAXIMUM_RASTER_DIMENSION: f64 = 8192.0;
-
-    // SAFETY: Guaranteed by the caller.
-    let (connection, poster) = unsafe {
-        (
-            libipc_rust::cpp_connection::CppConnection::adopt(connection),
-            crate::paint_stage::CompositorPoster::adopt(poster),
-        )
-    };
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread(host) };
-    let document_facts = crate::dom::highlight_states::document_recording_facts(
-        &mut main_thread,
-        document,
-        host,
-        read,
-        text_fragment_ranges.as_slice(),
-    );
+    let document_facts = crate::dom::highlight_states::document_recording_facts(&mut main_thread, document, host, read);
     let mut recorder = crate::painting::record::recorder_state::RecorderState::default();
     let frame_inputs = frame_inputs(viewport, &inputs, &recorder);
     // SAFETY: The host lends the input arrays and buffers for this call, and the inputs copy what they read of them.
@@ -995,23 +795,24 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         frame_inputs,
         crate::painting::recording_slot::freeze_recording_frame,
     ) else {
-        return RasterizationOutcome::NotRasterized;
+        return 0;
     };
     let scroll_offsets = host.scroll_state().device_offsets().to_vec();
     let device_pixels_per_css_pixel = frozen.tree_inputs.device_pixels_per_css_pixel;
     let to_device_pixels = |value: CssPixels| (value.to_double() * device_pixels_per_css_pixel) as f32;
     let (tree, context, space, border_box, point_in_space) = {
-        let absolute_rects = core::cell::RefCell::default();
-        let source = crate::painting::paint_read::PaintSource::new(&frozen.frame, &absolute_rects);
+        let page_rects = core::cell::RefCell::default();
+        let source = crate::painting::paint_read::PaintSource::new(&frozen.frame, &page_rects);
         if !source.paintable_row_is_populated(subtree) {
-            return RasterizationOutcome::NotRasterized;
+            return 0;
         }
         let Some(tree) = source.frame().paint_state().visual_context_tree.clone() else {
-            return RasterizationOutcome::NotRasterized;
+            return 0;
         };
         let context = context_around_subtree(&source, &tree, subtree);
         let space = source.paintable_data(subtree).accumulated_visual_context.spatial;
-        let border_box = crate::painting::paintable_geometry::absolute_border_box_rect(&source, subtree);
+        let border_box = crate::painting::paintable_geometry::page_border_box_rect(&source, subtree)
+            .in_space(Space::inside(&source, subtree));
         let border_box = libgfx_rust::FloatRect {
             x: to_device_pixels(border_box.x),
             y: to_device_pixels(border_box.y),
@@ -1025,7 +826,7 @@ pub unsafe extern "C" fn render_state_rasterize_element(
                     y: to_device_pixels(point.y),
                 };
                 let Some(point) = point_in_space_of_viewport_point(&tree, &scroll_offsets, space, point) else {
-                    return RasterizationOutcome::NotRasterized;
+                    return 0;
                 };
                 Some(point)
             }
@@ -1033,19 +834,17 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         };
         (tree, context, space, border_box, point_in_space)
     };
-    let mut inputs = inputs.for_frame(
-        frozen.tree_inputs,
-        frozen.root_background_source,
-        frozen.viewport_keeps_horizontal_scrolls,
-        frozen.viewport_keeps_vertical_scrolls,
-    );
+    let mut inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
     inputs.isolated_subtree = Some(subtree);
     let frame = frozen.frame;
     let (pending, recorder) = crate::paint_stage::paint_thread().run(move || {
         let (pending, _) = crate::painting::recording_slot::record_frame(frame, &mut recorder, viewport, false, inputs);
         (pending, recorder)
     });
-    let output = crate::painting::record::publish::publish_to_host(pending, &recorder, &main_thread, &publish);
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
+    let output =
+        crate::painting::record::publish::publish_to_host(pending, &recorder, &mut main_thread, document, host, read);
+    let display_list = output.display_list();
 
     let geometry = geometry_inside_context(&tree, &scroll_offsets, context);
     let border_box_in_raster = geometry
@@ -1053,11 +852,10 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         .bounds_in_root_of_rect_drawn_in(space, border_box)
         .filter(|rect| !rect.is_empty())
         .map_or(Reach::Nothing, Reach::Within);
-    let Reach::Within(bounds) =
-        bounds_of_runs_inside_context(&tree, &output.display_list().command_runs, context, &geometry)
-            .united(border_box_in_raster)
+    let Reach::Within(bounds) = bounds_of_runs_inside_context(&tree, &display_list.command_runs, context, &geometry)
+        .united(border_box_in_raster)
     else {
-        return RasterizationOutcome::NotRasterized;
+        return 0;
     };
     let in_css_pixels = |value: f32| CssPixels::nearest_value_for(f64::from(value) / device_pixels_per_css_pixel);
     let rect = CssPixelRect {
@@ -1067,7 +865,7 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         height: in_css_pixels(bounds.height),
     };
     if rect.is_empty() {
-        return RasterizationOutcome::NotRasterized;
+        return 0;
     }
     let point_in_rect = match point_in_space {
         Some(point) => {
@@ -1076,7 +874,7 @@ pub unsafe extern "C" fn render_state_rasterize_element(
                 .bounds_in_root_of_rect_drawn_in(space, libgfx_rust::FloatRect::new(point.x, point.y, 0.0, 0.0))
                 .map(libgfx_rust::FloatRect::top_left)
             else {
-                return RasterizationOutcome::NotRasterized;
+                return 0;
             };
             Some((in_css_pixels(point.x - bounds.x), in_css_pixels(point.y - bounds.y)))
         }
@@ -1090,16 +888,12 @@ pub unsafe extern "C" fn render_state_rasterize_element(
             .min(maximum_size.height.to_double() / height)
     });
     let device_scale = (device_pixels_per_css_pixel * scale)
-        .min(MAXIMUM_RASTER_DIMENSION / width)
-        .min(MAXIMUM_RASTER_DIMENSION / height);
+        .min(f64::from(MAXIMUM_SNAPSHOT_LENGTH) / width)
+        .min(f64::from(MAXIMUM_SNAPSHOT_LENGTH) / height);
     let device_size = libgfx_rust::IntSize {
         width: ((width * device_scale).ceil() as i32).max(1),
         height: ((height * device_scale).ceil() as i32).max(1),
     };
-    let target_bitmap = target.allocate(device_size);
-    if target_bitmap.is_null() {
-        return RasterizationOutcome::NotRasterized;
-    }
     let raster_scale = (device_scale / device_pixels_per_css_pixel) as f32;
     let inside_context = RasterInsideContext {
         context,
@@ -1109,17 +903,15 @@ pub unsafe extern "C" fn render_state_rasterize_element(
             y: to_device_pixels(rect.y) * raster_scale,
         },
     };
-    let outcome = crate::painting::rasterize::rasterize(
-        &connection,
-        &poster,
-        token,
-        output.display_list(),
+    let token = connection.next_snapshot_token();
+    let is_rasterized = crate::painting::rasterize::rasterize(
+        connection,
+        display_list,
         tree,
         scroll_offsets,
-        Some(inside_context),
         libgfx_rust::Color::TRANSPARENT,
         &output.resources,
-        target_bitmap,
+        crate::painting::rasterize::RasterTarget::Snapshot(token, device_size, Some(inside_context)),
     );
     *out_size = crate::layout::used_values::FfiCssPixelSize {
         width: rect.width.scaled(scale),
@@ -1131,7 +923,7 @@ pub unsafe extern "C" fn render_state_rasterize_element(
             y: y.scaled(scale),
         };
     }
-    outcome
+    if is_rasterized { token } else { 0 }
 }
 
 /// Commits the frame of `host`'s document as the rendering update leaves it to the render owner, with `recorder`, which
@@ -1184,25 +976,15 @@ unsafe fn commit_frame(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn render_state_commit_recorded_frame(
     document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
+    host: EntryHost<'_>,
     read: &crate::render_state::BegunRead,
     viewport: NodeSlotId,
     inputs: crate::painting::host::FfiRecordingInputs,
-    text_fragment_ranges: ak::Span<'_, crate::dom::range::RangeRef>,
     timestamp: f64,
     seal: &crate::painting::presentation::FfiSeal,
 ) {
-    let document_facts = {
-        // SAFETY: Guaranteed by the caller.
-        let mut main_thread = unsafe { main_thread(host) };
-        crate::dom::highlight_states::document_recording_facts(
-            &mut main_thread,
-            document,
-            host,
-            read,
-            text_fragment_ranges.as_slice(),
-        )
-    };
+    let (mut main_thread, host) = host.enter();
+    let document_facts = crate::dom::highlight_states::document_recording_facts(&mut main_thread, document, host, read);
     let recorder = take_recorder_for_recording(host, read);
     let content = crate::render_state::CommittedContent::Recording {
         frame_inputs: frame_inputs(viewport, &inputs, &recorder),
@@ -1236,57 +1018,32 @@ pub unsafe extern "C" fn render_state_commit_unrecorded_frame(
     unsafe { commit_frame(host, read, recorder, content, false, timestamp, seal) };
 }
 
-/// Renders the SVG images of the committed frame of `host`'s document that waits for them, with the callbacks in
-/// `publish`, and hands the frame back to the Paint thread, which presents it with them. The frame flies again until the
-/// host takes it in.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, whose committed frame landed as
-/// [`FfiRecordingLanding::NeedsVectorImages`]; the callbacks in `publish` are called synchronously with their context.
+/// Renders the SVG images of the committed frame of `host`'s document `document` that waits for them, which must have
+/// landed as [`FfiRecordingLanding::NeedsVectorImages`], and hands the frame back to the Paint thread, which presents it
+/// with them. The frame flies again until the host takes it in.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_render_vector_images(
-    host: &crate::render_state::DocumentHost,
-    publish: crate::painting::host::FfiRecordingPublishCallbacks,
+pub extern "C" fn render_state_render_vector_images(
+    document: &crate::dom::node::NodeCell,
+    host: EntryHost<'_>,
+    read: &crate::render_state::BegunRead,
 ) {
-    // SAFETY: Guaranteed by the entry point's contract.
-    let main_thread = unsafe { main_thread(host) };
+    let (mut main_thread, host) = host.enter();
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let (frame, recorder) = host
         .recording()
         .take_vector_image_frame()
         .expect("a committed frame waits for its SVG images");
-    let display_lists =
-        crate::painting::record::publish::render_vector_images(frame.get().requests(), &main_thread, &publish);
+    let display_lists = crate::painting::record::publish::render_vector_images(
+        frame.get().requests(),
+        &mut main_thread,
+        document,
+        host,
+        read,
+    );
     let flight = crate::paint_stage::submit_presenting(frame, move |frame, presenting| {
         frame.into_inner().present(recorder, &display_lists, presenting)
     });
     host.recording().fly(flight);
-}
-
-/// Holds the next recording that flies before it reads its frame, until the test releases it or the host waits for it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_hold_next_recording_for_testing() {
-    crate::painting::recording_slot::hold_next_recording_for_testing();
-}
-
-/// Keeps the Render thread from claiming the next style update that flies, until the test releases it or the host waits
-/// for it, which then takes it back.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_hold_next_style_flight_claim_for_testing() {
-    crate::painting::recording_slot::hold_next_style_flight_claim_for_testing();
-}
-
-/// Holds the next style update that flies before it reads anything, until the test releases it or the host waits
-/// for it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_hold_next_style_flight_for_testing() {
-    crate::painting::recording_slot::hold_next_style_flight_for_testing();
-}
-
-/// Lets the recording held for the test go.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_release_held_recording_for_testing() {
-    crate::painting::recording_slot::release_held_recording_for_testing();
 }
 
 /// Takes the recording in flight of `host`'s document in where it has finished, and answers how it landed. The event
@@ -1335,24 +1092,6 @@ fn take_in_presented_recording(
     publishes_recording: bool,
 ) {
     host.take_in_recording(output, publishes_recording);
-}
-
-/// Decodes the images that the recording `host`'s document took in last draws at another size than their frames hold
-/// pixels for again, at the size their draws need, where the device pixels the draws are in are shown at
-/// `device_pixel_scale` times their size.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, which is the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_decode_images_at_sizes_drawn(
-    host: &crate::render_state::DocumentHost,
-    device_pixel_scale: f64,
-) {
-    crate::html::bitmap_image::decode_images_at_sizes_drawn(
-        &host.image_draw_scales_of_landed_recording(),
-        device_pixel_scale,
-    );
 }
 
 /// Answers how a recording landed, and writes what the presentation it gave back presented to
@@ -1411,34 +1150,17 @@ fn landed_recording_stands(host: &crate::render_state::DocumentHost, version: cr
     })
 }
 
-/// `tree` with the compositor's animations sampled at the time the query reads them at, where it reads them so, kept in
-/// `sampled`; otherwise `tree` itself.
-fn tree_as_the_query_reads_it<'tree>(
-    tree: &'tree crate::painting::visual_context::VisualContextTree,
-    callbacks: &crate::painting::host::FfiHitTestQueryCallbacks,
-    sampled: &'tree mut Option<crate::painting::visual_context::VisualContextTree>,
-) -> &'tree crate::painting::visual_context::VisualContextTree {
-    match callbacks.visual_animation_sample_time_ns() {
-        Some(sample_time_ns) if tree.has_visual_animations() => {
-            sampled.insert(tree.with_visual_animation_samples(sample_time_ns))
-        }
-        _ => tree,
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_hit_test_items_on_screen_generation(host: &crate::render_state::DocumentHost) -> u64 {
     host.recording().hit_test_items_generation()
 }
 
 /// The DOM node a hit on the paintable dispatches events to.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_paintable_event_dispatch_target(
+pub(crate) fn event_dispatch_target_of_paintable(
     host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
     slot: NodeSlotId,
 ) -> crate::painting::host::FfiNodeIdentity {
-    read_measured_rows(host, read, |rows| {
+    read_measured_rows(host, super::node_read(), |rows| {
         crate::painting::hit_test::resolve::event_dispatch_target_of_paintable(rows, slot)
     })
 }
@@ -1462,13 +1184,23 @@ fn with_point_query<R>(
     let callbacks =
         crate::painting::host::FfiHitTestQueryCallbacks::for_host_query(query, scroll_state.device_offsets());
     host.read_rows_measured_for_hit_testing(read, |rows, source| {
-        let Some(tree) = rows.visual_context_tree.as_deref() else {
+        let Some(tree) = rows.visual_context_tree.as_ref() else {
             return default;
         };
-        let mut sampled = None;
-        let tree = tree_as_the_query_reads_it(tree, &callbacks, &mut sampled);
-        let world = callbacks.build_world_transforms(tree);
-        let callbacks = &callbacks.with_world_transforms(&world);
+        // A sample belongs to this query alone. Otherwise share the snapshot's transforms with viewport mappings
+        // and subsequent hit tests, regardless of the point being tested.
+        let (sampled_tree, sampled_world, cached_world);
+        let (tree, world) = if let Some(time) = callbacks.visual_animation_sample_time_ns()
+            && tree.has_visual_animations()
+        {
+            sampled_tree = tree.with_visual_animation_samples(time);
+            sampled_world = callbacks.build_world_transforms(&sampled_tree);
+            (&sampled_tree, &sampled_world)
+        } else {
+            cached_world = scroll_state.world_transforms(tree);
+            (tree.as_ref(), cached_world.as_ref())
+        };
+        let callbacks = &callbacks.with_world_transforms(world);
         answer(
             rows,
             source,
@@ -1488,7 +1220,6 @@ fn ffi_point_hit(
     source: &crate::painting::paint_read::PaintSource<'_>,
     hit: &crate::painting::hit_test::walk::PointHit,
     root_element: u32,
-    image_map_area: ImageMapArea,
 ) -> crate::painting::host::FfiPointHit {
     use crate::layout::node_data::{FfiNodeIdentity, NodeKind};
     use crate::painting::paint_read::GeometryRead;
@@ -1496,7 +1227,7 @@ fn ffi_point_hit(
         source.paintable_row_is_populated(hit.item.paintable),
         "a hit names a paintable that has a row"
     );
-    let resolved = crate::painting::hit_test::resolve::resolve_hit(source, &hit.item, hit.local_point);
+    let resolved = crate::painting::hit_test::resolve::resolve_hit(source, &hit.item, hit.page_point);
     let mut hit_node = hit.item.hit_node;
     let mut node = FfiNodeIdentity::default();
     let paintable_kind = rows.shell_facts(hit.item.paintable).map(|facts| facts.kind);
@@ -1524,14 +1255,8 @@ fn ffi_point_hit(
     // https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
     // NB: The image publishes the areas of the map it is associated with onto its row, so the hit names one of them
     //     without asking the DOM for the map or for the areas' attributes.
-    let mut image_map_area_is_unresolved = false;
     if node.is_none() && paintable_kind.is_some() {
-        match image_map_area {
-            ImageMapArea::Resolve => {
-                node.style_node = image_map_area_at(rows, source, hit.item.paintable, hit.local_point);
-            }
-            ImageMapArea::LeaveToConsumer => image_map_area_is_unresolved = true,
-        }
+        node.style_node = image_map_area_at(rows, source, hit.item.paintable, hit.page_point);
     }
     if node.is_none() {
         node = resolved.dispatch;
@@ -1545,73 +1270,24 @@ fn ffi_point_hit(
         hit_node,
         node,
         chrome_widget_kind: hit.item.chrome_widget_kind,
-        local: hit.local_point.into(),
+        local: hit.page_point.on_page().into(),
         resolved,
-        image_map_area_is_unresolved,
     }
 }
 
-/// Whether a hit names the area of an image map under it right away, or leaves that to whoever consumes the hit.
-#[derive(Clone, Copy)]
-enum ImageMapArea {
-    Resolve,
-    LeaveToConsumer,
-}
-
-/// The area of the image map of the image whose paintable row is `paintable` that covers `local_point`, named by its
+/// The area of the image map of the image whose paintable row is `paintable` that covers `page_point`, named by its
 /// style-tree identity, or zero for none.
 fn image_map_area_at(
     rows: &crate::layout::row_reads::RowSnapshot,
     source: &crate::painting::paint_read::PaintSource<'_>,
     paintable: NodeSlotId,
-    local_point: crate::css::css_pixels::CssPixelPoint,
+    page_point: crate::painting::space::PagePoint,
 ) -> u32 {
     // For historical reasons, the coordinates must be interpreted relative to the displayed image after any
     // stretching caused by the CSS 'width' and 'height' properties.
-    let origin = crate::painting::paintable_geometry::absolute_rect_or_default(source, paintable).location();
-    let x = (local_point.x - origin.x).to_float();
-    let y = (local_point.y - origin.y).to_float();
-    rows.image_map_area_for_point(paintable, x, y)
-}
-
-/// The area of an image map that the hit of `paintable` at `local` names, which a hit of all hits left to its
-/// consumer, named by its style-tree identity, or zero for none.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_hit_image_map_area(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    paintable: NodeSlotId,
-    local: FfiCssPixelPoint,
-) -> u32 {
-    host.read_rows_measured_for_hit_testing(read, |rows, source| {
-        image_map_area_at(rows, source, paintable, local.into())
-    })
-}
-
-/// Writes the topmost thing under `point` to `out` and answers whether there is one.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_hit_test_topmost_hit(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    query: crate::painting::host::FfiHitTestQuery,
-    point: FfiCssPixelPoint,
-    out: &mut crate::painting::host::FfiPointHit,
-) -> bool {
-    match topmost_point_hit(host, read, &query, point) {
-        Some(hit) => {
-            *out = hit;
-            true
-        }
-        None => false,
-    }
+    let origin = crate::painting::paintable_geometry::page_rect_or_default(source, paintable).location();
+    let point = page_point.offset_from(origin);
+    rows.image_map_area_for_point(paintable, point.x.to_float(), point.y.to_float())
 }
 
 /// The topmost hit under `point`, as `query` reads the rows of `host`, spending `read`.
@@ -1623,7 +1299,7 @@ pub(crate) fn topmost_point_hit(
 ) -> Option<crate::painting::host::FfiPointHit> {
     with_point_query(host, read, query, point, None, |rows, source, point_query| {
         crate::painting::hit_test::walk::topmost_hit(source, point_query)
-            .map(|hit| ffi_point_hit(rows, source, &hit, query.root_element, ImageMapArea::Resolve))
+            .map(|hit| ffi_point_hit(rows, source, &hit, query.root_element))
     })
 }
 
@@ -1653,37 +1329,9 @@ pub(crate) fn all_point_hits(
     with_point_query(host, read, query, point, Vec::new(), |rows, source, point_query| {
         crate::painting::hit_test::walk::all_hits(source, point_query)
             .iter()
-            .map(|hit| ffi_point_hit(rows, source, hit, query.root_element, ImageMapArea::Resolve))
+            .map(|hit| ffi_point_hit(rows, source, hit, query.root_element))
             .collect()
     })
-}
-
-/// Hands `visit` everything under `point`, topmost first.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread; the sink pointer must stay valid for this
-/// synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_hit_test_all_hits(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    query: crate::painting::host::FfiHitTestQuery,
-    point: FfiCssPixelPoint,
-    sink: *mut c_void,
-    visit: unsafe extern "C" fn(*mut c_void, &crate::painting::host::FfiPointHit),
-) {
-    let hits = with_point_query(host, read, &query, point, Vec::new(), |rows, source, point_query| {
-        crate::painting::hit_test::walk::all_hits(source, point_query)
-            .iter()
-            // NB: The caller can stop at any hit, so the ones it never consumes look up no area.
-            .map(|hit| ffi_point_hit(rows, source, hit, query.root_element, ImageMapArea::LeaveToConsumer))
-            .collect()
-    });
-    for hit in &hits {
-        // SAFETY: The C++ sink consumes the hit synchronously.
-        unsafe { visit(sink, hit) };
-    }
 }
 
 /// The identity of `node`, as DOM::NodeIdentity::of() gives it: the document, or the StyleNodeID of a shadow root, an
@@ -1777,12 +1425,13 @@ pub(crate) fn hit_caret_position(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_paintable_flex_layout_json(
     document: &crate::dom::node::NodeCell,
-    host: &DocumentHost,
+    host: EntryHost<'_>,
     paintable: NodeSlotId,
     container_node_id: i64,
     context: *mut c_void,
     consume: unsafe extern "C" fn(*mut c_void, *const u8, usize),
 ) {
+    let (main_thread, host) = host.enter();
     let data = {
         read_arena(host, node_read(), paintable, |arena, paintable| {
             if !arena.paintable_row_is_populated(paintable) {
@@ -1794,10 +1443,7 @@ pub unsafe extern "C" fn render_state_paintable_flex_layout_json(
     let Some(data) = data else {
         return;
     };
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
+    let document = crate::dom::node_ref::NodeRef::from_cell(document, &main_thread);
     let main_thread = core::cell::RefCell::new(main_thread);
     let json = crate::painting::devtools_layout::serialize_flex_layout(&data, container_node_id, |style_node| {
         let main_thread = &mut *main_thread.borrow_mut();

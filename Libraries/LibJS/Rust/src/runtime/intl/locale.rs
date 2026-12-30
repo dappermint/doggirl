@@ -5,7 +5,6 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -18,7 +17,6 @@ use crate::layout::value::Value;
 use crate::runtime::array::Array;
 use crate::runtime::intl::abstract_operations::{create_array_from_string_list, lookup_matching_locale_by_prefix};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::realm::Realm;
 use crate::unicode::intl::{self as unicode, Extension, LocaleID, Weekday};
 use crate::utf16::Utf16View;
@@ -49,14 +47,6 @@ pub struct Locale {
 }
 
 define_cell!(Locale, Object, extends: [Object]);
-
-impl Deref for Locale {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Locale {
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Locale {
@@ -224,11 +214,11 @@ pub fn join_with_hyphens(strings: &[Utf16View<'_>]) -> Utf16String {
         }
         builder.append(*string);
     }
-    builder.to_utf16_string()
+    builder.into_utf16_string()
 }
 
 fn create_array_from_single_string(vm: &Vm, realm: Gc<Realm>, string: Utf16String) -> Gc<Array> {
-    let value = Value::from_string(PrimitiveString::create(vm, string));
+    let value = Value::from_utf16_string(vm, string);
     Array::create_from(vm, realm, &[value])
 }
 
@@ -257,16 +247,6 @@ pub fn calendars_of_locale(vm: &Vm, locale_object: &Locale) -> Gc<Array> {
 
     // 9. Return CreateArrayFromList(list).
     create_array_from_string_list(vm, realm, &list)
-}
-
-/// Sorts a list of strings according to lexicographic code unit order.
-fn sort_in_code_unit_order(list: &mut [Utf16String]) {
-    list.sort_by_cached_key(|string| {
-        let view = Utf16View::of_string(string);
-        (0..view.length_in_code_units())
-            .map(|index| view.code_unit_at(index))
-            .collect::<Vec<u16>>()
-    });
 }
 
 // 15.5.7 CanonicalUnicodeSubdivision ( locale, key ), https://tc39.es/ecma402/#sec-canonicalunicodesubdivision
@@ -311,7 +291,7 @@ fn canonical_unicode_subdivision(locale_id: &LocaleID, key: &str) -> Option<Utf1
     let mut builder = crate::utf16::Utf16StringBuilder::new();
     builder.append_ascii("und-");
     builder.append(region);
-    let region_locale = builder.to_utf16_string();
+    let region_locale = builder.into_utf16_string();
 
     // 6. Set regionLocale to CanonicalizeUnicodeLocaleId(regionLocale).
     let region_locale = unicode::canonicalize_unicode_locale_id(Utf16View::of_string(&region_locale))?;
@@ -356,7 +336,7 @@ pub fn collations_of_locale(vm: &Vm, locale_object: &Locale) -> Gc<Array> {
     };
 
     // 5. Let sorted be a copy of list, sorted according to lexicographic code unit order.
-    sort_in_code_unit_order(&mut list);
+    list.sort();
 
     // 6. Return CreateArrayFromList(sorted).
     create_array_from_string_list(vm, realm, &list)

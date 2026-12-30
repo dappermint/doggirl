@@ -7,6 +7,7 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/LexicalPath.h>
+#include <AK/QuickSort.h>
 #include <LibCore/EventLoop.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibWebCommon/WebView/Utilities.h>
@@ -15,6 +16,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/HeadlessWebView.h>
@@ -60,9 +62,9 @@ private:
         m_is_extension_background_page = true;
 
         // NB: Nobody sees the page, or answers its dialogs, so they close at once.
-        on_request_alert = [this](auto const&) { alert_closed(); };
-        on_request_confirm = [this](auto const&) { confirm_closed(false); };
-        on_request_prompt = [this](auto const&, auto const&) { prompt_closed({}); };
+        on_request_alert = [this](auto const&, auto const&) { alert_closed(); };
+        on_request_confirm = [this](auto const&, auto const&) { confirm_closed(false); };
+        on_request_prompt = [this](auto const&, auto const&, auto const&) { prompt_closed({}); };
         on_request_before_unload = [](auto const&, auto on_complete) { on_complete(true); };
     }
 };
@@ -83,13 +85,18 @@ ExtensionBackgroundPage::~ExtensionBackgroundPage()
     did_stop_for_good("The extension unloaded"_string);
 }
 
+bool ExtensionBackgroundPage::is_shown_in(ViewImplementation const& view) const
+{
+    return m_view && m_view.ptr() == &view;
+}
+
 void ExtensionBackgroundPage::browser_system_theme_did_change()
 {
     if (m_view)
         m_view->update_system_theme(m_view->system_theme());
 }
 
-void ExtensionBackgroundPage::when_loaded_for_testing(Function<void(Optional<String>)> callback)
+void ExtensionBackgroundPage::when_loaded(Function<void(Optional<String>)> callback)
 {
     // NB: A page that loaded and then stopped for good is not loaded any more.
     if (m_stopped_for_good_because.has_value()) {
@@ -100,13 +107,17 @@ void ExtensionBackgroundPage::when_loaded_for_testing(Function<void(Optional<Str
         callback({});
         return;
     }
-    m_on_load_for_testing.append(move(callback));
+    if (m_load_failed_because.has_value()) {
+        callback(m_load_failed_because);
+        return;
+    }
+    m_on_load.append(move(callback));
 }
 
 void ExtensionBackgroundPage::did_stop_for_good(String reason)
 {
     m_stopped_for_good_because = move(reason);
-    for (auto& callback : exchange(m_on_load_for_testing, {}))
+    for (auto& callback : exchange(m_on_load, {}))
         callback(m_stopped_for_good_because);
 }
 
@@ -138,14 +149,25 @@ void ExtensionBackgroundPage::start()
     //     page may change its URL, or go to another page of its extension, as it loads, so any load of the extension's
     //     origin counts.
     m_load_finished_at = {};
+    m_load_failed_because = {};
     m_started_document_id = {};
     m_start_has_ended = false;
+    m_holds_messages = true;
     ++m_start_serial;
     // NB: A watch for requests that waited before the view existed is kept, as it follows the view it now has.
     m_view->on_load_finish = [this](URL::URL const& loaded_url) {
+        // NB: A page that stops its own load never fires DOMContentLoaded, so its messages wait no longer. Requests still
+        //     do, as nothing tells whether it added its listeners.
+        stop_holding_messages();
         auto const& background_page_url = m_extension.background_page_url();
-        if (!background_page_url.has_value() || !loaded_url.origin().is_same_origin(background_page_url->origin()))
+        if (!background_page_url.has_value() || !loaded_url.origin().is_same_origin(background_page_url->origin())) {
+            m_load_finished_at = {};
+            m_load_failed_because = "The background page left the extension origin"_string;
+            for (auto& callback : exchange(m_on_load, {}))
+                callback(m_load_failed_because);
             return;
+        }
+        m_load_failed_because = {};
         m_restarts_after_crashes = 0;
         m_load_finished_at = MonotonicTime::now();
         fire_installed_once();
@@ -153,7 +175,7 @@ void ExtensionBackgroundPage::start()
         // NB: A page that starts again after a crash is in the same session of the browser, so it is not told again.
         if (m_fires_startup && deliver_event("runtime.onStartup"_string, "[]"_string))
             m_fires_startup = false;
-        for (auto& callback : exchange(m_on_load_for_testing, {}))
+        for (auto& callback : exchange(m_on_load, {}))
             callback({});
     };
     // NB: Placement gives the page the extension's process as it loads, since the page's origin is the extension's.
@@ -196,6 +218,11 @@ void ExtensionBackgroundPage::top_level_document_did_dispatch_dom_content_loaded
 {
     if (!navigable.is_top_level_traversable() || !is_in(static_cast<CanonicalTraversable const&>(navigable)))
         return;
+    start_did_end();
+}
+
+void ExtensionBackgroundPage::start_did_end()
+{
     // NB: A page that went to another origin before it started never adds the listeners of the last session.
     m_start_has_ended = true;
     if (auto document_id = active_document_id(); document_id.has_value()) {
@@ -210,25 +237,50 @@ bool ExtensionBackgroundPage::is_in(CanonicalTraversable const& traversable) con
     return m_view && m_view->has_traversable() && &m_view->traversable() == &traversable;
 }
 
+void ExtensionBackgroundPage::message_or_port_waits_for_start()
+{
+    watch_responsiveness_of_start();
+}
+
 void ExtensionBackgroundPage::request_waits_for_start()
+{
+    if (!m_check_count_when_requests_began_to_wait.has_value())
+        m_check_count_when_requests_began_to_wait = ResponsivenessWatch::check_count();
+    watch_responsiveness_of_start();
+}
+
+void ExtensionBackgroundPage::watch_responsiveness_of_start()
 {
     if (m_start_responsiveness_watch || m_start_has_ended)
         return;
     // NB: Placement moves the page to the extension's process as it loads, and a page that closes leaves the document
     //     to another, so the watch follows the process that runs the document. A request may wait before the view
     //     exists; the watch then watches nothing until it does.
-    m_start_responsiveness_watch = ResponsivenessWatch::create_following([this]() -> RefPtr<WebContentPage> {
+    m_start_responsiveness_watch = ResponsivenessWatch::create_following([this]() -> Vector<NonnullRefPtr<WebContentPage>> {
         if (!m_view || !m_view->has_traversable())
             return {};
         auto host = m_view->traversable().active_document().host();
         if (!host || !host->is_open())
             return {};
         m_watched_start_serial = m_start_serial;
-        return host; }, [this] {
+        return { host.release_nonnull() }; }, [this] {
         // NB: The page stopped responding before it crashed and started again, so the watch goes on with the new one.
         if (m_watched_start_serial != m_start_serial) {
             m_start_responsiveness_watch = nullptr;
-            request_waits_for_start();
+            watch_responsiveness_of_start();
+            return;
+        }
+        // NB: Requests that come later still wait for the page. The check that the process missed can be from before the
+        //     requests began to wait, so they go on only once a whole interval has passed since then.
+        if (!ExtensionWebRequests::is_holding_request_for(m_extension))
+            m_check_count_when_requests_began_to_wait = {};
+        auto const& check_count = m_check_count_when_requests_began_to_wait;
+        if (!check_count.has_value() || ResponsivenessWatch::check_count() < *check_count + 2) {
+            warnln("The background page of the extension {} does not respond, so the messages that wait for it go on", m_extension.id());
+            m_start_responsiveness_watch = nullptr;
+            stop_holding_messages();
+            if (check_count.has_value())
+                watch_responsiveness_of_start();
             return;
         }
         warnln("The background page of the extension {} does not respond, so the requests that wait for it go on", m_extension.id());
@@ -238,10 +290,61 @@ void ExtensionBackgroundPage::request_waits_for_start()
 void ExtensionBackgroundPage::stop_holding_requests()
 {
     m_start_responsiveness_watch = nullptr;
-    if (!m_extension.clear_primed_web_request_listeners())
-        return;
-    ExtensionWebRequests::listeners_may_have_changed();
-    ExtensionWebRequests::start_hold_may_have_ended();
+    m_check_count_when_requests_began_to_wait = {};
+    if (m_extension.clear_primed_web_request_listeners()) {
+        ExtensionWebRequests::listeners_may_have_changed();
+        ExtensionWebRequests::hold_may_have_ended();
+    }
+    stop_holding_messages();
+}
+
+void ExtensionBackgroundPage::stop_holding_messages()
+{
+    m_holds_messages = false;
+    Vector<u64> ids;
+    WebContentPage::for_each_extension_message_waiting_for_background_page(m_extension.uuid(), [&](auto id) { ids.append(id); });
+    ExtensionPorts::for_each_port_waiting_for_background_page(m_extension.uuid(), [&](auto id) { ids.append(id); });
+    // Messages and ports take their IDs from the same count, so the order of the IDs is the order they were sent in.
+    quick_sort(ids);
+    for (auto id : ids) {
+        WebContentPage::deliver_waiting_extension_message(m_extension, id);
+        ExtensionPorts::open_waiting_port(m_extension, id);
+    }
+}
+
+ExtensionBackgroundPage::HeldArguments::HeldArguments(ExtensionBackgroundPage& page, String json)
+    : m_page(page.make_weak_ptr())
+    , m_json(move(json))
+{
+    page.m_size_of_held_arguments += m_json.bytes().size();
+}
+
+ExtensionBackgroundPage::HeldArguments::~HeldArguments()
+{
+    if (m_page)
+        m_page->m_size_of_held_arguments -= m_json.bytes().size();
+}
+
+ErrorOr<NonnullOwnPtr<ExtensionBackgroundPage::HeldArguments>, String> ExtensionBackgroundPage::hold_arguments(String json)
+{
+    if (m_size_of_held_arguments + json.bytes().size() > max_size_of_held_arguments)
+        return "The messages that wait for the background page to start are too large"_string;
+    return make<HeldArguments>(*this, move(json));
+}
+
+ExtensionBackgroundPage* ExtensionBackgroundPage::page_holding_messages_of(Extension& extension, Web::HTML::CrossProcessId sender_document_id)
+{
+    auto* page = extension.background_page();
+    if (!page || !page->m_holds_messages)
+        return nullptr;
+    if (page->m_view && page->m_view->has_traversable()) {
+        // NB: The scripts of a document can run before it's committed here.
+        auto const& traversable = page->m_view->traversable();
+        auto document_to_commit = traversable.document_to_commit();
+        if (traversable.active_document().id() == sender_document_id || (document_to_commit && document_to_commit->id() == sender_document_id))
+            return nullptr;
+    }
+    return page;
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onInstalled

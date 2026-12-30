@@ -6,7 +6,8 @@
 
 //! CSSSkew, https://drafts.css-houdini.org/css-typed-om-1/#cssskew
 
-use ak::{Utf16String, math};
+use ak::Utf16String;
+use libgfx_rust::trigonometry;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::typed_om::{RetainedStyleValue, TransformFunction, transformation_style_value};
 
@@ -14,13 +15,14 @@ use super::css_numeric_value::{AnyCSSNumericValue, SerializationParams};
 use super::css_transform_component::{
     AnyCSSTransformComponent, CSSTransformComponent, Is2D, argument_style_value, create_dom_matrix, matches_angle,
 };
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::geometry::dom_matrix::DOMMatrix;
 use crate::geometry::matrix::Matrix4;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSSkew {
     transform_component: CSSTransformComponent,
     ax: GcRefCell<AnyCSSNumericValue>,
@@ -29,11 +31,7 @@ pub(crate) struct CSSSkew {
 
 impl Wrappable for CSSSkew {}
 
-impl Inherits<CSSTransformComponent> for CSSSkew {
-    fn parent(&self) -> &CSSTransformComponent {
-        &self.transform_component
-    }
-}
+inherits!(CSSSkew, CSSTransformComponent, transform_component);
 
 impl CSSSkew {
     pub(crate) fn create(vm: &Vm, ax: AnyCSSNumericValue, ay: AnyCSSNumericValue) -> Ref<Self> {
@@ -138,8 +136,8 @@ impl CSSSkew {
 
         // NB: Matrix4 is row by row, so the element m21 is in the first row and m12 in the second.
         let mut matrix = Matrix4::identity();
-        matrix.elements[0][1] = f64::from(math::tan(ax_rad as f32));
-        matrix.elements[1][0] = f64::from(math::tan(ay_rad as f32));
+        matrix.elements[0][1] = f64::from(trigonometry::tan(ax_rad as f32));
+        matrix.elements[1][0] = f64::from(trigonometry::tan(ay_rad as f32));
 
         Ok(create_dom_matrix(vm, matrix, self.transform_component.raw_is_2d()))
     }

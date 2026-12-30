@@ -17,9 +17,10 @@ use num_integer::Integer;
 use num_traits::{Signed, Zero};
 
 use crate::bytecode::dump_options::should_dump_bytecode;
-use crate::bytecode::executable::{Executable, StaticPropertyLookupCacheSite};
+use crate::bytecode::executable::{Executable, PropertyLookupCache, StaticPropertyLookupCacheSite};
+use crate::bytecode::property_access::cached_named_property_slot;
 use crate::compile::{CompiledEval, EvalContext};
-use crate::gc::class::{Extends, GcCell, cast_ref};
+use crate::gc::class::{Extends, GcCell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
@@ -29,11 +30,13 @@ use crate::layout::cell::Gc;
 use crate::layout::execution_context::ScriptOrModule;
 use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, RawNativeFunction};
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::accessor::Accessor;
 use crate::runtime::arguments_object::ArgumentsObject;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr};
 use crate::runtime::cyclic_module::CyclicModule;
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
@@ -48,7 +51,7 @@ use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::{IteratorHint, get_iterator, iterator_step_value, try_or_close_iterator};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::{ImportAttribute, ModuleRequest};
-use crate::runtime::native_function::{NativeFunction, call_raw_native_function};
+use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, Object, PropertyKind, StackFrameInfo};
 use crate::runtime::object_environment::{IsWithEnvironment, ObjectEnvironment};
@@ -162,123 +165,11 @@ fn with_callee_context<T>(
 
     // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
     let callee_context = unsafe { callee_context.as_ref() };
-    let argument_slots = callee_context.arguments();
-    let arg_len = arguments_list.len().min(argument_slots.len());
-    let dst_ptr = argument_slots.as_ptr().cast::<Value>().cast_mut();
-    match arg_len {
-        0 => {}
-        1 => unsafe { dst_ptr.write(*arguments_list.get_unchecked(0)) },
-        2 => unsafe {
-            dst_ptr.write(*arguments_list.get_unchecked(0));
-            dst_ptr.add(1).write(*arguments_list.get_unchecked(1));
-        },
-        3 => unsafe {
-            dst_ptr.write(*arguments_list.get_unchecked(0));
-            dst_ptr.add(1).write(*arguments_list.get_unchecked(1));
-            dst_ptr.add(2).write(*arguments_list.get_unchecked(2));
-        },
-        4 => unsafe {
-            dst_ptr.write(*arguments_list.get_unchecked(0));
-            dst_ptr.add(1).write(*arguments_list.get_unchecked(1));
-            dst_ptr.add(2).write(*arguments_list.get_unchecked(2));
-            dst_ptr.add(3).write(*arguments_list.get_unchecked(3));
-        },
-        _ => unsafe {
-            core::ptr::copy_nonoverlapping(arguments_list.as_ptr(), dst_ptr, arg_len);
-        },
-    }
-    let missing = argument_slots.len() - arg_len;
-    if missing != 0 {
-        let tail_ptr = unsafe { dst_ptr.add(arg_len) };
-        match missing {
-            1 => unsafe { tail_ptr.write(Value::UNDEFINED) },
-            2 => unsafe {
-                tail_ptr.write(Value::UNDEFINED);
-                tail_ptr.add(1).write(Value::UNDEFINED);
-            },
-            3 => unsafe {
-                tail_ptr.write(Value::UNDEFINED);
-                tail_ptr.add(1).write(Value::UNDEFINED);
-                tail_ptr.add(2).write(Value::UNDEFINED);
-            },
-            4 => unsafe {
-                tail_ptr.write(Value::UNDEFINED);
-                tail_ptr.add(1).write(Value::UNDEFINED);
-                tail_ptr.add(2).write(Value::UNDEFINED);
-                tail_ptr.add(3).write(Value::UNDEFINED);
-            },
-            _ => {
-                for slot in &argument_slots[arg_len..] {
-                    slot.set(Value::UNDEFINED);
-                }
-            }
-        }
-    }
+    // NB: The frame has a slot for every parameter, and for every argument past those.
+    callee_context.set_arguments(arguments_list);
     callee_context.passed_argument_count.set(arguments_list.len() as u32);
 
     body(callee_context)
-}
-
-/// Calls a `RawNativeFunction` (or `DirectGetterFunction`) directly without virtual dispatch through
-/// `ObjectMethods`/`NativeFunctionMethods`.
-#[inline]
-pub(crate) fn call_raw_native_function_fast(
-    vm: &Vm,
-    function: Gc<RawNativeFunction>,
-    this_value: Value,
-    arguments_list: &[Value],
-) -> ThrowCompletionOr<Value> {
-    if vm.did_reach_stack_space_limit() {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    }
-    let caller_context = vm
-        .running_execution_context_if_any()
-        .expect("a native function is called from a running execution context");
-    let argument_count = u32::try_from(arguments_list.len()).expect("the argument count fits in u32");
-    let stack = vm.interpreter_stack();
-    let stack_mark = stack.top.get();
-    let Some(callee_context_ptr) = stack.allocate(0, 0, argument_count) else {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    };
-    let _deallocate_guard = ScopeGuard::new(|| stack.deallocate(stack_mark));
-
-    // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
-    let callee_context = unsafe { callee_context_ptr.as_ref() };
-    let arg_slots = callee_context.arguments();
-    let dst_ptr = arg_slots.as_ptr().cast::<Value>().cast_mut();
-    match arguments_list.len() {
-        0 => {}
-        1 => unsafe { dst_ptr.write(*arguments_list.get_unchecked(0)) },
-        2 => unsafe {
-            dst_ptr.write(*arguments_list.get_unchecked(0));
-            dst_ptr.add(1).write(*arguments_list.get_unchecked(1));
-        },
-        3 => unsafe {
-            dst_ptr.write(*arguments_list.get_unchecked(0));
-            dst_ptr.add(1).write(*arguments_list.get_unchecked(1));
-            dst_ptr.add(2).write(*arguments_list.get_unchecked(2));
-        },
-        4 => unsafe {
-            dst_ptr.write(*arguments_list.get_unchecked(0));
-            dst_ptr.add(1).write(*arguments_list.get_unchecked(1));
-            dst_ptr.add(2).write(*arguments_list.get_unchecked(2));
-            dst_ptr.add(3).write(*arguments_list.get_unchecked(3));
-        },
-        len => unsafe {
-            core::ptr::copy_nonoverlapping(arguments_list.as_ptr(), dst_ptr, len);
-        },
-    }
-    callee_context.passed_argument_count.set(argument_count);
-    callee_context.function.set(Some(function.as_function_object_gc()));
-    callee_context.this_value.set(this_value);
-    callee_context
-        .lexical_environment
-        .set(caller_context.lexical_environment.get());
-
-    vm.push_execution_context_in_realm(callee_context_ptr, Some(function.realm()));
-    let result = call_raw_native_function(function.native_function(vm), vm);
-    vm.pop_execution_context();
-    result
 }
 
 /// Calling a raw native function as a getter needs no argument or bytecode slots. Allocate its empty frame directly, keeping
@@ -291,6 +182,23 @@ pub(crate) fn call_getter(vm: &Vm, getter: Gc<FunctionObject>, receiver: Value) 
         });
     }
     call_function_object(vm, getter, receiver, &[])
+}
+
+/// Call(F, V, argumentsList) of the raw native function `function`, with `steps` in place of the steps of the function:
+/// they run in the frame Call gives it, with its realm, as part of it. For a builtin that goes on with the steps of
+/// another builtin that it would otherwise call, where it has taken the first of them itself.
+pub(crate) fn call_native_function_with_steps(
+    vm: &Vm,
+    function: Gc<RawNativeFunction>,
+    this_value: Value,
+    arguments_list: &[Value],
+    steps: impl FnOnce(&Vm) -> ThrowCompletionOr<Value>,
+) -> ThrowCompletionOr<Value> {
+    let object: Gc<Object> = function.upcast();
+    let info = frame_info_for_call(vm, &object, arguments_list)?;
+    with_callee_context(vm, &object, arguments_list, info, |context| {
+        function.call_with_steps(vm, context, this_value, steps)
+    })
 }
 
 // 7.3.14 Call ( F, V [ , argumentsList ] ), https://tc39.es/ecma262/#sec-call
@@ -320,24 +228,24 @@ pub fn call_function_object(
 
     // 3. Return ? F.[[Call]](V, argumentsList).
     let function = function_object_as_object(function);
-    if function.is_raw_native_function() {
-        let raw_native = Gc::from_ref(cast_ref::<Object, RawNativeFunction>(&function));
-        return call_raw_native_function_fast(vm, raw_native, this_value, arguments_list);
-    }
     // OPTIMIZATION: For an already compiled ordinary function that needs neither a new environment nor a
     //               this binding, the same executable sizes the frame and runs it. Nothing between those
     //               steps can collect and flush its code. Keep the native caller's execution context boundary.
-    let direct = function
-        .downcast::<EcmascriptFunctionObject>()
-        .filter(|callee| callee.can_inline_call() && !callee.function_environment_needed() && !callee.uses_this())
-        .map(|callee| (callee, callee.inline_call_executable()));
+    let direct = function.downcast::<EcmascriptFunctionObject>().and_then(|callee| {
+        let executable = callee.shared_data().direct_call_executable()?;
+        Some((callee, executable))
+    });
     let info = match direct {
         Some((callee, executable)) => callee.frame_info_for_executable(&executable, arguments_list.len()),
         None => frame_info_for_call(vm, &function, arguments_list)?,
     };
     with_callee_context(vm, &function, arguments_list, info, |context| {
         if let Some((callee, executable)) = direct {
-            callee.prepare_for_ordinary_call(vm, context, None);
+            // NB: The fresh frame already has undefined as new.target. With no new function
+            //     environment, the context gets its variable environment from the function.
+            context.function.set(Some(callee.upcast()));
+            context.lexical_environment.set(callee.environment());
+            vm.push_execution_context_in_realm(NonNull::from(context), Some(callee.shape().realm()));
             let result = vm.run_executable(NonNull::from(context), executable, 0);
             vm.pop_execution_context();
             return result.map_err(Throw::new);
@@ -383,10 +291,24 @@ pub fn length_of_array_like(vm: &Vm, object: &Object) -> ThrowCompletionOr<u64> 
     object
         .get_with_cache(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::LengthOfArrayLike),
         )?
         .to_length(vm)
+}
+
+/// The index that `relative_index`, an integer or an infinity, stands for in a list of `length` elements, where a
+/// negative one counts from the end. The builtins with a start and an end, such as slice(), find both this way.
+#[inline]
+pub(crate) fn clamp_relative_index(relative_index: f64, length: f64) -> f64 {
+    // NB: This gives 0 for -∞ as well, which the specification handles in a step of its own.
+    if relative_index < 0.0 {
+        (length + relative_index).max(0.0)
+    } else if relative_index < length {
+        relative_index
+    } else {
+        length
+    }
 }
 
 // 7.3.20 CreateListFromArrayLike ( obj [ , elementTypes ] ), https://tc39.es/ecma262/#sec-createlistfromarraylike
@@ -407,36 +329,6 @@ pub fn create_list_from_array_like<'vm>(
     // 3. Let len be ? LengthOfArrayLike(obj).
     let length = length_of_array_like(vm, &array_like)?;
 
-    list_from_array_like(vm, &array_like, length, check_value)
-}
-
-/// CreateListFromArrayLike ( obj ), for the arguments of a call: An array-like longer than any call can take throws
-/// before any of its elements are read.
-pub fn create_argument_list_from_array_like(vm: &Vm, value: Value) -> ThrowCompletionOr<MarkedVec<'_, Value>> {
-    if !value.is_object() {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&value]);
-    }
-    let array_like = value.as_object();
-    let length = length_of_array_like(vm, &array_like)?;
-    throw_if_too_many_arguments(vm, length)?;
-    list_from_array_like(vm, &array_like, length, None)
-}
-
-/// Throws where `argument_count` is more arguments than any call can pass.
-pub fn throw_if_too_many_arguments(vm: &Vm, argument_count: u64) -> ThrowCompletionOr<()> {
-    if argument_count > crate::interpreter::interpreter_stack::MAXIMUM_ARGUMENT_COUNT {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    }
-    Ok(())
-}
-
-/// Steps 4 through 7 of CreateListFromArrayLike.
-fn list_from_array_like<'vm>(
-    vm: &'vm Vm,
-    array_like: &Object,
-    length: u64,
-    check_value: Option<&dyn Fn(Value) -> ThrowCompletionOr<()>>,
-) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
     // 4. Let list be a new empty List.
     // NB: The list grows as its elements are read, past what it reserves: A length no list could hold, such as an
     //     ownKeys trap's, then fails on the elements it reads rather than on the reservation.
@@ -467,6 +359,45 @@ fn list_from_array_like<'vm>(
     Ok(list)
 }
 
+/// Throws where `argument_count` is more arguments than any call can pass.
+pub fn throw_if_too_many_arguments(vm: &Vm, argument_count: u64) -> ThrowCompletionOr<()> {
+    if argument_count > crate::interpreter::interpreter_stack::MAXIMUM_ARGUMENT_COUNT {
+        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
+    }
+    Ok(())
+}
+
+/// The @@species getter of the constructors below, which JIT code computes inline: it returns its `this` value.
+pub(crate) static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(symbol_species_getter);
+
+// 22.2.5.3 get RegExp [ %Symbol.species% ], https://tc39.es/ecma262/#sec-get-regexp-@@species
+// 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
+// 23.2.2.4 get %TypedArray% [ @@species ], https://tc39.es/ecma262/#sec-get-%typedarray%-@@species
+// 24.1.2.3 get Map [ @@species ], https://tc39.es/ecma262/#sec-get-map-@@species
+// 24.2.2.2 get Set [ @@species ], https://tc39.es/ecma262/#sec-get-set-@@species
+// 25.1.5.3 get ArrayBuffer [ @@species ], https://tc39.es/ecma262/#sec-get-arraybuffer-@@species
+// 25.2.4.2 get SharedArrayBuffer [ @@species ], https://tc39.es/ecma262/#sec-sharedarraybuffer-@@species
+// 27.2.4.10 get Promise [ @@species ], https://tc39.es/ecma262/#sec-get-promise-@@species
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+    // 1. Return the this value.
+    Ok(vm.this_value())
+}
+
+pub(crate) fn cached_species_getter_is_builtin(vm: &Vm, constructor: Gc<Object>, cache: &PropertyLookupCache) -> bool {
+    if constructor.is_proxy_object() {
+        return false;
+    }
+    let key = PropertyKey::from(vm.well_known_symbols().species);
+    let Some(species) = cached_named_property_slot(vm, constructor, &key, cache) else {
+        return false;
+    };
+    species.is_accessor()
+        && species
+            .as_accessor()
+            .getter_is_raw_native_function(vm, SYMBOL_SPECIES_GETTER)
+}
+
 // 7.3.23 SpeciesConstructor ( O, defaultConstructor ), https://tc39.es/ecma262/#sec-speciesconstructor
 pub fn species_constructor(
     vm: &Vm,
@@ -476,7 +407,7 @@ pub fn species_constructor(
     // 1. Let C be ? Get(O, "constructor").
     let constructor = object.get_with_cache(
         vm,
-        &vm.names.constructor,
+        &NAMES.constructor,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorConstructor),
     )?;
 
@@ -491,11 +422,15 @@ pub fn species_constructor(
     }
 
     // 4. Let S be ? Get(C, @@species).
-    let species = constructor.as_object().get_with_cache(
-        vm,
-        &PropertyKey::from(vm.well_known_symbols().species),
-        vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorSpecies),
-    )?;
+    let cache = vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorSpecies);
+    // OPTIMIZATION: The @@species getter of the builtin constructors returns the this value, so it is not called.
+    let species = if cached_species_getter_is_builtin(vm, constructor.as_object(), cache) {
+        constructor
+    } else {
+        constructor
+            .as_object()
+            .get_with_cache(vm, &PropertyKey::from(vm.well_known_symbols().species), cache)?
+    };
 
     // 5. If S is either undefined or null, return defaultConstructor.
     if species.is_nullish() {
@@ -939,6 +874,7 @@ pub fn ordinary_create_from_constructor(
 // 10.1.13 OrdinaryCreateFromConstructor ( constructor, intrinsicDefaultProto [ , internalSlotsList ] ), https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor
 /// The form of OrdinaryCreateFromConstructor that creates an object with the internal slots of a T, which `create`
 /// builds from the prototype, as Heap::allocate() does.
+#[inline]
 pub fn ordinary_create_from_constructor_of<T: GcCell + Extends<Object>>(
     vm: &Vm,
     realm: Gc<Realm>,
@@ -961,7 +897,7 @@ pub fn get_prototype_from_constructor(
     // 2. Let proto be ? Get(constructor, "prototype").
     let mut prototype = constructor.get_with_cache(
         vm,
-        &vm.names.prototype,
+        &NAMES.prototype,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::GetPrototypeFromConstructorPrototype),
     )?;
 
@@ -1398,7 +1334,7 @@ pub fn perform_eval(vm: &Vm, x: Value, strict_caller: CallerMode, direct: EvalMo
     // 22. Let evalContext be a new ECMAScript code execution context.
     let stack = vm.interpreter_stack();
     let stack_mark = stack.top.get();
-    let constant_count = u32::try_from(executable.constants().len()).expect("the constant count fits in u32");
+    let constant_count = executable.constant_count();
     let Some(eval_context_pointer) = stack.allocate(executable.registers_and_locals_count(), constant_count, 0) else {
         return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
     };
@@ -1485,7 +1421,6 @@ fn compile_eval(
     in_derived_constructor: bool,
     in_class_field_initializer: bool,
 ) -> Result<EvalResult<'_>, String> {
-    let source_code = SourceCode::create(Utf16String::default(), code);
     let context = EvalContext {
         starts_in_strict_mode: strict_caller == CallerMode::Strict,
         in_eval_function_context: in_function,
@@ -1498,13 +1433,16 @@ fn compile_eval(
         declarations,
         is_strict,
         private_names,
-    } = crate::compile::compile_eval(&source_code.code(), context).map_err(|errors| {
+        source_url,
+    } = crate::compile::compile_eval(&code, context).map_err(|errors| {
         errors
             .first()
             .map(|error| format!("{} (line: {}, column: {})", error.message, error.line, error.column))
             .unwrap_or_default()
     })?;
 
+    let source_code = SourceCode::create_for_dynamic_code(source_url, &code);
+    source_code.set_has_muted_errors(vm.is_running_code_with_muted_errors());
     let executable = Executable::create_with_source_code(vm, executable, Some(&source_code));
     executable.set_name(Utf16FlyString::from_utf8("eval"));
 
@@ -2006,84 +1944,265 @@ pub fn create_mapped_arguments_object(
     object.upcast()
 }
 
-// 22.1.3.19.1 GetSubstitution ( matched, str, position, captures, namedCaptures, replacementTemplate ), https://tc39.es/ecma262/#sec-getsubstitution
-pub fn get_substitution(
-    vm: &Vm,
-    matched: Utf16View<'_>,
-    str: Utf16View<'_>,
-    position: usize,
-    captures: &[Value],
-    named_captures: Value,
-    replacement_template: Utf16View<'_>,
-) -> ThrowCompletionOr<Utf16String> {
-    // 3. Let result be the empty String.
-    let mut result = Utf16StringBuilder::new();
-    append_substitution(
+/// Check each part as it becomes available when producing the replacement can run user code.
+pub fn append_replacement_part(vm: &Vm, result: &mut Utf16StringBuilder, part: Utf16View<'_>) -> ThrowCompletionOr<()> {
+    checked_js_string_length_sum(
         vm,
-        &mut result,
-        matched,
-        str,
-        position,
-        &CaptureValues(captures),
-        named_captures,
-        replacement_template,
+        result.len(),
+        part.length_in_code_units(),
+        ErrorType::StringSizeMustNotOverflow,
     )?;
-
-    // 6. Return result.
-    Ok(result.to_utf16_string())
+    result.append(part);
+    Ok(())
 }
 
 /// The captures GetSubstitution reads, as values or where they are in the string.
-pub trait SubstitutionCaptures {
+trait SubstitutionCaptures {
     fn count(&self) -> usize;
 
     /// The capture at `index`, or None for undefined.
-    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<CaptureText<'_>>>;
+    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<SubstitutionPart<'_>>>;
 }
 
-/// The text of a capture, borrowed from the string it was found in or made by ToString.
-pub enum CaptureText<'a> {
+/// A piece of a substitution, borrowed from the input or template, or made by ToString.
+enum SubstitutionPart<'a> {
     View(Utf16View<'a>),
     String(Utf16String),
 }
 
-impl CaptureText<'_> {
+impl SubstitutionPart<'_> {
     fn view(&self) -> Utf16View<'_> {
         match self {
-            CaptureText::View(view) => *view,
-            CaptureText::String(string) => Utf16View::of_string(string),
+            SubstitutionPart::View(view) => *view,
+            SubstitutionPart::String(string) => Utf16View::of_string(string),
         }
     }
 }
 
 /// Captures that are values, as GetSubstitution takes them.
-pub struct CaptureValues<'a>(pub &'a [Value]);
+struct CaptureValues<'a>(&'a [Value]);
 
 impl SubstitutionCaptures for CaptureValues<'_> {
     fn count(&self) -> usize {
         self.0.len()
     }
 
-    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<CaptureText<'_>>> {
+    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<SubstitutionPart<'_>>> {
         let capture = self.0[index];
         if capture.is_undefined() {
             return Ok(None);
         }
-        Ok(Some(CaptureText::String(capture.to_utf16_string(vm)?)))
+        Ok(Some(SubstitutionPart::String(capture.to_utf16_string(vm)?)))
     }
 }
 
-/// GetSubstitution, appending the result to `result` instead of returning it.
-#[allow(clippy::too_many_arguments)]
-pub fn append_substitution(
+/// The captures of a match that ran natively, as the start and end of each in the string, or -1 for undefined.
+struct CapturePositions<'a> {
+    string: Utf16View<'a>,
+    slots: &'a [i32],
+}
+
+impl SubstitutionCaptures for CapturePositions<'_> {
+    fn count(&self) -> usize {
+        self.slots.len() / 2
+    }
+
+    fn capture(&self, _: &Vm, index: usize) -> ThrowCompletionOr<Option<SubstitutionPart<'_>>> {
+        let (start, end) = (self.slots[index * 2], self.slots[index * 2 + 1]);
+        if start < 0 || end < 0 {
+            return Ok(None);
+        }
+        Ok(Some(SubstitutionPart::View(
+            self.string.substring_view(start as usize, (end - start) as usize),
+        )))
+    }
+}
+
+/// A match and its unnamed captures, all referring to the original input.
+#[derive(Clone)]
+pub struct TemplateMatch<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub capture_slots: &'a [i32],
+}
+
+/// Apply a replacement string to non-observable matches. Only measure the exact result if it could exceed the string
+/// length limit. Reading these matches twice is safe because all captures are slices of the input and there are no
+/// named capture getters or replacer callbacks.
+pub fn replace_with_template<'a>(
     vm: &Vm,
-    result: &mut Utf16StringBuilder,
+    string: Utf16View<'_>,
+    template: Utf16View<'_>,
+    matches: impl ExactSizeIterator<Item = TemplateMatch<'a>> + Clone,
+) -> ThrowCompletionOr<Utf16String> {
+    // NB: Each template code unit contributes at most one copy of the input or a single literal unit.
+    let input_length = string.length_in_code_units();
+    let maximum_length = matches
+        .len()
+        .saturating_mul(template.length_in_code_units())
+        .saturating_mul(input_length.max(1))
+        .saturating_add(input_length);
+    let capacity = if maximum_length > max_js_string_length() {
+        let mut length = 0;
+        for_each_replacement_part(vm, string, template, matches.clone(), |part| {
+            length = checked_js_string_length_sum(
+                vm,
+                length,
+                part.length_in_code_units(),
+                ErrorType::StringSizeMustNotOverflow,
+            )?;
+            Ok(())
+        })?;
+        length
+    } else {
+        // NB: Most results are about as long as the input.
+        input_length
+    };
+
+    let mut result = Utf16StringBuilder::with_capacity(capacity);
+    for_each_replacement_part(vm, string, template, matches, |part| {
+        result.append(part);
+        Ok(())
+    })?;
+    Ok(result.into_utf16_string())
+}
+
+fn for_each_replacement_part<'a>(
+    vm: &Vm,
+    string: Utf16View<'_>,
+    template: Utf16View<'_>,
+    matches: impl Iterator<Item = TemplateMatch<'a>>,
+    mut append: impl FnMut(Utf16View<'_>) -> ThrowCompletionOr<()>,
+) -> ThrowCompletionOr<()> {
+    let mut next_source_position = 0;
+    for matched in matches {
+        if matched.start < next_source_position {
+            continue;
+        }
+        append(string.substring_view(next_source_position, matched.start - next_source_position))?;
+        get_substitution(
+            vm,
+            string.substring_view(matched.start, matched.end - matched.start),
+            string,
+            matched.start,
+            &CapturePositions {
+                string,
+                slots: matched.capture_slots,
+            },
+            Value::UNDEFINED,
+            template,
+            |part| append(part.view()),
+        )?;
+        next_source_position = matched.end;
+    }
+    append(string.substring_view(
+        next_source_position,
+        string.length_in_code_units() - next_source_position,
+    ))
+}
+
+// 22.1.3.19.1 GetSubstitution, steps 5.g.iii.3-6, https://tc39.es/ecma262/#sec-getsubstitution
+fn get_named_capture(vm: &Vm, named_captures: Value, group_name: Utf16View<'_>) -> ThrowCompletionOr<Utf16String> {
+    // 3. Assert: namedCaptures is an Object.
+    assert!(named_captures.is_object());
+
+    // 4. Let capture be ? Get(namedCaptures, groupName).
+    let capture = named_captures
+        .as_object()
+        .get(vm, &PropertyKey::from(&group_name.to_utf16_string()))?;
+
+    // 5. If capture is undefined, then
+    if capture.is_undefined() {
+        // a. Let refReplacement be the empty String.
+        Ok(Utf16String::default())
+    }
+    // 6. Else,
+    else {
+        // a. Let refReplacement be ? ToString(capture).
+        capture.to_utf16_string(vm)
+    }
+}
+
+/// Append the intervening text and the substitution to the result of @@replace.
+/// Even if the match is ignored or the result is too long, evaluate all named capture getters and conversions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_substitution_with_captures(
+    vm: &Vm,
     matched: Utf16View<'_>,
-    str: Utf16View<'_>,
+    string: Utf16View<'_>,
     position: usize,
-    captures: &impl SubstitutionCaptures,
+    captures: &[Value],
     named_captures: Value,
-    replacement_template: Utf16View<'_>,
+    template: Utf16View<'_>,
+    result: &mut Utf16StringBuilder,
+    prefix: Option<Utf16View<'_>>,
+) -> ThrowCompletionOr<()> {
+    let captures = CaptureValues(captures);
+    let keep_replacement = prefix.is_some();
+    let prefix = prefix.unwrap_or(Utf16View::EMPTY);
+    let mut length = result.len() + prefix.length_in_code_units();
+    let mut deferred = Vec::new();
+    let mut pending = Utf16StringBuilder::new();
+    get_substitution(
+        vm,
+        matched,
+        string,
+        position,
+        &captures,
+        named_captures,
+        template,
+        |part| {
+            if !keep_replacement || length > max_js_string_length() {
+                return Ok(());
+            }
+            let view = part.view();
+            length += view.length_in_code_units();
+            if length > max_js_string_length() {
+                deferred.clear();
+                pending = Utf16StringBuilder::new();
+                return Ok(());
+            }
+
+            // Defer the prefix and large expansions until the getters succeed and the result fits.
+            // Collect the short runs between them in one buffer, with at most one entry in the
+            // list for every 1024 code units of output.
+            if view.length_in_code_units() >= 1024 {
+                deferred.push((pending.len(), part));
+            } else if prefix.is_empty() && deferred.is_empty() {
+                result.append(view);
+            } else {
+                pending.append(view);
+            }
+            Ok(())
+        },
+    )?;
+    if length > max_js_string_length() {
+        return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+    }
+    result.append(prefix);
+    let pending = pending.as_view();
+    let mut start = 0;
+    for (end, part) in deferred {
+        result.append(pending.slice(start..end));
+        result.append(part.view());
+        start = end;
+    }
+    result.append(pending.slice(start..pending.len()));
+    Ok(())
+}
+
+// 22.1.3.19.1 GetSubstitution ( matched, str, position, captures, namedCaptures, replacementTemplate ), https://tc39.es/ecma262/#sec-getsubstitution
+// NB: Pass each part of the result to the caller as it is produced.
+#[allow(clippy::too_many_arguments)]
+fn get_substitution<'a>(
+    vm: &Vm,
+    matched: Utf16View<'a>,
+    str: Utf16View<'a>,
+    position: usize,
+    captures: &'a impl SubstitutionCaptures,
+    named_captures: Value,
+    replacement_template: Utf16View<'a>,
+    mut append: impl FnMut(SubstitutionPart<'a>) -> ThrowCompletionOr<()>,
 ) -> ThrowCompletionOr<()> {
     // 1. Let stringLength be the length of str.
     let string_length = str.length_in_code_units();
@@ -2092,197 +2211,170 @@ pub fn append_substitution(
     assert!(position <= string_length);
 
     // 3. Let result be the empty String.
-    // NB: The caller passes the builder of the result.
+    // NB: The caller accumulates the result.
 
     // 4. Let templateRemainder be replacementTemplate.
     let mut template_remainder = replacement_template;
 
+    // OPTIMIZATION: A "$<" is literal text without named captures, and once no ">" is left. So from then on, step 5.g.i
+    //               doesn't search the rest of the template for one.
+    let mut should_search_for_greater_than = !named_captures.is_undefined();
+
     // 5. Repeat, while templateRemainder is not the empty String,
     while !template_remainder.is_empty() {
-        let Some(dollar_offset) = template_remainder.find_code_unit_offset(Utf16View::Ascii(b"$"), 0) else {
-            result.append(template_remainder);
-            return Ok(());
-        };
-        if dollar_offset > 0 {
-            result.append(template_remainder.substring_view(0, dollar_offset));
-            template_remainder = template_remainder
-                .substring_view(dollar_offset, template_remainder.length_in_code_units() - dollar_offset);
-        }
-
         // a. NOTE: The following steps isolate ref (a prefix of templateRemainder), determine refReplacement (its replacement), and then append that replacement to result.
-        let remaining_length = template_remainder.length_in_code_units();
-        if remaining_length == 1 {
-            result.append(Utf16View::Ascii(b"$"));
-            return Ok(());
-        }
 
         let ref_length;
-        let capture_string;
-        let capture_text;
 
-        let next_unit = template_remainder.code_unit_at(1);
-        let ref_replacement = match next_unit {
-            // b. If templateRemainder starts with "$$", then
-            0x0024 => {
-                // i. Let ref be "$$".
-                ref_length = 2;
+        // b. If templateRemainder starts with "$$", then
+        let ref_replacement = if template_remainder.starts_with(Utf16View::Ascii(b"$$")) {
+            // i. Let ref be "$$".
+            ref_length = 2;
 
-                // ii. Let refReplacement be "$".
-                Utf16View::Ascii(b"$")
+            // ii. Let refReplacement be "$".
+            SubstitutionPart::View(Utf16View::Ascii(b"$"))
+        }
+        // c. Else if templateRemainder starts with "$`", then
+        else if template_remainder.starts_with(Utf16View::Ascii(b"$`")) {
+            // i. Let ref be "$`".
+            ref_length = 2;
+
+            // ii. Let refReplacement be the substring of str from 0 to position.
+            SubstitutionPart::View(str.substring_view(0, position))
+        }
+        // d. Else if templateRemainder starts with "$&", then
+        else if template_remainder.starts_with(Utf16View::Ascii(b"$&")) {
+            // i. Let ref be "$&".
+            ref_length = 2;
+
+            // ii. Let refReplacement be matched.
+            SubstitutionPart::View(matched)
+        }
+        // e. Else if templateRemainder starts with "$'" (0x0024 (DOLLAR SIGN) followed by 0x0027 (APOSTROPHE)), then
+        else if template_remainder.starts_with(Utf16View::Ascii(b"$'")) {
+            // i. Let ref be "$'".
+            ref_length = 2;
+
+            // ii. Let matchLength be the length of matched.
+            let match_length = matched.length_in_code_units();
+
+            // iii. Let tailPos be position + matchLength.
+            let tail_pos = position + match_length;
+
+            // iv. Let refReplacement be the substring of str from min(tailPos, stringLength).
+            // v. NOTE: tailPos can exceed stringLength only if this abstract operation was invoked by a call to the intrinsic @@replace method of %RegExp.prototype% on an object whose "exec" property is not the intrinsic %RegExp.prototype.exec%.
+            let tail_start = tail_pos.min(string_length);
+            SubstitutionPart::View(str.substring_view(tail_start, string_length - tail_start))
+        }
+        // f. Else if templateRemainder starts with "$" followed by 1 or more decimal digits, then
+        else if template_remainder.starts_with(Utf16View::Ascii(b"$"))
+            && template_remainder.length_in_code_units() > 1
+            && is_ascii_digit_code_unit(template_remainder.code_unit_at(1))
+        {
+            // i. If templateRemainder starts with "$" followed by 2 or more decimal digits, let digitCount be 2. Otherwise, let digitCount be 1.
+            let mut digit_count = 1;
+
+            if template_remainder.length_in_code_units() > 2
+                && is_ascii_digit_code_unit(template_remainder.code_unit_at(2))
+            {
+                digit_count = 2;
             }
-            // c. Else if templateRemainder starts with "$`", then
-            0x0060 => {
-                // i. Let ref be "$`".
-                ref_length = 2;
 
-                // ii. Let refReplacement be the substring of str from 0 to position.
-                str.substring_view(0, position)
+            // ii. Let digits be the substring of templateRemainder from 1 to 1 + digitCount.
+            let digits = template_remainder.substring_view(1, digit_count);
+
+            // iii. Let index be ℝ(StringToNumber(digits)).
+            let mut index = decimal_digits_value(digits);
+
+            // iv. Assert: 0 ≤ index ≤ 99.
+            assert!(index <= 99);
+
+            // v. Let captureLen be the number of elements in captures.
+            let capture_length = captures.count();
+
+            // vi. If index > captureLen and digitCount = 2, then
+            if index > capture_length && digit_count == 2 {
+                // 1. NOTE: When a two-digit replacement pattern specifies an index exceeding the count of capturing groups, it is treated as a one-digit replacement pattern followed by a literal digit.
+
+                // 2. Set digitCount to 1.
+                digit_count = 1;
+
+                // 3. Set digits to the substring of digits from 0 to 1.
+                let digits = digits.substring_view(0, 1);
+
+                // 4. Set index to ℝ(StringToNumber(digits)).
+                index = decimal_digits_value(digits);
             }
-            // d. Else if templateRemainder starts with "$&", then
-            0x0026 => {
-                // i. Let ref be "$&".
-                ref_length = 2;
 
-                // ii. Let refReplacement be matched.
-                matched
-            }
-            // e. Else if templateRemainder starts with "$'" (0x0024 (DOLLAR SIGN) followed by 0x0027 (APOSTROPHE)), then
-            0x0027 => {
-                // i. Let ref be "$'".
-                ref_length = 2;
+            // vii. Let ref be the substring of templateRemainder from 0 to 1 + digitCount.
+            ref_length = 1 + digit_count;
 
-                // ii. Let matchLength be the length of matched.
-                let match_length = matched.length_in_code_units();
-
-                // iii. Let tailPos be position + matchLength.
-                let tail_pos = position + match_length;
-
-                // iv. Let refReplacement be the substring of str from min(tailPos, stringLength).
-                // v. NOTE: tailPos can exceed stringLength only if this abstract operation was invoked by a call to the intrinsic @@replace method of %RegExp.prototype% on an object whose "exec" property is not the intrinsic %RegExp.prototype.exec%.
-                let tail_start = tail_pos.min(string_length);
-                str.substring_view(tail_start, string_length - tail_start)
-            }
-            // f. Else if templateRemainder starts with "$" followed by 1 or more decimal digits, then
-            0x0030..=0x0039 => {
-                // i. If templateRemainder starts with "$" followed by 2 or more decimal digits, let digitCount be 2. Otherwise, let digitCount be 1.
-                let mut digit_count = 1;
-
-                if remaining_length > 2 && is_ascii_digit_code_unit(template_remainder.code_unit_at(2)) {
-                    digit_count = 2;
-                }
-
-                // ii. Let digits be the substring of templateRemainder from 1 to 1 + digitCount.
-                let digits = template_remainder.substring_view(1, digit_count);
-
-                // iii. Let index be ℝ(StringToNumber(digits)).
-                let mut index = decimal_digits_value(digits);
-
-                // iv. Assert: 0 ≤ index ≤ 99.
-                assert!(index <= 99);
-
-                // v. Let captureLen be the number of elements in captures.
-                let capture_length = captures.count();
-
-                // vi. If index > captureLen and digitCount = 2, then
-                if index > capture_length && digit_count == 2 {
-                    // 1. NOTE: When a two-digit replacement pattern specifies an index exceeding the count of capturing groups, it is treated as a one-digit replacement pattern followed by a literal digit.
-
-                    // 2. Set digitCount to 1.
-                    digit_count = 1;
-
-                    // 3. Set digits to the substring of digits from 0 to 1.
-                    let digits = digits.substring_view(0, 1);
-
-                    // 4. Set index to ℝ(StringToNumber(digits)).
-                    index = decimal_digits_value(digits);
-                }
-
-                // vii. Let ref be the substring of templateRemainder from 0 to 1 + digitCount.
-                ref_length = 1 + digit_count;
-
-                // viii. If 1 ≤ index ≤ captureLen, then
-                if 1 <= index && index <= capture_length {
-                    // 1. Let capture be captures[index - 1].
-                    capture_text = captures.capture(vm, index - 1)?;
-
-                    match &capture_text {
-                        // 2. If capture is undefined, then
-                        // a. Let refReplacement be the empty String.
-                        None => Utf16View::EMPTY,
-                        // 3. Else,
-                        // a. Let refReplacement be capture.
-                        Some(capture) => capture.view(),
-                    }
-                }
-                // ix. Else,
-                else {
-                    // 1. Let refReplacement be ref.
-                    template_remainder.substring_view(0, ref_length)
+            // viii. If 1 ≤ index ≤ captureLen, then
+            if 1 <= index && index <= capture_length {
+                // 1. Let capture be captures[index - 1].
+                match captures.capture(vm, index - 1)? {
+                    // 2. If capture is undefined, then
+                    // a. Let refReplacement be the empty String.
+                    None => SubstitutionPart::View(Utf16View::EMPTY),
+                    // 3. Else,
+                    // a. Let refReplacement be capture.
+                    Some(capture) => capture,
                 }
             }
-            // g. Else if templateRemainder starts with "$<", then
-            0x003C => {
-                // i. Let gtPos be StringIndexOf(templateRemainder, ">", 0).
-                // NOTE: We can actually start at index 2 because we know the string starts with "$<".
-                let greater_than_position = string_index_of(template_remainder, Utf16View::Ascii(b">"), 2);
+            // ix. Else,
+            else {
+                // 1. Let refReplacement be ref.
+                SubstitutionPart::View(template_remainder.substring_view(0, ref_length))
+            }
+        }
+        // g. Else if templateRemainder starts with "$<", then
+        else if template_remainder.starts_with(Utf16View::Ascii(b"$<")) {
+            // i. Let gtPos be StringIndexOf(templateRemainder, ">", 0).
+            // NOTE: We can actually start at index 2 because we know the string starts with "$<".
+            let greater_than_position = should_search_for_greater_than
+                .then(|| string_index_of(template_remainder, Utf16View::Ascii(b">"), 2))
+                .flatten();
+            should_search_for_greater_than = greater_than_position.is_some();
 
-                // ii. If gtPos = -1 or namedCaptures is undefined, then
-                match greater_than_position.filter(|_| !named_captures.is_undefined()) {
-                    None => {
-                        // 1. Let ref be "$<".
-                        ref_length = 2;
+            // ii. If gtPos = -1 or namedCaptures is undefined, then
+            match greater_than_position {
+                None => {
+                    // 1. Let ref be "$<".
+                    ref_length = 2;
 
-                        // 2. Let refReplacement be ref.
-                        Utf16View::Ascii(b"$<")
-                    }
-                    // iii. Else,
-                    Some(greater_than_position) => {
-                        // 1. Let ref be the substring of templateRemainder from 0 to gtPos + 1.
-                        ref_length = greater_than_position + 1;
+                    // 2. Let refReplacement be ref.
+                    SubstitutionPart::View(Utf16View::Ascii(b"$<"))
+                }
+                // iii. Else,
+                Some(greater_than_position) => {
+                    // 1. Let ref be the substring of templateRemainder from 0 to gtPos + 1.
+                    ref_length = greater_than_position + 1;
 
-                        // 2. Let groupName be the substring of templateRemainder from 2 to gtPos.
-                        let group_name = template_remainder
-                            .substring_view(2, greater_than_position - 2)
-                            .to_utf16_string();
+                    // 2. Let groupName be the substring of templateRemainder from 2 to gtPos.
+                    let group_name = template_remainder.substring_view(2, greater_than_position - 2);
 
-                        // 3. Assert: namedCaptures is an Object.
-                        assert!(named_captures.is_object());
-
-                        // 4. Let capture be ? Get(namedCaptures, groupName).
-                        let capture = named_captures.as_object().get(vm, &PropertyKey::from(&group_name))?;
-
-                        // 5. If capture is undefined, then
-                        if capture.is_undefined() {
-                            // a. Let refReplacement be the empty String.
-                            Utf16View::EMPTY
-                        }
-                        // 6. Else,
-                        else {
-                            // a. Let refReplacement be ? ToString(capture).
-                            capture_string = capture.to_utf16_string(vm)?;
-                            Utf16View::of_string(&capture_string)
-                        }
-                    }
+                    SubstitutionPart::String(get_named_capture(vm, named_captures, group_name)?)
                 }
             }
-            // h. Else,
-            _ => {
-                // i. Let ref be the substring of templateRemainder from 0 to 1.
-                ref_length = 1;
+        }
+        // h. Else,
+        else {
+            // i. Let ref be the substring of templateRemainder from 0 to 1.
+            ref_length = 1;
 
-                // ii. Let refReplacement be ref.
-                Utf16View::Ascii(b"$")
-            }
+            // ii. Let refReplacement be ref.
+            SubstitutionPart::View(template_remainder.substring_view(0, 1))
         };
 
         // i. Let refLength be the length of ref.
 
         // k. Set result to the string-concatenation of result and refReplacement.
-        result.append(ref_replacement);
+        append(ref_replacement)?;
 
         // j. Set templateRemainder to the substring of templateRemainder from refLength.
         // NOTE: We do this step last because refReplacement may point to templateRemainder.
-        template_remainder = template_remainder.substring_view(ref_length, remaining_length - ref_length);
+        template_remainder =
+            template_remainder.substring_view(ref_length, template_remainder.length_in_code_units() - ref_length);
     }
 
     // 6. Return result.
@@ -2552,10 +2644,10 @@ pub fn dispose_resources(
                         SuppressedError::create(vm, vm.current_realm().expect("DisposeResources runs in a realm"));
 
                     // d. Perform CreateNonEnumerableDataPropertyOrThrow(error, "error", result).
-                    error.create_non_enumerable_data_property_or_throw(vm, &vm.names.error, result);
+                    error.create_non_enumerable_data_property_or_throw(vm, &NAMES.error, result);
 
                     // e. Perform CreateNonEnumerableDataPropertyOrThrow(error, "suppressed", suppressed).
-                    error.create_non_enumerable_data_property_or_throw(vm, &vm.names.suppressed, suppressed);
+                    error.create_non_enumerable_data_property_or_throw(vm, &NAMES.suppressed, suppressed);
 
                     // f. Set outputCompletion to ThrowCompletion(error).
                     crate::embedding::completion::log_exception_if_enabled(vm, Value::from_object(error));
@@ -2746,7 +2838,7 @@ pub fn perform_import_call(vm: &Vm, specifier: Value, options: Value) -> ThrowCo
 
         // b. Let attributesObj be Completion(Get(options, "with")).
         // c. IfAbruptRejectPromise(attributesObj, promiseCapability).
-        let attributes_obj = try_or_reject!(vm, promise_capability, options.get(vm, &vm.names.with));
+        let attributes_obj = try_or_reject!(vm, promise_capability, options.get(vm, &NAMES.with));
 
         // d. If attributesObj is not undefined, then
         if !attributes_obj.is_undefined() {
@@ -2929,7 +3021,7 @@ pub fn get_option(
             }
         }
 
-        value = Value::from_string(PrimitiveString::create(vm, value_string));
+        value = Value::from_utf16_string(vm, value_string);
     }
 
     // 6. Return value.
@@ -2986,7 +3078,7 @@ pub fn get_rounding_mode_option(vm: &Vm, options: &Object, fallback: RoundingMod
     let string_value = get_option(
         vm,
         options,
-        &vm.names.roundingMode,
+        &NAMES.roundingMode,
         OptionType::String,
         &allowed_strings,
         OptionDefault::String(Utf16View::Ascii(string_fallback.as_bytes())),
@@ -3005,7 +3097,7 @@ pub fn get_rounding_mode_option(vm: &Vm, options: &Object, fallback: RoundingMod
 // 14.5.2.4 GetRoundingIncrementOption ( options ), https://tc39.es/proposal-temporal/#sec-temporal-getroundingincrementoption
 pub fn get_rounding_increment_option(vm: &Vm, options: &Object) -> ThrowCompletionOr<u64> {
     // 1. Let value be ? Get(options, "roundingIncrement").
-    let value = options.get(vm, &vm.names.roundingIncrement)?;
+    let value = options.get(vm, &NAMES.roundingIncrement)?;
 
     // 2. If value is undefined, return 1𝔽.
     if value.is_undefined() {

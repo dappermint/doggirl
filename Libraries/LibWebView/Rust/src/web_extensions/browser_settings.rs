@@ -15,15 +15,17 @@ use serde_json::{Value, json};
 
 use super::manifest::Permissions;
 
-/// What the user chose in the settings of the browser, as the Hub knows at the time of a request.
-pub struct UserSettings<'a> {
+/// What the user chose in the settings of the browser. The Hub supplies these before an extension
+/// starts and whenever the user changes them. Both get() and onChange read the same values.
+#[derive(PartialEq)]
+pub struct UserSettings {
     /// Whether the content blocker blocks, which the settings and an option of the command line can turn off.
     pub content_blocking: bool,
     pub global_privacy_control: bool,
-    pub new_tab_page: &'a str,
+    pub homepage: String,
     pub vertical_tabs: bool,
     /// "light", "dark" or "auto", for the color scheme that pages are shown in.
-    pub color_scheme: &'a str,
+    pub color_scheme: String,
     /// Whether the HTTP memory cache or the HTTP disk cache is on, which options of the command line can turn off.
     pub cache_enabled: bool,
 }
@@ -118,10 +120,13 @@ pub fn is_namespace(namespace: &str) -> bool {
     NAMESPACES.iter().any(|(name, _, _)| *name == namespace)
 }
 
-fn value(namespace: &str, name: &str, user: &UserSettings) -> Value {
-    if let Some(value) = controllable_value(namespace, name) {
-        return value;
-    }
+fn value(namespace: &str, name: &str) -> Option<Value> {
+    controllable_value(namespace, name).or_else(|| {
+        CONTROLLED.with_borrow(|settings| settings.user.as_ref().map(|user| user_value(namespace, name, user)))
+    })
+}
+
+fn user_value(namespace: &str, name: &str, user: &UserSettings) -> Value {
     match (namespace, name) {
         ("privacy.network", "peerConnectionEnabled") => json!(true),
         ("privacy.network", "webRTCMultipleRoutesEnabled" | "webRTCNonProxiedUdpEnabled") => json!(true),
@@ -138,7 +143,7 @@ fn value(namespace: &str, name: &str, user: &UserSettings) -> Value {
         // NB: EventHandler::handle_mousedown() opens the context menu on every platform.
         ("browserSettings", "contextMenuShowEvent") => json!("mousedown"),
         // NB: The Home action of the UI loads the new tab page.
-        ("browserSettings", "homepageOverride" | "newTabPageOverride") => json!(user.new_tab_page),
+        ("browserSettings", "homepageOverride") => json!(user.homepage),
         ("browserSettings", "imageAnimationBehavior") => json!("normal"),
         // NB: The UI opens a tab that a page opens after the current tab, and a new tab of the user at the end.
         ("browserSettings", "newTabPosition") => json!("relatedAfterCurrent"),
@@ -158,7 +163,6 @@ pub fn handle(
     function: &str,
     arguments: &[Value],
     permissions: &Permissions,
-    user: Option<&UserSettings>,
 ) -> Result<Value, String> {
     let Some((_, permission, settings)) = NAMESPACES.iter().find(|(name, _, _)| *name == namespace) else {
         return Err(format!("{namespace}.{function}() is not supported"));
@@ -184,15 +188,19 @@ pub fn handle(
             Some(scope) => return Err(format!("The browser does not support the {scope} settings scope")),
         }
     }
-    match (function, user, controllable) {
-        ("get", Some(user), _) => Ok(json!({
-            "value": value(namespace, name, user),
-            "levelOfControl": level_of_control(extension_id, namespace, name),
+    match (function, controllable) {
+        ("get", _) => Ok(json!({
+            "value": value(namespace, name).ok_or("The settings of the browser are not known")?,
+            // Private windows inherit the value, but extensions can't set a private override.
+            "levelOfControl": if details.get("incognito") == Some(&Value::Bool(true)) {
+                "not_controllable"
+            } else {
+                level_of_control(extension_id, namespace, name)
+            },
         })),
-        ("get", None, _) => Err("The settings of the browser are not known".to_owned()),
         // NB: The other browser resolves with false for a setting that no extension may control.
-        ("set" | "clear", _, None) => Ok(json!(false)),
-        ("set", _, Some((_, accepts))) => {
+        ("set" | "clear", None) => Ok(json!(false)),
+        ("set", Some((_, accepts))) => {
             let value = details.get("value").unwrap_or(&Value::Null);
             accepts(value)?;
             CONTROLLED.with_borrow_mut(|controlled| controlled.set(extension_id, namespace, name, value.clone()));
@@ -200,7 +208,7 @@ pub fn handle(
                 level_of_control(extension_id, namespace, name) == "controlled_by_this_extension"
             ))
         }
-        ("clear", _, Some(_)) => {
+        ("clear", Some(_)) => {
             let had = CONTROLLED.with_borrow_mut(|controlled| controlled.clear(extension_id, namespace, name));
             Ok(json!(had))
         }
@@ -241,9 +249,11 @@ const CONTROLLABLE: [((&str, &str), Accepts); 3] = [
 /// The namespace and the name of a setting.
 type Setting = (&'static str, &'static str);
 
-/// The values that extensions gave the settings they may control, which last while each extension stays loaded.
+/// The settings the user chose and those extensions control while they stay loaded.
 #[derive(Default)]
 struct ControlledSettings {
+    user: Option<UserSettings>,
+    new_tab_page: Option<(String, String)>,
     /// The loaded extensions, by ID, in the order that they loaded: as other browsers do, the one that loaded last
     /// controls a setting that several extensions set.
     load_order: Vec<String>,
@@ -287,6 +297,9 @@ thread_local! {
 
 /// The value of a setting that an extension may control: that of the extension that controls it, if any.
 fn controllable_value(namespace: &str, name: &str) -> Option<Value> {
+    if (namespace, name) == ("browserSettings", "newTabPageOverride") {
+        return CONTROLLED.with_borrow(|settings| settings.new_tab_page.as_ref().map(|(page, _)| json!(page)));
+    }
     if let Some(value) = CONTROLLED.with_borrow(|controlled| controlled.winner(namespace, name).map(|(_, value)| value))
     {
         return Some(value);
@@ -327,9 +340,46 @@ pub fn permissions_did_change(extension_id: &str, permissions: &Permissions) {
     });
 }
 
+/// Only report changes visible through the API. For example, changing the side of the window
+/// that vertical tabs are on does not change browserSettings.verticalTabs.
+pub fn update_user_settings(user: UserSettings) -> Vec<String> {
+    CONTROLLED.with_borrow_mut(|settings| {
+        let mut changed = Vec::new();
+        if let Some(previous) = &settings.user
+            && previous != &user
+        {
+            for (namespace, _, names) in NAMESPACES {
+                for name in names {
+                    if user_value(namespace, name, previous) != user_value(namespace, name, &user) {
+                        changed.push(format!("{namespace}.{name}"));
+                    }
+                }
+            }
+        }
+        settings.user = Some(user);
+        changed
+    })
+}
+
+pub fn update_new_tab_page(page: String, owner: String) -> bool {
+    CONTROLLED.with_borrow_mut(|settings| {
+        let next = (page, owner);
+        let changed = settings.new_tab_page.as_ref().is_some_and(|previous| previous != &next);
+        settings.new_tab_page = Some(next);
+        changed
+    })
+}
+
 /// How far the extension with the ID controls the setting.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/types/BrowserSetting/get
 fn level_of_control(extension_id: &str, namespace: &str, name: &str) -> &'static str {
+    if (namespace, name) == ("browserSettings", "newTabPageOverride") {
+        return CONTROLLED.with_borrow(|settings| match &settings.new_tab_page {
+            Some((_, owner)) if owner == extension_id => "controlled_by_this_extension",
+            Some((_, owner)) if !owner.is_empty() => "controlled_by_other_extensions",
+            _ => "not_controllable",
+        });
+    }
     if !CONTROLLABLE.iter().any(|(setting, _)| *setting == (namespace, name)) {
         return "not_controllable";
     }
@@ -384,7 +434,7 @@ pub fn change_event(extension_id: &str, permissions: &Permissions, setting: &str
         return None;
     }
     let details = json!({
-        "value": controllable_value(namespace, name)?,
+        "value": value(namespace, name)?,
         "levelOfControl": level_of_control(extension_id, namespace, name),
     });
     Some(json!([namespace, name, details]).to_string())
@@ -411,28 +461,18 @@ mod tests {
         }
     }
 
-    const USER: UserSettings = UserSettings {
-        content_blocking: true,
-        global_privacy_control: true,
-        new_tab_page: "about:newtab",
-        vertical_tabs: false,
-        color_scheme: "dark",
-        cache_enabled: false,
-    };
-
     #[test]
     fn settings_tell_what_the_browser_does() {
+        update_user_settings(UserSettings {
+            content_blocking: true,
+            global_privacy_control: true,
+            homepage: "about:newtab".to_owned(),
+            vertical_tabs: false,
+            color_scheme: "dark".to_owned(),
+            cache_enabled: false,
+        });
         let privacy = permissions(&["privacy"]);
-        let get = |namespace: &str, name: &str| {
-            handle(
-                "a",
-                namespace,
-                "get",
-                &[json!(name), Value::Null],
-                &privacy,
-                Some(&USER),
-            )
-        };
+        let get = |namespace: &str, name: &str| handle("a", namespace, "get", &[json!(name), Value::Null], &privacy);
         assert_eq!(
             get("privacy.websites", "trackingProtectionMode"),
             Ok(json!({ "value": "always", "levelOfControl": "not_controllable" }))
@@ -449,7 +489,6 @@ mod tests {
                 "set",
                 &[json!("httpsOnlyMode"), json!({ "value": "always" })],
                 &privacy,
-                None
             ),
             Ok(json!(false))
         );
@@ -465,7 +504,6 @@ mod tests {
                 "get",
                 &[json!("overrideContentColorScheme"), Value::Null],
                 &browser_settings,
-                Some(&USER)
             )
             .unwrap()["value"],
             "dark"
@@ -477,7 +515,6 @@ mod tests {
                 "get",
                 &[json!("cacheEnabled"), Value::Null],
                 &browser_settings,
-                Some(&USER)
             )
             .unwrap()["value"],
             false
@@ -489,14 +526,7 @@ mod tests {
     fn the_extension_that_loaded_last_controls_a_setting() {
         let privacy = permissions(&["privacy"]);
         let call = |id: &str, function: &str, name: &str, details: Value| {
-            handle(
-                id,
-                "privacy.network",
-                function,
-                &[json!(name), details],
-                &privacy,
-                Some(&USER),
-            )
+            handle(id, "privacy.network", function, &[json!(name), details], &privacy)
         };
         let level =
             |id: &str| call(id, "get", "networkPredictionEnabled", Value::Null).unwrap()["levelOfControl"].clone();
@@ -578,7 +608,6 @@ mod tests {
                 "set",
                 &[json!("hyperlinkAuditingEnabled"), json!({ "value": value })],
                 &privacy,
-                None,
             )
         };
         assert_eq!(websites(false), Ok(json!(true)));

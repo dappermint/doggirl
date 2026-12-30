@@ -10,7 +10,6 @@ use crate::codec_parameters::ParsedCodec;
 use crate::color::color_metadata::ColorMetadata;
 use crate::track_type::TrackType;
 use ak::Utf16View;
-use libaudio_rust::channel_map::{Channel, ChannelMap};
 use libaudio_rust::sample_specification::SampleSpecification;
 use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, Utf16String};
 use std::hash::{Hash, Hasher};
@@ -29,7 +28,7 @@ pub struct AudioData {
 
 // Derived from the "kind" attributes in:
 // https://dev.w3.org/html5/html-sourcing-inband-tracks/
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[repr(u8)]
 pub enum Kind {
     None,
@@ -175,9 +174,9 @@ pub const fn track_kind_to_string(kind: Kind) -> Utf16View<'static> {
 // The receiving process does not decode, so the track's codec stays behind.
 impl Encode for Track {
     fn encode(&self, encoder: &mut Encoder) -> Result<(), EncodeError> {
-        encoder.encode(&(self.r#type() as u8))?;
+        encoder.encode(&self.r#type())?;
         encoder.encode(&(self.identifier() as u64))?;
-        encoder.encode(&(self.kind() as u8))?;
+        encoder.encode(&self.kind())?;
         encoder.encode(self.label())?;
         encoder.encode(self.language())?;
         match self.r#type() {
@@ -188,13 +187,7 @@ impl Encode for Track {
                 encoder.encode(&video_data.color_metadata)?;
             }
             TrackType::Audio => {
-                let sample_specification = &self.audio_data().sample_specification;
-                encoder.encode(&sample_specification.sample_rate())?;
-                let channel_map = sample_specification.channel_map();
-                encoder.encode(&channel_map.channel_count())?;
-                for i in 0..channel_map.channel_count() {
-                    encoder.encode(&(channel_map.channel_at(i) as u8))?;
-                }
+                encoder.encode(&self.audio_data().sample_specification)?;
             }
             TrackType::Subtitles | TrackType::Unknown => {}
         }
@@ -204,39 +197,12 @@ impl Encode for Track {
 
 impl Decode for Track {
     const MIN_ENCODED_SIZE: usize =
-        size_of::<u8>() + size_of::<u64>() + size_of::<u8>() + 2 * Utf16String::MIN_ENCODED_SIZE;
+        TrackType::MIN_ENCODED_SIZE + size_of::<u64>() + Kind::MIN_ENCODED_SIZE + 2 * Utf16String::MIN_ENCODED_SIZE;
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let r#type = decoder.decode::<u8>()?;
-        if r#type > TrackType::Unknown as u8 {
-            return Err(DecodeError::InvalidValue("IPC: Invalid track type"));
-        }
-        let r#type = match r#type {
-            0 => TrackType::Video,
-            1 => TrackType::Audio,
-            2 => TrackType::Subtitles,
-            3 => TrackType::Unknown,
-            _ => unreachable!(),
-        };
+        let r#type = decoder.decode::<TrackType>()?;
         let identifier = decoder.decode::<u64>()?;
-        let kind = decoder.decode::<u8>()?;
-        if kind > Kind::Commentary as u8 {
-            return Err(DecodeError::InvalidValue("IPC: Invalid track kind"));
-        }
-        let kind = match kind {
-            0 => Kind::None,
-            1 => Kind::Alternative,
-            2 => Kind::Captions,
-            3 => Kind::Descriptions,
-            4 => Kind::Main,
-            5 => Kind::MainDesc,
-            6 => Kind::Metadata,
-            7 => Kind::Sign,
-            8 => Kind::Subtitles,
-            9 => Kind::Translation,
-            10 => Kind::Commentary,
-            _ => unreachable!(),
-        };
+        let kind = decoder.decode::<Kind>()?;
         let label = decoder.decode::<Utf16String>()?;
         let language = decoder.decode::<Utf16String>()?;
 
@@ -251,21 +217,8 @@ impl Decode for Track {
                 track.set_video_data(video_data);
             }
             TrackType::Audio => {
-                let sample_rate = decoder.decode::<u32>()?;
-                let channel_count = decoder.decode::<u8>()?;
-                if usize::from(channel_count) > ChannelMap::capacity() {
-                    return Err(DecodeError::InvalidValue("IPC: Too many audio channels"));
-                }
-                let mut channels = Vec::with_capacity(ChannelMap::capacity());
-                for _ in 0..channel_count {
-                    let channel = decoder.decode::<u8>()?;
-                    if channel >= Channel::Count as u8 {
-                        return Err(DecodeError::InvalidValue("IPC: Invalid audio channel"));
-                    }
-                    channels.push(Channel::try_from(channel).expect("the channel is below the count"));
-                }
                 track.set_audio_data(AudioData {
-                    sample_specification: SampleSpecification::new(sample_rate, ChannelMap::from_slice(&channels)),
+                    sample_specification: decoder.decode::<SampleSpecification>()?,
                 });
             }
             TrackType::Subtitles | TrackType::Unknown => {}

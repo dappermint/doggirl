@@ -25,9 +25,9 @@ namespace Ladybird::Theme {
 
 // The colors of the window chrome: the tab strip, the toolbar and what sits on them.
 struct ChromeColors {
-    QColor strip;         // Tab strip, sidebar
-    QColor toolbar;       // Toolbar, active tab, selected tab in the sidebar
-    QColor sidebar;       // Vertical tabs sidebar and rail
+    QColor strip;   // Tab strip
+    QColor toolbar; // Toolbar, active horizontal tab, sidebar and rail
+    QColor sidebar_active_tab;
     QColor field;         // Address field fill
     QColor field_focused; // Address field fill while editing
     QColor text;          // Titles, URL domain
@@ -69,10 +69,10 @@ struct PanelColors {
 };
 
 bool is_dark();
+bool system_is_dark(Qt::ColorScheme);
 bool has_increased_contrast();
 
-// The light or dark appearance the desktop's settings portal reports. Qt's own color scheme is Unknown where Qt has no
-// platform theme for the desktop, and the chrome then follows this one.
+// The desktop's settings portal can report an explicit preference even when Qt's platform theme disagrees.
 void set_desktop_prefers_dark(Optional<bool>);
 Optional<bool> desktop_prefers_dark();
 

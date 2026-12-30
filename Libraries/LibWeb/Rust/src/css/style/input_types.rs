@@ -14,10 +14,11 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 use super::index::FeatureValue;
+#[cfg(test)]
 use super::index::LocalFeatureKey;
-use super::instrumentation::Counter;
 use super::tree::StyleNodeID;
 use super::tree::TreeScopeID;
+pub use libweb_css_parser::css::style::input_types::StateFact;
 
 /// The sides of a transaction that its readers compare.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,45 +29,6 @@ pub(super) enum TransactionFactSide {
 
 // -- Typed semantic inputs -------------------------------------------------------------------
 
-// An element or document state fact.
-//
-// States are semantic facts rather than bespoke invalidation entry points, so a transition
-// publishes an old and a new value and only operators depending on that state receive it.
-//
-// Every boolean pseudo-class the parser can produce has an entry here. That exhaustiveness is the
-// point: a pseudo-class with no fact would compile to something the engine cannot route, and a
-// selector that cannot be routed cannot be invalidated. Facts whose value is a parameter rather
-// than a boolean - `:dir()`, `:lang()`, `:state()`, `:heading()` - are operators instead, because
-// a bitset cannot carry their argument.
-include!(concat!(env!("OUT_DIR"), "/style_state_fact_generated.rs"));
-
-impl StateFact {
-    /// Whether the elements in this state are enumerated by a feature posting.
-    ///
-    /// A state a user interaction puts an element in holds on a handful of elements at a time: the
-    /// focused element and the ancestors focus is within, the hovered chain, the activated chain,
-    /// the top layer. A subject compound carrying nothing but such a state names its subjects as
-    /// well as an ID does, so a change elsewhere in the selector reaches those subjects rather than
-    /// every element its combinators could lead to. A state an element's nature decides, such as
-    /// being a link or enabled, holds on most of a document and is left to the compound's names.
-    #[must_use]
-    pub fn has_selector_posting(self) -> bool {
-        matches!(
-            self,
-            Self::Active
-                | Self::Focus
-                | Self::FocusVisible
-                | Self::FocusWithin
-                | Self::Fullscreen
-                | Self::Hover
-                | Self::Modal
-                | Self::PictureInPicture
-                | Self::PopoverOpen
-                | Self::Target
-        )
-    }
-}
-
 /// Declarations sourced from one style node rather than a stylesheet rule. Each kind keeps its
 /// language-defined cascade placement: presentational hints do not masquerade as inline style, and
 /// none of them enter the rule index merely because their source syntax is an attribute.
@@ -75,19 +37,13 @@ impl StateFact {
 pub enum ElementDeclarationKind {
     /// The `style` attribute.
     InlineStyle,
-    /// An HTML presentational-hint attribute.
+    /// The presentational hints of an HTML element, or the presentation attributes of an SVG element.
     PresentationalHint,
-    /// An SVG presentation attribute such as `fill` or `stroke`.
-    SvgPresentationAttribute,
 }
 
 impl ElementDeclarationKind {
-    pub const COUNT: usize = Self::SvgPresentationAttribute as usize + 1;
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::InlineStyle,
-        Self::PresentationalHint,
-        Self::SvgPresentationAttribute,
-    ];
+    pub const COUNT: usize = Self::PresentationalHint as usize + 1;
+    pub const ALL: [Self; Self::COUNT] = [Self::InlineStyle, Self::PresentationalHint];
 
     #[must_use]
     pub const fn index(self) -> usize {
@@ -125,15 +81,13 @@ impl TreeRelations {
     }
 }
 
-/// An input the host publishes: a style-node identity plus the typed fact or relation it describes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// An input a test records directly: a style-node identity plus the typed fact it describes.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKey {
-    TreeRelations(StyleNodeID),
     LocalFeature(StyleNodeID, LocalFeatureKey),
-    State(StyleNodeID, StateFact),
     /// A non-selector style input owned by the element changed. This is an edge-triggered action,
-    /// not retained fact state; its value says only which reaction is pending. A test records one directly.
-    #[cfg(test)]
+    /// not retained fact state; its value says only which reaction is pending.
     ElementStyleInput(StyleNodeID),
 }
 
@@ -150,27 +104,6 @@ pub const STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED: u8 = 1 << 6;
 /// versioned by the font-environment generation. The element computes again from the rules it
 /// matched, which no font decides: alone, this asks for no rematch, unlike `STYLE_REACTION_RECOMPUTE_STYLE`.
 pub const STYLE_REACTION_FONT_INPUTS_CHANGED: u8 = 1 << 7;
-
-impl InputKey {
-    /// What the engine counts an input of this key as.
-    #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "only a test records an element style input, which counts nothing"
-        )
-    )]
-    pub fn counter(self) -> Option<Counter> {
-        match self {
-            Self::TreeRelations(..) => Some(Counter::TreeDeltas),
-            Self::LocalFeature(..) => Some(Counter::LocalFeatureDeltas),
-            Self::State(..) => Some(Counter::StateDeltas),
-            #[cfg(test)]
-            Self::ElementStyleInput(..) => None,
-        }
-    }
-}
 
 /// The new value of an input a test records directly.
 #[cfg(test)]
@@ -207,7 +140,10 @@ impl StyleEnvironment {
     pub const VIEWPORT_HEIGHT: Self = Self(1 << 4);
     /// Both axes of the viewport.
     pub const VIEWPORT: Self = Self(Self::VIEWPORT_WIDTH.0 | Self::VIEWPORT_HEIGHT.0);
-    /// Every part.
+    /// The base URLs of the document and its style sheets, which a relative `url()` resolves against. Moving them
+    /// restyles nothing, so no transaction names them.
+    pub const BASE_URLS: Self = Self(1 << 5);
+    /// Every part a transaction may name.
     pub const ALL: Self =
         Self(Self::COLOR_SCHEME.0 | Self::DEVICE_PIXEL_RATIO.0 | Self::MEDIA_FEATURES.0 | Self::VIEWPORT.0);
 

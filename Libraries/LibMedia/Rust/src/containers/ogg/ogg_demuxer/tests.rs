@@ -7,7 +7,9 @@
 use super::super::reader::{self, PageHeader};
 use super::*;
 use crate::incrementally_populated_stream::IncrementallyPopulatedStream;
-use crate::media_stream::ReadBlocked;
+use crate::test_support::demuxed_frames::{
+    expect_an_aborted_read_to_resume_with_its_frame, read_every_audio_frame, track_of_type,
+};
 use crate::test_support::*;
 use libaudio_rust::limits::{MAX_AUDIO_SAMPLE_RATE, MIN_AUDIO_SAMPLE_RATE};
 use libcore_rust::event_loop_handle::Timer;
@@ -36,22 +38,8 @@ fn demuxer_for_stream(stream: &Arc<IncrementallyPopulatedStream>) -> DecoderErro
     OggDemuxer::from_stream(&stream)
 }
 
-fn track_of_type(demuxer: &dyn Demuxer, r#type: TrackType) -> (Track, Box<dyn DemuxerTrackReader>) {
-    let track = demuxer.get_preferred_track_for_type(r#type).unwrap();
-    assert!(track.is_some());
-    let track = track.unwrap();
-    let reader = demuxer.create_context_for_track(&track).unwrap();
-    (track, reader)
-}
-
 fn time_of_sample(sample: i64, sample_rate: u32) -> Duration {
     Duration::from_time_units(sample, 1, sample_rate)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FrameIdentity {
-    timestamp: Duration,
-    byte_count: usize,
 }
 
 fn read_every_frame(reader: &mut dyn DemuxerTrackReader) -> Vec<CodedFrame> {
@@ -67,16 +55,6 @@ fn read_every_frame(reader: &mut dyn DemuxerTrackReader) -> Vec<CodedFrame> {
         }
     }
     frames
-}
-
-fn identities_of(frames: &[CodedFrame]) -> Vec<FrameIdentity> {
-    frames
-        .iter()
-        .map(|frame| FrameIdentity {
-            timestamp: frame.presentation_timestamp(),
-            byte_count: frame.data().len(),
-        })
-        .collect()
 }
 
 fn spin_until_or_deadline(event_loop: &ManuallyPumpedEventLoop, condition: impl FnMut() -> bool) -> bool {
@@ -178,6 +156,53 @@ fn buffered_scan_resynchronizes_after_an_invalid_header_near_the_end() {
     let demuxer = demuxer_for(&data).unwrap();
     demuxer.set_scan_state_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
     let expected_end = time_of_sample(headers.last().unwrap().granule_position, 44100);
+    assert!(spin_until_or_deadline(&event_loop, || {
+        demuxer.scan_state().buffered_ranges().highest_end_time() == expected_end
+    }));
+}
+
+#[test]
+fn buffered_scan_reaches_the_pages_after_megabytes_of_junk() {
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let fixture_data = read_fixture("buffered-ranges/tone_vorbis.ogg");
+    let headers = page_headers(&fixture_data);
+    let junk_position = headers[headers.len() / 2].position;
+    let mut data = fixture_data[..junk_position].to_vec();
+    data.resize(data.len() + 10 * MIB, 0);
+    data.extend_from_slice(&fixture_data[junk_position..]);
+
+    let demuxer = demuxer_for(&data).unwrap();
+    demuxer.set_scan_state_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
+    let expected_end = time_of_sample(headers.last().unwrap().granule_position, 44100);
+    assert!(spin_until_or_deadline(&event_loop, || {
+        demuxer.scan_state().buffered_ranges().highest_end_time() == expected_end
+    }));
+}
+
+#[test]
+fn buffered_scan_retries_a_page_after_junk_that_was_cut_off_by_the_buffered_range() {
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let fixture_data = read_fixture("buffered-ranges/tone_vorbis.ogg");
+    let headers = page_headers(&fixture_data);
+    let last_page = headers[headers.len() - 1];
+    let mut data = fixture_data[..last_page.position].to_vec();
+    data.resize(data.len() + MIB, 0);
+    let cut_page_position = data.len();
+    data.extend_from_slice(&fixture_data[last_page.position..]);
+    let split_position = cut_page_position + last_page.byte_size / 2;
+
+    let stream = IncrementallyPopulatedStream::create_empty();
+    stream.add_chunk_at(0, &data[..split_position]);
+    let demuxer = demuxer_for_stream(&stream).unwrap();
+    demuxer.set_scan_state_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
+    let preceding_page_end = time_of_sample(headers[headers.len() - 2].granule_position, 44100);
+    assert!(spin_until_or_deadline(&event_loop, || {
+        demuxer.scan_state().duration == preceding_page_end
+    }));
+
+    stream.add_chunk_at(split_position as u64, &data[split_position..]);
+    stream.close();
+    let expected_end = time_of_sample(last_page.granule_position, 44100);
     assert!(spin_until_or_deadline(&event_loop, || {
         demuxer.scan_state().buffered_ranges().highest_end_time() == expected_end
     }));
@@ -417,6 +442,88 @@ fn demuxer_leaves_opus_pre_skip_out_and_trims_the_last_packet() {
 }
 
 #[test]
+fn opus_granule_positions_within_the_pre_skip_end_at_the_start() {
+    let mut packet = [0u8; 19];
+    packet[..8].copy_from_slice(b"OpusHead");
+    packet[8] = 1;
+    packet[9] = 1;
+    packet[10..12].copy_from_slice(&(OPUS_PRE_SKIP as u16).to_le_bytes());
+    let identification = identify_stream(&packet).unwrap().unwrap();
+
+    assert_eq!(identification.end_units_of_granule_position(0), 0);
+    assert_eq!(identification.end_units_of_granule_position(OPUS_PRE_SKIP - 1), 0);
+    assert_eq!(identification.end_units_of_granule_position(OPUS_PRE_SKIP + 960), 960);
+}
+
+fn serialize_page(flags: u8, granule_position: i64, sequence_number: u32, packets: &[&[u8]]) -> Vec<u8> {
+    let mut segment_sizes = Vec::new();
+    let mut payload = Vec::new();
+    for packet in packets {
+        assert!(packet.len() < 255);
+        segment_sizes.push(packet.len() as u8);
+        payload.extend_from_slice(packet);
+    }
+    let mut page = Vec::new();
+    page.extend_from_slice(b"OggS");
+    page.push(0);
+    page.push(flags);
+    page.extend_from_slice(&granule_position.to_le_bytes());
+    page.extend_from_slice(&1u32.to_le_bytes());
+    page.extend_from_slice(&sequence_number.to_le_bytes());
+    page.extend_from_slice(&[0; 4]);
+    page.push(segment_sizes.len() as u8);
+    page.extend_from_slice(&segment_sizes);
+    page.extend_from_slice(&payload);
+
+    let mut crc: u32 = 0;
+    for &byte in &page {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc & 0x8000_0000 != 0 { 0x04C1_1DB7 } else { 0 };
+        }
+    }
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+#[test]
+fn demuxer_places_the_last_opus_page_after_a_page_within_the_pre_skip() {
+    const PRE_SKIP: u16 = 2000;
+    let mut identification_header = [0u8; 19];
+    identification_header[..8].copy_from_slice(b"OpusHead");
+    identification_header[8] = 1;
+    identification_header[9] = 1;
+    identification_header[10..12].copy_from_slice(&PRE_SKIP.to_le_bytes());
+    identification_header[12..16].copy_from_slice(&48000u32.to_le_bytes());
+    let mut comment_header = Vec::new();
+    comment_header.extend_from_slice(b"OpusTags");
+    comment_header.extend_from_slice(&[0; 8]);
+    // A single 20ms CELT frame of 960 samples.
+    let packet: &[u8] = &[0xF8, 0];
+
+    let mut data = serialize_page(0x02, 0, 0, &[&identification_header]);
+    data.extend(serialize_page(0, 0, 1, &[&comment_header]));
+    data.extend(serialize_page(0, 960, 2, &[packet]));
+    data.extend(serialize_page(0x04, 2880, 3, &[packet, packet]));
+
+    let demuxer = demuxer_for(&data).unwrap();
+    let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Audio);
+    let frames = read_every_frame(&mut *reader);
+    let timing: Vec<(Duration, Duration)> = frames
+        .iter()
+        .map(|frame| (frame.presentation_timestamp(), frame.duration()))
+        .collect();
+    assert_eq!(
+        timing,
+        [
+            (Duration::zero(), Duration::zero()),
+            (Duration::zero(), Duration::zero()),
+            (Duration::zero(), time_of_sample(2880 - i64::from(PRE_SKIP), 48000)),
+        ]
+    );
+}
+
+#[test]
 fn demuxer_reads_theora_frames_and_their_keyframes() {
     let demuxer = demuxer_for(&read_fixture("Ogg/theora_vorbis_10fps.ogg")).unwrap();
     let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Video);
@@ -451,6 +558,19 @@ fn demuxer_seeks_video_to_the_keyframe_the_target_depends_on() {
             Duration::from_milliseconds((target_milliseconds / 1000) * 1000)
         );
     }
+}
+
+#[test]
+fn demuxer_seeks_video_past_the_end_to_the_last_keyframe() {
+    let demuxer = demuxer_for(&read_fixture("Ogg/theora_vorbis_10fps.ogg")).unwrap();
+    let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Video);
+
+    reader
+        .seek_to_most_recent_keyframe(Duration::max(), DemuxerSeekOptions::None)
+        .unwrap();
+    let frame = reader.get_next_sample_for_track().unwrap();
+    assert!(frame.is_keyframe());
+    assert_eq!(frame.presentation_timestamp(), Duration::from_milliseconds(2000));
 }
 
 // A seek lands before its target, early enough for Opus to have converged by then, and no more than a page earlier.
@@ -533,90 +653,18 @@ fn demuxer_grows_buffered_ranges_and_seeks_across_a_chain() {
     assert!(frame.presentation_timestamp() <= Duration::from_milliseconds(500));
 }
 
-// An aborted read is retried by the next call, which delivers the frame the aborted read was after, so a pass
-// interrupted anywhere delivers the same frames as one that was not.
 #[test]
 fn demuxer_resumes_an_aborted_read_with_the_frame_it_was_reading() {
     let file_data = read_fixture("buffered-ranges/tone_vorbis.ogg");
-
-    let expected_frames;
-    {
-        let demuxer = demuxer_for(&file_data).unwrap();
-        let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Audio);
-        expected_frames = identities_of(&read_every_frame(&mut *reader));
-    }
-
     // The data ends inside a page, so the read that blocks has part of its page. The tail is there for the duration.
-    let initial_chunk_size = (file_data.len() / 3) + 1000;
-    let tail_start = file_data.len() - (2 * reader::MAXIMUM_PAGE_SIZE);
-    let stream = IncrementallyPopulatedStream::create_empty();
-    stream.set_expected_size(file_data.len() as u64);
-    stream.add_chunk_at(0, &file_data[..initial_chunk_size]);
-    stream.add_chunk_at(tail_start as u64, &file_data[tail_start..]);
-
-    let demuxer = demuxer_for_stream(&stream).unwrap();
-    let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Audio);
-    let control = reader.control();
-
-    let read_blocked = Arc::new(AtomicBool::new(false));
-    let read_was_aborted = Arc::new(AtomicBool::new(false));
-    {
-        let read_blocked = read_blocked.clone();
-        control.set_read_blocked_change_handler_for_track(Some(Box::new(move |blocked| {
-            read_blocked.store(blocked == ReadBlocked::Yes, Ordering::SeqCst);
-        })));
-    }
-
-    let reader_thread = {
-        let read_was_aborted = read_was_aborted.clone();
-        std::thread::spawn(move || {
-            let mut actual_frames = Vec::new();
-            loop {
-                let frame = reader.get_next_sample_for_track();
-                let frame = match frame {
-                    Err(error) => {
-                        assert_eq!(error.category(), DecoderErrorCategory::Aborted);
-                        break;
-                    }
-                    Ok(frame) => frame,
-                };
-                actual_frames.push(FrameIdentity {
-                    timestamp: frame.presentation_timestamp(),
-                    byte_count: frame.data().len(),
-                });
-            }
-            // Like a producer, the reading thread allows reads again before it reads on.
-            reader.control().reset_blocking_reads_aborted_for_track();
-            read_was_aborted.store(true, Ordering::SeqCst);
-            actual_frames.extend(identities_of(&read_every_frame(&mut *reader)));
-            actual_frames
-        })
-    };
-
-    while !read_blocked.load(Ordering::SeqCst) {
-        std::hint::spin_loop();
-    }
-    control.set_blocking_reads_aborted_for_track();
-    while !read_was_aborted.load(Ordering::SeqCst) {
-        std::hint::spin_loop();
-    }
-
-    stream.add_chunk_at(initial_chunk_size as u64, &file_data[initial_chunk_size..]);
-    stream.close();
-    let actual_frames = reader_thread.join().unwrap();
-
-    assert_eq!(actual_frames.len(), expected_frames.len());
-    for index in 0..actual_frames.len().min(expected_frames.len()) {
-        assert!(
-            actual_frames[index] == expected_frames[index],
-            "Frame {} differs after the abort: {}ms/{} bytes instead of {}ms/{} bytes",
-            index,
-            actual_frames[index].timestamp.to_milliseconds(),
-            actual_frames[index].byte_count,
-            expected_frames[index].timestamp.to_milliseconds(),
-            expected_frames[index].byte_count
-        );
-    }
+    let initial_byte_count = (file_data.len() / 3) + 1000;
+    let tail_byte_count = 2 * reader::MAXIMUM_PAGE_SIZE;
+    expect_an_aborted_read_to_resume_with_its_frame(
+        OggDemuxer::from_stream,
+        &file_data,
+        initial_byte_count,
+        Some(tail_byte_count),
+    );
 }
 
 // A page that fails its CRC is skipped, losing only the packets it completes, and the packets after it keep their
@@ -624,19 +672,12 @@ fn demuxer_resumes_an_aborted_read_with_the_frame_it_was_reading() {
 #[test]
 fn demuxer_reads_on_past_a_damaged_page() {
     let file_data = read_fixture("buffered-ranges/tone_opus.ogg");
-    let intact_frames;
-    {
-        let demuxer = demuxer_for(&file_data).unwrap();
-        let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Audio);
-        intact_frames = identities_of(&read_every_frame(&mut *reader));
-    }
+    let intact_frames = read_every_audio_frame(OggDemuxer::from_stream, &file_data);
 
     let mut damaged_data = file_data;
     let damaged_position = damaged_data.len() / 2;
     damaged_data[damaged_position] ^= 0xFF;
-    let demuxer = demuxer_for(&damaged_data).unwrap();
-    let (_track, mut reader) = track_of_type(&*demuxer, TrackType::Audio);
-    let damaged_frames = identities_of(&read_every_frame(&mut *reader));
+    let damaged_frames = read_every_audio_frame(OggDemuxer::from_stream, &damaged_data);
 
     assert!(damaged_frames.len() < intact_frames.len());
     assert!(damaged_frames.len() > intact_frames.len() - 100);

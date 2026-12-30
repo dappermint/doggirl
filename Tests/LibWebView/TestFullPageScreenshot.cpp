@@ -33,7 +33,7 @@ static Optional<i64> node_id_of(JsonObject const& node, StringView name)
     return {};
 }
 
-static NonnullRefPtr<Gfx::Bitmap> decode_screenshot(NonnullRefPtr<Core::Promise<LexicalPath>> promise)
+static NonnullRefPtr<Gfx::Bitmap const> decode_screenshot(NonnullRefPtr<Core::Promise<LexicalPath>> promise)
 {
     Optional<ErrorOr<LexicalPath>> result;
     promise->when_resolved([&](auto const& path) { result = path; })
@@ -42,8 +42,7 @@ static NonnullRefPtr<Gfx::Bitmap> decode_screenshot(NonnullRefPtr<Core::Promise<
     auto path = MUST(result.release_value());
     auto file = MUST(Core::File::open(path.string(), Core::File::OpenMode::Read));
     auto bytes = MUST(file->read_until_eof());
-    auto decoder = MUST(Gfx::ImageDecoder::try_create_for_raw_bytes(bytes, "image/png"sv));
-    VERIFY(decoder);
+    auto decoder = MUST(Gfx::ImageDecoder::create(bytes));
     return MUST(decoder->frame(0)).image;
 }
 
@@ -85,8 +84,7 @@ TEST_CASE(element_screenshots_on_a_scrolled_page_start_where_the_elements_show)
     Core::EventLoop::current().spin_until([&]() { return title == "scrolled 900"sv; });
 
     Optional<JsonObject> tree;
-    view->on_received_dom_tree = [&](JsonObject received_tree) { tree = move(received_tree); };
-    view->inspect_dom_tree();
+    view->inspect_dom_tree([&](ErrorOr<JsonValue> received_tree) { tree = move(MUST(move(received_tree)).as_object()); });
     Core::EventLoop::current().spin_until([&]() { return tree.has_value(); });
 
     auto take = [&](StringView name) {
@@ -149,8 +147,7 @@ TEST_CASE(full_page_screenshot_of_a_scrolled_page_starts_at_the_top)
 
     auto file = TRY_OR_FAIL(Core::File::open(path.string(), Core::File::OpenMode::Read));
     auto bytes = TRY_OR_FAIL(file->read_until_eof());
-    auto decoder = TRY_OR_FAIL(Gfx::ImageDecoder::try_create_for_raw_bytes(bytes, "image/png"sv));
-    VERIFY(decoder);
+    auto decoder = TRY_OR_FAIL(Gfx::ImageDecoder::create(bytes));
     auto bitmap = TRY_OR_FAIL(decoder->frame(0)).image;
 
     EXPECT_EQ(bitmap->size(), Gfx::IntSize(800, 2000));

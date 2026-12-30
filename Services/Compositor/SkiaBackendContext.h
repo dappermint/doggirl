@@ -28,6 +28,7 @@
 
 class GrDirectContext;
 class SkSurface;
+enum class GrSyncCpu : bool;
 
 namespace Gfx {
 
@@ -64,12 +65,18 @@ public:
     SkiaBackendContext() { }
     virtual ~SkiaBackendContext() { }
 
+    // Submits the flushed work, and ends the process if the GPU was lost.
+    void submit(GrSyncCpu);
+    void exit_if_gpu_was_lost() const;
     void flush_and_submit(PaintingSurface&);
     void flush_and_submit_async(PaintingSurface&, Function<void()>&&);
     // Flushes the work drawn into every surface.
     void flush_and_submit_async(Function<void()>&&);
+    void flush_and_submit_without_waiting();
+    void submit_if_resource_cache_is_over_budget();
     void check_async_work_completion();
-    // Purges the resources nothing uses once no work was flushed for a while, as after a flush.
+    // Purges the resources nothing uses once no work was flushed for a while, as after a flush. If still no work is
+    // flushed for a longer while, the caches of glyphs and paths go too.
     void purge_unused_resources_once_idle();
     size_t resource_cache_bytes() const;
     // Whether a texture of this size fits within the largest the GPU allows. On macOS, asking Metal for a larger
@@ -82,9 +89,15 @@ public:
     virtual Direct3DContext& direct3d_context() { VERIFY_NOT_REACHED(); }
 
 private:
+    // None while the GPU works, or where only a failed submission tells of its loss.
+    virtual Optional<Error> reason_gpu_was_lost() const { return {}; }
+
     void perform_post_flush_cleanup();
+    void release_caches_that_drawing_fills_again();
 
     RefPtr<Core::Timer> m_idle_cleanup_timer;
+    RefPtr<Core::Timer> m_idle_cache_release_timer;
+    size_t m_lowest_cache_usage_since_pressure_flush { 0 };
 };
 
 }

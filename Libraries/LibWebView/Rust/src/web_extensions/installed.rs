@@ -62,6 +62,9 @@ pub struct InstalledExtension {
     /// The optional permissions that the user granted the extension since, which an update keeps while the new
     /// version names them as optional.
     pub granted_permissions: Permissions,
+    pub user_scripts_approved: bool,
+    /// Whether the user lets the extension run in private windows. An update keeps it, a new install does not.
+    pub private_browsing_allowed: bool,
 }
 
 impl InstalledExtension {
@@ -81,6 +84,8 @@ impl InstalledExtension {
             "previousVersion": self.previous_version,
             "approvedHosts": self.approved_hosts,
             "grantedPermissions": permissions::to_json(&self.granted_permissions),
+            "userScriptsApproved": self.user_scripts_approved,
+            "privateBrowsingAllowed": self.private_browsing_allowed,
         })
     }
 
@@ -151,6 +156,8 @@ impl InstalledExtension {
                 .get("grantedPermissions")
                 .and_then(permissions::from_json)
                 .unwrap_or_default(),
+            user_scripts_approved: object.get("userScriptsApproved").and_then(Value::as_bool) == Some(true),
+            private_browsing_allowed: field(object, &id, "privateBrowsingAllowed", Value::as_bool, false)?,
             id,
             uuid,
         })
@@ -192,6 +199,7 @@ pub struct InstallPrompt {
     /// keeps of the optional permissions that the user granted.
     pub permissions: Permissions,
     pub optional_permissions: Permissions,
+    pub manifest_version: u64,
 }
 
 /// The text of the install prompt, other than what the extension may do, which the browser's UI lays out.
@@ -314,6 +322,7 @@ pub fn install_prompt(
         hosts: manifest.permissions.hosts.clone(),
         permissions: manifest.permissions.clone(),
         optional_permissions: manifest.optional_permissions.clone(),
+        manifest_version: manifest.manifest_version,
     })
 }
 
@@ -675,6 +684,8 @@ impl InstalledExtensions {
                         previous_version: None,
                         approved_hosts: None,
                         granted_permissions: Permissions::default(),
+                        user_scripts_approved: false,
+                        private_browsing_allowed: false,
                     });
                     entries.last_mut().expect("an entry was just added")
                 }
@@ -682,9 +693,11 @@ impl InstalledExtensions {
             if entry.removed {
                 // NB: The user removed the extension, so installing it again is a new install, as the prompt said,
                 //     even if a removal that is not done yet leaves it its data.
+                entry.install_time = now;
                 entry.first_load_pending = true;
                 entry.previous_version = None;
                 entry.granted_permissions = Permissions::default();
+                entry.private_browsing_allowed = false;
             } else {
                 // Picking the same legacy XPI from disk also renews approval.
                 let approval_only = entry.version == prompt.version
@@ -708,6 +721,7 @@ impl InstalledExtensions {
                     )
                 };
             }
+            entry.user_scripts_approved &= prompt.manifest_version == 3 && entry.granted_permissions.has("userScripts");
             // NB: An update keeps the extension disabled if the user disabled it, as other browsers do. Installing the
             //     version that is installed again, or one that was removed, is how the user asks for it back.
             if entry.removed || entry.version == prompt.version {
@@ -794,14 +808,98 @@ impl InstalledExtensions {
         })
     }
 
-    /// Keeps the optional permissions that the user granted the installed extension.
-    pub fn set_granted_permissions(&mut self, id: &str, granted: &Permissions) -> Result<(), String> {
+    /// Enables the extension, unless it is blocked, which is asked of its entry as the file holds it, and of the path of
+    /// its package. Returns whether it was enabled.
+    pub fn enable_unless(
+        &mut self,
+        id: &str,
+        is_blocked: impl Fn(&InstalledExtension, &Path) -> bool,
+    ) -> Result<bool, String> {
+        let packages = self.directory()?.join(PACKAGES_DIRECTORY_NAME);
         self.update(|entries| {
             let entry = entries
                 .iter_mut()
                 .find(|entry| entry.id == id && !entry.removed)
                 .ok_or_else(|| format!("No extension with the ID {id} is installed"))?;
+            if is_blocked(entry, &packages.join(entry.package_file_name())) {
+                return Ok(false);
+            }
+            entry.enabled = true;
+            Ok(true)
+        })
+    }
+
+    /// Disables the enabled extensions that are blocked, which is asked as enable_unless() does.
+    pub fn disable_if(&mut self, is_blocked: impl Fn(&InstalledExtension, &Path) -> bool) -> Result<(), String> {
+        let packages = self.directory()?.join(PACKAGES_DIRECTORY_NAME);
+        self.update(|entries| {
+            for entry in entries.iter_mut().filter(|entry| entry.enabled && !entry.removed) {
+                entry.enabled = !is_blocked(entry, &packages.join(entry.package_file_name()));
+            }
+            Ok(())
+        })
+    }
+
+    /// Grants the installed extension userScripts, or takes it away, and leaves its other grants as they are.
+    pub fn set_user_scripts_allowed(&mut self, id: &str, allowed: bool) -> Result<(), String> {
+        self.update(|entries| {
+            let entry = entries
+                .iter_mut()
+                .find(|entry| entry.id == id && !entry.removed)
+                .ok_or_else(|| format!("No extension with the ID {id} is installed"))?;
+            let granted = &mut entry.granted_permissions.api;
+            granted.retain(|name| name != "userScripts");
+            if allowed {
+                if granted.len() >= permissions::MAX_GRANTED {
+                    return Err("The extension has too many permissions".to_owned());
+                }
+                granted.push("userScripts".to_owned());
+            }
+            entry.user_scripts_approved = allowed;
+            Ok(())
+        })
+    }
+
+    /// Keeps the optional permissions that the user granted the installed extension.
+    pub fn set_granted_permissions(
+        &mut self,
+        id: &str,
+        granted: &Permissions,
+        manifest_version: u64,
+        user_scripts_change: Option<bool>,
+    ) -> Result<(), String> {
+        self.update(|entries| {
+            let entry = entries
+                .iter_mut()
+                .find(|entry| entry.id == id && !entry.removed)
+                .ok_or_else(|| format!("No extension with the ID {id} is installed"))?;
+            // Another browser of the profile may have revoked userScripts since this one read its grants.
+            let approved = user_scripts_change
+                .unwrap_or_else(|| entry.user_scripts_approved && entry.granted_permissions.has("userScripts"));
             entry.granted_permissions = granted.clone();
+            entry.user_scripts_approved = manifest_version == 3 && approved;
+            if manifest_version == 3 {
+                if !approved {
+                    entry.granted_permissions.api.retain(|name| name != "userScripts");
+                } else if !granted.has("userScripts") {
+                    if granted.api.len() >= permissions::MAX_GRANTED {
+                        return Err("The extension has too many permissions".to_owned());
+                    }
+                    entry.granted_permissions.api.push("userScripts".to_owned());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Keeps whether the user lets the installed extension run in private windows.
+    pub fn set_private_browsing_allowed(&mut self, id: &str, allowed: bool) -> Result<(), String> {
+        self.update(|entries| {
+            let entry = entries
+                .iter_mut()
+                .find(|entry| entry.id == id && !entry.removed)
+                .ok_or_else(|| format!("No extension with the ID {id} is installed"))?;
+            entry.private_browsing_allowed = allowed;
             Ok(())
         })
     }
@@ -911,6 +1009,7 @@ pub(crate) mod tests {
             hosts: vec!["https://example.com/*".to_owned()],
             permissions: Permissions::default(),
             optional_permissions: Permissions::default(),
+            manifest_version: 2,
         }
     }
 
@@ -957,6 +1056,8 @@ pub(crate) mod tests {
             previous_version: None,
             approved_hosts: None,
             granted_permissions: Permissions::default(),
+            user_scripts_approved: false,
+            private_browsing_allowed: false,
         };
         let installed_grants = Grants::of_manifest(&manifest_of(
             r#"{ "manifest_version": 2, "name": "T", "version": "1", "permissions": ["storage"] }"#,
@@ -1098,8 +1199,9 @@ pub(crate) mod tests {
             ..Permissions::default()
         };
         installed
-            .set_granted_permissions("t@example.com", &granted(&["cookies", "tabs"]))
+            .set_granted_permissions("t@example.com", &granted(&["cookies", "tabs"]), 2, None)
             .unwrap();
+        installed.set_private_browsing_allowed("t@example.com", true).unwrap();
 
         let (updated, updated_path) = installed
             .install(
@@ -1112,6 +1214,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(updated.granted_permissions, granted(&["tabs"]));
+        assert!(updated.private_browsing_allowed);
         assert_eq!(updated.uuid, entry.uuid);
         assert_eq!(updated_path, path);
         assert_eq!(std::fs::read(&path).unwrap(), b"version 2");
@@ -1380,11 +1483,18 @@ pub(crate) mod tests {
         let profile = TemporaryDirectory::new("installed");
         let (mut installed, _) = InstalledExtensions::open(Some(&profile.path));
         let (_, path) = installed.install(b"package", &prompt("t@example.com", "1"), 1).unwrap();
+        installed.set_private_browsing_allowed("t@example.com", true).unwrap();
 
         installed.mark_removed("t@example.com").unwrap();
         let entry = &installed.entries()[0];
         assert!(entry.removed && !entry.enabled);
         assert!(installed.set_enabled("t@example.com", true).is_err());
+        assert!(installed.set_private_browsing_allowed("t@example.com", true).is_err());
+        // NB: Installing it again is a new install, which may not run in private windows until the user allows it.
+        let (reinstalled, _) = installed.install(b"package", &prompt("t@example.com", "1"), 2).unwrap();
+        assert!(!reinstalled.private_browsing_allowed);
+        assert_eq!(reinstalled.install_time, 2);
+        installed.mark_removed("t@example.com").unwrap();
 
         let uuid = installed.entries()[0].uuid.clone();
         assert!(

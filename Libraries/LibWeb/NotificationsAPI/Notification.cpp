@@ -17,7 +17,7 @@
 #include <LibWeb/NotificationsAPI/Notification.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWebCommon/NotificationsAPI/NotificationData.h>
 
 namespace Web::NotificationsAPI {
@@ -66,19 +66,10 @@ struct NotificationDataAbi {
 
 extern "C" {
 // Defined in Bindings/Rust/src/notifications_api/notification.rs.
-u64 web_rust_notifications_api_id_for_testing(Notification*);
-DOM::Document* web_rust_notifications_api_document(Notification*);
 bool web_rust_notifications_api_is_pending(Notification*);
 void web_rust_notifications_api_icon_bytes_arrived(Notification*);
 void web_rust_notifications_api_icon_fetched(Notification*);
-void web_rust_notifications_api_abandon(Notification*);
-void web_rust_notifications_api_did_show(Notification*);
-void web_rust_notifications_api_did_fail_to_show(Notification*);
-void web_rust_notifications_api_did_click(Notification*);
-void web_rust_notifications_api_did_close(Notification*);
 
-u64 web_notifications_api_register_notification(HTML::Window*, Notification*);
-void web_notifications_api_unregister_notification(HTML::Window*, u64 notification_id);
 NotificationIcon* web_notifications_api_fetch_icon(Notification*, HTML::EnvironmentSettingsObject*, URL::FFI::RustUrl const*);
 void web_notifications_api_stop_icon_fetch(NotificationIcon*);
 void web_notifications_api_show_notification(HTML::Window*, u64 notification_id, NotificationDataAbi const*, NotificationIcon*);
@@ -90,54 +81,6 @@ void web_notifications_api_handle_notification_click(HTML::Window*, u64 notifica
 static_assert(to_underlying(Bindings::NotificationDirection::Auto) == 0);
 static_assert(to_underlying(Bindings::NotificationDirection::Ltr) == 1);
 static_assert(to_underlying(Bindings::NotificationDirection::Rtl) == 2);
-
-u64 Notification::id_for_testing() const
-{
-    return web_rust_notifications_api_id_for_testing(const_cast<Notification*>(this));
-}
-
-DOM::Document const* Notification::document() const
-{
-    return web_rust_notifications_api_document(const_cast<Notification*>(this));
-}
-
-void Notification::abandon()
-{
-    web_rust_notifications_api_abandon(this);
-}
-
-void Notification::did_show()
-{
-    web_rust_notifications_api_did_show(this);
-}
-
-void Notification::did_fail_to_show()
-{
-    web_rust_notifications_api_did_fail_to_show(this);
-}
-
-void Notification::did_click()
-{
-    web_rust_notifications_api_did_click(this);
-}
-
-void Notification::did_close(bool)
-{
-    web_rust_notifications_api_did_close(this);
-}
-
-u64 web_notifications_api_register_notification(HTML::Window* window, Notification* notification)
-{
-    auto& page = window->page();
-    auto notification_id = page.allocate_notification_id();
-    page.register_showing_notification(notification_id, *notification);
-    return notification_id;
-}
-
-void web_notifications_api_unregister_notification(HTML::Window* window, u64 notification_id)
-{
-    window->page().unregister_notification(notification_id);
-}
 
 // The longest side an icon is sent to the platform at; both desktop platforms show icons smaller than this.
 static constexpr int icon_maximum_side = 128;
@@ -186,16 +129,13 @@ NotificationIcon* web_notifications_api_fetch_icon(Notification* notification, H
         // 3. If the image format is supported, then run processResource given the decoded image.
         // NB: The decoder answers from outside the heap's view, so the icon, which holds the notification, is rooted
         //     for the wait. An answer for a notification that's gone in the meantime is dropped.
-        auto on_decoded = [icon = GC::Root(icon), page = GC::Root(page)](Platform::DecodedImage& decoded_image) -> ErrorOr<void> {
-            // NB: Only the first frame is used, so an animation the decoder opened is stopped right away.
-            if (decoded_image.session_id != 0)
-                Platform::ImageCodecPlugin::the().stop_animation_decode(decoded_image.session_id);
+        Platform::decode_first_frame(bytes.get<Core::ImmutableBytes>().bytes(), [icon = GC::Root(icon), page = GC::Root(page)](auto const* first_frame) {
             if (!web_rust_notifications_api_is_pending(icon->m_notification.ptr()))
-                return {};
+                return;
             auto* m_page = page.ptr();
             RefPtr<Gfx::Bitmap const> bitmap;
-            if (!decoded_image.frames.is_empty() && decoded_image.frames[0].bitmap) {
-                bitmap = decoded_image.frames[0].bitmap;
+            if (first_frame) {
+                bitmap = first_frame->bitmap_sharing_pixels();
                 auto size = bitmap->size();
                 if (size.width() > icon_maximum_side || size.height() > icon_maximum_side) {
                     auto scale = static_cast<float>(icon_maximum_side) / static_cast<float>(max(size.width(), size.height()));
@@ -213,14 +153,7 @@ NotificationIcon* web_notifications_api_fetch_icon(Notification* notification, H
             }
             icon->m_resource = move(bitmap);
             web_rust_notifications_api_icon_fetched(icon->m_notification.ptr());
-            return {};
-        };
-        auto on_decode_failed = [icon = GC::Root(icon)](Error&) {
-            if (!web_rust_notifications_api_is_pending(icon->m_notification.ptr()))
-                return;
-            web_rust_notifications_api_icon_fetched(icon->m_notification.ptr());
-        };
-        (void)Platform::ImageCodecPlugin::the().decode_image(bytes.get<Core::ImmutableBytes>().bytes(), {}, move(on_decoded), move(on_decode_failed));
+        });
     });
     icon->m_fetch_controller = Fetch::Fetching::fetch(*settings, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)), Fetch::Fetching::UseParallelQueue::Yes);
     return icon.ptr();
@@ -246,7 +179,10 @@ void web_notifications_api_show_notification(HTML::Window* window, u64 notificat
         .renotify = data->renotify,
     };
     RefPtr<Gfx::Bitmap const> icon_resource = icon ? icon->m_resource : nullptr;
-    window->page().client().page_did_request_show_notification(notification_id, window->associated_document().id(), notification_data, icon_resource);
+    window->page().client().page_did_request_show_notification(notification_id, window->associated_document().id(), notification_data, icon_resource,
+        GC::create_function(window->heap(), GC::captures(window->page(), notification_id), [](auto& page, auto id, bool shown) {
+            page.receive_notification_report(id, shown ? Page::NotificationReport::Shown : Page::NotificationReport::FailedToShow);
+        }));
 }
 
 void web_notifications_api_request_close_notification(HTML::Window* window, u64 notification_id)

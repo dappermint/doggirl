@@ -20,13 +20,13 @@ bool web_html_dom_parser_parse_xml(DOM::Document*, FlatPtr string);
 DOM::Document* web_html_dom_parser_new_document(DOM::Document* associated_document, bool is_html)
 {
     if (is_html) {
-        auto document = HTMLDocument::create(associated_document->page(), associated_document->relevant_global_event_target(), associated_document->url());
+        auto document = DOM::Document::create<HTMLDocument>(associated_document->page(), associated_document->relevant_global_event_target(), associated_document->url());
         document->set_document_type(DOM::Document::Type::HTML);
         return document.ptr();
     }
     // AD-HOC: Creating an XMLDocument for the XML types matches the behavior of existing browsers.
     // Spec issue: https://github.com/whatwg/html/issues/11372
-    auto document = DOM::XMLDocument::create(associated_document->page(), associated_document->relevant_global_event_target(), associated_document->url());
+    auto document = DOM::Document::create<DOM::XMLDocument>(associated_document->page(), associated_document->relevant_global_event_target(), associated_document->url());
     document->set_document_type(DOM::Document::Type::XML);
     return document.ptr();
 }
@@ -35,13 +35,14 @@ DOM::Document* web_html_dom_parser_new_document(DOM::Document* associated_docume
 void web_html_dom_parser_parse_html(DOM::Document* document, FlatPtr string)
 {
     auto const compliant_string = Utf16String::from_raw(string);
-    document->parse_html_from_a_string(compliant_string.utf16_view());
+    document->parse_html_from_a_string(compliant_string);
 }
 
 // Answers whether the string was well-formed.
 bool web_html_dom_parser_parse_xml(DOM::Document* document, FlatPtr string)
 {
-    auto const utf8_string = Utf16String::from_raw(string).to_utf8_but_should_be_ported_to_utf16();
+    // INTEROP: Firefox and WebKit replace lone surrogates in the DOM string before parsing the XML document.
+    auto const utf8_string = Utf16String::from_raw(string).to_well_formed_utf8();
     auto error = XMLParser::parse_document(*document, utf8_string, XMLScriptingSupport::Disabled, PreserveXMLComments::Yes);
     if (!error.has_value())
         return true;

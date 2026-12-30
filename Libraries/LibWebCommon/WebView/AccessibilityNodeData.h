@@ -12,6 +12,8 @@
 #include <AK/RefPtr.h>
 #include <AK/String.h>
 #include <AK/Utf16FlyString.h>
+#include <AK/Utf16String.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -21,6 +23,15 @@
 #include <LibWebCommon/Forward.h>
 
 namespace WebView {
+
+struct AccessibilityTextRange {
+    u32 start;
+    u32 end;
+
+    bool operator==(AccessibilityTextRange const&) const = default;
+};
+
+using AccessibilityActionValue = Variant<Empty, double, Utf16String, AccessibilityTextRange>;
 
 // A part of a node's data that most nodes leave at its defaults, or that many nodes hold the same value of. A node holds
 // it out of line, and only when it differs from the defaults, so a node without it costs one null pointer. Copies of a
@@ -74,6 +85,8 @@ private:
 struct WEBCOMMON_API AccessibilityNodeDetails {
     String description;
     String value;
+    Optional<AccessibilityTextRange> text_control_selection_utf16;
+    Gfx::IntPoint text_control_origin;
 
     // For link elements, the href URL. Empty for non-links.
     String url;
@@ -135,10 +148,6 @@ struct WEBCOMMON_API AccessibilityTextStyle {
 // Where each character of a text leaf node renders. Populated from the text's rendered visual lines when it has any,
 // which gives correct positions for wrapping text; falls back to a single-line font-metrics approximation otherwise.
 struct WEBCOMMON_API AccessibilityTextGeometry {
-    // Builds the geometry from each character's (x, y) offset in CSS pixels from the top-left of the node's bounds, and
-    // the character offset, top and height of each line the text renders on.
-    static AccessibilityTextGeometry create(ReadonlySpan<Gfx::IntPoint> character_offsets, ReadonlySpan<i32> line_break_character_offsets, ReadonlySpan<i32> line_tops, ReadonlySpan<i32> line_heights);
-
     // One entry per character: the top-left position where character N starts.
     size_t character_count() const { return layout().character_count; }
     Gfx::IntPoint character_offset(size_t index) const;
@@ -157,8 +166,9 @@ struct WEBCOMMON_API AccessibilityTextGeometry {
     // OPTIMIZATION: Most text leaves are a few words on one line, so all of it is in one allocation: the line count,
     //               whether every character's y follows (1) or each character's y is the top of its line (0), then
     //               each line's start, top and height, then each character's x, then, when they follow, each
-    //               character's y.
+    //               character's y. LibWeb's Rust/src/html/accessibility_data.rs lays it out.
     Vector<i32> data;
+    Vector<i32> line_end_x;
 
     bool operator==(AccessibilityTextGeometry const&) const = default;
 
@@ -191,11 +201,12 @@ struct WEBCOMMON_API AccessibilityNodeData {
     // The node's box in CSS pixels (getBoundingClientRect). A text leaf's is the union of its rendered lines, or its
     // parent element's box when it renders none. Empty for a node without one. WebContent sends it relative to the
     // top-left of the nearest ancestor that has bounds (the root's relative to the viewport), so that moving a subtree
-    // changes only its top node; resolve_accessibility_bounds() and the UI's tree make it relative to the viewport.
+    // changes only its top node. The UI's tree makes the bounds relative to the viewport.
     Gfx::IntRect bounds;
 
     bool is_focused { false };
     bool is_disabled { false };
+    bool has_click_listener { false };
     i32 heading_level { 0 };      // a heading's level
     i32 hierarchical_level { 0 }; // aria-level on a treeitem, row or listitem: its depth
 
@@ -251,15 +262,11 @@ struct WEBCOMMON_API AccessibilityNodeData {
     // For text leaf nodes, their formatting. Empty on non-text-leaf nodes.
     AccessibilityShared<AccessibilityTextStyle> text_style;
 
-    // For text leaf nodes, where each character renders. Empty on non-text-leaf nodes.
+    // Where each character of a text leaf or a text control renders.
     AccessibilityShared<AccessibilityTextGeometry> text_geometry;
 
     bool operator==(AccessibilityNodeData const&) const = default;
 };
-
-// Makes the bounds of the nodes of a whole tree, in tree order, relative to the viewport rather than to the nearest
-// ancestor that has bounds.
-WEBCOMMON_API void resolve_accessibility_bounds(Span<AccessibilityNodeData> nodes_in_tree_order);
 
 // A change to an accessibility tree the receiver already holds: the complete data of every node that's new or whose data
 // changed (a node whose children changed among them, with its new child IDs), in tree order, and the IDs of the nodes no
@@ -297,18 +304,6 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::AccessibilityNodeData cons
 
 template<>
 WEBCOMMON_API ErrorOr<WebView::AccessibilityNodeData> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::EncodedAccessibilityTree const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::EncodedAccessibilityTree> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::EncodedAccessibilityTreeDelta const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::EncodedAccessibilityTreeDelta> decode(Decoder&);
 
 }
 

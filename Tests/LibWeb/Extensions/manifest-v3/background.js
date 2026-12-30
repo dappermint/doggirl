@@ -8,12 +8,15 @@ browser.runtime.onMessage.addListener(message => {
         popupRan = true;
         return Promise.resolve();
     }
-    // NB: The extension has no dns permission, and so no dns API.
+    // The manifest lacks the permissions or keys for these namespaces.
     if (message === "background")
         return Promise.resolve({
             importedValue,
             hasImportMeta: typeof import.meta.url === "string",
             popupRan,
             dns: typeof browser.dns,
+            omnibox: typeof browser.omnibox,
+            tabGroups: typeof browser.tabGroups,
+            contextualIdentities: typeof browser.contextualIdentities,
         });
 });

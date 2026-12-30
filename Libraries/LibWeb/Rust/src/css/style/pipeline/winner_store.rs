@@ -10,11 +10,10 @@
 
 use super::super::*;
 use crate::css::cascaded_properties::{CascadedValues, WinningDeclaration};
-use crate::css::style_compute::{ExternalValueDependencies, RootFontReads};
+use crate::css::style_compute::ExternalValueDependencies;
 use crate::css::style_value::ShorthandPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
-use smallvec::SmallVec;
-use std::cell::Cell;
+pub(crate) use libweb_css_parser::css::style::pipeline::winner_store::*;
 
 pub(in crate::css::style) enum WinnerValue {
     Written {
@@ -36,72 +35,8 @@ pub(in crate::css::style) struct WinnerDeclaration {
     pub(in crate::css::style) value: WinnerValue,
     /// The origin of the winning declaration.
     pub(in crate::css::style) origin: CascadeOrigin,
-    /// `external_value_dependencies(value)`, memoized, packed into one word with a bit saying
-    /// it has been computed.
-    dependencies: Cell<u32>,
-}
-
-/// Set on a packed `ExternalValueDependencies` word that has been computed.
-pub(in crate::css::style) const DEPENDENCIES_COMPUTED: u32 = 1 << 31;
-
-/// Packed dependency bit masks shared between `WinnerStore` and the drive pipeline.
-pub(in crate::css::style) const DEPENDENCY_CONTAINER_UNIT_MASK: u32 = 0xff;
-pub(in crate::css::style) const DEPENDENCY_USES_TREE_COUNTING_FUNCTION: u32 = 1 << 8;
-pub(in crate::css::style) const DEPENDENCY_HAS_UNFIXED_RANDOM_SHARING: u32 = 1 << 9;
-pub(in crate::css::style) const DEPENDENCY_MAY_NEED_RESOURCE_CONTEXT: u32 = 1 << 12;
-
-/// The bits a packed `ExternalValueDependencies` word may set: those `pack_dependencies` sets.
-pub(in crate::css::style) const DEPENDENCY_BITS: u32 = DEPENDENCIES_COMPUTED | ((1 << 21) - 1);
-
-pub(in crate::css::style) fn pack_dependencies(dependencies: ExternalValueDependencies) -> u32 {
-    let ExternalValueDependencies {
-        uses_tree_counting_function,
-        container_relative_length_unit_mask,
-        has_unfixed_random_sharing,
-        uses_random_function,
-        needs_document_base_url,
-        may_need_style_sheet_resource_context,
-        inheritance_dependent,
-        root_font_reads,
-        font_metric_relative_length,
-        color_scheme_dependent,
-        device_pixel_ratio_dependent,
-        viewport_axes,
-    } = dependencies;
-    DEPENDENCIES_COMPUTED
-        | u32::from(container_relative_length_unit_mask)
-        | (u32::from(uses_tree_counting_function) << 8)
-        | (u32::from(has_unfixed_random_sharing) << 9)
-        | (u32::from(uses_random_function) << 10)
-        | (u32::from(needs_document_base_url) << 11)
-        | (u32::from(may_need_style_sheet_resource_context) << 12)
-        | (u32::from(inheritance_dependent) << 13)
-        | (u32::from(root_font_reads as u8) << 14)
-        | (u32::from(color_scheme_dependent) << 17)
-        | (u32::from(device_pixel_ratio_dependent) << 18)
-        | (u32::from(viewport_axes) << 19)
-        | (u32::from(font_metric_relative_length) << 16)
-}
-
-pub(in crate::css::style) fn unpack_dependencies(bits: u32) -> ExternalValueDependencies {
-    ExternalValueDependencies {
-        uses_tree_counting_function: bits & (1 << 8) != 0,
-        container_relative_length_unit_mask: (bits & 0xff) as u8,
-        has_unfixed_random_sharing: bits & (1 << 9) != 0,
-        uses_random_function: bits & (1 << 10) != 0,
-        needs_document_base_url: bits & (1 << 11) != 0,
-        may_need_style_sheet_resource_context: bits & (1 << 12) != 0,
-        inheritance_dependent: bits & (1 << 13) != 0,
-        root_font_reads: match (bits >> 14) & 0b11 {
-            0 => RootFontReads::None,
-            1 => RootFontReads::FontSize,
-            _ => RootFontReads::Metrics,
-        },
-        font_metric_relative_length: bits & (1 << 16) != 0,
-        color_scheme_dependent: bits & (1 << 17) != 0,
-        device_pixel_ratio_dependent: bits & (1 << 18) != 0,
-        viewport_axes: ((bits >> 19) & 0b11) as u8,
-    }
+    /// The packed external value dependencies, filled in as the store indexes its declarations.
+    dependencies: u32,
 }
 
 impl WinnerDeclaration {
@@ -116,67 +51,49 @@ impl WinnerDeclaration {
             important,
             value,
             origin,
-            dependencies: Cell::new(0),
+            dependencies: 0,
         }
     }
-}
-
-#[allow(clippy::large_enum_variant)]
-#[derive(Default)]
-enum PropertyIndex {
-    #[default]
-    Empty,
-    Table([u16; crate::css::property_metadata::NUMBER_OF_LONGHAND_PROPERTIES]),
 }
 
 #[derive(Default)]
 pub(in crate::css::style) struct WinnerStore {
     // NB: Cascade order supplies both source slots and logical/physical tie breaking.
-    declarations: SmallVec<[WinnerDeclaration; 16]>,
-    by_property: PropertyIndex,
+    declarations: Vec<WinnerDeclaration>,
+    by_property: Vec<u16>,
+    pub(in crate::css::style) container_unit_mask: u8,
+    needs_resource_contexts: bool,
+    has_unfixed_random_sharing: bool,
 }
 
 impl WinnerStore {
-    pub(in crate::css::style) fn empty() -> Self {
-        Self {
-            declarations: SmallVec::new(),
-            by_property: PropertyIndex::Empty,
-        }
-    }
-
-    pub(in crate::css::style) fn new(declarations: impl Into<SmallVec<[WinnerDeclaration; 16]>>) -> Self {
-        let declarations = declarations.into();
-        let by_property = if declarations.is_empty() {
-            PropertyIndex::Empty
-        } else {
-            let mut table = [u16::MAX; crate::css::property_metadata::NUMBER_OF_LONGHAND_PROPERTIES];
-            for (index, declaration) in declarations.iter().enumerate() {
-                table[usize::from(declaration.property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID)] =
-                    u16::try_from(index).expect("winner count exceeds longhand count");
-            }
-            PropertyIndex::Table(table)
-        };
-        Self {
+    pub(in crate::css::style) fn new(engine: &RetainedState, declarations: Vec<WinnerDeclaration>) -> Self {
+        let mut store = Self {
             declarations,
-            by_property,
+            by_property: vec![u16::MAX; crate::css::property_metadata::NUMBER_OF_LONGHAND_PROPERTIES],
+            ..Default::default()
+        };
+        // Collect the drive's inputs while indexing the winners. Each declaration
+        // remembers its own dependencies for computing the value later.
+        for (index, declaration) in store.declarations.iter_mut().enumerate() {
+            store.by_property
+                [usize::from(declaration.property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID)] =
+                u16::try_from(index).expect("winner count exceeds longhand count");
+            declaration.dependencies = declaration.compute_dependencies(engine);
+            let dependencies = unpack_dependencies(declaration.dependencies);
+            store.container_unit_mask |= dependencies.container_relative_length_unit_mask;
+            store.needs_resource_contexts |= dependencies.may_need_style_sheet_resource_context;
+            store.has_unfixed_random_sharing |= dependencies.has_unfixed_random_sharing;
         }
-    }
-
-    /// Bitwise union of packed `ExternalValueDependencies` across every winning declaration.
-    pub(in crate::css::style) fn dependency_summary(&self, engine: &RetainedState) -> u32 {
-        let view = self.view(engine);
-        self.declarations
-            .iter()
-            .fold(0_u32, |bits, declaration| bits | view.dependency_bits(declaration))
+        store
     }
 
     /// Whether no value the store holds resolves a `url()` against a style sheet's or the
     /// document's base URL. The engine keeps only such records across transactions, so a move of
     /// those base URLs, which every `history.pushState()` makes without a `<base>`, leaves nothing
     /// it keeps to forget.
-    #[cfg(test)]
-    pub(in crate::css::style) fn reads_no_resource_contexts(&self, engine: &RetainedState) -> bool {
-        self.dependency_summary(engine) & DEPENDENCY_MAY_NEED_RESOURCE_CONTEXT == 0
+    fn reads_no_resource_contexts(&self) -> bool {
+        !self.needs_resource_contexts
     }
 
     pub(in crate::css::style) fn view<'a>(&'a self, engine: &'a RetainedState) -> WinnerView<'a> {
@@ -184,10 +101,7 @@ impl WinnerStore {
     }
 
     fn declaration(&self, property: u16) -> Option<(usize, &WinnerDeclaration)> {
-        let PropertyIndex::Table(table) = &self.by_property else {
-            return None;
-        };
-        let index = usize::from(*table.get(usize::from(
+        let index = usize::from(*self.by_property.get(usize::from(
             property.checked_sub(crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID)?,
         ))?);
         self.declarations.get(index).map(|declaration| (index, declaration))
@@ -220,14 +134,13 @@ pub(in crate::css::style) fn shorthand_longhand_data(
     None
 }
 
-impl WinnerView<'_> {
-    fn value<'a>(&'a self, declaration: &'a WinnerDeclaration) -> &'a RetainedStyleValueData {
-        let written = match &declaration.value {
+impl WinnerDeclaration {
+    fn value<'a>(&'a self, engine: &'a RetainedState) -> &'a RetainedStyleValueData {
+        let written = match &self.value {
             WinnerValue::Substituted { value, .. } => return value,
             WinnerValue::Written { node, source, index } => match source {
-                WinnerSource::Rule(rule) => &self.engine.rules.written_values_of(*rule)[*index],
-                WinnerSource::Element(kind) => self
-                    .engine
+                WinnerSource::Rule(rule) => &engine.rules.written_values_of(*rule)[*index],
+                WinnerSource::Element(kind) => engine
                     .element_declarations
                     .declarations(*node, *kind)
                     .expect("a written winner's declarations are held")
@@ -236,7 +149,7 @@ impl WinnerView<'_> {
         };
         match written.data() {
             data @ StyleValueData::Shorthand { .. } => {
-                shorthand_longhand_data(declaration.property, data).expect("validated shorthand winner")
+                shorthand_longhand_data(self.property, data).expect("validated shorthand winner")
             }
             _ => written,
         }
@@ -245,12 +158,14 @@ impl WinnerView<'_> {
 
 impl WinnerStore {
     /// The resource context of each declaration, in cascade order, as the drive reads a winner's
-    /// source slot. Callers only invoke this when `dependency_summary` reports a resource context
-    /// dependency.
+    /// source slot. Empty, and no allocation, when no declaration may read one.
     pub(in crate::css::style) fn drive_resource_contexts(
         &self,
         engine: &RetainedState,
     ) -> Vec<crate::css::style_compute::FfiStyleSheetResourceContext> {
+        if self.reads_no_resource_contexts() {
+            return Vec::new();
+        }
         let view = self.view(engine);
         self.declarations
             .iter()
@@ -268,12 +183,14 @@ impl WinnerStore {
     /// The random sharings of the declarations' random functions whose random base value is not
     /// fixed, as the drive finds their base values: by pointer.
     fn unfixed_random_sharings(&self, engine: &RetainedState) -> Vec<*const StyleValueData> {
-        let view = self.view(engine);
+        if !self.has_unfixed_random_sharing {
+            return Vec::new();
+        }
         let mut sharings = Vec::new();
         for declaration in &self.declarations {
-            if view.dependency_bits(declaration) & DEPENDENCY_HAS_UNFIXED_RANDOM_SHARING != 0 {
+            if unpack_dependencies(declaration.dependencies).has_unfixed_random_sharing {
                 crate::css::style_compute::collect_unfixed_random_sharings_in_value(
-                    view.value(declaration).data(),
+                    declaration.value(engine).data(),
                     &mut sharings,
                 );
             }
@@ -327,42 +244,31 @@ impl WinnerStore {
     }
 }
 
-impl<'a> WinnerView<'a> {
-    fn dependency_bits(&self, declaration: &WinnerDeclaration) -> u32 {
-        let memoized = declaration.dependencies.get();
-        if memoized & DEPENDENCIES_COMPUTED != 0 {
-            return memoized;
-        }
-        // A written value's dependencies were prepared with the declaration it was written in.
-        if let WinnerValue::Written { node, source, index } = &declaration.value {
+impl WinnerDeclaration {
+    fn compute_dependencies(&self, engine: &RetainedState) -> u32 {
+        if let WinnerValue::Written { node, source, index } = &self.value {
             let prepared = match source {
-                WinnerSource::Rule(rule) => self.engine.rules.written_value_checks(*rule, *index).dependencies(),
-                WinnerSource::Element(kind) => self
-                    .engine
+                WinnerSource::Rule(rule) => engine.rules.written_value_checks(*rule, *index).dependencies(),
+                WinnerSource::Element(kind) => engine
                     .element_declarations
                     .declarations(*node, *kind)
                     .map_or(0, |declarations| declarations.checks(*index).dependencies()),
             };
             if prepared & DEPENDENCIES_COMPUTED != 0 {
-                declaration.dependencies.set(prepared);
                 return prepared;
             }
         }
         // A value whose independence is not known reads its parent, conservatively.
-        let dependencies = crate::css::style_compute::try_external_value_dependencies(self.value(declaration).data())
+        let dependencies = crate::css::style_compute::try_external_value_dependencies(self.value(engine).data())
             .unwrap_or(ExternalValueDependencies {
                 inheritance_dependent: true,
                 ..ExternalValueDependencies::default()
             });
-        let packed = pack_dependencies(dependencies);
-        declaration.dependencies.set(packed);
-        packed
+        pack_dependencies(dependencies)
     }
+}
 
-    fn dependencies(&self, declaration: &WinnerDeclaration) -> ExternalValueDependencies {
-        unpack_dependencies(self.dependency_bits(declaration))
-    }
-
+impl<'a> WinnerView<'a> {
     /// The resource context of the sheet a rule declaration came from, written or substituted. An
     /// element's own declarations resolve against the document's base URL, as they do in the
     /// host's cascade.
@@ -392,11 +298,13 @@ impl CascadedValues for WinnerView<'_> {
     fn winning_declaration(&self, property: u16) -> Option<WinningDeclaration<'_>> {
         let (index, declaration) = self.store.declaration(property)?;
         Some((
-            self.value(declaration),
+            declaration.value(self.engine),
             declaration.important,
-            u32::try_from(index).unwrap(),
-            self.resource_context(declaration).is_some(),
-            self.dependencies(declaration),
+            // drive_resource_contexts uses declaration order and skips the list when no value needs it.
+            self.store
+                .needs_resource_contexts
+                .then(|| u32::try_from(index).unwrap()),
+            unpack_dependencies(declaration.dependencies),
         ))
     }
 
@@ -423,18 +331,21 @@ mod tests {
     fn only_urls_without_resource_dependencies_read_no_resource_contexts() {
         use crate::css::style_value::{ImageResourceContext, RetainedRequestUrlModifierList, RetainedString};
 
-        let store = |property, value| {
-            WinnerStore::new(vec![WinnerDeclaration::new(
-                property,
-                false,
-                WinnerValue::Substituted {
-                    value: RetainedStyleValueData::from_owned(value),
-                    source: WinnerSource::Element(ElementDeclarationKind::InlineStyle),
-                },
-                CascadeOrigin::Author,
-            )])
-        };
         let engine = StyleEngine::new();
+        let store = |property, value| {
+            WinnerStore::new(
+                &engine.retained,
+                vec![WinnerDeclaration::new(
+                    property,
+                    false,
+                    WinnerValue::Substituted {
+                        value: RetainedStyleValueData::from_owned(value),
+                        source: WinnerSource::Element(ElementDeclarationKind::InlineStyle),
+                    },
+                    CascadeOrigin::Author,
+                )],
+            )
+        };
         for (url, can_reuse) in [
             ("https://example.com/paint.svg#fill", true),
             ("data:image/svg+xml,paint", true),
@@ -450,7 +361,14 @@ mod tests {
                 }))
             };
             let first = store(property_id::FILL, url_value());
-            assert_eq!(first.reads_no_resource_contexts(&engine.retained), can_reuse, "{url}");
+            assert_eq!(first.reads_no_resource_contexts(), can_reuse, "{url}");
+            let slot = first.view(&engine).winning_declaration(property_id::FILL).unwrap().2;
+            assert_eq!(slot, (!can_reuse).then_some(0));
+            let contexts = first.drive_resource_contexts(&engine);
+            assert!(
+                slot.and_then(|slot| contexts.get(slot as usize))
+                    .is_none_or(|context| !context.has_value)
+            );
         }
 
         let image_value = |base_url: &str, origin_clean| {
@@ -471,7 +389,7 @@ mod tests {
             property_id::BACKGROUND_IMAGE,
             image_value("https://example.com/first.css", true),
         );
-        assert!(!first.reads_no_resource_contexts(&engine.retained));
+        assert!(!first.reads_no_resource_contexts());
     }
 
     #[test]
@@ -492,10 +410,11 @@ mod tests {
                 .iter()
                 .map(|&property| DeclarationEntry::new(property, true, CascadeOperator::Declared))
                 .zip(written)
-                .collect::<Vec<_>>(),
+                .collect(),
         );
         let owners = crate::css::style_value_arc::StyleValueArc::strong_count(&observer);
         let store = WinnerStore::new(
+            &engine,
             properties
                 .iter()
                 .enumerate()
@@ -511,15 +430,16 @@ mod tests {
                         CascadeOrigin::Author,
                     )
                 })
-                .collect::<Vec<_>>(),
+                .collect(),
         );
         let view = store.view(&engine);
-        for property in properties {
+        for (index, property) in properties.into_iter().enumerate() {
+            assert_eq!(store.declaration(property).unwrap().0, index);
             let actual = view.winning_declaration(property).unwrap();
             let expected = owned.winning_declaration(property).unwrap();
             assert_eq!(
-                (actual.0.pointer(), actual.1, actual.2, actual.3),
-                (expected.0.pointer(), expected.1, expected.2, expected.3)
+                (actual.0.pointer(), actual.1, actual.2),
+                (expected.0.pointer(), expected.1, expected.2)
             );
             assert!(matches!(view.winning_origin(property), Some(CascadeOrigin::Author)));
         }

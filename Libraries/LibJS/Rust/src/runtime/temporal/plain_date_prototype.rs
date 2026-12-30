@@ -7,23 +7,21 @@
 //! %Temporal.PlainDate.prototype%.
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::get_options_object;
 use crate::runtime::big_int::BigInt;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::date_time_format::{FormattableDateTime, format_date_time};
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionRequired, create_date_time_format};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -34,7 +32,7 @@ use crate::runtime::temporal::abstract_operations::{
     iso_date_to_fields,
 };
 use crate::runtime::temporal::calendar::{
-    CalendarDate, CalendarField, CalendarFieldListOrPartial, calendar_date_from_fields, calendar_equals,
+    CalendarDate, CalendarFieldListOrPartial, DATE_FIELDS, calendar_date_from_fields, calendar_equals,
     calendar_iso_to_date, calendar_merge_fields, calendar_month_day_from_fields, calendar_year_month_from_fields,
     prepare_calendar_fields, to_temporal_calendar_identifier,
 };
@@ -55,23 +53,10 @@ use crate::runtime::temporal::zoned_date_time::create_temporal_zoned_date_time;
 use crate::utf16::Utf16View;
 
 // 3.3 Properties of the Temporal.PlainDate Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-plaindate-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct PlainDatePrototype {
-    base: Object,
-}
-
-define_object_class!(PlainDatePrototype, extends: [Object], methods: {
-    initialize: PlainDatePrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(PlainDatePrototype);
 
 fn typed_this_plain_date(vm: &Vm) -> ThrowCompletionOr<Gc<PlainDate>> {
     typed_this_object::<PlainDate>(vm, "Temporal.PlainDate")
-}
-
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
 }
 
 /// CalendarISOToDate(plainDate.[[Calendar]], plainDate.[[ISODate]]).
@@ -81,28 +66,11 @@ fn calendar_date_of(plain_date: &PlainDate) -> CalendarDate {
 }
 
 impl PlainDatePrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainDatePrototype> {
-        realm.create_prototype_object(vm, |_| PlainDatePrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 3.3.2 Temporal.PlainDate.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.PlainDate")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.PlainDate");
 
         let define_getter = |name: &PropertyKey, getter| {
             object.define_native_accessor(
@@ -185,7 +153,7 @@ impl PlainDatePrototype {
         let plain_date = typed_this_plain_date(vm)?;
 
         // 3. Return plainDate.[[Calendar]].
-        Ok(Value::from_string(PrimitiveString::create(vm, plain_date.calendar())))
+        Ok(Value::from_utf16_string(vm, plain_date.calendar()))
     }
 
     // 3.3.4 get Temporal.PlainDate.prototype.era, https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.era
@@ -201,7 +169,7 @@ impl PlainDatePrototype {
             return Ok(Value::UNDEFINED);
         };
 
-        Ok(Value::from_string(PrimitiveString::create(vm, result)))
+        Ok(Value::from_utf16_string(vm, result))
     }
 
     // 3.3.5 get Temporal.PlainDate.prototype.eraYear, https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.erayear
@@ -249,10 +217,7 @@ impl PlainDatePrototype {
         let plain_date = typed_this_plain_date(vm)?;
 
         // 3. Return CalendarISOToDate(plainDate.[[Calendar]], plainDate.[[ISODate]]).[[MonthCode]].
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            calendar_date_of(&plain_date).month_code,
-        )))
+        Ok(Value::from_utf16_string(vm, calendar_date_of(&plain_date).month_code))
     }
 
     // 3.3.9 get Temporal.PlainDate.prototype.day, https://tc39.es/proposal-temporal/#sec-get-temporal.plaindate.prototype.day
@@ -482,12 +447,7 @@ impl PlainDatePrototype {
             vm,
             Utf16View::of_string(&calendar),
             &temporal_date_like.as_object(),
-            &[
-                CalendarField::Year,
-                CalendarField::Month,
-                CalendarField::MonthCode,
-                CalendarField::Day,
-            ],
+            &DATE_FIELDS,
             &[],
             CalendarFieldListOrPartial::Partial,
         )?;
@@ -625,7 +585,7 @@ impl PlainDatePrototype {
             let object = item.as_object();
 
             // a. Let timeZoneLike be ? Get(item, "timeZone").
-            let time_zone_like = object.get(vm, &vm.names.timeZone)?;
+            let time_zone_like = object.get(vm, &NAMES.timeZone)?;
 
             // b. If timeZoneLike is undefined, then
             if time_zone_like.is_undefined() {
@@ -641,7 +601,7 @@ impl PlainDatePrototype {
                 time_zone = to_temporal_time_zone_identifier(vm, time_zone_like)?;
 
                 // ii. Let temporalTime be ? Get(item, "plainTime").
-                temporal_time = object.get(vm, &vm.names.plainTime)?;
+                temporal_time = object.get(vm, &NAMES.plainTime)?;
             }
         }
         // 4. Else,
@@ -706,7 +666,10 @@ impl PlainDatePrototype {
         let show_calendar = get_temporal_show_calendar_name_option(vm, &resolved_options)?;
 
         // 5. Return TemporalDateToString(plainDate, showCalendar).
-        Ok(string_value(vm, &temporal_date_to_string(&plain_date, show_calendar)))
+        Ok(Value::from_utf8(
+            vm,
+            &temporal_date_to_string(&plain_date, show_calendar),
+        ))
     }
 
     // 3.3.31 Temporal.PlainDate.prototype.toLocaleString ( [ locales [ , options ] ] ), https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.tolocalestring
@@ -734,7 +697,7 @@ impl PlainDatePrototype {
 
         // 4. Return ? FormatDateTime(dateFormat, plainDate).
         let formatted = format_date_time(vm, &date_format, &FormattableDateTime::PlainDate(plain_date))?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 3.3.32 Temporal.PlainDate.prototype.toJSON ( ), https://tc39.es/proposal-temporal/#sec-temporal.plaindate.prototype.tojson
@@ -744,7 +707,7 @@ impl PlainDatePrototype {
         let plain_date = typed_this_plain_date(vm)?;
 
         // 3. Return TemporalDateToString(plainDate, AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_date_to_string(&plain_date, ShowCalendar::Auto),
         ))

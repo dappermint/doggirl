@@ -20,7 +20,7 @@ use crate::frontend::layout::{LayoutConstants, LayoutValue};
 use crate::hash::{HashMap, HashSet};
 #[cfg(test)]
 use crate::identity::ExternalSymbol;
-use crate::intrinsic::{BytecodeOperation, FieldWidth, OperandLoad, OperandStore};
+use crate::intrinsic::{BranchOperation, BytecodeOperation, FieldWidth, OperandLoad, OperandStore};
 use crate::types::Type;
 use crate::{CompileError, CompileStage};
 use std::rc::Rc;
@@ -272,7 +272,7 @@ fn run_optimization_pipeline(
         "global-common-subexpression-elimination",
         eliminate_common_subexpressions_pass
     );
-    run_pass!("redundant-assertion-elimination", eliminate_redundant_assertions);
+    run_pass!("resolve-known-conditions", resolve_known_conditions);
     run_pass!("dead-code-elimination", eliminate_dead_code_pass);
     run_pass!("global-code-motion", schedule_global_code_motion_pass);
     run_pass!("rematerialize-cold-values", rematerialize_cold_values);
@@ -1014,6 +1014,62 @@ fn block_uses_value(function: &Function, block_index: usize, value: ValueId) -> 
             .is_some_and(|terminator| terminator.inputs().contains(&value))
 }
 
+/// How often blocks that are not cold use a value.
+fn hot_use_count(function: &Function, value: ValueId) -> usize {
+    function
+        .blocks
+        .iter()
+        .filter(|block| block.layout != BlockLayout::Cold)
+        .map(|block| {
+            let instruction_uses = block
+                .instructions
+                .iter()
+                .flat_map(|instruction| function.instructions[instruction.0].inputs.iter())
+                .filter(|input| **input == value)
+                .count();
+            let terminator_uses = block.terminator.as_ref().map_or(0, |terminator| {
+                terminator.inputs().iter().filter(|input| **input == value).count()
+            });
+            instruction_uses + terminator_uses
+        })
+        .sum()
+}
+
+/// Whether blocks that are not cold use an integer, and only to compare it with others of its type.
+fn is_only_compared_in_hot_blocks(function: &Function, value: ValueId) -> bool {
+    let ty = &function.values[value.0].ty;
+    let hot_blocks = || function.blocks.iter().filter(|block| block.layout != BlockLayout::Cold);
+    let compared = hot_blocks()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| &function.instructions[instruction.0])
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::Intrinsic(Intrinsic::IntegerComparison(_))
+            )
+        })
+        .map(|instruction| instruction.inputs.as_slice());
+    let compared_by_branches =
+        hot_blocks().filter_map(|block| match &block.terminator {
+            Some(Terminator::CheckedOperation {
+                operation:
+                    Operation::Intrinsic(Intrinsic::Branch(
+                        BranchOperation::Equality { .. } | BranchOperation::Ordered { .. },
+                    )),
+                inputs,
+                ..
+            }) => Some(inputs.as_slice()),
+            _ => None,
+        });
+    let comparisons = compared
+        .chain(compared_by_branches)
+        .filter(|inputs| inputs.iter().all(|input| function.values[input.0].ty == *ty))
+        .flatten()
+        .filter(|input| **input == value)
+        .count();
+    comparisons > 0 && comparisons == hot_use_count(function, value)
+}
+
 fn rematerialize_cold_values(function: &mut Function, _: &mut AnalysisManager) -> bool {
     let candidates = function
         .instructions
@@ -1052,6 +1108,22 @@ fn rematerialize_cold_values(function: &mut Function, _: &mut AnalysisManager) -
                             }) => inputs.contains(result),
                             _ => false,
                         }) =>
+                {
+                    Intrinsic::Value(ValueOperation::UnboxInt32 { rematerialized: true }).into()
+                }
+                // A comparison that needs no tag in a register for others shifts it out of the value itself.
+                Operation::Intrinsic(Intrinsic::Value(ValueOperation::ExtractTag { rematerialized: false }))
+                    if function.compares_shifted_tags && hot_use_count(function, *result) == 1 =>
+                {
+                    instruction.operation.clone()
+                }
+                // A comparison that a single branch or guard uses becomes part of it, and needs no register.
+                Operation::Intrinsic(Intrinsic::IntegerComparison(_)) if hot_use_count(function, *result) == 1 => {
+                    instruction.operation.clone()
+                }
+                // A 32-bit comparison needs no sign extension of its inputs.
+                Operation::Intrinsic(Intrinsic::Value(ValueOperation::UnboxInt32 { rematerialized: false }))
+                    if is_only_compared_in_hot_blocks(function, *result) =>
                 {
                     Intrinsic::Value(ValueOperation::UnboxInt32 { rematerialized: true }).into()
                 }
@@ -1470,39 +1542,71 @@ pub(super) fn rebuild_instruction_arena(
     );
 }
 
-fn eliminate_redundant_assertions(function: &mut Function, analyses: &mut AnalysisManager) -> bool {
+/// Drops the assertions and guards, and resolves the branches, whose condition is known from the way to them.
+///
+/// A successful guard or assertion proves its condition for what follows it, and an edge of a branch proves which way
+/// the condition went. A block with a single predecessor also knows everything that its predecessor does.
+fn resolve_known_conditions(function: &mut Function, _: &mut AnalysisManager) -> bool {
     let mut eliminated = HashSet::default();
-    // NB: A successful guard or assertion also proves its SSA condition for subsequent
-    //     instructions in the same block, even when the condition is not constant.
-    let cfg = analyses.cfg(function);
-    for (index, block) in function.blocks.iter().enumerate() {
-        let mut successful_conditions = crate::hash::HashSet::default();
-        if BlockId(index) != function.entry
-            && let [predecessor] = cfg.predecessors(BlockId(index))
-            && let Some(Terminator::Branch {
-                condition, then_edge, ..
-            }) = &function.blocks[predecessor.0].terminator
-            && then_edge.block == BlockId(index)
+    let mut resolved_a_branch = false;
+    // NB: A block that is named as a value can also be entered by an indirect jump, so those edges count here.
+    let cfg = ControlFlowGraph::compute_with_block_references(function);
+    let mut known_conditions = vec![HashMap::default(); function.blocks.len()];
+    for &block in cfg.reverse_postorder() {
+        let mut known = HashMap::default();
+        // NB: A guard leaves from the middle of its block, before the rest of the block has proven anything.
+        if block != function.entry
+            && let [predecessor] = cfg.predecessors(block)
+            && let Some(terminator) = &function.blocks[predecessor.0].terminator
+            && terminator.successors().any(|edge| edge.block == block)
         {
-            successful_conditions.insert(*condition);
+            known.clone_from(&known_conditions[predecessor.0]);
+            if let Terminator::Branch {
+                condition, then_edge, ..
+            } = terminator
+            {
+                known.insert(*condition, then_edge.block == block);
+            }
         }
-        for id in &block.instructions {
+        for id in &function.blocks[block.0].instructions {
             let instruction = &function.instructions[id.0];
-            let assertion = matches!(instruction.operation, Operation::Intrinsic(Intrinsic::Assertion(_)));
-            if assertion || instruction.operation.guard_failure().is_some() {
-                let condition = instruction.inputs[0];
-                if !successful_conditions.insert(condition) && assertion {
-                    eliminated.insert(*id);
+            if matches!(instruction.operation, Operation::Intrinsic(Intrinsic::Assertion(_)))
+                || instruction.operation.guard_failure().is_some()
+            {
+                match known.get(&instruction.inputs[0]) {
+                    Some(true) => {
+                        eliminated.insert(*id);
+                    }
+                    Some(false) => {}
+                    None => {
+                        known.insert(instruction.inputs[0], true);
+                    }
                 }
             }
         }
+        let terminator = function.blocks[block.0].terminator.as_mut().unwrap();
+        if let Terminator::Branch {
+            condition,
+            then_edge,
+            else_edge,
+        } = terminator
+            && let Some(outcome) = known.get(condition)
+        {
+            let edge = if *outcome { then_edge } else { else_edge };
+            *terminator = Terminator::Jump(edge.clone());
+            resolved_a_branch = true;
+        }
+        known_conditions[block.0] = known;
     }
 
-    if eliminated.is_empty() {
-        return false;
+    if !eliminated.is_empty() {
+        rebuild_instruction_arena(function, &eliminated, InstructionOrder::ByBlock);
     }
-    rebuild_instruction_arena(function, &eliminated, InstructionOrder::ByBlock);
-    true
+    if resolved_a_branch || !eliminated.is_empty() {
+        eliminate_unreachable_blocks(function);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

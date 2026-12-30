@@ -9,6 +9,7 @@
 
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::presentable_surface::PresentableSurface;
+use libcompositing_rust::ipc_types::Gfx_SharedImage;
 use libgfx_rust::IntSize;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -71,28 +72,6 @@ impl Drop for SharedImageBuffer {
     }
 }
 
-/// An image of a store for the presentation to import, which is C++, and which is destroyed unless it is handed over.
-pub struct SharedImageToPublish {
-    image: NonNull<c_void>,
-    destroy: unsafe extern "C" fn(*mut c_void),
-}
-
-impl SharedImageToPublish {
-    /// Hands the image over to whoever publishes it.
-    pub fn into_raw(self) -> *mut c_void {
-        let image = self.image.as_ptr();
-        std::mem::forget(self);
-        image
-    }
-}
-
-impl Drop for SharedImageToPublish {
-    fn drop(&mut self) {
-        // SAFETY: This owns the image.
-        unsafe { (self.destroy)(self.image.as_ptr()) };
-    }
-}
-
 /// A store the raster host made, as it hands it over: one reference to each surface, and the C++ objects with the
 /// functions that answer for and destroy them.
 #[repr(C)]
@@ -104,9 +83,6 @@ pub struct FfiNewStore {
     pub shared_image_buffer: *mut c_void,
     pub shared_image_buffer_is_in_use: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
     pub destroy_shared_image_buffer: Option<unsafe extern "C" fn(*mut c_void)>,
-    /// Null for a store the presentation does not import.
-    pub shared_image: *mut c_void,
-    pub destroy_shared_image: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 impl Default for FfiNewStore {
@@ -117,8 +93,6 @@ impl Default for FfiNewStore {
             shared_image_buffer: std::ptr::null_mut(),
             shared_image_buffer_is_in_use: None,
             destroy_shared_image_buffer: None,
-            shared_image: std::ptr::null_mut(),
-            destroy_shared_image: None,
         }
     }
 }
@@ -127,14 +101,15 @@ pub struct NewStore {
     pub surface: Rc<PaintingSurface>,
     pub window_server_surface: Option<Rc<PresentableSurface>>,
     pub shared_image_buffer: Option<SharedImageBuffer>,
-    pub shared_image: Option<SharedImageToPublish>,
+    /// The image of the store that the presentation imports, if it does.
+    pub shared_image: Option<Gfx_SharedImage>,
 }
 
 impl NewStore {
     /// # Safety
     ///
     /// Every pointer of the store must be live and handed over, with the functions that go with it.
-    pub unsafe fn adopt(store: FfiNewStore) -> Option<NewStore> {
+    pub unsafe fn adopt(store: FfiNewStore, shared_image: Option<Gfx_SharedImage>) -> Option<NewStore> {
         // SAFETY: The caller hands over one reference to each surface, or null.
         let (surface, window_server_surface) = unsafe {
             (
@@ -150,12 +125,6 @@ impl NewStore {
             destroy: store
                 .destroy_shared_image_buffer
                 .expect("a shared buffer comes with its destroy function"),
-        });
-        let shared_image = NonNull::new(store.shared_image).map(|image| SharedImageToPublish {
-            image,
-            destroy: store
-                .destroy_shared_image
-                .expect("a shared image comes with its destroy function"),
         });
         Some(NewStore {
             surface: surface?,
@@ -181,7 +150,7 @@ impl<F: FnMut(StoreKind, IntSize) -> Option<NewStore>> StoreFactory for F {
 #[derive(Default)]
 pub struct Publication {
     pub bitmap_ids: Vec<i32>,
-    pub shared_images: Vec<SharedImageToPublish>,
+    pub shared_images: Vec<Gfx_SharedImage>,
 }
 
 pub enum AllocationOutcome {
@@ -211,7 +180,7 @@ struct BackingStore {
 }
 
 impl BackingStore {
-    fn new(store: NewStore, bitmap_id: i32, state: StoreState) -> (BackingStore, Option<SharedImageToPublish>) {
+    fn new(store: NewStore, bitmap_id: i32, state: StoreState) -> (BackingStore, Option<Gfx_SharedImage>) {
         (
             BackingStore {
                 surface: store.surface,
@@ -448,14 +417,6 @@ impl BackingStores {
         })
     }
 
-    // GPU stores shared with the presentation are only ever allocated together, as the presentation installs them.
-    fn stores_can_be_added_one_at_a_time(&self) -> bool {
-        let Some(first) = self.stores.first() else {
-            return false;
-        };
-        self.publication != StorePublication::Published || first.shared_image_buffer.is_some()
-    }
-
     fn kind_of_added_stores(&self) -> StoreKind {
         match self.publication {
             StorePublication::Unpublished => StoreKind::Offscreen,
@@ -546,73 +507,14 @@ impl BackingStores {
         retired_bitmap_ids
     }
 
-    /// A hidden context keeps only the store that holds its latest frame, which is what shows it until it is shown
-    /// again, and what a snapshot of it is taken from. Before any frame, the store reserved as the presentation's first
-    /// front store stays too. Answers the stores that were retired.
-    pub fn retire_stores_except_the_latest_rendered(&mut self) -> Vec<i32> {
-        let mut retired_bitmap_ids = Vec::new();
-        if self.is_rendering() {
-            return retired_bitmap_ids;
-        }
-        for index in (0..self.stores.len()).rev() {
-            let store = &self.stores[index];
-            if self.latest_rendered_store_index == Some(index)
-                || store.state != StoreState::Available
-                || store.shared_surface_is_in_use()
-            {
-                continue;
-            }
-            retired_bitmap_ids.push(self.remove_store(index));
-        }
-        // Stores that never held a frame are allocated anew when the context is shown.
-        if self.stores.is_empty() {
-            self.invalidate();
-        }
+    /// Gives up every store, whoever still holds it, as before the first allocation, and answers which those were.
+    pub fn retire_every_store(&mut self) -> Vec<i32> {
+        let retired_bitmap_ids = self.stores.iter().map(|store| store.bitmap_id).collect();
+        *self = Self {
+            next_bitmap_id: self.next_bitmap_id,
+            ..Self::default()
+        };
         retired_bitmap_ids
-    }
-
-    /// A context hidden for long gives up the store that holds its latest frame too, whoever still holds it, and gets
-    /// a new allocation when it is shown. Answers the stores that were retired, or none while one is rendered into.
-    pub fn retire_every_store(&mut self) -> Option<Vec<i32>> {
-        if self.is_rendering() {
-            return None;
-        }
-        let retired_bitmap_ids = self.stores.drain(..).map(|store| store.bitmap_id).collect();
-        self.latest_rendered_store_index = None;
-        self.invalidate();
-        Some(retired_bitmap_ids)
-    }
-
-    /// Whether a store that the hidden context does not keep is still rendered into, shown, or read by the window
-    /// server, and can be retired once it no longer is.
-    pub fn has_stores_left_to_retire_while_hidden(&self) -> bool {
-        self.stores.iter().enumerate().any(|(index, store)| {
-            if self.latest_rendered_store_index == Some(index) {
-                return false;
-            }
-            match store.state {
-                StoreState::Rendering => true,
-                // Before any frame, a presented store is the one reserved as the presentation's first front store,
-                // which the presentation holds until it is shown a frame.
-                StoreState::Presented => self.latest_rendered_store_index.is_some(),
-                StoreState::Available => store.shared_surface_is_in_use(),
-            }
-        })
-    }
-
-    /// Gives a context that was shown again the stores it had before it was hidden. Answers none where they can't be
-    /// added to the ones it kept, or one could not be made, as the context then needs a whole new allocation.
-    pub fn add_stores_up_to_initial_count(&mut self, factory: &mut dyn StoreFactory) -> Option<Publication> {
-        if !self.stores_can_be_added_one_at_a_time() {
-            return None;
-        }
-        let mut publication = Publication::default();
-        while self.stores.len() < self.initial_store_count {
-            if !self.add_store(factory, &mut publication) {
-                return None;
-            }
-        }
-        Some(publication)
     }
 
     /// The surface of the store that `acquire_render_target` takes next.
@@ -718,10 +620,7 @@ mod tests {
                     is_in_use: shared_buffer_in_use,
                     destroy: destroy_nothing,
                 }),
-                shared_image: published.then(|| SharedImageToPublish {
-                    image: NonNull::dangling(),
-                    destroy: destroy_nothing,
-                }),
+                shared_image: published.then(Gfx_SharedImage::default),
             })
         }
     }
@@ -807,7 +706,7 @@ mod tests {
             &mut factory(Some(StoreKind::SharedGpuImage)),
         );
         assert!(matches!(outcome, AllocationOutcome::ForViewer(_)));
-        assert!(stores.stores_can_be_added_one_at_a_time());
+        assert!(stores.stores.iter().all(|store| store.shared_image_buffer.is_some()));
     }
 
     #[test]
@@ -882,21 +781,18 @@ mod tests {
     }
 
     #[test]
-    fn a_context_hidden_for_long_gives_up_every_store_and_is_allocated_new_ones() {
+    fn a_context_that_gave_up_its_stores_is_allocated_ones_with_other_ids() {
         let (mut stores, outcome) = allocated(StorePublication::Published, false);
         let AllocationOutcome::ForViewer(publication) = outcome else {
             panic!("published stores go to the presentation");
         };
-        let (rendered, _) = stores.acquire_render_target().unwrap();
-        // A store that is rendered into stays until it is done.
-        assert_eq!(stores.retire_every_store(), None);
-        stores.complete_rendering(rendered);
-        let mut retired = stores.retire_every_store().unwrap();
-        retired.sort_unstable();
+        // A store that is rendered into goes with the others.
+        stores.acquire_render_target().unwrap();
+        let retired = stores.retire_every_store();
         assert_eq!(retired, publication.bitmap_ids);
         assert!(!stores.is_valid());
+        assert!(!stores.is_rendering());
         assert!(stores.latest_rendered_surface().is_none());
-        assert!(stores.add_stores_up_to_initial_count(&mut factory(None)).is_none());
         let allocation = stores
             .resize_if_needed(VIEWPORT, false, StorePublication::Published)
             .unwrap();
@@ -905,21 +801,6 @@ mod tests {
                 .bitmap_ids
                 .iter()
                 .any(|bitmap_id| retired.contains(bitmap_id))
-        );
-    }
-
-    #[test]
-    fn a_hidden_context_keeps_only_its_latest_frame_and_gets_its_stores_back() {
-        let (mut stores, _) = allocated(StorePublication::Unpublished, false);
-        let (rendered, _) = stores.acquire_render_target().unwrap();
-        stores.complete_rendering(rendered);
-        assert_eq!(stores.retire_stores_except_the_latest_rendered().len(), 1);
-        assert!(!stores.has_stores_left_to_retire_while_hidden());
-        let restored = stores.add_stores_up_to_initial_count(&mut factory(None)).unwrap();
-        assert_eq!(restored.bitmap_ids.len(), 1);
-        assert_eq!(
-            stores.latest_rendered_surface().map(|surface| surface.size()),
-            Some(VIEWPORT)
         );
     }
 }

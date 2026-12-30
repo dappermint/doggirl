@@ -13,10 +13,10 @@
 //! number holds exactly, as the ones handed to devtools and WebDriver clients are read. Slot 0 names no node, so a node
 //! holds 0 until it is named, and ends the list of free slots.
 //!
-//! A node keeps its slot in its NodePrefix. A slot holds its node as a plain pointer, which the node's destructor clears
-//! as it frees the slot, while Node::from_unique_id() checks GC mark state for dead unswept cells so it never names
-//! a dead node.
+//! A node keeps its slot in its NodePrefix. A slot holds its node as a plain pointer, which the node's finalizer clears
+//! as it frees the slot, so it never names a dead node.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 
@@ -79,6 +79,12 @@ fn unique_id_of_slot(directory: &Directory, index: u32) -> i64 {
     (i64::from(directory.slots[index as usize].generation) << 32) | i64::from(index)
 }
 
+/// The unique ID of `node`, if it was asked for before.
+pub(crate) fn unique_id_if_named(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<i64> {
+    let slot = node.node_directory_slot().get();
+    (slot != 0).then(|| unique_id_of_slot(directory(main_thread), slot))
+}
+
 /// The unique ID of `node`, which takes a slot of the directory the first time it is asked for.
 pub(crate) fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
     let directory = directory(main_thread);
@@ -101,17 +107,15 @@ pub(crate) fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 
     slot.generation = (slot.generation % MAX_GENERATION) + 1;
     slot.node = Some(NonNull::from(node.cell()));
     node_slot.set(index);
-    // SAFETY: The node is live, and the node directory slot must be released on destruction.
-    unsafe { libgc_api::capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(node.cell()).cast()) };
     unique_id_of_slot(directory, index)
 }
 
-/// Frees `index` in the directory and returns it to the free list.
+/// Frees the slot of `node`, if it has one.
 ///
-/// # Safety
-///
-/// `index` must be an allocated non-zero slot whose node has been cleared from its NodePrefix.
-pub(super) fn free_slot_index(main_thread: &mut MainThread<'_>, index: u32) {
+/// NB: The node keeps the index of the slot, so that the finalizer of a subclass that runs after DOM::Node's still reads
+///     the unique ID the node had.
+fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    let index = node.node_directory_slot().get();
     if index == 0 {
         return;
     }
@@ -127,21 +131,10 @@ pub(super) fn free_slot_index(main_thread: &mut MainThread<'_>, index: u32) {
     directory.newest_free = index;
 }
 
-/// Frees the slot of `node`, if it has one.
-fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    let index = node.node_directory_slot().replace(0);
-    free_slot_index(main_thread, index);
-}
-
 /// The unique ID of `node`, for DOM::Node.
-///
-/// # Safety
-///
-/// `node` must be a live node, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_node_unique_id(node: &NodeCell) -> i64 {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+pub extern "C" fn rust_dom_node_unique_id(node: EntryNode<'_>) -> i64 {
+    let (mut main_thread, node) = node.enter();
     unique_id(&mut main_thread, node)
 }
 
@@ -155,6 +148,20 @@ pub unsafe extern "C" fn rust_dom_node_from_unique_id(unique_id: i64) -> Option<
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     live_node_slot(&mut main_thread, unique_id)
+}
+
+/// The unique ID of `node`.
+pub fn unique_id_of(on_main_thread: impl crate::stage::OnMainThread, node: &NodeCell) -> i64 {
+    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(on_main_thread, node);
+    unique_id(&mut main_thread, node)
+}
+
+/// The node whose unique ID is `unique_id`, or none where no live node has it.
+pub fn live_node_from_unique_id(
+    on_main_thread: impl crate::stage::OnMainThread,
+    unique_id: i64,
+) -> Option<NonNull<NodeCell>> {
+    live_node_slot(&mut MainThread::of(on_main_thread), unique_id)
 }
 
 fn live_node_slot(main_thread: &mut MainThread<'_>, unique_id: i64) -> Option<NonNull<NodeCell>> {
@@ -179,12 +186,9 @@ pub(crate) fn node_from_unique_id(main_thread: &mut MainThread<'_>, unique_id: i
 ///
 /// # Safety
 ///
-/// `node` must be a node that is being destroyed, and the call must be made on the main thread.
+/// `node` must be a node that is being finalized, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_free_node_directory_slot(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is being finalized, and its prefix is still there to read.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+pub unsafe extern "C" fn rust_dom_free_node_directory_slot(node: EntryNode<'_>) {
+    let (mut main_thread, node) = node.enter();
     free_slot(&mut main_thread, node);
 }

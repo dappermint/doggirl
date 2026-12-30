@@ -12,22 +12,31 @@
 //! An element looks first by what it matched, which saves its cascade, and then by what its cascade
 //! picked, which finds elements that matched other rules losing to the same declarations.
 //!
+//! Keep which SVG presentation attributes won with both entries. Shapes that
+//! differ only in absolute geometry can take the same record with those fields
+//! replaced, without cascading the same declarations again.
+//!
 //! The cache is the document's: every thread of a pass reads what any of them stored, and it stays
 //! from one pass to the next, which is what finds the elements a small restyle adds to a list. A
 //! pass holds it shared and only adds to it, each thread claiming a way of a bucket with one
 //! compare-exchange. Only between passes, where the engine holds it exclusively, does it let go of
-//! anything: as an input every entry may have read moves, and as it fills.
+//! anything: as an input every entry may have read moves, and as it fills. The base URLs move with
+//! every `history.pushState()`, so then only the entries whose record read them go. As the rules
+//! change, the entries go that matched one of those that changed.
 //!
 //! What a computation reads beyond the key is in the conditions of the entry, which what the
 //! computation recorded it read decides. A computation reading something of the element that
 //! neither the key nor the conditions name is not stored at all.
 
 use super::super::animations::DeclarationScope;
+use super::super::container_queries::ContainerRecords;
+use super::super::input_types::StyleEnvironment;
 use super::super::*;
 use super::cascade::Winner;
 use super::compute::RootFontInputs;
 use super::matching::ElementMatch;
 use super::records::Record;
+use super::rule_changes::RuleIndexChanges;
 use crate::css::display::FfiDisplay;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -48,21 +57,15 @@ const MIN_BUCKETS: usize = 16;
 /// How many elements of a document a cache makes room for one entry per.
 const ELEMENTS_PER_ENTRY: usize = 2;
 
-/// How many of the elements with declarations of their own a thread remembers the hashes of. One is
-/// stored only once its hash recurs, so the many whose inline style is their own cost a hash
-/// rather than an entry.
-const SEEN_CAPACITY: usize = 64;
-
 /// How many lookups the hit counts of elements with declarations of their own cover before they
 /// start over.
 const COUNT_PERIOD: u32 = 1024;
 
 /// What a computation reads of its parent and of the element, besides what the element matched
-/// and declares. The parent's groups and custom properties are compared by identity, which the
-/// entry's reference to the parent's record keeps from going to another.
+/// and declares. The entry holds the parent record to compare its inherited groups and keep
+/// the identities of its custom properties alive.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct MatchedContext {
-    pub(super) parent_inherited_groups: [usize; super::super::computed::ENGINE_INHERITED_GROUP_COUNT],
     pub(super) parent_color: u32,
     /// The inherited longhands the parent holds as bits, and its effective zoom.
     pub(super) parent_inherited_values: crate::css::computed_value_types::InheritedSetValues,
@@ -94,7 +97,8 @@ pub(super) struct MatchedContext {
 /// cascade, or what its cascade picked.
 #[derive(Clone, Copy)]
 pub(super) enum Declared<'d> {
-    Matched(&'d [ElementMatch]),
+    /// The winners are needed only when storing a record.
+    Matched(&'d [ElementMatch], &'d [Winner]),
     Picked {
         winners: &'d [Winner],
         custom_winners: &'d [(CustomDeclaration, RetainedStyleValueData)],
@@ -120,9 +124,73 @@ pub(super) struct MatchedKey<'a> {
 pub(super) struct MatchedConditions {
     /// The font of the document element, where the computation resolved a length against it.
     pub(super) root_font: Option<Option<RootFontInputs>>,
+    /// The container sizes used to resolve lengths, if any. Changes to the viewport already
+    /// clear the cache. Installation tracks each subject's own containers, even for a hit.
+    pub(super) container_sizes: Option<[Option<f64>; 2]>,
     /// Whether the computation read the parent's value of a property that does not inherit, which
     /// only the same parent's record tells.
     pub(super) reads_parent_reset_values: bool,
+}
+
+/// Geometry for which the specified value can go straight into an SVG element's
+/// computed style. Pixel lengths on SVG elements compute without zoom.
+fn is_reusable_svg_geometry(property: u16, value: &RetainedStyleValueData) -> bool {
+    use crate::css::property_metadata::property_id as prop;
+    use crate::css::style_value::StyleValueData;
+    if property == prop::D {
+        return matches!(value.optional_data(), Some(StyleValueData::BasicShape { .. }));
+    }
+    let Some(StyleValueData::Length { unit, value }) = value.optional_data() else {
+        return false;
+    };
+    *unit == crate::css::style_compute::px_length_unit()
+        && value.is_finite()
+        && match property {
+            prop::X | prop::Y | prop::CX | prop::CY => true,
+            prop::R | prop::WIDTH | prop::HEIGHT => *value >= 0.0,
+            _ => false,
+        }
+}
+
+fn can_reuse_geometry(
+    kind: ElementDeclarationKind,
+    index: usize,
+    declared: &DeclarationEntry,
+    written: &RetainedStyleValueData,
+    winners: &[Winner],
+) -> bool {
+    use crate::css::property_metadata::property_id as prop;
+    let id = declared.property();
+    if kind != ElementDeclarationKind::PresentationalHint
+        || declared.operator() != CascadeOperator::Declared
+        || winners.is_empty()
+        || !is_reusable_svg_geometry(id, written)
+    {
+        return false;
+    }
+    if !winners
+        .iter()
+        .any(|winner| winner.property == id && winner.source == WinnerSource::Element(kind) && winner.index == index)
+    {
+        // A preliminary winner such as revert-layer can roll back to this attribute.
+        return false;
+    }
+    // Logical sizes may still win over width and height.
+    if matches!(id, prop::WIDTH | prop::HEIGHT)
+        && winners
+            .iter()
+            .any(|winner| matches!(winner.property, prop::INLINE_SIZE | prop::BLOCK_SIZE))
+    {
+        return false;
+    }
+    true
+}
+
+struct OwnDeclaration {
+    kind: ElementDeclarationKind,
+    declared: DeclarationEntry,
+    written: RetainedStyleValueData,
+    reusable_geometry: bool,
 }
 
 enum EntryDeclarations {
@@ -149,7 +217,7 @@ struct Entry {
     declarations: EntryDeclarations,
     /// What the element declared. An element declaring values equal to these declares the same, as an inline style
     /// set through script holds values of its own.
-    declared: Box<[(ElementDeclarationKind, DeclarationEntry, RetainedStyleValueData)]>,
+    declared: Box<[OwnDeclaration]>,
     custom_declared: Box<[(CustomDeclaration, RetainedStyleValueData)]>,
     record: Arc<Record>,
     /// The parent's record, which holds the groups and custom properties the context names.
@@ -165,14 +233,22 @@ const _: fn() = || {
 fn declared_by(
     state: &RetainedState,
     node: StyleNodeID,
-) -> impl Iterator<Item = (ElementDeclarationKind, &DeclarationEntry, &RetainedStyleValueData)> {
+) -> impl Iterator<
+    Item = (
+        ElementDeclarationKind,
+        usize,
+        &DeclarationEntry,
+        &RetainedStyleValueData,
+    ),
+> {
     ElementDeclarationKind::ALL.into_iter().flat_map(move |kind| {
         state
             .element_declarations
             .declarations(node, kind)
             .unwrap_or_default()
             .iter()
-            .map(move |(declared, written)| (kind, declared, written))
+            .enumerate()
+            .map(move |(index, (declared, written))| (kind, index, declared, written))
     })
 }
 
@@ -188,6 +264,17 @@ fn custom_declared_by(
 }
 
 impl<'a> MatchedKey<'a> {
+    pub(super) fn container_sizes(
+        &self,
+        state: &RetainedState,
+        records: &impl ContainerRecords,
+        node: StyleNodeID,
+    ) -> [Option<f64>; 2] {
+        state
+            .container_unit_bases_with(records, node, self.context.pseudo_kind != u8::MAX)
+            .length_inputs()
+    }
+
     /// The key of `node`, which matched `matches`, under the parent whose record is `parent`.
     pub(super) fn new(
         state: &RetainedState,
@@ -199,17 +286,27 @@ impl<'a> MatchedKey<'a> {
     ) -> Self {
         let mut hasher = crate::fast_hash::fast_hasher();
         if declares_own {
-            for (kind, declared, written) in declared_by(state, node) {
+            for (kind, _, declared, written) in declared_by(state, node) {
                 (kind as u8).hash(&mut hasher);
                 declared.hash(&mut hasher);
-                crate::css::style_value::style_value_content_hash(written.optional_data()).hash(&mut hasher);
+                // Changing a pixel length or a path cannot change which declaration
+                // wins. Check the actual geometry when taking the record.
+                if kind == ElementDeclarationKind::PresentationalHint
+                    && is_reusable_svg_geometry(declared.property(), written)
+                {
+                    continue;
+                }
+                written.write_content_hash(&mut hasher);
             }
             for (declared, written) in custom_declared_by(state, node) {
                 declared.hash(&mut hasher);
-                crate::css::style_value::style_value_content_hash(written.optional_data()).hash(&mut hasher);
+                written.write_content_hash(&mut hasher);
             }
         }
-        context.parent_inherited_groups.hash(&mut hasher);
+        // Two parents styled independently can hand down the same values. Hash a few common
+        // differences and compare the groups themselves on a hit.
+        context.parent_inherited_values.hash(&mut hasher);
+        parent.computed_values().font().font_size.raw_value().hash(&mut hasher);
         context.parent_color.hash(&mut hasher);
         context.parent_custom_properties.hash(&mut hasher);
         context.adjustment_facts.hash(&mut hasher);
@@ -269,26 +366,12 @@ fn tag_of(hash: u64) -> u32 {
     (hash >> 32) as u32 | 1
 }
 
-/// What of a thread's lookups for elements with declarations of their own says whether they are
-/// worth their cost, and which of those elements recur.
+/// Track how often this thread finds a match for elements with declarations of their own.
+#[derive(Default)]
 pub(super) struct OwnDeclarationLookups {
-    seen: [u64; SEEN_CAPACITY],
-    next_seen: usize,
     hits: u32,
     misses: u32,
     lookups: u32,
-}
-
-impl Default for OwnDeclarationLookups {
-    fn default() -> Self {
-        Self {
-            seen: [0; SEEN_CAPACITY],
-            next_seen: 0,
-            hits: 0,
-            misses: 0,
-            lookups: 0,
-        }
-    }
 }
 
 impl OwnDeclarationLookups {
@@ -301,7 +384,9 @@ impl OwnDeclarationLookups {
             self.misses = 0;
         }
         // A hit saves a cascade and a computation, which cost some twenty lookups that miss.
-        self.misses < 64 || self.hits * 20 >= self.misses
+        // Each miss can now store both a matched and a cascaded entry. Keep the
+        // initial sample small when every element has a different inline style.
+        self.misses < 16 || self.hits * 20 >= self.misses
     }
 
     pub(super) fn note_answer(&mut self, found: bool) {
@@ -309,17 +394,6 @@ impl OwnDeclarationLookups {
             true => self.hits += 1,
             false => self.misses += 1,
         }
-    }
-
-    /// Whether the element of `key` is worth an entry: one with declarations of its own is once
-    /// its hash recurs.
-    fn worth_storing(&mut self, key: &MatchedKey<'_>) -> bool {
-        if !key.declares_own || self.seen.contains(&key.hash) {
-            return true;
-        }
-        self.seen[self.next_seen] = key.hash;
-        self.next_seen = (self.next_seen + 1) % SEEN_CAPACITY;
-        false
     }
 }
 
@@ -406,14 +480,17 @@ impl MatchedDeclarationsCache {
         declared: Declared<'_>,
         key: &MatchedKey<'_>,
         root_font: Option<RootFontInputs>,
-    ) -> Option<(&Arc<Record>, MatchedConditions)> {
+        records: &impl ContainerRecords,
+    ) -> Option<(Arc<Record>, MatchedConditions)> {
         let buckets = self.buckets.get()?;
+        let mut container_sizes = None;
         for bucket in probe(buckets, key.hash) {
-            if let Some(entry) = bucket
-                .tagged(key.tag())
-                .find(|entry| entry.answers(state, node, declared, key, root_font))
-            {
-                return Some((&entry.record, entry.conditions));
+            for entry in bucket.tagged(key.tag()) {
+                if let Some(record) = entry.answer(state, node, declared, key, root_font, || {
+                    *container_sizes.get_or_insert_with(|| key.container_sizes(state, records, node))
+                }) {
+                    return Some((record, entry.conditions));
+                }
             }
             if !bucket.is_full() {
                 break;
@@ -423,10 +500,8 @@ impl MatchedDeclarationsCache {
     }
 
     /// Keep `record` for the elements of `key`, where one of its buckets has room. Styling goes on
-    /// without it where none is, where the element is unlikely to recur, or where another thread
-    /// that computed the same stored it first, which would only take a way from other keys. Threads
-    /// storing at the very same time can still each take one.
-    #[allow(clippy::too_many_arguments)]
+    /// without it when the buckets are full or another thread already stored the same result.
+    /// Two threads storing at the same time can still each take a way.
     pub(super) fn insert(
         &self,
         state: &RetainedState,
@@ -435,11 +510,7 @@ impl MatchedDeclarationsCache {
         key: MatchedKey<'_>,
         conditions: MatchedConditions,
         record: Arc<Record>,
-        lookups: &mut OwnDeclarationLookups,
     ) {
-        if !lookups.worth_storing(&key) {
-            return;
-        }
         let buckets = self.buckets.get_or_init(|| new_buckets(MIN_BUCKETS));
         let mut candidates = probe(buckets, key.hash);
         let bucket = loop {
@@ -448,7 +519,7 @@ impl MatchedDeclarationsCache {
             };
             if bucket
                 .tagged(key.tag())
-                .any(|entry| entry.stores(state, node, declared_by_cascade, &key, conditions))
+                .any(|entry| entry.stores(declared_by_cascade, &key, conditions))
             {
                 return;
             }
@@ -456,10 +527,18 @@ impl MatchedDeclarationsCache {
                 break bucket;
             }
         };
+        let winners = match declared_by_cascade {
+            Declared::Matched(_, winners) | Declared::Picked { winners, .. } => winners,
+        };
         let (declared, custom_declared) = match key.declares_own {
             true => (
                 declared_by(state, node)
-                    .map(|(kind, declared, written)| (kind, *declared, written.clone()))
+                    .map(|(kind, index, declared, written)| OwnDeclaration {
+                        kind,
+                        declared: *declared,
+                        written: written.clone(),
+                        reusable_geometry: can_reuse_geometry(kind, index, declared, written, winners),
+                    })
                     .collect(),
                 custom_declared_by(state, node)
                     .map(|(declared, written)| (*declared, written.clone()))
@@ -472,7 +551,7 @@ impl MatchedDeclarationsCache {
             context: key.context,
             conditions,
             declarations: match declared_by_cascade {
-                Declared::Matched(matches) => EntryDeclarations::Matched {
+                Declared::Matched(matches, _) => EntryDeclarations::Matched {
                     matches: matches
                         .iter()
                         .filter(|matched| matched.pseudo_kind == key.context.pseudo_kind)
@@ -535,30 +614,67 @@ impl MatchedDeclarationsCache {
             self.buckets.get_or_init(|| new_buckets(MAX_BUCKETS));
             return;
         }
-        let buckets = self.buckets.get_mut().expect("the cache just made its buckets");
         let filling = entries * 2 > count * WAYS;
         let wanted = buckets_for(elements)
             .max(if filling { count * 2 } else { count })
             .min(MAX_BUCKETS);
-        if wanted == count {
+        if wanted != count {
+            self.rebuild(wanted, |_| true);
+        }
+    }
+
+    /// Let go of the entries whose computation read something of `moved`.
+    pub(super) fn forget_reading(&mut self, moved: StyleEnvironment) {
+        self.retain(|entry| !entry.record.rare().reads.environment_reads.intersects(moved));
+    }
+
+    /// Let go of what the update of the rule index that made `changes` moves. An element matching
+    /// none of the entries that left, nor any that arrived, keeps its style, and so do the entries
+    /// here that name what it matched.
+    pub(super) fn note_rule_index_update(&mut self, changes: &RuleIndexChanges) {
+        // NB: The entries of another user agent index may stand for other selectors by their numbers.
+        if changes.user_agent_moved {
+            self.forget();
             return;
         }
-        let bigger = new_buckets(wanted);
+        self.retain(|entry| match &entry.declarations {
+            EntryDeclarations::Matched { matches, .. } => {
+                !matches.iter().any(|matched| changes.entry_left(matched.entry))
+            }
+            // NB: What a cascade picked names rules, which may declare something else now.
+            EntryDeclarations::Picked { .. } => false,
+        });
+    }
+
+    /// Let go of the entries but those `keep` answers for.
+    fn retain(&mut self, keep: impl Fn(&Entry) -> bool) {
+        if *self.entries.get_mut() != 0 {
+            let count = self.buckets.get().map_or(0, |buckets| buckets.len());
+            self.rebuild(count, keep);
+        }
+    }
+
+    /// Move the entries `keep` answers for to a table of `count` buckets, and let go of the others.
+    fn rebuild(&mut self, count: usize, keep: impl Fn(&Entry) -> bool) {
+        let Some(buckets) = self.buckets.get_mut() else {
+            return;
+        };
+        let rebuilt = new_buckets(count);
         let mut kept = 0;
         for entry in buckets.iter().flat_map(|bucket| &bucket.entries) {
             let entry = entry.load(Ordering::Relaxed);
             // SAFETY: A way holds null or an entry, and the cache is held exclusively.
-            let Some(hash) = (unsafe { entry.as_ref() }).map(|entry| entry.hash) else {
+            let Some((hash, keeps)) = (unsafe { entry.as_ref() }).map(|entry| (entry.hash, keep(entry))) else {
                 continue;
             };
-            if probe(&bigger, hash).any(|bucket| bucket.claim(tag_of(hash), entry).is_ok()) {
+            if keeps && probe(&rebuilt, hash).any(|bucket| bucket.claim(tag_of(hash), entry).is_ok()) {
                 kept += 1;
             } else {
                 // SAFETY: The entry just left the buckets holding it, which go below.
                 drop(unsafe { Box::from_raw(entry) });
             }
         }
-        *buckets = bigger;
+        *buckets = rebuilt;
         *self.entries.get_mut() = kept;
     }
 
@@ -607,7 +723,7 @@ impl EntryDeclarations {
                     matches: held,
                     in_one_tree,
                 },
-                Declared::Matched(matches),
+                Declared::Matched(matches, _),
             ) => {
                 let in_tree = |matched: &ElementMatch| (matched.in_any_tree(), in_one_tree.then_some(matched.scope));
                 held.iter().map(in_tree).eq(matches
@@ -645,56 +761,118 @@ impl EntryDeclarations {
 }
 
 impl Entry {
-    /// Whether this entry is one of the element of `key`, whatever its conditions.
-    fn is_of(&self, state: &RetainedState, node: StyleNodeID, declared: Declared<'_>, key: &MatchedKey<'_>) -> bool {
+    /// Whether this entry has the key and cascade of the element, before checking its own declarations.
+    fn is_of(&self, declared: Declared<'_>, key: &MatchedKey<'_>) -> bool {
         self.hash == key.hash
             && self.context == key.context
             && self.declarations.are(declared, key.context.pseudo_kind)
-            && self.declares_as(state, node, key.declares_own)
+            && self.inherits_as(key.parent)
     }
 
-    /// Whether the record answers for the element of `key`.
-    fn answers(
+    fn inherits_as(&self, parent: &Record) -> bool {
+        let held = &self.parent;
+        if held.payloads.shares_inherited_groups_with(&parent.payloads) {
+            return true;
+        }
+
+        // Keep the specified values a child can resolve against its own currentcolor, and
+        // check both the payloads and the computed longhands stored beside them.
+        held.effective_color_scheme() == parent.effective_color_scheme()
+            && held.has_identical_inheritance_sources(parent)
+            && crate::css::computed_values::INHERITED_SET_GROUPS
+                .into_iter()
+                .all(|group| {
+                    let first = held.payloads[group].as_ptr();
+                    let second = parent.payloads[group].as_ptr();
+                    // SAFETY: Each record holds the payload of this group.
+                    unsafe { crate::css::computed_values::groups_hold_the_same(group, first, second) }
+                })
+    }
+
+    /// The record for the element of `key`, if this entry can supply it.
+    fn answer(
         &self,
         state: &RetainedState,
         node: StyleNodeID,
         declared: Declared<'_>,
         key: &MatchedKey<'_>,
         root_font: Option<RootFontInputs>,
-    ) -> bool {
-        self.is_of(state, node, declared, key)
-            && self.conditions.root_font.is_none_or(|read| read == root_font)
-            && (!self.conditions.reads_parent_reset_values || Arc::ptr_eq(&self.parent, key.parent))
-    }
-
-    /// Whether this entry answers wherever an entry of the element of `key` with `conditions` would.
-    fn stores(
-        &self,
-        state: &RetainedState,
-        node: StyleNodeID,
-        declared: Declared<'_>,
-        key: &MatchedKey<'_>,
-        conditions: MatchedConditions,
-    ) -> bool {
-        self.conditions == conditions
-            && (!conditions.reads_parent_reset_values || Arc::ptr_eq(&self.parent, key.parent))
-            && self.is_of(state, node, declared, key)
-    }
-
-    /// Whether `node` declares what the element of this entry did.
-    fn declares_as(&self, state: &RetainedState, node: StyleNodeID, declares_own: bool) -> bool {
-        if !declares_own {
-            return self.declared.is_empty() && self.custom_declared.is_empty();
+        container_sizes: impl FnOnce() -> [Option<f64>; 2],
+    ) -> Option<Arc<Record>> {
+        if !self.is_of(declared, key)
+            || self.conditions.root_font.is_some_and(|read| read != root_font)
+            || (self.conditions.reads_parent_reset_values && !Arc::ptr_eq(&self.parent, key.parent))
+            || self
+                .conditions
+                .container_sizes
+                .is_some_and(|sizes| sizes != container_sizes())
+        {
+            return None;
         }
-        self.declared
-            .iter()
-            .map(|(kind, declared, written)| (*kind, *declared, written))
-            .eq(declared_by(state, node).map(|(kind, declared, written)| (kind, *declared, written)))
-            && self
+        if !key.declares_own {
+            return (self.declared.is_empty() && self.custom_declared.is_empty()).then(|| self.record.clone());
+        }
+        self.record_for_element_declarations(state, node)
+    }
+
+    /// Matching declarations in the same order pick the same winners when
+    /// only the values of ordinary SVG geometry declarations differ.
+    fn record_for_element_declarations(&self, state: &RetainedState, node: StyleNodeID) -> Option<Arc<Record>> {
+        let mut changes = smallvec::SmallVec::<[_; 4]>::new();
+        let mut own = declared_by(state, node);
+        for held in &self.declared {
+            let (source, _, property, value) = own.next()?;
+            if held.kind != source || &held.declared != property {
+                return None;
+            }
+            if &held.written == value {
+                continue;
+            }
+            let id = held.declared.property();
+            if !held.reusable_geometry
+                || !is_reusable_svg_geometry(id, value)
+                || !self.can_replace_geometry(id, &held.written)
+            {
+                return None;
+            }
+            changes.push((id, value));
+        }
+        if own.next().is_some()
+            || !self
                 .custom_declared
                 .iter()
                 .map(|(declared, written)| (*declared, written))
                 .eq(custom_declared_by(state, node).map(|(declared, written)| (*declared, written)))
+        {
+            return None;
+        }
+        if changes.is_empty() {
+            return Some(self.record.clone());
+        }
+        let mut record = self.record.copy_without_a_name();
+        record.payloads.replace_svg_geometry(&changes)?;
+        // The new geometry leaves every group holding images unchanged.
+        record.settle_view_dependency_flags(self.record.dependency_flags_for_a_slot());
+        Some(Arc::new(record))
+    }
+
+    /// Only patch a winning attribute when the record holds its value directly in the
+    /// group we can replace.
+    fn can_replace_geometry(&self, property: u16, old: &RetainedStyleValueData) -> bool {
+        let rare = self.record.rare();
+        self.context.adjustment_facts & bridge::element_adjustment_fact::IS_SVG_ELEMENT != 0
+            && matches!(rare.longhand_home, super::records::LonghandHome::Groups)
+            && rare.value_facts.value_read_in_place(property).is_none()
+            && self.record.payloads.value(property) == old
+    }
+
+    /// Keep a single candidate for a given key and its conditions. In particular, when a rule
+    /// overrides geometry, storing each different size would fill the bucket with entries the
+    /// next element cannot use. A hit still checks all declarations in answer().
+    fn stores(&self, declared: Declared<'_>, key: &MatchedKey<'_>, conditions: MatchedConditions) -> bool {
+        self.conditions == conditions
+            && (!conditions.reads_parent_reset_values || Arc::ptr_eq(&self.parent, key.parent))
+            && self.is_of(declared, key)
     }
 }
 
@@ -767,6 +945,74 @@ mod tests {
     }
 
     #[test]
+    fn svg_shapes_reuse_the_style_but_keep_their_own_geometry() {
+        use crate::css::property_metadata::property_id as prop;
+        let (mut engine, nodes) = document_with_children(13);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            sheet,
+            ".fixed { width: 1px; } .logical { inline-size: 1px; }",
+        );
+        for (index, &node) in nodes.iter().enumerate().skip(1) {
+            engine.set_element_adjustment_facts(node, bridge::element_adjustment_fact::IS_SVG_ELEMENT);
+            set_tag(&mut engine, node, "rect");
+            let rules = super::super::test_support::parse_rules(&format!(
+                "rect {{ x: {index}px; width: {index}px; fill: red; }}"
+            ));
+            engine.set_presentational_hints(
+                node,
+                super::super::super::specified_value::element_declared_properties(
+                    rules[0].declarations.properties().iter(),
+                ),
+            );
+        }
+        start_live(&mut engine, nodes[0]);
+        assert!(reused(&engine) > 0);
+        // Distinct coordinates should not each leave a matched entry behind.
+        assert!(matched_declarations(&engine).entry_count() < nodes.len() - 1);
+        let length = |engine: &StyleEngine, node: StyleNodeID, property: u16| {
+            let record = live_record(engine, node);
+            let Some(StyleValueData::Length { value, .. }) = record.effective_value(property).optional_data() else {
+                panic!("expected a length");
+            };
+            *value
+        };
+        for (index, &node) in nodes.iter().enumerate().skip(1) {
+            assert_eq!(length(&engine, node, prop::X), index as f64);
+            assert_eq!(length(&engine, node, prop::WIDTH), index as f64);
+            add_class(&mut engine, node, "fixed");
+        }
+        run_style_update(&mut engine, nodes[0]);
+        for (index, &node) in nodes.iter().enumerate().skip(1) {
+            assert_eq!(length(&engine, node, prop::X), index as f64);
+            assert_eq!(length(&engine, node, prop::WIDTH), 1.0);
+            remove_class(&mut engine, node, "fixed");
+            add_class(&mut engine, node, "logical");
+        }
+        run_style_update(&mut engine, nodes[0]);
+        for &node in &nodes[1..] {
+            assert_eq!(length(&engine, node, prop::WIDTH), 1.0);
+        }
+        assert_live_matches_cold(&mut engine, nodes[0]);
+        let rules = super::super::test_support::parse_rules("rect { width: revert-layer; }");
+        for &node in &nodes[1..] {
+            remove_class(&mut engine, node, "logical");
+            engine.element_declarations.set_inline_for_test(
+                node,
+                super::super::super::specified_value::element_declared_properties(
+                    rules[0].declarations.properties().iter(),
+                ),
+            );
+        }
+        run_style_update(&mut engine, nodes[0]);
+        for (index, &node) in nodes.iter().enumerate().skip(1) {
+            assert_eq!(length(&engine, node, prop::WIDTH), index as f64);
+        }
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
     fn an_element_takes_the_record_an_element_of_a_pass_before_it_kept() {
         let (mut engine, nodes) = document_with_children(3);
         let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
@@ -799,6 +1045,112 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_change_leaves_the_records_of_elements_it_does_not_reach() {
+        let (mut engine, nodes) = document_with_children(9);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        let changed = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(&mut engine, sheet, ".kept { width: 1px; } .reached { width: 2px; }");
+        add_rules(&mut engine, changed, ".changed { width: 3px; }");
+        for (&node, class) in nodes[1..].iter().zip(["kept", "reached", "changed"]) {
+            add_class(&mut engine, node, class);
+        }
+        start_live(&mut engine, nodes[0]);
+
+        let before = reused(&engine);
+        engine.detach_sheet(changed, TreeScopeID::DOCUMENT);
+        let arrived = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            arrived,
+            ".changed { width: 4px; } .reached { height: 5px; }",
+        );
+        for (&node, class) in nodes[4..].iter().zip(["kept", "reached", "changed"]) {
+            add_class(&mut engine, node, class);
+        }
+        run_style_update(&mut engine, nodes[0]);
+        assert!(reused(&engine) > before);
+        assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[1]),
+            &live_record(&engine, nodes[4])
+        ));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
+    fn moved_base_urls_leave_only_the_records_that_resolved_no_url() {
+        use crate::css::property_metadata::property_id as prop;
+        let (mut engine, nodes) = document_with_children(5);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(
+            &mut engine,
+            sheet,
+            ".plain { width: 1px; } .painted { fill: url(paint.svg#fill); }",
+        );
+        let move_base_url = |engine: &mut StyleEngine, base_url: &str| {
+            engine.retained.document_resource_contexts.document_base_url = base_url.as_bytes().into();
+            engine
+                .retained
+                .document_style_computation_inputs
+                .style_sheet_resource_contexts_version += 1;
+        };
+        let fill = |engine: &StyleEngine, node: StyleNodeID| {
+            let record = live_record(engine, node);
+            let value = record.effective_value(prop::FILL).data();
+            String::from_utf16(&crate::css::serialize::serialize_style_value_to_utf16(value)).unwrap()
+        };
+        move_base_url(&mut engine, "https://example.com/first/");
+        add_class(&mut engine, nodes[1], "plain");
+        add_class(&mut engine, nodes[2], "painted");
+        start_live(&mut engine, nodes[0]);
+        assert_eq!(
+            fill(&engine, nodes[2]),
+            r##"url("https://example.com/first/paint.svg#fill")"##
+        );
+
+        move_base_url(&mut engine, "https://example.com/second/");
+        let before = reused(&engine);
+        add_class(&mut engine, nodes[3], "plain");
+        add_class(&mut engine, nodes[4], "painted");
+        run_style_update(&mut engine, nodes[0]);
+        assert_eq!(reused(&engine), before + 1);
+        assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[1]),
+            &live_record(&engine, nodes[3])
+        ));
+        assert_eq!(
+            fill(&engine, nodes[4]),
+            r##"url("https://example.com/second/paint.svg#fill")"##
+        );
+    }
+
+    #[test]
+    fn children_inherit_equal_fonts_built_for_different_parents() {
+        let (mut engine, nodes) = two_parents(
+            ".one { font-size: 24px; width: 10px; } .two { font-size: 24px; width: 20px; } \
+             .child { height: 2em; } .tall { line-height: 3; }",
+        );
+        add_class(&mut engine, nodes[1], "one");
+        add_class(&mut engine, nodes[2], "two");
+        add_class(&mut engine, nodes[3], "child");
+        start_live(&mut engine, nodes[0]);
+        add_class(&mut engine, nodes[4], "child");
+        run_style_update(&mut engine, nodes[0]);
+        assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[3]),
+            &live_record(&engine, nodes[4])
+        ));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+
+        add_class(&mut engine, nodes[2], "tall");
+        run_style_update(&mut engine, nodes[0]);
+        assert!(!Arc::ptr_eq(
+            &live_record(&engine, nodes[3]),
+            &live_record(&engine, nodes[4])
+        ));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
     fn parents_inheriting_otherwise_keep_their_children_apart() {
         let (mut engine, nodes) = two_parents(
             ".small { font-size: 10px; color: rgb(1, 1, 1); } .large { font-size: 20px; color: rgb(2, 2, 2); } \
@@ -826,6 +1178,42 @@ mod tests {
         add_class(&mut engine, nodes[4], "child");
         run_style_update(&mut engine, nodes[0]);
         assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[3]),
+            &live_record(&engine, nodes[4])
+        ));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
+    fn container_units_reuse_a_record_until_one_container_resizes() {
+        use crate::css::css_pixels::CssPixels;
+        use crate::layout::style_snapshot::CommittedGeometry;
+
+        let (mut engine, nodes) =
+            two_parents(".container { display: block; container-type: inline-size; } .child { width: 50cqw; }");
+        let geometry = |node, width| CommittedGeometry {
+            node,
+            content_width_raw: CssPixels::from_integer(width).raw_value(),
+            content_height_raw: 0,
+            has_committed_box: true,
+        };
+        add_class(&mut engine, nodes[1], "container");
+        add_class(&mut engine, nodes[2], "container");
+        engine.apply_layout_style_snapshot_commit(&[geometry(nodes[1], 200), geometry(nodes[2], 200)]);
+        add_class(&mut engine, nodes[3], "child");
+        start_live(&mut engine, nodes[0]);
+        add_class(&mut engine, nodes[4], "child");
+        run_style_update(&mut engine, nodes[0]);
+        assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[3]),
+            &live_record(&engine, nodes[4])
+        ));
+
+        engine.apply_layout_style_snapshot_commit(&[geometry(nodes[2], 300)]);
+        // This test runs the style pass without the host that notifies the container's dependents.
+        engine.record_container_query_input(nodes[4]);
+        run_style_update(&mut engine, nodes[0]);
+        assert!(!Arc::ptr_eq(
             &live_record(&engine, nodes[3]),
             &live_record(&engine, nodes[4])
         ));
@@ -933,7 +1321,6 @@ mod tests {
     fn stress_context(state: &RetainedState, node: StyleNodeID, parent: &Arc<Record>, index: u32) -> MatchedContext {
         let facts = state.projection.facts(node).expect("the node is an element");
         MatchedContext {
-            parent_inherited_groups: [0; crate::css::style::computed::ENGINE_INHERITED_GROUP_COUNT],
             parent_color: parent.payloads.current_color(),
             parent_inherited_values: parent.payloads.inherited_values(),
             parent_dependency_flags: parent.facts().publication_dependency_flags(),
@@ -1020,24 +1407,23 @@ mod tests {
                 for writer in 0..WRITERS {
                     let (writing, start, key_of, record_of) = (&writing, &start, &key_of, &record_of);
                     scope.spawn(move || {
-                        let mut lookups = OwnDeclarationLookups::default();
                         start.wait();
-                        // Twice, as a key declaring its own is stored only once it recurs. Every
-                        // writer goes through the keys from elsewhere, so that they meet everywhere.
+                        // Give every writer another chance to encounter already stored keys,
+                        // starting at a different key in each thread.
                         for index in 0..KEYS * 2 {
                             let index = (index + writer * KEYS / WRITERS) % KEYS;
                             let (node, key) = key_of(index);
                             table.insert(
                                 state,
                                 node,
-                                Declared::Matched(&[]),
+                                Declared::Matched(&[], &[]),
                                 key,
                                 MatchedConditions {
                                     root_font: None,
+                                    container_sizes: None,
                                     reads_parent_reset_values: false,
                                 },
                                 record_of(index).clone(),
-                                &mut lookups,
                             );
                         }
                         writing.fetch_sub(1, Ordering::Release);
@@ -1058,9 +1444,11 @@ mod tests {
                                 }
                                 index = (index + 1) % KEYS;
                                 let (node, key) = key_of(index);
-                                if let Some((record, _)) = table.find(state, node, Declared::Matched(&[]), &key, None) {
+                                if let Some((record, _)) =
+                                    table.find(state, node, Declared::Matched(&[], &[]), &key, None, state)
+                                {
                                     assert!(
-                                        Arc::ptr_eq(record, record_of(index)),
+                                        Arc::ptr_eq(&record, record_of(index)),
                                         "key {index} found another's record"
                                     );
                                     // Have the refcount and the payloads of what was found raced on.
@@ -1123,10 +1511,10 @@ mod tests {
         let record = live_record(&engine, nodes[1]);
         let state = &engine.retained;
         let mut cache = MatchedDeclarationsCache::default();
-        let mut lookups = OwnDeclarationLookups::default();
-        let declared = Declared::Matched(&[]);
+        let declared = Declared::Matched(&[], &[]);
         let conditions = MatchedConditions {
             root_font: None,
+            container_sizes: None,
             reads_parent_reset_values: false,
         };
         let keys = (0..=WAYS)
@@ -1139,12 +1527,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         for &key in &keys {
-            cache.insert(state, nodes[1], declared, key, conditions, record.clone(), &mut lookups);
+            cache.insert(state, nodes[1], declared, key, conditions, record.clone());
         }
         for elements in [0, 1000] {
             cache.prepare(elements);
             for key in &keys {
-                assert!(cache.find(state, nodes[1], declared, key, None).is_some());
+                assert!(cache.find(state, nodes[1], declared, key, None, state).is_some());
             }
         }
     }
@@ -1160,8 +1548,7 @@ mod tests {
         let record = live_record(&engine, nodes[1]);
         let cache = MatchedDeclarationsCache::default();
         let state = &engine.retained;
-        let mut lookups = OwnDeclarationLookups::default();
-        let mut insert = |index: u32, root_font: Option<Option<RootFontInputs>>| {
+        let insert = |index: u32, root_font: Option<Option<RootFontInputs>>| {
             let key = MatchedKey::new(
                 state,
                 nodes[2],
@@ -1172,16 +1559,16 @@ mod tests {
             );
             let conditions = MatchedConditions {
                 root_font,
+                container_sizes: None,
                 reads_parent_reset_values: false,
             };
             cache.insert(
                 state,
                 nodes[2],
-                Declared::Matched(&[]),
+                Declared::Matched(&[], &[]),
                 key,
                 conditions,
                 record.clone(),
-                &mut lookups,
             );
             cache.entry_count()
         };

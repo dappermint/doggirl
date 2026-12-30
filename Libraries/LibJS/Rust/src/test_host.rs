@@ -88,7 +88,6 @@ fn allocate_uninitialized_string(length: usize, has_latin1_storage: bool) -> usi
             .write(ak::Utf16StringDataHeader {
                 reference_count: AtomicU32::new(1),
                 length_in_code_units: u32::try_from(length).expect("test strings fit in u32"),
-                length_in_code_points: AtomicU32::new(u32::MAX),
                 hash: AtomicU32::new(0),
                 flags: AtomicU32::new(if has_latin1_storage { 0 } else { ak::HAS_UTF16_STORAGE }),
             });
@@ -106,7 +105,7 @@ fn allocate_utf16_string(units: &[u16]) -> usize {
 
 fn fly_string_from_utf16(units: &[u16]) -> usize {
     if let Ok(string) = String::from_utf16(units)
-        && let Some(raw) = ak::utf16_short_string_raw(&string)
+        && let Some(raw) = ak::utf16_constant_fly_string_raw(&string)
     {
         return raw;
     }
@@ -134,17 +133,10 @@ extern "C" fn ladybird_utf16_fly_string_from_utf16(data: *const u16, length: usi
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn ladybird_utf16_fly_string_from_utf8(data: *const u8, length: usize) -> usize {
-    // SAFETY: The frontend passes `length` readable bytes of UTF-8.
-    let string = std::str::from_utf8(unsafe { ak::slice_from_raw_parts(data, length) }).expect("valid UTF-8");
-    fly_string_from_utf16(&string.encode_utf16().collect::<Vec<_>>())
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn ladybird_utf16_string_from_utf8(data: *const u8, length: usize) -> usize {
-    // SAFETY: The frontend passes `length` readable bytes of UTF-8.
-    let string = std::str::from_utf8(unsafe { ak::slice_from_raw_parts(data, length) }).expect("valid UTF-8");
-    allocate_utf16_string(&string.encode_utf16().collect::<Vec<_>>())
+extern "C" fn ladybird_utf16_fly_string_from_latin1(data: *const u8, length: usize) -> usize {
+    // SAFETY: The frontend passes `length` readable bytes.
+    let bytes = unsafe { ak::slice_from_raw_parts(data, length) };
+    fly_string_from_utf16(&bytes.iter().copied().map(u16::from).collect::<Vec<_>>())
 }
 
 #[unsafe(no_mangle)]
@@ -160,3 +152,6 @@ extern "C" fn ladybird_add_idle_thread_memory_release(_release: extern "C" fn())
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_release_idle_thread_memory() {}
+
+#[unsafe(no_mangle)]
+extern "C" fn ladybird_release_unused_allocator_memory() {}

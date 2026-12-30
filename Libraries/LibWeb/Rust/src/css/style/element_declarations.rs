@@ -113,37 +113,24 @@ impl<'a> ElementCustomDeclarations<'a> {
 /// as a row is built from them.
 type CustomDeclarationWritten = (CustomDeclaration, RetainedStyleValueData);
 
-/// The start of an element's declaration row. Where the row holds custom declarations, a word
-/// counting them follows the header, then two parallel arrays, the values they were written with
-/// and their declarations. The declarations of every kind follow as three parallel arrays, the
-/// values they were written with, their checks and their entries, each kind's declarations after
-/// those of the kinds before it, the narrower arrays last so that none needs padding.
+/// The start of an element's declaration row. Two parallel arrays follow the header, the values that the custom
+/// declarations of the inline style were written with and those declarations. The declarations of every kind follow as
+/// three parallel arrays, the values they were written with, their checks and their entries, each kind's declarations
+/// after those of the kinds before it, the narrower arrays last so that none needs padding.
 #[repr(C)]
 struct RowHeader {
     /// The rows sharing this allocation: copies of a store, as a fork of the render state makes, share every row until
     /// one of them writes it.
     references: std::sync::atomic::AtomicU32,
-    /// Where the declarations of each kind end, by `ElementDeclarationKind::index`, the first with
-    /// `CUSTOM_SLOT` set where the custom declarations follow the header.
+    custom_count: u32,
+    /// Where the declarations of each kind end, by `ElementDeclarationKind::index`.
     ends: [u32; ElementDeclarationKind::COUNT],
 }
 
 const _: () = assert!(size_of::<RowHeader>() == 16);
 
-/// The bit of a row's first end that says custom declarations follow the header. Only the `style`
-/// attribute declares custom properties, so most rows have none.
-const CUSTOM_SLOT: u32 = 1 << 31;
-
-/// The word that counts a row's custom declarations, where it holds any.
-#[repr(C)]
-struct CustomCount {
-    count: u32,
-    _padding: u32,
-}
-
-// NB: The custom count and the arrays follow the header and one another with no padding between them.
+// NB: The arrays follow the header and one another with no padding between them.
 const _: () = assert!(size_of::<RowHeader>().is_multiple_of(ROW_ALIGNMENT));
-const _: () = assert!(size_of::<CustomCount>() == ROW_ALIGNMENT && align_of::<CustomCount>() <= ROW_ALIGNMENT);
 const _: () = assert!(size_of::<CustomDeclaration>() == 8 && align_of::<CustomDeclaration>() <= ROW_ALIGNMENT);
 const _: () = assert!(size_of::<DeclarationEntry>() == 2);
 const _: () = assert!(size_of::<RetainedStyleValueData>() == 8 && align_of::<RetainedStyleValueData>() <= 8);
@@ -159,17 +146,9 @@ const DECLARATION_BYTES: usize =
 /// The bytes one custom declaration takes in its two arrays together.
 const CUSTOM_DECLARATION_BYTES: usize = size_of::<RetainedStyleValueData>() + size_of::<CustomDeclaration>();
 
-/// The bytes a row's `custom_count` custom declarations take after its header, with their count.
-fn custom_bytes(custom_count: usize) -> usize {
-    match custom_count {
-        0 => 0,
-        _ => size_of::<CustomCount>() + CUSTOM_DECLARATION_BYTES * custom_count,
-    }
-}
-
 fn row_layout(count: usize, custom_count: usize) -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(
-        size_of::<RowHeader>() + custom_bytes(custom_count) + DECLARATION_BYTES * count,
+        size_of::<RowHeader>() + CUSTOM_DECLARATION_BYTES * custom_count + DECLARATION_BYTES * count,
         ROW_ALIGNMENT,
     )
     .expect("an element's declarations fit in memory")
@@ -223,10 +202,6 @@ impl ElementDeclarationRow {
         custom: Vec<CustomDeclarationWritten>,
     ) -> Self {
         let count = ends[ElementDeclarationKind::COUNT - 1] as usize;
-        assert!(
-            ends[0] & CUSTOM_SLOT == 0,
-            "an element's declarations are fewer than its row can count"
-        );
         let custom_count = custom.len();
         let layout = row_layout(count, custom_count);
         // SAFETY: The layout is never zero-sized, as it holds the header.
@@ -234,31 +209,21 @@ impl ElementDeclarationRow {
         let Some(header) = std::ptr::NonNull::new(pointer) else {
             std::alloc::handle_alloc_error(layout);
         };
-        // SAFETY: The allocation holds the header, the custom count and `custom_count` entries of
-        //         each custom array, and `count` entries of each other array, which are written once
-        //         each, at the alignment of their elements.
+        // SAFETY: The allocation holds the header, `custom_count` entries of each custom array, and `count` entries of
+        //         each other array, which are written once each, at the alignment of their elements.
         unsafe {
-            let mut stored_ends = ends;
-            if custom_count != 0 {
-                stored_ends[0] |= CUSTOM_SLOT;
-            }
             header.write(RowHeader {
                 references: std::sync::atomic::AtomicU32::new(1),
-                ends: stored_ends,
+                custom_count: u32::try_from(custom_count).expect("an element's custom declarations fit in u32"),
+                ends,
             });
             // NB: The row owns its values once they are all written, so a panic while writing them
             //     leaks the allocation rather than dropping what was never written.
             let row = std::mem::ManuallyDrop::new(Self(header));
-            if custom_count != 0 {
-                header.add(1).cast::<CustomCount>().write(CustomCount {
-                    count: u32::try_from(custom_count).expect("an element's custom declarations fit in u32"),
-                    _padding: 0,
-                });
-                let (custom_written, custom_declared) = row.custom_arrays(custom_count);
-                for (index, (declared, written)) in custom.into_iter().enumerate() {
-                    custom_declared.cast_mut().add(index).write(declared);
-                    custom_written.cast_mut().add(index).write(written);
-                }
+            let (custom_written, custom_declared) = row.custom_arrays(custom_count);
+            for (index, (declared, written)) in custom.into_iter().enumerate() {
+                custom_declared.cast_mut().add(index).write(declared);
+                custom_written.cast_mut().add(index).write(written);
             }
             let (declared, written, checks) = row.arrays(count);
             let mut written_count = 0;
@@ -284,9 +249,7 @@ impl ElementDeclarationRow {
 
     /// Where the declarations of each kind end.
     fn ends(&self) -> [u32; ElementDeclarationKind::COUNT] {
-        let mut ends = self.header().ends;
-        ends[0] &= !CUSTOM_SLOT;
-        ends
+        self.header().ends
     }
 
     fn count(&self) -> usize {
@@ -295,25 +258,14 @@ impl ElementDeclarationRow {
 
     /// How many custom declarations the row holds.
     fn custom_count(&self) -> usize {
-        if self.header().ends[0] & CUSTOM_SLOT == 0 {
-            return 0;
-        }
-        // SAFETY: The count follows the header where the header says so.
-        unsafe { (*self.0.as_ptr().add(1).cast::<CustomCount>()).count as usize }
+        self.header().custom_count as usize
     }
 
     /// The starts of the two custom arrays of a row holding `custom_count` custom declarations.
     fn custom_arrays(&self, custom_count: usize) -> (*const RetainedStyleValueData, *const CustomDeclaration) {
-        // SAFETY: The custom arrays lie within the allocation, one after the other past the header
-        //         and the custom count.
+        // SAFETY: The custom arrays lie within the allocation, one after the other past the header.
         unsafe {
-            let written = self
-                .0
-                .as_ptr()
-                .add(1)
-                .cast::<CustomCount>()
-                .add(1)
-                .cast::<RetainedStyleValueData>();
+            let written = self.0.as_ptr().add(1).cast::<RetainedStyleValueData>();
             let declared = written.add(custom_count).cast::<CustomDeclaration>();
             (written.cast_const(), declared.cast_const())
         }
@@ -329,7 +281,7 @@ impl ElementDeclarationRow {
                 .as_ptr()
                 .add(1)
                 .cast::<u8>()
-                .add(custom_bytes(self.custom_count()))
+                .add(CUSTOM_DECLARATION_BYTES * self.custom_count())
                 .cast::<RetainedStyleValueData>();
             let checks = written.add(count).cast::<Checks>();
             let declared = checks.add(count).cast::<DeclarationEntry>();
@@ -428,6 +380,11 @@ impl ElementDeclarationRow {
         self.count() == 0 && self.custom().is_none()
     }
 
+    /// Whether every declaration of the row is of `kind`, with no custom ones.
+    fn holds_only(&self, kind: ElementDeclarationKind) -> bool {
+        self.custom_count() == 0 && self.declarations(kind).declared.len() == self.count()
+    }
+
     /// The hash of what the row declares: its declarations of each kind, and its custom ones.
     fn content_hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -439,7 +396,7 @@ impl ElementDeclarationRow {
         custom.map(ElementCustomDeclarations::declared).hash(&mut hasher);
         let custom_written = custom.map_or(&[][..], ElementCustomDeclarations::written_values);
         for value in all.written.iter().chain(custom_written) {
-            crate::css::style_value::style_value_content_hash(value.optional_data()).hash(&mut hasher);
+            value.write_content_hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -561,6 +518,19 @@ impl InlineDeclarations {
         block.cascade_data().map_or(0, |data| data.heap_bytes())
             + RetainedStyleValueData::slice_from_shared(block.properties().values()).heap_size(sizer)
             + RetainedStyleValueData::slice_from_shared(block.custom_properties().values()).heap_size(sizer)
+    }
+}
+
+/// What an element declares itself, held to tell whether that was replaced since.
+pub(in crate::css::style) struct HeldElementDeclarations {
+    inline: InlineDeclarations,
+    row: Option<ElementDeclarationRow>,
+}
+
+impl PartialEq for HeldElementDeclarations {
+    fn eq(&self, other: &Self) -> bool {
+        self.inline == other.inline
+            && self.row.as_ref().map(|row| row.0.as_ptr()) == other.row.as_ref().map(|row| row.0.as_ptr())
     }
 }
 
@@ -690,8 +660,15 @@ impl ElementDeclarationStore {
         let block = self.inline_block(node)?;
         // NB: The element's block is immutable, and what is derived from it is made by the first thread to read it, as
         //     an element nothing styles costs nothing here.
-        block.make_cascade_data(super::pipeline::rule_store::BlockCascadeData::new);
+        block.make_cascade_data();
         Some(ElementDeclarations::of_block(block))
+    }
+
+    pub(super) fn hold(&self, node: StyleNodeID) -> HeldElementDeclarations {
+        HeldElementDeclarations {
+            inline: InlineDeclarations(self.inline_block(node).cloned()),
+            row: self.row(node).cloned(),
+        }
     }
 
     fn row(&self, node: StyleNodeID) -> Option<&ElementDeclarationRow> {
@@ -740,6 +717,43 @@ impl ElementDeclarationStore {
         }
     }
 
+    /// A short hash for the style sharing cache to rule out elements that
+    /// cannot share. Two matching elements must hold the same declaration
+    /// row. A hit still compares the rows and the inline declarations.
+    pub(super) fn row_hash(&self, node: StyleNodeID) -> u8 {
+        use std::hash::{Hash, Hasher};
+        let Some(row) = self.row(node) else {
+            return 0;
+        };
+        let mut hasher = crate::fast_hash::fast_hasher();
+        row.0.hash(&mut hasher);
+        hasher.finish() as u8
+    }
+
+    /// The row of presentation hints and custom declarations is shared
+    /// by content. The inline blocks of two elements can be distinct even
+    /// when the same properties were set through the CSSOM. Compare the
+    /// properties in order, without building either block's cascade data.
+    pub(super) fn same_declarations(&self, left: StyleNodeID, right: StyleNodeID) -> bool {
+        if self.row(left).map(|row| row.0) != self.row(right).map(|row| row.0) {
+            return false;
+        }
+        match (self.inline_block(left), self.inline_block(right)) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                if left.as_ptr() == right.as_ptr() {
+                    return true;
+                }
+                let left = left.properties();
+                let right = right.properties();
+                left.entries() == right.entries()
+                    && RetainedStyleValueData::slice_from_shared(left.values())
+                        == RetainedStyleValueData::slice_from_shared(right.values())
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the element has any declarations of its own. The store drops empty rows, and checking an
     /// inline block for properties needs none of its cascade data.
     pub(super) fn has_declarations(&self, node: StyleNodeID) -> bool {
@@ -783,20 +797,36 @@ impl ElementDeclarationStore {
             self.rows_with_custom_declarations + usize::from(has_custom) - usize::from(had_custom);
     }
 
-    /// Record which longhand properties one of an element's own declarations covers, each with
-    /// the value it was written with.
-    pub(super) fn set(
+    /// The presentational hints of the node.
+    pub(super) fn hints(&self, node: StyleNodeID) -> ElementDeclarations<'_> {
+        self.declarations(node, ElementDeclarationKind::PresentationalHint)
+            .unwrap_or_default()
+    }
+
+    /// Record which longhand properties the presentational hints of the node cover, each with the value it was written
+    /// with.
+    pub(super) fn set_hints(
         &mut self,
         node: StyleNodeID,
-        kind: ElementDeclarationKind,
         declarations: Vec<(DeclarationEntry, RetainedStyleValueData)>,
     ) {
         let index = node.element_index().expect("only elements carry element declarations") as usize;
-        debug_assert!(kind != ElementDeclarationKind::InlineStyle);
-        let declarations = declarations.into_iter().map(|(declared, written)| {
-            let checks = Checks::prepare(declared.property(), &written);
-            (declared, written, checks)
-        });
+        let kind = ElementDeclarationKind::PresentationalHint;
+        // OPTIMIZATION: Setting one attribute leaves the values of the others, whose checks still hold.
+        let current = self.row(node).cloned();
+        let current = current.as_ref().map(|row| row.declarations(kind)).unwrap_or_default();
+        let declarations = declarations
+            .into_iter()
+            .enumerate()
+            .map(|(index, (declared, written))| {
+                let checks = match current.declared.get(index) {
+                    Some(&same) if same == declared && current.written[index].pointer() == written.pointer() => {
+                        current.checks[index]
+                    }
+                    _ => Checks::prepare(declared.property(), &written),
+                };
+                (declared, written, checks)
+            });
         self.replace_kind(index, kind, declarations);
     }
 
@@ -808,15 +838,13 @@ impl ElementDeclarationStore {
         declarations: impl ExactSizeIterator<Item = (DeclarationEntry, RetainedStyleValueData, Checks)>,
     ) {
         let (row, had_custom) = match self.rows.get_mut(index).and_then(Option::as_mut) {
-            Some(row) => {
+            Some(row) if !row.holds_only(kind) => {
                 let had_custom = row.custom().is_some();
                 let custom = row.copy_custom();
                 (row.with(kind, declarations, custom), had_custom)
             }
-            None => {
-                if declarations.len() == 0 {
-                    return;
-                }
+            None if declarations.len() == 0 => return,
+            _ => {
                 let mut ends = [0; ElementDeclarationKind::COUNT];
                 let count = u32::try_from(declarations.len()).expect("an element's declarations fit in u32");
                 for other in ElementDeclarationKind::ALL {
@@ -941,13 +969,15 @@ mod tests {
         let declared =
             |property| DeclarationEntry::new(property, false, super::super::cascade::CascadeOperator::Declared);
         let node = StyleNodeID::element(5);
-        store.set(node, hints, unwritten_declarations(&[declared(3)]));
+        store.set_hints(node, unwritten_declarations(&[declared(3)]));
         let fork = store.clone();
-        store.set(node, hints, unwritten_declarations(&[declared(4)]));
+        store.set_hints(node, unwritten_declarations(&[declared(4)]));
         assert_eq!(fork.declared_properties(node, hints), &[declared(3)][..]);
         assert_eq!(store.declared_properties(node, hints), &[declared(4)][..]);
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_panic_while_a_row_is_written_drops_no_value() {
         let ends = [1; ElementDeclarationKind::COUNT];
@@ -965,7 +995,6 @@ mod tests {
         use super::super::cascade::CascadeOperator;
         let mut store = ElementDeclarationStore::default();
         let node = StyleNodeID::element(2);
-        let hint = ElementDeclarationKind::PresentationalHint;
         let declared = DeclarationEntry::new(3, false, CascadeOperator::Declared);
 
         assert!(!store.has_declarations(node));
@@ -976,12 +1005,43 @@ mod tests {
         assert!(store.has_declarations(node));
         let hidden = store.hide_inline_for_demand(node).unwrap();
         assert!(!store.has_declarations(node));
-        store.set(node, hint, unwritten_declarations(&[declared]));
+        store.set_hints(node, unwritten_declarations(&[declared]));
         assert!(store.has_declarations(node));
-        store.set(node, hint, Vec::new());
+        store.set_hints(node, Vec::new());
         assert!(!store.has_declarations(node));
         store.restore_inline_after_demand(node, hidden);
         assert!(store.has_declarations(node));
+    }
+
+    #[test]
+    fn a_replaced_value_is_checked_again() {
+        use crate::css::style_value::StyleValueData;
+        let mut store = ElementDeclarationStore::default();
+        let node = StyleNodeID::element(4);
+        let kind = ElementDeclarationKind::PresentationalHint;
+        let declared =
+            |property| DeclarationEntry::new(property, false, super::super::cascade::CascadeOperator::Declared);
+        let written = |value| RetainedStyleValueData::from_owned(StyleValueData::Number { value });
+        let (first, second) = (written(0.25), written(1.5));
+        let unset = RetainedStyleValueData::from_owned(StyleValueData::GuaranteedInvalid);
+        store.set_hints(node, vec![(declared(3), first.clone()), (declared(4), unset.clone())]);
+        // One value changes, then the values trade places, then only the property of one changes.
+        for declarations in [
+            vec![(declared(3), first.clone()), (declared(4), second.clone())],
+            vec![(declared(3), second.clone()), (declared(4), first.clone())],
+            vec![(declared(3), second.clone()), (declared(5), unset.clone())],
+            vec![(declared(3), unset), (declared(5), first)],
+        ] {
+            store.set_hints(node, declarations.clone());
+            let held = store.declarations(node, kind).unwrap();
+            for (index, (declared, written)) in declarations.iter().enumerate() {
+                assert_eq!(held.declared[index], *declared);
+                assert!(held.written[index] == *written);
+                assert!(held.checks[index] == Checks::prepare(declared.property(), written));
+            }
+        }
+        store.set_hints(node, Vec::new());
+        assert!(!store.has_declarations(node));
     }
 
     #[test]
@@ -995,15 +1055,15 @@ mod tests {
             StyleNodeID::element(2),
             StyleNodeID::element(3),
         );
-        store.set(first, hints, unwritten_declarations(&[declared(3)]));
-        store.set(second, hints, unwritten_declarations(&[declared(3)]));
-        store.set(third, hints, unwritten_declarations(&[declared(5)]));
+        store.set_hints(first, unwritten_declarations(&[declared(3)]));
+        store.set_hints(second, unwritten_declarations(&[declared(3)]));
+        store.set_hints(third, unwritten_declarations(&[declared(5)]));
         let row = |node| store.row(node).expect("the element declares").0;
         assert_eq!(row(first), row(second));
         assert_ne!(row(first), row(third));
 
         // A write to one of them leaves the other's declarations as they were.
-        store.set(second, hints, unwritten_declarations(&[declared(4)]));
+        store.set_hints(second, unwritten_declarations(&[declared(4)]));
         assert_eq!(store.declared_properties(first, hints), &[declared(3)][..]);
         assert_eq!(store.declared_properties(second, hints), &[declared(4)][..]);
     }
@@ -1029,7 +1089,7 @@ mod tests {
         };
         let node = StyleNodeID::element(2);
 
-        store.set(node, hints, unwritten_declarations(&[declared(3)]));
+        store.set_hints(node, unwritten_declarations(&[declared(3)]));
         store.set_custom(node, written(&[custom(7), custom(8)]));
         store.set_inline_for_test(node, unwritten_declarations(&[declared(1), declared(2)]));
         assert!(store.any_declares_custom_properties());
@@ -1038,7 +1098,7 @@ mod tests {
         assert_eq!(store.declared_properties(node, inline), &[declared(1), declared(2)][..]);
         assert_eq!(store.declared_properties(node, hints), &[declared(3)][..]);
         let row = store.row(node).expect("the element declares");
-        assert_eq!(row.storage_bytes(), 16 + 8 + 2 * 16 + 14);
+        assert_eq!(row.storage_bytes(), 16 + 2 * 16 + 14);
 
         // A private demand takes the inline declarations, custom ones too, out and puts them back.
         let hidden = store.hide_inline_for_demand(node).expect("the element declares");
@@ -1062,20 +1122,19 @@ mod tests {
         let later = StyleNodeID::element(64);
         let inline = ElementDeclarationKind::InlineStyle;
         let hints = ElementDeclarationKind::PresentationalHint;
-        let svg = ElementDeclarationKind::SvgPresentationAttribute;
         let declared = |property, important| {
             DeclarationEntry::new(property, important, super::super::cascade::CascadeOperator::Declared)
         };
 
         store.set_inline_for_test(first, unwritten_declarations(&[declared(1, false), declared(2, true)]));
-        store.set(first, hints, unwritten_declarations(&[declared(3, false)]));
-        store.set(later, svg, unwritten_declarations(&[declared(4, false)]));
+        store.set_hints(first, unwritten_declarations(&[declared(3, false)]));
+        store.set_hints(later, unwritten_declarations(&[declared(4, false)]));
         assert_eq!(
             store.declared_properties(first, inline),
             &[declared(1, false), declared(2, true)][..]
         );
         assert_eq!(store.declared_properties(first, hints), &[declared(3, false)][..]);
-        assert_eq!(store.declared_properties(later, svg), &[declared(4, false)][..]);
+        assert_eq!(store.declared_properties(later, hints), &[declared(4, false)][..]);
         assert!(store.declared_properties(later, inline).is_empty());
         assert_eq!(store.rows.len(), 65);
         assert_eq!(store.declared_properties(first, hints), &[declared(3, false)][..]);
@@ -1083,6 +1142,6 @@ mod tests {
         // Retirement has to clear a row before the dense identity is reused.
         store.forget(first);
         assert!(store.declared_properties(first, hints).is_empty());
-        assert_eq!(store.declared_properties(later, svg), &[declared(4, false)][..]);
+        assert_eq!(store.declared_properties(later, hints), &[declared(4, false)][..]);
     }
 }

@@ -172,6 +172,7 @@ static constexpr unsigned read_only_open_flags = [] {
 #define IF_DEFINED_madvise(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_membarrier(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_memfd_create(if_defined, if_not_defined) if_defined
+#define IF_DEFINED_mincore(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_mkdir(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_mkdirat(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_mmap(if_defined, if_not_defined) if_defined
@@ -376,6 +377,10 @@ static constexpr unsigned read_only_open_flags = [] {
 #ifndef __NR_memfd_create
 #    undef IF_DEFINED_memfd_create
 #    define IF_DEFINED_memfd_create(if_defined, if_not_defined) if_not_defined
+#endif
+#ifndef __NR_mincore
+#    undef IF_DEFINED_mincore
+#    define IF_DEFINED_mincore(if_defined, if_not_defined) if_not_defined
 #endif
 #ifndef __NR_mkdir
 #    undef IF_DEFINED_mkdir
@@ -891,6 +896,9 @@ static char const* syscall_name(long syscall_number)
 #endif
 #ifdef __NR_memfd_create
         CASE_SYSCALL_NAME(memfd_create);
+#endif
+#ifdef __NR_mincore
+        CASE_SYSCALL_NAME(mincore);
 #endif
 #ifdef __NR_mkdir
         CASE_SYSCALL_NAME(mkdir);
@@ -2518,6 +2526,24 @@ void SeccompPolicy::refuse_writable_file_opens()
 #endif
 }
 
+void SeccompPolicy::refuse_executable_mappings()
+{
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 5));
+    append(SECCOMP_LOAD_ARGUMENT(2));
+    append(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_EXEC));
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    append(SECCOMP_ERRNO(EPERM));
+    append(SECCOMP_LOAD_SYSCALL_NR);
+#ifdef __NR_mmap2
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap2, 0, 5));
+    append(SECCOMP_LOAD_ARGUMENT(2));
+    append(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_EXEC));
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    append(SECCOMP_ERRNO(EPERM));
+    append(SECCOMP_LOAD_SYSCALL_NR);
+#endif
+}
+
 // NB: Seccomp cannot follow the sockaddr pointer that connect() is given, and Landlock does not
 //     mediate UNIX socket connections, so neither mechanism can restrict which endpoint a process
 //     reaches. The domain argument of socket() is the only part of this the kernel lets us filter,
@@ -2834,6 +2860,11 @@ void SeccompPolicy::allow_clocks()
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, restart_syscall);
 }
 
+void SeccompPolicy::allow_random_numbers()
+{
+    SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, getrandom);
+}
+
 void SeccompPolicy::allow_gpu_device_operations()
 {
     // NVIDIA tries to chmod its device nodes. Refuse permission changes with an ordinary
@@ -2896,55 +2927,13 @@ void SeccompPolicy::allow_gpu_device_operations()
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, epoll_wait);
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, epoll_pwait);
 
+    // EGL loaders call mincore() to check that a native display pointer is mapped before they dereference it.
+    SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, mincore);
+
 #ifdef __NR_kcmp
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kcmp, 0, 1));
     append(SECCOMP_ERRNO(ENOSYS));
 #endif
-
-    // VA-API drivers for Intel GPUs ask for System V semaphores as they decode. System V IPC objects live in a namespace
-    // the whole system shares, so refuse all of System V IPC, with an ordinary error rather than killing the process.
-    static constexpr Array system_v_ipc_syscalls {
-#ifdef __NR_semget
-        __NR_semget,
-#endif
-#ifdef __NR_semop
-        __NR_semop,
-#endif
-#ifdef __NR_semtimedop
-        __NR_semtimedop,
-#endif
-#ifdef __NR_semctl
-        __NR_semctl,
-#endif
-#ifdef __NR_shmget
-        __NR_shmget,
-#endif
-#ifdef __NR_shmat
-        __NR_shmat,
-#endif
-#ifdef __NR_shmdt
-        __NR_shmdt,
-#endif
-#ifdef __NR_shmctl
-        __NR_shmctl,
-#endif
-#ifdef __NR_msgget
-        __NR_msgget,
-#endif
-#ifdef __NR_msgsnd
-        __NR_msgsnd,
-#endif
-#ifdef __NR_msgrcv
-        __NR_msgrcv,
-#endif
-#ifdef __NR_msgctl
-        __NR_msgctl,
-#endif
-    };
-    for (auto syscall : system_v_ipc_syscalls) {
-        append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<u32>(syscall), 0, 1));
-        append(SECCOMP_ERRNO(EPERM));
-    }
 }
 
 void SeccompPolicy::allow_process_metadata()
@@ -2957,7 +2946,7 @@ void SeccompPolicy::allow_process_metadata()
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, getegid);
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, getresgid);
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, getresuid);
-    SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, getrandom);
+    allow_random_numbers();
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, gettimeofday);
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, getrlimit);
 #ifdef __NR_prlimit64
@@ -3027,6 +3016,56 @@ void SeccompPolicy::allow_common_runtime()
     allow_prctl();
     allow_exit();
     deny_current_directory_queries();
+    refuse_system_v_ipc();
+}
+
+void SeccompPolicy::refuse_system_v_ipc()
+{
+    // System V IPC objects live in a namespace the whole system shares, so refuse all of System V IPC. But refuse it with an
+    // ordinary error rather than killing the process: VA-API drivers for Intel GPUs ask for semaphores as they decode, and
+    // a library that the system loads into every program can detach shared memory as the process exits.
+    static constexpr Array system_v_ipc_syscalls {
+#ifdef __NR_semget
+        __NR_semget,
+#endif
+#ifdef __NR_semop
+        __NR_semop,
+#endif
+#ifdef __NR_semtimedop
+        __NR_semtimedop,
+#endif
+#ifdef __NR_semctl
+        __NR_semctl,
+#endif
+#ifdef __NR_shmget
+        __NR_shmget,
+#endif
+#ifdef __NR_shmat
+        __NR_shmat,
+#endif
+#ifdef __NR_shmdt
+        __NR_shmdt,
+#endif
+#ifdef __NR_shmctl
+        __NR_shmctl,
+#endif
+#ifdef __NR_msgget
+        __NR_msgget,
+#endif
+#ifdef __NR_msgsnd
+        __NR_msgsnd,
+#endif
+#ifdef __NR_msgrcv
+        __NR_msgrcv,
+#endif
+#ifdef __NR_msgctl
+        __NR_msgctl,
+#endif
+    };
+    for (auto syscall : system_v_ipc_syscalls) {
+        append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<u32>(syscall), 0, 1));
+        append(SECCOMP_ERRNO(EPERM));
+    }
 }
 
 void SeccompPolicy::deny_current_directory_queries()

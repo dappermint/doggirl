@@ -35,8 +35,6 @@ struct DecisionID {
     bool operator==(DecisionID const&) const = default;
 };
 
-// The events of requests that the RequestServers of a session ask the Hub about: those that a page of an extension has a
-// webRequest listener for, and none in a private session.
 struct ObservedEvents {
     bool before_request { false };
     bool before_send_headers { false };
@@ -44,24 +42,26 @@ struct ObservedEvents {
     bool finished { false };
     // The match patterns of the URLs of the requests whose body an onBeforeRequest listener reads, or of more URLs.
     Vector<String> request_body_url_patterns;
+    Vector<String> observed_url_patterns;
 
     bool operator==(ObservedEvents const&) const = default;
 };
 WEBVIEW_API ObservedEvents observed_events(IsPrivate);
-// The match patterns of the URLs whose requests a webRequest listener of an extension may see, whose responses the
-// processes of a session take from no memory cache. None in a private session.
 WEBVIEW_API ReadonlySpan<String> urls_that_extensions_observe(IsPrivate);
 // A page of an extension may have added or removed a webRequest listener, or registered or unregistered content scripts
 // with contentScripts, or gone away.
 void listeners_may_have_changed();
-// An extension may have stopped holding requests for the blocking listeners of its last session, or unloaded, so the
-// events that waited for it go on.
-void start_hold_may_have_ended();
+// An extension may have stopped holding requests for the blocking listeners of its last session, or unloaded, or a
+// document that events wait for may have become active, or been abandoned, so the events that waited go on.
+void hold_may_have_ended();
+// Whether an event of a request is held until the background page of the extension has started.
+WEBVIEW_API bool is_holding_request_for(Extension const&);
 // Calls the callback once an event of a request is held for that, at once if one is.
 void when_request_held_for_testing(Function<void()>);
 void when_no_event_waits_for_testing(URL::URL, Function<void()>);
-// A document of an extension may have gone away, whose webRequest listeners, and content scripts that it registered
-// with contentScripts.register(), are forgotten once the current task ends.
+// A document may have become active, or gone away. Once the current task ends, the events that waited for it go on, and
+// the webRequest listeners of a document of an extension that is gone are forgotten, as are the content scripts that it
+// registered with contentScripts.register().
 void documents_may_have_gone_away();
 
 // The URL of the document that a request of the RequestServer client is for, as far as the Hub knows it.
@@ -73,6 +73,9 @@ Optional<URL::URL> document_url_of_request(int client_id, Optional<u64> page_id,
 struct RequestFrame {
     u64 frame_id { 0 };
     i64 parent_frame_id { -1 };
+    Optional<URL::Origin> document_origin {};
+    Optional<URL::URL> parent_document_url {};
+    Optional<Web::HTML::CrossProcessId> document_id {};
 };
 RequestFrame frame_of_request(int client_id, Optional<u64> page_id, Optional<u64> document_namespace_id, Optional<u64> document_local_id);
 
@@ -87,7 +90,7 @@ RefPtr<Extension> extension_of_client(int client_id);
 
 // A process of a session that is not private asks for the file of an extension that the request is for, which the
 // extension's own blocking listeners may cancel first. The requester is the page, worker or navigation that asks.
-void will_load_extension_resource(ExtensionWebRequest, ResourceRequesterID, Function<void(bool may_load)>);
+WEBVIEW_API void will_load_extension_resource(ExtensionWebRequest, ResourceRequesterID, Function<void(bool may_load)>);
 
 // The request of a RequestServer client of the session is about to start, and waits for the decision.
 void will_start_request(RefPtr<BrowsingSession> const&, int client_id, DecisionID, u64 web_request_chain_id, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);

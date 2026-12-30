@@ -11,11 +11,11 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/ImagePaint.h>
+#include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
@@ -25,6 +25,8 @@ namespace Web::SVG {
 // resolves once the document has loaded completely.
 using SVGImageDecodePromise = Core::Promise<GC::Root<HTML::DecodedImageData>>;
 WEB_API NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page>, URL::URL const&, ReadonlyBytes encoded_svg);
+
+WEB_API NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> render_svg_icon(GC::Ref<Page>, ReadonlyBytes, Gfx::IntSize, CSS::PreferredColorScheme);
 
 // The client of the page of the documents of SVG images, see decode_svg_image().
 class SVGPageClient final : public PageClient {
@@ -55,6 +57,9 @@ public:
     virtual double zoom_level() const override { return 1.0; }
     virtual double device_pixel_ratio() const override { return 1.0; }
     virtual double device_pixels_per_css_pixel() const override { return m_device_pixels_per_css_pixel; }
+    // NB: The document of an image keeps its style between renderings at different scales. So it computes its style for the
+    //     page that shows it, as the style of an element is the same under any transform.
+    virtual double device_pixels_per_css_pixel_for_style() const override { return m_host_page->client().device_pixels_per_css_pixel_for_style(); }
     void set_device_pixels_per_css_pixel(double value) { m_device_pixels_per_css_pixel = value; }
     virtual CSS::PreferredColorScheme preferred_color_scheme() const override { return m_host_page->client().preferred_color_scheme(); }
     virtual CSS::PreferredContrast preferred_contrast() const override { return m_host_page->client().preferred_contrast(); }
@@ -73,6 +78,7 @@ public:
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&, MonotonicTime captured_at)>) override;
 
     void register_svg_image_data(HTML::DecodedImageData&);
+    void record_style_environment_change(DOM::StyleEnvironmentChange);
     HTML::Window& window() const;
 
     GC::Ptr<HTML::DecodedImageData> current_svg_image_data() const { return m_current_svg_image_data.ptr(); }
@@ -99,6 +105,9 @@ private:
     GC::Weak<HTML::DecodedImageData> m_current_svg_image_data;
     size_t m_frame_request_suppression_count { 0 };
 };
+
+// Has the SVG images of the page draw themselves again, as their style reads what changed of the page's environment.
+WEB_API void redraw_svg_images_for_environment_change(Page&, DOM::StyleEnvironmentChange);
 
 class WEB_API ScopedSVGImageDocument {
     AK_MAKE_NONCOPYABLE(ScopedSVGImageDocument);

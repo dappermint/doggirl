@@ -13,6 +13,8 @@
 #[cfg(not(test))]
 pub(crate) mod canvas;
 #[cfg(not(test))]
+pub(crate) mod compositor_memory;
+#[cfg(not(test))]
 pub(crate) mod context;
 #[cfg(not(test))]
 pub(crate) mod drawing_state;
@@ -22,6 +24,7 @@ pub(crate) mod exports;
 pub(crate) mod host;
 #[cfg(not(test))]
 pub(crate) mod path;
+pub(crate) mod pending_segments;
 #[cfg(not(test))]
 pub(crate) mod stream;
 #[cfg(not(test))]

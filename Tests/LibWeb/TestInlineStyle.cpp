@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include "TestPageClient.h"
+#include "StyleTestSupport.h"
+#include <AK/AnyOf.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
+#include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/CSS/SerializationMode.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLDocument.h>
@@ -19,21 +23,6 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 
-static GC::Ref<Web::DOM::Document> create_document()
-{
-    install_font_plugin();
-    (void)Web::Bindings::create_a_window_for_testing();
-    auto client = GC::Heap::the().allocate<TestPageClient>();
-    auto page = Web::Page::create(client);
-    client->m_page = page.ptr();
-    auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
-    page->set_top_level_traversable(traversable);
-    auto document = GC::Ref { *traversable->active_document() };
-    if (!document->body())
-        document->populate_with_html_head_and_body();
-    return document;
-}
-
 TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
 {
     auto document = create_document();
@@ -41,16 +30,16 @@ TEST_CASE(replacing_custom_property_only_inline_blocks_updates_dependent_style)
     auto child = MUST(Web::DOM::create_element(*document, "div"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->body()->append_child(parent));
     MUST(parent->append_child(child));
-    MUST(child->style()->set_property(Web::CSS::PropertyID::Color, "var(--paint, black)"_utf16));
+    child->style()->set_property(Web::CSS::PropertyID::Color, "var(--paint, black)"_utf16);
     document->update_style();
 
     auto replace_block = [&](Utf16View declarations, Utf16View expected_color) {
-        auto block = Web::CSS::CSSStyleProperties::create({}, {});
+        auto block = Web::CSS::CSSStyleProperties::create(*parent);
         block->set_declarations_from_text(declarations);
         parent->set_inline_style(block);
         document->update_style();
-        auto resolved = Web::CSS::CSSStyleProperties::create_resolved_style(Web::DOM::AbstractElement { *child });
-        EXPECT_EQ(resolved->get_property_value("color"_utf16_fly_string), expected_color);
+        auto color = child->computed_style()->computed_style_value(Web::CSS::PropertyID::Color);
+        EXPECT_EQ(color.to_utf16_string(Web::CSS::SerializationMode::ResolvedValue), expected_color);
     };
     replace_block("--paint: red"_utf16, "rgb(255, 0, 0)"_utf16);
     replace_block("--paint: blue"_utf16, "rgb(0, 0, 255)"_utf16);
@@ -94,9 +83,9 @@ TEST_CASE(content_blocking_policy_isolated_between_pages)
     EXPECT(!first_document.content_blocker_style_sheet().is_empty());
     EXPECT(!second_document.content_blocker_style_sheet().is_empty());
     auto site = URL::Parser::basic_parse("https://example.com:8443/"sv).value();
-    first_document.relevant_settings_object().top_level_creation_url = site;
-    second_document.relevant_settings_object().top_level_creation_url = site;
-    first_page->set_content_blocking_policy(true, { { "EXAMPLE.COM."_string } });
+    first_document.relevant_settings_object().set_top_level_creation_url(site);
+    second_document.relevant_settings_object().set_top_level_creation_url(site);
+    first_page->set_content_blocking_policy(true, { { "example.com"_string } });
     EXPECT(!first_page->content_blocking_enabled_for_url(site));
     EXPECT(second_page->content_blocking_enabled_for_url(site));
     EXPECT(first_document.content_blocker_style_sheet().is_empty());
@@ -108,6 +97,17 @@ TEST_CASE(content_blocking_policy_isolated_between_pages)
 }
 
 #ifdef AK_OS_MACOS
+static bool is_installed(Web::DOM::Document& document, Utf16FlyString const& family)
+{
+    auto element = MUST(Web::DOM::create_element(document, "span"_utf16_fly_string, Web::Namespace::HTML));
+    MUST(document.body()->append_child(element));
+    element->style()->set_property(Web::CSS::PropertyID::FontFamily, Utf16String::formatted("'{}'", family));
+    document.update_style();
+    auto installed = family_of_first_available_font(*element->computed_style()) == family;
+    element->remove();
+    return installed;
+}
+
 TEST_CASE(generic_font_families_follow_the_content_language)
 {
     auto document = create_document();
@@ -118,19 +118,18 @@ TEST_CASE(generic_font_families_follow_the_content_language)
     MUST(child->append_child(grandchild));
     auto check = [&](Utf16View language, Utf16FlyString const& expected) {
         child->set_attribute_value(Web::HTML::AttributeNames::lang, language);
+        auto installed = is_installed(document, expected);
         document->update_style();
-        bool installed = false;
-        Gfx::FontDatabase::the().for_each_typeface_with_family_name(expected, [&](auto const&) { installed = true; });
-        auto const& actual = grandchild->computed_style()->font_list().first_available_font().family();
-        EXPECT_EQ(actual, installed ? expected : parent->computed_style()->font_list().first_available_font().family());
+        auto actual = family_of_first_available_font(*grandchild->computed_style());
+        EXPECT_EQ(actual, installed ? expected : family_of_first_available_font(*parent->computed_style()));
     };
 
-    MUST(parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "sans-serif, 'Songti SC'"_utf16));
+    parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "sans-serif, 'Songti SC'"_utf16);
     check("zh"_utf16, "PingFang SC"_utf16_fly_string);
     check("zh-Hant-CN"_utf16, "PingFang TC"_utf16_fly_string);
     check("JA-jp"_utf16, "Hiragino Sans"_utf16_fly_string);
     check("ko"_utf16, "Apple SD Gothic Neo"_utf16_fly_string);
-    MUST(parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "serif, 'Heiti SC'"_utf16));
+    parent->style()->set_property(Web::CSS::PropertyID::FontFamily, "serif, 'Heiti SC'"_utf16);
     check("zh-Hans-TW"_utf16, "Songti SC"_utf16_fly_string);
     check("zh-TW"_utf16, "Songti TC"_utf16_fly_string);
     check("zh-HK"_utf16, "Songti TC"_utf16_fly_string);
@@ -143,19 +142,19 @@ TEST_CASE(generic_fonts_follow_font_feature_values_changes)
     auto document = create_document();
     auto target = MUST(Web::DOM::create_element(*document, "span"_utf16_fly_string, Web::Namespace::HTML));
     MUST(document->body()->append_child(target));
-    MUST(target->style()->set_property(Web::CSS::PropertyID::FontVariantAlternates, "styleset(foo)"_utf16));
+    target->style()->set_property(Web::CSS::PropertyID::FontVariantAlternates, "styleset(foo)"_utf16);
     auto has_styleset = [&] {
         document->update_style();
-        auto const& font = target->computed_style()->font_list().first_available_font();
-        return font.features().contains_slow(Gfx::ShapeFeature { { 's', 's', '0', '1' }, 1 });
+        auto features = first_available_font(*target->computed_style()).request.features;
+        return any_of(features, [](auto const& feature) {
+            return StringView { reinterpret_cast<char const*>(feature.tag), sizeof(feature.tag) } == "ss01"sv && feature.value == 1;
+        });
     };
     auto check = [&](Utf16View language, Utf16View generic, Utf16FlyString const& family) {
-        bool installed = false;
-        Gfx::FontDatabase::the().for_each_typeface_with_family_name(family, [&](auto const&) { installed = true; });
-        if (!installed)
+        if (!is_installed(document, family))
             return;
         target->set_attribute_value(Web::HTML::AttributeNames::lang, language);
-        MUST(target->style()->set_property(Web::CSS::PropertyID::FontFamily, generic));
+        target->style()->set_property(Web::CSS::PropertyID::FontFamily, generic);
         auto style = MUST(Web::DOM::create_element(*document, "style"_utf16_fly_string, Web::Namespace::HTML));
         MUST(style->set_text_content(Utf16String::formatted("@font-feature-values '{}' {{ @styleset {{ foo: 1; }} }}", family)));
         MUST(document->body()->append_child(style));

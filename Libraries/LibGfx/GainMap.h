@@ -7,7 +7,7 @@
 #pragma once
 
 #include <AK/Array.h>
-#include <LibGfx/Bitmap.h>
+#include <AK/Error.h>
 #include <LibIPC/Forward.h>
 
 namespace Gfx {
@@ -26,11 +26,6 @@ struct GainMapMetadata {
     bool is_valid() const;
 };
 
-struct GainMap {
-    NonnullRefPtr<Bitmap> image;
-    GainMapMetadata metadata;
-};
-
 }
 
 namespace IPC {
@@ -39,10 +34,5 @@ template<>
 ErrorOr<void> encode(Encoder&, Gfx::GainMapMetadata const&);
 template<>
 ErrorOr<Gfx::GainMapMetadata> decode(Decoder&);
-
-template<>
-ErrorOr<void> encode(Encoder&, Gfx::GainMap const&);
-template<>
-ErrorOr<Gfx::GainMap> decode(Decoder&);
 
 }

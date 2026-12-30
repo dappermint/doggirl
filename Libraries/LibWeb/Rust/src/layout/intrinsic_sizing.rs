@@ -321,7 +321,7 @@ fn measure_outer_inline_contributions_of_children_ahead(
             let child_facts = NodeFacts::new(pass, child);
             child_facts.is_flow_layout_participant()
                 && !child_facts.is_table_wrapper()
-                && (block_formatting_context::box_avoids_floats_because_it_establishes_formatting_context(pass, child)
+                && (block_formatting_context::box_avoids_floats_because_it_establishes_formatting_context(child_facts)
                     || !is_anonymous_wrapper_without_in_flow_content(pass, child))
         })
         .collect();
@@ -361,7 +361,7 @@ pub(super) fn content_sizes_of_block_container(
                 continue;
             }
             let child_avoids_floats =
-                block_formatting_context::box_avoids_floats_because_it_establishes_formatting_context(&pass, child);
+                block_formatting_context::box_avoids_floats_because_it_establishes_formatting_context(child_facts);
             if !child_avoids_floats && is_anonymous_wrapper_without_in_flow_content(&pass, child) {
                 contributions_of_children.place_floats_among_children_of(
                     &pass,
@@ -629,6 +629,54 @@ pub(super) fn content_sizes_of_orthogonal_flow(
     scope: &ContentSizingScope,
     constraints: ContainingBlockConstraints,
 ) -> sizing_context::ContentInlineSizes {
+    let laid_out = lay_out_orthogonal_flow(pass, scope, constraints, None);
+    let size = laid_out.result.automatic_content_block_size;
+    sizing_context::ContentInlineSizes {
+        sizes: sizing_context::ContentSizes { min: size, max: size },
+        first_line_max_content: FirstLineMaxContent::without_floats(size),
+        dependencies: IntrinsicMeasurementDependencies {
+            percentage_block_size: laid_out.result.depends_on_percentage_block_size
+                || laid_out.own_style_depends_on_percentage_block_size
+                || laid_out.inline_size_is_sized_from_parent_block_size,
+            percentage_inline_basis: laid_out.observes_percentage_inline_basis,
+            block_size: true,
+        },
+    }
+}
+
+/// The baselines of a box that establishes an orthogonal flow, across its block axis as `pass` sees it, as the box is
+/// laid out for its content inline size in `pass`.
+// NB: The box is laid out at the block size it ends up with once its preferred, min and max block sizes apply, rather
+//     than the automatic one its content lays out to, as placing it does. That size aligns its content in its block
+//     axis, and its baselines, measured from the block-start edge of its content box, are turned around within it
+//     where that edge lies on its right side.
+pub(super) fn baselines_of_orthogonal_flow(
+    pass: LayoutPass<'_>,
+    scope: &ContentSizingScope,
+    constraints: ContainingBlockConstraints,
+    content_block_size: CssPixels,
+) -> Option<formatting_context::DerivedBaselines> {
+    let result = lay_out_orthogonal_flow(pass, scope, constraints, Some(content_block_size)).result;
+    let own_frame = formatting_context::frame_established_by(&pass, scope.node);
+    formatting_context::orthogonal_flow_baselines(result.baselines, content_block_size, pass.frame, own_frame)
+}
+
+/// The layout of a box that establishes an orthogonal flow, in its own frame, that measures its content inline size in
+/// its parent's frame, and what that measurement depends on. The box is laid out at its automatic block size, unless
+/// it is given one.
+struct OrthogonalFlowLayout {
+    result: formatting_context::ChildLayoutResult,
+    observes_percentage_inline_basis: bool,
+    own_style_depends_on_percentage_block_size: bool,
+    inline_size_is_sized_from_parent_block_size: bool,
+}
+
+fn lay_out_orthogonal_flow(
+    pass: LayoutPass<'_>,
+    scope: &ContentSizingScope,
+    constraints: ContainingBlockConstraints,
+    content_block_size: Option<CssPixels>,
+) -> OrthogonalFlowLayout {
     let node = scope.node;
     let own_frame = formatting_context::frame_established_by(&pass, node);
     let pass_in_own_frame = pass.in_frame_of(own_frame.writing_mode());
@@ -669,33 +717,34 @@ pub(super) fn content_sizes_of_orthogonal_flow(
         })
     };
     root_cells.set_content_inline_size(inline_size);
-    root_cells.has_definite_block_size = false;
+    match content_block_size {
+        Some(content_block_size) => {
+            root_cells.set_content_block_size(content_block_size);
+            root_cells.has_definite_block_size = true;
+        }
+        None => root_cells.has_definite_block_size = false,
+    }
     let mut input = LayoutInput::new(
         AvailableSpace {
             inline_size: AvailableSize::definite(inline_size),
-            block_size: AvailableSize::Indefinite,
+            block_size: content_block_size.map_or(AvailableSize::Indefinite, AvailableSize::definite),
         },
         constraints_in_own_frame,
         ParticipationInParentFormattingContext::Root,
     );
-    input.sizing.content_block_size_measurement = matches!(
-        formatting_context::independent_formatting_context_type(node, &pass_in_own_frame),
-        formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
-    )
+    input.sizing.content_block_size_measurement = (content_block_size.is_none()
+        && matches!(
+            formatting_context::independent_formatting_context_type(node, &pass_in_own_frame),
+            formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
+        ))
     .then_some(ContentBlockSizeMeasurement::WithLayout);
     let result =
         formatting_context::lay_out_measurement_root_for_its_result(pass_in_own_frame, node, root_cells, input);
-    let size = result.automatic_content_block_size;
-    sizing_context::ContentInlineSizes {
-        sizes: sizing_context::ContentSizes { min: size, max: size },
-        first_line_max_content: FirstLineMaxContent::without_floats(size),
-        dependencies: IntrinsicMeasurementDependencies {
-            percentage_block_size: result.depends_on_percentage_block_size
-                || own_style_depends_on_percentage_block_size
-                || inline_size_is_sized_from_parent_block_size,
-            percentage_inline_basis: observes_percentage_inline_basis,
-            block_size: true,
-        },
+    OrthogonalFlowLayout {
+        result,
+        observes_percentage_inline_basis,
+        own_style_depends_on_percentage_block_size,
+        inline_size_is_sized_from_parent_block_size,
     }
 }
 

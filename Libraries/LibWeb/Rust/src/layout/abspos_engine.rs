@@ -200,6 +200,16 @@ impl<'a> OutOfFlowBox<'a> {
     }
 }
 
+/// An element or pseudo-element that may be an anchor, with the box it would anchor with.
+#[derive(Clone, Copy)]
+struct AnchorCandidate {
+    /// The element, or the generator of the pseudo-element.
+    style_node: StyleNodeID,
+    /// What pseudo-element of `style_node` the candidate is, or 0 for the element itself.
+    generated_for: u8,
+    row: Node,
+}
+
 pub(crate) struct AbsposEngine<'pass> {
     state: &'pass RunState,
     pass: LayoutPass<'pass>,
@@ -207,6 +217,34 @@ pub(crate) struct AbsposEngine<'pass> {
     /// Whether anchor boxes are where their scroll containers have scrolled them to, rather than where they are at
     /// their initial scroll position, as determining position fallback styles sees them.
     sees_scrolled_anchors: core::cell::Cell<bool>,
+}
+
+/// https://drafts.csswg.org/css-sizing-3/#definite
+/// "Additionally, the size of the containing block of an absolutely positioned element is always definite with respect
+///  to that element."
+const PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS: bool = true;
+
+/// Pending children laid out before any of them was placed, with the inputs each was laid out with, in the order they
+/// are placed in.
+#[derive(Default)]
+pub(crate) struct PendingChildrenLaidOutAhead {
+    children: std::collections::VecDeque<(usize, Node, std::sync::Arc<abspos_inputs::AbsposLayoutInputs>)>,
+    runs: formatting_context::ChildRunsLaidOutAhead,
+}
+
+impl PendingChildrenLaidOutAhead {
+    /// The layout of `node`, if it was laid out ahead with the inputs `inputs`.
+    fn take(
+        &mut self,
+        run: &FormattingContextRun,
+        node: Node,
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+    ) -> Option<formatting_context::ChildLayout> {
+        let (index, _, inputs_laid_out_with) = self.children.pop_front_if(|(_, child, _)| *child == node)?;
+        (*inputs_laid_out_with == *inputs)
+            .then(|| self.runs.take(run, index))
+            .flatten()
+    }
 }
 
 impl<'pass> AbsposEngine<'pass> {
@@ -281,34 +319,40 @@ impl<'pass> AbsposEngine<'pass> {
         }
     }
 
-    fn translation_between_payload_resting_spaces(&self, from_space: Node, to_space: Node) -> FfiCssPixelPoint {
-        if from_space == to_space || from_space.is_invalid() || to_space.is_invalid() {
-            return FfiCssPixelPoint::default();
+    fn payload_rect_in_entry_space(&self, mut rect: CssPixelRect, mut from: Node, mut to: Node) -> CssPixelRect {
+        if from.is_invalid() || to.is_invalid() {
+            return rect;
         }
-        let mut merge_point = from_space;
-        while merge_point != to_space && !self.pass.is_ancestor(merge_point, to_space, self.state.root()) {
-            merge_point = self.placement_containing_block(merge_point);
-            assert!(!merge_point.is_invalid());
+        // A pending fragment still holds its rects in its own writing mode until placement propagates them.
+        let frame = formatting_context::frame_established_by(&self.pass, from);
+        if frame != self.pass.frame
+            && let Some(cells) = self
+                .placed_box_fragments()
+                .cells_of_placed_containing_block(from, frame)
+        {
+            let size = frame.size_to_physical(cells.content_inline_size, cells.content_block_size);
+            rect = frame.rect_in(rect, self.pass.frame, size);
         }
-        let offset_relative_to_merge_point = |descendant: Node| {
-            let mut offset = FfiCssPixelPoint::default();
-            let mut current = descendant;
-            while current != merge_point {
-                let content_offset = self
-                    .placement_of(current)
-                    .map_or(FfiCssPixelPoint::default(), |placement| {
-                        placement.content_offset_in_containing_block
-                    });
-                offset = formatting_context::point_add(offset, content_offset);
-                current = self.placement_containing_block(current);
-                assert!(!current.is_invalid());
+        let mut from_offset = FfiCssPixelPoint::default();
+        let mut to_offset = FfiCssPixelPoint::default();
+        // Each containing block precedes the box it contains in tree order. Advancing the later box can't skip
+        // a common containing block, even when a fixed box skips a positioned ancestor.
+        while from != to {
+            let (space, offset) = if self.pass.is_before(from, to) {
+                (&mut to, &mut to_offset)
+            } else {
+                (&mut from, &mut from_offset)
+            };
+            if let Some(placement) = self.placement_of(*space) {
+                *offset = formatting_context::point_add(*offset, placement.content_offset_in_containing_block);
             }
-            offset
-        };
-        formatting_context::point_sub(
-            offset_relative_to_merge_point(from_space),
-            offset_relative_to_merge_point(to_space),
-        )
+            *space = self.placement_containing_block(*space);
+            assert!(!space.is_invalid());
+        }
+        let translation = formatting_context::point_sub(from_offset, to_offset);
+        rect.x += translation.x;
+        rect.y += translation.y;
+        rect
     }
 
     /// The fragments of the run this engine lays out boxes in, where its placements are kept.
@@ -510,15 +554,102 @@ impl AbsposEngine<'_> {
             //     when the nearest element that scopes its name around it also scopes the name around the querier.
             let querier_scope =
                 querier_scope_start.and_then(|start| self.nearest_anchor_scope(start, anchor_name, scope_host));
-            let found = arena.last_element_with_anchor_name(scope_host, anchor_name, |&element| {
-                self.anchor_is_acceptable(arena.bound_row(element), positioned_box, containing_block)
-                    && self.nearest_anchor_scope(element, anchor_name, scope_host) == querier_scope
-            });
-            if let Some(element) = found {
-                return Some(arena.bound_row(element));
+            let found = arena
+                .last_element_with_anchor_name(scope_host, anchor_name, |&element| {
+                    self.anchor_is_acceptable(arena.bound_row(element), positioned_box, containing_block)
+                        && self.nearest_anchor_scope(element, anchor_name, scope_host) == querier_scope
+                })
+                .map(|element| AnchorCandidate {
+                    style_node: element,
+                    generated_for: 0,
+                    row: arena.bound_row(element),
+                });
+            // NB: A pseudo-element is in the tree scope of its generator, and inside its generator's anchor-scope. One
+            //     whose own anchor-scope covers the name keeps it from everything, since nothing queries from inside a
+            //     pseudo-element.
+            let found_pseudo_element = arena
+                .pseudo_element_rows_with_anchor_name(anchor_name)
+                .filter(|&(generator, row)| {
+                    arena.tree_scope_host(generator) == scope_host
+                        && !arena.node_style_if_live(row).is_some_and(|style| {
+                            let anchor = style.anchor();
+                            anchor.anchor_scope_all || anchor.anchor_scope_names.raws().contains(&anchor_name)
+                        })
+                        && self.anchor_is_acceptable(row, positioned_box, containing_block)
+                        && self.nearest_anchor_scope(generator, anchor_name, scope_host) == querier_scope
+                })
+                .map(|(generator, row)| AnchorCandidate {
+                    style_node: generator,
+                    generated_for: arena.data(row).generated_for.get(),
+                    row,
+                })
+                .reduce(|last, candidate| {
+                    if self.anchor_candidate_precedes(last, candidate) {
+                        candidate
+                    } else {
+                        last
+                    }
+                });
+            let found = match (found, found_pseudo_element) {
+                (Some(element), Some(pseudo_element)) if self.anchor_candidate_precedes(element, pseudo_element) => {
+                    Some(pseudo_element)
+                }
+                (Some(element), _) => Some(element),
+                (None, pseudo_element) => pseudo_element,
+            };
+            if let Some(found) = found {
+                return Some(found.row);
             }
             scope_host = arena.tree_scope_host(scope_host?);
         }
+    }
+
+    /// Whether the anchor candidate `a` comes before `b` in tree order, where a pseudo-element comes in its place among
+    /// its generator's contents: ::marker and ::before before the generator's children, ::after after them.
+    /// NB: The layout order of boxes is not tree order, as the top layer comes in the order it was added to.
+    fn anchor_candidate_precedes(&self, a: AnchorCandidate, b: AnchorCandidate) -> bool {
+        use super::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER};
+        // NB: Where a candidate comes among the contents of its node, with children between 3 and 4.
+        let place = |candidate: AnchorCandidate| match candidate.generated_for {
+            0 => 0,
+            GENERATED_FOR_MARKER => 1,
+            GENERATED_FOR_BEFORE => 2,
+            GENERATED_FOR_AFTER => 4,
+            _ => 3,
+        };
+        let (a_place, b_place) = (place(a), place(b));
+        self.pass.arena().with_style_store(|engine| {
+            if a.style_node == b.style_node {
+                return a_place < b_place;
+            }
+            let chain = |node: StyleNodeID| {
+                std::iter::successors(Some(node), |&node| engine.dom_parent(node))
+                    .collect::<smallvec::SmallVec<[StyleNodeID; 32]>>()
+            };
+            let (a_chain, b_chain) = (chain(a.style_node), chain(b.style_node));
+            // Walk both from the root end to where they part.
+            let shared = a_chain
+                .iter()
+                .rev()
+                .zip(b_chain.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if shared == 0 {
+                return false;
+            }
+            // NB: A candidate on an ancestor comes before the descendant's, unless it comes after the children.
+            if shared == a_chain.len() {
+                return a_place < 4;
+            }
+            if shared == b_chain.len() {
+                return b_place == 4;
+            }
+            let (left, right) = (a_chain[a_chain.len() - shared - 1], b_chain[b_chain.len() - shared - 1]);
+            std::iter::successors(engine.next_sibling_in_dom_order(left), |&sibling| {
+                engine.next_sibling_in_dom_order(sibling)
+            })
+            .any(|sibling| sibling == right)
+        })
     }
 
     /// The nearest inclusive ancestor of `element` whose anchor-scope covers `anchor_name`, among the elements of the
@@ -598,8 +729,7 @@ impl AbsposEngine<'_> {
             .fragments
             .and_then(|fragments| fragments.find_anchor_candidate(anchor_box))
             .expect("an accepted anchor is placed in the draining subtree and propagated here");
-        let fold_into_entry_space =
-            self.translation_between_payload_resting_spaces(coordinate_space_box, entry_coordinate_space_box);
+        let rect = self.payload_rect_in_entry_space(rect, coordinate_space_box, entry_coordinate_space_box);
         // NB: Placement compensates only for the scroll of the default anchor, and shifts the anchors in its scroll
         //     container along with it, so only those are moved here, each by what moves the default anchor. The others
         //     stay where placement sees them.
@@ -618,10 +748,10 @@ impl AbsposEngine<'_> {
             CssPixelPoint::default()
         };
         CssPixelRect {
-            x: rect.x + fold_into_entry_space.x - entry_containing_block_geometry.content_origin_in_entry_space.x
+            x: rect.x - entry_containing_block_geometry.content_origin_in_entry_space.x
                 + entry_containing_block_geometry.padding_left
                 - scroll_offset.x,
-            y: rect.y + fold_into_entry_space.y - entry_containing_block_geometry.content_origin_in_entry_space.y
+            y: rect.y - entry_containing_block_geometry.content_origin_in_entry_space.y
                 + entry_containing_block_geometry.padding_top
                 - scroll_offset.y,
             width: rect.width,
@@ -852,7 +982,7 @@ impl AbsposEngine<'_> {
                 Some(resolve_anchor_non_math_function),
             )
         };
-        result.resolved.then(|| CssPixels::truncated_value_for(result.value))
+        result.map(CssPixels::truncated_value_for)
     }
 
     fn resolve_anchor_insets(
@@ -912,22 +1042,11 @@ impl AbsposEngine<'_> {
         entry_containing_block_geometry: &ContainingBlockGeometry,
         entry_coordinate_space_box: Node,
     ) -> (Option<formatting_context::ResolvedAnchorInsets>, AnchorResolutionState) {
-        let style = self.style(node);
-        if ![
-            style.inset_top(),
-            style.inset_right(),
-            style.inset_bottom(),
-            style.inset_left(),
-        ]
-        .into_iter()
-        .any(style_values::InsetValue::contains_anchor_function)
-        {
+        let facts = self.facts(node);
+        if containing_block.is_invalid() || !facts.insets_use_anchor_functions() {
             return (None, AnchorResolutionState::NO_SCROLL_SHIFT);
         }
-
-        if containing_block.is_invalid() {
-            return (None, AnchorResolutionState::NO_SCROLL_SHIFT);
-        }
+        let style = facts.style();
         let containing_block_geometry = *entry_containing_block_geometry;
         let default_anchor_box = self.default_anchor(node).unwrap_or(NodeSlotId::INVALID);
         let mut resolution_state = AnchorResolutionState {
@@ -1791,9 +1910,9 @@ pub(crate) enum AutoMarginOverflow {
 }
 
 impl AutoMarginOverflow {
-    fn distribute(self, remainder: CssPixels) -> (CssPixels, CssPixels) {
+    fn distribute(remainder: CssPixels, overflow: impl FnOnce() -> Self) -> (CssPixels, CssPixels) {
         if remainder < CssPixels::default() {
-            match self {
+            match overflow() {
                 Self::LowSide => return (remainder, CssPixels::default()),
                 Self::HighSide => return (CssPixels::default(), remainder),
                 Self::Split => {}
@@ -1814,7 +1933,6 @@ pub(crate) struct AxisEquation {
     pub(crate) margin_start: AutoPx,
     pub(crate) margin_end: AutoPx,
     pub(crate) borders_and_paddings: CssPixels,
-    pub(crate) auto_margin_overflow: AutoMarginOverflow,
 }
 
 impl AxisEquation {
@@ -1847,7 +1965,12 @@ impl AxisEquation {
     /// static position where both insets are auto. An over-constrained equation keeps both insets as specified, since
     /// their resolved values are then their computed values.
     /// https://drafts.csswg.org/cssom/#resolved-value-special-case-property-like-top
-    fn solve(self, size: CssPixels, static_offset: impl FnOnce() -> CssPixels) -> AxisSolution {
+    fn solve(
+        self,
+        size: CssPixels,
+        static_offset: impl FnOnce() -> CssPixels,
+        auto_margin_overflow: impl FnOnce() -> AutoMarginOverflow,
+    ) -> AxisSolution {
         let Self {
             mut start,
             mut end,
@@ -1867,7 +1990,9 @@ impl AxisEquation {
         }
         if margin_start.is_none() && margin_end.is_none() {
             let remainder = available - auto_px_value(start) - auto_px_value(end);
-            let (start_margin, end_margin) = self.auto_margin_overflow.distribute(remainder);
+            // Only negative free space shared by two auto margins needs the
+            // writing mode and direction of the containing block.
+            let (start_margin, end_margin) = AutoMarginOverflow::distribute(remainder, auto_margin_overflow);
             margin_start = Some(start_margin);
             margin_end = Some(end_margin);
         }
@@ -2015,18 +2140,12 @@ impl AbsposEngine<'_> {
     /// The absolute positioning equation of the box along an axis, whose percentage margins resolve against
     /// `margin_basis`.
     fn axis_equation(
-        &self,
-        sized: OutOfFlowBox<'_>,
-        inputs: &abspos_inputs::AbsposLayoutInputs,
+        used: &Cell<used_values::RootInputCells>,
+        style: StyleValues<'_>,
         axis: SizingAxis,
         containing_block_size: CssPixels,
         margin_basis: CssPixels,
-        auto_margin_overflow: AutoMarginOverflow,
     ) -> AxisEquation {
-        let style = self
-            .style_of(sized)
-            .with_resolved_insets(inputs.resolved_anchor_insets.as_ref());
-        let used = sized.cells;
         let (start, end, margin_start, margin_end, borders_and_paddings) = axis.select(
             (
                 style.inset_left(),
@@ -2050,7 +2169,6 @@ impl AbsposEngine<'_> {
             margin_start: resolve_margin_or_auto(margin_start, margin_basis),
             margin_end: resolve_margin_or_auto(margin_end, margin_basis),
             borders_and_paddings,
-            auto_margin_overflow,
         }
     }
 
@@ -2153,13 +2271,12 @@ impl AbsposEngine<'_> {
             return false;
         }
         let containing_block_inline_size = available_space.inline_size.to_px_or_zero();
-        let inline_equation = self.axis_equation(
-            sized,
-            inputs,
+        let inline_equation = Self::axis_equation(
+            sized.cells,
+            style.with_resolved_insets(inputs.resolved_anchor_insets.as_ref()),
             SizingAxis::Inline,
             containing_block_inline_size,
             containing_block_inline_size,
-            self.auto_margin_overflow(inputs.containing_block, SizingAxis::Inline),
         );
         self.sizes_to_fit_content(sized, inline_equation, true)
     }
@@ -2177,13 +2294,12 @@ impl AbsposEngine<'_> {
         if !style.height().is_auto() {
             return None;
         }
-        let equation = self.axis_equation(
-            sized,
-            inputs,
+        let equation = Self::axis_equation(
+            sized.cells,
+            style.with_resolved_insets(inputs.resolved_anchor_insets.as_ref()),
             SizingAxis::Block,
             available_space.block_size.to_px_or_zero(),
             available_space.inline_size.to_px_or_zero(),
-            self.auto_margin_overflow(inputs.containing_block, SizingAxis::Block),
         );
         if self.sizes_to_fit_content(sized, equation, false) {
             return None;
@@ -2315,6 +2431,14 @@ impl AbsposEngine<'_> {
             );
         }
         sized.cells.set_content_inline_size(inline_size);
+        // A definite length has no size limits transferred from the block
+        // axis. With the initial limits there is no clamping to do either.
+        if style.unresolved_width().is_length()
+            && style.max_width().is_none()
+            && sizing_context::is_plain_auto(style.min_width())
+        {
+            return inline_size;
+        }
         if !sizing.should_treat_max_inline_size_as_none(node, available_space.inline_size, constraints) {
             inline_size = inline_size.min(inner_size(style.max_width()));
         }
@@ -2362,17 +2486,16 @@ impl AbsposEngine<'_> {
         available_space: AvailableSpace,
         constraints: ContainingBlockConstraints,
         inputs: &abspos_inputs::AbsposLayoutInputs,
-        auto_margin_overflow: AutoMarginOverflow,
     ) {
+        let style = self.style_of(sized);
         let content_sizes_asked_for_before = self.state.content_sizes_asked_for();
         let containing_block_inline_size = available_space.inline_size.to_px_or_zero();
-        let equation = self.axis_equation(
-            sized,
-            inputs,
+        let equation = Self::axis_equation(
+            sized.cells,
+            style.with_resolved_insets(inputs.resolved_anchor_insets.as_ref()),
             SizingAxis::Inline,
             containing_block_inline_size,
             containing_block_inline_size,
-            auto_margin_overflow,
         );
         let sizing = self.sizing();
         let uses_replaced_size =
@@ -2382,7 +2505,7 @@ impl AbsposEngine<'_> {
         let inline_size = if uses_replaced_size {
             // NB: A stretch inline size fills the inset-modified containing block, which replaced element sizing does
             //     not know about.
-            let width = self.style_of(sized).width();
+            let width = style.width();
             if width.is_stretch() {
                 self.calculate_inner_size(sized, SizingAxis::Inline, width, available_space, constraints, inputs)
             } else if self.uses_ratio_only_replaced_size(sized) {
@@ -2405,18 +2528,33 @@ impl AbsposEngine<'_> {
         };
         let used = sized.cells;
         used.set_content_inline_size(inline_size);
-        let solution = equation.solve(inline_size, || {
-            self.static_offset(sized, static_position_rect_for_sizing(inputs))
-                .inline_offset
-        });
-        Self::set_used_inline_insets(sized, solution.start, solution.end);
-        let follows_layout_input = !uses_replaced_size
-            && self.state.content_sizes_asked_for() == content_sizes_asked_for_before
-            && self.containing_block_alone_lays_out(sized.node, inputs);
+        self.solve_inline_margins_and_insets(sized, inputs, equation, inline_size);
+        let follows_layout_input =
+            !uses_replaced_size && self.state.content_sizes_asked_for() == content_sizes_asked_for_before;
         used.update_cells(|cells| {
+            cells.note_size_follows_layout_input(fragment_tree::SizeHeld::INLINE, follows_layout_input);
+        });
+    }
+
+    fn solve_inline_margins_and_insets(
+        &self,
+        sized: OutOfFlowBox<'_>,
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+        equation: AxisEquation,
+        inline_size: CssPixels,
+    ) {
+        let solution = equation.solve(
+            inline_size,
+            || {
+                self.static_offset(sized, static_position_rect_for_sizing(inputs))
+                    .inline_offset
+            },
+            || self.auto_margin_overflow(inputs.containing_block, SizingAxis::Inline),
+        );
+        Self::set_used_inline_insets(sized, solution.start, solution.end);
+        sized.cells.update_cells(|cells| {
             cells.margin_left = solution.margin_start;
             cells.margin_right = solution.margin_end;
-            cells.note_size_follows_layout_input(fragment_tree::SizeHeld::INLINE, follows_layout_input);
         });
     }
 
@@ -2431,6 +2569,11 @@ impl AbsposEngine<'_> {
     ) -> fragment_tree::SizeHeld {
         use fragment_tree::SizeHeld;
         let mut held = metrics.sizes_following_layout_input();
+        // The size in either axis can stand only if the containing block
+        // alone lays out the box. Check this once, after both sizing passes.
+        if !self.containing_block_alone_lays_out(node, inputs) {
+            return held.without(SizeHeld::INLINE.with(SizeHeld::BLOCK));
+        }
         let style = self.style(node);
         let (inline_axis_has_inset, block_axis_has_inset) = inputs.containing_block_info.axes_placed_by_own_insets();
         // NB: A size that stretches from the static position of the box moves with the boxes that give it that
@@ -2447,10 +2590,7 @@ impl AbsposEngine<'_> {
         if block_size_stretches_from_static_position {
             held = held.without(SizeHeld::BLOCK);
         }
-        if inline_size_stretches_from_static_position
-            || block_size_stretches_from_static_position
-            || !self.containing_block_alone_lays_out(node, inputs)
-        {
+        if inline_size_stretches_from_static_position || block_size_stretches_from_static_position {
             return held;
         }
         // NB: No float reaches into an absolutely positioned box, and no margin of its contents collapses with one of
@@ -2484,34 +2624,12 @@ impl AbsposEngine<'_> {
     /// - a box with a preferred aspect ratio, which may take one size from the other.
     fn containing_block_alone_lays_out(&self, node: Node, inputs: &abspos_inputs::AbsposLayoutInputs) -> bool {
         let facts = self.facts(node);
-        let style = self.style(node);
+        let style = facts.style();
         // NB: A size or a margin that asks for the size of an anchor takes its fallback while there is no anchor, and
         //     the size of the anchor once another box becomes one.
-        let asks_for_anchor_size = [
-            style.unresolved_width(),
-            style.unresolved_min_width(),
-            style.unresolved_max_width(),
-            style.unresolved_height(),
-            style.unresolved_min_height(),
-            style.unresolved_max_height(),
-        ]
-        .iter()
-        .any(|size| size.contains_anchor_function())
-            || [
-                style.unresolved_margin_top(),
-                style.unresolved_margin_right(),
-                style.unresolved_margin_bottom(),
-                style.unresolved_margin_left(),
-            ]
-            .iter()
-            .any(|margin| {
-                margin
-                    .length_percentage()
-                    .is_some_and(|length_percentage| length_percentage.contains_anchor_function())
-            });
         self.pass.frame == geometry::Frame::PHYSICAL
             && inputs.frame == geometry::Frame::PHYSICAL
-            && !asks_for_anchor_size
+            && !super::node_facts::style_sizes_use_anchor_functions(*style)
             && inputs.inline_containing_block.is_invalid()
             && inputs.resolved_anchor_insets.is_none()
             && inputs.resolved_anchor_sizes.is_empty()
@@ -2629,6 +2747,15 @@ impl AbsposEngine<'_> {
             )
         };
         // NB: Resolving the preferred size resolves a calc-size() in it already.
+        // A specified length never stretches between insets or takes its
+        // size from the contents, even with both insets specified.
+        if style.unresolved_height().is_length()
+            && style.max_height().is_none()
+            && sizing_context::is_plain_auto(style.min_height())
+            && !self.facts(sized.node).is_table_wrapper()
+        {
+            return Ok(inner_size(style.height()));
+        }
         let treats_block_size_as_auto =
             sizing.should_treat_block_size_as_auto(sized.sized_box(), available_space, constraints);
         let block_size = if self.facts(sized.node).is_table_wrapper() {
@@ -2731,21 +2858,20 @@ impl AbsposEngine<'_> {
         constraints: ContainingBlockConstraints,
         inputs: &abspos_inputs::AbsposLayoutInputs,
         pass: BlockSizePass,
-        auto_margin_overflow: AutoMarginOverflow,
     ) {
+        let style = self.style_of(sized);
         let content_sizes_asked_for_before = self.state.content_sizes_asked_for();
         let sizing = self.sizing();
         let is_replaced = sizing.box_is_sized_as_replaced_element(sized.sized_box(), available_space, constraints);
         let containing_block_block_size = available_space.block_size.to_px_or_zero();
         // https://drafts.csswg.org/css-box-4/#margin-physical
         // Percentages refer to the logical width of the containing block.
-        let equation = self.axis_equation(
-            sized,
-            inputs,
+        let equation = Self::axis_equation(
+            sized.cells,
+            style.with_resolved_insets(inputs.resolved_anchor_insets.as_ref()),
             SizingAxis::Block,
             containing_block_block_size,
             available_space.inline_size.to_px_or_zero(),
-            auto_margin_overflow,
         );
         let is_replaced = is_replaced
             && !self.inline_size_transfers_from_stretched_block_size(sized, inputs, available_space, equation)
@@ -2758,7 +2884,7 @@ impl AbsposEngine<'_> {
         let block_size = resolved_block_size.map_or_else(|minimum| minimum, Some);
         let used = sized.cells;
         used.set_content_block_size(auto_px_value(block_size));
-        let height = self.style_of(sized).height();
+        let height = style.height();
         if height.is_auto() && matches!(pass, BlockSizePass::BeforeInsideLayout { .. }) {
             // https://drafts.csswg.org/css-sizing-4/#aspect-ratio-automatic
             // A block size transferred through the preferred aspect ratio from a definite inline size is definite, so
@@ -2781,15 +2907,8 @@ impl AbsposEngine<'_> {
         if !height.is_intrinsic_sizing_constraint() {
             used.update_cells(|cells| cells.has_definite_block_size = true);
         }
-        let solution = match resolved_block_size {
-            Ok(block_size) => equation.solve(block_size, || {
-                self.static_offset(sized, static_position_rect_for_sizing(inputs))
-                    .block_offset
-            }),
-            Err(_) => equation.unresolved(),
-        };
-        Self::set_used_block_insets(sized, solution.start, solution.end);
-        let style = *self.style_of(sized);
+        self.solve_block_margins_and_insets(sized, inputs, equation, resolved_block_size.ok());
+        let style = *style;
         let (min_height, max_height) = (style.min_height(), style.max_height());
         let fits_content = height.is_auto() && self.sizes_to_fit_content(sized, equation, false);
         // NB: The run of the box gives it a block size that fits its contents without a size being asked for here.
@@ -2799,8 +2918,7 @@ impl AbsposEngine<'_> {
             && [height, min_height, max_height]
                 .iter()
                 .all(|size| !size.is_intrinsic_sizing_constraint() && size.calc_size().is_none())
-            && self.state.content_sizes_asked_for() == content_sizes_asked_for_before
-            && self.containing_block_alone_lays_out(sized.node, inputs);
+            && self.state.content_sizes_asked_for() == content_sizes_asked_for_before;
         // NB: Only a length resolves without the block size of the containing block. A percentage needs it, and so
         //     does an automatic block size that fills the space between two insets. A calc-size() may hold a
         //     percentage whatever its basis is.
@@ -2811,13 +2929,36 @@ impl AbsposEngine<'_> {
             || !(min_height.is_auto() || min_height.is_length())
             || !(max_height.is_none() || max_height.is_length());
         used.update_cells(|cells| {
-            cells.margin_top = solution.margin_start;
-            cells.margin_bottom = solution.margin_end;
             cells.note_size_follows_layout_input(fragment_tree::SizeHeld::BLOCK, follows_layout_input);
             cells.note_size_follows_layout_input(
                 fragment_tree::SizeHeld::TAKES_IN_BLOCK_SIZE_OF_CONTAINING_BLOCK,
                 took_in_block_size_of_containing_block,
             );
+        });
+    }
+
+    fn solve_block_margins_and_insets(
+        &self,
+        sized: OutOfFlowBox<'_>,
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+        equation: AxisEquation,
+        block_size: Option<CssPixels>,
+    ) {
+        let solution = match block_size {
+            Some(block_size) => equation.solve(
+                block_size,
+                || {
+                    self.static_offset(sized, static_position_rect_for_sizing(inputs))
+                        .block_offset
+                },
+                || self.auto_margin_overflow(inputs.containing_block, SizingAxis::Block),
+            ),
+            None => equation.unresolved(),
+        };
+        Self::set_used_block_insets(sized, solution.start, solution.end);
+        sized.cells.update_cells(|cells| {
+            cells.margin_top = solution.margin_start;
+            cells.margin_bottom = solution.margin_end;
         });
     }
 }
@@ -2838,15 +2979,15 @@ impl<'pass> AbsposEngine<'pass> {
         let (available_space, constraints) = out_of_flow_root_space(inputs);
         let containing_block_inline_size = available_space.inline_size.to_px_or_zero();
         let resolved = inputs.resolved_anchor_insets.as_ref();
+        let facts = self.facts(node);
         debug_assert!(
-            resolved.is_some()
-                || !(self.style_of(sized).inset_top().contains_anchor_function()
-                    || self.style_of(sized).inset_right().contains_anchor_function()
-                    || self.style_of(sized).inset_bottom().contains_anchor_function()
-                    || self.style_of(sized).inset_left().contains_anchor_function()),
+            resolved.is_some() || !facts.insets_use_anchor_functions(),
             "an out-of-flow root with anchor() insets must arrive with their resolutions"
         );
-        let style = self.style_of(sized).with_resolved_insets(resolved);
+        let style = facts
+            .style()
+            .with_anchor_resolved_values(sized.anchor_resolved_values)
+            .with_resolved_insets(resolved);
         sized.cells.update_cells(|cells| {
             cells.border_left = style.border_left_width();
             cells.border_right = style.border_right_width();
@@ -2858,19 +2999,35 @@ impl<'pass> AbsposEngine<'pass> {
             cells.padding_bottom = style.padding_bottom().to_px(containing_block_inline_size);
         });
 
-        self.compute_inline_size(
-            sized,
-            available_space,
-            constraints,
-            inputs,
-            self.auto_margin_overflow(inputs.containing_block, SizingAxis::Inline),
-        );
-        let fc_type = formatting_context::formatting_context_type_created_by_box(self.facts(node));
+        // Two specified lengths with their initial limits decide both axes of a
+        // normal box. Neither its contents nor an inset can change its size.
+        if style.unresolved_width().is_length()
+            && style.unresolved_height().is_length()
+            && sized.anchor_resolved_values.is_none()
+            && sizing_context::is_plain_auto(style.unresolved_min_width())
+            && style.unresolved_max_width().is_none()
+            && sizing_context::is_plain_auto(style.unresolved_min_height())
+            && style.unresolved_max_height().is_none()
+            && !facts.is_table_wrapper()
+            && !facts.has_auto_content_box_size()
+            && !facts.has_preferred_aspect_ratio()
+            && facts.default_preferred_width().is_none()
+        {
+            self.size_from_lengths(sized, style, inputs, available_space, constraints);
+            return None;
+        }
+        self.compute_inline_size(sized, available_space, constraints, inputs);
+        // Only a child about to lay out its contents can resolve its own auto height.
+        let fc_type = if inside_layout_follows && sizing_context::is_plain_auto(style.height()) {
+            formatting_context::formatting_context_type_created_by_box(facts)
+        } else {
+            None
+        };
         let flex_self_resolution_space = AvailableSpace {
             inline_size: AvailableSize::definite(sized.cells.content_inline_size()),
             block_size: AvailableSize::Indefinite,
         };
-        let inside_layout_resolves_automatic_block_size = inside_layout_follows
+        let inside_layout_resolves_automatic_block_size = fc_type.is_some()
             && self.inside_layout_resolves_automatic_block_size(
                 sized,
                 style,
@@ -2887,24 +3044,17 @@ impl<'pass> AbsposEngine<'pass> {
             BlockSizePass::BeforeInsideLayout {
                 inside_layout_resolves_automatic_block_size,
             },
-            self.auto_margin_overflow(inputs.containing_block, SizingAxis::Block),
         );
 
-        if self.sizing().establishes_orthogonal_flow(node)
-            && style.width().is_auto()
+        if style.width().is_auto()
+            && geometry::Frame::of(style.writing_mode()).is_orthogonal_to(self.pass.frame)
             && !self
                 .sizing()
                 .box_is_sized_as_replaced_element(sized.sized_box(), available_space, constraints)
         {
             // The frame's block size is the orthogonal box's inline size. Its content-based block size depends on
             // wrapping at that resolved size.
-            self.compute_inline_size(
-                sized,
-                available_space,
-                constraints,
-                inputs,
-                self.auto_margin_overflow(inputs.containing_block, SizingAxis::Inline),
-            );
+            self.compute_inline_size(sized, available_space, constraints, inputs);
         }
 
         {
@@ -2913,9 +3063,9 @@ impl<'pass> AbsposEngine<'pass> {
                 used.update_cells(|cells| cells.has_definite_inline_size = true);
             }
         }
-        if !self.facts(node).creates_block_formatting_context() {
+        if !facts.creates_block_formatting_context() {
             let block_size_resolved_from_aspect_ratio = style.height().is_auto()
-                && self.facts(node).has_preferred_aspect_ratio()
+                && facts.has_preferred_aspect_ratio()
                 && sized.cells.has_definite_inline_size();
             let used = sized.cells;
             used.update_cells(|cells| cells.has_definite_inline_size = true);
@@ -2933,6 +3083,42 @@ impl<'pass> AbsposEngine<'pass> {
         .then_some(flex_self_resolution_space)
     }
 
+    fn size_from_lengths(
+        &self,
+        sized: OutOfFlowBox<'_>,
+        style: StyleValues<'_>,
+        inputs: &abspos_inputs::AbsposLayoutInputs,
+        available_space: AvailableSpace,
+        constraints: ContainingBlockConstraints,
+    ) {
+        use fragment_tree::SizeHeld;
+        let sizing = self.sizing();
+        let inline_basis = available_space.inline_size.to_px_or_zero();
+        let block_basis = available_space.block_size.to_px_or_zero();
+        let used = sized.cells;
+
+        let inline_size = sizing.calculate_inner_inline_size(
+            sized.sized_box(),
+            available_space.inline_size,
+            style.width(),
+            constraints,
+        );
+        used.set_content_inline_size(inline_size);
+        let equation = Self::axis_equation(used, style, SizingAxis::Inline, inline_basis, inline_basis);
+        self.solve_inline_margins_and_insets(sized, inputs, equation, inline_size);
+
+        let block_size =
+            sizing.calculate_inner_block_size(sized.sized_box(), available_space, style.height(), constraints);
+        used.set_content_block_size(block_size);
+        used.update_cells(|cells| {
+            cells.has_definite_block_size = true;
+            cells.note_size_follows_layout_input(SizeHeld::INLINE.with(SizeHeld::BLOCK), true);
+            cells.note_size_follows_layout_input(SizeHeld::TAKES_IN_BLOCK_SIZE_OF_CONTAINING_BLOCK, false);
+        });
+        let equation = Self::axis_equation(used, style, SizingAxis::Block, block_basis, inline_basis);
+        self.solve_block_margins_and_insets(sized, inputs, equation, Some(block_size));
+    }
+
     fn inside_layout_resolves_automatic_block_size(
         &self,
         sized: OutOfFlowBox<'_>,
@@ -2945,8 +3131,7 @@ impl<'pass> AbsposEngine<'pass> {
         let node = sized.node;
         let sizing = self.sizing();
         let facts = self.facts(node);
-        if !crate::layout::sizing_context::is_plain_auto(style.height())
-            || (!style.inset_top().is_auto() && !style.inset_bottom().is_auto())
+        if (!style.inset_top().is_auto() && !style.inset_bottom().is_auto())
             || sizing.establishes_orthogonal_flow(node)
             || facts.has_preferred_aspect_ratio()
             || facts.node_has_size_containment()
@@ -3010,7 +3195,6 @@ impl<'pass> AbsposEngine<'pass> {
                 constraints,
                 inputs,
                 BlockSizePass::AfterInsideLayout { inside_layout },
-                self.auto_margin_overflow(inputs.containing_block, SizingAxis::Block),
             );
         }
 
@@ -3280,7 +3464,12 @@ impl<'pass> AbsposEngine<'pass> {
         let style = self.style_of(sized);
         let container_start_is_low =
             !inline_axis || containing_block.is_invalid() || !self.style(containing_block).inline_axis_is_reverse();
-        Some(keyword.resolve(
+        let is_last_baseline = if inline_axis {
+            SelfKeyword::justify_self_is_last_baseline(*style, None)
+        } else {
+            SelfKeyword::align_self_is_last_baseline(*style, None)
+        };
+        let alignment = keyword.resolve(
             safety,
             AxisDirections {
                 self_start_is_low: geometry::start_is_low_side_in_frame(
@@ -3292,7 +3481,11 @@ impl<'pass> AbsposEngine<'pass> {
                 // NB: Along the inline axis of a frame, line-left is its left side.
                 ..AxisDirections::of(container_start_is_low, Some(true))
             },
-        ))
+        );
+        if is_last_baseline {
+            return Some(alignment.with_last_baseline_fallback());
+        }
+        Some(alignment)
     }
 
     /// Lays out and places `node`, kept with the cells `cells` for its run, with the inputs `inputs`, where its insets
@@ -3304,30 +3497,24 @@ impl<'pass> AbsposEngine<'pass> {
         node: Node,
         inputs: abspos_inputs::AbsposLayoutInputs,
         default_scroll_shift: Option<abspos_inputs::DefaultScrollShift>,
+        laid_out_ahead: &mut PendingChildrenLaidOutAhead,
     ) -> CssPixels {
         assert!(!self.facts(node).is_svg_box());
-        let (available_space, constraints) = out_of_flow_root_space(&inputs);
-        let cells = used_values::cells_before_sizing(&self.pass, node, constraints);
         let inputs = std::sync::Arc::new(inputs);
-
-        let laid_out = formatting_context::layout_inside_child_with_input_cells(
-            run,
-            None,
-            None,
-            node,
-            LayoutInput::new(
-                available_space,
-                constraints,
-                ParticipationInParentFormattingContext::AbsolutelyPositioned(inputs.clone()),
-            ),
-            cells,
-            None,
-            false,
-            // https://drafts.csswg.org/css-sizing-3/#definite
-            // "Additionally, the size of the containing block of an absolutely positioned element is always definite
-            //  with respect to that element."
-            true,
-        );
+        let laid_out = laid_out_ahead.take(run, node, &inputs).unwrap_or_else(|| {
+            let (cells, input) = self.run_request(node, inputs.clone());
+            formatting_context::layout_inside_child_with_input_cells(
+                run,
+                None,
+                None,
+                node,
+                input,
+                cells,
+                None,
+                false,
+                PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS,
+            )
+        });
         laid_out.report_percentage_block_size_dependency_of(run, node);
         let mut used_insets = laid_out
             .out_of_flow_root_used_insets()
@@ -3362,9 +3549,18 @@ impl<'pass> AbsposEngine<'pass> {
         // If the box overflows its inset-modified containing block even after applying position-try, the box's
         // visibility property computes to force-hidden.
         let anchor_style = StyleValues::for_node(&self.pass, node).anchor();
-        let hidden_by_position_visibility = anchor_style.position_visibility_no_overflow
-            && !anchor_style.position_visibility_always
-            && !self.margin_box_is_within_inset_modified_containing_block(node, &inputs, &metrics, used_insets);
+        // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-visible
+        // If the box has a default anchor box but that anchor box is invisible or clipped by intervening boxes, the
+        // box's visibility property computes to force-hidden.
+        // FIXME: Hide the box where its default anchor box is clipped by intervening boxes too.
+        let default_anchor_is_invisible = || {
+            self.default_anchor(node)
+                .is_some_and(|anchor| self.style(anchor).visibility() != crate::css::css_enums::visibility::VISIBLE)
+        };
+        let hidden_by_position_visibility = !anchor_style.position_visibility_always
+            && ((anchor_style.position_visibility_no_overflow
+                && !self.margin_box_is_within_inset_modified_containing_block(node, &inputs, &metrics, used_insets))
+                || (anchor_style.position_visibility_anchors_visible && default_anchor_is_invisible()));
         // https://drafts.csswg.org/css-anchor-position-1/#position-area
         // The used value of any auto inset properties and auto margin properties resolves to 0.
         // https://drafts.csswg.org/css-anchor-position-1/#anchor-center
@@ -3422,11 +3618,85 @@ impl<'pass> AbsposEngine<'pass> {
         used_offset.block_offset + metrics.content_block_size() + metrics.border_box_bottom(collapsed)
     }
 
-    /// Lays out and places `child`, and returns the block end of its border box in its containing block.
+    /// The cells and the input of the run that lays out `node` with the inputs `inputs`.
+    fn run_request(
+        &self,
+        node: Node,
+        inputs: std::sync::Arc<abspos_inputs::AbsposLayoutInputs>,
+    ) -> (used_values::RootInputCells, LayoutInput) {
+        let (available_space, constraints) = out_of_flow_root_space(&inputs);
+        (
+            used_values::cells_before_sizing(&self.pass, node, constraints),
+            LayoutInput::new(
+                available_space,
+                constraints,
+                ParticipationInParentFormattingContext::AbsolutelyPositioned(inputs),
+            ),
+        )
+    }
+
+    /// Lays out those of the pending children `children` on several threads that find no stored layout, if they have
+    /// enough to lay out, without placing them. Leaves out the ones whose layout may depend on where others are placed,
+    /// and those whose containing block lays out its contents in another frame than this engine's.
+    pub(crate) fn lay_out_pending_children_ahead(
+        &self,
+        run: &FormattingContextRun<'pass>,
+        children: &[abspos_inputs::PendingAbsposChild],
+    ) -> PendingChildrenLaidOutAhead {
+        let mut requests =
+            parallel_layout::fork_candidates(&self.pass, children.iter().copied().enumerate(), |(_, child)| {
+                child.child_box
+            })
+            .into_iter()
+            .filter(|(_, child)| {
+                let style = StyleValues::for_node(&self.pass, child.child_box);
+                formatting_context::frame_established_by(&self.pass, child.containing_block()) == self.pass.frame
+                    && style.anchor().position_try_fallbacks.length == 0
+                    && !super::node_facts::node_uses_anchor_positioning(self.pass.arena().data(child.child_box))
+                    && !super::node_facts::style_sizes_use_anchor_functions(*style)
+            })
+            .map(|(index, mut child)| {
+                let node = child.child_box;
+                let inputs = std::sync::Arc::new(self.pending_child_layout_inputs(&mut child).0);
+                let (cells, input) = self.run_request(node, inputs.clone());
+                (index, node, inputs, cells, input)
+            });
+        let mut laid_out_ahead = PendingChildrenLaidOutAhead::default();
+        while let Some((index, node, inputs, cells, input)) = requests.next() {
+            let planned = formatting_context::plan_child_run(
+                run,
+                node,
+                input,
+                cells,
+                PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS,
+            );
+            if let formatting_context::PlannedChildRun::Job(job) = planned
+                && !job.reuses_stored_run()
+            {
+                let mut children = vec![(index, node, inputs)];
+                laid_out_ahead.runs = formatting_context::ChildRunsLaidOutAhead::lay_out_from_first_miss(
+                    run,
+                    (index, job),
+                    requests.map(|(index, node, inputs, cells, input)| {
+                        children.push((index, node, inputs));
+                        (index, node, cells, input)
+                    }),
+                    PERCENTAGE_BLOCK_INSETS_HAVE_DEFINITE_BASIS,
+                );
+                laid_out_ahead.children = children.into();
+                break;
+            }
+        }
+        laid_out_ahead
+    }
+
+    /// Places `child`, with its layout in `laid_out_ahead` or else laid out here, and returns the block end of its
+    /// border box in its containing block.
     pub(crate) fn layout_pending_child(
         &self,
         run: &FormattingContextRun<'pass>,
         mut child: abspos_inputs::PendingAbsposChild,
+        laid_out_ahead: &mut PendingChildrenLaidOutAhead,
     ) -> CssPixels {
         let child_box = child.child_box;
         let position_option = self.determine_position_fallback_styles(&child);
@@ -3434,7 +3704,7 @@ impl<'pass> AbsposEngine<'pass> {
             let run = run.with_pass(engine.pass);
             let (mut inputs, default_scroll_shift) = engine.pending_child_layout_inputs(&mut child);
             inputs.position_option = position_option.choice;
-            engine.layout_element(&run, child_box, inputs, Some(default_scroll_shift))
+            engine.layout_element(&run, child_box, inputs, Some(default_scroll_shift), laid_out_ahead)
         })
     }
 
@@ -3709,6 +3979,7 @@ impl<'pass> AbsposEngine<'pass> {
         );
         let used_insets = laid_out
             .result
+            .rare()
             .out_of_flow_root_used_insets
             .expect("the run of an absolutely positioned box gives it used insets");
         self.margin_box_is_within_inset_modified_containing_block(
@@ -3880,14 +4151,17 @@ impl<'pass> AbsposEngine<'pass> {
                 child.coordinate_space_box,
                 None,
             );
-            let mut containing_block_info = containing_block_info_override.unwrap_or_else(|| {
-                self.base_containing_block_info(
+            // The base already describes these insets unless resolving an
+            // anchor changed them. A containing block override wins either way.
+            let mut containing_block_info = match (containing_block_info_override, &resolved) {
+                (None, Some(insets)) => self.base_containing_block_info(
                     child_box,
                     inline_containing_block_rect,
                     &containing_block_geometry,
-                    resolved.as_ref(),
-                )
-            });
+                    Some(insets),
+                ),
+                _ => unresolved_containing_block_info,
+            };
             self.apply_anchor_center_alignment(
                 child_box,
                 &containing_block_geometry,
@@ -3931,11 +4205,10 @@ impl<'pass> AbsposEngine<'pass> {
         }
         let fragments = self.fragments?;
         let (rect, payload_space) = fragments.find_inline_containing_block_rect(child.inline_containing_block())?;
-        let fold_into_entry_space =
-            self.translation_between_payload_resting_spaces(payload_space, child.coordinate_space_box);
+        let rect = self.payload_rect_in_entry_space(rect, payload_space, child.coordinate_space_box);
         Some(CssPixelRect {
-            x: rect.x + fold_into_entry_space.x - containing_block_geometry.content_origin_in_entry_space.x,
-            y: rect.y + fold_into_entry_space.y - containing_block_geometry.content_origin_in_entry_space.y,
+            x: rect.x - containing_block_geometry.content_origin_in_entry_space.x,
+            y: rect.y - containing_block_geometry.content_origin_in_entry_space.y,
             width: rect.width,
             height: rect.height,
         })
@@ -3960,7 +4233,7 @@ impl<'pass> AbsposEngine<'pass> {
             .pass
             .committed_fragment_link(node)
             .and_then(|link| link.placement.default_scroll_shift());
-        self.layout_element(run, node, inputs, default_scroll_shift);
+        self.layout_element(run, node, inputs, default_scroll_shift, &mut Default::default());
     }
 
     fn compute_inset(
@@ -3970,21 +4243,12 @@ impl<'pass> AbsposEngine<'pass> {
         percentage_basis: geometry::LogicalSize,
         percentage_block_insets_have_definite_basis: bool,
     ) -> InFlowBoxInsets {
-        // Most boxes are neither relatively positioned nor carry anchor()
-        // insets, and both facts come straight from the node's style payload.
-        let initial_style = self.style(node);
-        let has_anchor_insets = initial_style.inset_top().contains_anchor_function()
-            || initial_style.inset_right().contains_anchor_function()
-            || initial_style.inset_bottom().contains_anchor_function()
-            || initial_style.inset_left().contains_anchor_function();
-        if !has_anchor_insets && initial_style.position() != positioning::RELATIVE {
-            return InFlowBoxInsets::default();
-        }
+        let facts = self.facts(node);
         let mut insets = InFlowBoxInsets::default();
         // Anchor resolution also refreshes the box's default scroll shift, so
         // an anchor-bearing box resolves its insets even when it turns out not
         // to be relatively positioned.
-        let resolved = if has_anchor_insets {
+        let resolved = if facts.insets_use_anchor_functions() {
             let in_flow_containing_block = self.pass.in_flow_containing_block(node);
             let containing_block_geometry =
                 ContainingBlockGeometry::from_box_metrics(containing_block, FfiCssPixelPoint::default());
@@ -4000,10 +4264,11 @@ impl<'pass> AbsposEngine<'pass> {
         } else {
             None
         };
-        let style = initial_style.with_resolved_insets(resolved.as_ref());
+        let style = facts.style();
         if style.position() != positioning::RELATIVE {
             return insets;
         }
+        let style = style.with_resolved_insets(resolved.as_ref());
         formatting_context::propagate_percentage_block_size_dependency_to_containing_block(
             self.state, &self.pass, node, false,
         );
@@ -4071,8 +4336,9 @@ pub(crate) fn drain_abspos_with_placed_containing_blocks(
         if batch.is_empty() {
             break;
         }
+        let mut laid_out_ahead = formatting_context::lay_out_pending_abspos_children_ahead(&run, &batch);
         for entry in batch {
-            formatting_context::lay_out_pending_abspos_child(&run, entry);
+            formatting_context::lay_out_pending_abspos_child(&run, entry, &mut laid_out_ahead);
         }
     }
 }
@@ -4127,7 +4393,6 @@ mod tests {
         end: Option<i64>,
         margin_start: Option<i64>,
         margin_end: Option<i64>,
-        auto_margin_overflow: AutoMarginOverflow,
     ) -> AxisEquation {
         AxisEquation {
             containing_block_size: px(containing_block_size),
@@ -4136,7 +4401,6 @@ mod tests {
             margin_start: margin_start.map(px),
             margin_end: margin_end.map(px),
             borders_and_paddings: CssPixels::default(),
-            auto_margin_overflow,
         }
     }
 
@@ -4158,8 +4422,11 @@ mod tests {
                     AutoMarginOverflow::LowSide,
                     AutoMarginOverflow::HighSide,
                 ] {
-                    let actual = equation(available, start, end, margin_start, margin_end, overflow)
-                        .solve(CssPixels::default(), || px(17));
+                    let actual = equation(available, start, end, margin_start, margin_end).solve(
+                        CssPixels::default(),
+                        || px(17),
+                        || overflow,
+                    );
                     assert_eq!(
                         actual,
                         AxisSolution {
@@ -4184,7 +4451,11 @@ mod tests {
         ] {
             for (available, margin_start, margin_end) in [(-50, negative_start, negative_end), (50, 25, 25)] {
                 assert_eq!(
-                    equation(available, Some(0), Some(0), None, None, overflow).solve(CssPixels::default(), || px(17)),
+                    equation(available, Some(0), Some(0), None, None).solve(
+                        CssPixels::default(),
+                        || px(17),
+                        || overflow
+                    ),
                     AxisSolution {
                         start: px(0),
                         end: px(0),

@@ -8,15 +8,14 @@
 
 //! Performance, https://w3c.github.io/hr-time/#sec-performance
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, MarkedVec, Object, Realm, Trace, Value, Vm, utf16_formatted};
+use libjs_rust::api::{Gc, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, utf16_formatted};
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -48,8 +47,8 @@ pub(crate) enum DOMStringOrPerformanceMeasureOptions {
 pub(crate) struct Performance {
     event_target: CppEventTarget,
     realm: Gc<Realm>,
-    timing: Cell<Option<Ref<PerformanceTiming>>>,
-    navigation: Cell<Option<Ref<PerformanceNavigation>>>,
+    timing: RecordedCell<Option<Ref<PerformanceTiming>>>,
+    navigation: RecordedCell<Option<Ref<PerformanceNavigation>>>,
 }
 
 impl Wrappable for Performance {
@@ -62,19 +61,13 @@ impl Wrappable for Performance {
     }
 }
 
-impl GetTheParent for Performance {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl Performance {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let performance = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
             realm,
-            timing: Cell::new(None),
-            navigation: Cell::new(None),
+            timing: RecordedCell::new(None),
+            navigation: RecordedCell::new(None),
         });
         performance.event_target.set_owner(performance);
         performance
@@ -258,10 +251,13 @@ impl Performance {
                     });
 
                 return start_time.ok_or_else(|| {
-                    Exception::syntax_error(utf16_formatted(
-                        "No PerformanceMark object with name '{}' found in the performance timeline",
-                        &[mark_string],
-                    ))
+                    Exception::Dom(
+                        "SyntaxError",
+                        utf16_formatted(
+                            "No PerformanceMark object with name '{}' found in the performance timeline",
+                            &[mark_string],
+                        ),
+                    )
                 });
             }
             // 3. Otherwise, if mark is a DOMHighResTimeStamp:

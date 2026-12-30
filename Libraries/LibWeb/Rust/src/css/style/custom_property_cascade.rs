@@ -23,11 +23,14 @@ use crate::css::cascaded_properties::{
 use crate::css::custom_properties::{
     CustomFunctionRegistry, CustomFunctionVisibility, CustomPropertyFinalization, CustomPropertyStore,
     CustomPropertyTokenCache, NativeVarResolution, PreparedCustomFunction, SubstitutionAttribute,
-    SubstitutionFunctionVisibility, VarResolutionInputs, prepare_var_resolution_environment_with_token_cache,
+    SubstitutionFunctionVisibility, VarResolutionInputs, prepare_var_resolution_environment,
 };
 use crate::css::rule::CompiledFunction;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, custom_property_references};
 use custom_property_environments::{CustomPropertyName, retained_store};
+pub(super) use libweb_css_parser::css::style::{
+    substituted_tokens, unresolved_reading_attributes, value_reads_attributes,
+};
 
 static EMPTY_CUSTOM_FUNCTIONS: CustomFunctionRegistry<'static> = CustomFunctionRegistry::empty();
 
@@ -36,57 +39,38 @@ static EMPTY_CUSTOM_FUNCTIONS: CustomFunctionRegistry<'static> = CustomFunctionR
 /// the style update, and a record demanded after it still resolves against these.
 #[derive(Clone, Default)]
 pub(super) struct DocumentMediaSnapshot {
-    values: Vec<crate::css::parser::query_parser::FfiMediaFeatureValue>,
-    /// Lent no output flag: `take_in` clears the one the host's context points to.
-    length: Option<crate::css::style_compute::FfiLengthResolutionContext>,
+    features: Option<crate::css::media_features::MediaFeatureEnvironment>,
 }
-
-// SAFETY: The only pointer the snapshot holds is the length context's output flag, which `take_in`
-// clears before keeping the context.
-unsafe impl Send for DocumentMediaSnapshot {}
-unsafe impl Sync for DocumentMediaSnapshot {}
 
 impl DocumentMediaSnapshot {
     /// Take in what the host lent with the inputs, and clear the borrowed fields so the inputs
     /// compare by value from here on.
     ///
     /// # Safety
-    /// The borrowed fields must name a live array of their stated length and a live length
-    /// context, or nothing, for this call.
+    /// The borrowed fields must name live media features, or nothing, for this call.
     pub(super) unsafe fn take_in(&mut self, inputs: &mut bridge::FfiDocumentStyleComputationInputs) {
-        self.values.clear();
-        if !inputs.media_feature_values.is_none() && inputs.media_feature_value_count != 0 {
-            self.values.extend_from_slice(unsafe {
-                ak::slice_from_raw_parts(
-                    inputs.media_feature_values.as_pointer().cast(),
-                    inputs.media_feature_value_count,
-                )
-            });
-        }
-        self.length = unsafe {
+        // SAFETY: The caller lends the features for this call.
+        self.features = unsafe {
             inputs
-                .media_length_resolution_context
+                .media_features
                 .as_pointer()
-                .cast::<crate::css::style_compute::FfiLengthResolutionContext>()
+                .cast::<crate::css::media_features::MediaFeatureEnvironment>()
                 .as_ref()
         }
-        .map(|&context| crate::css::style_compute::FfiLengthResolutionContext {
-            resolved_viewport_relative_length: std::ptr::null_mut(),
-            ..context
-        });
-        inputs.media_feature_values = bridge::FfiHostHandle::default();
-        inputs.media_feature_value_count = 0;
-        inputs.media_length_resolution_context = bridge::FfiHostHandle::default();
+        .copied();
+        inputs.media_features = bridge::FfiHostHandle::default();
     }
 
     /// The snapshot as the resolver reads a media environment, borrowing from it.
     pub(super) fn environment(&self) -> crate::css::parser::query_parser::FfiMediaEnvironment<'_> {
-        crate::css::parser::query_parser::FfiMediaEnvironment::new(&self.values, self.length.as_ref())
+        crate::css::parser::query_parser::FfiMediaEnvironment::new(self.features.as_ref())
     }
 
     /// What lengths resolve against for a document without styled elements.
-    pub(super) fn length(&self) -> Option<&crate::css::style_compute::FfiLengthResolutionContext> {
-        self.length.as_ref()
+    pub(super) fn length(&self) -> Option<crate::css::style_compute::FfiLengthResolutionContext> {
+        self.features.map(|features| {
+            crate::css::style_compute::FfiLengthResolutionContext::outside_an_element(features.viewport)
+        })
     }
 }
 
@@ -358,22 +342,11 @@ pub(super) fn engine_resolution_context<'a>(
             attribute_names_are_ascii_case_insensitive: attributes
                 .is_some_and(|attributes| attributes.names_are_ascii_case_insensitive),
             style_query_inputs: style_query,
+            random_base_value: None,
         },
         attributes: attributes.map_or(&[][..], |attributes| attributes.attributes.as_slice()),
         custom_functions: functions.map_or(&EMPTY_CUSTOM_FUNCTIONS, |functions| &functions.registry),
         style_query_dependencies: None,
-    }
-}
-
-/// The token stream a written value substitutes: itself, or the shorthand a longhand pending its
-/// substitution takes its part of.
-fn substituted_tokens(value: &StyleValueData) -> &StyleValueData {
-    match value {
-        StyleValueData::PendingSubstitution {
-            original_shorthand_value,
-            ..
-        } => substituted_tokens(original_shorthand_value.data()),
-        value => value,
     }
 }
 
@@ -449,7 +422,7 @@ fn substitutes(value: &StyleValueData) -> bool {
 /// Which nodes of the graph `edges` describes lie on a cycle of it, one with an edge to itself among them. Those are the
 /// nodes of a strongly connected component of more than one node, which Tarjan's algorithm finds in time linear in the
 /// nodes and edges. It walks with a stack of its own, as a chain may be as long as a page likes.
-fn nodes_on_a_cycle(edges: &[Vec<usize>]) -> Vec<bool> {
+pub(super) fn nodes_on_a_cycle(edges: &[Vec<usize>]) -> Vec<bool> {
     // The order each node was first seen in, from 1, and the earliest such order on the walk's stack that it reaches.
     let mut order = vec![0usize; edges.len()];
     let mut lowest = vec![0usize; edges.len()];
@@ -514,19 +487,6 @@ pub(super) fn sorted_custom_property_names(mut names: Vec<Arc<[u16]>>) -> Custom
     names.into()
 }
 
-/// Whether a written value substitutes `attr()`, which reads the element's attributes.
-pub(super) fn value_reads_attributes(value: &StyleValueData) -> bool {
-    unresolved_reading_attributes(value).is_some()
-}
-
-/// The tokens a written value substitutes, where they substitute `attr()`.
-pub(super) fn unresolved_reading_attributes(value: &StyleValueData) -> Option<&crate::css::style_value::UnresolvedBox> {
-    match substituted_tokens(value) {
-        StyleValueData::Unresolved(unresolved) if unresolved.presence().attr => Some(unresolved),
-        _ => None,
-    }
-}
-
 /// Whether a written value substitutes `inherit()`, which reads the custom-property environment
 /// of the parent rather than the element's own.
 pub(super) fn value_reads_inherited_values(value: &StyleValueData) -> bool {
@@ -544,6 +504,24 @@ pub(super) fn value_reads_conditions(value: &StyleValueData) -> bool {
         substituted_tokens(value),
         StyleValueData::Unresolved(unresolved)
             if unresolved.presence().if_ || unresolved.facts().may_substitute_an_attribute_value()
+    )
+}
+
+/// Whether a written value computes numbers against the element as it substitutes: the `<integer>` parts of an
+/// `ident()` and the fixed key of a `random-item()` can be tree-counting functions that resolve against the
+/// element's place among its siblings, or lengths that resolve against the viewport.
+pub(super) fn value_computes_element_numbers(value: &StyleValueData) -> bool {
+    matches!(
+        substituted_tokens(value),
+        StyleValueData::Unresolved(unresolved) if unresolved.presence().ident || unresolved.presence().random_item
+    )
+}
+
+/// Whether a written value picks an item with `random-item()`, whose random caching key can name the element.
+pub(super) fn value_picks_random_items(value: &StyleValueData) -> bool {
+    matches!(
+        substituted_tokens(value),
+        StyleValueData::Unresolved(unresolved) if unresolved.presence().random_item
     )
 }
 
@@ -572,6 +550,9 @@ pub(super) fn substitution_reads(value: &StyleValueData) -> u8 {
     if value_reads_inherited_values(value) {
         reads |= bridge::FfiNodeRecordReads::InheritFunction as u8;
     }
+    if value_computes_element_numbers(value) {
+        reads |= bridge::FfiNodeRecordReads::ElementNumbers as u8;
+    }
     reads
 }
 
@@ -589,6 +570,8 @@ pub(super) struct SubstitutionInputs<'a> {
     pub style_query: Option<&'a crate::css::cascaded_properties::StyleQueryInputs>,
     pub style_query_references: Option<&'a StyleQueryReferences>,
     pub functions: Option<&'a PreparedCustomFunctions<'a>>,
+    /// Gives the base value of a random caching key of the element substituted for.
+    pub random_base_value: Option<&'a crate::css::custom_properties::DrawRandomBaseValue<'a>>,
 }
 
 /// What an `attr()` reads of an element, as the resolution takes it: each of the element's
@@ -623,7 +606,7 @@ impl<'a> SubstitutionAttributes<'a> {
     }
 
     /// The attributes by name, as a substitution looks them up.
-    pub(super) fn to_map(&self) -> super::fast_hash::FastMap<Vec<u16>, Vec<u16>> {
+    pub(super) fn to_map(&self) -> std::collections::HashMap<Vec<u16>, Vec<u16>> {
         self.attributes
             .iter()
             .map(|attribute| (attribute.name.to_vec(), attribute.value.to_utf16().into_owned()))
@@ -638,7 +621,11 @@ impl<'a> SubstitutionAttributes<'a> {
 /// Whether a value substitutes something of the element itself beyond its custom properties:
 /// its attributes, conditions on its style and the document's media, or custom functions.
 pub(super) fn value_reads_substitution_subject(value: &StyleValueData) -> bool {
-    value_calls_custom_functions(value) || value_reads_attributes(value) || value_reads_conditions(value)
+    value_calls_custom_functions(value)
+        || value_reads_attributes(value)
+        || value_reads_conditions(value)
+        || value_computes_element_numbers(value)
+        || value_picks_random_items(value)
 }
 
 impl RetainedState {
@@ -701,7 +688,7 @@ impl RetainedState {
             });
         }
         Some(crate::css::cascaded_properties::StyleQueryInputs {
-            length: *self.document_media.length()?,
+            length: self.document_media.length()?,
             tree_counting,
             color_scheme: self.document_style_computation_inputs.preferred_color_scheme,
             // Opaque black, the initial color.
@@ -902,7 +889,10 @@ impl RetainedState {
         let attribute_element = self.substitution_attribute_element(node, pseudo);
         let attributes = reads_attributes
             .then(|| SubstitutionAttributes::of(&self.projection, attribute_element, self.html_element_namespace));
-        let reads_conditions = functions.is_some() || written.iter().any(|(_, value)| value_reads_conditions(value));
+        let reads_conditions = functions.is_some()
+            || written
+                .iter()
+                .any(|(_, value)| value_reads_conditions(value) || value_computes_element_numbers(value));
         let style_query = reads_conditions
             .then(|| self.style_query_inputs(computed::ComputedStyleTarget::new(node, pseudo.unwrap_or(u8::MAX))))
             .flatten();
@@ -921,7 +911,12 @@ impl RetainedState {
         let media_environment = self.document_media.environment();
         // SAFETY: The store the element inherits from is live for the sample.
         let inheritance_store = unsafe { inheritance.cast::<CustomPropertyStore>().as_ref() };
-        let resolution_context = engine_resolution_context(
+        // NB: A random-item() reads the option its key selects. The element's declarations drew their keys as they
+        //     resolved, and a key not drawn yet takes 0, as in a keyframe.
+        let random_base_value = |name: &[u16], element_shared: bool| {
+            self.drawn_random_base_value(node, name, element_shared).unwrap_or(0.0)
+        };
+        let mut resolution_context = engine_resolution_context(
             &parse_context,
             Some(&store),
             inheritance_store,
@@ -931,6 +926,7 @@ impl RetainedState {
             style_query.as_ref(),
             functions.as_ref(),
         );
+        resolution_context.inputs.random_base_value = Some(&random_base_value);
         let mut environment = crate::css::custom_properties::prepare_var_resolution_environment(
             resolution_context.attributes,
             resolution_context.custom_functions,
@@ -956,7 +952,7 @@ impl RetainedState {
             let fly_name = ak::Utf16FlyString::from_utf16(name.to_utf16().as_ref());
             let names = crate::css::custom_properties::custom_properties_a_substitution_reads(
                 &resolution_context.inputs,
-                &fly_name,
+                crate::css::custom_properties::SubstitutedProperty::Custom(fly_name),
                 unresolved,
                 &mut environment,
             );
@@ -1083,8 +1079,10 @@ impl RetainedState {
         let attribute_element = self.substitution_attribute_element(node, pseudo);
         let attributes = reads_attributes
             .then(|| SubstitutionAttributes::of(&self.projection, attribute_element, self.html_element_namespace));
-        let reads_conditions =
-            functions.is_some() || readers.iter().any(|(_, _, value)| value_reads_conditions(value.data()));
+        let reads_conditions = functions.is_some()
+            || readers.iter().any(|(_, _, value)| {
+                value_reads_conditions(value.data()) || value_computes_element_numbers(value.data())
+            });
         let style_query = reads_conditions
             .then(|| self.style_query_inputs(computed::ComputedStyleTarget::new(node, pseudo.unwrap_or(u8::MAX))))
             .flatten();
@@ -1110,6 +1108,12 @@ impl RetainedState {
         let media_environment = self.document_media.environment();
         // SAFETY: The store the element inherits from is live for the sample.
         let inheritance_store = unsafe { inheritance.cast::<CustomPropertyStore>().as_ref() };
+        // A registered reader's random() takes the base value drawn for the element as its
+        // declarations resolved, not one the keyframes share.
+        let random_base_values = std::cell::RefCell::new(&mut self.random_base_values);
+        let draw_random_base_value = |name: &[u16], element_shared: bool| {
+            random_base_values.borrow_mut().ensure(Some(node), name, element_shared)
+        };
         let mut resolution_context = engine_resolution_context(
             &parse_context,
             Some(&cascaded_store),
@@ -1120,12 +1124,8 @@ impl RetainedState {
             style_query.as_ref(),
             functions.as_ref(),
         );
-        // A registered reader's random() takes the base value drawn for the element as its
-        // declarations resolved, not one the keyframes share.
-        let random_base_values = std::cell::RefCell::new(&mut self.random_base_values);
-        let draw_random_base_value = |name: &[u16], element_shared: bool| {
-            random_base_values.borrow_mut().ensure(Some(node), name, element_shared)
-        };
+        // NB: So does a reader's random-item(), which selects its option before any value is finalized.
+        resolution_context.inputs.random_base_value = Some(&draw_random_base_value);
         let finalization = CustomPropertyFinalization {
             random_base_values: &[],
             draw_random_base_value: Some(&draw_random_base_value),
@@ -1160,9 +1160,10 @@ impl RetainedState {
     }
 
     /// Whether what `written` substitutes to on an element depends only on the custom-property stores the element
-    /// holds and inherits from, and the registrations: whether it reads no attribute, condition or custom function.
+    /// holds and inherits from, and the registrations: whether it reads no attribute, condition, custom function or
+    /// place among siblings.
     pub(crate) fn keyframe_substitution_reads_only_stores(written: &StyleValueData) -> bool {
-        !value_reads_attributes(written) && !value_reads_conditions(written) && !value_calls_custom_functions(written)
+        !value_reads_substitution_subject(written)
     }
 
     /// What a keyframe's written value substitutes to on the element being sampled, against the
@@ -1172,7 +1173,8 @@ impl RetainedState {
     /// empty for a longhand. Like a cascaded declaration, a value that does not substitute or parse
     /// is guaranteed-invalid, and so is one calling a custom function whose container condition the
     /// engine cannot decide. Whether a `style()` query reads the sibling position is noted in
-    /// `style_query_references`.
+    /// `style_query_references`. A random caching key whose base value has not been drawn takes 0
+    /// for now, and goes to `random_requests` to be drawn before the element samples again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn substitute_keyframe_value(
         &self,
@@ -1184,6 +1186,7 @@ impl RetainedState {
         root_custom_property_name: &[u16],
         written: &RetainedStyleValueData,
         style_query_references: &StyleQueryReferences,
+        random_requests: Option<&std::cell::RefCell<Vec<super::random_bases::RandomBaseRequest>>>,
     ) -> RetainedStyleValueData {
         let calls_functions = value_calls_custom_functions(written.data());
         let functions = calls_functions
@@ -1198,9 +1201,26 @@ impl RetainedState {
                 self.html_element_namespace,
             )
         });
-        let style_query = (calls_functions || value_reads_conditions(written.data()))
+        let reads_style_query_inputs =
+            calls_functions || value_reads_conditions(written.data()) || value_computes_element_numbers(written.data());
+        let style_query = reads_style_query_inputs
             .then(|| self.style_query_inputs(computed::ComputedStyleTarget::new(node, pseudo_kind.unwrap_or(u8::MAX))))
             .flatten();
+        let random_base_value = |name: &[u16], element_shared: bool| {
+            self.drawn_random_base_value(node, name, element_shared)
+                .unwrap_or_else(|| {
+                    if let Some(random_requests) = random_requests {
+                        random_requests
+                            .borrow_mut()
+                            .push(super::random_bases::RandomBaseRequest {
+                                node,
+                                name: name.into(),
+                                element_shared,
+                            });
+                    }
+                    0.0
+                })
+        };
         let inputs = SubstitutionInputs {
             document: &self.document_style_computation_inputs,
             media: &self.document_media,
@@ -1208,6 +1228,7 @@ impl RetainedState {
             style_query: style_query.as_ref(),
             style_query_references: Some(style_query_references),
             functions: functions.as_ref(),
+            random_base_value: Some(&random_base_value),
         };
         // SAFETY: The stores are null or live for the sample.
         let (store, inheritance_store) = unsafe {
@@ -1223,7 +1244,9 @@ impl RetainedState {
             property,
             root_custom_property_name,
             written,
+            CustomPropertyTokenCache::default(),
         )
+        .0
     }
 }
 
@@ -1240,26 +1263,6 @@ pub(super) fn substitute_against_stores(
     property: u16,
     root_custom_property_name: &[u16],
     written: &RetainedStyleValueData,
-) -> RetainedStyleValueData {
-    substitute_against_stores_with_token_cache(
-        store,
-        inheritance_store,
-        inputs,
-        property,
-        root_custom_property_name,
-        written,
-        CustomPropertyTokenCache::default(),
-    )
-    .0
-}
-
-pub(super) fn substitute_against_stores_with_token_cache(
-    store: Option<&CustomPropertyStore>,
-    inheritance_store: Option<&CustomPropertyStore>,
-    inputs: &SubstitutionInputs<'_>,
-    property: u16,
-    root_custom_property_name: &[u16],
-    written: &RetainedStyleValueData,
     token_cache: CustomPropertyTokenCache,
 ) -> (RetainedStyleValueData, CustomPropertyTokenCache) {
     let attributes = inputs.attributes;
@@ -1269,11 +1272,11 @@ pub(super) fn substitute_against_stores_with_token_cache(
     let mut parse_context = registry_ref.parse_context(&random_function_index);
     parse_context.in_quirks_mode = inputs.document.in_quirks_mode;
     let media_environment = inputs.media.environment();
-    let mut resolution_environment = prepare_var_resolution_environment_with_token_cache(
+    let mut resolution_environment = prepare_var_resolution_environment(
         attributes.map_or(&[][..], |attributes| attributes.attributes.as_slice()),
         functions.map_or(&EMPTY_CUSTOM_FUNCTIONS, |functions| &functions.registry),
-        token_cache,
     );
+    resolution_environment.token_cache = token_cache;
     let mut style_query_references = inputs.style_query_references.map(std::cell::RefCell::borrow_mut);
     let resolution_inputs = VarResolutionInputs {
         store,
@@ -1284,12 +1287,13 @@ pub(super) fn substitute_against_stores_with_token_cache(
         attribute_names_are_ascii_case_insensitive: attributes
             .is_some_and(|attributes| attributes.names_are_ascii_case_insensitive),
         style_query_inputs: inputs.style_query,
+        random_base_value: inputs.random_base_value,
     };
     let resolution = crate::css::custom_properties::resolve_vars(
         &resolution_inputs,
         property,
         root_custom_property_name,
-        written,
+        written.data(),
         &mut resolution_environment,
         style_query_references.as_deref_mut(),
     );
@@ -1301,7 +1305,7 @@ pub(super) fn substitute_against_stores_with_token_cache(
         } => parse_substituted_value(&parse_context, property, &components, contains_attr_tainted_values),
         NativeVarResolution::Invalid | NativeVarResolution::NotHandled => invalid(),
     };
-    (result, resolution_environment.into_token_cache())
+    (result, resolution_environment.token_cache)
 }
 
 #[cfg(test)]

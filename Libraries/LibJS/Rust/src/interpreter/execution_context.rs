@@ -11,6 +11,7 @@ use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use crate::bytecode::executable::Executable;
 use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
+use crate::jit::code::INLINED_CALL_SITE_BIT;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{Environment, PrivateEnvironment};
 use crate::layout::execution_context::{ExecutionContext, ScriptOrModule, ScriptOrModuleSlot};
@@ -20,9 +21,18 @@ use crate::runtime::ecmascript_function_object::{EcmascriptFunctionObject, as_ec
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_function_instance_data::ThisMode;
+use libjs_abi::SuspendKind;
 use libjs_abi::register::RESERVED_REGISTER_COUNT;
 
 impl ExecutionContext {
+    /// Whether the frame stays the running one when its code returns, with its value in its return value register: JIT
+    /// code waits for it in a call that runs without the frames of the inlined calls it is in, so there is no slot of a
+    /// caller to return the value to (see INLINED_CALL_SITE_BIT).
+    #[inline]
+    pub fn returns_in_place(&self) -> bool {
+        self.returns_to_native_caller.get() && self.caller_return_pc.get() & INLINED_CALL_SITE_BIT != 0
+    }
+
     /// The [[ScriptOrModule]] of the context. That of a frame with a function is the function's, which is null for a
     /// native function.
     #[inline]
@@ -199,10 +209,9 @@ impl ExecutionContext {
                 frame_id: Cell::new(0),
                 program_counter: Cell::new(0),
                 yield_continuation: Cell::new(ExecutionContext::NO_YIELD_CONTINUATION),
-                yield_is_await: Cell::new(false),
-                yield_value_is_iterator_result: Cell::new(false),
                 caller_is_construct: Cell::new(false),
                 frame_initialized: Cell::new(false),
+                suspend_kind: Cell::new(SuspendKind::Yield),
                 this_value: Cell::new(Value::EMPTY),
                 executable: Cell::new(None),
                 caller_frame: Cell::new(core::ptr::null_mut()),
@@ -214,33 +223,16 @@ impl ExecutionContext {
                 returns_to_native_caller: Cell::new(false),
                 runs_jit_code: Cell::new(false),
                 caller_is_derived_construct: Cell::new(false),
+                returns_promise_to_caller: Cell::new(false),
                 new_target: Cell::new(Value::UNDEFINED),
             });
             // NB: Enter initializes the remaining registers, locals, and constants.
-            // OPTIMIZATION: Write the 5 reserved registers directly without a dynamic loop so LLVM emits inline
-            //               stores instead of calling `_platform_memset_pattern16` on every frame push.
-            const _: () = assert!(RESERVED_REGISTER_COUNT == 5);
-            let reserved = registers_and_locals_count.min(RESERVED_REGISTER_COUNT);
-            let slots = context.add(1).cast::<Value>();
-            if reserved == RESERVED_REGISTER_COUNT {
-                slots.add(0).write(Value::EMPTY);
-                slots.add(1).write(Value::EMPTY);
-                slots.add(2).write(Value::EMPTY);
-                slots.add(3).write(Value::EMPTY);
-                slots.add(4).write(Value::EMPTY);
-            } else if reserved != 0 {
-                if reserved >= 1 {
-                    slots.add(0).write(Value::EMPTY);
-                }
-                if reserved >= 2 {
-                    slots.add(1).write(Value::EMPTY);
-                }
-                if reserved >= 3 {
-                    slots.add(2).write(Value::EMPTY);
-                }
-                if reserved >= 4 {
-                    slots.add(3).write(Value::EMPTY);
-                }
+            // OPTIMIZATION: The frame of every executable has all reserved registers, so they are written as a block
+            //               of a constant size.
+            let registers_and_locals = &(*context).slots()[..registers_and_locals_count as usize];
+            match registers_and_locals.first_chunk::<{ RESERVED_REGISTER_COUNT as usize }>() {
+                Some(reserved) => reserved.iter().for_each(|slot| slot.set(Value::EMPTY)),
+                None => registers_and_locals.iter().for_each(|slot| slot.set(Value::EMPTY)),
             }
         }
     }
@@ -255,6 +247,18 @@ impl ExecutionContext {
 
     pub fn register(&self, index: u32) -> &Cell<Value> {
         &self.slots()[index as usize]
+    }
+
+    /// Puts `arguments` into the argument slots, and undefined into the slots past those.
+    #[inline]
+    pub(crate) fn set_arguments(&self, arguments: &[Value]) {
+        let slots = self.arguments();
+        assert!(arguments.len() <= slots.len());
+        // OPTIMIZATION: Most calls have a handful of slots at most, which one loop fills faster than a copy and a fill.
+        let mut arguments = arguments.iter();
+        for slot in slots {
+            slot.set(arguments.next().copied().unwrap_or(Value::UNDEFINED));
+        }
     }
 
     #[inline]
@@ -283,7 +287,16 @@ impl ExecutionContext {
         executable.source_code.clone()
     }
 
-    /// ExecutionContext::copy(), for the generator that keeps the context of the call that created it.
+    /// Copies the frame of a generator or async function, which outlives its call.
+    pub fn copy_for_suspension(&self) -> OwnedExecutionContext {
+        debug_assert!(self.is_suspended());
+        let copy = self.copy();
+        copy.yield_continuation.set(self.yield_continuation.get());
+        copy.suspend_kind.set(self.suspend_kind.get());
+        copy
+    }
+
+    /// Leaves out the suspension fields, which are not initialized in inline frames.
     pub fn copy(&self) -> OwnedExecutionContext {
         let slot_count = self.registers_and_constants_and_locals_and_arguments_count.get();
         let argument_count = self.argument_count.get();
@@ -300,10 +313,6 @@ impl ExecutionContext {
             .set(self.private_environment_in_frame.get());
         copy.program_counter.set(self.program_counter.get());
         copy.frame_id.set(self.frame_id.get());
-        copy.yield_continuation.set(self.yield_continuation.get());
-        copy.yield_is_await.set(self.yield_is_await.get());
-        copy.yield_value_is_iterator_result
-            .set(self.yield_value_is_iterator_result.get());
         copy.caller_is_construct.set(self.caller_is_construct.get());
         copy.caller_is_derived_construct
             .set(self.caller_is_derived_construct.get());
@@ -320,32 +329,6 @@ impl ExecutionContext {
             }
             copied_slot.set(slot.get());
         }
-        copy
-    }
-
-    /// A copy of the context that runs nothing: an uninitialized frame of the same function, realm, script, and lexical
-    /// and variable environments, with only empty reserved registers. It keeps none of the values the context's frame
-    /// held alive.
-    pub fn copy_without_values(&self) -> OwnedExecutionContext {
-        let copy = OwnedExecutionContext::create(RESERVED_REGISTER_COUNT, 0, 0);
-        copy.function.set(self.function.get());
-        copy.realm_without_function.set(self.realm_without_function.get());
-        copy.script_or_module_without_function
-            .set(self.script_or_module_without_function.get());
-        copy.lexical_environment.set(self.lexical_environment.get());
-        copy.variable_environment_in_frame
-            .set(self.variable_environment_in_frame.get());
-        // NB: The copy holds no private environment: its trace would not visit one, as it is never entered, so the
-        //     private environment of a class whose computed key the context awaits in could be collected while the copy
-        //     still pointed to it.
-        copy.program_counter.set(self.program_counter.get());
-        copy.frame_id.set(self.frame_id.get());
-        copy.caller_is_construct.set(self.caller_is_construct.get());
-        copy.caller_is_derived_construct
-            .set(self.caller_is_derived_construct.get());
-        copy.this_value.set(self.this_value.get());
-        copy.new_target.set(self.new_target.get());
-        copy.executable.set(self.executable.get());
         copy
     }
 }

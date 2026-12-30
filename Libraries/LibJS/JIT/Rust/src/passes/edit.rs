@@ -15,6 +15,7 @@ use crate::ir::Graph;
 use crate::ir::Node;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use crate::snapshot::CellId;
 use ak::Zone;
 use ak::ZoneBitSet;
 use ak::ZoneVec;
@@ -81,40 +82,57 @@ impl<'w> Replacements<'w> {
 /// Makes every use of a refined value (see `Op::refined_input()`) a use of
 /// the value it refines, once the passes no longer move or share nodes:
 /// `Refine` nodes go away, and checks no longer have a value, so that
-/// refining costs no register.
-pub fn remove_refinements(graph: &mut Graph, work: &Zone) -> bool {
+/// refining costs no register. This also lets us fold the addresses of
+/// embedded cells, since no load can move above its check anymore.
+pub fn remove_refinements(graph: &mut Graph, work: &Zone) {
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let mut checks = ZoneVec::new_in(work);
-    let mut changed = false;
+    let mut addresses = ZoneVec::new_in(work);
+    let mut object_inputs = ZoneBitSet::new_in(graph.nodes.len(), graph.zone);
     for block in &graph.blocks {
-        for node in &block.body {
+        let mut last_object = None;
+        for node in block.body.iter().chain(&block.control) {
             let data = graph.node(*node);
+            // Independent checks like a.length and a[i] may both use a itself.
+            // Remember the last object checked here as well as direct refinements.
+            if let Some(&first) = data.inputs.first() {
+                if last_object == Some(first) || graph.is_refined_to_object(first) {
+                    object_inputs.insert(node.index());
+                }
+                if data.op.checks_object() {
+                    last_object = Some(graph.unrefined(first));
+                }
+            }
+            if data.op == Op::CellAddress
+                && let Some(bits) = graph.constant_value(data.inputs[0])
+            {
+                let address = graph.cell_address_of(bits);
+                if graph.embedded_cells.contains(&CellId::from_address(address)) {
+                    addresses.push((*node, address));
+                }
+            }
             let Some(index) = data.op.refined_input() else {
                 continue;
             };
             if data.repr.is_some() {
                 replacements.replace(*node, data.inputs[index]);
-                changed = true;
             }
-            match data.op {
-                Op::Refine { .. } => {
-                    removed.insert(node.index());
-                    changed = true;
-                }
-                _ => checks.push(*node),
+            if matches!(data.op, Op::Refine { .. }) {
+                removed.insert(node.index());
+            } else {
+                graph.nodes[node.index()].repr = None;
             }
         }
     }
-    if !changed {
-        return false;
+    for &(node, address) in &addresses {
+        replacements.replace(node, graph.typed_constant(address, Repr::Pointer));
+        removed.insert(node.index());
     }
+    // NB: No node moves above another one anymore, so each stays below the check its input depended on. Value numbering
+    //     still merges nodes, but keeps the one that dominates the others, which is below its own check.
+    graph.object_inputs = object_inputs;
     replacements.apply(graph);
     remove_body_nodes(graph, &removed);
-    for check in checks {
-        graph.nodes[check.index()].repr = None;
-    }
-    true
 }
 
 /// Removes the nodes in `removed` from the bodies of their blocks. The

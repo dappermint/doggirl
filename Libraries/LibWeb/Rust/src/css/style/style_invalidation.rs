@@ -66,21 +66,22 @@ pub(crate) struct ElementDamageFacts {
     verifies_reads: bool,
 }
 
+/// What a change of a style damages, as the host's `CSS::RequiredInvalidationAfterStyleChange` names it.
 #[derive(Clone, Copy, Default)]
-struct StyleInvalidation {
+pub(crate) struct StyleInvalidation {
     level: u8,
     visual_context: u8,
     rebuild_root: u8,
     rebuild_stacking_context: bool,
-    resnap_scroll_container: bool,
+    pub(crate) resnap_scroll_container: bool,
     recompute_descendants: bool,
     inherited_groups: u8,
     repaint_text_decorations: bool,
     non_inherited_inheritance_source: bool,
     any_computed_value_changed: bool,
     affects_hit_testing: bool,
-    repaint_highlights: bool,
-    white_space_collapse_changed: bool,
+    pub(crate) repaint_highlights: bool,
+    pub(crate) white_space_collapse_changed: bool,
     cursor_changed: bool,
     background_visibility_changed: bool,
 }
@@ -88,6 +89,53 @@ struct StyleInvalidation {
 impl StyleInvalidation {
     fn is_none(self) -> bool {
         self.pack() == 0
+    }
+
+    /// A change of the cursor, or only of computed values, damages nothing.
+    pub(crate) fn damages_nothing(self) -> bool {
+        Self {
+            rebuild_root: 0,
+            any_computed_value_changed: false,
+            cursor_changed: false,
+            ..self
+        }
+        .is_none()
+    }
+
+    pub(crate) fn needs_repaint(self) -> bool {
+        self.level >= INVALIDATION_REPAINT || self.rebuild_stacking_context
+    }
+
+    pub(crate) fn needs_relayout(self) -> bool {
+        self.level >= INVALIDATION_RELAYOUT
+    }
+
+    pub(crate) fn needs_layout_tree_rebuild(self) -> bool {
+        self.level >= INVALIDATION_REBUILD_LAYOUT_TREE
+    }
+
+    pub(crate) fn layout_tree_rebuild_root(self) -> super::bridge::LayoutTreeRebuildRoot {
+        assert!(self.needs_layout_tree_rebuild());
+        super::bridge::LayoutTreeRebuildRoot::from_raw(self.rebuild_root)
+    }
+
+    pub(crate) fn needs_stacking_context_tree_rebuild(self) -> bool {
+        self.rebuild_stacking_context
+    }
+
+    pub(crate) fn updates_visual_contexts(self) -> bool {
+        self.visual_context != 0
+    }
+
+    pub(crate) fn rebuilds_visual_contexts(self) -> bool {
+        self.visual_context == VISUAL_CONTEXT_REBUILD
+    }
+
+    pub(crate) fn invalidates_hit_test_display_list(self) -> bool {
+        self.affects_hit_testing
+            || self.needs_relayout()
+            || self.needs_stacking_context_tree_rebuild()
+            || self.rebuilds_visual_contexts()
     }
 
     fn ensure_level(&mut self, level: u8) {
@@ -114,7 +162,7 @@ impl StyleInvalidation {
         Self::rebuild_layout_tree_from(REBUILD_ROOT_PARENT)
     }
 
-    fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         if other.level >= INVALIDATION_REBUILD_LAYOUT_TREE {
             self.rebuild_root = if self.level >= INVALIDATION_REBUILD_LAYOUT_TREE {
                 self.rebuild_root.max(other.rebuild_root)
@@ -152,7 +200,7 @@ impl StyleInvalidation {
             && !self.repaint_text_decorations
     }
 
-    fn unpack(packed: u32) -> Self {
+    pub(crate) fn unpack(packed: u32) -> Self {
         let has = |field: FfiStyleInvalidationField| packed & field as u32 != 0;
         Self {
             level: (packed & FfiStyleInvalidationField::LevelMask as u32) as u8,
@@ -176,7 +224,7 @@ impl StyleInvalidation {
         }
     }
 
-    fn pack(self) -> u32 {
+    pub(crate) fn pack(self) -> u32 {
         let mut packed = u32::from(self.level) & FfiStyleInvalidationField::LevelMask as u32;
         packed |= u32::from(self.visual_context) << FfiStyleInvalidationField::VisualContextShift as u32;
         packed |= u32::from(self.rebuild_root) << FfiStyleInvalidationField::RebuildRootShift as u32;
@@ -201,17 +249,23 @@ impl StyleInvalidation {
     }
 }
 
-/// What the damages of an element's moves, its element's and its pseudo-elements', have the main
-/// thread do beyond the element's box, and where a layout tree rebuild they ask for starts. An
-/// element with no damage to its own move, as on its first style, rebuilds from its parent.
+/// The main thread effects, rebuild root and packed damage of an element's moves, including those
+/// of its pseudo-elements. An element with no damage to its own move, as on its first style,
+/// rebuilds from its parent.
 pub(super) fn main_effects_of_damage(
     element: Option<u32>,
     pseudo_elements: impl IntoIterator<Item = u32>,
-) -> (super::bridge::MainEffects, super::bridge::LayoutTreeRebuildRoot) {
+) -> (super::bridge::MainEffects, super::bridge::LayoutTreeRebuildRoot, u32) {
     use super::bridge::{LayoutTreeRebuildRoot, MainEffects};
     let mut damage = element.map_or_else(StyleInvalidation::full, StyleInvalidation::unpack);
+    let box_appears_or_goes =
+        damage.level >= INVALIDATION_REBUILD_LAYOUT_TREE && damage.rebuild_root == REBUILD_ROOT_BOX_PRESENCE_CHANGE;
     for packed in pseudo_elements {
         damage.merge(StyleInvalidation::unpack(packed));
+    }
+    // NB: The boxes of the pseudo-elements come and go with the element's own.
+    if box_appears_or_goes {
+        damage.rebuild_root = REBUILD_ROOT_BOX_PRESENCE_CHANGE;
     }
     let rebuilds = damage.level >= INVALIDATION_REBUILD_LAYOUT_TREE;
     let effects = MainEffects::NONE
@@ -219,15 +273,24 @@ pub(super) fn main_effects_of_damage(
         .with(MainEffects::SCROLL_SNAP, damage.resnap_scroll_container)
         .with(MainEffects::HIGHLIGHTS, damage.repaint_highlights && !rebuilds)
         .with(MainEffects::HOST_BOX_FACTS, damage.white_space_collapse_changed);
-    (effects, LayoutTreeRebuildRoot::from_raw(damage.rebuild_root))
+    (
+        effects,
+        LayoutTreeRebuildRoot::from_raw(damage.rebuild_root),
+        damage.pack(),
+    )
 }
 
-/// The damages of an element's moves, its element's and its pseudo-elements', as one word. An
-/// element with no damage to its own move, as on its first style, is damaged entirely.
-pub(super) fn merged_damage(element: Option<u32>, pseudo_elements: impl IntoIterator<Item = u32>) -> u32 {
-    let mut damage = element.map_or_else(StyleInvalidation::full, StyleInvalidation::unpack);
-    for packed in pseudo_elements {
-        damage.merge(StyleInvalidation::unpack(packed));
+/// Merge the damage of the elements in an installation. Adjacent elements often have
+/// identical damage, especially on first style. Merging a change twice has the same
+/// effect as merging it once.
+pub(super) fn document_damage(elements: impl IntoIterator<Item = u32>) -> u32 {
+    let mut damage = StyleInvalidation::default();
+    let mut previous = 0;
+    for packed in elements {
+        if packed != previous {
+            damage.merge(StyleInvalidation::unpack(packed));
+            previous = packed;
+        }
     }
     damage.pack()
 }
@@ -541,6 +604,10 @@ fn viewport_propagated_overflow_invalidation() -> StyleInvalidation {
 fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: ComputedValuesView<'_>) -> StyleInvalidation {
     let old_display = old.display();
     let new_display = new.display();
+    // NB: content-visibility has no effect on an element without a principal box, whose children keep their boxes.
+    if property == property_id::CONTENT_VISIBILITY && old_display.is_contents() && new_display.is_contents() {
+        return StyleInvalidation::default();
+    }
     if property == property_id::POSITION && old.is_absolutely_positioned() != new.is_absolutely_positioned() {
         return StyleInvalidation::full();
     }
@@ -568,6 +635,13 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     if property == property_id::CONTENT && old.content_is_single_image() != new.content_is_single_image() {
         return StyleInvalidation::full();
     }
+    // NB: The text of an element that combines text upright is set in anonymous inline-blocks, see
+    //     crate::layout::tree_plan::TextWrapperKind::TextCombine.
+    if matches!(property, property_id::TEXT_COMBINE_UPRIGHT | property_id::WRITING_MODE)
+        && old.combines_text_upright() != new.combines_text_upright()
+    {
+        return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
+    }
     if matches!(
         property,
         property_id::APPEARANCE
@@ -576,6 +650,11 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
             | property_id::TEXT_TRANSFORM
             | property_id::_WEBKIT_TEXT_SECURITY
     ) {
+        return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
+    }
+    // NB: Only the content of a pseudo-element opens or closes quotes, which spells the quotation marks its style names.
+    if property == property_id::QUOTES && (old.content_opens_or_closes_quotes() || new.content_opens_or_closes_quotes())
+    {
         return StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF);
     }
     if matches!(
@@ -684,8 +763,16 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
         if (old.visibility() == collapse) != (new.visibility() == collapse) {
             result.ensure_level(INVALIDATION_RELAYOUT);
         }
-        // Only a visible box has its backdrop filtered.
         let visible = crate::css::css_enums::visibility::VISIBLE;
+        // https://drafts.csswg.org/css-anchor-position-1/#valdef-position-visibility-anchor-visible
+        // NB: A box whose default anchor box is invisible is hidden as it is laid out, so it is laid out again as an
+        //     anchor becomes visible or invisible.
+        if (old.visibility() == visible) != (new.visibility() == visible)
+            && (!old.anchor().anchor_names.as_slice().is_empty() || !new.anchor().anchor_names.as_slice().is_empty())
+        {
+            result.ensure_level(INVALIDATION_RELAYOUT);
+        }
+        // Only a visible box has its backdrop filtered.
         if (old.visibility() == visible) != (new.visibility() == visible)
             && (old.effects().backdrop_filter.operations.length != 0
                 || new.effects().backdrop_filter.operations.length != 0)
@@ -694,6 +781,28 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
         }
         result.ensure_level(INVALIDATION_REPAINT);
     } else if property_metadata::property_affects_layout(property) {
+        result.ensure_level(INVALIDATION_RELAYOUT);
+    } else if matches!(
+        property,
+        property_id::BORDER_TOP_LEFT_RADIUS
+            | property_id::BORDER_TOP_RIGHT_RADIUS
+            | property_id::BORDER_BOTTOM_RIGHT_RADIUS
+            | property_id::BORDER_BOTTOM_LEFT_RADIUS
+            | property_id::BORDER_SHAPE
+    ) && (has_float_shape(old) || has_float_shape(new))
+    {
+        // https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values
+        // NB: The corners of the float area of a float whose shape-outside is a box take the box's border-radius, so
+        //     the line boxes beside the float are laid out again.
+        result.ensure_level(INVALIDATION_RELAYOUT);
+    }
+    // https://drafts.csswg.org/css-shapes-1/#shapes-from-image
+    // NB: The float area of a float whose shape-outside is a gradient follows the colors of the gradient, which may be
+    //     currentcolor or depend on the color scheme, so the line boxes beside the float are laid out again.
+    if matches!(property, property_id::COLOR | property_id::COLOR_SCHEME)
+        && (crate::css::computed_values::has_gradient_float_shape(old)
+            || crate::css::computed_values::has_gradient_float_shape(new))
+    {
         result.ensure_level(INVALIDATION_RELAYOUT);
     }
     if property_metadata::property_affects_scrollable_overflow(property)
@@ -798,16 +907,11 @@ fn filter_colors_differ(old: &ComputedFilter, new: &ComputedFilter) -> bool {
 /// the old color.
 fn baked_filter_color_damage(old: ComputedValuesView<'_>, new: ComputedValuesView<'_>) -> StyleInvalidation {
     let (old_effects, new_effects) = (old.effects(), new.effects());
-    if core::ptr::eq(old_effects, new_effects) {
-        return StyleInvalidation::default();
-    }
     let mut damage = StyleInvalidation::default();
-    if old_effects.filter.operations.length != 0 && filter_colors_differ(&old_effects.filter, &new_effects.filter) {
+    if filter_colors_differ(&old_effects.filter, &new_effects.filter) {
         damage.merge(property_invalidation(property_id::FILTER, old, new));
     }
-    if old_effects.backdrop_filter.operations.length != 0
-        && filter_colors_differ(&old_effects.backdrop_filter, &new_effects.backdrop_filter)
-    {
+    if filter_colors_differ(&old_effects.backdrop_filter, &new_effects.backdrop_filter) {
         damage.merge(property_invalidation(property_id::BACKDROP_FILTER, old, new));
     }
     damage
@@ -823,7 +927,7 @@ fn effective_value<'a>(
     if let Some(entry) = view.animated_overlay.and_then(|overlay| overlay.get(property))
         && overlay_wins(entry, longhands.is_important(property))
     {
-        return Some(entry.value());
+        return Some(entry.value.data());
     }
     longhands.value(property)
 }
@@ -983,6 +1087,8 @@ impl RetainedState {
                     | property_id::BORDER_IMAGE_SOURCE
                     | property_id::MASK_IMAGE
                     | property_id::MASK_BORDER_SOURCE
+                    | property_id::LIST_STYLE_IMAGE
+                    | property_id::CURSOR
             ) {
                 ffi_result.requires_style_resource_update = true;
             }
@@ -1353,14 +1459,47 @@ fn record_move_damage(
         let old_direction = old_values.direction();
         let new_writing_mode = new_values.writing_mode();
         let new_direction = new_values.direction();
-        let same_flow = old_writing_mode == new_writing_mode && old_direction == new_direction;
         // A longhand whose value both records hold in a group they share computes the same in
         // both, which only an animated value or a writing mode mapping it elsewhere would change.
-        let shared = same_flow.then(|| old_table.shared_with(new_table));
+        let shared = (old_writing_mode == new_writing_mode && old_direction == new_direction)
+            .then(|| old_table.shared_with(new_table));
         let old_overlay = old_record.animated_overlay;
         let new_overlay = new_record.animated_overlay;
-        let has_overlays = old_overlay.is_some() || new_overlay.is_some();
-        let record_property_change = |property: u16, new_physical: u16, result: &mut StyleInvalidation| {
+        // OPTIMIZATION: An animated value only changes the longhand its overlay entry names, so the shared groups
+        //               still compute the same in both records apart from the longhands either overlay holds.
+        let animated_properties = old_overlay
+            .into_iter()
+            .chain(new_overlay)
+            .flat_map(|overlay| overlay.entries())
+            .map(|entry| entry.property);
+        let mut animated = longhand_mask(animated_properties.clone());
+        let to_compare = shared.map_or(
+            [u64::MAX; crate::css::property_metadata::LONGHAND_WORD_COUNT],
+            |shared| {
+                let mut compare = shared.longhands_to_compare(animated);
+                include_animated_aliases(&mut compare, animated_properties, old_writing_mode, old_direction);
+                compare
+            },
+        );
+        for index in longhand_indices(to_compare) {
+            let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
+            let (old_physical, new_physical) = if property_metadata::longhand_is_logical_alias(property) {
+                use crate::css::style_compute::map_logical_alias_to_physical;
+                (
+                    map_logical_alias_to_physical(property, old_writing_mode, old_direction),
+                    map_logical_alias_to_physical(property, new_writing_mode, new_direction),
+                )
+            } else {
+                (property, property)
+            };
+            let old_value = effective_value(&old_record, old_table, old_physical);
+            let new_value = effective_value(&new_record, new_table, new_physical);
+            if same_value(old_value, new_value) {
+                continue;
+            }
+            // Only the animated longhands whose effective values stayed the same
+            // still need their underlying values compared below.
+            animated[index / 64] &= !(1 << (index % 64));
             result.any_computed_value_changed = true;
             if property_metadata::property_is_inherited(property) {
                 match property_metadata::property_style_group_index(new_physical) {
@@ -1384,97 +1523,9 @@ fn record_move_damage(
                 invalidation.ensure_level(INVALIDATION_RELAYOUT);
             }
             result.merge(invalidation);
-        };
-        let resolve_physical = |property: u16, writing_mode, direction| {
-            if property_metadata::longhand_is_logical_alias(property) {
-                crate::css::style_compute::map_logical_alias_to_physical(property, writing_mode, direction)
-            } else {
-                property
-            }
-        };
-        let layout = crate::css::computed_values::GroupValueLayout::get();
-        let old_groups = old_table.value_groups();
-        let new_groups = new_table.value_groups();
-        if !has_overlays {
-            let to_compare = shared.map_or(
-                [u64::MAX; crate::css::property_metadata::LONGHAND_WORD_COUNT],
-                |shared| shared.longhands_to_compare(LonghandMask::default()),
-            );
-            if same_flow {
-                for index in longhand_indices(to_compare) {
-                    let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
-                    let physical = resolve_physical(property, old_writing_mode, old_direction);
-                    if physical != property && shared.is_some_and(|shared| shared.holds(physical)) {
-                        continue;
-                    }
-                    if same_value(
-                        ViewLonghands::physical_value(old_groups, layout, physical),
-                        ViewLonghands::physical_value(new_groups, layout, physical),
-                    ) {
-                        continue;
-                    }
-                    record_property_change(property, physical, &mut result);
-                }
-            } else {
-                for index in longhand_indices(to_compare) {
-                    let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
-                    let old_physical = resolve_physical(property, old_writing_mode, old_direction);
-                    let new_physical = resolve_physical(property, new_writing_mode, new_direction);
-                    if same_value(
-                        ViewLonghands::physical_value(old_groups, layout, old_physical),
-                        ViewLonghands::physical_value(new_groups, layout, new_physical),
-                    ) {
-                        continue;
-                    }
-                    record_property_change(property, new_physical, &mut result);
-                }
-            }
-            result.merge(baked_filter_color_damage(old_values, new_values));
-        } else {
-            // OPTIMIZATION: An animated value only changes the longhand its overlay entry names, so the shared groups
-            //               still compute the same in both records apart from the longhands either overlay holds.
-            let animated_properties = old_overlay
-                .into_iter()
-                .chain(new_overlay)
-                .flat_map(|overlay| overlay.entries())
-                .map(|entry| entry.property);
-            let animated_original = longhand_mask(animated_properties.clone());
-            let mut animated = animated_original;
-            let to_compare = shared.map_or(
-                [u64::MAX; crate::css::property_metadata::LONGHAND_WORD_COUNT],
-                |shared| {
-                    let mut compare = shared.longhands_to_compare(animated_original);
-                    include_animated_aliases(&mut compare, animated_properties, old_writing_mode, old_direction);
-                    compare
-                },
-            );
-            let is_animated = |property: u16| {
-                property
-                    .checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                    .is_some_and(|index| animated_original[usize::from(index) / 64] & (1 << (index % 64)) != 0)
-            };
-            for index in longhand_indices(to_compare) {
-                let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
-                let old_physical = resolve_physical(property, old_writing_mode, old_direction);
-                let new_physical = resolve_physical(property, new_writing_mode, new_direction);
-                if shared.is_some_and(|shared| shared.holds(new_physical))
-                    && !is_animated(property)
-                    && !is_animated(old_physical)
-                    && !is_animated(new_physical)
-                {
-                    continue;
-                }
-                let old_value = effective_value(&old_record, old_table, old_physical);
-                let new_value = effective_value(&new_record, new_table, new_physical);
-                if same_value(old_value, new_value) {
-                    continue;
-                }
-                // Only the animated longhands whose effective values stayed the same
-                // still need their underlying values compared below.
-                animated[index / 64] &= !(1 << (index % 64));
-                record_property_change(property, new_physical, &mut result);
-            }
-            result.merge(baked_filter_color_damage(old_values, new_values));
+        }
+        result.merge(baked_filter_color_damage(old_values, new_values));
+        if old_overlay.is_some() || new_overlay.is_some() {
             for index in longhand_indices(animated) {
                 let property = FIRST_LONGHAND_PROPERTY_ID + index as u16;
                 let old_physical =
@@ -1503,18 +1554,36 @@ fn record_move_damage(
 /// `record_move` damages. What the element's box was built with is left to the host: the counter
 /// styles it resolved.
 pub(crate) fn element_record_damage_of_views(facts: ElementDamageFacts, record_move: RecordMove<'_>) -> u32 {
-    if !facts.verifies_reads
-        && record_move.old.animated_overlay.is_none()
-        && record_move.new.animated_overlay.is_none()
-        && record_move.old.longhands().same_record_as(record_move.new.longhands())
-    {
-        debug_assert!(std::ptr::eq(record_move.old.payloads, record_move.new.payloads));
-        return 0;
-    }
     let old_values = record_move.old.computed_values();
     let new_values = record_move.new.computed_values();
-    let font_lists_equal = core::ptr::eq(old_values.font(), new_values.font())
-        || old_values.font().font_cascade_resolves_like(new_values.font());
+    let stroke_uses_current_color = |values: ComputedValuesView<'_>| {
+        let stroke = &values.inherited_svg().stroke;
+        stroke.kind != SVG_PAINT_NONE && stroke.color.is_current_color
+    };
+    // The table fixup algorithm needs an authored box's display from before box type
+    // transformation. A flex or grid item can therefore keep the same blockified display
+    // while changing whether it needs anonymous table wrappers.
+    let is_table_fixup_child = |values: ComputedValuesView<'_>| {
+        let display = values.display_before_box_type_transformation();
+        display.is_table_row_group()
+            || display.is_table_header_group()
+            || display.is_table_footer_group()
+            || display.is_table_column_group()
+            || display.is_table_caption()
+    };
+    // An absolutely positioned box takes its static position from where its display before box type transformation
+    // would have placed it, so it can keep the same blockified display and still belong elsewhere among its siblings.
+    let is_inline_level_absolutely_positioned = |values: ComputedValuesView<'_>| {
+        values.is_absolutely_positioned() && values.display_before_box_type_transformation().is_inline_outside()
+    };
+    let font_lists_equal = old_values.font().font_cascade_resolves_like(new_values.font());
+    let color_changed = old_values.inherited_text().color != new_values.inherited_text().color;
+    let stroke_uses_current_color = stroke_uses_current_color(old_values) || stroke_uses_current_color(new_values);
+    let table_fixup_child_changed = is_table_fixup_child(old_values) != is_table_fixup_child(new_values);
+    let inline_level_absolutely_positioned_changed =
+        is_inline_level_absolutely_positioned(old_values) != is_inline_level_absolutely_positioned(new_values);
+    let overflow_changed =
+        old_values.overflow_x() != new_values.overflow_x() || old_values.overflow_y() != new_values.overflow_y();
     let packed = compare_record_views(
         record_move,
         font_lists_equal,
@@ -1525,70 +1594,40 @@ pub(crate) fn element_record_damage_of_views(facts: ElementDamageFacts, record_m
     let mut damage = StyleInvalidation::unpack(packed);
     // Fieldsets with a rendered legend or flex or grid contents transfer overflow, and their flex or grid container
     // properties, to an anonymous content box during tree construction. Rebuild to refresh both boxes' overrides.
-    if facts.is_field_set
-        && (old_values.overflow_x() != new_values.overflow_x()
-            || old_values.overflow_y() != new_values.overflow_y()
+    let fieldset_content_box_properties_changed = facts.is_field_set && {
+        let old = old_values.misc_interaction();
+        let new = new_values.misc_interaction();
+        overflow_changed
+            || old.overscroll_behavior_x != new.overscroll_behavior_x
+            || old.overscroll_behavior_y != new.overscroll_behavior_y
+            || old.scrollbar_width != new.scrollbar_width
+            || old.scroll_snap_axis != new.scroll_snap_axis
+            || old.scroll_snap_strictness != new.scroll_snap_strictness
+            || old.scroll_padding != new.scroll_padding
             || old_values.alignment() != new_values.alignment()
             || old_values.grid_values() != new_values.grid_values()
             || old_values.grid_auto_flow_row() != new_values.grid_auto_flow_row()
-            || old_values.grid_auto_flow_dense() != new_values.grid_auto_flow_dense())
-    {
+            || old_values.grid_auto_flow_dense() != new_values.grid_auto_flow_dense()
+    };
+    if fieldset_content_box_properties_changed {
         damage.merge(StyleInvalidation::rebuild_layout_tree_from(REBUILD_ROOT_SELF));
     }
-    if facts.is_svg_graphics_element {
-        // An SVG currentColor stroke stores its resolved color alongside the fact that it came from
-        // currentColor. A color-only change can therefore alter the visible stroke width and the SVG
-        // container bounds without changing the stroke longhand itself.
-        let old_text = old_values.inherited_text();
-        let new_text = new_values.inherited_text();
-        let color_changed = !core::ptr::eq(old_text, new_text) && old_text.color != new_text.color;
-        if color_changed {
-            let stroke_uses_current_color = |values: ComputedValuesView<'_>| {
-                let stroke = &values.inherited_svg().stroke;
-                stroke.kind != SVG_PAINT_NONE && stroke.color.is_current_color
-            };
-            if stroke_uses_current_color(old_values) || stroke_uses_current_color(new_values) {
-                damage.ensure_level(INVALIDATION_RELAYOUT);
-            }
-        }
-        // The layout of SVG text places its text decoration lines along with its glyphs, so a change to the lines has to
-        // reach it.
-        if damage.repaint_text_decorations {
-            damage.ensure_level(INVALIDATION_RELAYOUT);
-        }
+    // An SVG currentColor stroke stores its resolved color alongside the fact that it came from
+    // currentColor. A color-only change can therefore alter the visible stroke width and the SVG
+    // container bounds without changing the stroke longhand itself.
+    if facts.is_svg_graphics_element && color_changed && stroke_uses_current_color {
+        damage.ensure_level(INVALIDATION_RELAYOUT);
+    }
+    // The layout of SVG text places its text decoration lines along with its glyphs, so a change to the lines has to
+    // reach it.
+    if facts.is_svg_graphics_element && damage.repaint_text_decorations {
+        damage.ensure_level(INVALIDATION_RELAYOUT);
     }
     // Generated pseudo-element boxes are anonymous, so table fixup uses their adjusted display
     // instead.
-    if !facts.is_pseudo_element {
-        let old_display_before = old_values.display_before_box_type_transformation();
-        let new_display_before = new_values.display_before_box_type_transformation();
-        let old_abspos = old_values.is_absolutely_positioned();
-        let new_abspos = new_values.is_absolutely_positioned();
-        if old_display_before != new_display_before || old_abspos != new_abspos {
-            // The table fixup algorithm needs an authored box's display from before box type
-            // transformation. A flex or grid item can therefore keep the same blockified display
-            // while changing whether it needs anonymous table wrappers.
-            let old_is_table_fixup_child = old_display_before.is_table_row_group()
-                || old_display_before.is_table_header_group()
-                || old_display_before.is_table_footer_group()
-                || old_display_before.is_table_column_group()
-                || old_display_before.is_table_caption();
-            let new_is_table_fixup_child = new_display_before.is_table_row_group()
-                || new_display_before.is_table_header_group()
-                || new_display_before.is_table_footer_group()
-                || new_display_before.is_table_column_group()
-                || new_display_before.is_table_caption();
-            // An absolutely positioned box takes its static position from where its display before box type
-            // transformation would have placed it, so it can keep the same blockified display and still belong
-            // elsewhere among its siblings.
-            let table_fixup_child_changed = old_is_table_fixup_child != new_is_table_fixup_child;
-            let inline_level_absolutely_positioned_changed = (old_abspos && old_display_before.is_inline_outside())
-                != (new_abspos && new_display_before.is_inline_outside());
-            if table_fixup_child_changed || inline_level_absolutely_positioned_changed {
-                damage.any_computed_value_changed = true;
-                damage.merge(StyleInvalidation::full());
-            }
-        }
+    if !facts.is_pseudo_element && (table_fixup_child_changed || inline_level_absolutely_positioned_changed) {
+        damage.any_computed_value_changed = true;
+        damage.merge(StyleInvalidation::full());
     }
     // NB: An element that leaves `display: none` has no box to build again, so whatever else changed along with its
     //     display, its box appears: its layout parent takes the box in as a change of its child list, as it takes in
@@ -1615,7 +1654,17 @@ fn pseudo_element_record_damage_of_views(
     originating: StyleRecordView<'_>,
     counter_styles_changed: bool,
 ) -> u32 {
-    use super::publication::pseudo_kind::{AFTER, BEFORE, MARKER};
+    use super::publication::pseudo_kind::{AFTER, BEFORE, FIRST_LINE, MARKER};
+    // NB: A ::first-line has no box. The layout tree compares the styles of the lines after each style update, and lays
+    //     out those whose style changed again.
+    if pseudo_kind == FIRST_LINE {
+        return StyleInvalidation {
+            level: INVALIDATION_REPAINT,
+            any_computed_value_changed: true,
+            ..StyleInvalidation::default()
+        }
+        .pack();
+    }
     let old_values = record_move.old.map(|record| record.computed_values());
     let new_values = record_move.new.map(|record| record.computed_values());
     let originating_values = originating.computed_values();
@@ -1794,4 +1843,12 @@ mod tests {
         let unchanged = property_invalidation(property_id::COLOR, view(blue), view(blue));
         assert!(!unchanged.repaint_text_decorations);
     }
+}
+
+/// Whether `style` gives a float a shape-outside, whose float area line boxes wrap around.
+fn has_float_shape(style: ComputedValuesView<'_>) -> bool {
+    style.float_() != crate::css::css_enums::float::NONE
+        && crate::painting::style_queries::handle_value(&style.misc_layout().shape_outside).is_some_and(|value| {
+            !matches!(value, crate::css::style_value::StyleValueData::Keyword { keyword } if *keyword == crate::css::css_enums::keyword::NONE)
+        })
 }

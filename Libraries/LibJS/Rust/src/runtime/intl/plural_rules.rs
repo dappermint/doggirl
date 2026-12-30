@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
 
 use libgc_api::Trace;
 
@@ -33,14 +32,6 @@ pub struct PluralRules {
 }
 
 define_cell!(PluralRules, Object, extends: [NumberFormatBase, Object]);
-
-impl Deref for PluralRules {
-    type Target = NumberFormatBase;
-
-    fn deref(&self) -> &NumberFormatBase {
-        &self.base
-    }
-}
 
 impl PluralRules {
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> PluralRules {
@@ -71,7 +62,7 @@ impl IntlObject for PluralRules {
     }
 
     // 17.2.3 Internal slots, https://tc39.es/ecma402/#sec-intl.pluralrules-internal-slots
-    fn resolution_option_descriptors<'vm>(&self, _: &'vm Vm) -> Vec<ResolutionOptionDescriptor<'vm>> {
+    fn resolution_option_descriptors(&self) -> Vec<ResolutionOptionDescriptor> {
         // The value of the [[ResolutionOptionDescriptors]] internal slot is « ».
         Vec::new()
     }

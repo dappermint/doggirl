@@ -15,15 +15,15 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction, JobCallback, Object,
-    OwnedExecutionContext, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
+    AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, JobCallback, Object,
+    OwnedExecutionContext, PromiseJob, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
 };
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::interface::report_an_exception;
 use crate::bindings::realm_data::{host_realm_may_see_frames_of_realm, realm_data};
+use crate::dom::mutation_observer::notify_mutation_observers;
 use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
@@ -31,6 +31,7 @@ use crate::html::environments::{
     prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, run_in_realm_of_world,
     set_up_agent_data,
 };
+use crate::html::exception_reporting::{OmitError, report_an_exception};
 use crate::html::finalization_registry_cleanup::host_enqueue_finalization_registry_cleanup_job;
 use crate::html::host_hooks::{
     host_ensure_can_add_private_element, host_ensure_can_compile_strings, host_get_code_for_eval,
@@ -78,25 +79,34 @@ pub(crate) struct MicrotaskCheckpointState {
     script_forbidden_depth: Cell<u32>,
     microtasks_run: Cell<u64>,
     microtask_queue_size: Cell<u64>,
+    microtasks_run_when_task_started: Cell<u64>,
+    /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
+    timer_nesting_level: Cell<u32>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
+    has_currently_running_task: Cell<bool>,
 }
 
-const _: () = assert!(size_of::<MicrotaskCheckpointState>() == 32);
+const _: () = assert!(size_of::<MicrotaskCheckpointState>() == 48);
 
 /// A microtask, https://html.spec.whatwg.org/multipage/webappapis.html#microtask, by what its steps are.
 #[derive(Trace)]
 pub(crate) enum Microtask {
-    PromiseJob(PromiseJob),
+    PromiseJob(PromiseJobMicrotask),
     Callback(CallbackMicrotask),
     Steps(StepsMicrotask),
     CppSteps(CppStepsMicrotask),
+    /// https://dom.spec.whatwg.org/#notify-mutation-observers
+    NotifyMutationObservers,
 }
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 #[derive(Trace)]
-pub(crate) struct PromiseJob {
-    job: Gc<HeapFunction>,
-    /// The realm whose settings object is the job settings, if any.
-    realm: Option<Gc<Realm>>,
+pub(crate) struct PromiseJobMicrotask {
+    job: PromiseJob,
+    /// The realm whose settings object is the job settings.
+    realm: Gc<Realm>,
+    /// The realm whose global object an exception of the job is reported for.
+    reporting_realm: Gc<Realm>,
     script_or_module: ScriptOrModule,
     decoded_svg_document: Option<CppCell>,
 }
@@ -213,6 +223,12 @@ pub(crate) fn queue_a_microtask_to_call(vm: &Vm, realm: Gc<Realm>, steps: Gc<Obj
     queue_a_microtask(vm, Microtask::Steps(StepsMicrotask { realm, steps }));
 }
 
+/// Queues a microtask to notify mutation observers,
+/// https://dom.spec.whatwg.org/#queue-a-mutation-observer-compound-microtask
+pub(crate) fn queue_a_microtask_to_notify_mutation_observers(vm: &Vm) {
+    queue_a_microtask(vm, Microtask::NotifyMutationObservers);
+}
+
 /// The queueMicrotask(callback) method steps, given the realm of the global object that it is called on,
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
 pub(crate) fn queue_microtask(vm: &Vm, global_realm: Gc<Realm>, callback: CallbackFunction) {
@@ -258,71 +274,58 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
             // SAFETY: The steps and the document are live.
             unsafe { web_html_run_microtask_steps(microtask.steps.as_ptr(), document) };
         }
+        Microtask::NotifyMutationObservers => notify_mutation_observers(vm),
     }
 }
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
-fn run_promise_job(vm: &Vm, job: &PromiseJob) {
-    let job_settings = job.realm.map(|realm| settings_object_of_realm(vm, realm));
+fn run_promise_job(vm: &Vm, job: &PromiseJobMicrotask) {
+    let job_settings = settings_object_of_realm(vm, job.realm);
 
-    // NB: The dummy execution context has to be kept up here to keep it alive for the duration of the function.
-    let mut dummy_execution_context = None;
+    // 1. If job settings is not null, then prepare to run script with job settings.
+    prepare_to_run_script(vm, &job_settings);
 
-    if let Some(job_settings) = &job_settings {
-        // 1. If job settings is not null, then prepare to run script with job settings.
-        prepare_to_run_script(vm, job_settings);
+    // IMPLEMENTATION DEFINED: Additionally to preparing to run a script, we also prepare to run a callback here. This
+    //                         matches WebIDL's callback invocation, and prevents a crash in host_make_job_callback()
+    //                         when getting the incumbent settings object.
+    prepare_to_run_a_callback(vm, &job_settings);
 
-        // IMPLEMENTATION DEFINED: Additionally to preparing to run a script, we also prepare to run a callback here.
-        //                         This matches WebIDL's callback invocation, and prevents a crash in
-        //                         host_make_job_callback() when getting the incumbent settings object.
-        prepare_to_run_a_callback(vm, job_settings);
-
-        // IMPLEMENTATION DEFINED: Per the previous "implementation defined" comment, we must now make the script or
-        //                         module the active script or module. Since the only active execution context currently
-        //                         is the realm execution context of job settings, lets attach it here.
-        // SAFETY: The settings object owns its live realm execution context.
-        unsafe { realm_execution_context(job_settings).as_ref() }.set_script_or_module(job.script_or_module);
-    } else {
-        // FIXME: We need to setup a dummy execution context in case a native function is called when processing the
-        //        job. This is because a native function call expects something to be on the execution context stack to
-        //        be able to get the caller context to initialize the environment. Do note that the JS spec gives _no_
-        //        guarantee that the execution context stack has something on it if HostEnqueuePromiseJob was called
-        //        with a null realm: https://tc39.es/ecma262/#job-preparedtoevaluatecode
-        let context = OwnedExecutionContext::create(0, 0, 0);
-        context.set_script_or_module(job.script_or_module);
-        vm.push_execution_context(context.as_non_null());
-        dummy_execution_context = Some(context);
-    }
+    // IMPLEMENTATION DEFINED: Per the previous "implementation defined" comment, we must now make the script or module
+    //                         the active script or module. Since the only active execution context currently is the
+    //                         realm execution context of job settings, lets attach it here.
+    // SAFETY: The settings object owns its live realm execution context.
+    unsafe { realm_execution_context(&job_settings).as_ref() }.set_script_or_module(job.script_or_module);
 
     // 2. Let result be job().
-    let result = match job.realm.zip(job_settings.as_ref()) {
-        Some((realm, job_settings)) => run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || {
-            HeapFunction::call(job.job, vm)
-        }),
-        None => HeapFunction::call(job.job, vm),
-    };
+    let result = run_in_realm_of_world(vm, job.realm, &job_settings, job.script_or_module, || job.job.run(vm));
 
     // 3. If job settings is not null, then clean up after running script with job settings.
-    if let Some(job_settings) = &job_settings {
-        // IMPLEMENTATION DEFINED: Disassociate the realm execution context from the script or module.
-        // SAFETY: As above.
-        unsafe { realm_execution_context(job_settings).as_ref() }.set_script_or_module(ScriptOrModule::Empty);
+    // IMPLEMENTATION DEFINED: Disassociate the realm execution context from the script or module.
+    // SAFETY: As above.
+    unsafe { realm_execution_context(&job_settings).as_ref() }.set_script_or_module(ScriptOrModule::Empty);
 
-        // IMPLEMENTATION DEFINED: See comment above, we need to clean up the non-standard prepare_to_run_callback()
-        //                         call.
-        clean_up_after_running_a_callback(vm, job_settings);
+    // IMPLEMENTATION DEFINED: See comment above, we need to clean up the non-standard prepare_to_run_callback() call.
+    clean_up_after_running_a_callback(vm, &job_settings);
 
-        clean_up_after_running_script(vm, job_settings);
-    } else {
-        // Pop off the dummy execution context. See the above FIXME block about why this is done.
-        vm.pop_execution_context();
-    }
-    drop(dummy_execution_context);
+    clean_up_after_running_script(vm, &job_settings);
 
     // 4. If result is an abrupt completion, then report the exception given by result.[[Value]].
     if let Err(error) = result {
-        report_an_exception(job.realm.expect("a job that throws has job settings"), error.value());
+        // NB: The script is not the running script anymore, so it is passed on for its muted errors.
+        let script = match job.script_or_module {
+            ScriptOrModule::Script(record) => record.host_defined(),
+            ScriptOrModule::Module(record) => record.host_defined(),
+            ScriptOrModule::Empty => None,
+        };
+        report_an_exception(
+            vm,
+            job.reporting_realm.global_object(),
+            error.value(),
+            None,
+            OmitError::No,
+            script,
+        );
     }
 }
 
@@ -401,7 +404,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     cleanup_indexed_database_transactions(vm, &event_loop.event_loop);
 
     // 6. Perform ClearKeptObjects().
-    vm.finish_execution_generation();
+    vm.clear_kept_objects();
 
     // 7. Set the event loop's performing a microtask checkpoint to false.
     state.performing_a_microtask_checkpoint.set(false);
@@ -415,16 +418,30 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 }
 
 /// HostEnqueuePromiseJob(job, realm), https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
-fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+fn host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     // IMPLEMENTATION DEFINED: The JS spec says we must take implementation defined steps to make the currently active
     //                         script or module at the time of HostEnqueuePromiseJob being invoked also be the active
     //                         script or module of the job at the time of its invocation. This means taking it here
     //                         now and passing it through to the microtask.
     let script_or_module = vm.get_active_script_or_module();
 
+    let active_script_realm = active_script_realm(script_or_module);
+
     // 1. If realm is not null, then let job settings be the settings object for realm. Otherwise, let job settings be
     //    null.
     // NB: The microtask finds the settings object for the realm when it runs.
+    // AD-HOC: The spec leaves a job with a null realm without job settings, since no author code would run. But such a
+    //         job can still run a getter for "then" or a resolving function of a Promise subclass. So, it gets the
+    //         realm of the active script, or the current realm if there is none.
+    let explicit_or_current_realm = realm.or_else(|| vm.current_realm());
+    let realm = realm
+        .or(active_script_realm)
+        .or(explicit_or_current_realm)
+        .expect("a promise job is enqueued in a realm");
+
+    // AD-HOC: The spec leaves open which global object an exception of a job with a null realm is reported for, so it is
+    //         that of the current realm. See: https://github.com/whatwg/html/issues/10526
+    let reporting_realm = explicit_or_current_realm.unwrap_or(realm);
 
     // 2. Queue a microtask to perform the following steps:
     // This instance of "queue a microtask" uses the "implied document". The best fit for "implied document" here is
@@ -433,12 +450,13 @@ fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Rea
     // of it: https://github.com/whatwg/html/issues/4980
     // NB: A script's settings object is the settings object of its record's realm.
     let decoded_svg_document =
-        active_script_realm(script_or_module).and_then(|script_realm| decoded_svg_document_of_realm(vm, script_realm));
+        active_script_realm.and_then(|script_realm| decoded_svg_document_of_realm(vm, script_realm));
     queue_a_microtask(
         vm,
-        Microtask::PromiseJob(PromiseJob {
+        Microtask::PromiseJob(PromiseJobMicrotask {
             job,
             realm,
+            reporting_realm,
             script_or_module,
             decoded_svg_document,
         }),
@@ -465,19 +483,37 @@ fn active_script_realm(record: ScriptOrModule) -> Option<Gc<Realm>> {
 }
 
 /// The active script, https://html.spec.whatwg.org/multipage/webappapis.html#active-script, as the cell of its
-/// HTML::Script, or null if there is none, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_active_script() -> *mut c_void {
+/// HTML::Script, or None if there is none.
+pub(crate) fn active_script(vm: &Vm) -> Option<NonNull<c_void>> {
     // 1. Let record be GetActiveScriptOrModule().
-    let record = Vm::of_this_thread().get_active_script_or_module();
+    let record = vm.get_active_script_or_module();
     // 2. If record is null, return null.
     // 3. Return record.[[HostDefined]].
-    let host_defined = match record {
+    match record {
         ScriptOrModule::Empty => None,
         ScriptOrModule::Script(script) => script.host_defined(),
         ScriptOrModule::Module(module) => module.host_defined(),
-    };
-    host_defined.map_or(core::ptr::null_mut(), |script| script.as_ptr().cast())
+    }
+}
+
+/// The timer nesting level of the surrounding agent's event loop's currently running task, or 0 if it has none,
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
+pub(crate) fn timer_nesting_level_of_currently_running_task(vm: &Vm) -> u32 {
+    let data = agent_data(vm);
+    let state = data.event_loop().checkpoint_state();
+    // AD-HOC: The spec gives a microtask no timer nesting level, so a timer it schedules starts over at 0 — even in the
+    //         checkpoint that ends a deeply-nested timer callback. A page that re-arms a 0ms timer from a promise
+    //         reaction then never reaches the 4ms clamp, and spins. Instead, a microtask carries the nesting level of
+    //         the task whose checkpoint runs it, just as the timer callback itself would have.
+    if state.running_a_microtask.get() {
+        return state.timer_nesting_level.get();
+    }
+    if state.has_currently_running_task.get()
+        && state.microtasks_run_when_task_started.get() == state.microtasks_run.get()
+    {
+        return state.timer_nesting_level.get();
+    }
+    0
 }
 
 /// The [[HostDefined]] field of a JobCallback Record that HostMakeJobCallback makes.
@@ -611,6 +647,8 @@ pub unsafe extern "C" fn web_html_initialize_agent(
         },
     );
     vm.set_host_enqueue_promise_job(host_enqueue_promise_job);
+    // NB: The microtask checkpoint does.
+    vm.set_embedder_clears_kept_objects();
     vm.set_host_promise_job_queue_is_empty(host_promise_job_queue_is_empty);
     vm.set_host_make_job_callback(host_make_job_callback);
     vm.set_host_call_job_callback(host_call_job_callback);
@@ -629,6 +667,8 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     install_diagnostic_hooks(vm);
     #[cfg(web_idl_bindings)]
     crate::bindings::interface::install_direct_indexed_getter(vm);
+    #[cfg(web_idl_bindings)]
+    crate::bindings::host_member::install_host_members(vm);
     if let Some(async_wait_event_loop) = async_wait_event_loop {
         // SAFETY: Guaranteed by the caller.
         unsafe { install_async_wait_hooks(vm, async_wait_event_loop) };

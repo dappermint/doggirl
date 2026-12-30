@@ -4,24 +4,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/BinarySearch.h>
 #include <LibGC/RootVector.h>
-#include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
-#include <LibWeb/CSS/CustomPropertyRegistration.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/ComputationContext.h>
-#include <LibWeb/CSS/StyleValues/StyleValue.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/CSS/Zoom.h>
+#include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -34,7 +32,8 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Namespace.h>
-#include <LibWeb/Painting/Scrolling.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/SVG/SVGAnimationElement.h>
 #include <LibWeb/SVG/SVGElement.h>
 
@@ -54,15 +53,21 @@ void visit_host_cell(void* visitor, void* cell, RustFFI::HostCellKind kind)
     VERIFY_NOT_REACHED();
 }
 
-void keep_animation_alive_in(void* root_vector, RustFFI::AnimationCell const* animation)
+void web_animation_keep_alive_in(void* root_vector, RustFFI::AnimationCell const* animation)
 {
     static_cast<GC::RootVector<AnimationRef>*>(root_vector)->append(AnimationRef { *animation });
 }
 
-void in_execution_context_of_animation(void*, RustFFI::AnimationCell const* animation, void (*run)(void*), void* run_context)
+void web_animation_in_execution_context(void*, RustFFI::AnimationCell const* animation, void (*run)(void*), void* run_context)
 {
     HTML::TemporaryExecutionContext execution_context { relevant_settings_object_of(AnimationRef { *animation }) };
     run(run_context);
+}
+
+void web_animation_with_root_vector(void* context, void (*run)(void*, void*))
+{
+    GC::RootVector<AnimationRef> root_vector;
+    run(context, &root_vector);
 }
 
 Optional<CSS::PseudoElement> EffectRef::pseudo_element_type() const
@@ -73,21 +78,8 @@ Optional<CSS::PseudoElement> EffectRef::pseudo_element_type() const
     return static_cast<CSS::PseudoElement>(pseudo_element.kind);
 }
 
-void EffectRef::invalidate() const
-{
-    RustFFI::animations_effect_forget_what_the_host_concluded(&record());
-    if (auto* target = this->target())
-        target->document().set_needs_animated_style_update(*this);
-}
-
 // What the animation records ask of the host.
-extern "C" void web_animation_set_needs_animated_style_update(void const* effect, DOM::Element* target);
 extern "C" RustFFI::FfiTargetFacts web_animation_target_facts(DOM::Element* target, u32 wanted);
-
-void web_animation_set_needs_animated_style_update(void const* effect, DOM::Element* target)
-{
-    target->document().set_needs_animated_style_update(EffectRef { *static_cast<RustFFI::AnimationEffectCell const*>(effect) });
-}
 
 // Whether an SVG element in the target's inclusive subtree can be referenced from boxes elsewhere in the document,
 // which then show its style however its own ancestors hide it.
@@ -95,7 +87,7 @@ static bool subtree_has_referenceable_svg_element(DOM::Element const& target)
 {
     bool has_referenceable_svg_element = false;
     target.for_each_in_inclusive_subtree_of_type<SVG::SVGElement>([&](SVG::SVGElement const& element) {
-        if (!element.is_referenceable_in_display_none_subtree())
+        if (!DOM::RustFFI::rust_svg_element_is_referenceable_in_display_none_subtree(&element))
             return TraversalDecision::Continue;
         has_referenceable_svg_element = true;
         return TraversalDecision::Break;
@@ -107,7 +99,7 @@ static bool subtree_has_referenceable_svg_element(DOM::Element const& target)
 // NB: SVG resources keep their style under display: none, where boxes elsewhere in the document can reference them.
 static bool target_is_unseen_in_display_none_subtree(DOM::Element const& target)
 {
-    if (target.has_layout_box() || !target.has_inclusive_ancestor_with_display_none_ignoring_animations())
+    if (target.has_layout_box() || !CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(&target))
         return false;
     return !subtree_has_referenceable_svg_element(target);
 }
@@ -190,7 +182,8 @@ static bool target_fact_holds(DOM::Element& target, u32 fact)
     case RustFFI::TARGET_FACT_IS_CONNECTED:
         return target.is_connected();
     case RustFFI::TARGET_FACT_HAS_LAYOUT_BOX:
-        return target.has_layout_box();
+        // NB: A box in the contents of an element that skips them is not laid out, so it renders nothing either.
+        return target.has_layout_box() && (!target.document().layout_is_up_to_date() || target.is_rendered());
     case RustFFI::TARGET_FACT_IS_SVG:
         return target.namespace_uri() == Namespace::SVG;
     case RustFFI::TARGET_FACT_INSIDE_BOXLESS_CONTAINER:
@@ -198,7 +191,7 @@ static bool target_fact_holds(DOM::Element& target, u32 fact)
             auto container = navigable->container();
             if (!container)
                 break;
-            if (container->document().layout_is_up_to_date() && !container->has_layout_box())
+            if (container->document().layout_is_up_to_date() && !container->is_rendered())
                 return true;
             navigable = container->document().navigable();
         }
@@ -219,6 +212,10 @@ static bool target_fact_holds(DOM::Element& target, u32 fact)
         });
         return !has_visible_descendant;
     }
+    case RustFFI::TARGET_FACT_IN_SKIPPED_CONTENTS:
+        return DOM::RustFFI::rust_dom_is_in_skipped_contents(&target);
+    case RustFFI::TARGET_FACT_SKIPS_CONTENTS:
+        return DOM::RustFFI::rust_dom_skips_contents(&target);
     case RustFFI::TARGET_FACT_UNSEEN_IN_TRANSPARENT_SUBTREE: {
         Layout::ForcedReadScope read { target.document() };
         return transparent_ancestor_hiding_target(target, read);
@@ -245,41 +242,13 @@ RustFFI::FfiTargetFacts web_animation_target_facts(DOM::Element* target, u32 wan
                 .target_subtree_style_generation = target->animation_subtree_style_generation(),
                 .layout_node = bit_cast<FlatPtr>(target->unsafe_layout_node(read)),
                 .target_is_connected = target->is_connected(),
+                .target_is_rendered = target->is_rendered(),
             };
         } else if (target_fact_holds(*target, fact)) {
             answer.facts |= fact;
         }
     }
     return answer;
-}
-
-static bool is_in_display_none_subtree_ignoring_animations(DOM::AbstractElement abstract_element)
-{
-    if (abstract_element.pseudo_element().has_value() && abstract_element.element().installed_style(abstract_element.pseudo_element()).display_is_none_ignoring_animations())
-        return true;
-    return abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
-}
-
-void EffectRef::update_computed_properties(AnimationUpdateContext& context) const
-{
-    auto* target = this->target();
-    if (!target || !target->is_connected())
-        return;
-
-    // An effect that animates `display` can be the very thing holding its `display: none` target visible, and
-    // the update being skipped is the one that applies or removes that override, so it must always run.
-    // NB: A descendant's retained style can still describe a display-none subtree while ancestor visibility
-    //     reactions are propagating, so inspect the current target and ancestor styles before skipping its update.
-    // NB: Only a pseudo-element can skip it. What an element animates reaches the SVG paint servers below it, which
-    //     keep their style under display: none.
-    DOM::AbstractElement abstract_element { *target, pseudo_element_type() };
-    auto facts = keyframe_set() ? RustFFI::animations_keyframe_set_facts(keyframe_set()) : RustFFI::FfiKeyframeSetFacts {};
-    if (abstract_element.pseudo_element().has_value()
-        && !binary_search(ReadonlySpan<u16> { facts.target_properties, facts.target_property_count }, to_underlying(CSS::PropertyID::Display))
-        && is_in_display_none_subtree_ignoring_animations(abstract_element))
-        return;
-
-    target->update_animated_properties({}, pseudo_element_type(), *this, context);
 }
 
 extern "C" {
@@ -294,41 +263,52 @@ enum class StyleUpdateScope : u8 {
     Document,
 };
 void web_animation_update_style_of_element(DOM::Node*, bool has_pseudo_element, u8 pseudo_element, StyleUpdateScope);
-void web_animation_append_pending_playback_event(DOM::Document*, RustFFI::AnimationCell const*, RustFFI::PlaybackEventType, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp);
-void web_animation_event_set_time_stamp(DOM::Event*, double time_stamp);
 }
 
 // NB: Script observes a CSS animation or transition with the style of its owning element computed, and the play state
 //     of an animation, or the animations of a node, with the style of the node document computed.
+// https://drafts.csswg.org/css-conditional-5/#animated-containers
+// NB: Whether an element around or inside the node has a style that a size container query decides, which the size of
+//     the container decides once layout settles it.
+static bool style_around_node_depends_on_size_container_query(DOM::Node& node)
+{
+    // NB: The elements around are those the style inherits through, such as the slot a slotted element is assigned to.
+    Optional<DOM::AbstractElement> inheriting_element;
+    if (auto* element = as_if<DOM::Element>(node)) {
+        inheriting_element = DOM::AbstractElement { *element };
+    } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
+        if (host_of(*shadow_root)->style_depends_on_size_container_query())
+            return true;
+        inheriting_element = DOM::AbstractElement { *host_of(*shadow_root) };
+    }
+    if (inheriting_element.has_value()) {
+        for (auto ancestor = inheriting_element->element_to_inherit_style_from(); ancestor.has_value(); ancestor = ancestor->element_to_inherit_style_from()) {
+            if (ancestor->element().style_depends_on_size_container_query())
+                return true;
+        }
+    }
+    bool depends = false;
+    node.for_each_in_inclusive_subtree_of_type<DOM::Element>([&](DOM::Element const& element) {
+        if (!element.style_depends_on_size_container_query())
+            return TraversalDecision::Continue;
+        depends = true;
+        return TraversalDecision::Break;
+    });
+    return depends;
+}
+
 void web_animation_update_style_of_element(DOM::Node* node, bool has_pseudo_element, u8 pseudo_element, StyleUpdateScope scope)
 {
     if (scope == StyleUpdateScope::Document) {
-        node->document().update_style();
+        auto& document = node->document();
+        document.update_style();
+        // Styles that size container queries decide depend on the sizes of their containers, which only layout settles.
+        if (!document.layout_is_up_to_date() && style_around_node_depends_on_size_container_query(*node))
+            document.update_layout(DOM::UpdateLayoutReason::GetAnimations);
         return;
     }
     DOM::AbstractElement owning_element { as<DOM::Element>(*node), has_pseudo_element ? static_cast<CSS::PseudoElement>(pseudo_element) : Optional<CSS::PseudoElement> {} };
     node->document().update_style_for_element(owning_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
-}
-
-void web_animation_append_pending_playback_event(DOM::Document* document, RustFFI::AnimationCell const* animation, RustFFI::PlaybackEventType type, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp)
-{
-    document->append_pending_animation_event(AnimationRef { *animation }, {
-                                                                              .kind = RustFFI::PendingAnimationEventKind::Playback,
-                                                                              .css_event_type = {},
-                                                                              .playback_event_type = type,
-                                                                              .time_event_type = {},
-                                                                              .detail = 0,
-                                                                              .elapsed_time = 0,
-                                                                              .current_time = current_time,
-                                                                              .timeline_time = timeline_time,
-                                                                              .scheduled_event_time = scheduled_event_time,
-                                                                              .time_stamp = time_stamp,
-                                                                          });
-}
-
-void web_animation_event_set_time_stamp(DOM::Event* event, double time_stamp)
-{
-    event->set_time_stamp(time_stamp);
 }
 
 void AnimationRef::visit_edges(GC::Cell::Visitor& visitor) const
@@ -354,16 +334,22 @@ enum class ChangesPlan : bool {
     Yes,
 };
 
+// The render clock's lanes tick the document's animations as the last rendering update planned them.
+static void note_plan_change(EffectRef const& effect)
+{
+    if (auto* target = effect.target(); target && target->document().layout_node_arena_if_created())
+        Layout::RustFFI::document_host_note_animation_change(target->document().layout_node_arena_if_created()->host());
+}
+
 // Invalidates the style the associated effect of the animation produces.
 static void invalidate_effect(AnimationRef const& animation, ChangesPlan changes_plan)
 {
     auto effect = animation.effect();
     if (!effect.has_value())
         return;
-    // The render clock's lanes tick the document's animations as the last rendering update planned them.
-    if (auto* target = effect->target(); changes_plan == ChangesPlan::Yes && target && target->document().layout_node_arena_if_created())
-        Layout::RustFFI::document_host_note_animation_change(target->document().layout_node_arena_if_created()->host());
-    effect->invalidate();
+    if (changes_plan == ChangesPlan::Yes)
+        note_plan_change(*effect);
+    RustFFI::animations_effect_invalidate(&effect->record());
 }
 
 void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect)
@@ -408,13 +394,24 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
     case Kind::InvalidateEffect:
         invalidate_effect(animation, effect.changes_plan ? ChangesPlan::Yes : ChangesPlan::No);
         return;
+    case Kind::InvalidateEffectPlan:
+        if (auto keyframe_effect = animation.effect(); keyframe_effect.has_value()) {
+            note_plan_change(*keyframe_effect);
+            RustFFI::animations_effect_forget_what_the_host_concluded(&keyframe_effect->record());
+            if (auto* target = keyframe_effect->target())
+                RustFFI::animations_animation_publish_effect_timing(&animation.record(), target->document().style_computer().style_engine().host(), target->style_node_id().value());
+        }
+        return;
     case Kind::InvalidateUnlessThrottled: {
         auto keyframe_effect = animation.effect();
         if (!keyframe_effect.has_value())
             return;
+        // NB: Whether the style update can be skipped is a question about the target's box.
+        if (auto* target = keyframe_effect->target())
+            HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(target->document());
         if (keyframe_effect->can_skip_per_frame_style_update()) {
             if (auto* target = keyframe_effect->target())
-                target->document().note_throttled_animation_style_update();
+                RustFFI::animations_document_note_throttled_animation_style_update(&target->document());
         } else if (effect.invalidate) {
             invalidate_effect(animation, ChangesPlan::No);
         }
@@ -427,8 +424,12 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
         static_cast<DOM::Element*>(effect.element)->disassociate_with_animation(animation, EffectRef { *effect.effect });
         return;
     case Kind::RecomputeEffectStyle: {
-        AnimationUpdateContext context;
-        EffectRef { *effect.effect }.update_computed_properties(context);
+        // NB: Sampling the effect looks up its target's box.
+        auto* target = EffectRef { *effect.effect }.target();
+        if (!target)
+            return;
+        HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(target->document());
+        RustFFI::animations_effect_recompute_style(target, effect.effect);
         return;
     }
     case Kind::RequestRepaint:
@@ -446,19 +447,40 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
 // NB: What the timelines associated with a document ask of it and of its layout.
 extern "C" {
 
-// Declared in Rust/src/animations/timeline_host.rs.
+// Declared in Rust/src/animations.
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document*);
+bool web_animation_document_is_in_hidden_navigable(DOM::Document*);
+void web_animation_request_rendering_update(DOM::Document*);
+void web_animation_schedule_wakeup(DOM::Document*, double delay_ms);
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document*);
-void web_animation_find_scroll_timeline_boxes(RustFFI::FfiScrollTimelineSource const*, bool is_view, void* context, void (*measure)(void*, RustFFI::FfiScrollTimelineBoxes const*));
-DOM::Element* web_animation_scroll_timeline_source(RustFFI::FfiScrollTimelineSource const*, bool is_view);
-
-// Declared in Bindings/Rust/src/animations.
-CSS::StyleValueFFI::StyleValueData const* web_animation_absolutize_style_value(DOM::Document*, CSS::StyleValueFFI::StyleValueData const*);
+void web_animation_prepare_to_take_frame_in(DOM::Document*);
 }
 
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* document)
 {
     return &document->document_animations();
+}
+
+bool web_animation_document_is_in_hidden_navigable(DOM::Document* document)
+{
+    auto navigable = document->navigable();
+    return navigable && navigable->has_inclusive_ancestor_with_visibility_hidden();
+}
+
+void web_animation_request_rendering_update(DOM::Document* document)
+{
+    set_rendering_pending(*document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    document->page().client().request_frame_for(*document);
+}
+
+void web_animation_schedule_wakeup(DOM::Document* document, double delay_ms)
+{
+    document->schedule_compositor_animation_wakeup(delay_ms);
+}
+
+void web_animation_prepare_to_take_frame_in(DOM::Document* document)
+{
+    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
 }
 
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
@@ -467,183 +489,8 @@ RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
     return {
         .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), settings),
         .task_generation = settings.responsible_event_loop().task_generation(),
-        .timeline_start_time = document->last_animation_frame_timestamp().value_or_lazy_evaluated([&] {
-            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings);
-        }),
+        .navigation_start_time = HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings),
     };
-}
-
-// The target an anonymous scroll timeline finds its scroller from.
-static DOM::AbstractElement anonymous_target(RustFFI::FfiScrollTimelineSource const& source)
-{
-    Optional<CSS::PseudoElement> pseudo_element;
-    if (source.has_pseudo_element)
-        pseudo_element = static_cast<CSS::PseudoElement>(source.pseudo_element);
-    return DOM::AbstractElement { *static_cast<DOM::Element*>(source.target), pseudo_element };
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement
-// NB: This is Document::scrolling_element(), but without updating layout, as the source of a timeline is also found
-//     while layout is updated. It reads the box and the style that the document has.
-static GC::Ptr<DOM::Element const> scrolling_element_without_layout_update(DOM::Document const& document)
-{
-    // 1. If the Document is in quirks mode, follow these substeps:
-    if (document.in_quirks_mode()) {
-        // 1. If the body element exists, and it is not potentially scrollable, return the body element and abort
-        //    these steps. For this purpose, a value of overflow:clip on the the body element's parent element must be
-        //    treated as overflow:hidden.
-        // 2. Return null and abort these steps.
-        auto const* body = document.body();
-        if (!body)
-            return nullptr;
-
-        // https://drafts.csswg.org/cssom-view/#potentially-scrollable
-        auto is_potentially_scrollable = [&] {
-            // - body has an associated box.
-            if (!body->has_layout_box())
-                return false;
-
-            // - body's parent element's computed value of the overflow-x or overflow-y properties is neither visible
-            //   nor clip.
-            // NB: overflow:clip counts as overflow:hidden here, see above.
-            auto parent_reset_bits = body->parent_element()->style_reset_bits();
-            if (!parent_reset_bits.has_value())
-                return false;
-            if (CSS::overflow_x_from_reset_bits(*parent_reset_bits) == CSS::Overflow::Visible || CSS::overflow_y_from_reset_bits(*parent_reset_bits) == CSS::Overflow::Visible)
-                return false;
-
-            // - body's computed value of the overflow-x or overflow-y properties is neither visible nor clip.
-            auto reset_bits = body->style_reset_bits();
-            if (!reset_bits.has_value())
-                return false;
-            if (first_is_one_of(CSS::overflow_x_from_reset_bits(*reset_bits), CSS::Overflow::Visible, CSS::Overflow::Clip) || first_is_one_of(CSS::overflow_y_from_reset_bits(*reset_bits), CSS::Overflow::Visible, CSS::Overflow::Clip))
-                return false;
-
-            return true;
-        };
-        return is_potentially_scrollable() ? nullptr : body;
-    }
-
-    // 2. If there is a root element, return the root element and abort these steps.
-    // 3. Return null.
-    return document.document_element();
-}
-
-// https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source
-static GC::Ptr<DOM::Element const> scroll_timeline_source(RustFFI::FfiScrollTimelineSource const& source)
-{
-    if (!source.is_anonymous)
-        return static_cast<DOM::Element const*>(source.element);
-    auto target = anonymous_target(source);
-
-    // NB: The scroll container that functions as the viewport's is the document's scrollingElement, which is the body
-    //     element in quirks mode.
-    switch (static_cast<CSS::Scroller>(source.scroller)) {
-    case CSS::Scroller::Root:
-        return scrolling_element_without_layout_update(target.document());
-    case CSS::Scroller::Nearest: {
-        GC::Ptr<DOM::Element const> ancestor = target.flat_tree_parent_element();
-
-        // Whether a box is a scroll container depends on its used overflow, which is visible for a body whose
-        // overflow is propagated to the viewport. The document element stands for the viewport.
-        Layout::ForcedReadScope read { target.document() };
-        while (ancestor && !ancestor->is_document_element()) {
-            auto const* layout_node = ancestor->unsafe_layout_node(read);
-            if (layout_node && layout_node->is_scroll_container())
-                break;
-            ancestor = ancestor->flat_tree_parent_element();
-        }
-
-        // NB: A target that is not in the document has no ancestors, and so no nearest scroll container.
-        if (ancestor && ancestor->is_document_element())
-            return scrolling_element_without_layout_update(target.document());
-        return ancestor;
-    }
-    case CSS::Scroller::Self:
-        return target.element();
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void web_animation_find_scroll_timeline_boxes(RustFFI::FfiScrollTimelineSource const* source, bool is_view, void* context, void (*measure)(void*, RustFFI::FfiScrollTimelineBoxes const*))
-{
-    // NB: The record measures the boxes the timeline follows where the render state of the document whose viewport or
-    //     element the source propagates to lays them out.
-    RustFFI::FfiScrollTimelineBoxes boxes {
-        .host = nullptr,
-        .read = nullptr,
-        .scroller = Compositing::RustFFI::NodeSlotId_INVALID,
-        .has_scroll_node = false,
-        .scroll_node = {},
-        .scroller_style_node = 0,
-        .subject = Compositing::RustFFI::NodeSlotId_INVALID,
-        .subject_style_node = 0,
-    };
-
-    // https://drafts.csswg.org/scroll-animations-1/#scroll-notation
-    // References to the root element propagate to the document viewport (which functions as its scroll container).
-    // NB: So do references to the document's scrollingElement, which is the body element in quirks mode.
-    auto const element = scroll_timeline_source(*source);
-    Variant<GC::Ptr<DOM::Element const>, GC::Ptr<DOM::Document>> propagated_source = element;
-    if (element && (element.ptr() == element->document().document_element() || element == scrolling_element_without_layout_update(element->document())))
-        propagated_source = element->owner_document();
-    if (propagated_source.visit([](auto const& source) { return source == nullptr; }))
-        return measure(context, &boxes);
-
-    Layout::ForcedReadScope read { propagated_source.visit([](auto const& source) -> DOM::Document const& { return source->document(); }) };
-    auto const* layout_node = propagated_source.visit([&read](auto const& source) -> Layout::NodeWithStyle const* { return source->unsafe_layout_node(read); });
-    if (!layout_node)
-        return measure(context, &boxes);
-
-    boxes.host = layout_node->document_host();
-    boxes.read = read;
-    boxes.scroller = Layout::Node::slot_id(layout_node);
-    if (auto scroll_node = Painting::async_scroll_node_stable_id(*layout_node); scroll_node.has_value()) {
-        boxes.has_scroll_node = true;
-        boxes.scroll_node = { .node_id = scroll_node->node_id.value(), .kind = to_underlying(scroll_node->kind), .pseudo_element_type = scroll_node->pseudo_element_type };
-    }
-    boxes.scroller_style_node = propagated_source.visit(
-        [](GC::Ptr<DOM::Element const> const& element) { return element->style_node_id().value(); },
-        [](GC::Ptr<DOM::Document> const&) -> u32 { return 0; });
-    // NB: A view timeline follows the box of its subject besides its scroller's.
-    if (is_view) {
-        auto subject = anonymous_target(*source);
-        boxes.subject = Layout::Node::slot_id(subject.unsafe_layout_node(read));
-        // NB: A clock tick finds the subject by its style node, which a pseudo-element does not name.
-        if (!subject.pseudo_element().has_value())
-            boxes.subject_style_node = subject.element().style_node_id().value();
-    }
-    measure(context, &boxes);
-}
-
-DOM::Element* web_animation_scroll_timeline_source(RustFFI::FfiScrollTimelineSource const* source, bool is_view)
-{
-    if (is_view) {
-        // The values of subject, source, and currentTime are all computed when any of them is requested or updated.
-        auto subject = anonymous_target(*source);
-        subject.document().update_layout(DOM::UpdateLayoutReason::ViewTimelineSource);
-
-        // If the source or subject of a ViewTimeline is an element whose principal box does not exist, [...] then the
-        // ViewTimeline is inactive.
-        // INTEROP: Its source is then null, as WebKit and Blink have it.
-        for (GC::Ptr<DOM::Element const> element = &subject.element(); element; element = element->flat_tree_parent_element()) {
-            if (!element->has_style() || element->installed_style().display_is_none())
-                return nullptr;
-        }
-    } else if (source->is_anonymous && static_cast<CSS::Scroller>(source->scroller) != CSS::Scroller::Self) {
-        // The nearest scroll container is the nearest one by used overflow, which layout decides. So is whether the body
-        // element is the scrollingElement that stands for the viewport in quirks mode.
-        anonymous_target(*source).document().update_layout(DOM::UpdateLayoutReason::ScrollTimelineSource);
-    }
-    return const_cast<DOM::Element*>(scroll_timeline_source(*source).ptr());
-}
-
-// NB: Absolutizes a style value that script gave, as the document's values are.
-CSS::StyleValueFFI::StyleValueData const* web_animation_absolutize_style_value(DOM::Document* document, CSS::StyleValueFFI::StyleValueData const* value)
-{
-    auto style_value = CSS::StyleValue::adopt_rust_style_value_data(CSS::StyleValueFFI::rust_style_value_retain(value));
-    auto computed = style_value->absolutized(CSS::ComputationContext { .length_resolution_context = CSS::Length::ResolutionContext::for_document(*document) });
-    return CSS::StyleValueFFI::rust_style_value_retain(computed->rust_style_value_data());
 }
 
 // NB: What committing the computed styles of an animation answers its bindings.
@@ -674,7 +521,8 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
     if (effect->pseudo_element_type().has_value() || (namespace_uri != Namespace::HTML && namespace_uri != Namespace::SVG && namespace_uri != Namespace::MathML))
         return CommitStylesResult::TargetCannotHaveInlineStyle;
 
-    OrderedHashMap<CSS::PropertyNameAndID, NonnullRefPtr<CSS::StyleValue const>> declarations;
+    Vector<CSS::StyleProperty> declared_properties;
+    OrderedHashMap<Utf16FlyString, CSS::StyleProperty> declared_custom_properties;
     {
         // 2. If, after applying any pending style changes, target is not being rendered, throw an "InvalidStateError"
         //    DOMException and abort these steps.
@@ -690,21 +538,20 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
         // 4. Let targeted properties be the set of physical longhand properties that are a target property for at
         //    least one animation effect associated with animation whose effect target is target.
         HashTable<CSS::PropertyNameAndID> targeted_properties;
-        auto add_longhand = [&](CSS::PropertyID property) {
-            auto physical_property = CSS::map_logical_alias_to_physical_property(property, { computed_style->writing_mode(), computed_style->direction() });
-            targeted_properties.set(CSS::PropertyNameAndID::from_id(physical_property));
+        auto add_longhand = [&](u16 property) {
+            auto physical_property = CSS::ComputedValuesFFI::rust_map_logical_alias_to_physical(property, to_underlying(computed_style->writing_mode()), to_underlying(computed_style->direction()));
+            targeted_properties.set(CSS::PropertyNameAndID::from_id(static_cast<CSS::PropertyID>(physical_property)));
         };
         RustFFI::FfiKeyframeSetFacts facts {};
         if (auto const* keyframe_set = effect->keyframe_set())
             facts = RustFFI::animations_keyframe_set_facts(keyframe_set);
-        for (auto raw_property : ReadonlySpan<u16> { facts.target_properties, facts.target_property_count }) {
-            auto property = static_cast<CSS::PropertyID>(raw_property);
-            if (CSS::property_is_shorthand(property)) {
-                for (auto longhand : CSS::expanded_longhands_for_shorthand(property))
-                    add_longhand(longhand);
-            } else {
+        for (auto property : ReadonlySpan<u16> { facts.target_properties, facts.target_property_count }) {
+            size_t longhand_count = 0;
+            auto const* longhands = CSS::ComputedValuesFFI::rust_expanded_longhands_for_shorthand(property, &longhand_count);
+            if (longhand_count == 0)
                 add_longhand(property);
-            }
+            for (auto longhand : ReadonlySpan<u16> { longhands, longhand_count })
+                add_longhand(longhand);
         }
         for (auto name : ReadonlySpan<FlatPtr> { reinterpret_cast<FlatPtr const*>(facts.target_custom_properties), facts.target_custom_property_count })
             targeted_properties.set(CSS::PropertyNameAndID::from_name(Utf16FlyString::from_raw(name)).release_value());
@@ -715,14 +562,14 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
         //       effect target is target and that include property as a target property to partialEffectStack.
         //    3. Remove from partialEffectStack any animation effects whose associated animation has a higher composite
         //       order than animation.
-        Vector<EffectRef> effects;
+        Vector<void const*> effects;
         for (auto other_animation : target->associated_animations_in_composite_order()) {
             auto other_effect = other_animation.effect();
             if (other_effect.has_value() && !other_effect->pseudo_element_type().has_value()
                 && RustFFI::animations_animation_composite_order(&other_animation.record(), animation_cell) < 0)
-                effects.append(other_effect.release_value());
+                effects.append(&other_effect->record());
         }
-        effects.append(*effect);
+        effects.append(&effect->record());
 
         // 4. Let effect value be the result of calculating the result of partialEffectStack for property using
         //    target's computed style (see §5.4.3 Calculating the result of an effect stack) and setting the
@@ -732,7 +579,7 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
         // NB: A timeline script observed ahead of its current time in this task is sampled at that time, as the style
         //     update above was, so the committed values are those of the time script read.
         CSS::AnimationWorkingSet committed_style;
-        auto commit = [&] { committed_style = document.style_computer().compute_style_for_animation_commit(read, element, effects.span()); };
+        auto commit = [&] { committed_style = CSS::AnimationWorkingSet { CSS::StyleEngineFFI::rust_css_compute_style_for_animation_commit(target.ptr(), read, effects.data(), effects.size()) }; };
         using Commit = decltype(commit);
         RustFFI::animations_document_animations_at_times_observed_ahead(&document.document_animations(), &commit, [](void* context) { (*static_cast<Commit*>(context))(); });
         VERIFY(committed_style);
@@ -741,22 +588,22 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
             custom_properties = custom_properties->parent();
         for (auto const& property : targeted_properties) {
             if (property.is_custom_property()) {
-                RefPtr<CSS::StyleValue const> value;
+                CSS::RustStyleValueHandle value;
                 if (auto const* animated_value = CSS::ComputedValuesFFI::rust_animation_working_set_animated_custom_property(committed_style.ptr(), property.name().raw_identity()))
-                    value = CSS::wrap_computed_longhand_slot(animated_value);
+                    value = CSS::RustStyleValueHandle::retained(animated_value);
                 else if (custom_properties) {
                     if (auto base_value = custom_properties->get(property.name()); base_value.has_value())
                         value = base_value->value;
                 }
                 if (!value) {
-                    if (auto registration = document.get_registered_custom_property(property.name()); registration.has_value() && registration->initial_value)
-                        value = CSS::compute_registered_custom_property_initial_value(document, *registration);
+                    if (auto const* initial_value = CSS::StyleEngineFFI::style_engine_registered_custom_property_initial_value(&document, property.name().raw_identity()))
+                        value = CSS::RustStyleValueHandle { initial_value };
                 }
                 if (value)
-                    declarations.set(property, value.release_nonnull());
+                    declared_custom_properties.set(property.name(), { .property_id = CSS::PropertyID::Custom, .value = move(value) });
             } else {
-                auto value = CSS::wrap_computed_longhand_slot(CSS::ComputedValuesFFI::rust_animation_working_set_effective_value(committed_style.ptr(), to_underlying(property.id())));
-                declarations.set(property, CSS::unscaled_by_zoom(property.id(), move(value), computed_style->effective_zoom()));
+                auto value = CSS::RustStyleValueHandle::retained(CSS::ComputedValuesFFI::rust_animation_working_set_effective_value(committed_style.ptr(), to_underlying(property.id())));
+                declared_properties.append({ .property_id = property.id(), .value = CSS::unscaled_by_zoom(property.id(), move(value), computed_style->effective_zoom()) });
             }
         }
     }
@@ -767,29 +614,8 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
     auto inline_style = target->style();
     // 5.5. Set a CSS declaration of property for effect value in inline style.
     // 6. Update style attribute for inline style.
-    inline_style->set_computed_properties(declarations);
+    inline_style->set_properties({ move(declared_properties), move(declared_custom_properties) });
     return CommitStylesResult::Committed;
-}
-
-// NB: What the reflection of the keyframes of a CSS animation or transition asks of the style of its target.
-extern "C" WEB_API bool web_animation_compute_css_keyframe_values(DOM::Element* target, bool has_pseudo_element, u8 pseudo_element, CSS::ComputedValuesFFI::FfiReflectedKeyframeProperty const* properties, size_t property_count, size_t keyframe_count, CSS::ComputedValuesFFI::FfiStyleSheetResourceContext const* resource_context, void* context, CSS::StyleComputer::CSSKeyframeValueCallback emit);
-extern "C" WEB_API double web_animation_effective_zoom_of_target(DOM::Element* target, bool has_pseudo_element, u8 pseudo_element);
-
-extern "C" WEB_API bool web_animation_compute_css_keyframe_values(DOM::Element* target, bool has_pseudo_element, u8 pseudo_element, CSS::ComputedValuesFFI::FfiReflectedKeyframeProperty const* properties, size_t property_count, size_t keyframe_count, CSS::ComputedValuesFFI::FfiStyleSheetResourceContext const* resource_context, void* context, CSS::StyleComputer::CSSKeyframeValueCallback emit)
-{
-    DOM::AbstractElement abstract_target { *target, has_pseudo_element ? static_cast<CSS::PseudoElement>(pseudo_element) : Optional<CSS::PseudoElement> {} };
-    if (!abstract_target.installed_style())
-        return false;
-    target->document().style_computer().compute_css_keyframe_values(abstract_target, { properties, property_count }, keyframe_count, *resource_context, context, emit);
-    return true;
-}
-
-extern "C" WEB_API double web_animation_effective_zoom_of_target(DOM::Element* target, bool has_pseudo_element, u8 pseudo_element)
-{
-    DOM::AbstractElement abstract_target { *target, has_pseudo_element ? static_cast<CSS::PseudoElement>(pseudo_element) : Optional<CSS::PseudoElement> {} };
-    if (auto style = abstract_target.computed_style())
-        return style->effective_zoom();
-    return 1;
 }
 
 // NB: What the timeline records ask of the document a timeline is associated with.

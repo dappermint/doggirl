@@ -11,16 +11,15 @@
 
 namespace Web::DOM {
 
-// NB: The Rust bindings run its constructor steps, see Bindings/Rust/src/dom/static_range.rs.
+// https://dom.spec.whatwg.org/#staticrange
 class StaticRange final : public AbstractRange {
-    WEB_WRAPPABLE(StaticRange, AbstractRange);
-    GC_DECLARE_ALLOCATOR(StaticRange);
+    WEB_RUST_INTERFACE(StaticRange, static_range)
 
 public:
-    StaticRange(Node& start_container, u32 start_offset, Node& end_container, u32 end_offset);
-    virtual ~StaticRange() override;
-
-    bool is_valid() const;
+    [[nodiscard]] static GC::Ref<StaticRange> create(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset);
 };
+
+template<>
+inline bool AbstractRange::fast_is<StaticRange>() const { return !(core().flags & RustFFI::RANGE_IS_LIVE); }
 
 }

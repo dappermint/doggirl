@@ -7,15 +7,17 @@
 //! https://drafts.fxtf.org/geometry/#dompointreadonly
 
 use core::cell::Cell;
+use core::mem::offset_of;
 
 use libjs_rust::api::Trace;
+use libweb_rust::dom::direct_getters::{Field, FieldKind};
 
 pub(crate) use super::dictionaries::DOMPointInit;
 use super::dom_matrix::DOMMatrix;
 use super::dom_matrix_read_only::DOMMatrixInit;
 use super::dom_point::DOMPoint;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
 
@@ -34,6 +36,11 @@ pub(crate) struct DOMPointReadOnly {
 impl Wrappable for DOMPointReadOnly {}
 
 impl DOMPointReadOnly {
+    pub(crate) const X_GETTER: Field = Field::new(offset_of!(Self, x), FieldKind::Float64);
+    pub(crate) const Y_GETTER: Field = Field::new(offset_of!(Self, y), FieldKind::Float64);
+    pub(crate) const Z_GETTER: Field = Field::new(offset_of!(Self, z), FieldKind::Float64);
+    pub(crate) const W_GETTER: Field = Field::new(offset_of!(Self, w), FieldKind::Float64);
+
     pub(crate) fn new(x: f64, y: f64, z: f64, w: f64) -> Self {
         Self {
             x: Cell::new(x),
@@ -119,9 +126,7 @@ impl DOMPointReadOnly {
 
         // 2. Return the result of invoking transform a point with a matrix, given the current point and matrixObject.
         //    The current point does not get modified.
-        Ok(allocate(cx.vm(), |_| {
-            matrix_object.parent().transform_point_steps(self)
-        }))
+        Ok(allocate(cx.vm(), |_| matrix_object.transform_point_steps(self)))
     }
 }
 

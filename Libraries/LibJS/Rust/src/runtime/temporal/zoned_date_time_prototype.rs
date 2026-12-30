@@ -7,18 +7,17 @@
 //! %Temporal.ZonedDateTime.prototype%.
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    RoundingMode, big_floor, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
+    RoundingMode, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
 use crate::runtime::big_int::BigInt;
-use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{is_offset_time_zone_identifier, parse_date_time_utc_offset};
 use crate::runtime::error::ErrorKind;
@@ -26,8 +25,7 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::date_time_format::{FormattableDateTime, format_date_time};
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionRequired, create_date_time_format};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -35,21 +33,22 @@ use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::{
     ArithmeticOperation, DateType, Direction, Disambiguation, DurationOperation, OffsetOption, SecondsPrecision,
     ShowCalendar, ShowOffset, ShowTimeZoneName, Unit, UnitDefault, UnitGroup, UnitValue, get_direction_option,
-    get_temporal_disambiguation_option, get_temporal_fractional_second_digits_option, get_temporal_offset_option,
-    get_temporal_overflow_option, get_temporal_show_calendar_name_option, get_temporal_show_offset_option,
-    get_temporal_show_time_zone_name_option, get_temporal_unit_valued_option, is_partial_temporal_object,
-    iso_date_to_fields, maximum_temporal_duration_rounding_increment, temporal_unit_to_string,
-    to_seconds_string_precision_record, validate_temporal_rounding_increment, validate_temporal_unit_value,
+    get_options_or_string_option, get_temporal_disambiguation_option, get_temporal_fractional_second_digits_option,
+    get_temporal_offset_option, get_temporal_overflow_option, get_temporal_show_calendar_name_option,
+    get_temporal_show_offset_option, get_temporal_show_time_zone_name_option, get_temporal_unit_valued_option,
+    is_partial_temporal_object, iso_date_to_fields, maximum_temporal_duration_rounding_increment,
+    temporal_unit_to_string, to_seconds_string_precision_record, validate_temporal_rounding_increment,
+    validate_temporal_unit_value,
 };
 use crate::runtime::temporal::calendar::{
-    CalendarField, CalendarFieldListOrPartial, ISO8601_CALENDAR, calendar_equals, calendar_iso_to_date,
+    CalendarField, CalendarFieldListOrPartial, DATE_FIELDS, ISO8601_CALENDAR, calendar_equals, calendar_iso_to_date,
     calendar_merge_fields, prepare_calendar_fields, to_temporal_calendar_identifier,
 };
 use crate::runtime::temporal::duration::{
     add_time_duration_to_epoch_nanoseconds, round_time_duration_to_increment,
     time_duration_from_epoch_nanoseconds_difference, total_time_duration,
 };
-use crate::runtime::temporal::instant::{NANOSECONDS_PER_MILLISECOND, create_temporal_instant};
+use crate::runtime::temporal::instant::{create_temporal_instant, epoch_milliseconds};
 use crate::runtime::temporal::iso_records::{ISODateTime, TimeOrStartOfDay};
 use crate::runtime::temporal::plain_date::{add_days_to_iso_date, create_temporal_date};
 use crate::runtime::temporal::plain_date_time::{
@@ -70,24 +69,14 @@ use crate::runtime::temporal::zoned_date_time::{
 use crate::unicode::calendar::CalendarDate;
 use crate::utf16::Utf16View;
 
-// 6.3 Properties of the Temporal.ZonedDateTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-zoneddatetime-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct ZonedDateTimePrototype {
-    base: Object,
-}
+pub(crate) static EPOCH_MILLISECONDS_GETTER: RawNativeFunctionPointer =
+    raw_native!(ZonedDateTimePrototype::epoch_milliseconds_getter);
 
-define_object_class!(ZonedDateTimePrototype, extends: [Object], methods: {
-    initialize: ZonedDateTimePrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 6.3 Properties of the Temporal.ZonedDateTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-zoneddatetime-prototype-object
+define_prototype!(ZonedDateTimePrototype);
 
 fn typed_this_zoned_date_time(vm: &Vm) -> ThrowCompletionOr<Gc<ZonedDateTime>> {
     typed_this_object::<ZonedDateTime>(vm, "Temporal.ZonedDateTime")
-}
-
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
 }
 
 /// GetISODateTimeFor(zonedDateTime.[[TimeZone]], zonedDateTime.[[EpochNanoseconds]]).
@@ -106,28 +95,11 @@ fn calendar_date_of(zoned_date_time: &ZonedDateTime, iso_date_time: &ISODateTime
 }
 
 impl ZonedDateTimePrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ZonedDateTimePrototype> {
-        realm.create_prototype_object(vm, |_| ZonedDateTimePrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 6.3.2 Temporal.ZonedDateTime.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.ZonedDateTime")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.ZonedDateTime");
 
         let define_getter = |name: &PropertyKey, getter| {
             object.define_native_accessor(
@@ -168,10 +140,7 @@ impl ZonedDateTimePrototype {
             &names.nanosecond,
             raw_native!(ZonedDateTimePrototype::nanosecond_getter),
         );
-        define_getter(
-            &names.epochMilliseconds,
-            raw_native!(ZonedDateTimePrototype::epoch_milliseconds_getter),
-        );
+        define_getter(&names.epochMilliseconds, EPOCH_MILLISECONDS_GETTER);
         define_getter(
             &names.epochNanoseconds,
             raw_native!(ZonedDateTimePrototype::epoch_nanoseconds_getter),
@@ -287,10 +256,7 @@ impl ZonedDateTimePrototype {
         let zoned_date_time = typed_this_zoned_date_time(vm)?;
 
         // 3. Return zonedDateTime.[[Calendar]].
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            zoned_date_time.calendar(),
-        )))
+        Ok(Value::from_utf16_string(vm, zoned_date_time.calendar()))
     }
 
     // 6.3.4 get Temporal.ZonedDateTime.prototype.timeZoneId, https://tc39.es/proposal-temporal/#sec-get-temporal.zoneddatetime.prototype.timezoneid
@@ -300,10 +266,7 @@ impl ZonedDateTimePrototype {
         let zoned_date_time = typed_this_zoned_date_time(vm)?;
 
         // 3. Return zonedDateTime.[[TimeZone]].
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            zoned_date_time.time_zone(),
-        )))
+        Ok(Value::from_utf16_string(vm, zoned_date_time.time_zone()))
     }
 
     // 6.3.5 get Temporal.ZonedDateTime.prototype.era, https://tc39.es/proposal-temporal/#sec-get-temporal.zoneddatetime.prototype.era
@@ -324,7 +287,7 @@ impl ZonedDateTimePrototype {
         };
 
         // 6. Return 𝔽(result).
-        Ok(Value::from_string(PrimitiveString::create(vm, result)))
+        Ok(Value::from_utf16_string(vm, result))
     }
 
     // 6.3.6 get Temporal.ZonedDateTime.prototype.eraYear, https://tc39.es/proposal-temporal/#sec-get-temporal.zoneddatetime.prototype.erayear
@@ -386,10 +349,10 @@ impl ZonedDateTimePrototype {
         let iso_date_time = iso_date_time_of(&zoned_date_time);
 
         // 4. Return CalendarISOToDate(zonedDateTime.[[Calendar]], isoDateTime.[[ISODate]]).[[MonthCode]].
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_utf16_string(
             vm,
             calendar_date_of(&zoned_date_time, &iso_date_time).month_code,
-        )))
+        ))
     }
 
     // 6.3.10 get Temporal.ZonedDateTime.prototype.day, https://tc39.es/proposal-temporal/#sec-get-temporal.zoneddatetime.prototype.day
@@ -495,10 +458,8 @@ impl ZonedDateTimePrototype {
         let nanoseconds = zoned_date_time.epoch_nanoseconds();
 
         // 4. Let ms be floor(ℝ(ns) / 10**6).
-        let milliseconds = big_floor(nanoseconds.big_integer(), &NANOSECONDS_PER_MILLISECOND);
-
         // 5. Return 𝔽(ms).
-        Ok(Value::from_f64(big_int_algorithms::to_double(&milliseconds)))
+        Ok(epoch_milliseconds(nanoseconds.big_integer()))
     }
 
     // 6.3.18 get Temporal.ZonedDateTime.prototype.epochNanoseconds, https://tc39.es/proposal-temporal/#sec-get-temporal.zoneddatetime.prototype.epochnanoseconds
@@ -719,7 +680,7 @@ impl ZonedDateTimePrototype {
         );
 
         // 4. Return FormatUTCOffsetNanoseconds(offsetNanoseconds).
-        Ok(string_value(vm, &format_utc_offset_nanoseconds(offset_nanoseconds)))
+        Ok(Value::from_utf8(vm, &format_utc_offset_nanoseconds(offset_nanoseconds)))
     }
 
     // 6.3.31 Temporal.ZonedDateTime.prototype.with ( temporalZonedDateTimeLike [ , options ] ), https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime.prototype.with
@@ -788,12 +749,7 @@ impl ZonedDateTimePrototype {
             vm,
             calendar_view,
             &temporal_zoned_date_time_like.as_object(),
-            &[
-                CalendarField::Year,
-                CalendarField::Month,
-                CalendarField::MonthCode,
-                CalendarField::Day,
-            ],
+            &DATE_FIELDS,
             &[
                 CalendarField::Hour,
                 CalendarField::Minute,
@@ -1027,8 +983,6 @@ impl ZonedDateTimePrototype {
 
     // 6.3.39 Temporal.ZonedDateTime.prototype.round ( roundTo ), https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime.prototype.round
     fn round(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-
         let round_to_value = vm.argument(0);
 
         // 1. Let zonedDateTime be the this value.
@@ -1041,24 +995,12 @@ impl ZonedDateTimePrototype {
         }
 
         // 4. If roundTo is a String, then
-        let round_to = if round_to_value.is_string() {
-            // a. Let paramString be roundTo.
-            let param_string = round_to_value;
-
-            // b. Set roundTo to OrdinaryObjectCreate(null).
-            let round_to = Object::create(vm, realm, None);
-
-            // c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
-            round_to
-                .create_data_property_or_throw(vm, &vm.names.smallestUnit, param_string)
-                .must();
-            round_to
-        }
+        //     a. Let paramString be roundTo.
+        //     b. Set roundTo to OrdinaryObjectCreate(null).
+        //     c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
         // 5. Else,
-        else {
-            // a. Set roundTo to ? GetOptionsObject(roundTo).
-            get_options_object(vm, round_to_value)?
-        };
+        //     a. Set roundTo to ? GetOptionsObject(roundTo).
+        let round_to = get_options_or_string_option(vm, round_to_value, &NAMES.smallestUnit)?;
 
         // 6. NOTE: The following steps read options and perform independent validation in alphabetical order
         //    (GetRoundingIncrementOption reads "roundingIncrement" and GetRoundingModeOption reads "roundingMode").
@@ -1070,13 +1012,12 @@ impl ZonedDateTimePrototype {
         let rounding_mode = get_rounding_mode_option(vm, &round_to, RoundingMode::HalfExpand)?;
 
         // 9. Let smallestUnit be ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED).
-        let smallest_unit =
-            get_temporal_unit_valued_option(vm, &round_to, &vm.names.smallestUnit, UnitDefault::Required)?;
+        let smallest_unit = get_temporal_unit_valued_option(vm, &round_to, &NAMES.smallestUnit, UnitDefault::Required)?;
 
         // 10. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME, « DAY »).
         validate_temporal_unit_value(
             vm,
-            &vm.names.smallestUnit,
+            &NAMES.smallestUnit,
             smallest_unit,
             UnitGroup::Time,
             &[UnitValue::Unit(Unit::Day)],
@@ -1255,20 +1196,20 @@ impl ZonedDateTimePrototype {
 
         // 9. Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", UNSET).
         let smallest_unit =
-            get_temporal_unit_valued_option(vm, &resolved_options, &vm.names.smallestUnit, UnitDefault::Unset)?;
+            get_temporal_unit_valued_option(vm, &resolved_options, &NAMES.smallestUnit, UnitDefault::Unset)?;
 
         // 10. Let showTimeZone be ? GetTemporalShowTimeZoneNameOption(resolvedOptions).
         let show_time_zone = get_temporal_show_time_zone_name_option(vm, &resolved_options)?;
 
         // 11. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
 
         // 12. If smallestUnit is HOUR, throw a RangeError exception.
         if smallest_unit == UnitValue::Unit(Unit::Hour) {
             return vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::OptionIsNotValidValue,
-                &[&temporal_unit_to_string(Unit::Hour), &vm.names.smallestUnit],
+                &[&temporal_unit_to_string(Unit::Hour), &NAMES.smallestUnit],
             );
         }
 
@@ -1276,7 +1217,7 @@ impl ZonedDateTimePrototype {
         let precision = to_seconds_string_precision_record(smallest_unit, digits);
 
         // 14. Return TemporalZonedDateTimeToString(zonedDateTime, precision.[[Precision]], showCalendar, showTimeZone, showOffset, precision.[[Increment]], precision.[[Unit]], roundingMode).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_zoned_date_time_to_string(
                 &zoned_date_time,
@@ -1336,7 +1277,7 @@ impl ZonedDateTimePrototype {
 
         // 6. Return ? FormatDateTime(dateTimeFormat, instant).
         let formatted = format_date_time(vm, &date_time_format, &FormattableDateTime::Instant(instant))?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 6.3.43 Temporal.ZonedDateTime.prototype.toJSON ( ), https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime.prototype.tojson
@@ -1346,7 +1287,7 @@ impl ZonedDateTimePrototype {
         let zoned_date_time = typed_this_zoned_date_time(vm)?;
 
         // 3. Return TemporalZonedDateTimeToString(zonedDateTime, AUTO, AUTO, AUTO, AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_zoned_date_time_to_string(
                 &zoned_date_time,
@@ -1401,8 +1342,6 @@ impl ZonedDateTimePrototype {
 
     // 6.3.46 Temporal.ZonedDateTime.prototype.getTimeZoneTransition ( directionParam ), https://tc39.es/proposal-temporal/#sec-temporal.zoneddatetime.prototype.gettimezonetransition
     fn get_time_zone_transition(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-
         let direction_param_value = vm.argument(0);
 
         // 1. Let zonedDateTime be the this value.
@@ -1422,24 +1361,12 @@ impl ZonedDateTimePrototype {
         }
 
         // 5. If directionParam is a String, then
-        let direction_param = if direction_param_value.is_string() {
-            // a. Let paramString be directionParam.
-            let param_string = direction_param_value;
-
-            // b. Set directionParam to OrdinaryObjectCreate(null).
-            let direction_param = Object::create(vm, realm, None);
-
-            // c. Perform ! CreateDataPropertyOrThrow(directionParam, "direction", paramString).
-            direction_param
-                .create_data_property_or_throw(vm, &vm.names.direction, param_string)
-                .must();
-            direction_param
-        }
+        //     a. Let paramString be directionParam.
+        //     b. Set directionParam to OrdinaryObjectCreate(null).
+        //     c. Perform ! CreateDataPropertyOrThrow(directionParam, "direction", paramString).
         // 6. Else,
-        else {
-            // a. Set directionParam to ? GetOptionsObject(directionParam).
-            get_options_object(vm, direction_param_value)?
-        };
+        //     a. Set directionParam to ? GetOptionsObject(directionParam).
+        let direction_param = get_options_or_string_option(vm, direction_param_value, &NAMES.direction)?;
 
         // 7. Let direction be ? GetDirectionOption(directionParam).
         let direction = get_direction_option(vm, &direction_param)?;

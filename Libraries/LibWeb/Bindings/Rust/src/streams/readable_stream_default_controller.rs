@@ -9,7 +9,7 @@
 
 use core::cell::Cell;
 
-use libjs_rust::api::{DeferGc, GcRefCell, Throw, Trace, Value, Vm};
+use libjs_rust::api::{DeferGc, GcRefCell, RecordedCell, Throw, Trace, Value, Vm};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::exception_value;
@@ -49,7 +49,7 @@ pub(crate) struct ReadableStreamDefaultController {
     // https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-strategysizealgorithm
     strategy_size_algorithm: GcRefCell<Option<SizeAlgorithm>>,
     // https://streams.spec.whatwg.org/#readablestreamdefaultcontroller-stream
-    stream: Cell<Option<Ref<ReadableStream>>>,
+    stream: RecordedCell<Option<Ref<ReadableStream>>>,
 }
 
 impl Wrappable for ReadableStreamDefaultController {}
@@ -66,7 +66,7 @@ impl ReadableStreamDefaultController {
             started: Cell::new(false),
             strategy_hwm: Cell::new(0.0),
             strategy_size_algorithm: GcRefCell::new(None),
-            stream: Cell::new(None),
+            stream: RecordedCell::new(None),
         }
     }
 
@@ -161,7 +161,8 @@ impl ReadableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#rs-default-controller-private-pull
-    pub(crate) fn pull_steps(this: Ref<Self>, vm: &Vm, read_request: ReadRequest) {
+    #[must_use]
+    pub(crate) fn pull_steps(this: Ref<Self>, vm: &Vm, read_request: ReadRequest) -> Option<ReadRequest> {
         // 1. Let stream be this.[[stream]].
         let stream = this.stream();
         stream.with_context(vm, |cx| {
@@ -184,7 +185,7 @@ impl ReadableStreamDefaultController {
                 }
 
                 // 4. Perform readRequest’s chunk steps, given chunk.
-                read_request.chunk_steps(vm, chunk);
+                read_request.chunk_steps(vm, chunk)
             }
             // 3. Otherwise,
             else {
@@ -193,8 +194,9 @@ impl ReadableStreamDefaultController {
 
                 // 2. Perform ! ReadableStreamDefaultControllerCallPullIfNeeded(this).
                 readable_stream_default_controller_call_pull_if_needed(cx, this);
+                None
             }
-        });
+        })
     }
 
     // https://streams.spec.whatwg.org/#abstract-opdef-readablestreamdefaultcontroller-releasesteps

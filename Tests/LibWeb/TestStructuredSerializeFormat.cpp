@@ -9,8 +9,6 @@
 #include <AK/ScopeGuard.h>
 #include <LibCore/System.h>
 #include <LibIPC/Limits.h>
-#include <LibWeb/Bindings/ImageData.h>
-#include <LibWeb/Bindings/Module.h>
 #include <LibWeb/Crypto/CryptoKeySerializationTags.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/FileAPI/FileList.h>
@@ -21,7 +19,8 @@
 #include <LibWeb/HTML/ImageBitmap.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/QuotaExceededError.h>
+#include <LibWebCommon/Bindings/ImageData.h>
+#include <LibWebCommon/Bindings/Module.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <fcntl.h>
@@ -275,6 +274,15 @@ TEST_CASE(ipc_serializable_object_has_no_version_framing)
     append_little_endian_double(expected, 3.0);
     append_little_endian_double(expected, 4.0);
     EXPECT_EQ(record.data.span(), expected.span());
+}
+
+TEST_CASE(principal_realm_exposes_secure_context_interfaces)
+{
+    // The principal realm is a secure context from its creation, so the interfaces that are [SecureContext] are exposed
+    // on its global object.
+    auto& settings = principal_test_settings();
+    EXPECT(Web::HTML::is_secure_context(settings));
+    EXPECT_EQ(evaluate_for_testing(settings, "typeof CryptoKey"sv).string, "function"_utf16);
 }
 
 TEST_CASE(webassembly_module_encodes_to_frozen_ipc_bytes)
@@ -744,6 +752,14 @@ TEST_CASE(image_bitmap_transfer_protects_against_backing_truncation)
     record.shared_buffers[0].bytes().copy_to({ backing.data<u8>(), backing.size() });
     record.shared_buffers[0] = move(backing);
 #    endif
+#    if defined(AK_OS_MACOS)
+    // macOS refuses a regular file as an anonymous buffer.
+    auto deserialized = Web::Bindings::structured_deserialize_with_transfer_for_testing(settings, record, "transferredForTesting"_utf16_fly_string);
+    EXPECT(deserialized.is_error());
+    if (deserialized.is_error())
+        Web::WebIDL::discard_exception(deserialized.release_error());
+    return;
+#    endif
     auto buffer = record.shared_buffers[0];
     EXPECT_EQ(transfer_data_holder_bytes(record.transfer_data_holders[0].buffer())[0], image_bitmap_transfer_type);
     EXPECT_EQ(deserialize_transferred_values(settings, record), 1u);
@@ -853,7 +869,7 @@ TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
 {
     (void)test_settings();
     {
-        auto exception = Web::WebIDL::DOMException::create("AbortError"_utf16_fly_string, "stop"_utf16);
+        auto exception = create_test_value(test_settings(), "new DOMException(\"stop\", \"AbortError\")"sv);
         Vector<u8> body;
         append_storage_string(body, "AbortError"sv);
         append_storage_string(body, "stop"sv);
@@ -861,7 +877,7 @@ TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
     }
 
     {
-        auto error = Web::WebIDL::QuotaExceededError::create("over"_utf16);
+        auto error = create_test_value(test_settings(), "new QuotaExceededError(\"over\")"sv);
         Vector<u8> body;
         append_storage_string(body, "QuotaExceededError"sv);
         append_storage_string(body, "over"sv);

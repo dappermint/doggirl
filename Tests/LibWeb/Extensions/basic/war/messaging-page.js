@@ -13,7 +13,13 @@
     // NB: The page is in a frame of the tab of the test, whose IDs differ from run to run.
     const echoed = send({ kind: "echo", value: { b: 1, a: [2, null] } }).then(({ message, sender }) => ({
         message,
-        sender: { ...sender, windowId: typeof sender.windowId, tab: typeof sender.tab, frameId: typeof sender.frameId },
+        sender: {
+            ...sender,
+            documentId: typeof sender.documentId,
+            windowId: typeof sender.windowId,
+            tab: typeof sender.tab,
+            frameId: typeof sender.frameId,
+        },
     }));
     report(`echo: ${await describe(echoed)}`);
     // NB: Blobs and files cross as other browsers clone them, as the message and in the answer.
@@ -46,11 +52,21 @@
     report(`later: ${await describe(send({ kind: "later" }))}`);
     report(`reject: ${await describe(send({ kind: "reject" }))}`);
     report(`second listener: ${await describe(send({ kind: "second" }))}`);
+    report(`late callback: ${await describe(send({ kind: "late callback" }))}`);
     report(`no answer: ${await describe(send({ kind: "none" }))}`);
-    report(`function answer: ${await describe(send({ kind: "function" }))}`);
     report(`own ID: ${await describe(browser.runtime.sendMessage(browser.runtime.id, { kind: "promise" }))}`);
     report(`other ID: ${await describe(browser.runtime.sendMessage("other@example.org", { kind: "promise" }))}`);
-    report(`function message: ${await describe(browser.runtime.sendMessage(() => {}))}`);
+    try {
+        browser.runtime.sendMessage(() => {});
+    } catch (error) {
+        report(`callback without a message: ${error.name}`);
+    }
+    await new Promise(resolve => {
+        browser.runtime.sendMessage({ kind: "promise" }, response => {
+            report(`browser callback: ${response}`);
+            resolve();
+        });
+    });
     try {
         browser.runtime.sendMessage();
     } catch (error) {
@@ -65,7 +81,34 @@
     report(`hasListeners: ${browser.runtime.onMessage.hasListeners()}`);
     report(`message and empty options: ${await describe(browser.runtime.sendMessage("plain", {}))}`);
     report(`message and null options: ${await describe(browser.runtime.sendMessage("plain", null))}`);
+    report(`empty ID: ${await describe(browser.runtime.sendMessage("", { kind: "promise" }, {}))}`);
+    const options = { includeTlsChannelId: true };
+    report(`boolean option: ${await describe(browser.runtime.sendMessage("plain", options))}`);
+    report(`explicit ID and options: ${await describe(browser.runtime.sendMessage(browser.runtime.id, "plain", {}))}`);
+    const sendWithOptions = async (...args) => chrome.runtime.sendMessage(...args);
+    for (const includeTlsChannelId of [undefined, null]) {
+        const message = { kind: "promise", page };
+        const options = { includeTlsChannelId };
+        report(`${includeTlsChannelId} option: ${await describe(sendWithOptions(message, options))}`);
+        const reply = sendWithOptions(chrome.runtime.id, message, options);
+        report(`explicit ID and ${includeTlsChannelId} option: ${await describe(reply)}`);
+    }
+    for (const [label, args] of [
+        ["invalid ID", [{}, { kind: "promise" }]],
+        ["unknown option", [null, "plain", { unknown: true }]],
+        ["invalid option without ID", [{ kind: "promise" }, { includeTlsChannelId: "true" }]],
+        ["invalid option", [null, "plain", { includeTlsChannelId: 1 }]],
+    ]) {
+        try {
+            const result = browser.runtime.sendMessage(...args);
+            report(`${label}: asynchronous`);
+            await describe(result);
+        } catch (error) {
+            report(`${label}: ${error.name}`);
+        }
+    }
     report(`response too long: ${await describe(send({ kind: "too long" }))}`);
+    report(`read then: ${await describe(send({ kind: "read then" }))}`);
     report(`throwing then: ${await describe(send({ kind: "throwing then" }))}`);
     report(`throwing message: ${await describe(send({ kind: "throwing message" }))}`);
 
@@ -79,6 +122,7 @@
     document.body.appendChild(receiver);
     await receiverReady;
     report(`receiver: ${await describe(send({ kind: "receiver" }))}`);
+    report(`function answer with another receiver: ${await describe(send({ kind: "function" }))}`);
 
     // NB: The receiver answers the message after the ones it holds, so it has them all before it goes away.
     const held = [];

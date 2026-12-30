@@ -141,6 +141,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 self.expect(T::LParen);
                 let test = self.parse_expression(false, false);
                 self.expect(T::RParen);
+                self.note_result_use(test, result_use::IF_TEST);
                 self.mark(tag::MARK_IF_TEST, 0);
                 self.if_start = start;
                 let consequent = self.parse_statement(Context::If, false);
@@ -220,6 +221,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 self.mark(tag::MARK_LOOP_HEAD, 0);
                 let test = self.parse_expression(false, false);
                 self.expect(T::RParen);
+                self.note_result_use(test, result_use::TEST);
                 self.mark(tag::MARK_WHILE_TEST, 0);
                 self.push_loop_label();
                 let body = self.parse_statement(Context::Single, false);
@@ -236,6 +238,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 self.expect(T::LParen);
                 self.mark(tag::MARK_DO_TEST, 0);
                 let test = self.parse_expression(false, false);
+                self.note_result_use(test, result_use::TEST);
                 self.expect(T::RParen);
                 self.eat(T::Semi);
                 self.ast.push(tag::DO_WHILE, start, body, test)
@@ -295,9 +298,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 if self.tok == T::KImport {
                     let (kind, _, _) = self.peek();
                     if kind == T::LParen || kind == T::Dot {
-                        let expression = self.parse_expression(false, false);
-                        self.semicolon();
-                        return self.ast.push(tag::EXPR_STMT, start, expression, 0);
+                        return self.parse_expression_statement(start);
                     }
                 }
                 if !top_level || !self.module {
@@ -325,9 +326,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     });
                     return 0;
                 }
-                let expression = self.parse_expression(false, false);
-                self.semicolon();
-                self.ast.push(tag::EXPR_STMT, start, expression, 0)
+                self.parse_expression_statement(start)
             }
         }
     }
@@ -385,7 +384,12 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.next();
             return self.parse_labeled(start, name, context);
         }
+        self.parse_expression_statement(start)
+    }
+
+    fn parse_expression_statement(&mut self, start: u32) -> u32 {
         let expression = self.parse_expression(false, false);
+        self.note_result_use(expression, result_use::STATEMENT);
         self.semicolon();
         self.ast.push(tag::EXPR_STMT, start, expression, 0)
     }
@@ -855,18 +859,21 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 }
             }
         }
+        self.note_result_use(init, result_use::NONE);
         self.expect(T::Semi);
         let test = if self.tok == T::Semi {
             0
         } else {
             self.parse_expression(false, false)
         };
+        self.note_result_use(test, result_use::TEST);
         self.expect(T::Semi);
         let update = if self.tok == T::RParen {
             0
         } else {
             self.parse_expression(false, false)
         };
+        self.note_result_use(update, result_use::NONE);
         self.expect(T::RParen);
         let body = self.parse_statement(Context::Single, false);
         let extra = self.ast.extra.len() as u32;
@@ -1769,10 +1776,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let saved_labels_base = self.labels_base;
         self.labels_base = self.labels.len() as u32;
         let (saved_yield, saved_await, saved_await_ident) = (self.yield_pos, self.await_pos, self.await_ident_pos);
-        let saved_in_arrow = self.in_arrow;
-        if scope_flags & scope_flag::STATIC_BLOCK != 0 {
-            self.in_arrow = false;
-        }
+        let saved_in_arrow = core::mem::replace(&mut self.in_arrow, false);
+        let saved_uses_this = core::mem::replace(&mut self.uses_this, false);
+        let saved_uses_this_from_environment = core::mem::replace(&mut self.uses_this_from_environment, false);
         // 15.7.11 Runtime Semantics: ClassStaticBlockDefinitionEvaluation ( homeObj ), https://tc39.es/ecma262/#sec-runtime-semantics-classstaticblockdefinitionevaluation
         // NB: A static block is the body of a function of its own, so its function declarations are not those of a
         //     block around the class.
@@ -1788,6 +1794,12 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.close_scope();
         self.summary_ordinal = saved_summary_ordinal;
         self.pseudo_function_flags = if has_eval { function_flag::CONTAINS_EVAL } else { 0 };
+        if self.uses_this {
+            self.pseudo_function_flags |= function_flag::INSIGHT_USES_THIS;
+        }
+        if self.uses_this_from_environment {
+            self.pseudo_function_flags |= function_flag::INSIGHT_THIS_FROM_ENVIRONMENT;
+        }
         self.resolve_implicit(N_DOT_THIS, id, func);
         self.resolve_implicit(N_DOT_NEW_TARGET, id, func);
         self.resolve_implicit(N_DOT_SUPER, id, func);
@@ -1797,6 +1809,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.pseudo_function_row = row;
         self.ctx = saved_ctx;
         self.in_arrow = saved_in_arrow;
+        self.uses_this = saved_uses_this;
+        self.uses_this_from_environment = saved_uses_this_from_environment;
         self.labels_base = saved_labels_base;
         (self.yield_pos, self.await_pos, self.await_ident_pos) = (saved_yield, saved_await, saved_await_ident);
         node
@@ -1835,17 +1849,10 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         } else {
             reserved_row
         };
-        let reaches_source_end = self.tok_end as usize + SOURCE_PADDING > self.len as usize;
         let index = &mut self.index;
         index.params_start[row as usize] = key;
         index.end[row as usize] = self.prev_end;
-        index.flags[row as usize] = flags
-            | function_flag::STRICT
-            | if reaches_source_end {
-                function_flag::REACHES_SOURCE_END
-            } else {
-                0
-            };
+        index.flags[row as usize] = flags | function_flag::STRICT;
         index.ctx[row as usize] = self.ctx as u16;
         index.name[row as usize] = name;
         row

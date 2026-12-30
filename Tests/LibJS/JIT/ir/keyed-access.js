@@ -25,8 +25,7 @@ jit.compile(sum);
 // CHECK-NOT: CallSlowPath GetLength
 // CHECK: BranchElementsKind Packed
 // CHECK: LoadElementsCapacity
-// CHECK-NEXT: Uint32Min
-// CHECK-NEXT: BranchIndexInBounds
+// CHECK-NEXT: BranchIndexInBothBounds
 // CHECK: LoadElementAt Packed
 // CHECK: cold:
 // CHECK: Exit SlowPath
@@ -158,6 +157,25 @@ jit.compile(append);
 // CHECK-NEXT: BranchIndexInBounds
 // CHECK: AppendElement
 
+// The path that grows the array need not test a constant index for its sign.
+function writeThird(a, v) {
+    a[2] = v;
+}
+jit.prepare(writeThird);
+for (let i = 0; i < 10; ++i) writeThird([1, 2], i);
+jit.compile(writeThird);
+
+// CHECK-FUNCTION: writeThird
+// CHECK-PASS: frame initialization
+// CHECK: BranchIndexInBounds (#i32:2,
+// CHECK: CallArrayPush
+// CHECK-COUNT-0: BranchInt32GreaterThanEquals
+
+const pair = [1, 2];
+writeThird(pair, 3);
+writeThird(pair, 4);
+if (pair.length !== 3 || pair[2] !== 4) throw new Error("constant index append");
+
 // Holey elements check for holes.
 
 function holey(a, i) {
@@ -202,3 +220,19 @@ jit.compile(pairs);
 // CHECK-NOT: LoadElementsLength
 // CHECK: [[NEXT:v[0-9]+]]:int32 = CheckBounds ({{v[0-9]+}}, [[BOUND]])
 // CHECK-NEXT: LoadElementAt Packed ({{v[0-9]+}}, [[NEXT]])
+
+// A bound that a single check uses is not computed: the check compares the index with the length and the capacity.
+
+function second(a) {
+    return a[1];
+}
+jit.prepare(second);
+for (let i = 0; i < 10; ++i) second([1, 2, 3]);
+jit.compile(second);
+
+// CHECK-FUNCTION: second
+// CHECK-PASS: frame initialization
+// CHECK: [[LENGTH:v[0-9]+]]:int32 = LoadElementsLength
+// CHECK-NEXT: [[CAPACITY:v[0-9]+]]:int32 = LoadElementsCapacity
+// CHECK-NEXT: CheckBothBounds (#i32:1, [[LENGTH]], [[CAPACITY]])
+// CHECK-NEXT: LoadElementAt Packed

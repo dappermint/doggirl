@@ -8,18 +8,18 @@
 
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 use libweb_rust::typed_om::{CalcNode, NumericType, SumValue, create_a_type_from_a_unit_map};
 
 use super::css_math_value::*;
 use super::css_numeric_array::CSSNumericArray;
 use super::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSMathSum {
     math_value: CSSMathValue,
     values: Ref<CSSNumericArray>,
@@ -27,11 +27,7 @@ pub(crate) struct CSSMathSum {
 
 impl Wrappable for CSSMathSum {}
 
-impl Inherits<CSSMathValue> for CSSMathSum {
-    fn parent(&self) -> &CSSMathValue {
-        &self.math_value
-    }
-}
+inherits!(CSSMathSum, CSSMathValue, math_value);
 
 impl CSSMathSum {
     pub(crate) fn create(vm: &Vm, numeric_type: NumericType, values: Ref<CSSNumericArray>) -> Ref<Self> {
@@ -66,18 +62,12 @@ impl CSSMathSum {
 
         // 2. If args is empty, throw a SyntaxError.
         if values.is_empty() {
-            return Err(Exception::syntax_error(Utf16String::from_utf8(
-                "Cannot create an empty CSSMathSum",
-            )));
+            return Err(Exception::dom("SyntaxError", "Cannot create an empty CSSMathSum"));
         }
 
         // 3. Let type be the result of adding the types of all the items of args. If type is failure, throw a TypeError.
         // 4. Return a new CSSMathSum whose values internal slot is set to args.
         Self::add_all_types_into_math_sum(vm, &values)
-    }
-
-    pub(crate) fn math_value(&self) -> &CSSMathValue {
-        &self.math_value
     }
 
     pub(crate) fn numeric_array(&self) -> Ref<CSSNumericArray> {
@@ -163,12 +153,6 @@ impl CSSMathSum {
     }
 
     pub(crate) fn create_calculation_node(&self) -> WebIdlResult<Arc<CalcNode>> {
-        let child_nodes = self
-            .values
-            .values()
-            .iter()
-            .map(AnyCSSNumericValue::create_calculation_node)
-            .collect::<WebIdlResult<Vec<_>>>()?;
-        Ok(Arc::new(CalcNode::Sum(child_nodes)))
+        Ok(Arc::new(CalcNode::Sum(self.values.create_calculation_nodes()?)))
     }
 }

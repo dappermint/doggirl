@@ -18,12 +18,12 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, check_validity, dom_exception};
+use crate::bindings::dom_node::{DomNode, check_validity};
 use crate::bindings::interface::{Ref, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::long_layout_metric;
-use crate::html::custom_element_registry::definition_from_abi;
+use crate::html::custom_element_registry::definition_of;
 use crate::html::element_internals::ElementInternals;
 pub(crate) use crate::html::html_or_svg_or_math_ml_element::{
     attribute_style_map, blur, dataset, focus, nonce, set_nonce, set_tab_index, style, tab_index,
@@ -60,9 +60,9 @@ pub(crate) enum TogglePopoverOptionsOrBoolean {
 
 fn popover_exception(exception: PopoverException) -> Exception {
     match exception {
-        PopoverException::NotSupported => dom_exception("NotSupportedError", "Element is not a popover"),
+        PopoverException::NotSupported => Exception::dom("NotSupportedError", "Element is not a popover"),
         PopoverException::InvalidState => {
-            dom_exception("InvalidStateError", "Element is not in a valid state to show a popover")
+            Exception::dom("InvalidStateError", "Element is not in a valid state to show a popover")
         }
     }
 }
@@ -273,7 +273,7 @@ pub(crate) fn set_content_editable(
     value: Utf16String,
 ) -> WebIdlResult<()> {
     dom_bindings::set_html_element_content_editable(cx, this.cell(), value).map_err(|InvalidContentEditableValue| {
-        dom_exception(
+        Exception::dom(
             "SyntaxError",
             "Invalid contentEditable value, must be 'true', 'false', 'plaintext-only' or 'inherit'",
         )
@@ -308,7 +308,7 @@ pub(crate) fn scroll_parent(this: &DomNode, _: &BrandedCallContext<'_>) -> WebId
     Ok(unsafe {
         web_html_element_scroll_parent(NonNull::from(this.cell()).cast().as_ptr())
             .as_ref()
-            .map(|element| DomNode::from_cell(element))
+            .map(DomNode::from)
     })
 }
 
@@ -316,10 +316,7 @@ pub(crate) fn scroll_parent(this: &DomNode, _: &BrandedCallContext<'_>) -> WebId
 pub(crate) fn offset_parent(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
     // SAFETY: The node is a live HTML element, the bindings run on the main thread, and the offset parent is a live
     //         element.
-    Ok(unsafe {
-        libweb_rust::dom::cssom_view::html_element_offset_parent(cx, this.cell())
-            .map(|element| DomNode::from_cell(element))
-    })
+    Ok(unsafe { libweb_rust::dom::cssom_view::html_element_offset_parent(cx, this.cell()).map(DomNode::from) })
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsettop
@@ -376,7 +373,7 @@ pub(crate) fn set_inner_text(this: &DomNode, cx: &BrandedCallContext<'_>, value:
 pub(crate) fn set_outer_text(this: &DomNode, cx: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
     match dom_bindings::html_element_set_outer_text(cx, this.cell(), &value) {
         Ok(()) => Ok(()),
-        Err(OuterTextException::ParentIsNull) => Err(dom_exception(
+        Err(OuterTextException::ParentIsNull) => Err(Exception::dom(
             "NoModificationAllowedError",
             "setOuterText: parent is null",
         )),
@@ -386,7 +383,7 @@ pub(crate) fn set_outer_text(this: &DomNode, cx: &BrandedCallContext<'_>, value:
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-attachinternals
 pub(crate) fn attach_internals(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ElementInternals>> {
-    let not_supported_error = |message| Err(dom_exception("NotSupportedError", message));
+    let not_supported_error = |message| Err(Exception::dom("NotSupportedError", message));
 
     // 1. If this's is value is not null, then throw a "NotSupportedError" DOMException.
     if dom_bindings::is_value(cx, this.cell()).is_some() {
@@ -395,14 +392,12 @@ pub(crate) fn attach_internals(this: &DomNode, cx: &BrandedCallContext<'_>) -> W
 
     // 2. Let definition be the result of looking up a custom element definition given this's custom element registry,
     //    this's namespace, this's local name, and null.
-    let definition = dom_bindings::look_up_a_custom_element_definition_of_element(cx, this.cell()).as_ptr();
+    let definition = dom_bindings::look_up_a_custom_element_definition_of_element(cx, this.cell());
 
     // 3. If definition is null, then throw an "NotSupportedError" DOMException.
-    if definition.is_null() {
+    let Some(definition) = definition.map(definition_of) else {
         return not_supported_error("ElementInternals cannot be attached to an element that is not a custom element");
-    }
-    // SAFETY: The custom element registry keeps the definition alive.
-    let definition = unsafe { definition_from_abi(definition) };
+    };
 
     // 4. If definition's disable internals is true, then throw a "NotSupportedError" DOMException.
     if definition.disable_internals {

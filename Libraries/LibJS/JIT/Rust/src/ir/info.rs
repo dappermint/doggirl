@@ -6,17 +6,19 @@
 
 //! What the compiler knows about each op, apart from how code generation lowers it (see
 //! `codegen::lowering_info`): its effects, how it exits, which input it refines, whether it ends a block and which
-//! inputs it takes. `meta_for_kind()`, `dynamic_meta()`, and `Op::inputs()` decide all of them exhaustively for every
-//! op, so that a new op cannot be added without deciding each, and the passes and the verifier read them from there.
+//! inputs it takes. `Op::info()` decides all of them for every op in one exhaustive match, so that a new op cannot
+//! be added without deciding each, and the passes and the verifier read them from there.
 
 use super::BranchCondition;
 use super::ElementsKind;
 use super::Float64Function;
 use super::Locations;
 use super::Op;
-use super::OpKind;
+use crate::bytecode::OpCode;
 use crate::code::ExitKind;
 use crate::code::Repr;
+use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
 use crate::snapshot::HelperResult;
 use crate::snapshot::Intrinsic;
 
@@ -45,6 +47,37 @@ impl NodeProperties {
         runs_code: false,
         allocates: false,
     };
+
+    /// Whether the node does nothing but compute its value, from its inputs and what it reads.
+    pub fn has_no_effects(self) -> bool {
+        // NB: This names every field, so that a new kind of effect does not build before it is decided here.
+        let Self {
+            can_lazy_exit,
+            is_call: _,
+            reads: _,
+            writes,
+            runs_code,
+            allocates,
+        } = self;
+        !can_lazy_exit && writes.is_empty() && !runs_code && !allocates
+    }
+
+    /// Effects of a call to a runtime helper.
+    fn for_helper(intrinsic: Intrinsic) -> Self {
+        let call = intrinsic
+            .helper_call()
+            .expect("intrinsics called through a helper have one");
+        // NB: Helpers that answer with a number or a boolean, and lookups,
+        //     make no cells. Objects leave their shapes where a helper writes
+        //     shapes, which may invalidate the code.
+        Self {
+            allocates: matches!(call.result, HelperResult::String | HelperResult::Value),
+            reads: call.reads,
+            writes: call.writes,
+            runs_code: call.writes.intersects(Locations::SHAPES),
+            ..Self::CALL
+        }
+    }
 
     /// Reads `reads` and has no other effect.
     const fn reading(reads: Locations) -> Self {
@@ -111,6 +144,7 @@ impl Inputs {
     const TAGGED_3: Self = Self::Exactly(&[Repr::Tagged, Repr::Tagged, Repr::Tagged]);
     const INT32: Self = Self::Exactly(&[Repr::Int32]);
     const INT32_2: Self = Self::Exactly(&[Repr::Int32, Repr::Int32]);
+    const INT32_3: Self = Self::Exactly(&[Repr::Int32, Repr::Int32, Repr::Int32]);
     const FLOAT64: Self = Self::Exactly(&[Repr::Float64]);
     const FLOAT64_2: Self = Self::Exactly(&[Repr::Float64, Repr::Float64]);
     const BOOL: Self = Self::Exactly(&[Repr::Bool]);
@@ -145,10 +179,11 @@ impl Inputs {
                 let Some(call) = intrinsic.helper_call() else {
                     return Ok(None);
                 };
-                if call.arguments.len() + 1 != count {
-                    return Err(call.arguments.len() + 1);
+                match call.values_input() {
+                    Some(first) if count < first => return Err(first),
+                    None if call.arguments.len() + 1 != count => return Err(call.arguments.len() + 1),
+                    _ => true,
                 }
-                true
             }
             Inputs::Unchecked => false,
         };
@@ -167,8 +202,9 @@ impl Inputs {
             Inputs::HelperCall(intrinsic) => {
                 let call = intrinsic.helper_call().expect("the intrinsic has a helper call");
                 match index {
-                    0 => call.receiver.repr(),
-                    _ => call.arguments[index - 1].repr(),
+                    0 => Repr::from(call.receiver),
+                    // NB: Inputs past the operands are those of a last `HelperOperand::Values`.
+                    _ => call.arguments.get(index - 1).copied().map_or(Repr::Tagged, Repr::from),
                 }
             }
             Inputs::Unchecked => unreachable!("unchecked inputs have no representations"),
@@ -179,7 +215,9 @@ impl Inputs {
 /// What the compiler knows about an op (see `Op::info()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpInfo {
-    pub properties: NodeProperties,
+    // For a helper call the signature supplies both its inputs and its effects.
+    // Look up the signature only for queries that need it.
+    fixed_properties: NodeProperties,
     /// Why the node exits to the interpreter, if it can exit eagerly: before its side effects, resuming at the
     /// current bytecode.
     pub exit_kind: Option<ExitKind>,
@@ -191,77 +229,71 @@ pub struct OpInfo {
     /// Whether its value is never the empty value (see `Graph::is_known_non_empty()`, which decides constants, slots
     /// and phis itself). False is always safe.
     pub never_empty: bool,
+    /// Whether loads after it may rely on it without having it as an input, so that they stay after it.
+    pub guards_later_loads: bool,
     pub inputs: Inputs,
 }
 
-/// Compact 8-byte metadata for an `Op`, returned in a single register without constructing `Inputs`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OpMeta {
-    pub(crate) reads: Locations,
-    pub(crate) writes: Locations,
-    pub(crate) exit_kind: Option<ExitKind>,
-    pub(crate) flags: u8,
-}
-
-const FLAG_CAN_LAZY_EXIT: u8 = 1 << 0;
-const FLAG_IS_CALL: u8 = 1 << 1;
-const FLAG_RUNS_CODE: u8 = 1 << 2;
-const FLAG_ALLOCATES: u8 = 1 << 3;
-const FLAG_REFINED_INPUT_0: u8 = 1 << 4;
-const FLAG_IS_CONTROL: u8 = 1 << 5;
-const FLAG_NEVER_EMPTY: u8 = 1 << 6;
-/// Sentinel bit in `META_TABLE` indicating that metadata depends on the op's payload.
-const FLAG_DYNAMIC: u8 = 1 << 7;
-
-const _: () = assert!(core::mem::size_of::<OpMeta>() <= 8);
-
-impl OpMeta {
-    const PURE: Self = Self {
-        reads: Locations::NONE,
-        writes: Locations::NONE,
-        exit_kind: None,
-        flags: 0,
-    };
-
-    const DYNAMIC: Self = Self {
-        flags: FLAG_DYNAMIC,
-        ..Self::PURE
-    };
-
-    const fn check(kind: ExitKind) -> Self {
-        Self {
-            exit_kind: Some(kind),
-            flags: FLAG_REFINED_INPUT_0,
-            ..Self::PURE
+impl OpInfo {
+    #[inline]
+    pub fn properties(&self) -> NodeProperties {
+        match self.inputs {
+            Inputs::HelperCall(intrinsic) => NodeProperties::for_helper(intrinsic),
+            _ => self.fixed_properties,
         }
     }
 
-    const fn control() -> Self {
+    /// An op without effects or exits, taking `inputs`.
+    const fn pure(inputs: Inputs) -> Self {
         Self {
-            flags: FLAG_IS_CONTROL,
-            ..Self::PURE
+            fixed_properties: NodeProperties::PURE,
+            exit_kind: None,
+            refined_input: None,
+            is_control: false,
+            never_empty: false,
+            guards_later_loads: false,
+            inputs,
+        }
+    }
+
+    /// A helper call takes its effects from the signature in `properties()`.
+    const fn helper_call(intrinsic: Intrinsic) -> Self {
+        Self {
+            inputs: Inputs::HelperCall(intrinsic),
+            ..Self::pure(Inputs::NONE)
+        }
+    }
+
+    /// A check of input 0 that exits with `kind` where it fails, and has that input, refined, as its value.
+    const fn check(kind: ExitKind, inputs: Inputs) -> Self {
+        Self {
+            exit_kind: Some(kind),
+            refined_input: Some(0),
+            ..Self::pure(inputs)
+        }
+    }
+
+    /// A check of memory in `reads` that exits with `kind` where it fails, for the nodes after it.
+    const fn guard(kind: ExitKind, reads: Locations) -> Self {
+        Self {
+            fixed_properties: NodeProperties::reading(reads),
+            exit_kind: Some(kind),
+            guards_later_loads: true,
+            ..Self::pure(Inputs::NONE)
+        }
+    }
+
+    /// A control node taking `inputs`.
+    const fn control(inputs: Inputs) -> Self {
+        Self {
+            is_control: true,
+            ..Self::pure(inputs)
         }
     }
 
     const fn with_properties(self, properties: NodeProperties) -> Self {
-        let mut flags = self.flags & !(FLAG_CAN_LAZY_EXIT | FLAG_IS_CALL | FLAG_RUNS_CODE | FLAG_ALLOCATES);
-        if properties.can_lazy_exit {
-            flags |= FLAG_CAN_LAZY_EXIT;
-        }
-        if properties.is_call {
-            flags |= FLAG_IS_CALL;
-        }
-        if properties.runs_code {
-            flags |= FLAG_RUNS_CODE;
-        }
-        if properties.allocates {
-            flags |= FLAG_ALLOCATES;
-        }
         Self {
-            reads: properties.reads,
-            writes: properties.writes,
-            flags,
+            fixed_properties: properties,
             ..self
         }
     }
@@ -275,348 +307,270 @@ impl OpMeta {
 
     const fn never_empty(self) -> Self {
         Self {
-            flags: self.flags | FLAG_NEVER_EMPTY,
+            never_empty: true,
             ..self
         }
-    }
-
-    const fn refines_input_0(self) -> Self {
-        Self {
-            flags: self.flags | FLAG_REFINED_INPUT_0,
-            ..self
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn properties(self) -> NodeProperties {
-        NodeProperties {
-            can_lazy_exit: self.flags & FLAG_CAN_LAZY_EXIT != 0,
-            is_call: self.flags & FLAG_IS_CALL != 0,
-            reads: self.reads,
-            writes: self.writes,
-            runs_code: self.flags & FLAG_RUNS_CODE != 0,
-            allocates: self.flags & FLAG_ALLOCATES != 0,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn refined_input(self) -> Option<usize> {
-        if self.flags & FLAG_REFINED_INPUT_0 != 0 {
-            Some(0)
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_control(self) -> bool {
-        self.flags & FLAG_IS_CONTROL != 0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn never_empty_flag(self) -> bool {
-        self.flags & FLAG_NEVER_EMPTY != 0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_dce_removable(self) -> bool {
-        const BLOCKING_FLAGS: u8 = FLAG_IS_CONTROL | FLAG_CAN_LAZY_EXIT | FLAG_ALLOCATES | FLAG_RUNS_CODE;
-        self.exit_kind.is_none() && (self.flags & BLOCKING_FLAGS) == 0 && self.writes.is_empty()
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_gvn_pure(self) -> bool {
-        const BLOCKING_FLAGS: u8 = FLAG_IS_CONTROL | FLAG_CAN_LAZY_EXIT | FLAG_ALLOCATES | FLAG_RUNS_CODE;
-        (self.flags & BLOCKING_FLAGS) == 0 && self.reads.is_empty() && self.writes.is_empty()
     }
 }
 
-const fn meta_for_kind(kind: OpKind) -> OpMeta {
-    use NodeProperties as P;
-    match kind {
-        OpKind::Constant | OpKind::Phi => OpMeta::PURE,
-        OpKind::LoadSlot => OpMeta::PURE.with_properties(P::reading(Locations::FRAME)),
-        OpKind::StoreSlot => OpMeta::PURE.with_properties(P::writing(Locations::FRAME)),
-        OpKind::InitializeFrame | OpKind::EnsureFrameInitialized | OpKind::PublishFrame => {
-            OpMeta::PURE.with_properties(P::writing(Locations::FRAME))
-        }
-        OpKind::Suspend => OpMeta::PURE.with_properties(P {
-            reads: Locations::FRAME,
-            writes: Locations::FRAME,
-            ..P::PURE
-        }),
-        OpKind::LoadOuterEnvironment | OpKind::BoxCell => OpMeta::PURE,
-        OpKind::LoadImmutableEnvironmentBinding => OpMeta::PURE.never_empty(),
-        OpKind::LoadEnvironmentBinding => {
-            OpMeta::PURE.with_properties(P::reading(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS)))
-        }
-        OpKind::StoreEnvironmentBinding => {
-            OpMeta::PURE.with_properties(P::writing(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS)))
-        }
-        OpKind::SetLexicalEnvironment
-        | OpKind::SetLexicalAndVariableEnvironment
-        | OpKind::LeavePrivateEnvironment
-        | OpKind::KeepOwnEnvironments => OpMeta::PURE.with_properties(P {
-            reads: Locations::FRAME,
-            writes: Locations::FRAME,
-            ..P::PURE
-        }),
-        OpKind::IsCallable => OpMeta::PURE.never_empty(),
-        OpKind::ToBoolean => OpMeta::PURE.with_properties(P::CALL),
-        OpKind::PrimitiveToString => OpMeta::PURE.with_properties(P::ALLOCATING_CALL),
-        OpKind::CallArraySplice => OpMeta::PURE.with_properties(P {
-            is_call: true,
-            allocates: true,
-            reads: Locations::NAMED.union(Locations::ELEMENTS_AND_COUNTS),
-            writes: Locations::ELEMENTS_AND_COUNTS,
-            ..P::PURE
-        }),
-        OpKind::ToObject | OpKind::ArrayCreate => OpMeta::PURE.with_properties(P::ALLOCATING_CALL),
-        OpKind::Generic => OpMeta::PURE.with_properties(P::RUNS_ANYTHING),
-        OpKind::CallDirect | OpKind::CallNative => OpMeta::PURE.with_properties(P::RUNS_ANYTHING).never_empty(),
-        OpKind::CallNativeAccessor => OpMeta::PURE.with_properties(P::RUNS_ANYTHING),
-        OpKind::ArgumentCount => OpMeta::PURE.with_properties(P::reading(Locations::FRAME)),
-        OpKind::LoadFrameField => OpMeta::PURE.with_properties(P::reading(Locations::FRAME)),
-        OpKind::LoadArgument => OpMeta::PURE
-            .with_properties(P::reading(Locations::FRAME))
-            .exiting(ExitKind::ArgumentsIndex)
-            .never_empty(),
-        OpKind::CallForwardingArguments => OpMeta::PURE.with_properties(P::RUNS_ANYTHING),
-        OpKind::CheckInt32 => OpMeta::PURE.exiting(ExitKind::NotInt32),
-        OpKind::CheckNumber => OpMeta::PURE.exiting(ExitKind::BadType),
-        OpKind::BoxInt32 | OpKind::BoxBool => OpMeta::PURE.never_empty(),
-        OpKind::Int32WrappingBinary
-        | OpKind::Int32Compare
-        | OpKind::TaggedEquals
-        | OpKind::SameValue
-        | OpKind::StrictlyEquals => OpMeta::PURE,
-        OpKind::CheckTypedArray => OpMeta::check(ExitKind::BadElements),
-        OpKind::CheckArray => OpMeta::check(ExitKind::BadType),
-        OpKind::CheckPropertyAbsenceCacheable => OpMeta::check(ExitKind::BadShape),
-        OpKind::CheckNonNegativeInt32 => OpMeta::check(ExitKind::Overflow),
-        OpKind::LoadTypedArrayLength | OpKind::LoadTypedArrayDataOffset => {
-            OpMeta::PURE.with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
-        }
-        OpKind::TypedArrayDataAddress => OpMeta::PURE,
-        OpKind::CheckTypedArrayStorage | OpKind::CheckBounds => OpMeta::check(ExitKind::OutOfBounds),
-        OpKind::OpenPropertyIteration => OpMeta::PURE.with_properties(P::reading(Locations::ALL)),
-        OpKind::LoadElementAt => OpMeta::PURE.with_properties(P::reading(Locations::ELEMENTS)),
-        OpKind::StoreElementAt => OpMeta::PURE.with_properties(P::writing(Locations::ELEMENTS)),
-        OpKind::CheckNotHole => OpMeta::check(ExitKind::OutOfBounds),
-        OpKind::CheckInitialized => OpMeta::check(ExitKind::Uninitialized),
-        OpKind::CellAddress => OpMeta::PURE,
-        OpKind::AllocateObject | OpKind::AllocateArray | OpKind::AllocateFunction | OpKind::AllocateEnvironment => {
-            OpMeta::PURE
+impl Op<'_> {
+    /// What the compiler knows about the op.
+    ///
+    /// OPTIMIZATION: Marked `#[inline(always)]` so each narrow accessor (`properties`, `exit_kind`,
+    /// `refined_input`, `is_control`, `never_empty`) lets LLVM discard unused fields (especially the
+    /// large `Inputs` enum, which only the IR verifier reads) and lower each query to a compact
+    /// lookup table or small branch.
+    #[inline(always)]
+    pub fn info(&self) -> OpInfo {
+        use Inputs as I;
+        use NodeProperties as P;
+        match self {
+            Op::Constant(_) | Op::Phi => OpInfo::pure(I::Unchecked),
+            Op::LoadSlot { .. } => OpInfo::pure(I::NONE).with_properties(P::reading(Locations::FRAME)),
+            Op::StoreSlot { .. } => OpInfo::pure(I::Unchecked).with_properties(P::writing(Locations::FRAME)),
+            Op::InitializeFrame | Op::EnsureFrameInitialized | Op::PublishFrame => {
+                OpInfo::pure(I::NONE).with_properties(P::writing(Locations::FRAME))
+            }
+            // NB: It hands the frame's slots to the code that resumes it.
+            Op::Suspend { .. } => OpInfo::pure(I::NONE).with_properties(P {
+                reads: Locations::FRAME,
+                writes: Locations::FRAME,
+                ..P::PURE
+            }),
+            Op::LoadOuterEnvironment | Op::BoxCell => OpInfo::pure(I::POINTER),
+            Op::LoadImmutableEnvironmentBinding { .. } => OpInfo::pure(I::POINTER).never_empty(),
+            Op::LoadEnvironmentBinding { .. } => OpInfo::pure(I::POINTER)
+                .with_properties(P::reading(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS))),
+            Op::StoreEnvironmentBinding { .. } => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Tagged]))
+                .with_properties(P::writing(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS))),
+            Op::SetLexicalEnvironment | Op::SetLexicalAndVariableEnvironment => OpInfo::pure(I::TAGGED)
+                .with_properties(P {
+                    reads: Locations::FRAME,
+                    writes: Locations::FRAME,
+                    ..P::PURE
+                }),
+            Op::LeavePrivateEnvironment | Op::KeepOwnEnvironments => OpInfo::pure(I::NONE).with_properties(P {
+                reads: Locations::FRAME,
+                writes: Locations::FRAME,
+                ..P::PURE
+            }),
+            Op::IsCallable => OpInfo::pure(I::TAGGED).never_empty(),
+            Op::ToBoolean => OpInfo::pure(I::TAGGED).with_properties(P::CALL),
+            Op::PrimitiveToString => OpInfo::pure(I::TAGGED).with_properties(P::ALLOCATING_CALL),
+            Op::CallIntrinsic { intrinsic } => OpInfo::helper_call(*intrinsic),
+            // NB: The helper asks whether @@species is unchanged. The first
+            //     time a realm finds out, it makes the shape of %Array% a
+            //     prototype shape to watch it, which may invalidate code.
+            Op::CallArraySplice { .. } => {
+                OpInfo::pure(I::AtLeast(&[Repr::Tagged, Repr::Int32, Repr::Int32], Repr::Tagged)).with_properties(P {
+                    is_call: true,
+                    allocates: true,
+                    reads: Locations::NAMED.union(Locations::ELEMENTS_AND_COUNTS),
+                    writes: Locations::ELEMENTS_AND_COUNTS.union(Locations::SHAPES),
+                    runs_code: true,
+                    ..P::PURE
+                })
+            }
+            Op::ToObject => OpInfo::pure(I::TAGGED_2).with_properties(P::ALLOCATING_CALL),
+            Op::ArrayCreate => {
+                OpInfo::pure(I::Exactly(&[Repr::Int32, Repr::Tagged])).with_properties(P::ALLOCATING_CALL)
+            }
+            Op::Generic { .. } => OpInfo::pure(I::NONE).with_properties(P::RUNS_ANYTHING),
+            // NB: Calls return values, never the empty value.
+            Op::CallDirect { .. } | Op::CallNative { .. } => OpInfo::pure(I::TAGGED_ANY)
+                .with_properties(P::RUNS_ANYTHING)
+                .never_empty(),
+            Op::CallNativeAccessor { part, .. } => {
+                let inputs = match part {
+                    super::AccessorPart::Getter => I::TAGGED,
+                    super::AccessorPart::Setter => I::TAGGED_2,
+                };
+                OpInfo::pure(inputs).with_properties(P::RUNS_ANYTHING).never_empty()
+            }
+            Op::ArgumentCount => OpInfo::pure(I::NONE).with_properties(P::reading(Locations::FRAME)),
+            Op::LoadFrameField { .. } => OpInfo::pure(I::NONE).with_properties(P::reading(Locations::FRAME)),
+            Op::LoadArgument { .. } => OpInfo::pure(I::INT32)
+                .with_properties(P::reading(Locations::FRAME))
+                .exiting(ExitKind::ArgumentsIndex)
+                .never_empty(),
+            Op::CallForwardingArguments { .. } => OpInfo::pure(I::NONE).with_properties(P::RUNS_ANYTHING),
+            Op::CheckInt32 => OpInfo::pure(I::TAGGED).exiting(ExitKind::NotInt32),
+            Op::CheckNumber => OpInfo::pure(I::TAGGED).exiting(ExitKind::BadType),
+            Op::BoxInt32 => OpInfo::pure(I::INT32).never_empty(),
+            Op::BoxBool => OpInfo::pure(I::BOOL).never_empty(),
+            Op::Int32Binary { op } => {
+                let info = OpInfo::pure(I::INT32_2);
+                if op.int32_can_overflow() {
+                    info.exiting(ExitKind::Overflow)
+                } else {
+                    info
+                }
+            }
+            Op::Int32WrappingBinary { .. } | Op::Int32Compare { .. } => OpInfo::pure(I::INT32_2),
+            Op::TaggedEquals { .. } | Op::SameValue | Op::StrictlyEquals { .. } => OpInfo::pure(I::TAGGED_2),
+            // NB: The elements kind of a typed array never changes.
+            Op::CheckElements {
+                kind: ElementsKind::TypedArray(_),
+            } => OpInfo::check(ExitKind::BadElements, I::OBJECT),
+            Op::CheckElements { .. } => {
+                OpInfo::check(ExitKind::BadElements, I::OBJECT).with_properties(P::reading(Locations::ELEMENT_COUNTS))
+            }
+            Op::CheckTypedArray => OpInfo::check(ExitKind::BadElements, I::TAGGED),
+            Op::CheckArray => OpInfo::check(ExitKind::BadType, I::OBJECT),
+            // NB: The class of an object never changes.
+            Op::CheckDate => OpInfo::check(ExitKind::BadType, I::TAGGED),
+            // NB: Any code may revoke the proxy.
+            Op::LoadProxyHandler => OpInfo::pure(I::POINTER)
+                .with_properties(P::reading(Locations::ALL))
+                .exiting(ExitKind::UnexpectedValue),
+            Op::LoadProxyTarget => OpInfo::pure(I::POINTER),
+            Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
+            Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
+            Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
+            Op::CheckUint32IsInt32 => OpInfo::check(ExitKind::NotInt32, I::INT32),
+            Op::LoadTypedArrayLength | Op::LoadTypedArrayDataOffset => {
+                OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
+            }
+            Op::LoadAtomicTypedArrayLength | Op::LoadAtomicTypedArrayDataOffset => {
+                OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
+            }
+            // NB: The kind of a typed array never changes.
+            Op::LoadTypedArrayKind => OpInfo::pure(I::POINTER),
+            Op::TypedArrayDataAddress => OpInfo::pure(I::POINTER),
+            Op::CheckTypedArrayStorage => OpInfo::check(ExitKind::OutOfBounds, I::POINTER),
+            Op::CheckBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_2),
+            Op::CheckBothBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_3),
+            // NB: Typed array accesses take the address of the typed array last, which keeps it alive.
+            Op::LoadElementAt { kind } => {
+                let inputs = match kind {
+                    ElementsKind::TypedArray(_) => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
+                    _ => I::POINTER_INT32,
+                };
+                OpInfo::pure(inputs).with_properties(P::reading(kind.locations()))
+            }
+            // NB: Stores within the bounds change no element count.
+            Op::StoreElementAt { kind } => {
+                let inputs = match (kind, kind.stored_repr()) {
+                    (ElementsKind::TypedArray(_), Repr::Float64) => {
+                        I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Pointer])
+                    }
+                    (ElementsKind::TypedArray(_), _) => {
+                        I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer])
+                    }
+                    _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
+                };
+                OpInfo::pure(inputs).with_properties(P::writing(kind.locations()))
+            }
+            // NB: DataViews and typed arrays may share their buffers.
+            Op::LoadDataViewValue { .. } => {
+                OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer]))
+                    .with_properties(P::reading(Locations::BUFFER_BYTES))
+            }
+            Op::StoreDataViewValue { element } => {
+                let inputs = if element.is_float() {
+                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Int32, Repr::Pointer])
+                } else {
+                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer])
+                };
+                OpInfo::pure(inputs).with_properties(P::writing(Locations::BUFFER_BYTES))
+            }
+            Op::AtomicsAccess { op, .. } => {
+                let inputs = match op.operand_count() {
+                    0 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
+                    1 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer]),
+                    _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer]),
+                };
+                OpInfo::pure(inputs).with_properties(P {
+                    reads: Locations::BUFFER_BYTES,
+                    writes: Locations::SYNCHRONIZED,
+                    ..P::PURE
+                })
+            }
+            // NB: Atomics.pause() is no synchronization point: the memory model
+            //     gives it no events, so it writes no more than `HOST_TIME`.
+            Op::SpinLoopHint => OpInfo::pure(I::NONE).with_properties(P::writing(Locations::HOST_TIME)),
+            Op::CheckNotHole => OpInfo::check(ExitKind::OutOfBounds, I::TAGGED).never_empty(),
+            Op::CheckInitialized => OpInfo::check(ExitKind::Uninitialized, I::TAGGED).never_empty(),
+            Op::CellAddress => OpInfo::pure(I::TAGGED),
+            Op::AllocateObject { .. } => OpInfo::pure(I::NONE)
                 .with_properties(P {
                     allocates: true,
                     ..P::PURE
                 })
-                .never_empty()
-        }
-        OpKind::InitializeNamed => OpMeta::PURE.with_properties(P::writing(Locations::NAMED_SLOTS)),
-        OpKind::VirtualObject => OpMeta::PURE,
-        OpKind::InitializeElement => OpMeta::PURE.with_properties(P::writing(Locations::ELEMENTS)),
-        OpKind::SliceArguments => OpMeta::PURE
-            .with_properties(P {
-                is_call: true,
-                reads: Locations::FRAME,
-                allocates: true,
-                ..P::PURE
-            })
-            .exiting(ExitKind::ArgumentsIndex)
-            .never_empty(),
-        OpKind::CheckNoAlias => OpMeta::PURE.exiting(ExitKind::Hoisted),
-        OpKind::CheckIdentityComparable => OpMeta::check(ExitKind::BadType),
-        OpKind::CheckObject => OpMeta::check(ExitKind::NotObject),
-        OpKind::CheckObjectOrNull => OpMeta::check(ExitKind::BadType),
-        OpKind::CheckClosure => OpMeta::check(ExitKind::BadCallTarget),
-        OpKind::LoadFunctionEnvironment => OpMeta::PURE,
-        OpKind::EmptyToUndefined | OpKind::Typeof => OpMeta::PURE.never_empty(),
-        OpKind::TypeofIs => OpMeta::PURE,
-        OpKind::CheckShape => OpMeta::check(ExitKind::BadShape).with_properties(P::reading(Locations::SHAPES)),
-        OpKind::CheckPrototypeChainValid => OpMeta::PURE
-            .with_properties(P::reading(Locations::SHAPES))
-            .exiting(ExitKind::BadShape),
-        OpKind::HasInPrototypeChain => OpMeta::PURE
-            .with_properties(P::reading(Locations::SHAPES))
-            .exiting(ExitKind::BadType),
-        OpKind::AssumeValid | OpKind::AssumeLegacyArgumentsUnread => OpMeta::PURE
-            .with_properties(P::reading(Locations::ALL))
-            .exiting(ExitKind::Invalidated),
-        OpKind::CheckInterrupt => OpMeta::PURE
-            .with_properties(P::writing(Locations::INTERRUPT))
-            .exiting(ExitKind::Interrupted),
-        OpKind::LoadGlobalBinding => OpMeta::PURE
-            .with_properties(P::reading(Locations::GLOBAL_BINDINGS))
-            .exiting(ExitKind::BadShape),
-        OpKind::StoreGlobalBinding => OpMeta::PURE
-            .with_properties(P {
-                reads: Locations::GLOBAL_BINDINGS,
-                writes: Locations::GLOBAL_BINDINGS,
-                ..P::PURE
-            })
-            .exiting(ExitKind::BadShape),
-        OpKind::CheckAccessorFunction => {
-            OpMeta::check(ExitKind::UnexpectedValue).with_properties(P::reading(Locations::NAMED_SLOTS))
-        }
-        OpKind::LoadAccessorFunction => OpMeta::PURE
-            .with_properties(P::reading(Locations::NAMED_SLOTS))
-            .exiting(ExitKind::BadCallTarget),
-        OpKind::AddNamed => OpMeta::PURE.with_properties(P {
-            reads: Locations::NAMED,
-            writes: Locations::NAMED,
-            ..P::PURE
-        }),
-        OpKind::Jump
-        | OpKind::Unreachable
-        | OpKind::Branch
-        | OpKind::BranchTruthy
-        | OpKind::Return
-        | OpKind::BranchOnPc => OpMeta::control(),
-        OpKind::ShapeSwitch => OpMeta::control()
-            .with_properties(P::reading(Locations::SHAPES))
-            .exiting(ExitKind::BadShape),
-        OpKind::Refine => OpMeta::PURE.refines_input_0(),
-        OpKind::UnboxInt32
-        | OpKind::UnboxDouble
-        | OpKind::Int32Abs
-        | OpKind::Int32ToFloat64
-        | OpKind::Int32Min
-        | OpKind::Int32Max
-        | OpKind::Uint32Min
-        | OpKind::Uint32ShiftRight
-        | OpKind::BoolToInt32
-        | OpKind::Float64Unary
-        | OpKind::Float64ToInt32
-        | OpKind::Float64ToUint8Clamped
-        | OpKind::Float64Binary
-        | OpKind::Float64Min
-        | OpKind::Float64Max
-        | OpKind::Float64Compare
-        | OpKind::Uint32ToFloat64
-        | OpKind::StringAddress
-        | OpKind::StringLength
-        | OpKind::LoadStringCodeUnit
-        | OpKind::SingleCharacterString
-        | OpKind::StringsEqual
-        | OpKind::StringEqualsValue
-        | OpKind::IntegerToString
-        | OpKind::LoadPropertyIteratorKeyCount
-        | OpKind::LoadPropertyIteratorKey
-        | OpKind::SlowPathOutput => OpMeta::PURE,
-        OpKind::BoxFloat64 => OpMeta::PURE.never_empty(),
-        OpKind::CheckFloat64Int32 => OpMeta::PURE.exiting(ExitKind::NotInt32),
-        OpKind::CheckUint32IsInt32 => OpMeta::check(ExitKind::NotInt32),
-        OpKind::ConcatenateStrings => OpMeta::PURE.with_properties(P {
-            allocates: true,
-            ..P::PURE
-        }),
-        OpKind::CheckAppendableArray => OpMeta::check(ExitKind::SlowPath).with_properties(P::reading(Locations::ALL)),
-        OpKind::LoadElementsLength | OpKind::LoadElementsCapacity => {
-            OpMeta::PURE.with_properties(P::reading(Locations::ELEMENT_COUNTS))
-        }
-        OpKind::AppendElement => OpMeta::PURE.with_properties(P {
-            reads: Locations::ELEMENTS_AND_COUNTS,
-            writes: Locations::ELEMENTS_AND_COUNTS,
-            ..P::PURE
-        }),
-        OpKind::CallArrayPush | OpKind::CallStoreHoleyElement => OpMeta::PURE.with_properties(P {
-            reads: Locations::ELEMENTS_AND_COUNTS,
-            writes: Locations::ELEMENTS_AND_COUNTS,
-            allocates: true,
-            ..P::PURE
-        }),
-        OpKind::OpenArrayIteration => OpMeta::PURE.with_properties(P {
-            reads: Locations::ALL,
-            allocates: true,
-            ..P::PURE
-        }),
-        OpKind::LoadArrayIteratorArray
-        | OpKind::LoadArrayIteratorIndex
-        | OpKind::LoadGeneratorCompletionType
-        | OpKind::LoadGeneratorCompletionValue => OpMeta::PURE.with_properties(P::reading(Locations::ITERATORS)),
-        OpKind::StoreArrayIteratorIndex | OpKind::FinishArrayIterator => {
-            OpMeta::PURE.with_properties(P::writing(Locations::ITERATORS))
-        }
-        OpKind::ProbeKeyedCache => OpMeta::PURE.with_properties(P::reading(Locations::NAMED)),
-        OpKind::ProbeDirectIndexedGetter => OpMeta::PURE.with_properties(P::reading(Locations::HOST_FIELDS)),
-        OpKind::ProbePropertyStore | OpKind::ProbeKeyedStore => OpMeta::PURE.with_properties(P::STORE_PROBE),
-        OpKind::ProbeGlobalCache | OpKind::ProbeHasProperty => OpMeta::PURE.with_properties(P::reading(Locations::ALL)),
-        OpKind::ProbeGlobalStore => OpMeta::PURE.with_properties(P {
-            reads: Locations::ALL,
-            writes: Locations::ALL,
-            runs_code: true,
-            ..P::PURE
-        }),
-        // Payload-dependent ops resolved by `Op::dynamic_meta()`.
-        OpKind::CallIntrinsic
-        | OpKind::Int32Binary
-        | OpKind::CheckElements
-        | OpKind::CheckValue
-        | OpKind::LoadDirectGetter
-        | OpKind::LoadNamed
-        | OpKind::StoreNamed
-        | OpKind::Exit
-        | OpKind::CallSlowPath
-        | OpKind::CallFloat64Function
-        | OpKind::ProbePropertyCache => OpMeta::DYNAMIC,
-    }
-}
-
-const META_TABLE: [OpMeta; OpKind::COUNT] = {
-    let mut table = [OpMeta::PURE; OpKind::COUNT];
-    let mut index = 0usize;
-    while index < OpKind::COUNT {
-        table[index] = meta_for_kind(OpKind::ALL[index]);
-        index += 1;
-    }
-    table
-};
-
-impl Op<'_> {
-    /// Compact metadata for the op, without `Inputs` (which only the verifier inspects).
-    #[inline(always)]
-    pub(crate) fn meta(&self) -> OpMeta {
-        let meta = META_TABLE[self.kind() as usize];
-        if meta.flags & FLAG_DYNAMIC == 0 {
-            return meta;
-        }
-        self.dynamic_meta()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn dynamic_meta(&self) -> OpMeta {
-        use NodeProperties as P;
-        match self {
-            Op::CallIntrinsic { intrinsic } => {
-                let call = intrinsic
-                    .helper_call()
-                    .expect("intrinsics called through a helper have one");
-                // NB: Helpers that answer with a number or a boolean make no cells.
-                OpMeta::PURE.with_properties(P {
-                    is_call: true,
-                    allocates: matches!(call.result, HelperResult::String | HelperResult::Value),
-                    reads: call.reads,
-                    writes: call.writes,
+                .never_empty(),
+            Op::InitializeNamed { .. } => {
+                OpInfo::pure(I::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Pointer]))
+                    .with_properties(P::writing(Locations::NAMED_SLOTS))
+            }
+            // NB: Virtual objects are in no block, so the verifier sees no inputs of theirs.
+            Op::VirtualObject { .. } => OpInfo::pure(I::Unchecked),
+            Op::AllocateArray { .. } => OpInfo::pure(I::NONE)
+                .with_properties(P {
+                    allocates: true,
                     ..P::PURE
                 })
+                .never_empty(),
+            Op::InitializeElement { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::writing(Locations::ELEMENTS)),
+            Op::AllocateFunction { .. } => OpInfo::pure(I::POINTER_2)
+                .with_properties(P {
+                    allocates: true,
+                    ..P::PURE
+                })
+                .never_empty(),
+            Op::AllocateEnvironment { .. } => OpInfo::pure(I::TAGGED)
+                .with_properties(P {
+                    allocates: true,
+                    ..P::PURE
+                })
+                .never_empty(),
+            Op::SliceArguments => OpInfo::pure(I::TAGGED)
+                .with_properties(P {
+                    is_call: true,
+                    reads: Locations::FRAME,
+                    allocates: true,
+                    ..P::PURE
+                })
+                .exiting(ExitKind::ArgumentsIndex)
+                .never_empty(),
+            Op::CheckNoAlias => OpInfo::pure(I::TAGGED_2).exiting(ExitKind::Hoisted),
+            Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
+            Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED).never_empty(),
+            Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
+            Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadClosure, I::TAGGED),
+            Op::LoadFunctionEnvironment { .. } => OpInfo::pure(I::POINTER),
+            Op::CheckValue { kind, .. } => OpInfo::check(*kind, I::TAGGED),
+            Op::EmptyToUndefined | Op::Typeof => OpInfo::pure(I::TAGGED).never_empty(),
+            Op::TypeofIs { .. } => OpInfo::pure(I::TAGGED),
+            Op::CheckShape { .. } => {
+                OpInfo::check(ExitKind::BadShape, I::OBJECT).with_properties(P::reading(Locations::SHAPES))
             }
-            Op::Int32Binary { op } => {
-                if op.int32_can_overflow() {
-                    OpMeta::PURE.exiting(ExitKind::Overflow)
-                } else {
-                    OpMeta::PURE
-                }
+            Op::CheckPrototypeChainValid { .. } => OpInfo::guard(ExitKind::BadShape, Locations::SHAPES),
+            Op::HasInPrototypeChain => OpInfo::pure(I::TAGGED_2)
+                .with_properties(P::reading(Locations::SHAPES))
+                .exiting(ExitKind::BadType),
+            // NB: Reading everything keeps loops whose code may invalidate
+            //     the code from hoisting it.
+            Op::AssumeValid | Op::AssumeLegacyArgumentsUnread => OpInfo::guard(ExitKind::Invalidated, Locations::ALL),
+            Op::CheckInterrupt => OpInfo::pure(I::NONE)
+                .with_properties(P::writing(Locations::INTERRUPT))
+                .exiting(ExitKind::Interrupted),
+            Op::LoadGlobalBinding { .. } => OpInfo::pure(I::NONE)
+                .with_properties(P::reading(Locations::GLOBAL_BINDINGS))
+                .exiting(ExitKind::BadShape),
+            Op::StoreGlobalBinding { .. } => OpInfo::pure(I::TAGGED)
+                .with_properties(P {
+                    reads: Locations::GLOBAL_BINDINGS,
+                    writes: Locations::GLOBAL_BINDINGS,
+                    ..P::PURE
+                })
+                .exiting(ExitKind::BadShape),
+            Op::CheckAccessorFunction { .. } => {
+                OpInfo::check(ExitKind::UnexpectedValue, I::OBJECT).with_properties(P::reading(Locations::NAMED_SLOTS))
             }
-            // NB: The elements kind of a typed array never changes.
-            Op::CheckElements {
-                kind: ElementsKind::TypedArray(_),
-            } => OpMeta::check(ExitKind::BadElements),
-            Op::CheckElements { .. } => {
-                OpMeta::check(ExitKind::BadElements).with_properties(P::reading(Locations::ELEMENT_COUNTS))
-            }
-            Op::LoadDirectGetter { descriptor, .. } => OpMeta::PURE
+            Op::LoadAccessorFunction { .. } => OpInfo::pure(I::OBJECT)
+                .with_properties(P::reading(Locations::NAMED_SLOTS))
+                .exiting(ExitKind::BadCallTarget),
+            Op::LoadDirectGetter { descriptor, .. } => OpInfo::pure(I::POINTER)
                 .with_properties(if descriptor.field.immutable {
                     P::PURE
                 } else {
@@ -624,246 +578,232 @@ impl Op<'_> {
                 })
                 .exiting(ExitKind::SlowPath)
                 .never_empty(),
-            Op::CheckValue { kind, .. } => OpMeta::check(*kind),
+            // NB: Only elements have holes: a named property always holds a value.
+            Op::LoadNamed { holds_data, .. } => {
+                let info = OpInfo::pure(I::OBJECT)
+                    .with_properties(P::reading(Locations::NAMED_SLOTS))
+                    .never_empty();
+                if *holds_data {
+                    info
+                } else {
+                    info.exiting(ExitKind::BadShape)
+                }
+            }
+            Op::AddNamed { .. } => OpInfo::pure(I::OBJECT_VALUE).with_properties(P {
+                reads: Locations::NAMED,
+                writes: Locations::NAMED,
+                ..P::PURE
+            }),
+            // NB: Stores to a property an object has change no shape.
+            Op::StoreNamed { holds_data, .. } => {
+                let info = OpInfo::pure(I::OBJECT_VALUE).with_properties(P {
+                    reads: Locations::NAMED_SLOTS,
+                    writes: Locations::NAMED_SLOTS,
+                    ..P::PURE
+                });
+                if *holds_data {
+                    info
+                } else {
+                    info.exiting(ExitKind::BadShape)
+                }
+            }
+            Op::Jump { .. } | Op::Unreachable => OpInfo::control(I::NONE),
+            Op::Branch { condition, .. } => OpInfo::control(I::Exactly(condition.input_reprs())),
+            Op::BranchTruthy { .. } | Op::Return => OpInfo::control(I::TAGGED),
+            Op::BranchOnPc { .. } | Op::Int32Switch { .. } => OpInfo::control(I::INT32),
+            Op::ShapeSwitch { .. } => OpInfo::control(I::OBJECT)
+                .with_properties(P::reading(Locations::SHAPES))
+                .exiting(ExitKind::BadShape),
+            Op::Exit { kind } => OpInfo::control(I::NONE).exiting(*kind),
+            Op::Refine { condition, .. } => OpInfo {
+                refined_input: Some(0),
+                ..OpInfo::pure(I::Exactly(condition.input_reprs()))
+            },
+            Op::CallSlowPath {
+                saves_registers,
+                opcode,
+                ..
+            } => OpInfo {
+                // NB: These have a language value as their result.
+                never_empty: matches!(
+                    opcode,
+                    OpCode::Call
+                        | OpCode::CallConstruct
+                        | OpCode::GetById
+                        | OpCode::GetByValue
+                        | OpCode::GetLength
+                        | OpCode::GetGlobal
+                        | OpCode::Add
+                ),
+                ..OpInfo::pure(I::TAGGED_ANY).with_properties(if *saves_registers {
+                    // NB: The slow path saves the registers it clobbers, so the node
+                    //     is not a call for the register allocator.
+                    P {
+                        reads: Locations::ALL,
+                        writes: Locations::ALL,
+                        runs_code: true,
+                        allocates: true,
+                        ..P::PURE
+                    }
+                } else {
+                    P::RUNS_ANYTHING
+                })
+            },
+            Op::UnboxInt32 | Op::UnboxDouble => OpInfo::pure(I::TAGGED),
+            Op::Int32Abs | Op::Int32CountLeadingZeros | Op::Int32ToFloat64 => OpInfo::pure(I::INT32),
+            Op::Int32Min | Op::Int32Max | Op::Uint32Min => OpInfo::pure(I::INT32_2),
+            Op::BoolToInt32 => OpInfo::pure(I::BOOL),
+            Op::BoxFloat64 => OpInfo::pure(I::FLOAT64).never_empty(),
+            Op::Float64Unary { .. } | Op::Float64ToInt32 | Op::Float64ToUint8Clamped => OpInfo::pure(I::FLOAT64),
+            Op::Float64Binary { .. } | Op::Float64Min | Op::Float64Max | Op::Float64Compare { .. } => {
+                OpInfo::pure(I::FLOAT64_2)
+            }
             Op::CallFloat64Function { function } => {
+                let inputs = match function {
+                    Float64Function::Random => I::POINTER,
+                    _ => I::Exactly(&[Repr::Float64; 4][..function.argument_count()]),
+                };
                 let properties = match function {
                     Float64Function::Random => P {
                         reads: Locations::RANDOM_GENERATOR,
                         writes: Locations::RANDOM_GENERATOR,
                         ..P::CALL
                     },
+                    Float64Function::DateNow => P {
+                        reads: Locations::HOST_TIME,
+                        writes: Locations::HOST_TIME,
+                        ..P::CALL
+                    },
+                    Float64Function::DateGetter(getter) if getter.is_local() => P {
+                        reads: Locations::DATES,
+                        ..P::CALL
+                    },
                     _ => P::CALL,
                 };
-                OpMeta::PURE.with_properties(properties)
+                OpInfo::pure(inputs).with_properties(properties)
             }
-            Op::LoadNamed { holds_data, .. } => {
-                let meta = OpMeta::PURE.with_properties(P::reading(Locations::NAMED_SLOTS));
-                if *holds_data {
-                    meta
-                } else {
-                    meta.exiting(ExitKind::BadShape)
-                }
-            }
-            // NB: Stores to a property an object has change no shape.
-            Op::StoreNamed { holds_data, .. } => {
-                let meta = OpMeta::PURE.with_properties(P {
-                    reads: Locations::NAMED_SLOTS,
-                    writes: Locations::NAMED_SLOTS,
-                    ..P::PURE
-                });
-                if *holds_data {
-                    meta
-                } else {
-                    meta.exiting(ExitKind::BadShape)
-                }
-            }
-            Op::Exit { kind } => OpMeta::control().exiting(*kind),
-            Op::CallSlowPath {
-                saves_registers: false, ..
-            } => OpMeta::PURE.with_properties(P::RUNS_ANYTHING),
-            // NB: The slow path saves the registers it clobbers, so the node is not a call for the register allocator.
-            Op::CallSlowPath { .. } => OpMeta::PURE.with_properties(P {
-                reads: Locations::ALL,
-                writes: Locations::ALL,
-                runs_code: true,
+            Op::CheckFloat64Int32 => OpInfo::pure(I::FLOAT64).exiting(ExitKind::NotInt32),
+            Op::Uint32ToFloat64 => OpInfo::pure(I::INT32),
+            Op::StringAddress => OpInfo::pure(I::TAGGED),
+            // NB: Strings never change. These take the refinements of the
+            //     checks they rely on as inputs.
+            Op::StringLength => OpInfo::pure(I::POINTER),
+            Op::LoadStringCodeUnit => OpInfo::pure(I::POINTER_INT32),
+            Op::SingleCharacterString => OpInfo::pure(I::INT32),
+            Op::StringOrder => OpInfo::pure(I::POINTER_2),
+            Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => OpInfo::pure(I::TAGGED_2),
+            // NB: Where these result in the empty value, they do so until the
+            //     slow path ran.
+            Op::ConcatenateStrings { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P {
                 allocates: true,
                 ..P::PURE
             }),
-            Op::ProbePropertyCache { direct_getters, .. } => {
-                let mut reads = Locations::NAMED;
-                if !direct_getters.is_empty() {
-                    reads = reads.union(Locations::HOST_FIELDS);
-                }
-                OpMeta::PURE.with_properties(P::reading(reads))
+            Op::IntegerToString => OpInfo::pure(I::INT32),
+            // NB: It reads the shape of the array too.
+            Op::CheckAppendableArray => {
+                OpInfo::check(ExitKind::SlowPath, I::OBJECT).with_properties(P::reading(Locations::ALL))
             }
-            _ => unreachable!("only dynamic ops reach dynamic_meta()"),
+            Op::LoadElementsLength | Op::LoadElementsCapacity => {
+                OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ELEMENT_COUNTS))
+            }
+            Op::PopElement => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32])).with_properties(P {
+                reads: Locations::ELEMENTS_AND_COUNTS,
+                writes: Locations::ELEMENTS_AND_COUNTS,
+                ..P::PURE
+            }),
+            Op::AppendElement => {
+                OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged])).with_properties(P {
+                    reads: Locations::ELEMENTS_AND_COUNTS,
+                    writes: Locations::ELEMENTS_AND_COUNTS,
+                    ..P::PURE
+                })
+            }
+            Op::CallArrayPush => OpInfo::pure(I::TAGGED_2).with_properties(P {
+                reads: Locations::ELEMENTS_AND_COUNTS,
+                writes: Locations::ELEMENTS_AND_COUNTS,
+                allocates: true,
+                ..P::PURE
+            }),
+            Op::CallStoreHoleyElement => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]))
+                .with_properties(P {
+                    reads: Locations::ELEMENTS_AND_COUNTS,
+                    writes: Locations::ELEMENTS_AND_COUNTS,
+                    allocates: true,
+                    ..P::PURE
+                }),
+            // NB: The runtime watches the intrinsics anew with new watchpoint sets once the old ones fired.
+            Op::OpenArrayIteration => OpInfo::pure(I::TAGGED).with_properties(P {
+                reads: Locations::ALL,
+                allocates: true,
+                ..P::PURE
+            }),
+            Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => {
+                OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ITERATORS))
+            }
+            Op::StoreArrayIteratorIndex => {
+                OpInfo::pure(I::POINTER_INT32).with_properties(P::writing(Locations::ITERATORS))
+            }
+            Op::FinishArrayIterator => OpInfo::pure(I::POINTER).with_properties(P::writing(Locations::ITERATORS)),
+            Op::OpenPropertyIteration => OpInfo::pure(I::TAGGED).with_properties(P::reading(Locations::ALL)),
+            // NB: The keys of a cache never change.
+            Op::LoadPropertyIteratorKeyCount => OpInfo::pure(I::POINTER),
+            Op::LoadPropertyIteratorKey => OpInfo::pure(I::POINTER_INT32),
+            // NB: The slow path call leaves its outputs where the node reads
+            //     them, so it stays right after the call (which the verifier
+            //     checks). Its input, the call, ties it there.
+            Op::SlowPathOutput { .. } => OpInfo::pure(I::TAGGED),
+            Op::ProbePropertyCache { native_getters, .. } => {
+                OpInfo::pure(I::TAGGED).with_properties(P::reading(probe_reads(native_getters)))
+            }
+            Op::ProbeKeyedCache { native_getters, .. } => {
+                OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(probe_reads(native_getters)))
+            }
+            // NB: A read past the end looks at the prototype chain: which
+            //     prototypes there are, and whether they have indexed properties.
+            Op::ProbeDirectIndexedGetter { reads_past_end } => {
+                let reads = if *reads_past_end {
+                    Locations::HOST_FIELDS
+                        .union(Locations::SHAPES)
+                        .union(Locations::ELEMENT_COUNTS)
+                } else {
+                    Locations::HOST_FIELDS
+                };
+                OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32])).with_properties(P::reading(reads))
+            }
+            // NB: Additions may grow the object's storage.
+            Op::ProbePropertyStore { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::STORE_PROBE),
+            Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => {
+                OpInfo::pure(I::TAGGED_3).with_properties(P::STORE_PROBE)
+            }
+            // NB: Global variables are properties of the global object and
+            //     bindings of the global declarative environment.
+            Op::ProbeGlobalCache { .. } => OpInfo::pure(I::POINTER_2).with_properties(P::reading(Locations::ALL)),
+            Op::ProbeGlobalStore { .. } => OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Pointer, Repr::Pointer]))
+                .with_properties(P {
+                    reads: Locations::ALL,
+                    writes: Locations::ALL,
+                    runs_code: true,
+                    ..P::PURE
+                }),
+            Op::ProbeHasProperty { .. } => OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(Locations::ALL)),
         }
     }
 
-    fn inputs(&self) -> Inputs {
-        use Inputs as I;
-        match self {
-            Op::Constant(_) | Op::Phi | Op::StoreSlot { .. } | Op::VirtualObject { .. } => I::Unchecked,
-            Op::LoadSlot { .. }
-            | Op::InitializeFrame
-            | Op::EnsureFrameInitialized
-            | Op::PublishFrame
-            | Op::Suspend { .. }
-            | Op::LeavePrivateEnvironment
-            | Op::KeepOwnEnvironments
-            | Op::Generic { .. }
-            | Op::ArgumentCount
-            | Op::LoadFrameField { .. }
-            | Op::CallForwardingArguments { .. }
-            | Op::AllocateObject { .. }
-            | Op::AllocateArray { .. }
-            | Op::CheckPrototypeChainValid { .. }
-            | Op::AssumeValid
-            | Op::AssumeLegacyArgumentsUnread
-            | Op::CheckInterrupt
-            | Op::LoadGlobalBinding { .. }
-            | Op::Jump { .. }
-            | Op::Unreachable
-            | Op::Exit { .. } => I::NONE,
-            Op::LoadOuterEnvironment
-            | Op::BoxCell
-            | Op::LoadImmutableEnvironmentBinding { .. }
-            | Op::LoadEnvironmentBinding { .. }
-            | Op::LoadTypedArrayLength
-            | Op::LoadTypedArrayDataOffset
-            | Op::TypedArrayDataAddress
-            | Op::CheckTypedArrayStorage
-            | Op::LoadFunctionEnvironment { .. }
-            | Op::LoadDirectGetter { .. }
-            | Op::StringLength
-            | Op::LoadElementsLength
-            | Op::LoadElementsCapacity
-            | Op::LoadArrayIteratorArray
-            | Op::LoadArrayIteratorIndex
-            | Op::LoadGeneratorCompletionType
-            | Op::LoadGeneratorCompletionValue
-            | Op::FinishArrayIterator => I::POINTER,
-            Op::AllocateFunction { .. } | Op::ProbeGlobalCache { .. } => I::POINTER_2,
-            // A typed array must stay live while its storage is accessed.
-            Op::LoadElementAt {
-                kind: ElementsKind::TypedArray(_),
-            } => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
-            Op::LoadElementAt { .. } | Op::LoadStringCodeUnit | Op::StoreArrayIteratorIndex => I::POINTER_INT32,
-            Op::StoreEnvironmentBinding { .. } => I::Exactly(&[Repr::Pointer, Repr::Tagged]),
-            Op::SetLexicalEnvironment
-            | Op::SetLexicalAndVariableEnvironment
-            | Op::IsCallable
-            | Op::ToBoolean
-            | Op::PrimitiveToString
-            | Op::CheckInt32
-            | Op::CheckNumber
-            | Op::CheckElements { .. }
-            | Op::CheckTypedArray
-            | Op::CheckArray
-            | Op::CheckPropertyAbsenceCacheable
-            | Op::CheckNotHole
-            | Op::CheckInitialized
-            | Op::CellAddress
-            | Op::AllocateEnvironment { .. }
-            | Op::SliceArguments
-            | Op::CheckObject
-            | Op::CheckObjectOrNull
-            | Op::CheckClosure { .. }
-            | Op::CheckValue { .. }
-            | Op::EmptyToUndefined
-            | Op::Typeof
-            | Op::TypeofIs { .. }
-            | Op::StoreGlobalBinding { .. }
-            | Op::BranchTruthy { .. }
-            | Op::Return
-            | Op::UnboxInt32
-            | Op::UnboxDouble
-            | Op::StringAddress
-            | Op::CheckAppendableArray
-            | Op::OpenArrayIteration
-            | Op::OpenPropertyIteration
-            | Op::SlowPathOutput { .. }
-            | Op::ProbePropertyCache { .. } => I::TAGGED,
-            Op::ToObject
-            | Op::TaggedEquals { .. }
-            | Op::SameValue
-            | Op::StrictlyEquals { .. }
-            | Op::InitializeNamed { .. }
-            | Op::InitializeElement { .. }
-            | Op::CheckNoAlias
-            | Op::CheckIdentityComparable
-            | Op::HasInPrototypeChain
-            | Op::StringsEqual { .. }
-            | Op::StringEqualsValue { .. }
-            | Op::ConcatenateStrings { .. }
-            | Op::CallArrayPush
-            | Op::ProbePropertyStore { .. } => I::TAGGED_2,
-            Op::ProbeKeyedStore { .. } => I::TAGGED_3,
-            Op::CallDirect { .. } | Op::CallNative { .. } | Op::CallSlowPath { .. } => I::TAGGED_ANY,
-            Op::CallIntrinsic { intrinsic } => I::HelperCall(*intrinsic),
-            Op::CallArraySplice => I::AtLeast(&[Repr::Tagged, Repr::Int32, Repr::Int32], Repr::Tagged),
-            Op::ArrayCreate => I::Exactly(&[Repr::Int32, Repr::Tagged]),
-            Op::CallNativeAccessor { part, .. } => match part {
-                super::AccessorPart::Getter => I::TAGGED,
-                super::AccessorPart::Setter => I::TAGGED_2,
-            },
-            Op::LoadArgument { .. }
-            | Op::BoxInt32
-            | Op::CheckNonNegativeInt32
-            | Op::CheckUint32IsInt32
-            | Op::BranchOnPc { .. }
-            | Op::Int32Abs
-            | Op::Int32ToFloat64
-            | Op::Uint32ToFloat64
-            | Op::SingleCharacterString
-            | Op::IntegerToString => I::INT32,
-            Op::Int32Binary { .. }
-            | Op::Int32WrappingBinary { .. }
-            | Op::Int32Compare { .. }
-            | Op::CheckBounds
-            | Op::Int32Min
-            | Op::Int32Max
-            | Op::Uint32Min
-            | Op::Uint32ShiftRight => I::INT32_2,
-            Op::BoxBool | Op::BoolToInt32 => I::BOOL,
-            Op::BoxFloat64
-            | Op::Float64Unary { .. }
-            | Op::Float64ToInt32
-            | Op::Float64ToUint8Clamped
-            | Op::CheckFloat64Int32 => I::FLOAT64,
-            Op::Float64Binary { .. } | Op::Float64Min | Op::Float64Max | Op::Float64Compare { .. } => I::FLOAT64_2,
-            Op::CallFloat64Function { function } => match function {
-                Float64Function::Random => I::POINTER,
-                Float64Function::Pow => I::FLOAT64_2,
-                _ => I::FLOAT64,
-            },
-            Op::StoreElementAt { kind } => match (kind, kind.stored_repr()) {
-                (ElementsKind::TypedArray(_), Repr::Float64) => {
-                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Pointer])
-                }
-                (ElementsKind::TypedArray(_), _) => {
-                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer])
-                }
-                _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
-            },
-            Op::CheckShape { .. }
-            | Op::CheckAccessorFunction { .. }
-            | Op::LoadAccessorFunction { .. }
-            | Op::LoadNamed { .. }
-            | Op::ShapeSwitch { .. } => I::OBJECT,
-            Op::AddNamed { .. } | Op::StoreNamed { .. } => I::OBJECT_VALUE,
-            Op::Branch { condition, .. } | Op::Refine { condition, .. } => I::Exactly(condition.input_reprs()),
-            Op::AppendElement | Op::CallStoreHoleyElement => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
-            Op::LoadPropertyIteratorKeyCount => I::POINTER,
-            Op::LoadPropertyIteratorKey => I::POINTER_INT32,
-            Op::ProbeKeyedCache { .. } | Op::ProbeHasProperty { .. } => I::OBJECT_KEY,
-            Op::ProbeDirectIndexedGetter => I::Exactly(&[Repr::Tagged, Repr::Int32]),
-            Op::ProbeGlobalStore { .. } => I::Exactly(&[Repr::Tagged, Repr::Pointer, Repr::Pointer]),
-        }
-    }
-
-    /// What the compiler knows about the op.
-    pub fn info(&self) -> OpInfo {
-        let meta = self.meta();
-        OpInfo {
-            properties: meta.properties(),
-            exit_kind: meta.exit_kind,
-            refined_input: meta.refined_input(),
-            is_control: meta.is_control(),
-            never_empty: meta.never_empty_flag(),
-            inputs: self.inputs(),
-        }
-    }
-
-    #[inline]
     pub fn properties(&self) -> NodeProperties {
-        self.meta().properties()
+        self.info().properties()
+    }
+
+    /// Whether this op clobbers the caller-saved registers. Lowering
+    /// asks this of every node without needing its other effects.
+    #[inline]
+    pub fn is_call(&self) -> bool {
+        let info = self.info();
+        matches!(info.inputs, Inputs::HelperCall(_)) || info.fixed_properties.is_call
     }
 
     /// Why this node exits to the interpreter, if it can exit eagerly.
-    #[inline]
     pub fn exit_kind(&self) -> Option<ExitKind> {
-        self.meta().exit_kind
+        self.info().exit_kind
     }
 
     /// Whether the node may exit to the interpreter before its side effects,
@@ -875,24 +815,60 @@ impl Op<'_> {
 
     /// For checks and refinements, whose value is an input known to pass
     /// them: which input that is (see "Refinements" in `Op`).
-    #[inline(always)]
+    #[inline]
     pub fn refined_input(&self) -> Option<usize> {
-        self.meta().refined_input()
+        self.info().refined_input
     }
 
-    #[inline(always)]
-    pub(crate) fn refines_input_0(&self) -> bool {
-        self.meta().flags & FLAG_REFINED_INPUT_0 != 0
+    /// Whether input 0 is known to be an object after this check or refinement.
+    pub fn checks_object(&self) -> bool {
+        matches!(
+            self,
+            Op::CheckObject
+                | Op::CheckElements { .. }
+                | Op::CheckTypedArray
+                | Op::CheckAppendableArray
+                | Op::CheckArray
+                | Op::CheckDate
+                | Op::Refine {
+                    condition: BranchCondition::Object | BranchCondition::ElementsKind(_),
+                    holds: true,
+                }
+        )
     }
 
-    #[inline(always)]
     pub fn is_control(&self) -> bool {
-        self.meta().is_control()
+        self.info().is_control
     }
 
-    #[inline(always)]
     pub fn never_empty(&self) -> bool {
-        self.meta().never_empty_flag()
+        self.info().never_empty
+    }
+
+    /// Whether the node accesses the storage of a typed array or a DataView
+    /// at its `TypedArrayDataAddress`, input 0, and takes the address of the
+    /// view as its last input, which keeps the view alive.
+    pub fn accesses_view_storage(&self) -> bool {
+        matches!(
+            self,
+            Op::LoadElementAt {
+                kind: ElementsKind::TypedArray(_),
+            } | Op::StoreElementAt {
+                kind: ElementsKind::TypedArray(_),
+            } | Op::LoadDataViewValue { .. }
+                | Op::StoreDataViewValue { .. }
+                | Op::AtomicsAccess { .. }
+        )
+    }
+}
+
+/// What a property probe reads: named properties, and the fields of host
+/// objects where it reads them for direct getters among `native_getters`.
+fn probe_reads(native_getters: &[(CellId, Option<&DirectGetter>)]) -> Locations {
+    if native_getters.iter().any(|(_, descriptor)| descriptor.is_some()) {
+        Locations::NAMED.union(Locations::HOST_FIELDS)
+    } else {
+        Locations::NAMED
     }
 }
 
@@ -905,25 +881,32 @@ impl BranchCondition {
             | BranchCondition::Undefined
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
-            | BranchCondition::ElementsKind(_)
             | BranchCondition::Int32Value
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
-            | BranchCondition::Builtin(_) => &[Repr::Tagged],
-            BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
+            | BranchCondition::Date
+            | BranchCondition::Builtin(_)
+            | BranchCondition::Accessor { .. } => &[Repr::Tagged],
+            BranchCondition::IndexInBounds | BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } => {
+                &[Repr::Int32, Repr::Int32]
+            }
+            BranchCondition::IndexInBothBounds => &[Repr::Int32, Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible
+            | BranchCondition::OrdinaryIsExtensible
             | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator
-            | BranchCondition::GeneratorObject
             | BranchCondition::ProxyObject
+            | BranchCondition::DataView
+            | BranchCondition::TypedArray
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet { .. }
             | BranchCondition::ResolvedString => &[Repr::Pointer],
-            BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
+            BranchCondition::PropertyIteratorCacheValid => &[Repr::Pointer, Repr::Pointer],
+            BranchCondition::ElementsKind(_) | BranchCondition::Shape(_) => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
             BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],
         }

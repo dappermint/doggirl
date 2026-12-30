@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<style>
+    @font-face { font-family: "Ahem"; src: url("../../../Ref/data/fonts/Ahem.ttf"); }
+    .container { width: 60px; font: 10px/1 "Ahem"; }
+    b { position: absolute; }
+    i { float: right; width: 10px; height: 10px; }
+    u { white-space: nowrap; text-decoration: none; }
+</style>
+<div id="root"></div>
+<script>
+    asyncTest(async done => {
+        await document.fonts.load("10px Ahem");
+        for (const content of [
+            "XXX-XX<b></b>X",
+            "XXX-X<b></b>X<b></b>X",
+            "XXXX&shy;X<b></b>XX",
+            "XX XXX<b></b>XX",
+            "XX XXX<b></b>",
+            "XX <b></b>XXXXX",
+            "XX<b></b> XXXXX",
+            "XXXXXXX<b></b>XX",
+            "XX XX<i></i>XX",
+            "XXX-XX<i></i>X",
+            "XX XX<i></i>X<i></i>X",
+            "XX <i></i>XXXX",
+            "XX<i></i> XXXX",
+            "XX XX<i></i> XX",
+            "XX <u>XXX </u><b></b>",
+            "XX <u>XXX </u><i></i>",
+            "XX <u>XXX </u><i></i>X",
+        ]) {
+            root.innerHTML = `<div class="container">${content}</div>`;
+            const container = root.firstChild;
+            const origin = container.getBoundingClientRect().top;
+            const lines = [];
+            const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+            while (walker.nextNode()) {
+                const node = walker.currentNode;
+                for (let i = 0; i < node.length; ++i) {
+                    if (" \u00ad".includes(node.data[i]))
+                        continue;
+                    const range = new Range();
+                    range.setStart(node, i);
+                    range.setEnd(node, i + 1);
+                    const line = (range.getBoundingClientRect().top - origin) / 10;
+                    lines[line] = (lines[line] ?? "") + node.data[i];
+                }
+            }
+            const floats = Array.from(container.querySelectorAll("i"), float => (float.getBoundingClientRect().top - origin) / 10);
+            println(`${content}: ${lines.join(" / ")}${floats.length ? ` floats on lines ${floats}` : ""}`);
+        }
+        root.remove();
+        done();
+    });
+</script>

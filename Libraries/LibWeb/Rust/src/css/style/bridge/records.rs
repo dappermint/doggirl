@@ -6,24 +6,16 @@
 
 use super::*;
 use crate::css::ffi_support::{ArcRef, OwnedArc};
+use crate::css::style::element_facts::box_type_adjustment_facts;
 use crate::css::style::pipeline::Record;
+use crate::css::style::presentational_hints::declared_hints;
 
-/// The record the host holds for a base or live animation-overlay record, which the engine holds while it holds the
-/// identity, or null for an identity it does not hold. The host counts a reference to it to hold it longer.
+/// Whether a box with these groups loads or observes images, when the caller has no record flags.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_host_record(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    style_record: u64,
-) -> *const Record {
-    if let Some(record) = crate::css::style::engine_calls::known_host_record(host, style_record) {
-        return record;
-    }
-    let record = with_engine(read, host, |engine| host_record(engine, style_record));
-    if !record.is_null() {
-        host.engine_memo().views.set(style_record, record);
-    }
-    record
+pub extern "C" fn style_engine_groups_hold_image_values(
+    groups: Option<&crate::css::computed_value_views::StyleRecordGroups>,
+) -> bool {
+    groups.is_some_and(|groups| groups.0.holds_image_values())
 }
 
 /// The record `engine` holds for the host for `style_record`, or null.
@@ -49,26 +41,6 @@ pub unsafe extern "C" fn style_engine_view_base_groups(
     })
 }
 
-/// Whether the element of the record `view` views would compute `display` to `none` when ignoring its animations:
-/// those composed over the record, and the custom properties they sampled, which the record substitutes.
-///
-/// # Safety
-/// `view` must be a view of a record the host holds live.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_view_display_is_none_ignoring_animations(view: &FfiStyleRecordView) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let Some(groups) = (unsafe { view.base_groups() }) else {
-        return false;
-    };
-    // SAFETY: Guaranteed by the caller.
-    let display_none_is_animated = unsafe { view.longhand_table_record.as_ref() }
-        .is_some_and(|record| record.rare().reads.display_none_is_animated);
-    crate::css::computed_value_views::ComputedValuesView::of(groups)
-        .display()
-        .is_none()
-        && !display_none_is_animated
-}
-
 /// The view of `record`, a record the host holds, which reads nothing but the record.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_record_view(record: &Record) -> FfiStyleRecordView {
@@ -84,7 +56,7 @@ pub extern "C" fn style_engine_record_identity(record: &Record) -> u64 {
 
 /// The identity the engine names `record`, a record the host holds, by, as
 /// [`style_engine_record_identity`] answers it.
-pub(in crate::css::style) fn host_record_identity(record: &Record) -> u64 {
+pub(crate) fn host_record_identity(record: &Record) -> u64 {
     match record.sample_of_animations() {
         Some(sample) => sample.identity.raw(),
         None => record.installed_record().map_or(0, |installed| {
@@ -95,8 +67,7 @@ pub(in crate::css::style) fn host_record_identity(record: &Record) -> u64 {
 
 /// The identity of the custom-property environment `record`, a record the host holds, was
 /// resolved in: that of the store it holds, or of the store of the record a sample samples over.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_record_custom_property_environment(record: &Record) -> u64 {
+pub(crate) fn host_record_custom_property_environment(record: &Record) -> u64 {
     record
         .sample_of_animations()
         .map_or(record, |sample| &sample.base)
@@ -128,22 +99,6 @@ pub(crate) unsafe fn retain_host_record(
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_record_release(record: OwnedArc<Record>) {
     drop(record);
-}
-
-/// Whether the `transition-*` values of the record `view` views give any longhand a matching
-/// entry, as [`crate::css::transition::has_matching_transition_entries`] says.
-///
-/// # Safety
-/// `view` must be a view of a live record.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_view_has_matching_transition_entries(
-    view: &FfiStyleRecordView,
-    has_existing_transitions: bool,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { view.longhands() }.is_some_and(|longhands| {
-        crate::css::transition::has_matching_transition_entries(longhands, has_existing_transitions)
-    })
 }
 
 /// What a read of one element's style the host makes before the next style update asks of the
@@ -185,8 +140,7 @@ impl FfiRecordDemand {
 /// What a read of one of an element's pseudo-elements the host makes before the next style update
 /// asks of the engine, as `FfiRecordDemand` does of an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiPseudoElementRecordDemand {
+pub enum PseudoElementRecordDemand {
     /// A CSSOM read of the pseudo-element, settled against its element's installed record.
     CssomRead,
     /// A read-only read of what the pseudo-element computes to, whether or not it generates a box.
@@ -196,15 +150,6 @@ pub enum FfiPseudoElementRecordDemand {
     /// after-change style.
     /// https://drafts.csswg.org/css-transitions-2/#starting-style
     StartingStyle,
-}
-
-impl FfiPseudoElementRecordDemand {
-    const ALL: [Self; 3] = [Self::CssomRead, Self::ReadOnly, Self::StartingStyle];
-
-    /// The demand numbered `raw`, as the host passes it.
-    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
-        Self::ALL.into_iter().find(|&value| value as u32 == raw)
-    }
 }
 
 /// A pseudo-element a record demand may read: a synthetic one, which the engine settles beside its
@@ -328,42 +273,27 @@ pub(in crate::css::style) fn ffi_record_demand_answer(
 /// reference the host takes over, or null where the engine computes none.
 ///
 /// # Safety
-/// `host` must be a live document host, on its document's thread. `hints` must borrow `hint_count`
-/// `FfiDeclaredProperty` entries whose values point at live, Arc-backed `StyleValueData` roots. A
-/// non-null `inline_block` must borrow a live `DeclarationBlock`.
+/// A non-null `inline_block` must borrow a live `DeclarationBlock`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_declared_only_record(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
     subject: u32,
-    facts: u32,
-    hint_kind: FfiElementDeclarationKind,
-    hints: *const c_void,
-    hint_count: usize,
+    element: EntryNode<'_>,
     inline_block: *const c_void,
 ) -> *const Record {
-    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = element.enter();
+    let facts = box_type_adjustment_facts(&mut main_thread, element);
+    let hints = declared_hints(&mut main_thread, element);
     let record = with_engine(read, host, |engine| {
-        use crate::css::declaration_block::{DeclarationBlock, FfiDeclaredProperty, declaration_from_view};
+        use crate::css::declaration_block::DeclarationBlock;
         abort_on_panic(|| {
             let subject = StyleNodeID::from_raw(subject)?;
-            let hints = if hint_count == 0 {
-                &[]
-            } else {
-                unsafe { ak::slice_from_raw_parts(hints.cast::<FfiDeclaredProperty>(), hint_count) }
-            };
-            let hints = hints
-                .iter()
-                .map(|hint| unsafe { declaration_from_view(hint) })
-                .collect::<Vec<_>>();
+            // SAFETY: Guaranteed by the caller.
             let inline_data = unsafe { inline_block.cast::<DeclarationBlock>().as_ref() }.map(DeclarationBlock::data);
-            let hint_kind = decode_element_declaration_kind(hint_kind);
             let mut by_kind: [Vec<_>; ElementDeclarationKind::COUNT] = Default::default();
-            by_kind[hint_kind.index()] = crate::css::style::specified_value::element_declared_properties(
-                hints
-                    .iter()
-                    .map(crate::css::declaration_block::DeclaredProperty::borrowed),
-            );
+            by_kind[ElementDeclarationKind::PresentationalHint.index()] =
+                crate::css::style::specified_value::take_presentational_hints(hints);
             if let Some(data) = &inline_data {
                 by_kind[ElementDeclarationKind::InlineStyle.index()] =
                     crate::css::style::specified_value::element_declared_properties(data.properties().iter());
@@ -392,22 +322,4 @@ pub unsafe extern "C" fn style_engine_declared_only_record(
         })
     });
     record.map_or(std::ptr::null(), std::sync::Arc::into_raw)
-}
-
-/// The store of an environment the engine resolved, with one strong reference transferred to the
-/// caller, and the environment it was resolved over; null for an environment C++ published.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_borrow_engine_custom_property_environment(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-    parent: &mut u64,
-) -> *const c_void {
-    with_engine(read, host, |engine| {
-        let Some((store, parent_identity)) = engine.custom_property_environments.engine_environment(identity) else {
-            return std::ptr::null();
-        };
-        *parent = parent_identity;
-        std::sync::Arc::into_raw(std::sync::Arc::clone(store)).cast()
-    })
 }

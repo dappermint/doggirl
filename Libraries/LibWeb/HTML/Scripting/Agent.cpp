@@ -4,31 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 
 namespace Web::HTML {
-
-Bindings::WrapperWorld& Agent::main_world()
-{
-    if (!m_main_world)
-        m_main_world = GC::Heap::the().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Main);
-    return *m_main_world;
-}
-
-Bindings::WrapperWorld const& Agent::main_world() const
-{
-    return const_cast<Agent&>(*this).main_world();
-}
-
-Bindings::WrapperWorld& Agent::extension_world(Utf16String const& name)
-{
-    return *m_extension_worlds.ensure(name, [] {
-        return GC::make_root(GC::Heap::the().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension));
-    });
-}
 
 Agent::~Agent() = default;
 
@@ -69,7 +49,7 @@ NonnullOwnPtr<Agent> take_surrounding_agent()
 // https://html.spec.whatwg.org/multipage/webappapis.html#relevant-agent
 // NB: Every agent has a thread and a heap of its own, so an object of a heap is only ever reached on the thread of its
 //     agent, and its relevant agent is the surrounding agent.
-Agent& relevant_agent(WindowOrWorkerGlobalScopeMixin const&)
+Agent& relevant_agent(Window const&)
 {
     // The relevant agent for a platform object platformObject is platformObject's relevant Realm's agent.
     // Spec Note: This pointer is not yet defined in the JavaScript specification; see tc39/ecma262#1357.

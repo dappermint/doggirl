@@ -4,25 +4,23 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The host's plain writes and reads of a document's style engine, one row each in the table below. A write row names
-//! the [`StyleChange`] its entry queues for the document's render state, which applies the change in the order the host
-//! made them; a read is answered in place while the host waits. A row of `writes` or `reads` is exported as
-//! `style_engine_` and its name, and does what the engine method of that name does unless the row says otherwise.
+//! The host's plain writes to a document's style engine, one row each in the table below. A row names the
+//! [`StyleChange`] its entry queues for the document's render state, which applies the change in the order the host made
+//! them. A row of `writes` is exported as `style_engine_` and its name, and does what the engine method of that name
+//! does unless the row says otherwise.
 //!
 //! cbindgen does not expand macros, so the C++ declarations of the entries are written by hand in
 //! `CSS/StyleEngineBridge.h`, and a test checks each against its row.
 
 use super::ReplacedContentInput;
 use super::StyleEngine;
-use super::bridge::{ElementBoxKind, borrow};
-use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension};
-use super::engine_calls::with_engine;
+use super::TransitionBaselines;
+use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension, borrow};
 use super::index::StyleAtomID;
-use super::pipeline::rule_store::{CascadeLayerID, SheetID};
+use super::pipeline::rule_store::SheetID;
 use super::tree::{FrameSetLayout, StyleNodeID, TableSpans, TreeScopeID};
 use crate::abort_on_panic;
-use crate::css::css_string::CssString;
-use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
+use crate::render_state::{ArenaChange, DocumentHost};
 
 /// An array the host lends an entry for the call, as C++ passes an AK `Span`.
 #[repr(C)]
@@ -68,66 +66,24 @@ macro_rules! carried {
 
 // SAFETY: An entry carries what its caller lends live for the call.
 carried! {
-    (): () as "void" = |value| value;
     bool: bool as "bool" = |value| value;
     u8: u8 as "u8" = |value| value;
-    u32: u32 as "u32" = |value| value;
-    u64: u64 as "u64" = |value| value;
     i64: u64 as "u64" = |value| value as i64;
-    usize: usize as "size_t" = |value| value;
-    StyleAtomID: u32 as "StyleAtomID" = |atom| StyleAtomID(atom);
-    TreeScopeID: u32 as "TreeScopeID" = |tree_scope| TreeScopeID(tree_scope);
-    CascadeLayerID: u32 as "u32" = |layer| CascadeLayerID(layer);
-    ElementBoxKind: ElementBoxKind as "u8" = |box_kind| box_kind;
     Option<StyleNodeID>: u32 as "StyleNodeID" = |node| StyleNodeID::from_raw(node);
-    Option<SheetID>: u32 as "SheetID" = |sheet| sheet.checked_sub(1).map(SheetID);
     [u32; 4]: *const [u32; 4] as "u32 const*" = |values| unsafe { *values };
-    Box<[u16]>: FfiSpan<u16> as "ReadonlySpan<u16>" = |span| unsafe { borrow(span.data, span.size) }.into();
-    // The names of fly strings the host lends, as their raw identities, which a change copies.
-    Box<[CssString]>: FfiSpan<usize> as "ReadonlySpan<FlatPtr>" =
-        |span| unsafe { borrow(span.data, span.size) }.iter().map(|&raw| unsafe { CssString::from_borrowed_raw(raw) }).collect();
-    Box<[u32]>: FfiSpan<u32> as "ReadonlySpan<u32>" = |span| unsafe { borrow(span.data, span.size) }.into();
-    Box<[u64]>: FfiSpan<u64> as "ReadonlySpan<u64>" = |span| unsafe { borrow(span.data, span.size) }.into();
     Box<[StyleAtomID]>: FfiSpan<u32> as "ReadonlySpan<StyleAtomID>" =
         |span| unsafe { borrow(span.data, span.size) }.iter().copied().map(StyleAtomID).collect();
-    Box<[StyleNodeID]>: FfiSpan<u32> as "ReadonlySpan<StyleNodeID>" =
-        |span| unsafe { borrow(span.data, span.size) }.iter().copied().filter_map(StyleNodeID::from_raw).collect();
-    FfiSpan<u32>: FfiSpan<u32> as "ReadonlySpan<StyleNodeID>" = |span| span;
 }
 
-// A change whose style node or sheet the host names as none has nothing to apply.
-macro_rules! required {
-    ($($type:ty),+) => {
-        $(impl Carried for $type {
-            type Ffi = u32;
-            type Held = Option<Self>;
-            #[cfg(test)]
-            const CPP: &'static str = <Option<Self>>::CPP;
-
-            unsafe fn carry(value: u32) -> Option<Self> {
-                // SAFETY: An identity borrows nothing.
-                unsafe { <Option<Self>>::carry(value) }
-            }
-
-            fn applied(held: Option<Self>) -> Option<Self> {
-                held
-            }
-        })+
-    };
-}
-
-required!(StyleNodeID, SheetID);
-
-/// A record the host holds, which the change holds a reference to of its own. A change naming none has nothing to apply.
-impl Carried for std::sync::Arc<super::pipeline::Record> {
-    type Ffi = *const std::ffi::c_void;
+// A change whose style node the host names as none has nothing to apply.
+impl Carried for StyleNodeID {
+    type Ffi = u32;
     type Held = Option<Self>;
     #[cfg(test)]
-    const CPP: &'static str = "void const*";
+    const CPP: &'static str = "StyleNodeID";
 
-    unsafe fn carry(record: *const std::ffi::c_void) -> Option<Self> {
-        // SAFETY: The host holds a reference to the record for the call.
-        unsafe { super::bridge::retain_host_record(record) }
+    unsafe fn carry(value: u32) -> Option<Self> {
+        Self::from_raw(value)
     }
 
     fn applied(held: Option<Self>) -> Option<Self> {
@@ -144,19 +100,9 @@ impl HeldHostRecord {
     }
 }
 
-impl Carried for HeldHostRecord {
-    type Ffi = *const std::ffi::c_void;
-    type Held = Self;
-    #[cfg(test)]
-    const CPP: &'static str = "void const*";
-
-    unsafe fn carry(record: *const std::ffi::c_void) -> Self {
-        // SAFETY: The host holds a reference to the record for the call.
-        Self(unsafe { super::bridge::retain_host_record(record) })
-    }
-
-    fn applied(held: Self) -> Option<Self> {
-        Some(held)
+impl From<Option<std::sync::Arc<super::pipeline::Record>>> for HeldHostRecord {
+    fn from(record: Option<std::sync::Arc<super::pipeline::Record>>) -> Self {
+        Self(record)
     }
 }
 
@@ -167,64 +113,18 @@ pub(crate) struct ReleasedHostRecord(
     #[allow(dead_code, reason = "held until the change applies")] Option<std::sync::Arc<super::pipeline::Record>>,
 );
 
-impl Carried for ReleasedHostRecord {
-    type Ffi = *const std::ffi::c_void;
-    type Held = Self;
-    #[cfg(test)]
-    const CPP: &'static str = "void const*";
-
-    unsafe fn carry(record: *const std::ffi::c_void) -> Self {
-        // SAFETY: The host holds a reference to the record for the call.
-        Self(unsafe { super::bridge::retain_host_record(record) })
-    }
-
-    fn applied(held: Self) -> Option<Self> {
-        Some(held)
+impl From<Option<std::sync::Arc<super::pipeline::Record>>> for ReleasedHostRecord {
+    fn from(record: Option<std::sync::Arc<super::pipeline::Record>>) -> Self {
+        Self(record)
     }
 }
 
-/// The fills of the faces that loaded into the frozen cascades that waited on them. The host lends each cascade a load
-/// filled faces into followed by the cascade the newer @font-face table resolves its request to, both live for the
-/// call, and the change carries what filling the first toward the second takes.
+/// The fills of the faces that loaded into the frozen cascades that waited on them: what filling each cascade toward the
+/// one the newer @font-face table resolves its request to takes.
 pub(crate) struct LoadedFontFaceFills {
     /// The addresses of the cascades the fills fill in, as the styles naming them hold them.
     pub(crate) font_lists: Box<[u64]>,
     pub(crate) fills: Vec<libgfx_rust::font::FrozenFontFills>,
-}
-
-impl Carried for LoadedFontFaceFills {
-    type Ffi = FfiSpan<u64>;
-    type Held = Self;
-    #[cfg(test)]
-    const CPP: &'static str = "ReadonlySpan<u64>";
-
-    unsafe fn carry(span: FfiSpan<u64>) -> Self {
-        // SAFETY: The host lends the addresses for the call.
-        let addresses = unsafe { borrow(span.data, span.size) };
-        let mut font_lists = Vec::new();
-        let mut fills = Vec::new();
-        for &[list, resolved] in addresses.as_chunks::<2>().0 {
-            // SAFETY: The host keeps both cascades live for the call.
-            let fill = unsafe {
-                libgfx_rust::font::FrozenFontFills::toward_cascade(
-                    list as usize as *const std::ffi::c_void,
-                    resolved as usize as *const std::ffi::c_void,
-                )
-            };
-            if let Some(fill) = fill {
-                font_lists.push(list);
-                fills.push(fill);
-            }
-        }
-        Self {
-            font_lists: font_lists.into(),
-            fills,
-        }
-    }
-
-    fn applied(held: Self) -> Option<Self> {
-        Some(held)
-    }
 }
 
 macro_rules! style_boundary {
@@ -240,14 +140,13 @@ macro_rules! style_boundary {
             $($write:ident => $(@$published:ident)? $Change:ident $({ $($field:ident: $type:ty),+ })? $(=> $apply:expr)?;)+
         }
         rust_writes {
-            $($RustChange:ident { $($rust_field:ident: $rust_type:ty),+ } => $rust_apply:expr;)*
+            $($RustChange:ident $({ $($rust_field:ident: $rust_type:ty),+ })? => $rust_apply:expr;)*
         }
-        reads { $($read:ident($($argument:ident: $argument_type:ty),*) -> $answer:ty $(=> $ask:expr)?;)+ }
     ) => {
         /// A write of the host or of Rust to the document's style engine, which the render state applies to it.
         pub(crate) enum StyleChange {
             $($Change $({ $($field: <$type as Carried>::Held),+ })?,)+
-            $($RustChange { $($rust_field: $rust_type),+ },)*
+            $($RustChange $({ $($rust_field: $rust_type),+ })?,)*
         }
 
         impl StyleChange {
@@ -257,7 +156,7 @@ macro_rules! style_boundary {
                         $($(let Some($field) = <$type>::applied($field) else { return };)+)?
                         style_boundary!(@apply $engine $write($($($field),+)?) $($apply)?);
                     })+
-                    $(Self::$RustChange { $($rust_field),+ } => $rust_apply,)*
+                    $(Self::$RustChange $({ $($rust_field),+ })? => $rust_apply,)*
                 }
             }
         }
@@ -275,34 +174,13 @@ macro_rules! style_boundary {
             }
         )+
 
-        $(
-            #[unsafe(export_name = concat!("style_engine_", stringify!($read)))]
-            pub unsafe extern "C" fn $read(
-                host: &DocumentHost,
-                read: &BegunRead
-                $(, $argument: <$argument_type as Carried>::Ffi)*
-            ) -> $answer {
-                abort_on_panic(|| {
-                    // SAFETY: Guaranteed by the caller.
-                    $(let $argument = unsafe { <$argument_type>::carry($argument) };)*
-                    with_engine(read, host, |$engine| style_boundary!(@apply $engine $read($($argument),*) $($ask)?))
-                })
-            }
-        )+
-
         /// The C++ declaration of each entry.
         #[cfg(test)]
         fn cpp_declarations() -> impl Iterator<Item = String> {
-            let writes = [$(("void", stringify!($write), "", vec![$($((<$type>::CPP, stringify!($field))),+)?])),+];
-            let reads = [$((
-                <$answer>::CPP,
-                stringify!($read),
-                ", BegunRead const*",
-                vec![$((<$argument_type>::CPP, stringify!($argument))),*],
-            )),+];
-            writes.into_iter().chain(reads).map(|(answer, entry, read, parameters)| {
+            let writes = [$((stringify!($write), vec![$($((<$type>::CPP, stringify!($field))),+)?])),+];
+            writes.into_iter().map(|(entry, parameters)| {
                 let parameters: String = parameters.iter().map(|(cpp, name)| format!(", {cpp} {name}")).collect();
-                format!("{answer} style_engine_{entry}(DocumentHost const*{read}{parameters});")
+                format!("void style_engine_{entry}(DocumentHost const*{parameters});")
             })
         }
     };
@@ -312,62 +190,60 @@ style_boundary! {
     |engine|
 
     writes {
-        set_highlight_observing_elements => SetHighlightObservingElements { kind: u8, nodes: Box<[StyleNodeID]> } =>
-            engine.set_highlight_observing_elements(kind, &nodes);
-        set_custom_highlight_observing_elements => SetCustomHighlightObservingElements {
-            nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]>
-        } => engine.set_custom_highlight_observing_elements(&nodes, &names);
+        set_view_transition_classes => SetViewTransitionClasses {
+            document_element: Option<StyleNodeID>, names: Box<[StyleAtomID]>, classes: Box<[StyleAtomID]>
+        } => engine.set_view_transition_classes(document_element, &names, &classes);
         set_fold_id_and_class_name_case => SetFoldIdAndClassNameCase { fold: bool };
         mark_relation_only_style_node => MarkRelationOnlyStyleNode { node: StyleNodeID };
         set_node_dom_paint_facts => SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 };
         set_element_unique_node_id => SetElementUniqueNodeId { node: StyleNodeID, unique_node_id: i64 };
         record_environment_change => RecordEnvironmentChange { changes: u8 };
-        record_custom_property_registration_change => RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
         flush => Flush => engine.flush_without_document_root();
-        end_deferred_geometry_transaction_flush => EndDeferredGeometryTransactionFlush;
-        record_container_query_input => RecordContainerQueryInput { node: StyleNodeID };
         record_derived_element_style_input => RecordDerivedElementStyleInput {
             node: StyleNodeID, reaction: u8, inherited_style_groups: u8
         };
-        record_font_input_changes => RecordFontInputChanges {
-            family_name_lengths: Box<[u32]>, family_name_units: Box<[u16]>, font_lists: Box<[u64]>
-        } => engine.record_font_input_changes(&family_name_lengths, &family_name_units, &font_lists);
-        fill_loaded_font_faces => FillLoadedFontFaces { fills: LoadedFontFaceFills };
         set_element_replaced_content_input => SetElementReplacedContentInput {
             node: StyleNodeID, kind: u8, present: u8, values: [u32; 4]
         } => engine.set_element_replaced_content_input(node, ReplacedContentInput::from_raw(kind, present, values));
-        record_transition_baseline => RecordTransitionBaseline {
-            node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord
-        } => engine.record_transition_baseline(node, pseudo_kind, style_record.0);
-        release_transition_baselines => ReleaseTransitionBaselines;
-        release_starting_style => ReleaseStartingStyle { node: StyleNodeID };
-        begin_style_record_view_epoch => BeginStyleRecordViewEpoch;
-        end_style_record_view_epoch => EndStyleRecordViewEpoch;
-        set_element_size_container_query_facts => SetElementSizeContainerQueryFacts {
-            node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
-        };
         note_size_container_needs_evaluation_after_layout => NoteSizeContainerNeedsEvaluationAfterLayout {
             node: StyleNodeID
         };
         record_size_container_query_dependents => RecordSizeContainerQueryDependents { container: StyleNodeID };
         evaluate_size_containers_needing_evaluation_after_layout => @published
             EvaluateSizeContainersNeedingEvaluationAfterLayout;
-        set_held_style_record => SetHeldStyleRecord { node: StyleNodeID, record: HeldHostRecord }
-            => engine.set_held_style_record(node, record.0);
-        set_held_pseudo_style_record => SetHeldPseudoStyleRecord {
-            node: StyleNodeID, pseudo_kind: u8, highlight_name: StyleAtomID, style_record: u64, released: ReleasedHostRecord
-        } => {
-            let target = super::pipeline::PseudoElementTarget {
-                kind: pseudo_kind,
-                highlight_name,
-            };
-            engine.set_held_pseudo_style_record(node, target, style_record);
-            drop(released);
-        };
     }
 
     // NB: The writes that only Rust makes, which the host has no entry for.
     rust_writes {
+        EndDeferredGeometryTransactionFlush => engine.end_deferred_geometry_transaction_flush();
+        RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
+        BeginStyleRecordViewEpoch => engine.begin_style_record_view_epoch();
+        EndStyleRecordViewEpoch => engine.end_style_record_view_epoch();
+        RecordContainerQueryInput { node: StyleNodeID } => engine.record_container_query_input(node);
+        RecordTransitionBaseline { node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord } =>
+            engine.record_transition_baseline(node, pseudo_kind, style_record.0);
+        RecordFirstPassTransitionBaselines { baselines: TransitionBaselines } =>
+            engine.record_first_pass_transition_baselines(&baselines);
+        ReleaseTransitionBaselines => engine.release_transition_baselines();
+        ReleaseStartingStyle { node: StyleNodeID } => engine.release_starting_style(node);
+        SetElementSizeContainerQueryFacts {
+            node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
+        } => engine.set_element_size_container_query_facts(node, is_queried_container, depends_on_size_container_query);
+        SetHeldStyleRecord { node: StyleNodeID, record: HeldHostRecord } => engine.set_held_style_record(node, record.0);
+        SetHeldPseudoStyleRecord {
+            node: StyleNodeID, pseudo_kind: u8, highlight_name: StyleAtomID, style_record: u64, released: ReleasedHostRecord
+        } => {
+            let target = super::pipeline::PseudoElementTarget {
+                kind: pseudo_kind,
+                name: highlight_name,
+            };
+            engine.set_held_pseudo_style_record(node, target, style_record);
+            drop(released);
+        };
+        SetHighlightObservingElements { kind: u8, nodes: Box<[StyleNodeID]> } =>
+            engine.set_highlight_observing_elements(kind, &nodes);
+        SetCustomHighlightObservingElements { nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]> } =>
+            engine.set_custom_highlight_observing_elements(&nodes, &names);
         SetElementScrollState { node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8 } =>
             engine.set_element_scroll_state(node, stuck, snapped, scrollable, scrolled);
         SetHtmlElementNamespace { namespace_atom: StyleAtomID } => engine.set_html_element_namespace(namespace_atom);
@@ -391,6 +267,9 @@ style_boundary! {
         SetTopLayerElements { members: Box<[StyleNodeID]> } => engine.set_top_layer_elements(&members);
         UnlinkStyleNodeFromDomOrder { node: StyleNodeID, parent: Option<StyleNodeID> } =>
             engine.unlink_style_node_from_dom_order(node, parent);
+        RecordFontInputChanges { families: Box<[Box<[u16]>]>, font_lists: Box<[u64]> } =>
+            engine.record_font_input_changes(&families, &font_lists);
+        FillLoadedFontFaces { fills: LoadedFontFaceFills } => engine.fill_loaded_font_faces(fills);
         SetTreeScopeUsesDocumentSheets { tree_scope: TreeScopeID } =>
             engine.set_tree_scope_uses_document_sheets(tree_scope);
         SetElementFrameSetLayout {
@@ -404,33 +283,6 @@ style_boundary! {
             let (column_borders, row_borders) = (column_borders.into(), row_borders.into());
             engine.set_element_frameset_layout(node, FrameSetLayout { columns, rows, column_borders, row_borders, border_thickness });
         };
-    }
-
-    reads {
-        connected_element_count() -> u32;
-        custom_property_environment_is_engine_made(identity: u64) -> bool =>
-            engine.custom_property_environments.is_engine_made(identity);
-        pending_transaction_may_affect_layout_geometry() -> bool;
-        defer_pending_transaction_for_geometry_read() -> ();
-        begin_deferred_geometry_transaction_flush() -> bool;
-        has_deferred_geometry_transaction() -> bool;
-        begin_style_trace() -> bool => {
-            engine.retained.live_counters.begin_trace();
-            true
-        };
-        end_style_trace() -> bool => {
-            engine.retained.live_counters.end_trace();
-            true
-        };
-        style_trace_size(root: Option<StyleNodeID>) -> u32 => root.map_or(0, |root| {
-            let retained = &mut engine.retained;
-            retained.live_counters.trace_entries(&retained.projection, root).len() as u32
-        });
-        style_trace_entry(root: Option<StyleNodeID>, index: u32) -> u64 => root.map_or(0, |root| {
-            let retained = &mut engine.retained;
-            let entries = retained.live_counters.trace_entries(&retained.projection, root);
-            entries.get(index as usize).copied().unwrap_or(0)
-        });
     }
 }
 

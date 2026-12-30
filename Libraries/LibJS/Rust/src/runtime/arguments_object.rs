@@ -5,30 +5,27 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::environment::Environment;
-use crate::layout::member::NullableMember;
+use crate::layout::member::{NullableMember, RecordedCell, ValueStorageSlot};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, allocate_object,
+    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::runtime::value::same_value;
-use crate::runtime::value_storage;
 
 const ARGUMENTS_OBJECT_NAMED_PROPERTY_COUNT: usize = 3;
 
@@ -41,7 +38,7 @@ pub struct ArgumentsObject {
     /// OPTIMIZATION: The named properties of arguments objects, "length", "callee" and @@iterator, are inline.
     #[gc(untraced = "the object traces its inline named storage")]
     inline_named_storage: [Cell<Value>; ARGUMENTS_OBJECT_NAMED_PROPERTY_COUNT],
-    environment: Cell<Gc<Environment>>,
+    environment: RecordedCell<Gc<Environment>>,
     parameter_map: ParameterMap,
 }
 
@@ -51,28 +48,16 @@ const _: () = assert!(!core::mem::needs_drop::<ArgumentsObject>());
 /// The [[ParameterMap]] of an arguments object: the indices below `mapped_count` map to the parameters that the mapped
 /// argument names of the function's shared data give them, which every arguments object of the function shares, except
 /// the indices it no longer maps.
+#[derive(Trace)]
 struct ParameterMap {
     shared_data: NullableMember<SharedFunctionInstanceData>,
     mapped_count: Cell<u32>,
     /// A bit for each mapped index that no longer maps, 32 to an Int32 value, in value storage, or null while every
     /// index maps.
-    unmapped: Cell<*mut Value>,
+    unmapped: ValueStorageSlot,
 }
 
 const UNMAPPED_BITS_PER_VALUE: usize = 32;
-
-// SAFETY: Visits the shared data, and the cell of the unmapped bits, whose values are numbers.
-unsafe impl Trace for ParameterMap {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.shared_data.trace(visitor);
-        let unmapped = self.unmapped.get();
-        if !unmapped.is_null() {
-            // SAFETY: The unmapped bits are storage that value_storage::allocate() returned.
-            let storage = unsafe { value_storage::cell(unmapped) };
-            visitor.visit_interior_pointer(&self.unmapped, storage);
-        }
-    }
-}
 
 impl ParameterMap {
     fn is_unmapped(&self, index: usize) -> bool {
@@ -97,8 +82,7 @@ impl ParameterMap {
         if self.unmapped.get().is_null() {
             let words = (self.mapped_count.get() as usize).div_ceil(UNMAPPED_BITS_PER_VALUE);
             let words = u32::try_from(words).expect("the mapped count fits in u32");
-            self.unmapped
-                .set(value_storage::allocate(vm.heap(), words, Value::from_i32(0)));
+            self.unmapped.allocate(vm.heap(), words, Value::from_i32(0));
         }
         // SAFETY: As in is_unmapped().
         unsafe {
@@ -110,24 +94,16 @@ impl ParameterMap {
 }
 
 pub static ARGUMENTS_OBJECT_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: ArgumentsObject::internal_get_own_property,
-    internal_define_own_property: ArgumentsObject::internal_define_own_property,
-    internal_get: ArgumentsObject::internal_get,
+    internal_get_own_property: Some(ArgumentsObject::internal_get_own_property),
+    internal_define_own_property: Some(ArgumentsObject::internal_define_own_property),
+    internal_get: Some(ArgumentsObject::internal_get),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number(),
-    internal_set: ArgumentsObject::internal_set,
-    internal_delete: ArgumentsObject::internal_delete,
+    internal_set: Some(ArgumentsObject::internal_set),
+    internal_delete: Some(ArgumentsObject::internal_delete),
     ..ORDINARY_OBJECT_METHODS
 };
 
 define_cell!(ArgumentsObject, Object, extends: [Object], methods: ARGUMENTS_OBJECT_METHODS);
-
-impl Deref for ArgumentsObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 /// The arguments object an internal method of an arguments object was called on.
 fn as_arguments_object(object: &Object) -> &ArgumentsObject {
@@ -153,11 +129,11 @@ impl ArgumentsObject {
         allocate_object(vm, |_| ArgumentsObject {
             base,
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; ARGUMENTS_OBJECT_NAMED_PROPERTY_COUNT],
-            environment: Cell::new(environment),
+            environment: RecordedCell::new(environment),
             parameter_map: ParameterMap {
                 shared_data: NullableMember::null(),
                 mapped_count: Cell::new(0),
-                unmapped: Cell::new(core::ptr::null_mut()),
+                unmapped: ValueStorageSlot::null(),
             },
         })
     }
@@ -235,7 +211,7 @@ impl ArgumentsObject {
         receiver: Value,
         _cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         _phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         let arguments_object = as_arguments_object(object);
 
         // 1. If SameValue(args, Receiver) is false, then

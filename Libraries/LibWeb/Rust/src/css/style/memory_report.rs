@@ -117,15 +117,14 @@ impl super::StyleEngine {
         if let Some(live) = self.retained.live_style.as_mut() {
             live.trim_scratch();
         }
+        if let (Some(cache), Some(resolver)) = (&mut self.retained.font_resolution, &self.host.font_resolver) {
+            cache.trim_unused(resolver);
+        }
     }
 
-    /// What the engine holds on the heap, by owner, with the layout arena's style columns.
-    pub(crate) fn memory_report(&self, arena: &crate::layout::LayoutNodeArena) -> MemoryReport {
-        self.memory_report_into(MemoryReport::default(), arena)
-    }
-
-    /// [`Self::memory_report`], past what `report` has counted already.
-    pub(crate) fn memory_report_into(
+    /// What the engine holds on the heap, by owner, with the layout arena's style columns, past what `report` has counted
+    /// already.
+    pub(crate) fn memory_report(
         &self,
         mut report: MemoryReport,
         arena: &crate::layout::LayoutNodeArena,
@@ -196,6 +195,7 @@ impl super::StyleEngine {
                 + state.counter_style_environment_identities.heap_size()
                 + state.backing_elements.heap_size()
                 + state.replaced_content_inputs.heap_size()
+                + state.changed_replaced_content_inputs.heap_size()
                 + state.demand_records.heap_size()
                 + state.transition_baselines.heap_size()
                 + state.scope_roots.heap_size()

@@ -106,3 +106,96 @@ jit.compile(mix);
 // CHECK-PASS: bounds check elimination
 // CHECK: Int32WrappingMul ({{v[0-9]+}}, #i32:3)
 // CHECK: Int32WrappingAdd
+
+// These operands have fixed ranges even without a check on the value.
+function incrementByte(xs) {
+    return xs[0] + 1;
+}
+function clzPlusOne(x) {
+    return Math.clz32(x) + 1;
+}
+function multiplyWords(xs) {
+    return xs[0] * xs[1];
+}
+function negateByte(xs) {
+    return xs[0] * -1;
+}
+const bytes = new Uint8Array([5]);
+const words = new Uint16Array([5, 2]);
+for (const [f, x] of [
+    [incrementByte, bytes],
+    [clzPlusOne, 8],
+    [multiplyWords, words],
+    [negateByte, bytes],
+]) {
+    jit.prepare(f);
+    for (let i = 0; i < 10; ++i) f(x);
+    jit.compile(f);
+}
+
+// CHECK-FUNCTION: incrementByte
+// CHECK-PASS: bounds check elimination
+// CHECK: Int32WrappingAdd
+
+// CHECK-FUNCTION: clzPlusOne
+// CHECK-PASS: bounds check elimination
+// CHECK: Int32WrappingAdd
+
+// Two unsigned words can overflow, and negating a byte can make -0.
+// CHECK-FUNCTION: multiplyWords
+// CHECK-PASS: bounds check elimination
+// CHECK: Int32Mul
+
+// CHECK-FUNCTION: negateByte
+// CHECK-PASS: bounds check elimination
+// CHECK: Int32Mul
+
+bytes[0] = 255;
+words.fill(65535);
+if (incrementByte(bytes) !== 256 || clzPlusOne(0) !== 33 || multiplyWords(words) !== 4294836225)
+    throw new Error("Wrong arithmetic on bounded integers");
+bytes[0] = 0;
+if (!Object.is(negateByte(bytes), -0)) throw new Error("Lost negative zero");
+
+// Neither a positive factor nor squaring a signed value can produce -0.
+function signedProducts(x, y) {
+    const z = y >> 16;
+    return (x >> 16) * 7 + z * z;
+}
+jit.prepare(signedProducts);
+for (let i = 0; i < 10; ++i) signedProducts(i << 16, -i << 16);
+jit.compile(signedProducts);
+
+// CHECK-FUNCTION: signedProducts
+// CHECK-PASS: bounds check elimination
+// CHECK-COUNT-2: Int32WrappingMul
+
+if (signedProducts(-2147483648, -2147483648) !== 1073512448 || !Object.is(signedProducts(0, 0), 0))
+    throw new Error("Wrong signed product");
+
+// After a checked subtraction of 4, adding 2 cannot overflow. A wrapping
+// subtraction can wrap all the way around to INT32_MAX.
+function checkedOffset(x) {
+    return (x | 0) - 4 + 2;
+}
+function wrappingOffset(x) {
+    return ((x - 4) | 0) + 2;
+}
+for (const f of [checkedOffset, wrappingOffset]) {
+    jit.prepare(f);
+    for (let i = 0; i < 10; ++i) f(i);
+    jit.compile(f);
+}
+
+// CHECK-FUNCTION: checkedOffset
+// CHECK-PASS: bounds check elimination
+// CHECK: Int32Sub
+// CHECK: Int32WrappingAdd
+
+// CHECK-FUNCTION: wrappingOffset
+// CHECK-PASS: bounds check elimination
+// CHECK: Int32WrappingSub
+// CHECK: Int32Add
+
+if (checkedOffset(-2147483648) !== -2147483650 || wrappingOffset(-2147483646) !== 2147483648)
+    throw new Error("Wrong offset near overflow");

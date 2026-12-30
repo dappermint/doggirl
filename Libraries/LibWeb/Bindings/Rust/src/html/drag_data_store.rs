@@ -9,17 +9,19 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
-use core::marker::PhantomData;
 use core::ptr::NonNull;
+use libweb_rust::compositor::connection::CompositorConnection;
 use std::rc::Rc;
 
-use ak::{Span, Utf16FlyString, Utf16String};
-use libgfx_rust::IntPoint;
+use ak::{Utf16FlyString, Utf16String};
+use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{ReleaseSnapshot, ShowDragImage};
+use libgfx_rust::{FloatPoint, FloatSize, IntPoint};
 use libjs_rust::api::{Gc, Realm, Utf16View, Vm};
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::lent_string::{LentUtf16FlyString, LentUtf16String};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, allocate};
+use crate::compositor_connection::CompositorContext;
 use crate::entries_api::file_system_entry::AnyFileSystemEntry;
 use crate::entries_api::file_system_file_entry::FileSystemFileEntry;
 use crate::file_api::blob::{BlobPropertyBag, EndingType};
@@ -27,9 +29,18 @@ use crate::file_api::file::{File, FilePropertyBag};
 
 unsafe extern "C" {
     fn web_drag_data_store_delete_byte_buffer(owner: NonNull<NativeByteBuffer>);
-    fn web_drag_data_store_encode_file_data(bytes: Span<'_, u8>, result: &mut Base64Result);
-    fn web_drag_data_store_generate_drag_image(element: NonNull<c_void>) -> *mut NativeDragImage;
-    fn web_drag_data_store_delete_drag_image(image: NonNull<NativeDragImage>);
+    /// The image that a script sets the element as. Answers false if the element has no rendering.
+    #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
+    fn web_drag_data_store_generate_drag_image(element: NonNull<c_void>, image: &mut NativeDragImage) -> bool;
+    /// The drag data store default feedback for a drag of the element that started at the point, in the coordinates of
+    /// the viewport. Answers false if the element has no rendering.
+    #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
+    fn web_drag_data_store_generate_default_feedback(
+        element: *mut c_void,
+        drag_origin_x: f64,
+        drag_origin_y: f64,
+        image: &mut NativeDragImage,
+    ) -> bool;
 }
 
 #[repr(C)]
@@ -38,12 +49,7 @@ struct NativeByteBuffer {
 }
 
 #[repr(C)]
-pub(super) struct Base64Result {
-    _opaque: [u8; 0],
-}
-
-#[repr(C)]
-pub(super) struct NativeFileBytes {
+pub(crate) struct NativeFileBytes {
     owner: NonNull<NativeByteBuffer>,
     data: *const u8,
     length: usize,
@@ -63,48 +69,105 @@ impl Drop for NativeFileBytes {
     }
 }
 
+/// An image that the compositor keeps, as HTML/DragDataStore.cpp hands it over, with a reference to the connection it is
+/// kept over, or null for an image that shows nothing. The size and the hot spot are in CSS pixels.
 #[repr(C)]
-pub(super) struct NativeDragImage {
-    _opaque: [u8; 0],
+struct NativeDragImage {
+    connection: *const CompositorConnection,
+    snapshot_token: u64,
+    width: f64,
+    height: f64,
+    hot_spot_x: f64,
+    hot_spot_y: f64,
 }
 
-pub(super) struct DragImage(NonNull<NativeDragImage>);
+/// An image that shows what is being dragged, which the compositor keeps and shows until this is dropped.
+pub(super) struct DragImage {
+    /// None for an image that shows nothing.
+    snapshot: Option<Snapshot>,
+    size: (f64, f64),
+    /// The point in the image that goes under the cursor, in CSS pixels from its left and top sides.
+    hot_spot: (f64, f64),
+}
 
-/// An image that shows what is being dragged, and the point in it that goes under the cursor, in CSS pixels from its
-/// left and top sides.
-pub(super) struct DragFeedback<'a> {
-    pub(super) image: &'a DragImage,
-    pub(super) hot_spot: (f64, f64),
+struct Snapshot {
+    connection: Rc<CompositorConnection>,
+    token: u64,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        self.connection.post(ReleaseSnapshot { token: self.token });
+    }
 }
 
 impl DragImage {
-    pub(super) fn generate_from(element: CppInterface) -> Option<Self> {
-        // SAFETY: The element is live, and LibWeb hands over an image that it allocated with new, or null.
-        NonNull::new(unsafe { web_drag_data_store_generate_drag_image(element.cell_ptr()) }).map(Self)
+    fn generate(generate: impl FnOnce(&mut NativeDragImage) -> bool) -> Option<Self> {
+        let mut image = NativeDragImage {
+            connection: core::ptr::null(),
+            snapshot_token: 0,
+            width: 0.0,
+            height: 0.0,
+            hot_spot_x: 0.0,
+            hot_spot_y: 0.0,
+        };
+        generate(&mut image).then(|| Self {
+            // SAFETY: LibWeb hands over a reference to the connection, which the snapshot keeps.
+            snapshot: unsafe { CompositorConnection::adopt(image.connection) }.map(|connection| Snapshot {
+                connection,
+                token: image.snapshot_token,
+            }),
+            size: (image.width, image.height),
+            hot_spot: (image.hot_spot_x, image.hot_spot_y),
+        })
     }
 
-    /// An image that LibWeb allocated with new, or none.
-    ///
-    /// # Safety
-    ///
-    /// `image` must be null or an image that LibWeb allocated with new, whose ownership passes to the result.
-    pub(super) unsafe fn adopt(image: *mut NativeDragImage) -> Option<Self> {
-        NonNull::new(image).map(Self)
+    pub(super) fn of_element(element: CppInterface, hot_spot: IntPoint) -> Option<Self> {
+        // SAFETY: The element is live.
+        let image =
+            Self::generate(|image| unsafe { web_drag_data_store_generate_drag_image(element.cell_ptr(), image) })?;
+        Some(Self {
+            hot_spot: (f64::from(hot_spot.x), f64::from(hot_spot.y)),
+            ..image
+        })
     }
 
-    pub(super) fn as_ptr(&self) -> *const NativeDragImage {
-        self.0.as_ptr()
+    pub(super) fn default_feedback_of(element: DomNode, drag_origin: (f64, f64)) -> Option<Self> {
+        // SAFETY: The element is live.
+        Self::generate(|image| unsafe {
+            web_drag_data_store_generate_default_feedback(element.as_ptr(), drag_origin.0, drag_origin.1, image)
+        })
+    }
+
+    /// Has the compositor show the image over the page of the document, with the hot spot at the position in its
+    /// viewport that the input event with the ID moved the pointer to.
+    pub(super) fn show(&self, document: DomNode, position: (f64, f64), input_event_id: u64) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let Some(context) = CompositorContext::of(document) else {
+            return;
+        };
+        let in_device_pixels = |length: f64| (length * context.device_pixels_per_css_pixel) as f32;
+        let point = |(x, y)| FloatPoint {
+            x: in_device_pixels(x),
+            y: in_device_pixels(y),
+        };
+        snapshot.connection.post(ShowDragImage {
+            context_id: context.id,
+            snapshot_token: snapshot.token,
+            size: FloatSize {
+                width: in_device_pixels(self.size.0),
+                height: in_device_pixels(self.size.1),
+            },
+            hot_spot: point(self.hot_spot),
+            position: point(position),
+            input_event_id,
+        });
     }
 }
 
-impl Drop for DragImage {
-    fn drop(&mut self) {
-        // SAFETY: LibWeb transferred ownership of the image to this value.
-        unsafe { web_drag_data_store_delete_drag_image(self.0) };
-    }
-}
-
-pub(super) enum FileBytes {
+pub(crate) enum FileBytes {
     Rust(Vec<u8>),
     Native(NativeFileBytes),
 }
@@ -120,9 +183,8 @@ impl FileBytes {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     ReadWrite,
-    #[allow(dead_code, reason = "Native drag and paste events set this mode through the C++ ABI")]
     ReadOnly,
     Protected,
 }
@@ -165,22 +227,24 @@ pub(crate) struct DragDataStore {
     // https://html.spec.whatwg.org/multipage/dnd.html#drag-data-store-allowed-effects-state
     allowed_effects_state: RefCell<Utf16FlyString>,
     // https://html.spec.whatwg.org/multipage/dnd.html#drag-data-store-bitmap
-    bitmap: RefCell<Option<DragImage>>,
     // https://html.spec.whatwg.org/multipage/dnd.html#drag-data-store-hot-spot-coordinate
-    hot_spot_coordinate: Cell<Option<IntPoint>>,
+    // NB: The image holds the hot spot coordinate, which setDragImage() sets along with it.
+    bitmap: RefCell<Option<DragImage>>,
     // https://html.spec.whatwg.org/multipage/dnd.html#drag-data-store-default-feedback
-    default_feedback: RefCell<Option<(DragImage, (f64, f64))>>,
+    default_feedback: RefCell<Option<DragImage>>,
+    /// Whether the document that shows the feedback is gone, after which the store takes no bitmap.
+    is_feedback_dropped: Cell<bool>,
 }
 
 impl DragDataStore {
-    pub(super) fn create() -> Rc<Self> {
+    pub(crate) fn create() -> Rc<Self> {
         Rc::new(Self {
             item_list: RefCell::default(),
             mode: Cell::new(Mode::Protected),
             allowed_effects_state: RefCell::new(Utf16FlyString::from_utf8("uninitialized")),
             bitmap: RefCell::default(),
-            hot_spot_coordinate: Cell::default(),
             default_feedback: RefCell::default(),
+            is_feedback_dropped: Cell::new(false),
         })
     }
 
@@ -188,7 +252,7 @@ impl DragDataStore {
         self.mode.get()
     }
 
-    pub(super) fn set_mode(&self, mode: Mode) {
+    pub(crate) fn set_mode(&self, mode: Mode) {
         self.mode.set(mode);
     }
 
@@ -201,53 +265,61 @@ impl DragDataStore {
     }
 
     pub(super) fn set_bitmap(&self, bitmap: Option<DragImage>) {
-        *self.bitmap.borrow_mut() = bitmap;
-    }
-
-    pub(super) fn set_hot_spot_coordinate(&self, coordinate: IntPoint) {
-        self.hot_spot_coordinate.set(Some(coordinate));
-    }
-
-    pub(super) fn set_default_feedback(&self, image: DragImage, hot_spot: (f64, f64)) {
-        *self.default_feedback.borrow_mut() = Some((image, hot_spot));
-    }
-
-    /// Calls `show` with the feedback of the drag-and-drop operation, if any: the drag data store bitmap, with the drag
-    /// data store hot spot coordinate, or else the drag data store default feedback.
-    pub(super) fn with_feedback(&self, show: impl FnOnce(Option<DragFeedback<'_>>)) {
-        let bitmap = self.bitmap.borrow();
-        if let Some(image) = bitmap.as_ref() {
-            let hot_spot = self.hot_spot_coordinate.get().unwrap_or_default();
-            return show(Some(DragFeedback {
-                image,
-                hot_spot: (f64::from(hot_spot.x), f64::from(hot_spot.y)),
-            }));
+        if !self.is_feedback_dropped.get() {
+            *self.bitmap.borrow_mut() = bitmap;
         }
-        let default_feedback = self.default_feedback.borrow();
-        show(default_feedback.as_ref().map(|(image, hot_spot)| DragFeedback {
-            image,
-            hot_spot: *hot_spot,
-        }));
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(super) fn drop_feedback(&self) {
+        self.is_feedback_dropped.set(true);
+        self.bitmap.take();
+        self.default_feedback.take();
+    }
+
+    pub(super) fn set_default_feedback(&self, image: Option<DragImage>) {
+        *self.default_feedback.borrow_mut() = image;
+    }
+
+    /// Shows the feedback of the drag-and-drop operation, if any: the drag data store bitmap, or else the drag data
+    /// store default feedback.
+    pub(super) fn show_feedback(&self, document: DomNode, position: (f64, f64), input_event_id: u64) {
+        if let Some(image) = self
+            .bitmap
+            .borrow()
+            .as_ref()
+            .or(self.default_feedback.borrow().as_ref())
+        {
+            image.show(document, position, input_event_id);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.item_list.borrow().len()
     }
 
-    pub(super) fn item(&self, index: usize) -> (bool, Utf16FlyString, Utf16String) {
+    pub(crate) fn item(&self, index: usize) -> (bool, Utf16FlyString, Utf16String) {
         let items = self.item_list.borrow();
         let item = &items[index];
         (item.is_file(), item.type_string.clone(), item.text())
     }
 
-    pub(super) fn add_text(&self, type_string: Utf16FlyString, data: Utf16String) {
+    /// Runs `steps` with the contents of the file that the item is.
+    pub(crate) fn with_file_data<R>(&self, index: usize, steps: impl FnOnce(&[u8]) -> R) -> R {
+        let items = self.item_list.borrow();
+        let DragDataStoreItemData::File { data, .. } = &items[index].data else {
+            unreachable!("the item is a file");
+        };
+        steps(data.as_slice())
+    }
+
+    pub(crate) fn add_text(&self, type_string: Utf16FlyString, data: Utf16String) {
         self.item_list.borrow_mut().push(DragDataStoreItem {
             type_string,
             data: DragDataStoreItemData::Text(data),
         });
     }
 
-    pub(super) fn add_file_data(
+    pub(crate) fn add_file_data(
         &self,
         type_string: Utf16FlyString,
         data: FileBytes,
@@ -265,11 +337,10 @@ impl DragDataStore {
     }
 
     pub(super) fn add_file(&self, file: Ref<File>) {
-        let blob = file.parent();
-        let type_string = Utf16FlyString::from_utf16_string(&blob.type_string().to_ascii_lowercase());
+        let type_string = Utf16FlyString::from_utf16_string(&file.type_string().to_ascii_lowercase());
         self.add_file_data(
             type_string,
-            FileBytes::Rust(blob.raw_bytes().to_vec()),
+            FileBytes::Rust(file.raw_bytes().to_vec()),
             file.name_string().clone(),
             Some(file.last_modified_value()),
         );
@@ -314,104 +385,4 @@ impl DragDataStore {
             .iter()
             .any(|item| !item.is_file() && Utf16View::of_fly_string(&item.type_string) == "text/plain")
     }
-}
-
-#[repr(transparent)]
-pub(super) struct OwnedDragDataStore(NonNull<DragDataStore>);
-
-#[repr(transparent)]
-pub struct LentDragDataStore<'a>(NonNull<DragDataStore>, PhantomData<&'a OwnedDragDataStore>);
-
-impl LentDragDataStore<'_> {
-    pub(crate) fn to_rc(&self) -> Rc<DragDataStore> {
-        let store = self.0.as_ptr();
-        // SAFETY: The C++ owner lends a live strong reference from Rc::into_raw.
-        unsafe {
-            Rc::increment_strong_count(store);
-            Rc::from_raw(store)
-        }
-    }
-}
-
-impl Drop for OwnedDragDataStore {
-    fn drop(&mut self) {
-        // SAFETY: This handle owns the reference from Rc::into_raw.
-        unsafe { Rc::decrement_strong_count(self.0.as_ptr()) };
-    }
-}
-
-#[repr(C)]
-pub(super) struct DragDataStoreItemView {
-    type_string: usize,
-    data: usize,
-    is_file: bool,
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_create() -> OwnedDragDataStore {
-    let store = Rc::into_raw(DragDataStore::create()).cast_mut();
-    OwnedDragDataStore(NonNull::new(store).expect("Rc::into_raw produces a non-null pointer"))
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_unref(_: OwnedDragDataStore) {}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_set_mode(store: &DragDataStore, mode: Mode) {
-    store.set_mode(mode);
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_size(store: &DragDataStore) -> usize {
-    store.len()
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_item(store: &DragDataStore, index: usize) -> DragDataStoreItemView {
-    let items = store.item_list.borrow();
-    let item = &items[index];
-    DragDataStoreItemView {
-        type_string: item.type_string.clone().into_raw(),
-        data: item.text().into_raw(),
-        is_file: item.is_file(),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_file_data_as_base64(
-    store: &DragDataStore,
-    index: usize,
-    result: &mut Base64Result,
-) {
-    let items = store.item_list.borrow();
-    let bytes = match &items[index].data {
-        DragDataStoreItemData::Text(_) => &[],
-        DragDataStoreItemData::File { data, .. } => data.as_slice(),
-    };
-    // SAFETY: The encoder reads the bytes during this call and writes the result to the C++ caller.
-    unsafe { web_drag_data_store_encode_file_data(Span::new(bytes), result) };
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_add_text(
-    store: &DragDataStore,
-    type_string: LentUtf16FlyString<'_>,
-    data: LentUtf16String<'_>,
-) {
-    store.add_text(type_string.to_utf16_fly_string(), data.to_utf16_string());
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn web_rust_drag_data_store_add_file(
-    store: &DragDataStore,
-    type_string: LentUtf16FlyString<'_>,
-    data: NativeFileBytes,
-    name: LentUtf16String<'_>,
-) {
-    store.add_file_data(
-        type_string.to_utf16_fly_string(),
-        FileBytes::Native(data),
-        name.to_utf16_string(),
-        None,
-    );
 }

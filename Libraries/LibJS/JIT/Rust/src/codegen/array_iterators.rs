@@ -14,6 +14,7 @@ use crate::asm::Condition;
 use crate::asm::Gpr;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
+use crate::asm::StoreAddress;
 use crate::ir::NodeId;
 use crate::ir::value;
 
@@ -22,12 +23,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(in crate::codegen) fn emit_open_iteration(&mut self, node: NodeId, helper: u64) {
         let (iterable, output) = (self.input(node, 0), self.output(node));
         let saved = self.registers_live_across_call(node);
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
         self.masm.move64(M::ARGUMENT_GPRS[1], iterable);
         self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
         self.masm.call_absolute(helper);
         self.masm.move64(output, M::RETURN_GPRS[0]);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
     }
 
     /// A branch on `BranchCondition::ArrayIterator`: to `target` where the
@@ -41,12 +42,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_load_class(scratch, object);
         self.masm
             .branch64_imm(Condition::NotEqual, scratch, layout.array_iterator_class as i64, fail);
-        self.masm
-            .load8(scratch, &Address::new(object, layout.array_iterator_kind as i32));
-        self.masm.branch32_imm(
+        self.masm.branch8_memory_imm(
             Condition::NotEqual,
-            scratch,
-            i32::from(layout.array_iterator_kind_value),
+            &Address::new(object, layout.array_iterator_kind as i32),
+            layout.array_iterator_kind_value,
             fail,
         );
         if !invert {
@@ -79,7 +78,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         self.masm.move32(scratch, index);
         self.masm.store64(
-            &Address::new(iterator, self.runtime.layout.array_iterator_index as i32),
+            &StoreAddress::without_cells(Address::new(iterator, self.runtime.layout.array_iterator_index as i32)),
             scratch,
         );
     }
@@ -87,11 +86,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `FinishArrayIterator`.
     pub(in crate::codegen) fn emit_finish_array_iterator(&mut self, node: NodeId) {
         let iterator = self.input(node, 0);
-        let scratch = self.pinned.scratch;
-        self.masm.move_imm64(scratch, value::UNDEFINED);
-        self.masm.store64(
+        self.store_constant_value_in_cell(
             &Address::new(iterator, self.runtime.layout.array_iterator_array as i32),
-            scratch,
+            value::UNDEFINED,
         );
     }
 }

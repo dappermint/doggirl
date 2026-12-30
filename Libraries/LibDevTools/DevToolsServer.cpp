@@ -5,6 +5,7 @@
  */
 
 #include <AK/Debug.h>
+#include <AK/HashMap.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <LibCore/EventLoop.h>
@@ -71,8 +72,20 @@ void DevToolsServer::refresh_tab_list()
     if (!m_root_actor)
         return;
 
-    m_actor_registry.remove_all_matching([](auto const&, auto const& actor) {
-        return is<TabActor>(*actor);
+    HashMap<u64, TabDescription> open_tabs;
+    for (auto& tab : delegate().tab_list())
+        open_tabs.set(tab.id, move(tab));
+    m_actor_registry.remove_all_matching([&](auto const&, auto const& actor) {
+        auto* tab = as_if<TabActor>(*actor);
+        if (!tab)
+            return false;
+        auto description = open_tabs.take(tab->description().id);
+        if (!description.has_value()) {
+            tab->did_unregister();
+            return true;
+        }
+        tab->set_description(description.release_value());
+        return false;
     });
 
     m_root_actor->send_tab_list_changed_message();
@@ -84,8 +97,10 @@ void DevToolsServer::unregister_actor(String const& name)
         return;
 
     Core::deferred_invoke([weak_self = make_weak_ptr<DevToolsServer>(), name] {
-        if (weak_self)
-            weak_self->m_actor_registry.remove(name);
+        if (!weak_self)
+            return;
+        if (auto actor = weak_self->m_actor_registry.take(name); actor.has_value())
+            (*actor)->did_unregister();
     });
 }
 
@@ -132,7 +147,7 @@ void DevToolsServer::on_message_received(JsonObject message)
 
     auto actor = m_actor_registry.find(*to);
     if (actor == m_actor_registry.end()) {
-        m_root_actor->send_unknown_actor_error({}, *to);
+        m_connection->send_message(Actor::unknown_actor_error(*to));
         return;
     }
 

@@ -25,7 +25,6 @@ use crate::demuxer_scan_thread::DemuxerScanThread;
 use crate::frame_flags::FrameFlags;
 use crate::media_stream::{Availability, MediaStream, MediaStreamCursor};
 use crate::seek_mode::SeekMode;
-use crate::time_ranges::TimeRanges;
 use crate::track::Track;
 use crate::track_type::TrackType;
 use ak::time::Duration;
@@ -65,7 +64,10 @@ impl MatroskaDemuxer {
 
         let mut demuxer = MatroskaDemuxer::new(stream.clone(), Reader::from_stream(&mut *stream.create_cursor())?);
         demuxer.earliest_possible_position = demuxer.reader.earliest_possible_position(&mut *stream.create_cursor());
-        demuxer.start_buffered_scan_thread(Reader::from_stream(&mut *stream.create_cursor())?);
+        let mut non_blocking_cursor = stream.create_cursor();
+        non_blocking_cursor.set_is_blocking(false);
+        demuxer.reader.load_cues_if_available(&mut *non_blocking_cursor);
+        demuxer.start_buffered_scan_thread()?;
         Ok(Arc::new(demuxer))
     }
 
@@ -79,7 +81,8 @@ impl MatroskaDemuxer {
         }
     }
 
-    fn start_buffered_scan_thread(&mut self, mut scan_reader: Reader) {
+    fn start_buffered_scan_thread(&mut self) -> DecoderErrorOr<()> {
+        let mut scan_reader = Reader::clone(&self.reader);
         let mut scan_cursor = self.stream.create_cursor();
         scan_cursor.set_is_blocking(false);
 
@@ -102,7 +105,8 @@ impl MatroskaDemuxer {
                     availability.closing_bytes_are_available(),
                 )
             }),
-        ));
+        )?);
+        Ok(())
     }
 
     fn scan_thread(&self) -> &Arc<DemuxerScanThread> {
@@ -182,6 +186,11 @@ impl Demuxer for MatroskaDemuxer {
     }
 
     fn select_fast_seek_target_for_track(&self, track: &Track, target: Duration, mode: SeekMode) -> Duration {
+        // NB: If this would have to wait for the cues, the target is sought as it is.
+        let mut cursor = self.stream.create_cursor();
+        cursor.set_is_blocking(false);
+        self.reader.load_cues_if_available(&mut *cursor);
+
         let cue_points = self.reader.cue_points_for_track(track.identifier() as u64);
         let Some(points) = cue_points.filter(|cue_points| !cue_points.is_empty()) else {
             return target;
@@ -201,10 +210,6 @@ impl Demuxer for MatroskaDemuxer {
         points[after_index].timestamp
     }
 
-    fn duration_of_track(&self, _track: &Track) -> DecoderErrorOr<Duration> {
-        self.total_duration()
-    }
-
     fn total_duration(&self) -> DecoderErrorOr<Duration> {
         let duration = self.reader.duration();
         Ok(duration.unwrap_or(Duration::zero()))
@@ -219,14 +224,7 @@ impl Demuxer for MatroskaDemuxer {
     }
 
     fn set_scan_state_change_handler(&self, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
-        self.scan_thread().set_change_handler(
-            event_loop,
-            Some(Box::new(move || {
-                if let Some(handler) = &handler {
-                    handler(&TimeRanges::new());
-                }
-            })),
-        );
+        self.scan_thread().set_change_handler(event_loop, handler);
     }
 }
 

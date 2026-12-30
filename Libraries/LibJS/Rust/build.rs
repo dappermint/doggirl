@@ -57,7 +57,6 @@ use write_if_changed::write_if_changed;
 
 const KIB: u64 = 1024;
 const GIB: u64 = 1024 * 1024 * KIB;
-const TIB: u64 = 1024 * GIB;
 
 struct Target {
     architecture: flapc::Architecture,
@@ -118,24 +117,16 @@ fn main() {
     println!("cargo:rerun-if-changed={}", layout_fixture.display());
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 
-    instructions::generate(&interpreter_source, &output_directory).expect("generate the frontend's instruction types");
-
     let target = target();
     let address_sanitizer = env::var_os("CARGO_FEATURE_ADDRESS_SANITIZER").is_some();
     let configuration = layout_table::LayoutConfiguration {
         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
-        // Mirrors GC::PrimitiveStorage::default_cage_size.
-        primitive_storage_cage_offset_mask: 4 * TIB - 1,
         // Instrumented frames need more room before the stack is considered exhausted.
         vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
     };
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_HEAP_REGION_OFFSET_MASK={}",
         configuration.heap_region_offset_mask
-    );
-    println!(
-        "cargo:rustc-env=LIBJS_RUNTIME_PRIMITIVE_STORAGE_CAGE_OFFSET_MASK={}",
-        configuration.primitive_storage_cage_offset_mask
     );
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_VM_STACK_SPACE_LIMIT={}",
@@ -167,7 +158,7 @@ fn main() {
     // of them calls. Without the JIT, only the plain variant is assembled, but the runtime still defines the
     // functions of both, so that its interface with the interpreter is the same in every build.
     let jit = env::var_os("CARGO_FEATURE_JIT").is_some();
-    let source = || flapc::CompilationUnit {
+    let unit = flapc::CompilationUnit {
         source: flapc::SourceInput {
             name: &interpreter_source_name,
             contents: &interpreter_source_text,
@@ -176,24 +167,36 @@ fn main() {
             name: "layout.conf",
             contents: &layout.text,
         }),
-    };
+    }
+    .parse()
+    .unwrap_or_else(|error| panic!("parse the interpreter's bytecode definitions: {error}"));
+    instructions::generate(&unit.instructions, &output_directory).expect("generate the frontend's instruction types");
     let mut functions: Vec<flapc::runtime_interface::RuntimeFunction> = Vec::new();
     let mut assemblies = Vec::new();
     for profiling in [false, true] {
         let compiler = interpreter_compiler(&target, profiling);
         let prepared = compiler
-            .prepare(source())
+            .prepare_parsed(&unit)
             .unwrap_or_else(|error| panic!("flapc failed to compile the interpreter:\n{error}"));
         let variant_functions = compiler
             .runtime_functions(&prepared)
             .unwrap_or_else(|error| panic!("flapc could not list the interpreter's runtime functions:\n{error}"));
         for function in variant_functions {
             match functions.iter().find(|existing| existing.symbol == function.symbol) {
-                Some(existing) => assert!(
-                    *existing == function,
-                    "the interpreter variants call {} in different ways",
-                    function.symbol
-                ),
+                Some(existing) => {
+                    // NB: The profiling variant enters JIT code, whose return calls what a Return calls, from more
+                    //     handlers.
+                    let is_helper = matches!(
+                        function.kind,
+                        flapc::runtime_interface::RuntimeFunctionKind::Helper
+                            | flapc::runtime_interface::RuntimeFunctionKind::HelperWithTwoArguments
+                    );
+                    assert!(
+                        existing.kind == function.kind && (is_helper || existing.handlers == function.handlers),
+                        "the interpreter variants call {} in different ways",
+                        function.symbol
+                    );
+                }
                 None => functions.push(function),
             }
         }
@@ -205,9 +208,8 @@ fn main() {
             .unwrap_or_else(|error| panic!("flapc failed to compile the interpreter:\n{error}"));
         assemblies.push((profiling, assembly));
     }
-    let instructions = flapc::metadata::parse_flap_metadata(&interpreter_source_name, &interpreter_source_text)
-        .unwrap_or_else(|error| panic!("parse the interpreter's bytecode definitions: {error}"));
-    add_jit_only_slow_paths(&target, &instructions, &mut functions);
+    let instructions = unit.instructions.base_ops();
+    add_jit_only_slow_paths(&target, instructions, &mut functions);
     functions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     let instructions_with_values = functions
         .iter()
@@ -219,11 +221,11 @@ fn main() {
         .collect();
     write_if_changed(
         &output_directory.join("bytecode_ops.rs"),
-        &ops::generate(&instructions, &instructions_with_values),
+        &ops::generate(instructions, &instructions_with_values),
     );
     write_if_changed(
         &output_directory.join("runtime_functions.rs"),
-        &runtime_functions::generate(&functions, &instructions),
+        &runtime_functions::generate(&functions, instructions),
     );
     write_if_changed(
         &output_directory.join("jit_slow_paths.rs"),
@@ -252,6 +254,7 @@ fn main() {
 const JIT_ONLY_SLOW_PATHS: &[(&str, &str)] = &[
     ("asm_slow_path_get_by_id_from_jit", "GetById"),
     ("asm_slow_path_get_by_value_from_jit", "GetByValue"),
+    ("asm_slow_path_put_by_id_from_jit", "PutById"),
     ("asm_slow_path_put_by_value_from_jit", "PutByValue"),
 ];
 

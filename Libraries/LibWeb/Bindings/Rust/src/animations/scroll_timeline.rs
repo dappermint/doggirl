@@ -9,6 +9,8 @@
 use core::ptr::NonNull;
 
 use libjs_rust::api::{Trace, Visitor, Vm};
+use libweb_rust::dom::cssom_view;
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef};
 
 use super::animation_timeline::{
@@ -17,9 +19,8 @@ use super::animation_timeline::{
 use super::document_timeline::document_of_realm;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi, inherits};
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::document::{DocumentElement, web_dom_document_element};
 
 // https://drafts.csswg.org/scroll-animations-1/#enumdef-scrollaxis
 // NB: The numeric values are those of the host's ScrollAxis.
@@ -51,6 +52,7 @@ pub(crate) struct ScrollTimelineOptions {
 }
 
 // https://drafts.csswg.org/scroll-animations-1/#scrolltimeline
+#[repr(C)]
 pub(crate) struct ScrollTimeline {
     timeline: AnimationTimeline,
 }
@@ -62,11 +64,7 @@ unsafe impl Trace for ScrollTimeline {
     }
 }
 
-impl Inherits<AnimationTimeline> for ScrollTimeline {
-    fn parent(&self) -> &AnimationTimeline {
-        &self.timeline
-    }
-}
+inherits!(ScrollTimeline, AnimationTimeline, timeline);
 
 impl Wrappable for ScrollTimeline {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
@@ -98,10 +96,11 @@ impl ScrollTimeline {
             Some(source) => source.map(element_of_wrapper),
             // Otherwise,
             //     The scrollingElement of the Document associated with the Window that is the current global object.
-            // SAFETY: The document is live.
-            None => NonNull::new(
-                unsafe { web_dom_document_element(document.as_ptr(), DocumentElement::ScrollingElement) }.cast(),
-            ),
+            None => {
+                // SAFETY: The document is live, and a node.
+                let document = unsafe { document.cast::<NodeCell>().as_ref() };
+                cssom_view::scrolling_element(cx, document).map(|element| NonNull::from(element.cell()).cast())
+            }
         };
 
         // 3. Set the axis property of timeline to the corresponding value from options.

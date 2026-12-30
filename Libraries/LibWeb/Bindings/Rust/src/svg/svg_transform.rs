@@ -8,13 +8,14 @@
 
 use core::cell::Cell;
 
-use ak::Utf16String;
+use ak::math;
+use libgfx_rust::trigonometry;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::{
     TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,
 };
 
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::geometry::dictionaries::{DOMMatrix2DInit, validate_and_fixup_2d};
@@ -73,8 +74,7 @@ impl TransformValue {
             TRANSFORM_ROTATE => {
                 // NB: This is translate(cx, cy) rotate(angle) translate(-cx, -cy).
                 let radians = to_radians(v0);
-                let cosine = ak::math::cos(radians);
-                let sine = ak::math::sin(radians);
+                let (sine, cosine) = trigonometry::sincos_f64(radians);
                 let (cx, cy) = (v1, v2);
                 Self::from_2d_matrix(
                     SVG_TRANSFORM_ROTATE,
@@ -92,7 +92,7 @@ impl TransformValue {
                 values[0],
                 1.0,
                 0.0,
-                ak::math::tan(to_radians(v0)),
+                math::tan(to_radians(v0)),
                 1.0,
                 0.0,
                 0.0,
@@ -101,7 +101,7 @@ impl TransformValue {
                 SVG_TRANSFORM_SKEWY,
                 values[0],
                 1.0,
-                ak::math::tan(to_radians(v0)),
+                math::tan(to_radians(v0)),
                 0.0,
                 1.0,
                 0.0,
@@ -167,8 +167,8 @@ impl SVGTransform {
         if let Some(matrix) = matrix
             && !self.read_only.get()
         {
-            let elements = matrix.parent().matrix().to_column_major();
-            let is_2d = matrix.parent().is_2d();
+            let elements = matrix.matrix().to_column_major();
+            let is_2d = matrix.is_2d();
             let value = self.value.get();
             if elements != value.elements || is_2d != value.is_2d {
                 self.value.set(TransformValue::from_matrix(elements, is_2d));
@@ -180,8 +180,8 @@ impl SVGTransform {
     fn set_transform_value(&self, value: TransformValue) {
         self.value.set(value);
         if let Some(matrix) = *self.matrix.borrow() {
-            matrix.parent().set_matrix(Matrix4::from_column_major(value.elements));
-            matrix.parent().set_is_2d(value.is_2d);
+            matrix.set_matrix(Matrix4::from_column_major(value.elements));
+            matrix.set_is_2d(value.is_2d);
         }
     }
 
@@ -228,9 +228,9 @@ impl SVGTransform {
 
     fn ensure_not_read_only(&self) -> WebIdlResult<()> {
         if self.read_only.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NoModificationAllowedError",
-                Utf16String::from_ascii(b"Cannot modify a read-only SVGTransform"),
+                "Cannot modify a read-only SVGTransform",
             ));
         }
         Ok(())

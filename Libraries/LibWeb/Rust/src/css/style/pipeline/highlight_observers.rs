@@ -27,6 +27,11 @@ fn bit_of(kind: u8) -> Option<u8> {
 }
 
 impl HighlightObservers {
+    /// Whether a pass can generate any of the built-in highlight pseudo-elements.
+    pub(super) fn observes_any_kind(&self) -> bool {
+        !self.kinds.is_empty()
+    }
+
     /// Whether the host shows the highlight of `kind` in `node`.
     pub(crate) fn observes(&self, node: StyleNodeID, kind: u8) -> bool {
         bit_of(kind).is_some_and(|bit| self.kinds_of(node) & bit != 0)
@@ -66,7 +71,7 @@ impl HighlightObservers {
 
     pub(in crate::css::style) fn observes_target(&self, node: StyleNodeID, target: super::PseudoElementTarget) -> bool {
         match target.is_custom_highlight() {
-            true => self.custom_highlights_of(node).contains(&target.highlight_name),
+            true => self.custom_highlights_of(node).contains(&target.name),
             false => self.observes(node, target.kind),
         }
     }

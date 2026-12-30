@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2022-2023, Linus Groh <linusg@serenityos.org>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -6,43 +7,39 @@
 
 //! The cross-origin abstract operations of Window and Location objects,
 //! https://html.spec.whatwg.org/multipage/nav-history-apis.html#cross-origin-objects, which the security check of the
-//! bindings and the internal methods of Location and WindowProxy objects run. LibWeb's C++ code keeps the objects, and
-//! the [[CrossOriginPropertyDescriptorMap]] internal slot, whose entries this module makes and reads.
+//! bindings and the internal methods of Location and WindowProxy objects run. LibWeb's C++ code keeps the Window objects,
+//! and the maps of the [[CrossOriginPropertyDescriptorMap]] internal slot, whose entries this module makes and reads.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Gc, Object, PrimitiveString, PropertyDescriptor, PropertyKey, RawNativeFunction, Throw, ThrowCompletionOr,
-    Utf16View, Value, Vm, call, host_data_of, set_host_data, utf16_formatted, wrappable_of,
+    Gc, Object, PropertyDescriptor, PropertyKey, RawNativeFunction, Throw, ThrowCompletionOr, Utf16View, Value, Vm,
+    call, host_data_of, set_host_data, utf16_formatted,
 };
 
 use crate::bindings::Exception;
-use crate::bindings::conversions::{window_proxy_cell, window_proxy_from_object};
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::conversions::window_proxy_from_object;
+use crate::bindings::dom_event_target::WindowOrRemoteWindow;
+use crate::bindings::environment_settings_object::{current_settings_object, relevant_settings_object};
 #[cfg(web_idl_bindings)]
 use crate::bindings::generated;
-use crate::bindings::interface::SecurityCheckType;
+use crate::bindings::global_object::CppWindow;
+use crate::bindings::interface::{SecurityCheckType, implementation_if_wrapper};
+use crate::html::location::Location;
+use crate::html::window_proxy::window_proxy_core;
 
 unsafe extern "C" {
-    /// What kind of platform object the WindowProxy, or else the wrappable of the platform object, is, as the security
-    /// check sees it: 1 for a Location object and 2 for a Window object (or the WindowProxy of one) that is not same
-    /// origin-domain with the current settings object, and 0 for any other object.
-    fn web_html_cross_origin_platform_object_kind(window_proxy: *mut c_void, wrappable: *mut c_void) -> u8;
-
     /// A new, empty HTML::CrossOriginPropertyDescriptorMap.
     fn web_html_create_cross_origin_property_descriptor_map() -> NonNull<c_void>;
 
-    /// The HTML::CrossOriginPropertyDescriptorMap of the RemoteWindow that is the [[Window]] of the WindowProxy, for a
-    /// Window hosted by another process.
-    fn web_html_window_proxy_remote_cross_origin_property_descriptor_map(window_proxy: *mut c_void) -> *mut c_void;
-
-    /// The entry of the map whose key is crossOriginKey, made of the current settings object, the relevant settings
-    /// object (null for a Window hosted by another process) and the index of the property of the entry of
-    /// CrossOriginProperties(O), as its two values, if it contains one.
+    /// The entry of the map whose key is crossOriginKey, made of the current realm, the relevant settings object (null
+    /// for a Window hosted by another process) and the index of the property of the entry of CrossOriginProperties(O),
+    /// as its two values, if it contains one.
     fn web_html_cross_origin_property_descriptor_map_get(
         map: *mut c_void,
+        current_realm: *mut c_void,
         relevant_settings_object: *mut c_void,
         property: u8,
         first: &mut u64,
@@ -52,6 +49,7 @@ unsafe extern "C" {
     /// Creates an entry in the map with key crossOriginKey, made as for the above, and the two values.
     fn web_html_cross_origin_property_descriptor_map_set(
         map: *mut c_void,
+        current_realm: *mut c_void,
         relevant_settings_object: *mut c_void,
         property: u8,
         first: u64,
@@ -62,34 +60,47 @@ unsafe extern "C" {
 /// The value of the [[CrossOriginPropertyDescriptorMap]] internal slot of O, a HTML::CrossOriginPropertyDescriptorMap,
 /// with O's relevant settings object, which is part of the key of each entry.
 ///
-/// For a Location or Window object, the map lives in the host data of the object, where it is created on first use.
-/// For a Window hosted by another process, O is the WindowProxy object, whose HTML::WindowProxy holds the map. Each
-/// wrapper world has a WindowProxy of its own, so a map never hands one world the functions of another, which the
-/// current settings object in the key would not tell apart: the realm of a world other than the main one has the
-/// settings object of the principal realm. The relevant settings object of that Window lives in the process hosting
-/// it, and is the same for every entry, so it is null.
+/// A Location holds the map for all of its wrappers, and a Window object holds its own in its host data. For a Window
+/// hosted by another process, O is the WindowProxy object, whose HTML::WindowProxy holds the map. The relevant settings
+/// object of that Window lives in the process hosting it, and is the same for every entry, so it is null.
 fn cross_origin_property_descriptor_map(platform_object: Gc<Object>) -> (*mut c_void, *mut c_void) {
     if let Some(window_proxy) = window_proxy_from_object(platform_object) {
-        // SAFETY: The WindowProxy is live, and its [[Window]] is a RemoteWindow, as only the WindowProxy of a Window
-        //         hosted by another process is O.
-        let map = unsafe {
-            web_html_window_proxy_remote_cross_origin_property_descriptor_map(window_proxy_cell(window_proxy))
-        };
-        return (map, core::ptr::null_mut());
+        let window_proxy = window_proxy_core(&window_proxy);
+        assert!(
+            window_proxy.remote_window().is_some(),
+            "only the WindowProxy of a Window hosted by another process is O"
+        );
+        let map = window_proxy
+            .remote_cross_origin_property_descriptor_map()
+            .unwrap_or_else(|| {
+                // SAFETY: C++ returns a live map, which the WindowProxy keeps alive once it holds it.
+                unsafe {
+                    let map = web_html_create_cross_origin_property_descriptor_map();
+                    window_proxy.set_remote_cross_origin_property_descriptor_map(Some(map));
+                    map
+                }
+            });
+        return (map.as_ptr(), core::ptr::null_mut());
     }
-    let map = host_data_of(&platform_object).unwrap_or_else(|| {
-        // SAFETY: C++ returns a live map, which the object keeps alive once it holds it.
+    let location = implementation_if_wrapper::<Location>(platform_object);
+    let existing_map = match &location {
+        Some(location) => location.cross_origin_property_descriptor_map.get(),
+        None => host_data_of(&platform_object),
+    };
+    let map = existing_map.unwrap_or_else(|| {
+        // SAFETY: C++ returns a live map, which the Location or the object keeps alive once it holds it.
         let map = unsafe { web_html_create_cross_origin_property_descriptor_map() };
-        // SAFETY: The map is a live cell, and nothing else lives in the host data of a Location or Window object.
-        unsafe { set_host_data(&platform_object, Some(map)) };
+        match &location {
+            // SAFETY: The map is a live cell.
+            Some(location) => unsafe { location.cross_origin_property_descriptor_map.set(Some(map)) },
+            // SAFETY: The map is a live cell, and nothing else lives in the host data of a Window object.
+            None => unsafe { set_host_data(&platform_object, Some(map)) },
+        }
         map
     });
     // NB: The relevant settings object of O, as the key identifies it, is the settings object of its realm.
     (map.as_ptr(), relevant_settings_object(platform_object).as_ptr())
 }
-
-const CROSS_ORIGIN_LOCATION: u8 = 1;
-const CROSS_ORIGIN_WINDOW: u8 = 2;
 
 /// Whether O is a Location or a Window object, which is all that the cross-origin abstract operations need to know of
 /// it besides its identity. For a Window hosted by another process, O is the WindowProxy object.
@@ -181,29 +192,43 @@ pub(crate) fn perform_a_security_check(
 
     // NB: Steps 2 and 3 can only throw if platformObject is not same origin-domain with the current settings object, so
     //     check that first to avoid computing CrossOriginProperties(platformObject) for same-origin access.
-    // SAFETY: The object is live.
-    let properties: &[CrossOriginProperty] = match unsafe { platform_object_kind(platform_object.as_object()) } {
-        CROSS_ORIGIN_LOCATION => cross_origin_properties(CrossOriginObject::Location),
-        CROSS_ORIGIN_WINDOW => cross_origin_properties(CrossOriginObject::Window),
-        _ => return Ok(()),
+    let Some(object) = cross_origin_object(platform_object.as_object()) else {
+        return Ok(());
     };
-    perform_a_cross_origin_security_check(vm, properties, identifier, check_type)
+    perform_a_cross_origin_security_check(vm, cross_origin_properties(object), identifier, check_type)
 }
 
-/// What kind of platform object the object is, as the security check sees it.
-///
-/// # Safety
-///
-/// `object` must be live.
-unsafe fn platform_object_kind(object: Gc<Object>) -> u8 {
-    let window_proxy = window_proxy_from_object(object).map_or(core::ptr::null_mut(), window_proxy_cell);
-    let wrappable = if window_proxy.is_null() {
-        wrappable_of(&object).map_or(core::ptr::null_mut(), NonNull::as_ptr)
-    } else {
-        core::ptr::null_mut()
-    };
-    // SAFETY: The WindowProxy and the wrappable are null or live.
-    unsafe { web_html_cross_origin_platform_object_kind(window_proxy, wrappable) }
+/// The kind of object, if it is a Location or Window that is not same origin-domain with the current settings object.
+fn cross_origin_object(object: Gc<Object>) -> Option<CrossOriginObject> {
+    if let Some(location) = implementation_if_wrapper::<Location>(object) {
+        return (!location.is_platform_object_same_origin()).then_some(CrossOriginObject::Location);
+    }
+    // NB: A WindowProxy is checked against its [[Window]].
+    let window = WindowOrRemoteWindow::of_object(object)?;
+    (!is_platform_object_same_origin(window)).then_some(CrossOriginObject::Window)
+}
+
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#isplatformobjectsameorigin-(-o-)
+#[inline(always)]
+pub(crate) fn is_platform_object_same_origin(window: WindowOrRemoteWindow) -> bool {
+    // 1. Return true if the current settings object's origin is same origin-domain with O's relevant settings object's
+    //    origin, and false otherwise.
+    match window {
+        WindowOrRemoteWindow::Window(window) => {
+            // SAFETY: The Window is live.
+            let window = unsafe { CppWindow::from_raw(NonNull::from(window.cell()).as_ptr().cast()) };
+            let current_settings_object = current_settings_object(Vm::of_this_thread());
+            let relevant_settings_object = window.relevant_settings_object();
+            // OPTIMIZATION: An origin is same origin-domain with itself.
+            current_settings_object.as_ptr() == relevant_settings_object.as_ptr()
+                || current_settings_object
+                    .origin()
+                    .is_same_origin_domain(&relevant_settings_object.origin())
+        }
+        // NB: O's relevant settings object lives in the process hosting the Window. A document same origin-domain with
+        //     it is hosted there too, so no document of this process is.
+        WindowOrRemoteWindow::RemoteWindow(_) => false,
+    }
 }
 
 /// Steps 2 and 3 of performing a security check on a platform object that is not same origin-domain with the current
@@ -236,17 +261,6 @@ fn perform_a_cross_origin_security_check(
     // 3. If IsPlatformObjectSameOrigin(platformObject) is false, then throw a "SecurityError" DOMException.
     let message = Utf16String::from_utf8(&format!("Can't access property '{identifier}' on cross-origin object"));
     Err(Exception::Dom("SecurityError", message).throw_in_current_realm(vm))
-}
-
-/// The steps of performing a security check on a Location object that is not same origin-domain with the current
-/// settings object, with the identifier of the member.
-pub(crate) fn perform_a_cross_origin_location_security_check(
-    vm: &Vm,
-    identifier: &str,
-    check_type: SecurityCheckType,
-) -> ThrowCompletionOr<()> {
-    let properties = cross_origin_properties(CrossOriginObject::Location);
-    perform_a_cross_origin_security_check(vm, properties, identifier, check_type)
 }
 
 /// The function, created in the current realm, that performs the same steps as the IDL operation, or the getter or
@@ -356,14 +370,17 @@ pub(crate) fn cross_origin_get_own_property_helper(
         }
         let index = index as u8;
         let (map, relevant_settings_object) = cross_origin_property_descriptor_map(platform_object);
+        let current_realm = vm.current_realm().expect("there is a current realm").as_ptr().cast();
 
         // 1. If the value of the [[CrossOriginPropertyDescriptorMap]] internal slot of O contains an entry whose key
         //    equals crossOriginKey, then return that entry's value.
         let (mut first, mut second) = (0, 0);
-        // SAFETY: The map and the settings object are null or live, and the two values are what the map holds.
+        // SAFETY: The map, the realm and the settings object are null or live, and the two values are what the map
+        //         holds.
         if unsafe {
             web_html_cross_origin_property_descriptor_map_get(
                 map,
+                current_realm,
                 relevant_settings_object,
                 index,
                 &mut first,
@@ -416,11 +433,12 @@ pub(crate) fn cross_origin_get_own_property_helper(
 
         // 6. Create an entry in the value of the [[CrossOriginPropertyDescriptorMap]] internal slot of O with key
         //    crossOriginKey and value crossOriginDesc.
-        // SAFETY: The map and the settings object are null or live. Creating the functions ran no script, so the map is
-        //         still that of O.
+        // SAFETY: The map, the realm and the settings object are null or live. Creating the functions ran no script, so
+        //         the map is still that of O.
         unsafe {
             web_html_cross_origin_property_descriptor_map_set(
                 map,
+                current_realm,
                 relevant_settings_object,
                 index,
                 first.to_raw(),
@@ -529,14 +547,11 @@ pub(crate) fn cross_origin_own_property_keys(vm: &Vm, object: CrossOriginObject,
     // 1. Let keys be a new empty List.
     // 2. For each e of CrossOriginProperties(O), append e.[[Property]] to keys.
     for entry in cross_origin_properties(object) {
-        append(Value::from_string(PrimitiveString::create_from_utf8(
-            vm,
-            entry.property,
-        )));
+        append(Value::from_utf8(vm, entry.property));
     }
 
     // 3. Return the concatenation of keys and « "then", @@toStringTag, @@hasInstance, @@isConcatSpreadable ».
-    append(Value::from_string(PrimitiveString::create_from_utf8(vm, "then")));
+    append(Value::from_utf8(vm, "then"));
     let well_known_symbols = vm.well_known_symbols();
     append(Value::from_symbol(well_known_symbols.to_string_tag));
     append(Value::from_symbol(well_known_symbols.has_instance));

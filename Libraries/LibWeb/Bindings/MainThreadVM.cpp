@@ -9,7 +9,6 @@
  */
 
 #include <AK/Atomic.h>
-#include <AK/FFIHelpers.h>
 #include <AK/Math.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
@@ -23,21 +22,14 @@
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/Element.h>
-#include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PlatformObject.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
-#include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
@@ -48,19 +40,14 @@
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Scripting/WorkerAgent.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/HTML/WorkerGlobalScope.h>
-#include <LibWeb/HTML/WorkletGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/Platform/ThreadPoolWork.h>
 #include <LibWeb/ServiceWorker/CacheStorage.h>
 #include <LibWeb/ServiceWorker/HandleFetch.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
@@ -133,8 +120,6 @@ extern "C" {
 
 void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop*, void* context, void (*run)(void*), void (*release)(void*));
 void web_html_async_wait_destroy_event_loop(AsyncWaitEventLoop*);
-i32 web_html_async_wait_run_steps_after_a_timeout(Wrappable* global, i32 milliseconds, GC::Cell*, void (*steps)(void*));
-void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer);
 
 void web_html_async_wait_post_to_event_loop(AsyncWaitEventLoop* event_loop, void* context, void (*run)(void*), void (*release)(void*))
 {
@@ -155,28 +140,6 @@ void web_html_async_wait_destroy_event_loop(AsyncWaitEventLoop* event_loop)
 {
     delete event_loop;
 }
-
-i32 web_html_async_wait_run_steps_after_a_timeout(Wrappable* global, i32 milliseconds, GC::Cell* cell, void (*steps)(void*))
-{
-    auto timeout_step = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
-        steps(cell.ptr());
-    });
-    if (auto* worklet = as_if<HTML::WorkletGlobalScope>(*global))
-        return worklet->run_steps_after_a_timeout(milliseconds, timeout_step);
-    if (auto* window = as_if<HTML::Window>(*global))
-        return window->run_steps_after_a_timeout(milliseconds, timeout_step);
-    return as<HTML::WorkerGlobalScope>(*global).run_steps_after_a_timeout(milliseconds, timeout_step);
-}
-
-void web_html_async_wait_cancel_timeout(Wrappable* global, i32 timer)
-{
-    if (auto* worklet = as_if<HTML::WorkletGlobalScope>(*global))
-        worklet->cancel_timeout_steps(timer);
-    else if (auto* window = as_if<HTML::Window>(*global))
-        window->cancel_timeout_steps(timer);
-    else
-        as<HTML::WorkerGlobalScope>(*global).cancel_timeout_steps(timer);
-}
 }
 
 // NB: The Rust bindings implement the microtask queue and the host hooks of promise jobs, in
@@ -196,9 +159,9 @@ void initialize_agent(HTML::AgentType type)
     if (type == HTML::AgentType::SimilarOriginWindow) {
         VERIFY(!main_thread_similar_origin_window_agent_ptr());
         DOM::register_rust_rooted_node_lists();
+        heap.register_sweep_callback([] { DOM::RustFFI::rust_dom_did_collect_garbage(); });
     } else {
         ++s_worker_agent_count;
-        ladybird_did_start_short_lived_thread();
     }
     HTML::set_surrounding_agent(create_agent(heap, type));
     auto& agent = HTML::surrounding_agent();
@@ -251,13 +214,16 @@ void shut_down_agent()
     }
     Platform::EventLoopPlugin::set_discard_deferred_invocations_on_this_thread(false);
 
+    // A fetch that waits for an answer never ends, and what refers to it can be in the heap.
+    agent.fetch_executor->release_network_loaders();
+
     // What waits for an answer from the Hub could only go once the replies that came meanwhile were handled.
     ServiceWorker::forget_handle_fetch_state_of_this_agent();
     ServiceWorker::forget_pending_cache_storage_operations_of_this_agent();
 
     web_rust_shut_down_agent();
     ResourceLoader::shut_down();
-    Platform::ImageCodecPlugin::shut_down();
+    Platform::shut_down_image_decoder();
 
     // NB: The agent goes before the heap does, as it holds roots. The VM stays reachable while it is destroyed, as the
     //     finalizers of the cells in its heap use it.
@@ -268,7 +234,6 @@ void shut_down_agent()
     //     this thread's allocator still holds goes back when the thread exits.
     Fetch::Engine::WholeBodyTransport::forget_all_on_this_thread();
     ak_kmalloc_collect();
-    ladybird_did_end_short_lived_thread();
 
     --s_worker_agent_count;
 }
@@ -308,49 +273,26 @@ void set_keeps_long_stack_traces(bool keeps_long_stack_traces)
 }
 
 // NB: The Rust bindings create a new JavaScript realm, in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs, and
-//     keep its global object wrapper alive until set_host_defined_of_new_realm() runs for the realm. They ask for the
-//     WindowProxy of a browsing context with these callbacks.
-struct NewRealmCustomizations {
-    GC::Ptr<HTML::BrowsingContext> browsing_context;
-    GC::Ptr<WrapperWorld> wrapper_world;
-};
-
-using NewRealmCreateWindowProxyCallback = HTML::WindowProxy* (*)(void* customizations);
-using NewRealmGlobalThisWindowProxyCallback = HTML::WindowProxy* (*)(void* customizations);
-
+//     keep its global object wrapper alive until set_host_defined_of_new_realm() runs for the realm.
 extern "C" {
-GC::Cell* web_html_create_a_new_javascript_realm(bool cross_origin_isolation_mode_is_none, Wrappable* global, void* customizations, NewRealmCreateWindowProxyCallback, NewRealmGlobalThisWindowProxyCallback);
+GC::Cell* web_html_create_a_new_javascript_realm(bool cross_origin_isolation_mode_is_none, Wrappable* global);
 Wrappable* web_html_global_of_realm_execution_context(GC::Cell*);
-void web_html_set_host_defined_of_new_realm(GC::Cell*, GC::Cell* host_defined);
+void web_html_set_host_defined_of_new_realm(GC::Cell*, HTML::EnvironmentSettingsObject&);
 void web_html_push_realm_execution_context(GC::Cell*);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-new-javascript-realm
-GC::Ref<GC::Cell> create_a_new_javascript_realm(HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, GC::Ref<Wrappable> global, GC::Ptr<HTML::BrowsingContext> browsing_context, GC::Ptr<WrapperWorld> wrapper_world)
+GC::Ref<GC::Cell> create_a_new_javascript_realm(HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, GC::Ref<Wrappable> global)
 {
-    NewRealmCustomizations customizations { browsing_context, wrapper_world };
+    return *web_html_create_a_new_javascript_realm(agent_cluster_cross_origin_isolation_mode == HTML::CrossOriginIsolationMode::None, global.ptr());
+}
 
-    NewRealmCreateWindowProxyCallback create_window_proxy = nullptr;
-    NewRealmGlobalThisWindowProxyCallback global_this_window_proxy = nullptr;
-    if (browsing_context) {
-        // NB: A browsing context without a WindowProxy gets one in the new realm, before the global object exists.
-        if (!wrapper_world && !browsing_context->window_proxy()) {
-            create_window_proxy = [](void* customizations) -> HTML::WindowProxy* {
-                auto& browsing_context = *static_cast<NewRealmCustomizations*>(customizations)->browsing_context;
-                if (!browsing_context.window_proxy())
-                    browsing_context.set_window_proxy(HTML::WindowProxy::create());
-                return browsing_context.window_proxy();
-            };
-        }
-        global_this_window_proxy = [](void* customizations) -> HTML::WindowProxy* {
-            auto& [browsing_context, wrapper_world] = *static_cast<NewRealmCustomizations*>(customizations);
-            if (wrapper_world)
-                return browsing_context->window_proxy_for(*wrapper_world);
-            return browsing_context->window_proxy();
-        };
-    }
+// Defined in Bindings/Rust/src/bindings/world_realms.rs.
+extern "C" GC::Cell* web_bindings_realm_execution_context_of_wrapper_world_for_window(Wrappable* window, GC::ForeignCell& wrapper_world);
 
-    return *web_html_create_a_new_javascript_realm(agent_cluster_cross_origin_isolation_mode == HTML::CrossOriginIsolationMode::None, global.ptr(), &customizations, create_window_proxy, global_this_window_proxy);
+GC::Ref<GC::Cell> realm_execution_context_of_wrapper_world_for_window(HTML::Window& window, GC::ForeignCell& wrapper_world)
+{
+    return *web_bindings_realm_execution_context_of_wrapper_world_for_window(&window, wrapper_world);
 }
 
 Wrappable& global_of_realm_execution_context(GC::Cell& realm_execution_context)
@@ -358,9 +300,9 @@ Wrappable& global_of_realm_execution_context(GC::Cell& realm_execution_context)
     return *web_html_global_of_realm_execution_context(&realm_execution_context);
 }
 
-void set_host_defined_of_new_realm(GC::Cell& realm_execution_context, HostDefined& host_defined)
+void set_host_defined_of_new_realm(GC::Cell& realm_execution_context, HTML::EnvironmentSettingsObject& settings_object)
 {
-    web_html_set_host_defined_of_new_realm(&realm_execution_context, &host_defined);
+    web_html_set_host_defined_of_new_realm(&realm_execution_context, settings_object);
 }
 
 void push_realm_execution_context(GC::Cell& realm_execution_context)
@@ -429,14 +371,14 @@ private:
 
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Queue<QueuedInputEvent> m_input_event_queue;
-    HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = NumericLimits<u64>::max() };
+    HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = HTML::CrossProcessId::in_process_namespace_id };
 };
 
 GC_DEFINE_ALLOCATOR(HeadlessPageClient);
 
 }
 
-HTML::Window& create_a_window_for_testing()
+HTML::Window& create_a_window_for_testing(URL::Origin top_level_origin)
 {
     ensure_main_thread_vm_initialized();
 
@@ -450,9 +392,8 @@ HTML::Window& create_a_window_for_testing()
         *page,
         URL::about_blank(),
         execution_context,
-        nullptr,
         URL::about_blank(),
-        URL::Origin::create_opaque(),
+        move(top_level_origin),
         {},
         HTML::CrossOriginIsolationMode::None);
 

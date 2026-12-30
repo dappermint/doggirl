@@ -9,6 +9,7 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/DOM/ElementLayout.h>
 #include <LibWeb/DOM/NodeClassHeadersGenerated.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/HTML/CustomElements/CustomElementName.h>
@@ -26,15 +27,13 @@ static constexpr bool keeps_initialize_element_of_element = requires {
 };
 
 template<typename T>
-static void construct_element_payload(Node& node, u8 custom_element_state)
+static void construct_element_payload(Node& node)
 {
     if constexpr (IsBaseOf<Element, T> && !__is_abstract(T)) {
         if constexpr (element_class_has_payload<T>) {
-            // OPTIMIZATION: The constructor of DOM::Element gives the element the state that libweb_rust gave it again,
-            //               so the state is not set once more after the payload is constructed.
-            auto& element = GC::CellConstructionHook<T>::construct_payload_over(node, RustMadePrefix { .custom_element_state = custom_element_state });
-            // OPTIMIZATION: Most classes with a payload keep it too, such as HTMLInputElement, so the call through the
-            //               table of virtual functions, which would do nothing, is left out for them.
+            auto& element = GC::CellConstructionHook<T>::construct_payload(node);
+            // OPTIMIZATION: Some classes with a payload keep it too, so the call through the table of virtual functions,
+            //               which would do nothing, is left out for them.
             if constexpr (!keeps_initialize_element_of_element<T>)
                 static_cast<Element&>(element).initialize_element();
             return;
@@ -44,27 +43,17 @@ static void construct_element_payload(Node& node, u8 custom_element_state)
 }
 
 // Constructs the payload of a new element, whose prefix libweb_rust made, see Rust/src/dom/element_objects.rs.
-void RustFFI::web_dom_construct_element_payload(Node* node, NodeClassId class_id, u8 custom_element_state)
+void RustFFI::web_dom_construct_element_payload(Node* node, NodeClassId class_id)
 {
     switch (class_id) {
 #define __CONSTRUCT_ELEMENT_PAYLOAD(T) \
     case NodeClassTraits<T>::id:       \
-        return construct_element_payload<T>(*node, custom_element_state);
+        return construct_element_payload<T>(*node);
         ENUMERATE_NODE_CLASSES(__CONSTRUCT_ELEMENT_PAYLOAD)
 #undef __CONSTRUCT_ELEMENT_PAYLOAD
     default:
         VERIFY_NOT_REACHED();
     }
-}
-
-// NB: libweb_rust has the lists, see Rust/src/dom/element_interface.rs.
-ErrorOr<FixedArray<Utf16FlyString>> valid_local_names_for_given_html_element_interface(StringView html_element_interface_name)
-{
-    Vector<Utf16FlyString> names;
-    RustFFI::rust_dom_valid_local_names_for_given_html_element_interface(html_element_interface_name.bytes(), &names, [](void* context, ReadonlyBytes name) {
-        static_cast<Vector<Utf16FlyString>*>(context)->append(Utf16FlyString::from_ascii_without_validation(StringView { name }));
-    });
-    return FixedArray<Utf16FlyString>::create(names.span());
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom%3Aelement-interface
@@ -80,11 +69,12 @@ bool is_unknown_html_element(Utf16FlyString const& tag_name)
     // 3. If name is listing or xmp, then return HTMLPreElement.
     // 4. Otherwise, if this specification defines an interface appropriate for the element type corresponding to the local name name, then return that interface.
     // 5. If other applicable specifications define an appropriate interface for name, then return the interface they define.
-#define __ENUMERATE_HTML_TAG(name, tag)   \
-    if (tag_name == HTML::TagNames::name) \
-        return false;
-    ENUMERATE_HTML_TAGS
+    switch (tag_name.raw_identity()) {
+#define __ENUMERATE_HTML_TAG(name, tag) case HTML::TagNames::name.raw_identity():
+        ENUMERATE_HTML_TAGS
 #undef __ENUMERATE_HTML_TAG
+        return false;
+    }
 
     // 6. If name is a valid custom element name, then return HTMLElement.
     if (HTML::is_valid_custom_element_name(tag_name))

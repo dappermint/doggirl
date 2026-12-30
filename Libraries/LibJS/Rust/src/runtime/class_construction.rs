@@ -19,6 +19,7 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::accessor::Accessor;
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldDefinition, ClassFieldInitializer};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::EcmascriptFunctionObject;
 use crate::runtime::environment::InitializeBindingHint;
@@ -79,7 +80,7 @@ pub fn class_proto_parent(vm: &Vm, super_class: Value) -> ThrowCompletionOr<Valu
     }
     // h. Else,
     // i. Let protoParent be ? Get(superclass, "prototype").
-    let proto_parent = super_class.get(vm, &vm.names.prototype)?;
+    let proto_parent = super_class.get(vm, &NAMES.prototype)?;
     // ii. If protoParent is not an Object and protoParent is not null, throw a TypeError exception.
     if !proto_parent.is_object() && !proto_parent.is_null() {
         return vm.throw_completion(
@@ -142,17 +143,12 @@ pub fn construct_class(
 
     class_constructor.set_inferred_name(vm, class_name, None);
     class_constructor.set_home_object_of_class_constructor(prototype);
-    class_constructor.define_direct_property(
-        vm,
-        &vm.names.prototype,
-        Value::from_object(prototype),
-        PropertyAttributes::new(0),
-    );
+    class_constructor.define_constructor_prototype(vm, prototype);
     class_constructor.internal_set_prototype_of(vm, Some(constructor_parent))?;
 
     prototype.define_direct_property(
         vm,
-        &vm.names.constructor,
+        &NAMES.constructor,
         Value::from_object(class_constructor),
         PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
     );
@@ -322,7 +318,7 @@ pub fn construct_class(
 
     for index in 0..static_private_methods.len() {
         class_constructor
-            .private_method_or_accessor_add(vm, static_private_methods.get(index).expect("the index is in bounds"))?;
+            .private_method_or_accessor_add(vm, &static_private_methods.get(index).expect("the index is in bounds"))?;
     }
 
     for index in 0..static_elements.len() {

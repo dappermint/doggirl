@@ -8,7 +8,7 @@ use crate::codec_id::CodecID;
 use crate::codec_parameters::{
     ParsedCodec, codec_parameters_string, parse_configuration_record, parsed_codec_for_coded_frame,
 };
-use crate::codecs::nal_unit::{NALUnitFraming, NALUnitIterator};
+use crate::codecs::nal_unit::NALUnitIterator;
 use crate::codecs::stream_format_tracker::StreamFormatTracker;
 use crate::codecs::video_bitstream_metadata_tracker::VideoBitstreamMetadataTracker;
 use crate::codecs::{h264, h265, vp9};
@@ -19,6 +19,7 @@ use crate::color::coding_independent_code_points::{
 use crate::color::color_metadata::ColorMetadata;
 use crate::decoder_error::DecoderErrorCategory;
 use crate::demuxer_registry::create_demuxer;
+use crate::gfx::AlphaType;
 use crate::incrementally_populated_stream::IncrementallyPopulatedStream;
 use crate::media_stream::MediaStream;
 use crate::subsampling::Subsampling;
@@ -69,8 +70,7 @@ fn an_in_band_sequence_header_describes_the_codec_like_the_configuration_record(
     let configured_codec = parse_configuration_record(frame.codec_id(), frame.new_codec_configuration().unwrap());
     assert!(configured_codec.is_some());
 
-    let mut tracker =
-        StreamFormatTracker::create(&ParsedCodec::new(frame.codec_id()), &[], NALUnitFraming::LengthPrefixed).unwrap();
+    let mut tracker = StreamFormatTracker::create(&ParsedCodec::new(frame.codec_id()), &[]).unwrap();
     assert!(!tracker.parsed_codec().has_parameters());
     let frame_without_configuration = copy_of_frame_with_data(&frame, frame.data());
     assert!(tracker.apply_coded_frame(&frame_without_configuration).unwrap());
@@ -114,12 +114,10 @@ fn check_in_band_sequence_parameter_set(
     assert!(parameter_sets.is_some() && !parameter_sets.as_ref().unwrap().sequence.is_empty());
     let parameter_sets = parameter_sets.unwrap();
 
-    // Without a configuration, the tracker reads NAL units with four-byte lengths.
+    // Without a configuration, the tracker reads NAL units that follow start codes.
     let mut data: Vec<u8> = Vec::new();
     let append_nal_unit = |data: &mut Vec<u8>, nal_unit: &[u8]| {
-        for shift in [24, 16, 8, 0] {
-            data.push((nal_unit.len() >> shift) as u8);
-        }
+        data.extend_from_slice(&[0, 0, 0, 1]);
         data.extend_from_slice(nal_unit);
     };
     let append_frame_nal_units = |data: &mut Vec<u8>| {
@@ -130,8 +128,7 @@ fn check_in_band_sequence_parameter_set(
         assert!(!iterator.has_error());
     };
 
-    let mut tracker =
-        StreamFormatTracker::create(&ParsedCodec::new(frame.codec_id()), &[], NALUnitFraming::LengthPrefixed).unwrap();
+    let mut tracker = StreamFormatTracker::create(&ParsedCodec::new(frame.codec_id()), &[]).unwrap();
     append_frame_nal_units(&mut data);
     assert!(
         !tracker
@@ -153,12 +150,7 @@ fn check_in_band_sequence_parameter_set(
         codec_parameters_string(configured_codec.as_ref().unwrap())
     );
 
-    let configured_tracker = StreamFormatTracker::create(
-        &ParsedCodec::new(frame.codec_id()),
-        configuration,
-        NALUnitFraming::LengthPrefixed,
-    )
-    .unwrap();
+    let configured_tracker = StreamFormatTracker::create(&ParsedCodec::new(frame.codec_id()), configuration).unwrap();
     assert_eq!(
         codec_parameters_string(configured_tracker.parsed_codec()),
         codec_parameters_string(configured_codec.as_ref().unwrap())
@@ -189,7 +181,7 @@ fn vp9_frame_headers_keep_the_configured_values_they_cannot_carry() {
             ),
         },
     });
-    let mut tracker = StreamFormatTracker::create(&configured_codec, &[], NALUnitFraming::LengthPrefixed).unwrap();
+    let mut tracker = StreamFormatTracker::create(&configured_codec, &[]).unwrap();
     assert!(tracker.apply_coded_frame(&frame).unwrap());
 
     let parameters = tracker.parsed_codec().vp9_parameters().unwrap();
@@ -293,50 +285,60 @@ fn h265_dolby_vision_rpus_of_every_kind_give_their_scene_peaks() {
 }
 
 #[test]
-fn a_format_tracker_follows_the_metadata_of_each_frame() {
-    for path in [
-        "./hevc_hdr_metadata_in_sei.mp4",
-        "./hevc_hdr10_plus_in_sei.mkv",
-        "./hevc_dolby_vision_rpus.mkv",
-        "./hevc_alpha_ramp_premultiplied.mp4",
-        "./av1_hdr_metadata_in_webm.webm",
-        "./avc.mp4",
+fn a_metadata_tracker_reads_the_metadata_of_each_frame() {
+    for (path, carries_static_metadata, carries_scene_peaks, configuration_alpha_type) in [
+        (
+            "./hevc_hdr_metadata_in_sei.mp4",
+            true,
+            false,
+            AlphaType::Unpremultiplied,
+        ),
+        ("./hevc_hdr10_plus_in_sei.mkv", true, true, AlphaType::Unpremultiplied),
+        ("./hevc_dolby_vision_rpus.mkv", true, true, AlphaType::Unpremultiplied),
+        (
+            "./hevc_alpha_ramp_premultiplied.mp4",
+            false,
+            false,
+            AlphaType::Premultiplied,
+        ),
+        (
+            "./av1_hdr_metadata_in_webm.webm",
+            true,
+            false,
+            AlphaType::Unpremultiplied,
+        ),
+        ("./avc.mp4", false, false, AlphaType::Unpremultiplied),
     ] {
         let stream: Arc<dyn MediaStream> = IncrementallyPopulatedStream::create_from_data(&read_test_file(path));
         let demuxer = create_demuxer(&stream).unwrap();
         let track = demuxer.get_preferred_track_for_type(TrackType::Video).unwrap().unwrap();
         let mut reader = demuxer.create_context_for_track(&track).unwrap();
 
-        let mut format_tracker: Option<Box<StreamFormatTracker>> = None;
         let mut metadata_tracker: Option<VideoBitstreamMetadataTracker> = None;
+        let mut any_frame_has_a_scene_peak = false;
         while let Ok(sample) = reader.get_next_sample_for_track() {
-            let format_tracker = format_tracker.get_or_insert_with(|| {
-                let mut tracker = StreamFormatTracker::create(
-                    &ParsedCodec::new(sample.codec_id()),
-                    &[],
-                    NALUnitFraming::LengthPrefixed,
-                )
-                .unwrap();
-                tracker.follow_bitstream_metadata();
-                tracker
-            });
             let metadata_tracker =
                 metadata_tracker.get_or_insert_with(|| VideoBitstreamMetadataTracker::new(sample.codec_id(), &[]));
-            format_tracker.apply_coded_frame(&sample).unwrap();
-            let expected_metadata = *metadata_tracker.apply_coded_frame(&sample);
-            let followed_tracker = format_tracker.bitstream_metadata_tracker();
-            assert_eq!(*followed_tracker.metadata(), expected_metadata, "{path}");
+            metadata_tracker.apply_coded_frame(&sample);
+            let metadata = metadata_tracker.metadata();
             assert_eq!(
-                followed_tracker.alpha_type_declared_by_frame(),
-                metadata_tracker.alpha_type_declared_by_frame(),
+                metadata.mastering_display_color_volume.is_some(),
+                carries_static_metadata,
                 "{path}"
             );
             assert_eq!(
-                followed_tracker.alpha_type_of_configuration(),
+                metadata.content_light_level_information.is_some(),
+                carries_static_metadata,
+                "{path}"
+            );
+            any_frame_has_a_scene_peak |= metadata.maximum_scene_luminance.is_some();
+            assert_eq!(
                 metadata_tracker.alpha_type_of_configuration(),
+                configuration_alpha_type,
                 "{path}"
             );
         }
-        assert!(format_tracker.is_some(), "{path}");
+        assert!(metadata_tracker.is_some(), "{path}");
+        assert_eq!(any_frame_has_a_scene_peak, carries_scene_peaks, "{path}");
     }
 }

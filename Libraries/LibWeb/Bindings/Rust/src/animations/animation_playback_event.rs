@@ -6,20 +6,18 @@
 
 //! AnimationPlaybackEvent, https://drafts.csswg.org/web-animations-2/#animationplaybackevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
 use libcompositing_rust::animation_timing::{TimeValue, TimeValueType};
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
 use crate::css::css_unit_value::CSSUnitValue;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 /// The dictionary AnimationPlaybackEventInit of Animations/AnimationPlaybackEvent.idl.
 pub(crate) struct AnimationPlaybackEventInit {
@@ -30,19 +28,18 @@ pub(crate) struct AnimationPlaybackEventInit {
 
 // https://drafts.csswg.org/web-animations-2/#animationplaybackevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AnimationPlaybackEvent {
-    event: CppEvent,
+    event: Event,
     // https://drafts.csswg.org/web-animations-2/#dom-animationplaybackevent-currenttime
     current_time: Option<CSSNumberish>,
     // https://drafts.csswg.org/web-animations-2/#dom-animationplaybackevent-timelinetime
     timeline_time: Option<CSSNumberish>,
 }
 
-impl Wrappable for AnimationPlaybackEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(AnimationPlaybackEvent, Event, event);
+
+impl Wrappable for AnimationPlaybackEvent {}
 
 /// A time value as the CSSNumberish that the attributes of the event expose: a double for milliseconds and a
 /// CSSUnitValue for a percentage.
@@ -58,24 +55,16 @@ pub(crate) fn time_value_as_css_numberish(vm: &Vm, time: TimeValue) -> CSSNumber
 impl AnimationPlaybackEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        unsafe_creation_time: f64,
         event_name: &Utf16String,
         event_init: AnimationPlaybackEventInit,
     ) -> Ref<AnimationPlaybackEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.parent.bubbles,
-            event_init.parent.cancelable,
-            event_init.parent.composed,
-        );
-        let object = allocate(vm, |_| AnimationPlaybackEvent {
+        let event = Event::new_at::<AnimationPlaybackEvent>(unsafe_creation_time, event_name, &event_init.parent);
+        allocate(vm, |_| AnimationPlaybackEvent {
             event,
             current_time: event_init.current_time,
             timeline_time: event_init.timeline_time,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
@@ -83,11 +72,12 @@ impl AnimationPlaybackEvent {
         r#type: Utf16String,
         event_init_dict: AnimationPlaybackEventInit,
     ) -> WebIdlResult<Ref<AnimationPlaybackEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(
+            cx.vm(),
+            unsafe_shared_current_time(),
+            &r#type,
+            event_init_dict,
+        ))
     }
 
     pub(crate) fn current_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CSSNumberish>> {

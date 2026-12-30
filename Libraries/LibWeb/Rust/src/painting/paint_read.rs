@@ -13,11 +13,12 @@
 //! types say which reads painting depends on.
 
 use crate::css::computed_value_views::ComputedValuesView;
-use crate::css::css_pixels::CssPixelRect;
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::LayoutNodeArena;
 use crate::layout::fragment_tree::FragmentLink;
-use crate::layout::node_data::{CompositorAnimationFrameKind, DomPaintFact, NodeFlag, NodeKind, NodeSlotId, PaintNode};
+use crate::layout::node_data::{
+    CompositorAnimationFrameKind, DomPaintFact, NodeData, NodeFlag, NodeKind, NodeSlotId, PaintNode,
+};
 use crate::layout::node_facts::{self, NodeShape};
 use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::{RenderedText, RenderedTextBoundary, TextFragments};
@@ -27,8 +28,9 @@ use crate::painting::paint_order_plan::PaintOrderInputs;
 use crate::painting::paintable_data::{CommittedSideData, PaintableData};
 use crate::painting::published_frame::{PublishedFrame, PublishedRows};
 use crate::painting::record::change_ticks::PaintChangeStamps;
-use crate::painting::record::recorder_state::AbsoluteRectMemo;
+use crate::painting::record::recorder_state::PageRectMemo;
 use crate::painting::replaced_paint_facts::ReplacedPaintFacts;
+use crate::painting::space::PageRect;
 use crate::painting::stacking_context::entries::StackingContextEntries;
 use crate::painting::svg_paint_resources::{
     PublishedSvgFilter, PublishedSvgPaintServer, SvgPaintResourceKind, published_filter_in, published_paint_server_in,
@@ -42,6 +44,8 @@ use std::sync::Arc;
 /// of its reads checks again.
 pub(crate) trait PaintRow<'a>: NodeShape + Copy {
     fn is_rendered_legend(self) -> bool;
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    fn skips_contents(self) -> bool;
     fn generated_for(self) -> u8;
     fn dom_paint_facts(self) -> u8;
     fn compositor_animation_frame_kinds(self) -> u8;
@@ -49,8 +53,19 @@ pub(crate) trait PaintRow<'a>: NodeShape + Copy {
     fn first_child(self) -> NodeSlotId;
     fn next_sibling(self) -> NodeSlotId;
     fn style(self) -> Option<ComputedValuesView<'a>>;
-    /// The node whose style the row carries.
-    fn style_node(self) -> Option<StyleNodeID>;
+
+    fn is_anonymous_scroll_box(self) -> bool {
+        node_facts::has_flag(&self, NodeFlag::Anonymous)
+            && self.generated_for() == 0
+            && self.style().is_some_and(node_facts::style_makes_scroll_container)
+    }
+
+    fn scroll_owner(self, id: NodeSlotId, kind: impl FnOnce(NodeSlotId) -> Option<NodeKind>) -> NodeSlotId {
+        if self.is_anonymous_scroll_box() && kind(self.parent()) == Some(NodeKind::FieldSetBox) {
+            return self.parent();
+        }
+        id
+    }
 
     fn is_out_of_flow(self) -> bool {
         node_facts::node_is_out_of_flow(&self, self.style())
@@ -90,6 +105,10 @@ impl<'a> PaintRow<'a> for &'a PaintNode {
         self.is_rendered_legend
     }
 
+    fn skips_contents(self) -> bool {
+        self.skips_contents
+    }
+
     fn generated_for(self) -> u8 {
         self.generated_for
     }
@@ -117,10 +136,6 @@ impl<'a> PaintRow<'a> for &'a PaintNode {
     fn style(self) -> Option<ComputedValuesView<'a>> {
         PaintNode::style(self)
     }
-
-    fn style_node(self) -> Option<StyleNodeID> {
-        self.style_node
-    }
 }
 
 /// A node's link to another, which is none for an invalid slot.
@@ -129,16 +144,18 @@ fn link(link: NodeSlotId) -> Option<NodeSlotId> {
 }
 
 pub(crate) trait GeometryRead: Sized {
+    /// The last font fill that what is read was laid out with. See [`ComputedValuesView::first_available_font_as_of`].
+    fn last_font_fill(&self) -> u64;
     fn ink_overflow_stamp(&self) -> u64;
     fn hit_test_items_stamp(&self) -> u64;
     fn stored_ink_overflow(&self, id: NodeSlotId) -> crate::painting::ink_overflow::InkOverflow;
 
-    fn absolute_ink_overflow_rect(&self, id: NodeSlotId) -> Option<CssPixelRect> {
+    fn page_ink_overflow_rect(&self, id: NodeSlotId) -> Option<PageRect> {
         let ink = self.stored_ink_overflow(id);
         (!ink.unbounded).then(|| {
-            ink.rect.translated_by(
-                crate::painting::paintable_geometry::first_fragment_padding_box_rect(self, id).location(),
-            )
+            crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(self, id)
+                .location()
+                .place(ink.rect)
         })
     }
 
@@ -167,9 +184,9 @@ pub(crate) trait GeometryRead: Sized {
         link(self.node(id)?.parent())
     }
 
-    /// The absolute rect memoized for a box, if any.
-    fn memoized_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect>;
-    fn memoize_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect);
+    /// The page rect memoized for a box, if any.
+    fn memoized_page_rect(&self, id: NodeSlotId) -> Option<PageRect>;
+    fn memoize_page_rect(&self, id: NodeSlotId, rect: PageRect);
 
     /// The line root whose side data holds an inline box's pieces.
     fn inline_pieces_root(&self, inline_paintable: NodeSlotId) -> Option<NodeSlotId> {
@@ -184,6 +201,15 @@ pub(crate) trait GeometryRead: Sized {
 /// The reads the display list recording makes of a document beyond a box's geometry: the shape of
 /// the layout tree and the style of its nodes.
 pub(crate) trait PaintRead: GeometryRead {
+    /// A snapshot lacks the arena's style facts, so it must check the subtree for
+    /// descendants that require isolation.
+    fn may_need_isolation_for_descendants(&self) -> bool {
+        true
+    }
+
+    /// The node whose style the row carries, if the row is still live.
+    fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID>;
+
     fn slot_is_live(&self, id: NodeSlotId) -> bool {
         self.node(id).is_some()
     }
@@ -207,6 +233,19 @@ pub(crate) trait PaintRead: GeometryRead {
         })
     }
 
+    fn fieldset_scroll_box(&self, id: NodeSlotId) -> Option<NodeSlotId> {
+        if self.node_kind_if_live(id) != Some(NodeKind::FieldSetBox) {
+            return None;
+        }
+        self.children(id)
+            .find(|&child| self.node(child).is_some_and(|row| row.is_anonymous_scroll_box()))
+    }
+
+    fn scroll_owner(&self, id: NodeSlotId) -> NodeSlotId {
+        self.node(id)
+            .map_or(id, |row| row.scroll_owner(id, |parent| self.node_kind_if_live(parent)))
+    }
+
     fn node_generated_for(&self, id: NodeSlotId) -> u8 {
         self.node(id).map_or(0, |node| node.generated_for())
     }
@@ -223,6 +262,9 @@ pub(crate) trait PaintRead: GeometryRead {
     fn node_style_if_live(&self, id: NodeSlotId) -> Option<ComputedValuesView<'_>> {
         self.node(id)?.style()
     }
+
+    /// The styles that rows have on first formatted lines.
+    fn first_line_styles(&self) -> &crate::layout::first_line::FirstLineStyleTable;
 
     /// The rendered text of a text row.
     fn rendered_text(&self, id: NodeSlotId) -> Option<&RenderedText>;
@@ -261,16 +303,6 @@ pub(crate) trait PaintRead: GeometryRead {
         self.committed_side_data(row).prepared_order_inputs()
     }
     fn stacking_context_entries(&self, root: NodeSlotId) -> Option<impl Deref<Target = StackingContextEntries> + '_>;
-
-    /// Whether any row in the document has ever carried a non-normal `mix-blend-mode`.
-    fn may_have_non_normal_mix_blend_mode(&self) -> bool {
-        true
-    }
-
-    /// Whether any row in the document has ever been an SVG resource box (`<mask>`, `<clipPath>`, `<pattern>`).
-    fn may_have_svg_resource_box(&self) -> bool {
-        true
-    }
 
     /// The box whose content box supplies a node's layout coordinate space. An in-flow node uses the nearest ancestor
     /// that forms a containing block for its children. An absolutely positioned node uses its positioning containing
@@ -396,60 +428,62 @@ impl AsRef<LayoutNodeArena> for LayoutNodeArena {
     }
 }
 
-/// Where a live read keeps the absolute rects it computed. A view of the rows keeps its own, each valid for the
+/// Where a live read keeps the page rects it computed. A view of the rows keeps its own, each valid for the
 /// geometry epoch of the arena it was computed at; the bare arena keeps none, as a shared borrow of it writes nothing.
-pub(crate) trait LiveAbsoluteRects {
-    fn memoized_live_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect>;
-    fn memoize_live_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect);
+pub(crate) trait LivePageRects {
+    fn memoized_live_page_rect(&self, id: NodeSlotId) -> Option<PageRect>;
+    fn memoize_live_page_rect(&self, id: NodeSlotId, rect: PageRect);
 }
 
-impl LiveAbsoluteRects for LayoutNodeArena {
-    fn memoized_live_absolute_rect(&self, _: NodeSlotId) -> Option<CssPixelRect> {
+impl LivePageRects for LayoutNodeArena {
+    fn memoized_live_page_rect(&self, _: NodeSlotId) -> Option<PageRect> {
         None
     }
 
-    fn memoize_live_absolute_rect(&self, _: NodeSlotId, _: CssPixelRect) {}
+    fn memoize_live_page_rect(&self, _: NodeSlotId, _: PageRect) {}
 }
 
-impl<Arena: Deref<Target = LayoutNodeArena>> LiveAbsoluteRects
-    for crate::painting::paintable_rows::PaintableRows<Arena>
-{
-    fn memoized_live_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect> {
-        self.memoized_absolute_rect_of_view(id)
+impl<Arena: Deref<Target = LayoutNodeArena>> LivePageRects for crate::painting::paintable_rows::PaintableRows<Arena> {
+    fn memoized_live_page_rect(&self, id: NodeSlotId) -> Option<PageRect> {
+        self.memoized_page_rect_of_view(id)
     }
 
-    fn memoize_live_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect) {
-        self.memoize_absolute_rect_of_view(id, rect);
-    }
-}
-
-impl<Reader: LiveAbsoluteRects + ?Sized> LiveAbsoluteRects for &Reader {
-    fn memoized_live_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect> {
-        (**self).memoized_live_absolute_rect(id)
-    }
-
-    fn memoize_live_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect) {
-        (**self).memoize_live_absolute_rect(id, rect);
+    fn memoize_live_page_rect(&self, id: NodeSlotId, rect: PageRect) {
+        self.memoize_page_rect_of_view(id, rect);
     }
 }
 
-impl<Reader: LiveAbsoluteRects + ?Sized> LiveAbsoluteRects for &mut Reader {
-    fn memoized_live_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect> {
-        (**self).memoized_live_absolute_rect(id)
+impl<Reader: LivePageRects + ?Sized> LivePageRects for &Reader {
+    fn memoized_live_page_rect(&self, id: NodeSlotId) -> Option<PageRect> {
+        (**self).memoized_live_page_rect(id)
     }
 
-    fn memoize_live_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect) {
-        (**self).memoize_live_absolute_rect(id, rect);
+    fn memoize_live_page_rect(&self, id: NodeSlotId, rect: PageRect) {
+        (**self).memoize_live_page_rect(id, rect);
+    }
+}
+
+impl<Reader: LivePageRects + ?Sized> LivePageRects for &mut Reader {
+    fn memoized_live_page_rect(&self, id: NodeSlotId) -> Option<PageRect> {
+        (**self).memoized_live_page_rect(id)
+    }
+
+    fn memoize_live_page_rect(&self, id: NodeSlotId, rect: PageRect) {
+        (**self).memoize_live_page_rect(id, rect);
     }
 }
 
 // The live arena, and every view that borrows it, answers each read with the arena's own method of
 // the same name.
-impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> GeometryRead for Live {
+impl<Live: AsRef<LayoutNodeArena> + LivePageRects> GeometryRead for Live {
     type Row<'a>
-        = crate::layout::LiveRow<'a>
+        = &'a NodeData
     where
         Self: 'a;
+
+    fn last_font_fill(&self) -> u64 {
+        self.as_ref().font_fill_of_layout()
+    }
 
     fn ink_overflow_stamp(&self) -> u64 {
         self.as_ref().paintable_rows.ink_overflow_stamp
@@ -469,7 +503,7 @@ impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> GeometryRead for Live {
     }
 
     fn node(&self, id: NodeSlotId) -> Option<Self::Row<'_>> {
-        self.as_ref().live_row(id)
+        self.as_ref().node_data_if_live(id)
     }
 
     fn paintable_data(&self, id: NodeSlotId) -> &PaintableData {
@@ -488,16 +522,28 @@ impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> GeometryRead for Live {
         self.as_ref().committed_side_data(id)
     }
 
-    fn memoized_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect> {
-        self.memoized_live_absolute_rect(id)
+    fn memoized_page_rect(&self, id: NodeSlotId) -> Option<PageRect> {
+        self.memoized_live_page_rect(id)
     }
 
-    fn memoize_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect) {
-        self.memoize_live_absolute_rect(id, rect);
+    fn memoize_page_rect(&self, id: NodeSlotId, rect: PageRect) {
+        self.memoize_live_page_rect(id, rect);
     }
 }
 
-impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> PaintRead for Live {
+impl<Live: AsRef<LayoutNodeArena> + LivePageRects> PaintRead for Live {
+    fn may_need_isolation_for_descendants(&self) -> bool {
+        self.as_ref().may_have_blending_or_backdrop_filters()
+    }
+
+    fn first_line_styles(&self) -> &crate::layout::first_line::FirstLineStyleTable {
+        self.as_ref().first_line_styles()
+    }
+
+    fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID> {
+        self.as_ref().node_style_node(id)
+    }
+
     fn rendered_text(&self, id: NodeSlotId) -> Option<&RenderedText> {
         self.as_ref().text_content(id).map(|content| &**content)
     }
@@ -552,19 +598,11 @@ impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> PaintRead for Live {
     fn stacking_context_entries(&self, root: NodeSlotId) -> Option<impl Deref<Target = StackingContextEntries> + '_> {
         self.as_ref().stacking_context_entries(root)
     }
-
-    fn may_have_non_normal_mix_blend_mode(&self) -> bool {
-        self.as_ref().may_have_non_normal_mix_blend_mode()
-    }
-
-    fn may_have_svg_resource_box(&self) -> bool {
-        self.as_ref().may_have_svg_resource_box()
-    }
 }
 
 /// What the display list recording reads a document through: [`PaintRead`] and nothing else. It
 /// has no `Deref` to the arena, so a read the trait does not name does not compile, and it reads
-/// everything from the frame the document published when the recording started. The absolute rects
+/// everything from the frame the document published when the recording started. The page rects
 /// it computes go to the recorder's own memo, stamped with the geometry epoch of the frame. The
 /// host reads the rows its document's render state published through one too, without a frame.
 #[derive(Clone, Copy)]
@@ -572,24 +610,24 @@ pub(crate) struct PaintSource<'a> {
     rows: &'a PublishedRows,
     /// The frame a recording reads, or none for the host reading published rows.
     frame: Option<&'a PublishedFrame>,
-    absolute_rects: &'a RefCell<AbsoluteRectMemo>,
+    page_rects: &'a RefCell<PageRectMemo>,
 }
 
 impl<'a> PaintSource<'a> {
-    pub(crate) fn new(frame: &'a PublishedFrame, absolute_rects: &'a RefCell<AbsoluteRectMemo>) -> Self {
+    pub(crate) fn new(frame: &'a PublishedFrame, page_rects: &'a RefCell<PageRectMemo>) -> Self {
         Self {
             rows: &frame.rows,
             frame: Some(frame),
-            absolute_rects,
+            page_rects,
         }
     }
 
     /// Reads `rows` alone, as the host reads the rows its document's render state published.
-    pub(crate) fn over_rows(rows: &'a PublishedRows, absolute_rects: &'a RefCell<AbsoluteRectMemo>) -> Self {
+    pub(crate) fn over_rows(rows: &'a PublishedRows, page_rects: &'a RefCell<PageRectMemo>) -> Self {
         Self {
             rows,
             frame: None,
-            absolute_rects,
+            page_rects,
         }
     }
 
@@ -631,6 +669,10 @@ impl GeometryRead for PaintSource<'_> {
     where
         Self: 'a;
 
+    fn last_font_fill(&self) -> u64 {
+        self.rows().last_font_fill
+    }
+
     fn ink_overflow_stamp(&self) -> u64 {
         self.rows().ink_overflow_stamp
     }
@@ -667,18 +709,24 @@ impl GeometryRead for PaintSource<'_> {
         self.rows().committed_side_data(id)
     }
 
-    fn memoized_absolute_rect(&self, id: NodeSlotId) -> Option<CssPixelRect> {
-        self.absolute_rects.borrow().get(id, self.rows().geometry_epoch)
+    fn memoized_page_rect(&self, id: NodeSlotId) -> Option<PageRect> {
+        self.page_rects.borrow().get(id, self.rows().geometry_epoch)
     }
 
-    fn memoize_absolute_rect(&self, id: NodeSlotId, rect: CssPixelRect) {
-        self.absolute_rects
-            .borrow_mut()
-            .set(id, self.rows().geometry_epoch, rect);
+    fn memoize_page_rect(&self, id: NodeSlotId, rect: PageRect) {
+        self.page_rects.borrow_mut().set(id, self.rows().geometry_epoch, rect);
     }
 }
 
 impl PaintRead for PaintSource<'_> {
+    fn first_line_styles(&self) -> &crate::layout::first_line::FirstLineStyleTable {
+        &self.rows().paint_facts.first_line_styles
+    }
+
+    fn node_style_node(&self, id: NodeSlotId) -> Option<StyleNodeID> {
+        self.rows().node(id)?.style_node
+    }
+
     fn with_paintable_visual_context_node_handles<R>(
         &self,
         id: NodeSlotId,

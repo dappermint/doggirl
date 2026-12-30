@@ -70,17 +70,6 @@ pub enum NativeFunctionType {
 pub const NATIVE_FUNCTION_TABLE_CAPACITY: usize = 1 << 16;
 pub const NATIVE_FUNCTION_TABLE_INDEX_MASK: u32 = (NATIVE_FUNCTION_TABLE_CAPACITY - 1) as u32;
 
-/// While `object_flag::HAS_LAZY_NATIVE_LENGTH_AND_NAME` is set on a `NativeFunction`, the upper 16 bits of
-/// `raw_native_function_index` store a 2-bit name prefix (`0 = None`, `1 = "get"`, `2 = "set"`) and the 14-bit
-/// non-negative function length.
-pub const NATIVE_FUNCTION_LAZY_PREFIX_SHIFT: u32 = 16;
-pub const NATIVE_FUNCTION_LAZY_PREFIX_MASK: u32 = 0b11;
-pub const NATIVE_FUNCTION_LAZY_PREFIX_NONE: u32 = 0;
-pub const NATIVE_FUNCTION_LAZY_PREFIX_GET: u32 = 1;
-pub const NATIVE_FUNCTION_LAZY_PREFIX_SET: u32 = 2;
-pub const NATIVE_FUNCTION_LAZY_LENGTH_SHIFT: u32 = 18;
-pub const NATIVE_FUNCTION_MAX_LAZY_LENGTH: i32 = (1 << 14) - 1;
-
 #[repr(C)]
 pub struct NativeFunctionTableEntry {
     pub function: RawNativeFunctionPointer,
@@ -148,21 +137,17 @@ pub mod ecmascript_function_flags {
     pub const HAS_CUSTOM_NAME: u8 = 1 << 4;
 }
 
-/// Set in `Object::class_bits` on a `BoundFunction` with zero bound arguments, so JIT call stubs can unwrap it inline.
-/// Shares bit 7 with `ecmascript_function_flags::IS_ECMASCRIPT_FUNCTION` (which keeps `FunctionObject::builtin()`
-/// returning `None`); callers distinguish ECMAScript functions via `object_flag::IS_ECMASCRIPT_FUNCTION_OBJECT`.
-pub const BOUND_FUNCTION_NO_ARGS_CLASS_BITS: u8 = ecmascript_function_flags::IS_ECMASCRIPT_FUNCTION;
-
 /// Bits of SharedFunctionInstanceData::asm_call_metadata above the formal parameter count in its low 32 bits. The first
 /// four are what the interpreter and JIT code decide calls by, and the rest is what else there is to know about the
 /// function in few bits.
 pub mod asm_call_metadata {
     pub const CAN_INLINE_CALL: u64 = 1 << 32;
-    pub const NEEDS_ENVIRONMENT_OR_THIS_VALUE_RESOLUTION: u64 = 1 << 33;
+    pub const FUNCTION_ENVIRONMENT_NEEDED: u64 = 1 << 33;
+    /// The function uses the receiver supplied by its caller. An arrow gets its `this` from the enclosing environment.
     pub const USES_THIS: u64 = 1 << 34;
     pub const STRICT: u64 = 1 << 35;
-    pub const FUNCTION_ENVIRONMENT_NEEDED: u64 = 1 << 36;
     pub const THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION: u64 = 1 << 37;
+    pub const CAN_INLINE_ASYNC_CALL: u64 = 1 << 38;
     pub const CONTAINS_DIRECT_CALL_TO_EVAL: u64 = 1 << 39;
     pub const IS_ARROW_FUNCTION: u64 = 1 << 40;
     pub const HAS_SIMPLE_PARAMETER_LIST: u64 = 1 << 41;

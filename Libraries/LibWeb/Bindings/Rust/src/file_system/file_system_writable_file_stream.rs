@@ -8,7 +8,6 @@
 
 use core::cell::{Cell, RefCell};
 
-use ak::Utf16String;
 #[cfg(not(web_idl_bindings))]
 use libjs_rust::api::Vm;
 use libjs_rust::api::{Gc, Object, PropertyKey, ThrowCompletionOr, Trace, Value};
@@ -16,7 +15,7 @@ use libjs_rust::api::{Gc, Object, PropertyKey, ThrowCompletionOr, Trace, Value};
 use crate::bindings::conversions::{BufferSource, FromJs, ToJs, UsvString};
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, allocate, create_dictionary_object, set_dictionary_member,
+    Ref, Wrappable, allocate, create_dictionary_object, inherits, set_dictionary_member, upcast,
     with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::in_parallel;
@@ -75,11 +74,9 @@ impl FromJs for FileSystemWriteChunkType {
 
 // https://fs.spec.whatwg.org/#filesystemwritablefilestream
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct FileSystemWritableFileStream {
-    /// What the object is as a WritableStream.
-    /// NB: The stream is an object of its own, as the abstract operations of the Streams Standard work on the cell of
-    ///     a WritableStream. Nothing but this object refers to it, and script only ever sees this object.
-    stream: Ref<WritableStream>,
+    stream: WritableStream,
     // https://fs.spec.whatwg.org/#filesystemwritablefilestream-file
     // A FileSystemWritableFileStream has an associated [[file]] (a file entry).
     // https://fs.spec.whatwg.org/#filesystemwritablefilestream-buffer
@@ -100,11 +97,7 @@ pub(crate) struct FileSystemWritableFileStream {
 
 impl Wrappable for FileSystemWritableFileStream {}
 
-impl Inherits<WritableStream> for FileSystemWritableFileStream {
-    fn parent(&self) -> &WritableStream {
-        &self.stream
-    }
-}
+inherits!(FileSystemWritableFileStream, WritableStream, stream);
 
 /// The JS value of a member of a dictionary, which an IDL value of a nullable type converts to.
 fn nullable_to_js<T>(value: Option<T>, to_js: impl FnOnce(T) -> ThrowCompletionOr<Value>) -> ThrowCompletionOr<Value> {
@@ -179,9 +172,8 @@ impl FileSystemWritableFileStream {
     ) -> Ref<Self> {
         // 1. Let stream be a new FileSystemWritableFileStream in realm.
         // 2. Set stream's [[file]] to file.
-        let writable_stream = WritableStream::allocate(cx.vm(), cx.realm());
-        let stream = allocate(cx.vm(), |_| Self {
-            stream: writable_stream,
+        let stream = allocate(cx.vm(), |defer_gc| Self {
+            stream: WritableStream::new(defer_gc, cx.realm()),
             buffer: RefCell::new(Some(buffer)),
             seek_offset: Cell::new(0),
             mode,
@@ -206,7 +198,7 @@ impl FileSystemWritableFileStream {
         //    sizeAlgorithm.
         // NB: Setting a WritableStream up without a sizeAlgorithm sets it to an algorithm that returns 1.
         WritableStream::set_up(
-            writable_stream,
+            upcast(stream),
             cx,
             write_algorithm,
             close_algorithm,
@@ -218,14 +210,8 @@ impl FileSystemWritableFileStream {
         stream
     }
 
-    /// What the object is as a WritableStream.
-    pub(crate) fn stream(&self) -> Ref<WritableStream> {
-        self.stream
-    }
-
     /// The relevant global object of the stream.
     fn global(&self) -> Gc<Object> {
-        // NB: The stream that the object is as a WritableStream has no wrapper, so its realm is asked.
         self.stream.realm().global_object()
     }
 
@@ -457,7 +443,7 @@ impl FileSystemWritableFileStream {
         let chunk = chunk_to_js(cx, chunk)?;
 
         // 1. Let writer be the result of getting a writer for this.
-        let writer = acquire_writable_stream_default_writer(cx, self.stream)?;
+        let writer = acquire_writable_stream_default_writer(cx, self.stream.this())?;
 
         // 2. Let result be the result of writing a chunk to writer given data.
         let result = writable_stream_default_writer_write(cx.vm(), writer, chunk);
@@ -554,9 +540,9 @@ pub(crate) fn write_a_chunk(
                             let exception = match rejection {
                                 // AD-HOC: The standard has a TypeError here, which is not what is thrown elsewhere,
                                 //         nor what web-platform-tests expects. See https://github.com/whatwg/fs/issues/168
-                                WriteRejection::MissingMember(member) => Exception::Dom(
+                                WriteRejection::MissingMember(member) => Exception::dom(
                                     "SyntaxError",
-                                    Utf16String::from_utf8(&format!("The write command needs the member '{member}'")),
+                                    &format!("The write command needs the member '{member}'"),
                                 ),
                                 WriteRejection::NullData => {
                                     Exception::type_error("The data of a write command is null")

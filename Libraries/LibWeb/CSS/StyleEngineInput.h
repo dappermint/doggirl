@@ -7,8 +7,6 @@
 #pragma once
 
 #include <AK/Function.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
-#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -25,12 +23,6 @@ struct KeyframeSet;
 
 }
 
-namespace Web::CSS::StyleEngineFFI {
-
-enum class FfiElementDeclarationKind : u8;
-
-}
-
 namespace Web::CSS {
 
 class RustRule;
@@ -38,7 +30,6 @@ class StyleEngine;
 
 // Settle a style-change boundary deferred by a geometry read before mutating a rule's declaration
 // block. Constructed sheets can have copies in multiple document engines.
-WEB_API void flush_deferred_style_change_events_for_rule(CSSRule&);
 
 // Translates DOM and CSSOM mutations into StyleEngine's typed semantic inputs.
 //
@@ -51,44 +42,11 @@ WEB_API void flush_deferred_style_change_events_for_rule(CSSRule&);
 // the document's style node identity, which is the parent every top-level child names.
 WEB_API void record_document_tree_tracked(DOM::Document&);
 
-// The hover moves to the element `node` is, or is inside of, or off the document for none.
-void move_style_hover(DOM::Document&, GC::Ptr<DOM::Node> node);
-
-WEB_API void publish_withheld_element_features(StyleEngine&, StyleComputer&, Layout::BegunRead const&);
-
-// A slottable's assigned slot is its parent in the flat tree, and a slot's name changing reassigns
-// it there without any DOM mutation. Nothing else says so: the element did not move, so no tree
-// delta carries it.
-WEB_API void record_element_assigned_slot_changed(DOM::Element&, DOM::Element* old_slot);
-
-// Called once every element of a shadow tree has recorded its own removal, so nothing still names
-// the root as a parent. A shadow root's identity follows its host's lifetime: keeping it across a
-// move to another document would name an identity that document's engine never minted.
-
 // The host of the style engine an element's facts are recorded into, once the element has taken its style node
 // identity, or null.
 Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Element&);
 // Called where what an element gives the natural size of its replaced content moves.
 WEB_API void record_element_replaced_content_input(DOM::Element&);
-WEB_API bool record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<PresentationalHint>);
-// Publish the element's hints again, after something they are mapped from beside its own attributes moved.
-WEB_API void republish_presentational_hints(DOM::Element&);
-// Called where an effect takes keyframes or a target: ahead of the read that samples it, as an attr() in the keyframes
-// needs the attributes it names handed over before then.
-WEB_API void record_attr_names_read_by_keyframes(DOM::Element&, Animations::RustFFI::KeyframeSet const*);
-
-// Report that a text or comment child of an element arrived or changed in a way that can move whether the element is
-// empty. `counted_before` and `counts_after` say whether that child is one `:empty` counts: a text child counts while
-// its data is not empty, and anything else never does. The element's other children decide the rest, so a change that
-// moves nothing says nothing.
-WEB_API void record_element_emptiness_changed(DOM::Element&, DOM::Node const& changing_child, bool counted_before, bool counts_after);
-
-// Called for each element whose pseudo-class state actually changed, with the value it changed to.
-// Only the states StyleEngine models as facts are recorded; the rest arrive when it models them.
-WEB_API bool can_record_element_state_change(DOM::Element&);
-// Whether nothing reads the validity of the element, which notes it as withheld from the engine.
-WEB_API bool element_validity_is_withheld(DOM::Element&);
-WEB_API void defer_validity_states(DOM::Element&);
 
 // Called before each style flush. The user-agent and user origins have no sheet list to announce
 // themselves from, so the engine is told about them from here.
@@ -99,15 +57,8 @@ WEB_API bool non_author_stylesheets_are_recorded(DOM::Document const&);
 // has the render owner take their rules in beside the caller.
 WEB_API void prepare_non_author_stylesheets(DOM::Document&);
 
-WEB_API TreeScopeID style_engine_tree_scope_for(DOM::Node&);
-
-WEB_API void record_element_id_changed(DOM::Element&, Optional<Utf16FlyString> const& new_value);
-WEB_API void record_element_attribute_changed(DOM::Element&, Utf16FlyString const& name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value);
-
-// Called when a declaration block the element itself sources has changed: its inline style, its
-// presentational hints, or its SVG presentation attributes. What that changes is which declaration
-// wins on this element, never which elements match, so it reaches the element and nothing else.
-using ElementDeclarationKind = StyleEngineFFI::FfiElementDeclarationKind;
-WEB_API void record_element_declarations_changed(DOM::Element&, ElementDeclarationKind, bool had_declarations, bool has_declarations);
+// Called when the inline style of the element has changed. What that changes is which declaration wins on this element,
+// never which elements match, so it reaches the element and nothing else.
+WEB_API void record_element_inline_style_changed(DOM::Element&, bool had_declarations, bool has_declarations);
 
 }

@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use super::text_directive::{
-    BlockPosition, Collator, SearchableText, Segmenter, TextDirective, TextDirectiveSearchContext, code_point_at,
-    dom_range_of_match, find_a_range_from_a_text_directive, has_white_space_property, split_keeping_empty,
+    BlockPosition, SearchableText, TextDirective, TextDirectiveSearchContext, code_point_at, dom_range_of_match,
+    find_a_range_from_a_text_directive, has_white_space_property, split_keeping_empty,
 };
 use crate::dom::editability;
 use crate::dom::node_ref::NodeRef;
@@ -20,6 +20,7 @@ use crate::html::focus::shadow_including_inclusive_descendants_until;
 use crate::html::text_control::is_text_control;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::unicode::{Collator, Segmenter};
 
 /// A boundary point in the DOM.
 type BoundaryPoint = (NodeRef, u32);
@@ -182,7 +183,7 @@ fn word_spans(text: &[u16], locale: &[u16]) -> Vec<WordSpan> {
     if text.is_empty() {
         return words;
     }
-    let mut segmenter = Segmenter::words(locale, text);
+    let segmenter = Segmenter::words(locale, text);
     let mut previous_boundary = 0;
     while let Some(boundary) = segmenter.next_boundary(previous_boundary, false) {
         if boundary > previous_boundary && segmenter.is_current_boundary_word_like() {
@@ -244,7 +245,7 @@ fn expand_to_word_boundaries(
     searchable_text: &SearchableText,
 ) {
     let start_text = &searchable_text.blocks[range.start.block_index].text;
-    let mut start_segmenter = Segmenter::words(
+    let start_segmenter = Segmenter::words(
         &locale_for_position(main_thread, searchable_text, range.start, false),
         start_text,
     );
@@ -253,7 +254,7 @@ fn expand_to_word_boundaries(
     }
 
     let end_text = &searchable_text.blocks[range.end.block_index].text;
-    let mut end_segmenter = Segmenter::words(
+    let end_segmenter = Segmenter::words(
         &locale_for_position(main_thread, searchable_text, range.end, true),
         end_text,
     );
@@ -301,11 +302,6 @@ fn text_for_positions(searchable_text: &SearchableText, start: BlockPosition, en
         }
     }
     text
-}
-
-/// The length of `text` in code points, where a surrogate pair is one code point.
-fn length_in_code_points(text: &[u16]) -> usize {
-    char::decode_utf16(text.iter().copied()).count()
 }
 
 fn encode_term(term: &[u16]) -> String {
@@ -612,7 +608,7 @@ pub(super) fn generate_text_fragment(
     // the UA can encode the string as a range-based match.
     let selected_text = text_for_positions(&searchable_text, selected_range.start, selected_range.end);
     let mut directive = TextDirective::default();
-    if start_block_index == end_block_index && length_in_code_points(&selected_text) <= 300 {
+    if start_block_index == end_block_index && ak::Utf16View::Utf16(&selected_text).length_in_code_points() <= 300 {
         directive.start = selected_text;
     } else {
         let start_words = word_spans(

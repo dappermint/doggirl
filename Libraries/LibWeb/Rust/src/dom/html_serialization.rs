@@ -114,7 +114,18 @@ pub(crate) fn serializes_as_void(element: NodeRef) -> bool {
     .any(|void_name| units_equal_ascii(name.local_name().units(), void_name))
 }
 
-/// The state that the HTML fragment serialization algorithm passes along as it recurses.
+/// What is left to serialize, once what was added after it is serialized. The algorithm recurses into itself for each
+/// element, and script can nest elements deeper than the stack has room for, so this takes the place of the recursion.
+enum Remaining {
+    /// A child node of the node, and the siblings that follow it.
+    Children(NodeRef),
+    /// The end tag of an element with this tagname.
+    EndTag(ak::Utf16FlyString),
+    /// The end tag of the template element that stands for a shadow root.
+    ShadowRootEndTag,
+}
+
+/// The state of the HTML fragment serialization algorithm.
 struct Serializer<'a, 'm> {
     main_thread: &'a mut MainThread<'m>,
     /// serializableShadowRoots.
@@ -123,9 +134,34 @@ struct Serializer<'a, 'm> {
     shadow_roots: &'a [RawNodeRef],
     /// s, the markup produced so far.
     markup: &'a mut Vec<u16>,
+    remaining: Vec<Remaining>,
 }
 
 impl Serializer<'_, '_> {
+    /// Serializes what remains.
+    fn finish(&mut self) {
+        while let Some(remaining) = self.remaining.pop() {
+            match remaining {
+                // 5. For each child node of the node, in tree order, run the following steps:
+                Remaining::Children(current_node) => {
+                    // 1. Let current node be the child node being processed.
+                    if let Some(next) = current_node.next_sibling() {
+                        self.remaining.push(Remaining::Children(next));
+                    }
+                    // 2. Append the appropriate string from the following list to s:
+                    self.serialize_child(current_node);
+                }
+                Remaining::EndTag(tag_name) => {
+                    append_ascii(self.markup, "</");
+                    push_units(self.markup, tag_name.as_units());
+                    append_ascii(self.markup, ">");
+                }
+                // 11. Append "</template>".
+                Remaining::ShadowRootEndTag => append_ascii(self.markup, "</template>"),
+            }
+        }
+    }
+
     fn serialize_element(&mut self, element: NodeRef) {
         let core = element.element_core().expect("the node is an element");
         let name = core.qualified_name().parts();
@@ -151,7 +187,7 @@ impl Serializer<'_, '_> {
         // mode, followed by a U+0022 QUOTATION MARK character (").
         let has_is_attribute = core.attributes().iter().any(|attribute| {
             let name = attribute.name().parts();
-            name.prefix().is_none() && units_equal_ascii(name.local_name().units(), "is")
+            name.prefix().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("is")
         });
         if !has_is_attribute && let Some(is_value) = is_value(element) {
             append_ascii(self.markup, " is=\"");
@@ -187,7 +223,7 @@ impl Serializer<'_, '_> {
             }
             // -> If the attribute is in the XMLNS namespace and the attribute's local name is xmlns:
             else if namespace_is(attribute_namespace, XMLNS_NAMESPACE)
-                && units_equal_ascii(local_name.as_units(), "xmlns")
+                && local_name.raw_identity() == ak::fly_string_raw!("xmlns")
             {
                 // The attribute's serialized name is the string "xmlns".
                 append_ascii(self.markup, "xmlns");
@@ -227,12 +263,11 @@ impl Serializer<'_, '_> {
         // serializableShadowRoots, and shadowRoots (thus recursing into this algorithm for that node), followed by a
         // U+003C LESS-THAN SIGN character (<), a U+002F SOLIDUS character (/), tagname again, and finally a U+003E
         // GREATER-THAN SIGN character (>).
+        self.remaining.push(Remaining::EndTag(tag_name));
         self.serialize_fragment(element);
-        append_ascii(self.markup, "</");
-        push_units(self.markup, tag_name.as_units());
-        append_ascii(self.markup, ">");
     }
 
+    /// Leaves the child nodes of `node`, and those of its shadow root, to finish().
     /// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
     fn serialize_fragment(&mut self, node: NodeRef) {
         // The algorithm takes as input a DOM Element, Document, or DocumentFragment referred to as the node.
@@ -256,21 +291,19 @@ impl Serializer<'_, '_> {
             if node.class_id().is_a(NodeClassId::HTMLTemplateElement) {
                 actual_node = template_contents(node);
             }
+        }
 
+        // NB: Step 5 runs in finish(), after the shadow root is serialized.
+        if let Some(child) = actual_node.first_child() {
+            self.remaining.push(Remaining::Children(child));
+        }
+
+        if node.is_element() {
             // 4. If current node is a shadow host, then:
             // 1. Let shadow be current node's shadow root.
             if let Some(shadow) = node.shadow_root() {
                 self.serialize_shadow_root(shadow);
             }
-        }
-
-        // 5. For each child node of the node, in tree order, run the following steps:
-        let mut child = actual_node.first_child();
-        while let Some(current_node) = child {
-            child = current_node.next_sibling();
-            // 1. Let current node be the child node being processed.
-            // 2. Append the appropriate string from the following list to s:
-            self.serialize_child(current_node);
         }
 
         // 6. Return s.
@@ -342,10 +375,8 @@ impl Serializer<'_, '_> {
 
         // 10. Append the value of running the HTML fragment serialization algorithm with shadow,
         //    serializableShadowRoots, and shadowRoots (thus recursing into this algorithm for that element).
+        self.remaining.push(Remaining::ShadowRootEndTag);
         self.serialize_fragment(shadow);
-
-        // 11. Append "</template>".
-        append_ascii(self.markup, "</template>");
     }
 
     fn serialize_child(&mut self, current_node: NodeRef) {
@@ -427,14 +458,18 @@ impl Serializer<'_, '_> {
             .qualified_name()
             .parts()
             .local_name()
-            .units();
-        if ["style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext"]
-            .iter()
-            .any(|name| units_equal_ascii(local_name, name))
-        {
-            return true;
+            .raw_identity();
+        match local_name {
+            ak::fly_string_raw!("style")
+            | ak::fly_string_raw!("script")
+            | ak::fly_string_raw!("xmp")
+            | ak::fly_string_raw!("iframe")
+            | ak::fly_string_raw!("noembed")
+            | ak::fly_string_raw!("noframes")
+            | ak::fly_string_raw!("plaintext") => true,
+            ak::fly_string_raw!("noscript") => !hooks::scripting_is_disabled(self.main_thread, parent),
+            _ => false,
         }
-        units_equal_ascii(local_name, "noscript") && !hooks::scripting_is_disabled(self.main_thread, parent)
     }
 }
 
@@ -448,8 +483,10 @@ pub(crate) fn html_fragment_serialization(main_thread: &mut MainThread<'_>, node
         serializable_shadow_roots: false,
         shadow_roots: &[],
         markup: &mut markup,
+        remaining: Vec::new(),
     };
     serializer.serialize_fragment(node);
+    serializer.finish();
     markup
 }
 
@@ -469,6 +506,7 @@ pub(crate) fn html_fragment_serialization_given(
         serializable_shadow_roots,
         shadow_roots,
         markup: &mut markup,
+        remaining: Vec::new(),
     };
     // NB: Element.outerHTML serializes the element itself, not just its children.
     if outer {
@@ -476,5 +514,6 @@ pub(crate) fn html_fragment_serialization_given(
     } else {
         serializer.serialize_fragment(node);
     }
+    serializer.finish();
     ak::Utf16String::from_utf16(&markup)
 }

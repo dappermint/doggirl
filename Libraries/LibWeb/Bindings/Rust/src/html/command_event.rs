@@ -7,21 +7,19 @@
 
 //! CommandEvent, https://html.spec.whatwg.org/multipage/interaction.html#commandevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::event::EventRef;
+use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::lent_string::{LentUtf16FlyString, LentUtf16String};
 use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{AnyEvent, Event, EventInit};
 
 /// The dictionary CommandEventInit of HTML/CommandEvent.idl.
 pub(crate) struct CommandEventInit {
@@ -32,37 +30,27 @@ pub(crate) struct CommandEventInit {
 
 // https://html.spec.whatwg.org/multipage/interaction.html#commandevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CommandEvent {
-    event: CppEvent,
+    event: Event,
     source: Option<CppCell>,
     command: Utf16String,
 }
 
-impl Wrappable for CommandEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(CommandEvent, Event, event);
+
+impl Wrappable for CommandEvent {}
 
 impl CommandEvent {
     fn create(
         vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         source: Option<CppCell>,
         command: Utf16String,
     ) -> Ref<CommandEvent> {
-        let event = CppEvent::create_for_owner_at(
-            time_stamp,
-            event_name,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
-        let object = allocate(vm, |_| CommandEvent { event, source, command });
-        object.event.set_owner(object);
-        object
+        let event = Event::new::<CommandEvent>(event_name, event_init);
+        allocate(vm, |_| CommandEvent { event, source, command })
     }
 
     pub(crate) fn construct(
@@ -73,16 +61,11 @@ impl CommandEvent {
         let source = event_init_dict.source.map(CppInterface::cell);
         Ok(Self::create(
             cx.vm(),
-            current_high_resolution_time(cx.realm()),
             &r#type,
             &event_init_dict.parent,
             source,
             event_init_dict.command,
         ))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-commandevent-source
@@ -100,33 +83,18 @@ impl CommandEvent {
     }
 }
 
-/// The Event of a new trusted CommandEvent, for the implementation to fire.
-#[allow(clippy::too_many_arguments, reason = "C++ passes each member of the dictionary")]
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_command_event_create(
-    time_stamp: f64,
-    r#type: LentUtf16FlyString<'_>,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
-    source: &LentCppCell<cpp_class::Element>,
-    command: LentUtf16String<'_>,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
+/// See [`libweb_rust::dom::dispatch::EventHooks`].
+pub(crate) fn create_command_event(source: &NodeCell, command: Utf16String) -> EventRef {
     let event_init = EventInit {
-        bubbles,
-        cancelable,
-        composed,
+        cancelable: true,
+        ..EventInit::default()
     };
-    let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let source = CppCell::from_lent(source);
     let event = CommandEvent::create(
-        vm,
-        time_stamp,
-        &r#type,
+        Vm::of_this_thread(),
+        &ak::fly_string!("command").into(),
         &event_init,
-        Some(source),
-        command.to_utf16_string(),
+        Some(CppCell::of_node(source)),
+        command,
     );
-    event.event().as_ptr()
+    AnyEvent::from(event).event_ref()
 }

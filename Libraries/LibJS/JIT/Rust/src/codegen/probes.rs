@@ -4,19 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Probes of the interpreter's property lookup caches: those of named
-//! property accesses, of keyed accesses, and the hash tables of megamorphic
-//! caches.
+//! Probes of the local and shared property caches.
 
 mod keyed;
-mod megamorphic;
 mod property;
 
-pub(super) use megamorphic::MegamorphicKey;
-pub(super) use property::CacheRegisters;
-pub(super) use property::DeferredCacheProbe;
-pub(super) use property::DeferredVmCacheProbe;
-pub(super) use property::PUT_BY_ID_RECORD_BYTES;
+pub(super) use keyed::DeferredPropertyTest;
 
 use super::Codegen;
 use crate::asm::Address;
@@ -33,15 +26,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         &mut self,
         shape: Gpr,
         expected: Address,
-        temps: [Gpr; 2],
+        temp: Gpr,
         miss: Label,
     ) {
         self.masm.load32(
-            temps[0],
+            temp,
             &Address::new(shape, self.runtime.offsets.shape_dictionary_generation as i32),
         );
-        self.masm.load32(temps[1], &expected);
-        self.masm.branch32(Condition::NotEqual, temps[0], temps[1], miss);
+        self.masm.branch32_memory(Condition::NotEqual, &expected, temp, miss);
     }
 
     /// Branches to `miss` unless the prototype chain validity in `validity`
@@ -50,6 +42,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test8_memory(
             Condition::Zero,
             &Address::new(validity, self.runtime.offsets.prototype_chain_validity_valid as i32),
+            u8::MAX,
             miss,
         );
     }

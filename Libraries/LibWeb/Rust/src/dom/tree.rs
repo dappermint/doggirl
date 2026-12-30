@@ -114,26 +114,25 @@ impl<'a> Node<'a> {
     pub fn is_host_including_inclusive_ancestor_of(self, other: Node<'a>) -> bool {
         // An object A is a host-including inclusive ancestor of an object B, if either A is an inclusive ancestor of B,
         // or if B’s root has a non-null host and A is a host-including inclusive ancestor of B’s root’s host.
-        let self_root = self.root();
+        // An insertion usually brings a detached node or subtree. Walk up the ancestor chain only in the tree
+        // that could contain both nodes. The root's host can still lead us there from a different tree.
+        let our_root = self.root();
         let mut other = other;
         loop {
-            let other_root = other.root();
-            if self_root == other_root {
+            let root = other.root();
+            if our_root == root {
                 if self == other {
                     return true;
                 }
                 if self.first_child().is_none() {
                     return false;
                 }
-                if self == other_root {
-                    return true;
-                }
-                return self.is_ancestor_of(other);
+                return self == root || self.is_ancestor_of(other);
             }
-            if other_root.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
+            if root.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
                 return false;
             }
-            let Some(host) = other_root.host() else {
+            let Some(host) = root.host() else {
                 return false;
             };
             other = host;
@@ -207,7 +206,15 @@ impl<'a> Node<'a> {
 /// Use for_each_shadow_including_inclusive_descendant() if the steps can change the tree.
 /// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
 pub(crate) fn shadow_including_inclusive_descendants(root: NodeRef) -> impl Iterator<Item = NodeRef> {
-    core::iter::successors(Some(root), move |node| {
+    shadow_including_inclusive_descendants_from(root, root)
+}
+
+/// The same walk, beginning with a shadow-including inclusive descendant of `root`.
+pub(super) fn shadow_including_inclusive_descendants_from(
+    root: NodeRef,
+    start: NodeRef,
+) -> impl Iterator<Item = NodeRef> {
+    core::iter::successors(Some(start), move |node| {
         if let Some(first) = node.shadow_root().or_else(|| node.first_child()) {
             return Some(first);
         }

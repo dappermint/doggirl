@@ -47,7 +47,7 @@ async fn looks_a_name_up_to_connect(
         .wait_for(|message| match message {
             request_server_control_client::Message::ResolveHostWithSystemResolver(_) => Some(true),
             request_server_control_client::Message::RetrieveHttpCookie(retrieve)
-                if retrieve.request_id == request_id =>
+                if retrieve.client_id == client.id && retrieve.url == super::harness::wire_url(url) =>
             {
                 Some(false)
             }
@@ -62,6 +62,26 @@ fn no_proxy_needs_no_lookup_or_pin() {
         let client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
         set_http_proxy(&mut service, None).await;
         assert!(!looks_a_name_up_to_connect(&mut service, &client, 1, "http://127.0.0.1:2/").await);
+    });
+}
+
+#[test]
+fn loopback_hosts_use_no_proxy() {
+    run_test(default_options(), async |mut service| {
+        let client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
+        set_http_proxy(&mut service, Some(("proxy.example", 3128))).await;
+        let urls = [
+            "http://127.0.0.1:2/",
+            "http://[::1]:2/",
+            "http://localhost:2/",
+            "http://a.localhost:2/",
+        ];
+        for (request_id, url) in (1..).zip(urls) {
+            assert!(
+                !looks_a_name_up_to_connect(&mut service, &client, request_id, url).await,
+                "{url}"
+            );
+        }
     });
 }
 
@@ -102,7 +122,7 @@ fn proxy_given_by_name_is_pinned_to_the_addresses_found() {
 
             let mut looked_up_names = Vec::new();
             let finished = service
-                .handle_messages_until(client.wait_for_request_finished(request_id), |service, message| {
+                .handle_messages_until(client.wait_for_request_finished(request_id), |_, message, reply_to| {
                     let request_server_control_client::Message::ResolveHostWithSystemResolver(resolve) = message else {
                         return;
                     };
@@ -111,11 +131,12 @@ fn proxy_given_by_name_is_pinned_to_the_addresses_found() {
                     } else {
                         vec![ByteString(b"127.0.0.1".to_vec())]
                     };
-                    service.post(request_server_control::messages::ResolvedHostWithSystemResolver {
-                        resolution_id: resolve.resolution_id,
-                        addresses: Some(addresses),
-                        canonical_name: None,
-                    });
+                    libipc_rust::Reply::new(reply_to).send(
+                        request_server_control_client::messages::ResolveHostWithSystemResolverResponse {
+                            addresses: Some(addresses),
+                            canonical_name: None,
+                        },
+                    );
                     looked_up_names.push(String::from_utf8_lossy(&resolve.host.0).into_owned());
                 })
                 .await;

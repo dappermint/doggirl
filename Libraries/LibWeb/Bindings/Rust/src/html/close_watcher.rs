@@ -15,16 +15,19 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, Trace, Value};
-use libweb_rust::dom::bindings::{self as dom_bindings, CloseWatcherException, CloseWatcherId, CloseWatcherScriptOps};
+use libjs_rust::api::{Gc, GcWeak, Realm, Trace, Vm};
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, CloseWatcherException, CloseWatcherId, CloseWatcherScriptOps, InterfaceObjectRef,
+};
 
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::dom_node::dom_exception;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate, interface_cell, interface_object_ref};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
+use crate::dom::event::Event;
 
 #[derive(Default)]
 pub(crate) struct CloseWatcherOptions {
@@ -54,43 +57,27 @@ impl Wrappable for CloseWatcher {
     }
 }
 
-impl GetTheParent for CloseWatcher {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
-/// What libweb_rust does to fire the cancel and close events at a CloseWatcher object.
-static SCRIPT_OPS: CloseWatcherScriptOps = CloseWatcherScriptOps {
+/// How libweb_rust fires the cancel and close events at a CloseWatcher object.
+pub(crate) const HOOKS: CloseWatcherScriptOps = CloseWatcherScriptOps {
     fire_cancel_event,
     fire_close_event,
 };
 
-/// Fires an event named cancel at the CloseWatcher object whose cell starts at `object`, with the cancelable attribute
-/// initialized to `cancelable`, and answers the result.
-///
-/// # Safety
-///
-/// `object` must be the cell of a live CloseWatcher object.
-unsafe fn fire_cancel_event(object: NonNull<c_void>, cancelable: bool) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let object = unsafe { cell_from_abi::<CloseWatcher>(object.as_ptr()) };
+/// Fires an event named cancel at `object`, a CloseWatcher object, with the cancelable attribute initialized to
+/// `cancelable`, and answers the result.
+fn fire_cancel_event(object: InterfaceObjectRef, cancelable: bool) -> bool {
+    let object = interface_cell(&object).object::<CloseWatcher>();
     object
         .event_target
-        .dispatch_event(&CppEvent::create(object.realm, "cancel", false, cancelable, false))
+        .dispatch_event(Event::create("cancel", false, cancelable, false))
 }
 
-/// Fires an event named close at the CloseWatcher object whose cell starts at `object`.
-///
-/// # Safety
-///
-/// `object` must be the cell of a live CloseWatcher object.
-unsafe fn fire_close_event(object: NonNull<c_void>) {
-    // SAFETY: Guaranteed by the caller.
-    let object = unsafe { cell_from_abi::<CloseWatcher>(object.as_ptr()) };
+/// Fires an event named close at `object`, a CloseWatcher object.
+fn fire_close_event(object: InterfaceObjectRef) {
+    let object = interface_cell(&object).object::<CloseWatcher>();
     object
         .event_target
-        .dispatch_event(&CppEvent::create(object.realm, "close", false, false, false));
+        .dispatch_event(Event::create("close", false, false, false));
 }
 
 fn close_watcher_exception(exception: CloseWatcherException) -> crate::bindings::Exception {
@@ -98,15 +85,10 @@ fn close_watcher_exception(exception: CloseWatcherException) -> crate::bindings:
         CloseWatcherException::NavigableDestroyed => "The iframe has been detached",
         CloseWatcherException::DocumentNotFullyActive => "The document is not fully active.",
     };
-    dom_exception("InvalidStateError", message)
+    Exception::dom("InvalidStateError", message)
 }
 
 impl CloseWatcher {
-    /// The window, as the start of its cell.
-    fn window_cell(&self) -> NonNull<c_void> {
-        NonNull::new(self.window.as_event_target().as_ptr()).expect("a window is live")
-    }
-
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher
     pub(crate) fn construct(cx: &BrandedCallContext<'_>, options: CloseWatcherOptions) -> WebIdlResult<Ref<Self>> {
         let vm = cx.vm();
@@ -127,50 +109,44 @@ impl CloseWatcher {
         //      with the cancelable attribute initialized to canPreventClose.
         //    - closeAction being to fire an event named close at this.
         //    - getEnabledState being to return true.
-        let object = NonNull::new(cell_into_abi(this)).expect("a cell is never null");
-        // SAFETY: The window and the object are live, and the bindings run on the main thread.
         let close_watcher =
-            unsafe { dom_bindings::close_watcher_establish(cx, this.window_cell(), object, &SCRIPT_OPS) }
+            dom_bindings::close_watcher_establish(cx, this.window.event_target_cell(), interface_object_ref(this))
                 .map_err(close_watcher_exception)?;
 
         // 3. If options["signal"] exists, then:
         if let Some(signal) = options.signal {
             // 1. If options["signal"] is aborted, then destroy closeWatcher.
             if signal.aborted() {
-                // SAFETY: The window is live, and the bindings run on the main thread.
-                unsafe { dom_bindings::close_watcher_destroy(cx, this.window_cell(), close_watcher) };
+                dom_bindings::close_watcher_destroy(cx, this.window.event_target_cell(), close_watcher);
             }
 
             // 2. Add the following steps to options["signal"]:
-            let algorithm = NativeFunction::create(
+            // 1. Destroy closeWatcher.
+            // NB: These are destroy_for_aborted_signal(). The window's close watcher manager holds this for as long as
+            //     closeWatcher is active, so a signal that outlives it has nothing left to destroy.
+            AbortSignal::add_abort_algorithm(
+                signal,
                 vm,
-                this,
-                |vm, this: &Ref<Self>| {
-                    // 1. Destroy closeWatcher.
-                    // NB: The signal runs its abort algorithms only after the constructor returns, once this's internal
-                    //     close watcher is set.
-                    // SAFETY: The window is live, and the bindings run on the main thread.
-                    unsafe {
-                        dom_bindings::close_watcher_destroy(
-                            on_main_thread(vm),
-                            this.window_cell(),
-                            this.internal_close_watcher(),
-                        );
-                    }
-                    Ok(Value::UNDEFINED)
-                },
-                0,
-                &PropertyKey::from_utf8(""),
-                Some(realm),
-                None,
-                None,
+                AbortAlgorithm::DestroyCloseWatcher(GcWeak::new(vm.heap(), this)),
             );
-            signal.add_abort_algorithm(vm, AbortAlgorithm::Rust(algorithm));
         }
 
         // 4. Set this's internal close watcher to closeWatcher.
         this.internal_close_watcher.set(Some(close_watcher));
         Ok(this)
+    }
+
+    /// The steps that the constructor adds to its signal,
+    /// https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher
+    pub(crate) fn destroy_for_aborted_signal(&self, vm: &Vm) {
+        // 1. Destroy closeWatcher.
+        // NB: The signal runs its abort algorithms only after the constructor returns, once this's internal close
+        //     watcher is set.
+        dom_bindings::close_watcher_destroy(
+            on_main_thread(vm),
+            self.window.event_target_cell(),
+            self.internal_close_watcher(),
+        );
     }
 
     fn internal_close_watcher(&self) -> CloseWatcherId {
@@ -182,24 +158,21 @@ impl CloseWatcher {
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher-requestclose
     pub(crate) fn request_close(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The requestClose() method steps are to request to close this's internal close watcher with false.
-        // SAFETY: The window is live, and the bindings run on the main thread.
-        unsafe { dom_bindings::close_watcher_request_close(cx, self.window_cell(), self.internal_close_watcher()) };
+        dom_bindings::close_watcher_request_close(cx, self.window.event_target_cell(), self.internal_close_watcher());
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher-close
     pub(crate) fn close(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The close() method steps are to close this's internal close watcher.
-        // SAFETY: The window is live, and the bindings run on the main thread.
-        unsafe { dom_bindings::close_watcher_close(cx, self.window_cell(), self.internal_close_watcher()) };
+        dom_bindings::close_watcher_close(cx, self.window.event_target_cell(), self.internal_close_watcher());
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-closewatcher-destroy
     pub(crate) fn destroy(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The destroy() method steps are to destroy this's internal close watcher.
-        // SAFETY: The window is live, and the bindings run on the main thread.
-        unsafe { dom_bindings::close_watcher_destroy(cx, self.window_cell(), self.internal_close_watcher()) };
+        dom_bindings::close_watcher_destroy(cx, self.window.event_target_cell(), self.internal_close_watcher());
         Ok(())
     }
 }

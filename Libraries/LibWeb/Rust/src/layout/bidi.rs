@@ -63,6 +63,24 @@ pub(super) struct Position {
     pub(super) offset: usize,
 }
 
+/// Even on a line that will be reordered, adjacent text can share a
+/// fragment if it is contiguous in the paragraph at the same shaping level.
+pub(super) fn can_merge_text(
+    previous: Option<Position>,
+    previous_length: usize,
+    bidi: Option<(Position, &Paragraph)>,
+) -> bool {
+    match (previous, bidi) {
+        (None, None) => true,
+        (Some(previous), Some((position, paragraph))) => {
+            previous.paragraph == position.paragraph
+                && previous.offset + previous_length == position.offset
+                && paragraph.shaping_level_at(previous.offset) == paragraph.shaping_level_at(position.offset)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct EmptyInlinePosition {
     pub(super) position: Position,
@@ -297,7 +315,10 @@ impl InlineContent {
                 let style = StyleValues::for_node(pass, pass.parent(node));
                 let text = &pass.text_content(node).text;
                 builder.append_text(node, text, style);
-            } else if facts.is_floating_or_absolutely_positioned() || facts.is_svg_mask_box() {
+            } else if facts.is_absolutely_positioned()
+                || (facts.is_box() && facts.is_floating())
+                || facts.is_svg_mask_box()
+            {
                 // Out-of-flow boxes do not affect the direction of the surrounding text.
             } else if facts.is_break_node() {
                 builder.end_paragraph(Some((node, 0, &[u16::from(b'\n')])));
@@ -308,11 +329,7 @@ impl InlineContent {
             } else if facts.is_fragmented_inline() {
                 let style = StyleValues::for_node(pass, node);
                 builder.enter(node, Controls::for_style(style.unicode_bidi(), style.direction()));
-            } else if facts.is_box()
-                && (!facts.is_list_item_marker_box()
-                    || facts.list_marker_is_inside()
-                    || NodeFacts::new(pass, pass.parent(node)).is_fragmented_inline())
-            {
+            } else if facts.is_box() && !facts.is_outside_marker_for_bidi() {
                 let style = StyleValues::for_node(pass, node);
                 let character = if replaced_inline_is_strong(facts, style) {
                     if style.direction() == direction::RTL {

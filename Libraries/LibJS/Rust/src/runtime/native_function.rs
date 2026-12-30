@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::{ControlFlow, Deref};
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -14,18 +13,13 @@ use libjs_abi::Builtin;
 use libjs_abi::direct_getter::{DirectGetter, FieldKind, WrapperLink};
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
-use crate::gc::root::MarkedVec;
 use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
+use crate::layout::function_object::FUNCTION_LENGTH_AND_NAME_SLOTS;
 pub use crate::layout::function_object::{
     DirectGetterFunction, NativeFunction, NativeFunctionTableEntry, NativeFunctionType, RawNativeFunction,
-};
-use crate::layout::function_object::{
-    FUNCTION_LENGTH_AND_NAME_SLOTS, NATIVE_FUNCTION_LAZY_LENGTH_SHIFT, NATIVE_FUNCTION_LAZY_PREFIX_GET,
-    NATIVE_FUNCTION_LAZY_PREFIX_MASK, NATIVE_FUNCTION_LAZY_PREFIX_NONE, NATIVE_FUNCTION_LAZY_PREFIX_SET,
-    NATIVE_FUNCTION_LAZY_PREFIX_SHIFT, NATIVE_FUNCTION_MAX_LAZY_LENGTH, NATIVE_FUNCTION_TABLE_INDEX_MASK,
 };
 use crate::layout::member::Member;
 use crate::layout::object::Object;
@@ -37,14 +31,11 @@ use crate::runtime::class_field_definition::ClassElementName;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject, format_prefixed_fly_name};
+use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, allocate_object};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
-use crate::runtime::shape::Shape;
 
 /// The methods of a NativeFunction that the classes extending it override.
 pub struct NativeFunctionMethods {
@@ -65,13 +56,6 @@ pub static NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFuncti
 };
 
 pub static NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: NativeFunction::internal_get_own_property,
-    // NB: Native functions answer for lazily created "length" and "name" themselves, whatever their shape holds.
-    is_cacheable_for_absence_of: |_, vm, property_key| {
-        *property_key != vm.names.length && *property_key != vm.names.name
-    },
-    eligible_for_own_property_enumeration_fast_path: Some(|object| !object.has_lazy_native_length_and_name()),
-    internal_own_property_keys: NativeFunction::internal_own_property_keys,
     internal_call: Some(NativeFunction::internal_call),
     internal_construct: Some(NativeFunction::internal_construct),
     has_constructor: |_| false,
@@ -84,21 +68,16 @@ pub static NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
 
 define_cell!(NativeFunction, Object, extends: [FunctionObject, Object], methods: NATIVE_FUNCTION_METHODS);
 
-// SAFETY: The realm is the only cell a NativeFunction adds to its FunctionObject; the names are strings.
-unsafe impl Trace for NativeFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.realm.trace(visitor);
-    }
-}
-
-impl Deref for NativeFunction {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
-    }
-}
+// SAFETY: The realm is the only cell a NativeFunction adds to its FunctionObject; the names are strings, and the Object
+//         traces the inline storage.
+libgc_api::trace_fields!(unsafe NativeFunction {
+    base,
+    realm;
+    untraced: inline_named_storage,
+    name,
+    initial_name,
+    raw_native_function_index,
+});
 
 /// as<NativeJavaScriptBackedFunction>(*this): only a NativeJavaScriptBackedFunction needs a function environment.
 fn as_native_javascript_backed_function(function: &NativeFunction) -> Gc<NativeJavaScriptBackedFunction> {
@@ -113,34 +92,7 @@ fn as_native_function(object: &Object) -> &NativeFunction {
     cast_ref(object)
 }
 
-fn lazy_prefix_code(prefix: Option<&str>) -> Option<u32> {
-    match prefix {
-        None => Some(NATIVE_FUNCTION_LAZY_PREFIX_NONE),
-        Some("get") => Some(NATIVE_FUNCTION_LAZY_PREFIX_GET),
-        Some("set") => Some(NATIVE_FUNCTION_LAZY_PREFIX_SET),
-        Some(_) => None,
-    }
-}
-
-fn lazy_length_and_name_parts<'a>(
-    length: i32,
-    name: &'a PropertyKey,
-    prefix: Option<&str>,
-) -> Option<(&'a Utf16FlyString, u32)> {
-    if !name.is_string() || !(0..=NATIVE_FUNCTION_MAX_LAZY_LENGTH).contains(&length) {
-        return None;
-    }
-    let prefix_code = lazy_prefix_code(prefix)?;
-    Some((name.as_string(), prefix_code))
-}
-
 impl NativeFunction {
-    pub fn new_with_shape(class: &'static Class, shape: Gc<Shape>, realm: Gc<Realm>, builtin: Option<Builtin>) -> Self {
-        let base = FunctionObject::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::No);
-        base.set_builtin(builtin);
-        Self::from_function_object(base, None, realm)
-    }
-
     pub fn new_with_realm(
         vm: &Vm,
         class: &'static Class,
@@ -150,6 +102,25 @@ impl NativeFunction {
     ) -> NativeFunction {
         let base =
             FunctionObject::new_with_prototype(vm, class, realm, prototype, MayInterfereWithIndexedPropertyAccess::No);
+        base.set_builtin(builtin);
+        Self::from_function_object(base, None, realm)
+    }
+
+    /// A native function of `realm` with the realm's shape of native functions, whose "length" and "name" are
+    /// undefined until initialize_name_and_length() sets them.
+    ///
+    /// OPTIMIZATION: The function gets that shape at once, rather than first the shape of functions with
+    ///               %Function.prototype% and no properties, which nothing else keeps alive.
+    pub(crate) fn new_with_native_function_shape(
+        class: &'static Class,
+        realm: Gc<Realm>,
+        builtin: Option<Builtin>,
+    ) -> NativeFunction {
+        let base = FunctionObject::new_with_shape(
+            class,
+            realm.native_function_shape(),
+            MayInterfereWithIndexedPropertyAccess::No,
+        );
         base.set_builtin(builtin);
         Self::from_function_object(base, None, realm)
     }
@@ -210,24 +181,11 @@ impl NativeFunction {
         // 1. If realm is not present, set realm to the current Realm Record.
         let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
 
+        // 2. If prototype is not present, set prototype to realm.[[Intrinsics]].[[%Function.prototype%]].
+        // NB: That is the prototype of the realm's shape of native functions, which the function gets.
+
         // 3. Let internalSlotsList be a List containing the names of all the internal slots that 10.3 requires for the built-in function object that is about to be created.
         // 4. Append to internalSlotsList the elements of additionalInternalSlotsList.
-
-        if let Some((fly_name, prefix_code)) = lazy_length_and_name_parts(length, name, prefix) {
-            let function = CapturingNativeFunction::create(
-                vm,
-                NativeFunction::new_with_shape(
-                    CapturingNativeFunction::CLASS,
-                    realm.native_function_lazy_shape(),
-                    realm,
-                    builtin,
-                ),
-                captures,
-                behaviour,
-            );
-            function.initialize_lazy_length_and_name(length, fly_name, prefix_code);
-            return function;
-        }
 
         // 5. Let func be a new built-in function object that, when called, performs the action described by behaviour using the provided arguments as the values of the corresponding parameters specified by behaviour. The new function object has internal slots whose names are the elements of internalSlotsList, and an [[InitialName]] internal slot.
         // 6. Set func.[[Prototype]] to prototype.
@@ -236,22 +194,56 @@ impl NativeFunction {
         // 9. Set func.[[InitialName]] to null.
         let function = CapturingNativeFunction::create(
             vm,
-            NativeFunction::new_with_shape(
-                CapturingNativeFunction::CLASS,
-                realm.native_function_shape(),
-                realm,
-                builtin,
-            ),
+            NativeFunction::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, builtin),
             captures,
             behaviour,
         );
 
+        function.initialize_name_and_length(vm, realm, Value::from_i32(length), name, prefix)
+    }
+
+    pub fn create_with_constructor<C: Trace + 'static>(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        captures: C,
+        call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
+        construct: Option<NativeConstructor<C>>,
+        length: f64,
+        name: &PropertyKey,
+    ) -> Gc<NativeFunction> {
+        let function = allocate_object(vm, |_| CapturingNativeFunction {
+            base: Self::new_with_native_function_shape(CapturingNativeFunction::CLASS, realm, None),
+            native_function: Box::new(ConstructorBehaviour {
+                captures,
+                call,
+                construct,
+            }),
+        });
+        function
+            .base
+            .initialize_name_and_length(vm, realm, Value::from_f64(length), name, None)
+    }
+
+    fn initialize_name_and_length(
+        &self,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        length: Value,
+        name: &PropertyKey,
+        prefix: Option<&str>,
+    ) -> Gc<NativeFunction> {
         // 10. Perform SetFunctionLength(func, length).
-        // 11-12. Perform SetFunctionName(func, name [, prefix]).
-        function.initialize_eager_length_and_name(vm, realm, length, name, prefix);
+        self.initialize_direct(realm.native_function_length_offset(), length);
+
+        // 11. If prefix is not present, then
+        //     a. Perform SetFunctionName(func, name).
+        // 12. Else,
+        //     a. Perform SetFunctionName(func, name, prefix).
+        let function_name = self.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
+        self.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
 
         // 13. Return func.
-        function
+        self.as_native_function_gc()
     }
 
     /// CreateBuiltinFunction(behaviour, length, "", « »).
@@ -315,6 +307,22 @@ impl NativeFunction {
         })
     }
 
+    /// The entry at which JIT code constructs this function with itself as the new target, in the frame of a call of
+    /// it that it built like `internal_construct()` builds the frame of the construct, or nothing if it is no
+    /// constructor or its frame needs a function environment.
+    #[cfg(feature = "jit")]
+    pub(crate) fn construct_entry(&self) -> RawNativeFunctionPointer {
+        if !self.has_constructor() || self.function_environment_needed() {
+            return None;
+        }
+        crate::raw_native!(|vm| {
+            let function = vm.active_function_object().expect("the native frame has its function");
+            let native_function: &NativeFunction = cast_ref(&*function);
+            // NB: Step 10 of [[Construct]] (see internal_construct()), with the function as the new target.
+            native_function.construct(vm, function).map(Value::from_object)
+        })
+    }
+
     pub fn as_native_function_gc(&self) -> Gc<NativeFunction> {
         Gc::from_ref(self)
     }
@@ -332,9 +340,13 @@ impl NativeFunction {
         this_argument: Value,
     ) -> ThrowCompletionOr<Value> {
         let function = as_native_function(object);
-        Self::call_with_context(function, vm, callee_context, this_argument, function.methods())
+        let methods = function.methods();
+        Self::call_with_context(function, vm, callee_context, this_argument, methods, || {
+            (methods.call)(function, vm)
+        })
     }
 
+    /// [[Call]] of `function` in `callee_context`, where `steps` evaluate F.
     #[inline]
     fn call_with_context(
         function: &NativeFunction,
@@ -342,6 +354,7 @@ impl NativeFunction {
         callee_context: &ExecutionContext,
         this_argument: Value,
         methods: &'static NativeFunctionMethods,
+        steps: impl FnOnce() -> ThrowCompletionOr<Value>,
     ) -> ThrowCompletionOr<Value> {
         // 1. Let callerContext be the running execution context.
         let caller_context = vm
@@ -394,7 +407,7 @@ impl NativeFunction {
         vm.push_execution_context_in_realm(NonNull::from(callee_context), Some(function.realm()));
 
         // 10. Let result be the Completion Record that is the result of evaluating F in a manner that conforms to the specification of F. thisArgument is the this value, argumentsList provides the named parameters, and the NewTarget value is undefined.
-        let result = (methods.call)(function, vm);
+        let result = steps();
 
         // 11. Remove calleeContext from the execution context stack and restore callerContext as the running execution context.
         vm.pop_execution_context();
@@ -494,126 +507,11 @@ impl NativeFunction {
     }
 
     pub fn initial_name(&self) -> Option<Utf16FlyString> {
-        let encoded = self.raw_native_function_index.get();
-        let prefix_code = (encoded >> NATIVE_FUNCTION_LAZY_PREFIX_SHIFT) & NATIVE_FUNCTION_LAZY_PREFIX_MASK;
-        if prefix_code != NATIVE_FUNCTION_LAZY_PREFIX_NONE
-            && let Some(base) = self.initial_name.get()
-        {
-            let prefix = match prefix_code {
-                NATIVE_FUNCTION_LAZY_PREFIX_GET => "get",
-                NATIVE_FUNCTION_LAZY_PREFIX_SET => "set",
-                _ => unreachable!("{prefix_code} is not a lazy native function name prefix"),
-            };
-            let prefixed = format_prefixed_fly_name(prefix, &base);
-            self.initial_name.set(Some(prefixed.clone()));
-            self.raw_native_function_index
-                .set(encoded & !(NATIVE_FUNCTION_LAZY_PREFIX_MASK << NATIVE_FUNCTION_LAZY_PREFIX_SHIFT));
-            return Some(prefixed);
-        }
         self.initial_name.get()
     }
 
     pub fn set_initial_name(&self, initial_name: Utf16FlyString) {
         self.initial_name.set(Some(initial_name));
-    }
-
-    fn initialize_lazy_length_and_name(&self, length: i32, fly_name: &Utf16FlyString, prefix_code: u32) {
-        let table_index = self.raw_native_function_index.get() & NATIVE_FUNCTION_TABLE_INDEX_MASK;
-        debug_assert!((0..=NATIVE_FUNCTION_MAX_LAZY_LENGTH).contains(&length));
-        debug_assert!(prefix_code <= NATIVE_FUNCTION_LAZY_PREFIX_MASK);
-        let encoded = table_index
-            | (prefix_code << NATIVE_FUNCTION_LAZY_PREFIX_SHIFT)
-            | ((length as u32) << NATIVE_FUNCTION_LAZY_LENGTH_SHIFT);
-        self.initial_name.set(Some(fly_name.clone()));
-        self.raw_native_function_index.set(encoded);
-        self.set_has_lazy_native_length_and_name();
-    }
-
-    fn initialize_eager_length_and_name(
-        &self,
-        vm: &Vm,
-        realm: Gc<Realm>,
-        length: i32,
-        name: &PropertyKey,
-        prefix: Option<&str>,
-    ) {
-        self.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
-        let function_name = self.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
-        self.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
-    }
-
-    #[inline(always)]
-    pub(crate) fn reify_length_and_name(&self, vm: &Vm) {
-        if self.has_lazy_native_length_and_name() {
-            self.reify_lazy_length_and_name(vm);
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
-        if self.has_lazy_native_length_and_name()
-            && (*property_key == vm.names.length || *property_key == vm.names.name)
-        {
-            self.reify_lazy_length_and_name(vm);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reify_lazy_length_and_name(&self, vm: &Vm) {
-        let encoded = self.raw_native_function_index.get();
-        let length = (encoded >> NATIVE_FUNCTION_LAZY_LENGTH_SHIFT) as i32;
-        let full_name = self.initial_name().unwrap_or_default();
-        self.clear_has_lazy_native_length_and_name();
-        self.raw_native_function_index
-            .set(encoded & NATIVE_FUNCTION_TABLE_INDEX_MASK);
-
-        let name_string = PrimitiveString::create_from_fly_string(vm, &full_name);
-        let old_shape = self.shape();
-        old_shape.mark_unstable(vm);
-        let realm = old_shape.realm();
-        let length_value = Value::from_i32(length);
-        let name_value = Value::from_string(name_string);
-
-        if old_shape == realm.native_function_lazy_shape() {
-            self.unsafe_set_shape(realm.native_function_shape());
-            self.initialize_direct(realm.native_function_length_offset(), length_value);
-            self.initialize_direct(realm.native_function_name_offset(), name_value);
-            return;
-        }
-
-        // Slow path: properties were added or the prototype changed before "length"/"name" was materialized.
-        let mut shape = realm.native_function_shape();
-        if shape.prototype() != old_shape.prototype() {
-            shape = shape.create_prototype_transition(vm, old_shape.prototype());
-        }
-        let property_count = old_shape.property_count() as usize;
-        let property_keys = MarkedVec::with_capacity(vm, property_count);
-        let mut property_attributes = Vec::with_capacity(property_count);
-        old_shape.for_each_property_in_insertion_order(|property_key, metadata| {
-            property_keys.push(property_key.clone());
-            property_attributes.push(metadata.attributes);
-            ControlFlow::Continue(())
-        });
-        for (position, attributes) in property_attributes.into_iter().enumerate() {
-            let property_key = property_keys.get(position).expect("the position is in bounds");
-            shape = shape.create_put_transition(vm, &property_key, attributes);
-        }
-        self.insert_named_properties(shape, 0, &[length_value, name_value]);
-    }
-
-    fn internal_get_own_property(
-        object: &Object,
-        vm: &Vm,
-        property_key: &PropertyKey,
-    ) -> ThrowCompletionOr<Option<PropertyDescriptor>> {
-        as_native_function(object).reify_lazy_property(vm, property_key);
-        object.ordinary_get_own_property(vm, property_key)
-    }
-
-    fn internal_own_property_keys<'vm>(object: &Object, vm: &'vm Vm) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
-        as_native_function(object).reify_length_and_name(vm);
-        object.ordinary_own_property_keys(vm)
     }
 }
 
@@ -626,6 +524,14 @@ impl FunctionObject {
 /// The behaviour of a native function that captures state, which a CapturingNativeFunction calls.
 pub trait NativeFunctionBehaviour: Trace + 'static {
     fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value>;
+
+    fn has_constructor(&self) -> bool {
+        false
+    }
+
+    fn construct(&self, _vm: &Vm, _new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        unreachable!("this behaviour has no constructor")
+    }
 
     /// The state the behaviour captures.
     fn captures(&self) -> &dyn core::any::Any;
@@ -659,6 +565,35 @@ where
     }
 }
 
+type NativeConstructor<C> = fn(&Vm, &C, Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>>;
+
+#[derive(Trace)]
+struct ConstructorBehaviour<C: Trace> {
+    captures: C,
+    #[gc(untraced)]
+    call: fn(&Vm, &C) -> ThrowCompletionOr<Value>,
+    #[gc(untraced)]
+    construct: Option<NativeConstructor<C>>,
+}
+
+impl<C: Trace + 'static> NativeFunctionBehaviour for ConstructorBehaviour<C> {
+    fn call(&self, vm: &Vm) -> ThrowCompletionOr<Value> {
+        (self.call)(vm, &self.captures)
+    }
+
+    fn has_constructor(&self) -> bool {
+        self.construct.is_some()
+    }
+
+    fn construct(&self, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        self.construct.expect("the function is a constructor")(vm, &self.captures, new_target)
+    }
+
+    fn captures(&self) -> &dyn core::any::Any {
+        &self.captures
+    }
+}
+
 /// A native function whose behaviour captures state.
 #[repr(C)]
 #[derive(Trace)]
@@ -669,10 +604,18 @@ struct CapturingNativeFunction {
 
 static CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFunctionMethods {
     call: CapturingNativeFunction::call,
+    construct: |function, vm, new_target| {
+        let function: &CapturingNativeFunction = cast_ref(function);
+        function.native_function.construct(vm, new_target)
+    },
     ..NATIVE_FUNCTION_VIRTUAL_METHODS
 };
 
 static CAPTURING_NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
+    has_constructor: |object| {
+        let function: &CapturingNativeFunction = cast_ref(object);
+        function.native_function.has_constructor()
+    },
     native_function: Some(&CAPTURING_NATIVE_FUNCTION_VIRTUAL_METHODS),
     ..NATIVE_FUNCTION_METHODS
 };
@@ -711,19 +654,16 @@ impl CapturingNativeFunction {
     }
 }
 
-impl Deref for CapturingNativeFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 /// Defines the class of a NativeFunction subclass that is a constructor, which overrides call(), construct() and
 /// has_constructor(). The type keeps its NativeFunction in a field named `base` and derefs to it.
 macro_rules! define_native_function_class {
     ($type:ident, initialize: $initialize:expr, call: $call:expr, construct: $construct:expr) => {
         const _: () = {
+            use $crate::gc::class::define_cell;
+            use $crate::layout::object::Object;
+            use $crate::runtime::function_object::FunctionObject;
+            use $crate::runtime::native_function::NativeFunction;
+
             static VIRTUAL_METHODS: $crate::runtime::native_function::NativeFunctionMethods =
                 $crate::runtime::native_function::NativeFunctionMethods {
                     call: $call,
@@ -743,18 +683,62 @@ macro_rules! define_native_function_class {
                 methods: METHODS
             );
         };
-
-        impl core::ops::Deref for $type {
-            type Target = $crate::runtime::native_function::NativeFunction;
-
-            fn deref(&self) -> &$crate::runtime::native_function::NativeFunction {
-                &self.base
-            }
-        }
     };
 }
 
 pub(crate) use define_native_function_class;
+
+/// Defines the type, the class and create() of a constructor with the name `NAMES.$name`, whose prototype is
+/// %Function.prototype%. The type has initialize(), which defines the properties of the constructor, call() and
+/// construct(). `requires_new` defines a call() that throws a TypeError, which names the constructor as it says.
+macro_rules! define_constructor {
+    ($type:ident, $name:ident $(, requires_new: $name_in_error:literal)?) => {
+        #[repr(C)]
+        #[derive(libgc_api::Trace)]
+        pub struct $type {
+            base: $crate::runtime::native_function::NativeFunction,
+        }
+
+        $crate::runtime::native_function::define_native_function_class!(
+            $type,
+            initialize: $type::initialize,
+            call: $type::call,
+            construct: $type::construct
+        );
+
+        impl $type {
+            pub fn create(
+                vm: &$crate::interpreter::vm::Vm,
+                realm: $crate::layout::cell::Gc<$crate::runtime::realm::Realm>,
+            ) -> $crate::layout::cell::Gc<$type> {
+                realm.create_object(vm, |_| $type {
+                    base: $crate::runtime::native_function::NativeFunction::new_with_prototype(
+                        vm,
+                        <$type as $crate::gc::class::GcCell>::CLASS,
+                        realm,
+                        realm.function_prototype(),
+                        Some($crate::runtime::common_property_names::NAMES.$name.as_string().clone()),
+                    ),
+                })
+            }
+
+            $(
+                fn call(
+                    _: &$crate::runtime::native_function::NativeFunction,
+                    vm: &$crate::interpreter::vm::Vm,
+                ) -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> {
+                    vm.throw_completion(
+                        $crate::runtime::error::ErrorKind::TypeError,
+                        $crate::runtime::error_types::ErrorType::ConstructorWithoutNew,
+                        &[&$name_in_error],
+                    )
+                }
+            )?
+        }
+    };
+}
+
+pub(crate) use define_constructor;
 
 impl RawNativeFunctionResult {
     pub fn from_completion(completion: ThrowCompletionOr<Value>) -> Self {
@@ -768,6 +752,11 @@ impl RawNativeFunctionResult {
                 variant: 1,
             },
         }
+    }
+
+    /// The value of the completion, whether it is normal or throws.
+    pub fn value(&self) -> Value {
+        Value::from_bits(self.payload)
     }
 
     pub fn into_completion(self) -> ThrowCompletionOr<Value> {
@@ -798,11 +787,35 @@ pub fn call_raw_native_function(function: RawNativeFunctionPointer, vm: &Vm) -> 
     result.into_completion()
 }
 
-/// Turns a `fn(&Vm) -> ThrowCompletionOr<Value>` into the RawNativeFunctionPointer the interpreter calls a raw native
-/// function through, with the calling convention of LibJS's NativeFunctionPointer on the target. Embedders reach it
-/// as api::raw_native.
+/// Turns a `fn(&Vm) -> RawNativeFunctionResult` into the RawNativeFunctionPointer the interpreter calls a raw native
+/// function through, with the calling convention of LibJS's NativeFunctionPointer on the target: for a function that
+/// has its completion in that form already, which it hands on as it is. Embedders reach it as
+/// api::raw_native_returning_result.
+///
+/// With an argument, the thunk calls `$function`, an `extern "C" fn(&Vm, A) -> RawNativeFunctionResult`, with the VM
+/// and the argument, and hands on its completion without handling it as a Rust value, so that the call can be a jump.
 #[macro_export]
-macro_rules! raw_native {
+macro_rules! raw_native_returning_result {
+    ($function:path, $argument:expr) => {{
+        #[cfg(not(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows")))]
+        unsafe extern "C" fn raw_native_thunk(
+            vm: *mut core::ffi::c_void,
+        ) -> $crate::layout_forward::RawNativeFunctionResult {
+            // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
+            $function(unsafe { &*vm.cast::<$crate::interpreter::vm::Vm>() }, $argument)
+        }
+        #[cfg(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows"))]
+        unsafe extern "C" fn raw_native_thunk(
+            result: *mut $crate::layout_forward::RawNativeFunctionResult,
+            vm: *mut core::ffi::c_void,
+        ) {
+            // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on, and room for the
+            //         result.
+            unsafe { result.write($function(&*vm.cast::<$crate::interpreter::vm::Vm>(), $argument)) };
+        }
+        let pointer: $crate::layout_forward::RawNativeFunctionPointer = Some(raw_native_thunk);
+        pointer
+    }};
     ($function:expr) => {{
         #[cfg(not(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows")))]
         unsafe extern "C" fn raw_native_thunk(
@@ -810,11 +823,9 @@ macro_rules! raw_native {
         ) -> $crate::layout_forward::RawNativeFunctionResult {
             // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
             let vm = unsafe { &*vm.cast::<$crate::interpreter::vm::Vm>() };
-            let function: fn(
-                &$crate::interpreter::vm::Vm,
-            )
-                -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> = $function;
-            $crate::layout_forward::RawNativeFunctionResult::from_completion(function(vm))
+            let function: fn(&$crate::interpreter::vm::Vm) -> $crate::layout_forward::RawNativeFunctionResult =
+                $function;
+            function(vm)
         }
         #[cfg(any(all(target_arch = "x86_64", target_vendor = "apple"), target_os = "windows"))]
         unsafe extern "C" fn raw_native_thunk(
@@ -823,20 +834,32 @@ macro_rules! raw_native {
         ) {
             // SAFETY: The interpreter and RawNativeFunction::call pass the VM the function runs on.
             let vm = unsafe { &*vm.cast::<$crate::interpreter::vm::Vm>() };
-            let function: fn(
-                &$crate::interpreter::vm::Vm,
-            )
-                -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> = $function;
+            let function: fn(&$crate::interpreter::vm::Vm) -> $crate::layout_forward::RawNativeFunctionResult =
+                $function;
             // SAFETY: The caller passes room for the result.
-            unsafe {
-                result.write($crate::layout_forward::RawNativeFunctionResult::from_completion(
-                    function(vm),
-                ))
-            };
+            unsafe { result.write(function(vm)) };
         }
         let pointer: $crate::layout_forward::RawNativeFunctionPointer = Some(raw_native_thunk);
         pointer
     }};
+}
+
+/// Turns a `fn(&Vm) -> ThrowCompletionOr<Value>` into the RawNativeFunctionPointer the interpreter calls a raw native
+/// function through, with the calling convention of LibJS's NativeFunctionPointer on the target. Embedders reach it
+/// as api::raw_native.
+#[macro_export]
+macro_rules! raw_native {
+    ($function:expr) => {
+        $crate::raw_native_returning_result!(
+            |vm: &$crate::interpreter::vm::Vm| -> $crate::layout_forward::RawNativeFunctionResult {
+                let function: fn(
+                    &$crate::interpreter::vm::Vm,
+                )
+                    -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> = $function;
+                $crate::layout_forward::RawNativeFunctionResult::from_completion(function(vm))
+            }
+        )
+    };
 }
 
 pub(crate) use crate::raw_native;
@@ -859,39 +882,9 @@ define_cell!(
 );
 
 // SAFETY: The index is a number; everything else is the NativeFunction's.
-unsafe impl Trace for RawNativeFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
-
-impl Deref for RawNativeFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
+libgc_api::trace_fields!(unsafe RawNativeFunction { base });
 
 impl RawNativeFunction {
-    pub fn new_with_shape(
-        vm: &Vm,
-        class: &'static Class,
-        native_function: RawNativeFunctionPointer,
-        shape: Gc<Shape>,
-        realm: Gc<Realm>,
-        builtin: Option<Builtin>,
-    ) -> RawNativeFunction {
-        let base = NativeFunction::new_with_shape(class, shape, realm, builtin);
-        base.set_is_raw_native_function();
-        base.raw_native_function_index
-            .set(vm.register_native_function(NativeFunctionTableEntry {
-                function: native_function,
-                function_type: NativeFunctionType::RawNativeFunction,
-            }));
-        RawNativeFunction { base }
-    }
-
     pub fn new_with_realm(
         vm: &Vm,
         class: &'static Class,
@@ -940,32 +933,14 @@ impl RawNativeFunction {
     ) -> Gc<RawNativeFunction> {
         let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
 
-        if let Some((fly_name, prefix_code)) = lazy_length_and_name_parts(length, name, prefix) {
-            let function = allocate_object(vm, |_| {
-                Self::new_with_shape(
-                    vm,
-                    Self::CLASS,
-                    behaviour,
-                    realm.native_function_lazy_shape(),
-                    realm,
-                    builtin,
-                )
-            });
-            function.initialize_lazy_length_and_name(length, fly_name, prefix_code);
-            return function;
-        }
-
+        let prototype = realm.function_prototype();
         let function = allocate_object(vm, |_| {
-            Self::new_with_shape(
-                vm,
-                Self::CLASS,
-                behaviour,
-                realm.native_function_shape(),
-                realm,
-                builtin,
-            )
+            Self::new_with_realm(vm, Self::CLASS, behaviour, Some(prototype), realm, builtin)
         });
-        function.initialize_eager_length_and_name(vm, realm, length, name, prefix);
+        function.unsafe_set_shape(realm.native_function_shape());
+        function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
+        let function_name = function.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
+        function.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
         function
     }
 
@@ -989,7 +964,27 @@ impl RawNativeFunction {
 
     #[inline]
     pub(crate) fn call_getter(&self, vm: &Vm, context: &ExecutionContext, receiver: Value) -> ThrowCompletionOr<Value> {
-        NativeFunction::call_with_context(self, vm, context, receiver, &RAW_NATIVE_FUNCTION_VIRTUAL_METHODS)
+        self.call_with_steps(vm, context, receiver, |vm| RawNativeFunction::call(self, vm))
+    }
+
+    /// [[Call]] of this function in `context`, with `steps` in place of the steps of the function: they run in the
+    /// frame of the function, with its realm, as part of it.
+    #[inline]
+    pub(crate) fn call_with_steps(
+        &self,
+        vm: &Vm,
+        context: &ExecutionContext,
+        this_argument: Value,
+        steps: impl FnOnce(&Vm) -> ThrowCompletionOr<Value>,
+    ) -> ThrowCompletionOr<Value> {
+        NativeFunction::call_with_context(
+            self,
+            vm,
+            context,
+            this_argument,
+            &RAW_NATIVE_FUNCTION_VIRTUAL_METHODS,
+            || steps(vm),
+        )
     }
 
     fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -1012,19 +1007,7 @@ define_cell!(
 );
 
 // SAFETY: The offsets are numbers; everything else is the RawNativeFunction's.
-unsafe impl Trace for DirectGetterFunction {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
-
-impl Deref for DirectGetterFunction {
-    type Target = RawNativeFunction;
-
-    fn deref(&self) -> &RawNativeFunction {
-        &self.base
-    }
-}
+libgc_api::trace_fields!(unsafe DirectGetterFunction { base; untraced: descriptor });
 
 impl DirectGetterFunction {
     pub fn create(
@@ -1036,32 +1019,28 @@ impl DirectGetterFunction {
         descriptor: &'static DirectGetter,
         prefix: Option<&str>,
     ) -> Gc<DirectGetterFunction> {
-        if let Some((fly_name, prefix_code)) = lazy_length_and_name_parts(length, name, prefix) {
-            let function = allocate_object(vm, |_| {
-                Self::new_with_shape(vm, behaviour, realm.native_function_lazy_shape(), realm, descriptor)
-            });
-            function.initialize_lazy_length_and_name(length, fly_name, prefix_code);
-            return function;
-        }
-
         let function = allocate_object(vm, |_| {
-            Self::new_with_shape(vm, behaviour, realm.native_function_shape(), realm, descriptor)
+            Self::new(vm, behaviour, realm.function_prototype(), realm, descriptor)
         });
-        function.initialize_eager_length_and_name(vm, realm, length, name, prefix);
+        function.unsafe_set_shape(realm.native_function_shape());
+        function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
+        let function_name = function.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
+        function.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
         function
     }
 
-    fn new_with_shape(
+    fn new(
         vm: &Vm,
         native_function: RawNativeFunctionPointer,
-        shape: Gc<Shape>,
+        prototype: Gc<Object>,
         realm: Gc<Realm>,
         descriptor: &'static DirectGetter,
     ) -> DirectGetterFunction {
-        let base = RawNativeFunction::new_with_shape(vm, Self::CLASS, native_function, shape, realm, None);
+        let base = RawNativeFunction::new_with_realm(vm, Self::CLASS, native_function, Some(prototype), realm, None);
         let aligned = |offset: u32| offset.is_multiple_of(size_of::<usize>() as u32);
         assert!(aligned(descriptor.wrapper_implementation));
         assert!(aligned(descriptor.wrappers.main_world_wrapper) && aligned(descriptor.wrappers.weak_impl_value));
+        assert!(descriptor.receiver_wrapper.is_none_or(aligned));
         let ids = descriptor.class.ids;
         assert_ne!(
             ids.first != 0,

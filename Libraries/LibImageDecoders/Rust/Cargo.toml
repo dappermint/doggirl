@@ -14,8 +14,13 @@ allocator = ["dep:ladybird_allocator"]
 ak = { path = "../../../AK/Rust" }
 jxl = "0.7.4"
 ladybird_allocator = { path = "../../RustAllocator", optional = true }
+libcore_rust = { path = "../../LibCore/Rust" }
+libimagedecoderclient_rust = { path = "../../LibImageDecoderClient/Rust" }
+libipc_rust = { path = "../../LibIPC/Rust" }
+libxml_rust = { path = "../../LibXML/Rust" }
 png = "0.18"
 rustc-demangle = "0.1"
+zune-jpeg = { version = "0.5.19", features = ["arith"] }
 
 [build-dependencies]
 ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }

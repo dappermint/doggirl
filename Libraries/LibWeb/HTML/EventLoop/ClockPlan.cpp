@@ -6,14 +6,13 @@
 
 #include <AK/HashTable.h>
 #include <AK/Math.h>
-#include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineBridge.h>
-#include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/EventLoop/ClockPlan.h>
+#include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Window.h>
@@ -95,9 +94,7 @@ bool hover_lane_is_enabled()
     return enabled;
 }
 
-// The page's cursor, as a hover of the render clock asks it to show the cursor of what it hovers, on the Render
-// thread.
-static Layout::RustFFI::FfiPageCursor ffi_page_cursor(PageCursor& cursor)
+Layout::RustFFI::FfiPageCursor ffi_page_cursor(PageCursor& cursor)
 {
     return {
         .cursor = &cursor,
@@ -106,20 +103,6 @@ static Layout::RustFFI::FfiPageCursor ffi_page_cursor(PageCursor& cursor)
         .request = [](void const* cursor, Layout::RustFFI::StandardCursor standard_cursor) {
             auto& page_cursor = const_cast<PageCursor&>(*static_cast<PageCursor const*>(cursor));
             page_cursor.request(static_cast<Gfx::StandardCursor>(standard_cursor)); },
-    };
-}
-
-// What tells the document's page the link a hover of the render clock is over, on the Render thread.
-static Layout::RustFFI::FfiHoverLinkReporter ffi_hover_link_reporter(DOM::Document& document)
-{
-    document.update_hover_link_base();
-    return {
-        .reporter = &document.hover_link_reporter(),
-        .retain = [](void const* reporter) { static_cast<HoverLinkReporter const*>(reporter)->ref(); },
-        .release = [](void const* reporter) { static_cast<HoverLinkReporter const*>(reporter)->unref(); },
-        .is_link = [](void const* reporter, u32 element) { return static_cast<HoverLinkReporter const*>(reporter)->is_link(element); },
-        .report = [](void const* reporter, u32 element) { const_cast<HoverLinkReporter&>(*static_cast<HoverLinkReporter const*>(reporter)).report(element); },
-        .withdraw = [](void const* reporter) { const_cast<HoverLinkReporter&>(*static_cast<HoverLinkReporter const*>(reporter)).withdraw(); },
     };
 }
 
@@ -249,27 +232,27 @@ bool seal_clock_plan(DOM::Document& document, bool may_plan, u64 update_serial)
                         add_effect_timing(animation);
                 }
             }
-            Optional<Web::EventHandler::SelectionDragForLanes> selection_drag;
+            SelectionDragForLanes selection_drag;
             if (auto navigable = document.navigable())
-                selection_drag = navigable->event_handler().selection_drag_for_lanes(read);
-            auto scrollport = selection_drag.has_value() ? selection_drag->scrollport.value_or(CSSPixelRect {}) : CSSPixelRect {};
+                selection_drag = navigable->event_handler().selection_drag_for_lanes();
             hover = Layout::RustFFI::FfiHoverPlanInputs {
                 .device_pixels_per_css_pixel = document.page().client().device_pixels_per_css_pixel(),
                 .chrome_metrics = document.page().chrome_metrics(),
                 .page_cursor = ffi_page_cursor(document.page().cursor()),
-                .link_reporter = ffi_hover_link_reporter(document),
+                .page_hover_link = &document.page().hover_link(),
+                .document_hover_links = DOM::RustFFI::rust_html_document_hover_links(&document),
                 .effect_timing_nodes = effect_timing_nodes.data(),
                 .effect_timing_identities = effect_timing_identities.data(),
                 .effect_timings = effect_timings.data(),
                 .effect_timing_count = effect_timings.size(),
-                .selection_drag_anchor = selection_drag.has_value() ? selection_drag->anchor.value() : 0,
-                .selection_drag_anchor_offset = selection_drag.has_value() ? selection_drag->anchor_offset : 0,
-                .selection_drag_anchor_child = selection_drag.has_value() ? selection_drag->anchor_child.value() : 0,
+                .selection_drag_anchor = selection_drag.anchor,
+                .selection_drag_anchor_offset = selection_drag.anchor_offset,
+                .selection_drag_anchor_child = selection_drag.anchor_child,
                 .selection_drag_scrollport = {
-                    .x = scrollport.x().to_float(),
-                    .y = scrollport.y().to_float(),
-                    .width = scrollport.width().to_float(),
-                    .height = scrollport.height().to_float(),
+                    .x = selection_drag.scrollport.x().to_float(),
+                    .y = selection_drag.scrollport.y().to_float(),
+                    .width = selection_drag.scrollport.width().to_float(),
+                    .height = selection_drag.scrollport.height().to_float(),
                 },
             };
         }

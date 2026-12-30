@@ -1,0 +1,51 @@
+allow: ""
+allowed info: {"allowed":true,"inIncognitoContext":false}
+denied info: {"allowed":false,"inIncognitoContext":false}
+denied private window: error: Extension does not have permission for incognito mode
+allowed tab: {"incognito":true,"cookieStoreId":"firefox-private"}
+denied tab: error: Invalid tab ID: <tab>
+allowed private windows: true
+denied private windows: false
+allowed stores: ["firefox-default false","firefox-private true"]
+denied stores: ["firefox-default false"]
+navigate: true
+request seen by: allowed, incognito true
+content script of: allowed, inIncognitoContext true
+denied heard: false
+allowed private language: "de"
+denied private language: error: Invalid tab ID: <tab>
+query "firefox-default": {"normal":true,"private":false}
+query "firefox-private": {"normal":false,"private":true}
+query ["other","firefox-private"]: {"normal":false,"private":true}
+query ["firefox-default","firefox-private"]: {"normal":true,"private":true}
+window and tab titles: ["[1] Page","Page"]
+allowed private actions: ["Private","Private",false]
+denied private actions: ["Invalid window ID: <window>","Invalid window ID: <window>","Invalid window ID: <window>"]
+forget in private window: error: Could not find the closed tab in this window
+forget in private window: error: Invalid window ID: <window>
+tab in normal with firefox-default: "firefox-default"
+tab in private with firefox-private: "firefox-private"
+tab in normal with firefox-private: error: Illegal to set private cookieStoreId in a non-private window
+tab in private with firefox-default: error: Illegal to set non-private cookieStoreId in a private window
+tab in normal with unknown: error: Illegal cookieStoreId: unknown
+window with mismatched store: error: Illegal to set private cookieStoreId in a non-private window
+window with mismatched store: error: Illegal to set non-private cookieStoreId in a private window
+window with mismatched store: error: `cookieStoreId` must match the tab's cookieStoreId
+move to normal window: 0
+move to private window: 0
+download in normal with firefox-default: [false,"firefox-default"]
+download in private with firefox-private: [true,"firefox-private"]
+download in normal with firefox-private: error: Illegal to set private cookieStoreId in a non-private window
+download in private with firefox-default: error: Illegal to set non-private cookieStoreId in a private window
+download in normal with unknown: error: Illegal cookieStoreId: unknown
+open options page: true
+options page opened in a new tab: true
+reused blank normal options tab after private open: true
+deny: ""
+revoked private language: error: Invalid tab ID: <tab>
+revoked private actions: ["Invalid window ID: <window>","Invalid window ID: <window>","Invalid window ID: <window>"]
+denied private download: error: private browsing access not allowed
+denied normal download: [false,"firefox-default"]
+revoked private download: error: private browsing access not allowed
+revoked normal download: [false,"firefox-default"]
+after deny tab: error: Invalid tab ID: <tab>

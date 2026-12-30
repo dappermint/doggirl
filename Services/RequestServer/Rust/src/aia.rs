@@ -39,6 +39,13 @@ const FAILED_URL_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 // grow it without limit.
 const MAX_FAILED_URLS: usize = 1024;
 
+/// Whose certificate a TLS connection verifies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Peer {
+    Site,
+    Proxy,
+}
+
 /// The server's certificate that a verification refused, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedCertificate {
@@ -81,6 +88,16 @@ pub struct AiaCollector {
     /// Verification checks the host name instead of curl when an exception may allow a certificate for another name.
     pub checks_host_name: Cell<bool>,
 
+    /// Whether the last TLS connection made is one to the proxy, whose certificate exceptions never apply to.
+    pub is_connecting_to_proxy: Cell<bool>,
+
+    /// Whether OpenSSL fails the handshake when verification refuses a certificate. Otherwise, curl looks at the result
+    /// of the verification once the handshake is done.
+    pub refusal_fails_handshake: Cell<bool>,
+
+    /// Whether the last verification refused a certificate, and so failed the handshake.
+    pub has_failed_handshake: Cell<bool>,
+
     /// The server's certificate, if the last verification refused it, and why.
     pub rejected_certificate: RefCell<Option<RejectedCertificate>>,
 
@@ -98,6 +115,9 @@ impl AiaCollector {
             host,
             port,
             checks_host_name: Cell::new(false),
+            is_connecting_to_proxy: Cell::new(false),
+            refusal_fails_handshake: Cell::new(false),
+            has_failed_handshake: Cell::new(false),
             rejected_certificate: RefCell::default(),
             #[cfg(target_os = "macos")]
             chain_for_system_verifier: RefCell::default(),
@@ -106,6 +126,7 @@ impl AiaCollector {
 
     /// Forgets what the last verification refused, ahead of another attempt.
     pub fn clear_rejection(&self) {
+        self.has_failed_handshake.set(false);
         self.rejected_certificate.take();
         #[cfg(target_os = "macos")]
         self.chain_for_system_verifier.take();
@@ -417,7 +438,20 @@ pub fn explain_system_verifier_refusal(collector: &AiaCollector) {
 
 /// Installed with SSL_CTX_set_cert_verify_callback(). On failure, this records the caIssuers URLs of the failing
 /// certificate for the request layer to fetch and retry.
-unsafe extern "C" fn verify_callback(context: *mut X509_STORE_CTX, collector_data: *mut c_void) -> c_int {
+unsafe extern "C" fn verify_site_callback(context: *mut X509_STORE_CTX, collector_data: *mut c_void) -> c_int {
+    // SAFETY: OpenSSL passes what verify_callback() asks for.
+    unsafe { verify_callback(context, collector_data, Peer::Site) }
+}
+
+/// As verify_site_callback(), for connections to a proxy.
+unsafe extern "C" fn verify_proxy_callback(context: *mut X509_STORE_CTX, collector_data: *mut c_void) -> c_int {
+    // SAFETY: OpenSSL passes what verify_callback() asks for.
+    unsafe { verify_callback(context, collector_data, Peer::Proxy) }
+}
+
+/// # Safety
+/// `context` and `collector_data` must be what OpenSSL passed to a callback that apply_aia_verification() installed.
+unsafe fn verify_callback(context: *mut X509_STORE_CTX, collector_data: *mut c_void, peer: Peer) -> c_int {
     // SAFETY: OpenSSL passes a live context, which nothing else uses until this returns. The argument is null or the
     //         collector that apply_aia_verification() installed this callback with, which the SSL_CTX that verifies
     //         keeps a reference to.
@@ -430,12 +464,20 @@ unsafe extern "C" fn verify_callback(context: *mut X509_STORE_CTX, collector_dat
     let Some(mut context) = context else {
         return 0;
     };
-    verify(&mut context, collector)
+    let result = verify(&mut context, collector, peer);
+    if let Some(collector) = collector {
+        collector
+            .has_failed_handshake
+            .set(result == 0 && collector.refusal_fails_handshake.get());
+    }
+    result
 }
 
 /// Returns what a certificate verification callback does: 1 if the handshake may go on, and 0 if not.
-fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector>) -> c_int {
+fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector>, peer: Peer) -> c_int {
     let is_private = collector.is_some_and(|collector| collector.is_private);
+    // The exceptions and the host name in the collector are those of the site.
+    let site_collector = collector.filter(|_| peer == Peer::Site);
 
     // Offer the fetched intermediates next to the certificates the server sent, as untrusted material to build paths
     // with.
@@ -449,7 +491,7 @@ fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector
     let (mut result, accepted_by_exception) = context.with_additional_untrusted(&untrusted, |context| {
         let result = context.verify();
         let accepted_by_exception =
-            collector.is_some_and(|collector| apply_certificate_exception(context, result, collector));
+            site_collector.is_some_and(|collector| apply_certificate_exception(context, result, collector));
         (result, accepted_by_exception)
     });
     drop(untrusted);
@@ -457,11 +499,11 @@ fn verify(context: &mut VerificationContext<'_>, collector: Option<&AiaCollector
         result = 1;
     }
 
-    let checks_host_name = collector.is_some_and(|collector| collector.checks_host_name.get());
+    let checks_host_name = site_collector.is_some_and(|collector| collector.checks_host_name.get());
 
     // Only the certificate the user trusted may name another host. Fail the handshake for any other, as on macOS curl
     // would otherwise go on to verify the chain with SecTrust, which then doesn't check the name either.
-    if let Some(collector) = collector
+    if let Some(collector) = site_collector
         && checks_host_name
         && !accepted_by_exception
         && !context
@@ -549,8 +591,8 @@ fn collector_ex_data_index() -> c_int {
     })
 }
 
-/// Accepts certificates with user exceptions, and otherwise records the rejected certificate and its errors in the
-/// collector.
+/// Accepts certificates of the site with user exceptions, and otherwise records the rejected certificate and its errors
+/// in the collector. A certificate of the proxy gets neither.
 ///
 /// During verification, any certificate whose issuer we can't find locally or in the cache of fetched intermediates
 /// has its caIssuers URLs appended to the collector's pending URLs (skipping ones already attempted or recently known
@@ -558,7 +600,7 @@ fn collector_ex_data_index() -> c_int {
 ///
 /// # Safety
 /// `ssl_context` must be a live SSL context, and `collector` must point into a live `Rc<AiaCollector>`.
-pub unsafe fn apply_aia_verification(ssl_context: *mut SSL_CTX, collector: *const AiaCollector) {
+pub unsafe fn apply_aia_verification(ssl_context: *mut SSL_CTX, collector: *const AiaCollector, peer: Peer) {
     // The ex-data slot owns the reference taken here, and collector_ex_data_free() releases it when the SSL_CTX goes
     // away. On a failed set, the pointer isn't stored, so nothing would ever release it. Hand it back here.
     // SAFETY: The caller gave a live context and a collector that an Rc owns. The slot only ever holds a collector
@@ -570,13 +612,21 @@ pub unsafe fn apply_aia_verification(ssl_context: *mut SSL_CTX, collector: *cons
             Rc::decrement_strong_count(collector);
             return;
         }
-        SSL_CTX_set_cert_verify_callback(ssl_context, Some(verify_callback), collector.cast_mut().cast());
+        let callback = match peer {
+            Peer::Site => verify_site_callback,
+            Peer::Proxy => verify_proxy_callback,
+        };
+        SSL_CTX_set_cert_verify_callback(ssl_context, Some(callback), collector.cast_mut().cast());
+        (*collector).is_connecting_to_proxy.set(peer == Peer::Proxy);
 
         // The verify mode may be SSL_VERIFY_NONE, with curl only looking at the verification result once the handshake
         // is done. Then a host name mismatch found during verification has to fail the handshake.
-        if (*collector).checks_host_name.get() {
+        if peer == Peer::Site && (*collector).checks_host_name.get() {
             SSL_CTX_set_verify(ssl_context, SSL_VERIFY_PEER, SSL_CTX_get_verify_callback(ssl_context));
         }
+        (*collector)
+            .refusal_fails_handshake
+            .set(SSL_CTX_get_verify_mode(ssl_context) != SSL_VERIFY_NONE);
     }
 }
 
@@ -608,23 +658,12 @@ rlwV+CbAPcABgP5ktbYmt7Ho0zaKWSuDSI/EeA==
 -----END CERTIFICATE-----";
 
     fn decode_base64(base64: &str) -> Vec<u8> {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut bytes = Vec::new();
-        let mut bits = 0u32;
-        let mut bit_count = 0;
-        for character in base64.bytes().filter(|&character| character != b'=') {
-            let value = ALPHABET
-                .iter()
-                .position(|&candidate| candidate == character)
-                .expect("a fixture is in the base64 alphabet");
-            bits = (bits << 6) | value as u32;
-            bit_count += 6;
-            if bit_count >= 8 {
-                bit_count -= 8;
-                bytes.push((bits >> bit_count) as u8);
-            }
-        }
-        bytes
+        ak::base64::decode(
+            ak::Utf16View::Latin1(base64.as_bytes()),
+            ak::base64::Alphabet::Standard,
+            ak::base64::LastChunkHandling::Strict,
+        )
+        .expect("a fixture is valid base64")
     }
 
     fn parse_der(base64: &str) -> Certificate {

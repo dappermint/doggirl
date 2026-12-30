@@ -11,8 +11,8 @@ use crate::css::css_enums::{content_visibility, white_space_collapse};
 use crate::css::style::RecordDemand;
 use crate::css::style::RetainedState;
 use crate::css::style::bridge::{
-    ElementBoxKind, FfiDemandedPseudoElement, FfiPseudoElementRecordDemand, answer_record_demand,
-    element_adjustment_fact, element_construction_fact,
+    ElementBoxKind, FfiDemandedPseudoElement, PseudoElementRecordDemand, answer_record_demand, element_adjustment_fact,
+    element_construction_fact,
 };
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle};
@@ -59,7 +59,10 @@ pub(crate) struct TreeBuilderState {
     /// The boxes whose `::first-letter` is split out again once the build is over, see
     /// [`list_unit::split_first_letters_again`].
     first_letter_owners_to_split_again: Vec<StyleNodeID>,
-    /// Whether the build changed the quote depth of boxes it kept, which only a build of every box finds again.
+    /// The first owners of counters that the last child list planned again kept after each place where it changed.
+    counter_owners_kept_after_changes: Vec<crate::layout::counters::CounterOwner>,
+    /// Whether the build changed the quote depth of boxes it kept, or a counter value one of them shows, which only a
+    /// build of every box finds again.
     asks_for_every_box_again: bool,
     /// Whether the build reached an element no style update settled, which it built no box for.
     reached_unstyled_element: bool,
@@ -111,6 +114,9 @@ pub(crate) fn used_display_of_node(data: &NodeData, display: FfiDisplay) -> FfiD
 /// The display the box of `kind`, with construction flags `flags`, uses for `display`, the computed display of its
 /// element or pseudo-element.
 pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDisplay) -> FfiDisplay {
+    if matches!(kind, NodeKind::BreakNode | NodeKind::WordBreakOpportunityNode) {
+        return FfiDisplay::inline();
+    }
     // https://svgwg.org/svg2-draft/painting.html#RenderingMarkers
     // ‘marker’ elements are available for referencing even when the display property on the ‘marker’ element or any of
     // its ancestors is set to none.
@@ -119,6 +125,10 @@ pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDispla
     }
     use crate::css::css_enums::{display_inside, display_outside};
     let flow = |outside| FfiDisplay::outside_and_inside(outside, display_inside::FLOW, false);
+    // NB: A line break opportunity stays one whatever its display, so it is never a table or a part of one.
+    if kind == NodeKind::WordBreakOpportunityNode {
+        return flow(display_outside::INLINE);
+    }
     // https://drafts.csswg.org/css-content-3/#content-property
     // NB: A `display: contents` pseudo-element is an inline box holding its contents.
     if display.is_contents() {
@@ -365,11 +375,10 @@ fn topmost_layout_node_of_top_layer_placement(arena: &LayoutNodeArena, layout_no
 /// the caret anchors in and the control takes its baseline from.
 pub(crate) fn text_produces_line_box_fragment_when_empty(
     engine: &RetainedState,
-    text: StyleNodeID,
+    parent: Option<StyleNodeID>,
     is_in_user_agent_shadow_tree: bool,
 ) -> bool {
     use crate::css::style::bridge::element_construction_fact::{IS_EDITING_HOST, IS_HTML_INPUT_ELEMENT};
-    let parent = engine.text_parent(text);
     let parent_is_editing_host = parent
         .filter(|parent| parent.element_index().is_some())
         .is_some_and(|parent| engine.element_construction_facts(parent) & IS_EDITING_HOST != 0);
@@ -567,12 +576,8 @@ impl TreeBuildJob {
 
         // Table fixup can free a rebuilt root after it was recorded, such as whitespace at the edge of a
         // row group, so only the roots that are still live wait for the partial relayout plan.
-        let live_rebuilt_subtree_roots: Vec<NodeSlotId> = state
-            .rebuilt_subtree_roots
-            .iter()
-            .copied()
-            .filter(|root| arena.slot_is_live(*root))
-            .collect();
+        let mut live_rebuilt_subtree_roots = std::mem::take(&mut state.rebuilt_subtree_roots);
+        live_rebuilt_subtree_roots.retain(|&root| arena.slot_is_live(root));
         if traces_build {
             let created = arena.take_live_tree_build_allocations();
             arena.layout_trace.note_tree_build(
@@ -614,6 +619,7 @@ impl TreeBuilderHost<'_> {
     /// whether its subtree survives with it, which only an SVG resource box's does.
     /// `cleared_subtree_root` is the root of the subtree being cleared, or none when the clear is
     /// not bounded to one.
+    #[track_caller]
     fn clear_stale_layout_node(&mut self, node: StyleNodeID, cleared_subtree_root: Option<StyleNodeID>) -> bool {
         let host_calls = self.host_calls();
         let arena = &mut *self.arena;
@@ -628,7 +634,7 @@ impl TreeBuilderHost<'_> {
             {
                 return true;
             }
-            crate::painting::ffi::paintable_cleared_from_node(host_calls, arena, row);
+            crate::painting::ffi::paintable_cleared_from_node(arena, row);
             super::layout_node_arena::prepare_row_for_detach(host_calls, arena, row);
             arena.unbind_row(row);
             let parent = arena.data(row).parent.get();
@@ -690,6 +696,20 @@ pub(crate) fn detach_remaining_rows_for_removal(
             arena.set_needs_full_layout_tree_update(true);
         }
         arena.note_boxes_removed_ahead_of_layout();
+        // NB: The boxes of the pseudo-elements of a `display: contents` element stand in the child list of another box.
+        //     They are gone before that list is planned again, so the plan drops nothing that would lay the box out.
+        if arena.bound_row(node).is_invalid() {
+            for generated_for in [GENERATED_FOR_BEFORE, GENERATED_FOR_AFTER] {
+                let row = arena.bound_pseudo_element_row(node, generated_for);
+                if row.is_invalid() {
+                    continue;
+                }
+                let list_box = list_box_of_entry(arena, arena.list_entry_top_row(row));
+                if !list_box.is_invalid() {
+                    arena.set_needs_layout_update_for_child_list_change(list_box, true);
+                }
+            }
+        }
         clear_synthetic_pseudo_element_boxes(host_calls, arena, node);
     }
     let row = arena.bound_row(node);
@@ -698,16 +718,18 @@ pub(crate) fn detach_remaining_rows_for_removal(
     }
     arena.note_boxes_removed_ahead_of_layout();
     arena.pin_style_record_for_detachment(row);
-    crate::painting::ffi::paintable_cleared_from_node_leaving_ancestors(host_calls, arena, row);
+    arena.clear_committed_box(row);
     let top_layer_placement = topmost_layout_node_of_top_layer_placement(arena, row);
     if !top_layer_placement.is_invalid() {
-        super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, top_layer_placement);
-        let was_attached = arena.detach_from_parent(top_layer_placement);
-        assert!(was_attached, "a top layer placement is a viewport child");
-        host_calls.free_subtree(arena, top_layer_placement);
+        assert!(
+            !arena.data(top_layer_placement).parent.get().is_invalid(),
+            "a top layer placement is a viewport child"
+        );
+        host_calls.retire_subtree(arena, top_layer_placement);
     }
 }
 
+#[track_caller]
 pub(crate) fn clear_synthetic_pseudo_element_boxes(
     host_calls: HostCalls<'_>,
     arena: &mut LayoutNodeArena,
@@ -723,6 +745,7 @@ pub(crate) fn clear_synthetic_pseudo_element_boxes(
 
 /// The pseudo-element of kind `generated_for` on the element `node` gives up its box, subtree and
 /// all.
+#[track_caller]
 fn free_pseudo_element_box(
     host_calls: HostCalls<'_>,
     arena: &mut LayoutNodeArena,
@@ -733,14 +756,7 @@ fn free_pseudo_element_box(
     if row.is_invalid() {
         return;
     }
-    let mut rows = Vec::new();
-    arena.for_each_node_in_layout_subtree_in_pre_order(row, |row| rows.push(row));
-    for row in rows {
-        crate::painting::ffi::paintable_cleared_from_node(host_calls, arena, row);
-    }
-    super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, row);
-    arena.detach_from_parent(row);
-    host_calls.free_subtree(arena, row);
+    host_calls.retire_pseudo_element_subtree(arena, row);
 }
 
 /// Clears every stale layout node in the shadow-including subtree `root` names.
@@ -762,6 +778,7 @@ fn clear_stale_subtree(host: &mut TreeBuilderHost, root: StyleNodeID, scope: Sta
     }
 }
 
+#[track_caller]
 fn clear_stale_node(
     host: &mut TreeBuilderHost,
     node: StyleNodeID,
@@ -782,6 +799,7 @@ fn clear_stale_node(
 
 /// Walks below a node whose own facts the caller already read. Clearing a node's box never moves a
 /// node, so each child's own step carries where the walk goes after it.
+#[track_caller]
 fn clear_stale_subtree_descendants(
     host: &mut TreeBuilderHost,
     facts: StaleWalkFacts,
@@ -795,9 +813,31 @@ fn clear_stale_subtree_descendants(
     let mut child = facts.first_dom_child;
     while let Some(current) = child {
         let child_facts = host.arena().stale_walk_facts(current);
-        clear_stale_node(host, current, child_facts, subtree_root, cleared_subtree_root);
+        if facts.shadow_root.is_none() || !is_slotted_into_top_layer_member(host.arena(), current, subtree_root) {
+            clear_stale_node(host, current, child_facts, subtree_root, cleared_subtree_root);
+        }
         child = child_facts.next_dom_sibling;
     }
+}
+
+/// Whether `node`, a child of a shadow host in the subtree `subtree_root` names, is laid out in the box of a top layer
+/// member of that subtree, which a slot in the member puts it in. Like the member's own box, its boxes are not the
+/// subtree's to clear.
+fn is_slotted_into_top_layer_member(arena: &LayoutNodeArena, node: StyleNodeID, subtree_root: StyleNodeID) -> bool {
+    if arena.top_layer_element(0).is_none() {
+        return false;
+    }
+    let mut ancestor = arena.with_style_store(|engine| engine.assigned_slot_of(node));
+    while let Some(current) = ancestor {
+        if current == subtree_root {
+            return false;
+        }
+        if arena.element_adjustment_facts(Some(current)) & element_adjustment_fact::RENDERED_IN_TOP_LAYER != 0 {
+            return true;
+        }
+        ancestor = arena.flat_tree_parent(current);
+    }
+    false
 }
 
 /// What a layout tree build leaves for its caller: the viewport the tree hangs from. The rebuilt
@@ -1006,7 +1046,7 @@ fn stamp_nested_list_marker_row(
             .pseudo_published_style_record(generator, pseudo_kind_of(GENERATED_FOR_MARKER))
             .or_else(|| {
                 let demand = RecordDemand::PseudoElement(
-                    FfiPseudoElementRecordDemand::ReadOnly,
+                    PseudoElementRecordDemand::ReadOnly,
                     FfiDemandedPseudoElement::Marker,
                     StyleAtomID::NONE,
                 );
@@ -1034,7 +1074,7 @@ fn stamp_nested_list_marker_row(
     slot
 }
 
-/// The row an image of a pseudo-element's generated content is built in, an inline box that takes the style of
+/// The row an image of a pseudo-element's generated content is built in, an inline box that inherits the style of
 /// `style_box`, the pseudo-element's box or the marker it nests.
 fn create_generated_image(
     host: &mut TreeBuilderHost<'_>,
@@ -1046,20 +1086,23 @@ fn create_generated_image(
     // https://drafts.csswg.org/css-content-3/#content-property
     // For <image>, this is an inline anonymous replaced element.
     let style_box_record = host.arena().node_style_record(style_box);
-    let derived = host.arena_mut().derive_style_record_with_display(
+    let derived = host.arena_mut().derive_anonymous_style_record(
         style_box_record,
-        FfiDisplay::outside_and_inside(
-            crate::css::css_enums::display_outside::INLINE,
-            crate::css::css_enums::display_inside::FLOW,
-            false,
-        ),
+        AnonymousStyleKind::GeneratedImage,
+        AnonymousStyleOverrides::default(),
     );
     let slot = host.arena.allocate_unbound();
     host.arena_mut().stamp_anonymous_box(slot, NodeKind::ImageBox, derived);
     host.arena_mut()
         .set_node_generated_for(slot, generated_for_of(pseudo_element), Some(generator));
-    host.arena_mut()
-        .owe_image_resources(slot, OwedImageResources::GeneratedImage { generator, image });
+    host.arena_mut().owe_image_resources(
+        slot,
+        OwedImageResources::GeneratedImage {
+            generator,
+            style_box,
+            image,
+        },
+    );
     slot
 }
 
@@ -1096,18 +1139,28 @@ pub struct CodePointCategoryFacts {
 }
 
 unsafe extern "C" {
-    safe fn unicode_layout_general_category(code_point: u32) -> u8;
+    pub(crate) safe fn unicode_layout_general_category(code_point: u32) -> u8;
 }
 
 // NB: The values of ICU's UCharCategory, which LibUnicode hands back.
-mod general_category {
+pub(crate) mod general_category {
+    pub const UNASSIGNED: u8 = 0;
     pub const UPPERCASE_LETTER: u8 = 1;
     pub const OTHER_LETTER: u8 = 5;
+    pub const NON_SPACING_MARK: u8 = 6;
+    pub const ENCLOSING_MARK: u8 = 7;
+    pub const COMBINING_SPACING_MARK: u8 = 8;
     pub const DECIMAL_DIGIT_NUMBER: u8 = 9;
     pub const OTHER_NUMBER: u8 = 11;
     pub const SPACE_SEPARATOR: u8 = 12;
+    pub const LINE_SEPARATOR: u8 = 13;
+    pub const PARAGRAPH_SEPARATOR: u8 = 14;
+    pub const CONTROL: u8 = 15;
+    pub const FORMAT: u8 = 16;
     pub const DASH_PUNCTUATION: u8 = 19;
     pub const START_PUNCTUATION: u8 = 20;
+    pub const END_PUNCTUATION: u8 = 21;
+    pub const CONNECTOR_PUNCTUATION: u8 = 22;
     pub const OTHER_PUNCTUATION: u8 = 23;
     pub const MATH_SYMBOL: u8 = 24;
     pub const OTHER_SYMBOL: u8 = 27;
@@ -1330,11 +1383,10 @@ impl<'a> TreeBuilderHost<'a> {
         let is_in_user_agent_shadow_tree =
             self.arena().node_flags(slot) & NodeFlag::IsInUserAgentShadowTree as u32 != 0;
         let (produces_line_box_fragment_when_empty, parent_element) = self.arena().with_style_store(|engine| {
+            let parent = engine.text_parent(text);
             (
-                text_produces_line_box_fragment_when_empty(engine, text, is_in_user_agent_shadow_tree),
-                engine
-                    .text_parent(text)
-                    .filter(|parent| parent.element_index().is_some()),
+                text_produces_line_box_fragment_when_empty(engine, parent, is_in_user_agent_shadow_tree),
+                parent.filter(|parent| parent.element_index().is_some()),
             )
         });
         self.arena_mut().set_node_flag(
@@ -1416,8 +1468,10 @@ impl<'a> TreeBuilderHost<'a> {
         let slot = self.arena.allocate_unbound();
         self.arena_mut().stamp_anonymous_box(slot, node_kind, derived);
         self.arena_mut().refresh_insets_use_anchor_functions_flag(slot);
-        // An anonymous inline box takes its style from its parent, so it may name images too.
-        if node_kind == NodeKind::InlineNode {
+        if self
+            .arena()
+            .with_style_store(|engine| engine.style_record_holds_image_values(derived.record))
+        {
             self.arena_mut().owe_image_resources(
                 slot,
                 OwedImageResources::StyleResources {
@@ -1436,10 +1490,12 @@ impl<'a> TreeBuilderHost<'a> {
         self.arena_mut().move_child(child, new_parent, before);
     }
 
+    #[track_caller]
     fn free_unplaced(&mut self, node: UnplacedLayoutNode) {
         self.free_subtree(node.into_slot());
     }
 
+    #[track_caller]
     fn free_subtree(&mut self, node: LayoutNode) {
         self.host_calls().free_subtree(self.arena, node);
     }
@@ -1506,6 +1562,7 @@ impl<'a> TreeBuilderHost<'a> {
         }
     }
 
+    #[track_caller]
     fn remove_nodes(&mut self, nodes: &[LayoutNode]) {
         for &node in nodes {
             let parent = self.parent(node);
@@ -1543,7 +1600,7 @@ pub(crate) fn find_first_letter_in_text(
     next_grapheme_boundary: impl Fn(usize) -> usize,
     code_point_facts: impl Fn(u32) -> CodePointCategoryFacts,
 ) -> FirstLetterTarget {
-    // NB: Matches the first-letter text pattern: (P (Zs|P)*)? (L|N|S) ((Zs|P-(Ps|Pd))* (P-(Ps|Pd))?)?
+    // NB: Matches the first-letter text pattern: (P (Zs|P)*)? (L|N|S) ((Zs|P-(Ps|Pd))* P-(Ps|Pd))?
 
     let code_units = text.len();
     let mut match_start = 0;
@@ -1603,9 +1660,10 @@ pub(crate) fn find_first_letter_in_text(
 
         let mut letter_end = next_grapheme_boundary(cursor);
 
-        // Trailing group: greedy match of (Zs|P-(Ps|Pd))*.
-        while letter_end < code_units {
-            let code_point = code_point_at(text, letter_end);
+        // Trailing group: greedy match of (Zs|P-(Ps|Pd))*, up to the last punctuation in it.
+        let mut cursor = letter_end;
+        while cursor < code_units {
+            let code_point = code_point_at(text, cursor);
             let facts = code_point_facts(code_point);
             // For the trailing run: Zs excluding U+3000 IDEOGRAPHIC SPACE and word separators.
             // NB: css-text-4 defines word separators as a non-exhaustive list, but of the seven code
@@ -1621,7 +1679,10 @@ pub(crate) fn find_first_letter_in_text(
             if !is_trailing_intervening_space && !is_trailing_punctuation {
                 break;
             }
-            letter_end = next_grapheme_boundary(letter_end);
+            cursor = next_grapheme_boundary(cursor);
+            if is_trailing_punctuation {
+                letter_end = cursor;
+            }
         }
 
         return FirstLetterTarget {
@@ -1789,7 +1850,9 @@ fn create_writing_suggestion_boxes(host: &mut TreeBuilderHost<'_>, element: Styl
             if engine.has_published_first_letter_style(current) {
                 return false;
             }
-            ancestor = engine.parent_element_or_host(current);
+            ancestor = engine
+                .assigned_slot_of(current)
+                .or_else(|| engine.parent_element_or_host(current));
         }
         true
     });
@@ -1858,8 +1921,20 @@ enum FirstLetterSearch {
     Found(FirstLetterTarget),
 }
 
+fn first_letter_search_skips(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
+    let data = host.data(node);
+    is_marker_content(data)
+        || (node_facts::kind_is_box(data.kind.get()) && node_is_out_of_flow(host, node))
+        || node_facts::kind_is_svg_resource_box(data.kind.get())
+}
+
 // https://drafts.csswg.org/css-pseudo-4/#first-letter-application
 fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode) -> FirstLetterSearch {
+    if !node_facts::has_flag(host.data(block), NodeFlag::Anonymous)
+        && node_facts::node_is_flex_or_grid_container(host.style(block))
+    {
+        return FirstLetterSearch::Blocked;
+    }
     // NB: This walks a block container's inline descendants looking for the first-letter text. If the block has block
     //     children instead of inline, recurses into each in-flow block child in turn.
     if node_facts::has_flag(host.data(block), NodeFlag::ChildrenAreInline) {
@@ -1870,13 +1945,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
                 is_root = false;
                 return TraversalDecision::Continue;
             }
-            let data = host.data(node);
-            if is_marker_content(data)
-                || node_is_out_of_flow(host, node)
-                || node_facts::kind_is_svg_resource_box(data.kind.get())
-            {
+            if first_letter_search_skips(host, node) {
                 return TraversalDecision::SkipChildrenAndContinue;
             }
+            let data = host.data(node);
             if node_facts::kind_is_text(data.kind.get()) {
                 let target = find_first_letter_in_layout_text(host, node);
                 if target.blocked_by_preserved_line_break {
@@ -1905,15 +1977,12 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
     // so walk into each in-flow block child in document order until one yields a letter.
     let mut child = host.first_child(block);
     while !child.is_invalid() {
-        let data = host.data(child);
-        let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
-        if is_marker_content(data)
-            || node_is_out_of_flow(host, child)
-            || node_facts::kind_is_svg_resource_box(data.kind.get())
-        {
+        if first_letter_search_skips(host, child) {
             child = host.next_sibling(child);
             continue;
         }
+        let data = host.data(child);
+        let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
         if !node_facts::kind_is_block_container(data.kind.get()) {
             break;
         }

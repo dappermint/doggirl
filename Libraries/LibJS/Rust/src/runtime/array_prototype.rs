@@ -9,32 +9,36 @@ use std::collections::HashSet;
 
 use ak::Utf16String;
 use libgc_api::Trace;
+use libjs_abi::Builtin;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::gc::class::{GcCell, define_cell};
-use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call_function_object, checked_js_string_length_sum, construct, get_function_realm, length_of_array_like,
+    call_function_object, checked_js_string_length_sum, clamp_relative_index, construct, get_function_realm,
+    length_of_array_like, max_js_string_length,
 };
-use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, compare_array_elements, sort_indexed_properties};
+use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, sort_indexed_properties};
 use crate::runtime::array_iterator::ArrayIterator;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::{AkDouble, ErrorType};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{PropertyKind, ShouldThrowExceptions, define_object_class};
+use crate::runtime::object::{NewElements, PropertyKind, ShouldThrowExceptions, define_object_class};
+use crate::runtime::object_prototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::value::{PreferredType, append_number_to_string, is_strictly_equal, same_value_zero};
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
@@ -65,10 +69,10 @@ fn see_object_unless_seen(object: Gc<Object>) -> Option<UnseeObjectGuard> {
         .then(|| UnseeObjectGuard { object_address })
 }
 
-/// Whether `object` is currently being joined on this thread.
-pub(crate) fn array_join_has_seen(object: Gc<Object>) -> bool {
+/// Whether a join sees `object`: whether a join of it is running.
+fn is_object_seen(object: Gc<Object>) -> bool {
     let object_address = object.as_ptr().addr();
-    ARRAY_JOIN_SEEN_OBJECTS.with_borrow(|seen_objects| !seen_objects.is_empty() && seen_objects.contains(&object_address))
+    ARRAY_JOIN_SEEN_OBJECTS.with_borrow(|seen_objects| seen_objects.contains(&object_address))
 }
 
 /// %Array.prototype%, which is an Array exotic object.
@@ -128,15 +132,26 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
     value
 }
 
-/// The native functions of Array.prototype builtins that JIT code knows.
-pub(crate) static PUSH_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::push);
+static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::to_string);
+
+/// The native functions of Array.prototype.concat, includes, indexOf, join, pop, push, reverse, shift, slice, splice
+/// and unshift, which JIT code knows.
+pub(crate) static CONCAT_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::concat);
+pub(crate) static INCLUDES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::includes);
+pub(crate) static INDEX_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::index_of);
+pub(crate) static JOIN_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::join);
 pub(crate) static POP_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::pop);
+pub(crate) static PUSH_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::push);
+pub(crate) static REVERSE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::reverse);
 pub(crate) static SHIFT_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::shift);
 pub(crate) static SLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::slice);
 pub(crate) static SPLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::splice);
-pub(crate) static INDEX_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::index_of);
-pub(crate) static INCLUDES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::includes);
-pub(crate) static JOIN_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::join);
+pub(crate) static UNSHIFT_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::unshift);
+/// %Array.prototype.entries%, %Array.prototype.keys%, and %Array.prototype.values%, which is also
+/// %Array.prototype%[@@iterator], which JIT code calls through runtime helpers.
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::entries);
+pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::keys);
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::values);
 
 impl ArrayPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayPrototype> {
@@ -146,7 +161,7 @@ impl ArrayPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name: &PropertyKey, function: RawNativeFunctionPointer, length: i32| {
             object.define_native_function(vm, realm, name, function, length, attributes, None);
@@ -157,10 +172,18 @@ impl ArrayPrototype {
                 object.define_native_javascript_backed_function(vm, name, function, 1, attributes);
             };
 
-        define_native_function(&names.at, raw_native!(ArrayPrototype::at), 1);
-        define_native_function(&names.concat, raw_native!(ArrayPrototype::concat), 1);
+        object.define_native_function(
+            vm,
+            realm,
+            &names.at,
+            raw_native!(ArrayPrototype::at),
+            1,
+            attributes,
+            Some(Builtin::ArrayPrototypeAt),
+        );
+        define_native_function(&names.concat, CONCAT_FUNCTION, 1);
         define_native_function(&names.copyWithin, raw_native!(ArrayPrototype::copy_within), 2);
-        define_native_function(&names.entries, raw_native!(ArrayPrototype::entries), 0);
+        define_native_function(&names.entries, ENTRIES_FUNCTION, 0);
         define_native_javascript_backed_function(&names.every, intrinsics.every_array_prototype_function(vm));
         define_native_function(&names.fill, raw_native!(ArrayPrototype::fill), 1);
         define_native_javascript_backed_function(&names.filter, intrinsics.filter_array_prototype_function(vm));
@@ -177,7 +200,7 @@ impl ArrayPrototype {
         define_native_function(&names.includes, INCLUDES_FUNCTION, 1);
         define_native_function(&names.indexOf, INDEX_OF_FUNCTION, 1);
         define_native_function(&names.join, JOIN_FUNCTION, 1);
-        define_native_function(&names.keys, raw_native!(ArrayPrototype::keys), 0);
+        define_native_function(&names.keys, KEYS_FUNCTION, 0);
         define_native_function(&names.lastIndexOf, raw_native!(ArrayPrototype::last_index_of), 1);
         define_native_javascript_backed_function(&names.map, intrinsics.map_array_prototype_function(vm));
         define_native_function(&names.pop, POP_FUNCTION, 0);
@@ -187,7 +210,7 @@ impl ArrayPrototype {
             &names.reduceRight,
             intrinsics.reduce_right_array_prototype_function(vm),
         );
-        define_native_function(&names.reverse, raw_native!(ArrayPrototype::reverse), 0);
+        define_native_function(&names.reverse, REVERSE_FUNCTION, 0);
         define_native_function(&names.shift, SHIFT_FUNCTION, 0);
         define_native_function(&names.slice, SLICE_FUNCTION, 2);
         define_native_javascript_backed_function(&names.some, intrinsics.some_array_prototype_function(vm));
@@ -197,9 +220,9 @@ impl ArrayPrototype {
         define_native_function(&names.toReversed, raw_native!(ArrayPrototype::to_reversed), 0);
         define_native_function(&names.toSorted, raw_native!(ArrayPrototype::to_sorted), 1);
         define_native_function(&names.toSpliced, raw_native!(ArrayPrototype::to_spliced), 2);
-        define_native_function(&names.toString, raw_native!(ArrayPrototype::to_string), 0);
-        define_native_function(&names.unshift, raw_native!(ArrayPrototype::unshift), 1);
-        define_native_function(&names.values, raw_native!(ArrayPrototype::values), 0);
+        define_native_function(&names.toString, TO_STRING_FUNCTION, 0);
+        define_native_function(&names.unshift, UNSHIFT_FUNCTION, 1);
+        define_native_function(&names.values, VALUES_FUNCTION, 0);
         define_native_function(&names.with, raw_native!(ArrayPrototype::with), 2);
 
         // Use define_direct_property here instead of define_native_function so that
@@ -267,6 +290,12 @@ impl ArrayPrototype {
 
     // 23.1.3.2 Array.prototype.concat ( ...items ), https://tc39.es/ecma262/#sec-array.prototype.concat
     fn concat(vm: &Vm) -> ThrowCompletionOr<Value> {
+        if vm.argument_count() == 1
+            && let Some(result) = try_concat_arrays(vm, vm.this_value(), vm.argument(0))
+        {
+            return Ok(result);
+        }
+
         let this_object = vm.this_value().to_object(vm)?;
 
         let result = array_species_create_result(vm, &this_object, 0)?;
@@ -305,7 +334,8 @@ impl ArrayPrototype {
                 total_length += u64::from(argument_array.indexed_array_like_size());
             }
 
-            if all_fast_path_arguments && total_length <= u64::from(u32::MAX) {
+            if all_fast_path_arguments && let Ok(total_length) = u32::try_from(total_length) {
+                result_array.reserve_packed_elements(total_length);
                 let append_array = |source: &Array| {
                     if source.indexed_storage_kind() == IndexedStorageKind::Packed {
                         result_array.indexed_append_packed_elements_of(source);
@@ -399,7 +429,7 @@ impl ArrayPrototype {
             append_to_new_array(vm.argument(i))?;
         }
 
-        new_array.set(vm, &vm.names.length, number(n), ShouldThrowExceptions::Yes)?;
+        new_array.set(vm, &NAMES.length, number(n), ShouldThrowExceptions::Yes)?;
         Ok(Value::from_object(new_array))
     }
 
@@ -410,19 +440,11 @@ impl ArrayPrototype {
 
         let relative_target = vm.argument(0).to_integer_or_infinity(vm)?;
 
-        let mut to = if relative_target < 0.0 {
-            max(length + relative_target, 0.0)
-        } else {
-            min(relative_target, length)
-        };
+        let mut to = clamp_relative_index(relative_target, length);
 
         let relative_start = vm.argument(1).to_integer_or_infinity(vm)?;
 
-        let mut from = if relative_start < 0.0 {
-            max(length + relative_start, 0.0)
-        } else {
-            min(relative_start, length)
-        };
+        let mut from = clamp_relative_index(relative_start, length);
 
         let relative_end = if vm.argument(2).is_undefined() {
             length
@@ -430,11 +452,7 @@ impl ArrayPrototype {
             vm.argument(2).to_integer_or_infinity(vm)?
         };
 
-        let final_ = if relative_end < 0.0 {
-            max(length + relative_end, 0.0)
-        } else {
-            min(relative_end, length)
-        };
+        let final_ = clamp_relative_index(relative_end, length);
 
         let count = min(final_ - from, length - to);
 
@@ -489,35 +507,38 @@ impl ArrayPrototype {
 
         let length = length_of_array_like(vm, &this_object)?;
 
-        let mut relative_start = 0.0;
-        let mut relative_end = length as f64;
-
-        if vm.argument_count() >= 2 {
-            relative_start = vm.argument(1).to_integer_or_infinity(vm)?;
-            if relative_start == f64::NEG_INFINITY {
-                relative_start = 0.0;
-            }
-        }
+        let relative_start = if vm.argument_count() >= 2 {
+            vm.argument(1).to_integer_or_infinity(vm)?
+        } else {
+            0.0
+        };
 
         // If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
-        if vm.argument_count() >= 3 && !vm.argument(2).is_undefined() {
-            relative_end = vm.argument(2).to_integer_or_infinity(vm)?;
-            if relative_end == f64::NEG_INFINITY {
-                relative_end = 0.0;
-            }
+        let relative_end = if vm.argument(2).is_undefined() {
+            length as f64
+        } else {
+            vm.argument(2).to_integer_or_infinity(vm)?
+        };
+
+        let from = clamp_relative_index(relative_start, length as f64) as u64;
+
+        let to = clamp_relative_index(relative_end, length as f64) as u64;
+
+        // OPTIMIZATION: A whole-array fill can allocate its final storage once and dirty the cards of
+        //               existing storage in one go. Check after coercing the bounds, which can run JavaScript.
+        // NB: A holey array can have billions of elements without any backing storage. Limit the amount
+        //     we allocate up front for it to 128 MiB of values.
+        const MAX_FILL_CAPACITY: u64 = 1 << 24;
+        if from == 0
+            && to == length
+            && (1..=MAX_FILL_CAPACITY).contains(&length)
+            && let Some(array) = this_object.downcast::<Array>()
+            && u64::from(array.indexed_array_like_size()) == length
+            && can_write_array_elements_directly(&array)
+        {
+            array.fill_indexed_elements(vm.argument(0));
+            return Ok(Value::from_object(this_object));
         }
-
-        let from = if relative_start < 0.0 {
-            max(length as f64 + relative_start, 0.0)
-        } else {
-            min(relative_start, length as f64)
-        } as u64;
-
-        let to = if relative_end < 0.0 {
-            max(length as f64 + relative_end, 0.0)
-        } else {
-            min(relative_end, length as f64)
-        } as u64;
 
         for i in from..to {
             this_object.set(vm, &property_key(i), vm.argument(0), ShouldThrowExceptions::Yes)?;
@@ -586,32 +607,16 @@ impl ArrayPrototype {
         if length == 0 {
             return Ok(Value::FALSE);
         }
-        let mut from_index: u64 = 0;
-        if vm.argument_count() >= 2 {
-            let mut from_argument = vm.argument(1).to_integer_or_infinity(vm)?;
-
-            if from_argument == f64::INFINITY || from_argument >= length as f64 {
-                return Ok(Value::FALSE);
-            }
-
-            if from_argument == f64::NEG_INFINITY {
-                from_argument = 0.0;
-            }
-
-            from_index = if from_argument < 0.0 {
-                max(length as f64 + from_argument, 0.0) as u64
-            } else {
-                from_argument as u64
-            };
-        }
+        let from_argument = vm.argument(1).to_integer_or_infinity(vm)?;
+        let Some(from_index) = search_start(length, from_argument) else {
+            return Ok(Value::FALSE);
+        };
         let value_to_find = vm.argument(0);
-        if let Some(array) = this_object.downcast::<Array>()
-            && array.is_simple_packed_array()
-            && u64::from(array.indexed_array_like_size()) == length
-        {
-            return Ok(Value::from_bool(
-                array.indexed_packed_includes(value_to_find, from_index as u32),
-            ));
+        if let Some(result) = packed_array_includes(this_object, length, value_to_find, from_index) {
+            return Ok(result);
+        }
+        if let Some(index) = host_object_index_of(this_object, length, value_to_find, from_index) {
+            return Ok(Value::from_bool(index != Value::from_i32(-1)));
         }
         for i in from_index..length {
             let element = this_object.get(vm, &property_key(i))?;
@@ -639,52 +644,22 @@ impl ArrayPrototype {
         }
 
         // 4. Let n be ? ToIntegerOrInfinity(fromIndex).
-        let mut n = from_index.to_integer_or_infinity(vm)?;
+        let n = from_index.to_integer_or_infinity(vm)?;
 
         // 5. Assert: If fromIndex is undefined, then n is 0.
         if from_index.is_undefined() {
             assert!(n == 0.0);
         }
 
-        // 6. If n is +∞, return -1𝔽.
-        if n == f64::INFINITY {
+        let Some(mut k) = search_start(length, n) else {
             return Ok(Value::from_i32(-1));
+        };
+
+        if let Some(result) = packed_array_index_of(object, length, search_element, k) {
+            return Ok(result);
         }
-
-        // 7. Else if n is -∞, set n to 0.
-        if n == f64::NEG_INFINITY {
-            n = 0.0;
-        }
-
-        let mut k: u64;
-
-        // 8. If n ≥ 0, then
-        if n >= 0.0 {
-            // AD-HOC: A fromIndex at or beyond len matches nothing. Return before converting it to an unsigned type.
-            if n >= length as f64 {
-                return Ok(Value::from_i32(-1));
-            }
-
-            // a. Let k be n.
-            k = n as u64;
-        }
-        // 9. Else,
-        else {
-            // a. Let k be len + n.
-            // b. If k < 0, set k to 0.
-            k = max(length as f64 + n, 0.0) as u64;
-        }
-
-        // OPTIMIZATION: Simple packed arrays have an own data property for every index below their length,
-        // so HasProperty and Get cannot produce side effects or observe prototype indexed properties.
-        if let Some(array) = object.downcast::<Array>()
-            && array.is_simple_packed_array()
-            && u64::from(array.indexed_array_like_size()) == length
-        {
-            return Ok(match array.indexed_packed_index_of(search_element, k as u32) {
-                Some(index) => number(u64::from(index)),
-                None => Value::from_i32(-1),
-            });
+        if let Some(index) = host_object_index_of(object, length, search_element, k) {
+            return Ok(index);
         }
 
         // 10. Repeat, while k < len,
@@ -721,7 +696,7 @@ impl ArrayPrototype {
         // FWIW: engine262, a "100% spec compliant" ECMA-262 impl, aborts with "too much recursion".
         // Same applies to Array.prototype.toLocaleString().
         let Some(_unsee_object_guard) = see_object_unless_seen(this_object) else {
-            return Ok(Value::from_string(PrimitiveString::create(vm, Utf16String::default())));
+            return Ok(Value::from_utf16_string(vm, Utf16String::default()));
         };
 
         // 2. Let length be ? LengthOfArrayLike(obj).
@@ -736,11 +711,12 @@ impl ArrayPrototype {
         };
         let separator = separator.as_ref().map_or(Utf16View::Ascii(b","), Utf16View::of_string);
 
+        if let Some(result) = join_elements_without_running_code(vm, this_object, length, separator) {
+            return Ok(Value::from_utf16_string(vm, result));
+        }
+
         // 5. Let result be the empty String.
-        // NB: Most joins are of short strings and numbers, so start with room for a few code units of each.
-        let element_capacity = length.min(1024) as usize * 8;
-        let separator_capacity = length.saturating_sub(1).min(1024) as usize * separator.length_in_code_units().min(8);
-        let mut builder = Utf16StringBuilder::with_capacity(element_capacity + separator_capacity);
+        let mut builder = join_builder(length, separator);
         let check_length = |length, additional| {
             checked_js_string_length_sum(vm, length, additional, ErrorType::StringSizeMustNotOverflow)
         };
@@ -791,10 +767,7 @@ impl ArrayPrototype {
         }
 
         // 8. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 23.1.3.19 Array.prototype.keys ( ), https://tc39.es/ecma262/#sec-array.prototype.keys
@@ -902,13 +875,13 @@ impl ArrayPrototype {
 
         let length = length_of_array_like(vm, &this_object)?;
         if length == 0 {
-            this_object.set(vm, &vm.names.length, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
+            this_object.set(vm, &NAMES.length, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
             return Ok(Value::UNDEFINED);
         }
         let index = length - 1;
         let element = this_object.get(vm, &property_key(index))?;
         this_object.delete_property_or_throw(vm, &property_key(index))?;
-        this_object.set(vm, &vm.names.length, number(index), ShouldThrowExceptions::Yes)?;
+        this_object.set(vm, &NAMES.length, number(index), ShouldThrowExceptions::Yes)?;
         Ok(element)
     }
 
@@ -917,10 +890,7 @@ impl ArrayPrototype {
         let this_object = vm.this_value().to_object(vm)?;
 
         if let Some(array) = this_object.downcast::<Array>()
-            && is_simple_packed_or_empty_array(&array)
-            && array.default_prototype_chain_intact()
-            && array.extensible()
-            && array.length_is_writable()
+            && has_unobservable_element_writes(&array)
         {
             let arguments = vm.running_execution_context_ref().arguments();
             // OPTIMIZATION: A first push of several values can allocate their storage in one go,
@@ -951,13 +921,16 @@ impl ArrayPrototype {
             )?;
         }
         let new_length_value = number(new_length);
-        this_object.set(vm, &vm.names.length, new_length_value, ShouldThrowExceptions::Yes)?;
+        this_object.set(vm, &NAMES.length, new_length_value, ShouldThrowExceptions::Yes)?;
         Ok(new_length_value)
     }
 
     // 23.1.3.26 Array.prototype.reverse ( ), https://tc39.es/ecma262/#sec-array.prototype.reverse
     fn reverse(vm: &Vm) -> ThrowCompletionOr<Value> {
         let this_object = vm.this_value().to_object(vm)?;
+        if let Some(result) = try_reverse_array(this_object) {
+            return Ok(result);
+        }
         let length = length_of_array_like(vm, &this_object)?;
 
         let middle = length / 2;
@@ -994,7 +967,7 @@ impl ArrayPrototype {
         }
         let length = length_of_array_like(vm, &this_object)?;
         if length == 0 {
-            this_object.set(vm, &vm.names.length, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
+            this_object.set(vm, &NAMES.length, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
             return Ok(Value::UNDEFINED);
         }
 
@@ -1010,7 +983,7 @@ impl ArrayPrototype {
         }
 
         this_object.delete_property_or_throw(vm, &property_key(length - 1))?;
-        this_object.set(vm, &vm.names.length, number(length - 1), ShouldThrowExceptions::Yes)?;
+        this_object.set(vm, &NAMES.length, number(length - 1), ShouldThrowExceptions::Yes)?;
         Ok(first)
     }
 
@@ -1022,13 +995,7 @@ impl ArrayPrototype {
 
         let relative_start = vm.argument(0).to_integer_or_infinity(vm)?;
 
-        let actual_start = if relative_start == f64::NEG_INFINITY {
-            0.0
-        } else if relative_start < 0.0 {
-            max(initial_length as f64 + relative_start, 0.0)
-        } else {
-            min(relative_start, initial_length as f64)
-        };
+        let actual_start = clamp_relative_index(relative_start, initial_length as f64);
 
         let relative_end = if vm.argument(1).is_undefined() {
             initial_length as f64
@@ -1036,34 +1003,9 @@ impl ArrayPrototype {
             vm.argument(1).to_integer_or_infinity(vm)?
         };
 
-        let final_ = if relative_end == f64::NEG_INFINITY {
-            0.0
-        } else if relative_end < 0.0 {
-            max(initial_length as f64 + relative_end, 0.0)
-        } else {
-            min(relative_end, initial_length as f64)
-        };
+        let final_ = clamp_relative_index(relative_end, initial_length as f64);
 
         let count = max(final_ - actual_start, 0.0);
-
-        // OPTIMIZATION: Fast path for packed or empty arrays with unchanged Array species, skipping
-        // ArraySpeciesCreate and copying the sliced range in one bulk allocation.
-        if let Some(array) = this_object.downcast::<Array>()
-            && can_use_packed_or_empty_array_fast_path(&array)
-            && u64::from(array.indexed_array_like_size()) == initial_length
-            && let Some(realm) = vm.current_realm()
-            && array.shape().prototype() == Some(realm.array_prototype())
-            && array.shape().lookup(&vm.names.constructor).is_none()
-            && realm_watchpoints::array_species_is_unchanged(vm, realm)
-        {
-            let start = actual_start as u32;
-            let end = final_ as u32;
-            let result_array = Array::create_empty(vm, realm);
-            if start < end {
-                array.copy_packed_elements_range_to(start, end, &result_array);
-            }
-            return Ok(Value::from_object(result_array));
-        }
 
         let result = array_species_create_result(vm, &this_object, count as u64)?;
         let new_array = result.object();
@@ -1097,59 +1039,64 @@ impl ArrayPrototype {
             index += 1;
         }
 
-        new_array.set(vm, &vm.names.length, number(index), ShouldThrowExceptions::Yes)?;
+        new_array.set(vm, &NAMES.length, number(index), ShouldThrowExceptions::Yes)?;
         Ok(Value::from_object(new_array))
     }
 
-    // 23.1.3.30 Array.prototype.sort ( comparefn ), https://tc39.es/ecma262/#sec-array.prototype.sort
+    // 23.1.3.30 Array.prototype.sort ( comparator ), https://tc39.es/ecma262/#sec-array.prototype.sort
     fn sort(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If comparefn is not undefined and IsCallable(comparefn) is false, throw a TypeError exception.
-        let comparefn = vm.argument(0);
-        if !comparefn.is_undefined() && !comparefn.is_function() {
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&comparefn]);
+        // 1. If comparator is not undefined and IsCallable(comparator) is false, throw a TypeError exception.
+        let comparator = vm.argument(0);
+        if !comparator.is_undefined() && !comparator.is_function() {
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAFunction, &[&comparator]);
         }
 
         // 2. Let obj be ? ToObject(this value).
         let object = vm.this_value().to_object(vm)?;
 
-        // 3. Let len be ? LengthOfArrayLike(obj).
+        // 3. Let length be ? LengthOfArrayLike(obj).
         let length = length_of_array_like(vm, &object)?;
 
-        // AD-HOC: Step 8.a says "Perform ? Set(obj, ! ToString(𝔽(j)), sortedList[j], true)." All major engines skip
-        // indexed reads and writes for lengths below two. Sites rely on this when sorting frozen singletons.
-        // https://github.com/tc39/ecma262/issues/4101
-        if length < 2 {
+        // 4. If length ≤ 1, return obj.
+        if length <= 1 {
             return Ok(Value::from_object(object));
         }
 
-        // 4. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
-        let comparefn_function = (!comparefn.is_undefined()).then(|| comparefn.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareArrayElements(x, y, comparefn).
-            compare_array_elements(vm, x, y, comparefn_function)
-        };
+        if comparator.is_undefined()
+            && let Some(result) = sort_packed_strings(object, length)
+        {
+            return Ok(result);
+        }
 
-        // 5. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, skip-holes).
-        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::SkipHoles)?;
+        // 5. Let sortCompare be a new Abstract Closure with parameters (x, y) that captures comparator and performs the following steps when called:
+        //    a. Return ? CompareArrayElements(x, y, comparator).
+        // NB: sort_indexed_properties() makes it from the comparator.
+        let comparator = (!comparator.is_undefined()).then(|| comparator.as_function());
 
-        // 6. Let itemCount be the number of elements in sortedList.
+        // 6. Let sortedList be ? SortIndexedProperties(obj, length, sortCompare, skip-holes).
+        let sorted_list = sort_indexed_properties(vm, &object, length, comparator, Holes::SkipHoles)?;
+
+        // 7. Let itemCount be the number of elements in sortedList.
         let item_count = sorted_list.len() as u64;
 
-        // OPTIMIZATION: Re-verify after user comparator execution that `object` is still a plain packed array of
-        //               at least `length` elements; if so, overwrite its packed elements in bulk.
+        // A comparator can change the receiver, so check the current storage before
+        // writing back. Every target must still be a writable own data property.
         if item_count == length
-            && !object.may_interfere_with_indexed_property_access()
-            && object.indexed_storage_kind() == IndexedStorageKind::Packed
-            && u64::from(object.indexed_packed_elements_span_size()) >= item_count
+            && let Some(array) = object.downcast::<Array>()
+            && array.is_simple_packed_array()
+            && u64::from(array.indexed_packed_elements_span_size()) == length
         {
-            object.overwrite_packed_elements_prefix(&sorted_list.values());
+            // SAFETY: Copying the values runs no code and collects no garbage.
+            unsafe {
+                array.change_indexed_packed_elements(|elements| elements.copy_from_slice(&sorted_list.values()));
+            }
             return Ok(Value::from_object(object));
         }
 
-        // 7. Let j be 0.
+        // 8. Let j be 0.
         let mut j: u64 = 0;
 
-        // 8. Repeat, while j < itemCount,
+        // 9. Repeat, while j < itemCount,
         while j < item_count {
             // a. Perform ? Set(obj, ! ToString(𝔽(j)), sortedList[j], true).
             let sorted_value = sorted_list.get(j as usize).expect("j is below the item count");
@@ -1158,8 +1105,9 @@ impl ArrayPrototype {
             j += 1;
         }
 
-        // 9. NOTE: The call to SortIndexedProperties in step 5 uses skip-holes. The remaining indices are deleted to preserve the number of holes that were detected and excluded from the sort.
-        // 10. Repeat, while j < len,
+        // 10. NOTE: The call to SortIndexedProperties in step 6 uses skip-holes. The remaining indices are deleted to preserve the number of holes that were detected and excluded from the sort.
+
+        // 11. Repeat, while j < length,
         while j < length {
             // a. Perform ? DeletePropertyOrThrow(obj, ! ToString(𝔽(j))).
             object.delete_property_or_throw(vm, &property_key(j))?;
@@ -1167,7 +1115,7 @@ impl ArrayPrototype {
             j += 1;
         }
 
-        // 11. Return obj.
+        // 12. Return obj.
         Ok(Value::from_object(object))
     }
 
@@ -1183,17 +1131,9 @@ impl ArrayPrototype {
         let relative_start = vm.argument(0).to_integer_or_infinity(vm)?;
 
         // 4. If relativeStart = -∞, let actualStart be 0.
-        let actual_start = if relative_start == f64::NEG_INFINITY {
-            0
-        }
         // 5. Else if relativeStart < 0, let actualStart be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            max(initial_length as i64 as f64 + relative_start, 0.0) as u64
-        }
         // 6. Else, let actualStart be min(relativeStart, len).
-        else {
-            min(relative_start, initial_length as f64) as u64
-        };
+        let actual_start = clamp_relative_index(relative_start, initial_length as f64) as u64;
 
         // 7. Let itemCount be the number of elements in items.
         let item_count: u64 = if vm.argument_count() >= 2 {
@@ -1234,10 +1174,9 @@ impl ArrayPrototype {
         // produced a default Array result and the splice can mutate indexed
         // storage without going through observable accessors.
         if let Some(array) = this_object.downcast::<Array>()
-            && can_use_packed_array_fast_path(&array)
+            && array.is_simple_packed_array()
+            && has_unobservable_element_writes(&array)
             && u64::from(array.indexed_array_like_size()) == initial_length
-            && array.extensible()
-            && array.length_is_writable()
             && actual_start <= u64::from(u32::MAX)
             && actual_delete_count <= u64::from(u32::MAX)
             && item_count <= u64::from(u32::MAX)
@@ -1325,7 +1264,7 @@ impl ArrayPrototype {
         // 15. Perform ? Set(A, "length", 𝔽(actualDeleteCount), true).
         removed_elements.set(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             number(actual_delete_count),
             ShouldThrowExceptions::Yes,
         )?;
@@ -1410,7 +1349,7 @@ impl ArrayPrototype {
         // 20. Perform ? Set(O, "length", 𝔽(len - actualDeleteCount + itemCount), true).
         this_object.set(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             number(initial_length - actual_delete_count + item_count),
             ShouldThrowExceptions::Yes,
         )?;
@@ -1429,7 +1368,7 @@ impl ArrayPrototype {
         let this_object = vm.this_value().to_object(vm)?;
 
         let Some(_unsee_object_guard) = see_object_unless_seen(this_object) else {
-            return Ok(Value::from_string(PrimitiveString::create(vm, Utf16String::default())));
+            return Ok(Value::from_utf16_string(vm, Utf16String::default()));
         };
 
         // 2. Let len be ? ToLength(? Get(array, "length")).
@@ -1439,7 +1378,7 @@ impl ArrayPrototype {
         let separator = Utf16View::Ascii(b",");
 
         // 4. Let R be the empty String.
-        let mut builder = Vec::new();
+        let mut builder = Utf16StringBuilder::new();
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -1447,7 +1386,13 @@ impl ArrayPrototype {
             // a. If k > 0, then
             if i > 0 {
                 // i. Set R to the string-concatenation of R and separator.
-                separator.append_to(&mut builder);
+                checked_js_string_length_sum(
+                    vm,
+                    builder.len(),
+                    separator.length_in_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(separator);
             }
 
             // b. Let nextElement be ? Get(array, ! ToString(k)).
@@ -1456,21 +1401,24 @@ impl ArrayPrototype {
             // c. If nextElement is not undefined or null, then
             if !value.is_nullish() {
                 // i. Let S be ? ToString(? Invoke(nextElement, "toLocaleString", « locales, options »)).
-                let locale_string_result = value.invoke(vm, &vm.names.toLocaleString, &[locales, options])?;
+                let locale_string_result = value.invoke(vm, &NAMES.toLocaleString, &[locales, options])?;
 
                 // ii. Set R to the string-concatenation of R and S.
-                let string = locale_string_result.to_utf16_string(vm)?;
-                Utf16View::of_string(&string).append_to(&mut builder);
+                let string = locale_string_result.to_primitive_string(vm)?;
+                checked_js_string_length_sum(
+                    vm,
+                    builder.len(),
+                    string.length_in_utf16_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(string.utf16_string_view());
             }
 
             // d. Increase k by 1.
         }
 
         // 7. Return R.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            Utf16String::from_utf16(&builder),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 23.1.3.33 Array.prototype.toReversed ( ), https://tc39.es/ecma262/#sec-array.prototype.toreversed
@@ -1531,14 +1479,12 @@ impl ArrayPrototype {
         let array = Array::create(vm, realm, length, None)?;
 
         // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
-        let comparefn_function = (!comparefn.is_undefined()).then(|| comparefn.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareArrayElements(x, y, comparefn).
-            compare_array_elements(vm, x, y, comparefn_function)
-        };
+        //    a. Return ? CompareArrayElements(x, y, comparefn).
+        // NB: sort_indexed_properties() makes it from the comparator.
+        let comparefn = (!comparefn.is_undefined()).then(|| comparefn.as_function());
 
         // 6. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
-        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::ReadThroughHoles)?;
+        let sorted_list = sort_indexed_properties(vm, &object, length, comparefn, Holes::ReadThroughHoles)?;
 
         // 7. Let j be 0.
         // 8. Repeat, while j < len,
@@ -1575,17 +1521,9 @@ impl ArrayPrototype {
         let relative_start = start.to_integer_or_infinity(vm)?;
 
         // 4. If relativeStart is -∞, let actualStart be 0.
-        let actual_start = if relative_start == f64::NEG_INFINITY {
-            0
-        }
         // 5. Else if relativeStart < 0, let actualStart be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            max(length as f64 + relative_start, 0.0) as u64
-        }
         // 6. Else, let actualStart be min(relativeStart, len).
-        else {
-            min(relative_start, length as f64) as u64
-        };
+        let actual_start = clamp_relative_index(relative_start, length as f64) as u64;
 
         // Sanity check
         assert!(actual_start <= length);
@@ -1702,7 +1640,7 @@ impl ArrayPrototype {
         let array = vm.this_value().to_object(vm)?;
 
         // 2. Let func be ? Get(array, "join").
-        let mut func = array.get(vm, &vm.names.join)?;
+        let mut func = special_property_cache::get(vm, &array, SpecialPropertyKey::Join)?;
 
         // 3. If IsCallable(func) is false, set func to the intrinsic function %Object.prototype.toString%.
         if !func.is_function() {
@@ -1716,6 +1654,10 @@ impl ArrayPrototype {
     // 23.1.3.37 Array.prototype.unshift ( ...items ), https://tc39.es/ecma262/#sec-array.prototype.unshift
     fn unshift(vm: &Vm) -> ThrowCompletionOr<Value> {
         let this_object = vm.this_value().to_object(vm)?;
+        let arguments = vm.running_execution_context_ref().arguments();
+        if let Some(new_length) = try_unshift_array(this_object, arguments.iter().map(core::cell::Cell::get)) {
+            return Ok(new_length);
+        }
         let length = length_of_array_like(vm, &this_object)?;
         let arg_count = vm.argument_count() as u64;
         let new_length = length + arg_count;
@@ -1745,7 +1687,7 @@ impl ArrayPrototype {
             }
         }
 
-        this_object.set(vm, &vm.names.length, number(new_length), ShouldThrowExceptions::Yes)?;
+        this_object.set(vm, &NAMES.length, number(new_length), ShouldThrowExceptions::Yes)?;
         Ok(number(new_length))
     }
 
@@ -1853,6 +1795,18 @@ impl ArraySpeciesResult {
     }
 }
 
+/// OPTIMIZATION: For an array of this realm without an own constructor, the steps of ArraySpeciesCreate Get %Array% as
+///               the constructor and as its @@species, as long as the realm watches that they are, and
+///               Construct(%Array%, « length ») is ArrayCreate(length). The first query of the realm may start watching
+///               (see `realm_watchpoints`), which changes the shapes of %Array.prototype% and %Array%.
+#[inline]
+pub(crate) fn array_species_create_is_array_create(vm: &Vm, realm: Gc<Realm>, original_array: &Object) -> bool {
+    original_array.is::<Array>()
+        && original_array.shape().prototype() == Some(realm.array_prototype())
+        && original_array.shape().lookup(&NAMES.constructor).is_none()
+        && realm_watchpoints::array_species_is_unchanged(vm, realm)
+}
+
 // 10.4.2.3 ArraySpeciesCreate ( originalArray, length ), https://tc39.es/ecma262/#sec-arrayspeciescreate
 pub(crate) fn array_species_create(vm: &Vm, original_array: &Object, length: u64) -> ThrowCompletionOr<Gc<Object>> {
     Ok(array_species_create_result(vm, original_array, length)?.object())
@@ -1861,14 +1815,7 @@ pub(crate) fn array_species_create(vm: &Vm, original_array: &Object, length: u64
 fn array_species_create_result(vm: &Vm, original_array: &Object, length: u64) -> ThrowCompletionOr<ArraySpeciesResult> {
     let realm = vm.current_realm().expect("a builtin runs in a realm");
 
-    // OPTIMIZATION: For an array of this realm without an own constructor, the steps below Get %Array% as the
-    //               constructor and as its @@species, as long as the realm watches that they are, and Construct(%Array%,
-    //               « length ») is ArrayCreate(length).
-    if original_array.is::<Array>()
-        && original_array.shape().prototype() == Some(realm.array_prototype())
-        && original_array.shape().lookup(&vm.names.constructor).is_none()
-        && realm_watchpoints::array_species_is_unchanged(vm, realm)
-    {
+    if array_species_create_is_array_create(vm, realm, original_array) {
         return Ok(ArraySpeciesResult::Fresh(Array::create(vm, realm, length, None)?));
     }
 
@@ -1880,7 +1827,7 @@ fn array_species_create_result(vm: &Vm, original_array: &Object, length: u64) ->
 
     let mut constructor = original_array.get_with_cache(
         vm,
-        &vm.names.constructor,
+        &NAMES.constructor,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::ArraySpeciesCreateConstructor),
     )?;
     if constructor.is_constructor() {
@@ -1933,8 +1880,55 @@ fn array_species_create_result(vm: &Vm, original_array: &Object, length: u64) ->
     construct(vm, constructor.as_function(), &[number(length)], None).map(ArraySpeciesResult::Constructed)
 }
 
+/// OPTIMIZATION: Array.prototype.slice(start, end) of a simple packed array of the initial array shape, whose
+///               ArraySpeciesCreate the realm already knows is ArrayCreate, for int32 values of start and end: the new
+///               array with the elements of the slice, which the steps of the builtin make without running code or
+///               throwing. Returns None, having
+///               done nothing, otherwise. An end of i32::MAX is the length of every array this takes, as an absent
+///               end is.
+#[cfg(feature = "jit")]
+pub(crate) fn try_slice_packed_array(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Gc<Object>,
+    start: i32,
+    end: i32,
+) -> Option<Value> {
+    let array = object.downcast::<Array>()?;
+    // NB: Cheapest tests first. The initial array shape rules out an own constructor and gives the array the current
+    //     realm's %Array.prototype%.
+    let shape = realm.intrinsics().new_array_shape_if_created()?;
+    if array.shape() != shape
+        || !realm_watchpoints::array_species_is_known_unchanged(realm)
+        || !can_use_packed_array_fast_path(&array)
+    {
+        return None;
+    }
+    let length = array.indexed_array_like_size();
+    if length > i32::MAX as u32 {
+        return None;
+    }
+    let start = clamp_relative_index(f64::from(start), f64::from(length)) as u32;
+    let end = clamp_relative_index(f64::from(end), f64::from(length)) as u32;
+    let count = end.saturating_sub(start);
+    Some(Value::from_object(Array::create_from_packed_range(
+        vm, realm, &array, start, count,
+    )))
+}
+
 fn can_use_packed_array_fast_path(array: &Array) -> bool {
     array.is_simple_packed_array() && array.default_prototype_chain_intact()
+}
+
+/// Whether Sets of the elements of `array`, new ones past its end included, and of its length are writes of its
+/// packed storage, without an observable step or a failure: it is a simple packed or empty array, which has an own
+/// data property for every index below its length, it is extensible, its length is writable, and its prototype
+/// chain is the realm's default one without indexed properties, so that new elements run no setter.
+pub(crate) fn has_unobservable_element_writes(array: &Array) -> bool {
+    is_simple_packed_or_empty_array(array)
+        && array.extensible()
+        && array.length_is_writable()
+        && array.default_prototype_chain_intact()
 }
 
 /// An empty array doesn't need storage yet. Like a packed array, it has no holes.
@@ -1963,21 +1957,335 @@ fn can_spread_in_concat(vm: &Vm, array: &Array, concat_spreadable_key: &Property
         && (shape.property_count() == 0 || shape.lookup(concat_spreadable_key).is_none())
 }
 
-pub(crate) fn can_use_packed_or_empty_array_fast_path(array: &Array) -> bool {
-    // An array that never had any elements has no indexed storage at all. Like a packed array, it has no holes that
-    // could read through to the prototype chain.
-    if array.indexed_storage_kind() == IndexedStorageKind::None && array.indexed_array_like_size() == 0 {
-        return !array.is_proxy_target()
-            && !array.may_interfere_with_indexed_property_access()
-            && array.default_prototype_chain_intact();
+/// Concatenate two packed or empty arrays without invoking user code. The initial shape
+/// rules out own constructor and @@isConcatSpreadable properties and gives both arrays
+/// the current realm's %Array.prototype%.
+pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Option<Value> {
+    if !receiver.is_object() || !argument.is_object() {
+        return None;
     }
-    can_use_packed_array_fast_path(array)
+    let realm = vm.current_realm()?;
+    let shape = realm.intrinsics().new_array_shape_if_created()?;
+    let packed = |array: &Gc<Array>| array.shape() == shape && is_simple_packed_or_empty_array(array);
+    let left = receiver.as_object().downcast::<Array>().filter(packed)?;
+    let right = argument.as_object().downcast::<Array>().filter(packed)?;
+    // NB: The builtin makes the arrays that are too long.
+    left.indexed_array_like_size()
+        .checked_add(right.indexed_array_like_size())?;
+    if !realm_watchpoints::array_species_is_unchanged(vm, realm)
+        || !realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
+    {
+        return None;
+    }
+
+    // SAFETY: Only the elements of the new array are written.
+    let result = Array::create_with_elements(vm, realm, |defer_gc| unsafe {
+        left.with_packed_or_no_elements(|left| {
+            right.with_packed_or_no_elements(|right| NewElements::packed(vm, defer_gc, &[left, right]))
+        })
+    });
+    Some(Value::from_object(result))
+}
+
+/// Where Array.prototype.indexOf and includes of an object of `length` elements start to search for a fromIndex
+/// whose ToIntegerOrInfinity is `n`, or `None` where they search nothing.
+fn search_start(length: u64, mut n: f64) -> Option<u64> {
+    // 6. If n is +∞, return -1𝔽.
+    if n == f64::INFINITY {
+        return None;
+    }
+
+    // 7. Else if n is -∞, set n to 0.
+    if n == f64::NEG_INFINITY {
+        n = 0.0;
+    }
+
+    // 8. If n ≥ 0, then
+    if n >= 0.0 {
+        // AD-HOC: A fromIndex at or beyond len matches nothing. Return before converting it to an unsigned type.
+        if n >= length as f64 {
+            return None;
+        }
+
+        // a. Let k be n.
+        return Some(n as u64);
+    }
+
+    // 9. Else,
+    // a. Let k be len + n.
+    // b. If k < 0, set k to 0.
+    Some(max(length as f64 + n, 0.0) as u64)
+}
+
+/// The array that `object` is, if it is a simple packed array of `length` elements.
+// OPTIMIZATION: Simple packed arrays have an own data property for every index below their length, so HasProperty
+//               and Get cannot produce side effects or observe prototype indexed properties.
+fn simple_packed_array(object: Gc<Object>, length: u64) -> Option<Gc<Array>> {
+    let array = object.downcast::<Array>()?;
+    (array.is_simple_packed_array() && u64::from(array.indexed_array_like_size()) == length).then_some(array)
+}
+
+/// Array.prototype.indexOf of a simple packed array of `length` elements from `k` on, or `None` for other objects.
+fn packed_array_index_of(object: Gc<Object>, length: u64, search_element: Value, k: u64) -> Option<Value> {
+    let array = simple_packed_array(object, length)?;
+    Some(
+        match array.indexed_packed_index_of(search_element, k as u32, is_strictly_equal) {
+            Some(index) => number(u64::from(index)),
+            None => Value::from_i32(-1),
+        },
+    )
+}
+
+/// Array.prototype.includes of a simple packed array of `length` elements from `k` on, or `None` for other objects.
+fn packed_array_includes(object: Gc<Object>, length: u64, search_element: Value, k: u64) -> Option<Value> {
+    let array = simple_packed_array(object, length)?;
+    Some(Value::from_bool(
+        array
+            .indexed_packed_index_of(search_element, k as u32, same_value_zero)
+            .is_some(),
+    ))
+}
+
+/// Array.prototype.indexOf of a host object of `length` elements from `k` on, if it knows where it has the object
+/// `search_element`, or `None` for other objects and values.
+fn host_object_index_of(object: Gc<Object>, length: u64, search_element: Value, k: u64) -> Option<Value> {
+    if !search_element.is_object() {
+        return None;
+    }
+    let indices = u32::try_from(k).ok()?..u32::try_from(length).ok()?;
+    object.index_of_object_without_reading(search_element.as_object(), indices)
+}
+
+/// `array.indexOf(search_element, from_index)` (with `includes` set, `array.includes(...)`) of an empty array or of a
+/// simple packed array, which runs no code, or `None` for other objects.
+#[cfg(feature = "jit")]
+pub(crate) fn try_search_array(
+    object: Gc<Object>,
+    search_element: Value,
+    from_index: i32,
+    includes: bool,
+) -> Option<Value> {
+    let length = u64::from(object.downcast::<Array>()?.indexed_array_like_size());
+    // NB: The steps get no element of an array of length 0, whatever storage it has, like an empty array that never
+    //     had elements.
+    if length == 0 {
+        return Some(if includes { Value::FALSE } else { Value::from_i32(-1) });
+    }
+    simple_packed_array(object, length)?;
+    let Some(k) = search_start(length, f64::from(from_index)) else {
+        return Some(if includes { Value::FALSE } else { Value::from_i32(-1) });
+    };
+    if includes {
+        packed_array_includes(object, length, search_element, k)
+    } else {
+        packed_array_index_of(object, length, search_element, k)
+    }
+}
+
+/// The builder of the result of Array.prototype.join of `length` elements with `separator`.
+fn join_builder(length: u64, separator: Utf16View) -> Utf16StringBuilder {
+    // NB: Most joins are of short strings and numbers, so start with room for a few code units of each.
+    let element_capacity = length.min(1024) as usize * 8;
+    let separator_capacity = length.saturating_sub(1).min(1024) as usize * separator.length_in_code_units().min(8);
+    Utf16StringBuilder::with_capacity(element_capacity + separator_capacity)
+}
+
+/// Array.prototype.join of `length` elements of an object with `separator`: the empty string if there are none, and
+/// for a simple packed array whose elements are all strings, numbers, booleans, undefined, null or objects that are
+/// known to convert to a string without running code, the string of its elements, or `None` for other objects and
+/// elements, and for results longer than a string can be, for which the builtin throws.
+// OPTIMIZATION: The result is the same string the steps of the builtin make, without a Get of each element.
+fn join_elements_without_running_code(
+    vm: &Vm,
+    object: Gc<Object>,
+    length: u64,
+    separator: Utf16View,
+) -> Option<Utf16String> {
+    // NB: The steps get no element of an object of length 0, whatever storage it has, like an empty array that never
+    //     had elements.
+    if length == 0 {
+        return Some(Utf16String::default());
+    }
+    let array = simple_packed_array(object, length)?;
+    // SAFETY: Nothing below runs code or collects garbage (resolving a rope does not), so nothing writes the elements.
+    unsafe {
+        array.with_indexed_packed_elements_from(0, |elements| {
+            if elements.len() as u64 != length {
+                return None;
+            }
+            // NB: Arrays with an object that has a string of its own mostly start with one, so decline those early.
+            if elements[0].is_object() {
+                special_property_cache::object_to_string(&elements[0].as_object())?;
+            }
+            // NB: The builtin throws for results longer than a string can be. Decline those before copying the
+            //     separators or an element that makes them too long.
+            let max_length = max_js_string_length() as u64;
+            if (length - 1).saturating_mul(separator.length_in_code_units() as u64) > max_length {
+                return None;
+            }
+            let mut builder = join_builder(length, separator);
+            let mut rest = elements;
+            while let [element, following @ ..] = rest {
+                rest = following;
+                if element.is_string() {
+                    let string = element.as_string();
+                    if (builder.len() + string.length_in_utf16_code_units()) as u64 > max_length {
+                        return None;
+                    }
+                    builder.append(string.utf16_string_view());
+                } else if element.is_number() {
+                    append_number_to_string(&mut builder, element.as_f64());
+                } else if element.is_boolean() {
+                    builder.append(Utf16View::Ascii(if element.as_bool() { b"true" } else { b"false" }));
+                } else if element.is_object() {
+                    let object = element.as_object();
+                    let string =
+                        special_property_cache::to_primitive_without_running_code(vm, &object, PreferredType::String)?;
+                    let string = string.utf16_string_view();
+                    // OPTIMIZATION: The objects of an array are mostly alike, and then convert to the same string.
+                    let is_alike = special_property_cache::knows_the_same_as_of(&object);
+                    let alike = rest
+                        .iter()
+                        .take_while(|next| next.is_object() && is_alike(&next.as_object()))
+                        .count();
+                    rest = &rest[alike..];
+                    if builder.len() as u64 + string.length_in_code_units() as u64 * (alike as u64 + 1) > max_length {
+                        return None;
+                    }
+                    builder.append(string);
+                    if alike > 0 {
+                        builder.append(separator);
+                        builder.append(string);
+                        let length = separator.length_in_code_units() + string.length_in_code_units();
+                        builder.append_copies_of_end(length, alike - 1);
+                    }
+                } else if !element.is_nullish() {
+                    return None;
+                }
+                if !rest.is_empty() {
+                    builder.append(separator);
+                }
+            }
+            (builder.len() as u64 <= max_length).then(|| builder.into_utf16_string())
+        })
+    }
+}
+
+/// `array.join(separator)` of an empty array, or of a simple packed array whose elements are strings, numbers,
+/// booleans, undefined, null or objects known to convert without running code, for an undefined or string separator,
+/// which runs no code, or `None` for other calls.
+pub(crate) fn try_join_array(vm: &Vm, object: Gc<Object>, separator: Value) -> Option<Value> {
+    let length = u64::from(object.downcast::<Array>()?.indexed_array_like_size());
+    let separator_string = separator.is_string().then(|| separator.as_string());
+    let separator = match &separator_string {
+        Some(string) => string.utf16_string_view(),
+        None if separator.is_undefined() => Utf16View::Ascii(b","),
+        None => return None,
+    };
+    // NB: A join of the array while a join of it runs (through the conversion of one of its elements) returns the
+    //     empty string, which the builtin makes. Since the join here runs no code, it need not see the array itself.
+    if is_object_seen(object) {
+        return None;
+    }
+    let result = join_elements_without_running_code(vm, object, length, separator)?;
+    Some(Value::from_utf16_string(vm, result))
+}
+
+/// What ToPrimitive of `object` gives, if it is an array that the special property cache knows to have the builtin
+/// conversion methods and `join`, and that joins without running code.
+pub(crate) fn join_if_array_converts_to_it(
+    vm: &Vm,
+    object: Gc<Object>,
+    preferred_type: PreferredType,
+) -> Option<Value> {
+    if !core::ptr::eq(object.class(), Array::CLASS) {
+        return None;
+    }
+    let is_known_to_run =
+        |key, native_function| special_property_cache::is_known_to_run(vm, &object, key, native_function);
+    // NB: ToPrimitive calls valueOf before toString unless the preferred type is string. The builtin gives the array,
+    //     so that ToPrimitive goes on to toString.
+    if !special_property_cache::known(&object, SpecialPropertyKey::ToPrimitive)?.is_nullish()
+        || (preferred_type != PreferredType::String
+            && !is_known_to_run(SpecialPropertyKey::ValueOf, object_prototype::VALUE_OF_FUNCTION))
+        || !is_known_to_run(SpecialPropertyKey::ToString, TO_STRING_FUNCTION)
+        || !is_known_to_run(SpecialPropertyKey::Join, JOIN_FUNCTION)
+    {
+        return None;
+    }
+    try_join_array(vm, object, Value::UNDEFINED)
+}
+
+/// Array.prototype.sort without a comparator of a simple packed array of `length` strings, or `None` for other
+/// objects and elements.
+// OPTIMIZATION: CompareArrayElements of two strings compares their code units, which runs no code, throws nothing and
+//               collects no garbage (resolving a rope puts its characters in memory outside the GC heap), so the
+//               elements sort in their storage, stable like the steps sort them, and each Set of the steps writes an
+//               element.
+fn sort_packed_strings(object: Gc<Object>, length: u64) -> Option<Value> {
+    let array = simple_packed_array(object, length)?;
+    // SAFETY: The check runs no code.
+    let all_strings = unsafe {
+        array.with_indexed_packed_elements_from(0, |elements| {
+            elements.len() as u64 == length && elements.iter().all(|element| element.is_string())
+        })
+    };
+    if !all_strings {
+        return None;
+    }
+    // SAFETY: Comparing strings runs no code and collects no garbage, see above.
+    unsafe {
+        array.change_indexed_packed_elements(|elements| {
+            // The tag of every element was checked above, and sorting
+            // only rearranges those elements.
+            elements.sort_by(|x, y| {
+                x.cell::<PrimitiveString>()
+                    .compare_code_units(&y.cell::<PrimitiveString>())
+            });
+        });
+    }
+    Some(Value::from_object(object))
+}
+
+/// Unshift `items` onto an array without invoking user code, or decline before changing anything. `items` must not
+/// come from the storage of the array.
+// OPTIMIZATION: Each Set of the steps writes an element, so the elements move as a whole.
+pub(crate) fn try_unshift_array(object: Gc<Object>, items: impl ExactSizeIterator<Item = Value>) -> Option<Value> {
+    let array = object.downcast::<Array>()?;
+    if !has_unobservable_element_writes(&array) {
+        return None;
+    }
+    let new_length = u64::from(array.indexed_array_like_size()) + items.len() as u64;
+    // NB: Longer arrays throw, for lengths past 2^53 - 1 and for array lengths past 2^32 - 1.
+    if new_length > u64::from(u32::MAX) {
+        return None;
+    }
+    // NB: Without items, the steps only set the length to what it is.
+    if items.len() > 0 {
+        array.splice_packed_indexed_elements(0, 0, items);
+    }
+    Some(number(new_length))
+}
+
+/// Reverse a simple packed or empty array without invoking user code, or decline before changing anything.
+// OPTIMIZATION: The elements of such an array are own writable data properties at every index below its length, so
+//               every Get of the steps reads an element and every Set writes one, and no Delete runs.
+pub(crate) fn try_reverse_array(object: Gc<Object>) -> Option<Value> {
+    let array = object.downcast::<Array>()?;
+    if !is_simple_packed_or_empty_array(&array) {
+        return None;
+    }
+    if array.indexed_storage_kind() == IndexedStorageKind::Packed {
+        // SAFETY: Reversing the elements runs no code and collects no garbage.
+        unsafe { array.change_indexed_packed_elements(<[Value]>::reverse) };
+    }
+    Some(Value::from_object(object))
 }
 
 /// Shift an array without invoking user code, or decline before changing anything.
 pub(crate) fn try_shift_array(object: Gc<Object>) -> Option<Value> {
     let array = object.downcast::<Array>()?;
-    if !can_use_packed_shift_fast_path(&array) && !can_use_holey_shift_fast_path(&array) {
+    if !array.length_is_writable() || !can_write_array_elements_directly(&array) {
         return None;
     }
     if array.indexed_array_like_size() == 0 {
@@ -1987,22 +2295,15 @@ pub(crate) fn try_shift_array(object: Gc<Object>) -> Option<Value> {
     Some(if first.is_empty() { Value::UNDEFINED } else { first })
 }
 
-pub(crate) fn can_use_packed_shift_fast_path(array: &Array) -> bool {
-    // Packed: every index in [0, size) is an own property, so memmove semantics match the spec even if the prototype
-    // chain has indexed properties (HasProperty never escapes to the proto) and even if the array is non-extensible
-    // (no new own properties are created).
-    array.is_simple_packed_array() && array.length_is_writable()
-}
-
-pub(crate) fn can_use_holey_shift_fast_path(array: &Array) -> bool {
-    // Holey: the spec path uses HasProperty + Get on every index, so a poisoned prototype changes the outcome on holes.
-    // A set() on a hole slot also creates a new own property, which a non-extensible array rejects with TypeError.
-    !array.is_proxy_target()
-        && !array.may_interfere_with_indexed_property_access()
-        && array.indexed_storage_kind() == IndexedStorageKind::Holey
-        && array.default_prototype_chain_intact()
-        && array.extensible()
-        && array.length_is_writable()
+/// A packed array already has an own data property at every index below its length.
+/// Writing into a hole can invoke an inherited setter or fail on a non-extensible array.
+fn can_write_array_elements_directly(array: &Array) -> bool {
+    array.is_simple_packed_array()
+        || (array.indexed_storage_kind() == IndexedStorageKind::Holey
+            && !array.is_proxy_target()
+            && !array.may_interfere_with_indexed_property_access()
+            && array.extensible()
+            && array.default_prototype_chain_intact())
 }
 
 fn fast_array_species_result(object: Gc<Object>) -> Option<Gc<Array>> {
@@ -2075,230 +2376,4 @@ fn flatten_into_array(
         target_index += 1;
     }
     Ok(target_index)
-}
-
-/// Stable in-place insertion sort over `arr[start..end]`, preserving the `(later, earlier)` comparator
-/// argument order so inconsistent comparators like `() => 1` leave the order unchanged.
-fn insertion_sort_range(
-    arr: &MarkedVec<'_, Value>,
-    start: usize,
-    end: usize,
-    sorted_prefix: usize,
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-) -> ThrowCompletionOr<()> {
-    for i in (start + 1).max(sorted_prefix)..end {
-        let key = arr.get(i).expect("i is below end");
-        let mut j = i;
-        while j > start {
-            let prev = arr.get(j - 1).expect("j - 1 is within range");
-            // INTEROP: Pass the later element first and keep the earlier element first unless `key < prev`.
-            if compare_func(key, prev)? < 0.0 {
-                arr.set(j, prev);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        if j != i {
-            arr.set(j, key);
-        }
-    }
-    Ok(())
-}
-
-fn merge_sort_range(
-    arr: &MarkedVec<'_, Value>,
-    scratch: &MarkedVec<'_, Value>,
-    start: usize,
-    end: usize,
-    sorted_prefix: usize,
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-) -> ThrowCompletionOr<()> {
-    const INSERTION_SORT_THRESHOLD: usize = 16;
-    if end <= sorted_prefix {
-        return Ok(());
-    }
-    let len = end - start;
-    if len <= INSERTION_SORT_THRESHOLD {
-        return insertion_sort_range(arr, start, end, sorted_prefix, compare_func);
-    }
-
-    let mid = start + len / 2;
-    merge_sort_range(arr, scratch, start, mid, sorted_prefix, compare_func)?;
-    merge_sort_range(arr, scratch, mid, end, sorted_prefix, compare_func)?;
-
-    // Fast path for already-ordered runs: if `right[0]` does not compare below `left[last]`, no merge is needed.
-    let left_last = arr.get(mid - 1).expect("mid - 1 is within range");
-    let right_first = arr.get(mid).expect("mid is within range");
-    if compare_func(right_first, left_last)? >= 0.0 {
-        return Ok(());
-    }
-
-    // Copy only the left half into the reusable GC-rooted scratch buffer; the right half stays in place in `arr`.
-    let left_len = mid - start;
-    {
-        let src = arr.values();
-        let mut dst = scratch.values_mut();
-        dst[..left_len].copy_from_slice(&src[start..mid]);
-    }
-
-    let mut left_index = 0;
-    let mut right_index = mid;
-    let mut out = start;
-    while left_index < left_len && right_index < end {
-        let x = scratch.get(left_index).expect("left_index is below left_len");
-        let y = arr.get(right_index).expect("right_index is below end");
-
-        // INTEROP: The later element is passed as the first argument, and the earlier one stays first unless it compares
-        //          below it. Most other engines do the same, and server rendered pages depend on it when they sort with
-        //          an inconsistent comparator such as `() => 1`, which then has to leave the order unchanged.
-        if compare_func(y, x)? < 0.0 {
-            arr.set(out, y);
-            right_index += 1;
-        } else {
-            arr.set(out, x);
-            left_index += 1;
-        }
-        out += 1;
-    }
-
-    if left_index < left_len {
-        let src = scratch.values();
-        let mut dst = arr.values_mut();
-        dst[out..out + (left_len - left_index)].copy_from_slice(&src[left_index..left_len]);
-    }
-
-    Ok(())
-}
-
-/// Stable in-place insertion sort over a plain `Value` slice (caller guarantees no elements are GC cells).
-fn insertion_sort_value_slice(
-    arr: &mut [Value],
-    start: usize,
-    end: usize,
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-) -> ThrowCompletionOr<()> {
-    for i in (start + 1)..end {
-        let key = arr[i];
-        let mut j = i;
-        while j > start {
-            let prev = arr[j - 1];
-            if compare_func(key, prev)? < 0.0 {
-                arr[j] = prev;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        if j != i {
-            arr[j] = key;
-        }
-    }
-    Ok(())
-}
-
-fn merge_sort_value_slice(
-    arr: &mut [Value],
-    scratch: &mut [Value],
-    start: usize,
-    end: usize,
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-) -> ThrowCompletionOr<()> {
-    const INSERTION_SORT_THRESHOLD: usize = 16;
-    let len = end - start;
-    if len <= INSERTION_SORT_THRESHOLD {
-        return insertion_sort_value_slice(arr, start, end, compare_func);
-    }
-
-    let mid = start + len / 2;
-    merge_sort_value_slice(arr, scratch, start, mid, compare_func)?;
-    merge_sort_value_slice(arr, scratch, mid, end, compare_func)?;
-
-    if compare_func(arr[mid], arr[mid - 1])? >= 0.0 {
-        return Ok(());
-    }
-
-    let left_len = mid - start;
-    scratch[..left_len].copy_from_slice(&arr[start..mid]);
-
-    let mut left_index = 0;
-    let mut right_index = mid;
-    let mut out = start;
-    while left_index < left_len && right_index < end {
-        let x = scratch[left_index];
-        let y = arr[right_index];
-        if compare_func(y, x)? < 0.0 {
-            arr[out] = y;
-            right_index += 1;
-        } else {
-            arr[out] = x;
-            left_index += 1;
-        }
-        out += 1;
-    }
-
-    if left_index < left_len {
-        arr[out..out + (left_len - left_index)].copy_from_slice(&scratch[left_index..left_len]);
-    }
-
-    Ok(())
-}
-
-/// Stable merge sort over non-cell `Value` slices (e.g. numeric typed arrays), avoiding GC root list overhead.
-pub fn value_slice_merge_sort(
-    arr_to_sort: &mut [Value],
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-) -> ThrowCompletionOr<()> {
-    let size = arr_to_sort.len();
-    if size <= 1 {
-        return Ok(());
-    }
-    if size <= 16 {
-        return insertion_sort_value_slice(arr_to_sort, 0, size, compare_func);
-    }
-    let mut scratch = vec![Value::UNDEFINED; size / 2];
-    merge_sort_value_slice(arr_to_sort, &mut scratch, 0, size, compare_func)
-}
-
-/// Sorts `arr_to_sort` in place with a stable merge sort, stopping at the first comparison that throws.
-pub fn array_merge_sort(
-    vm: &Vm,
-    compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
-    arr_to_sort: &MarkedVec<'_, Value>,
-) -> ThrowCompletionOr<()> {
-    let size = arr_to_sort.len();
-    if size < 2 {
-        return Ok(());
-    }
-
-    // A sorted collection often gets sorted again after an insertion. Find the first run
-    // before allocating scratch space. Only reverse a strictly descending run, so elements
-    // that compare equal stay in their original order.
-    let mut sorted_prefix = 2;
-    {
-        let values = arr_to_sort.values();
-        let descending = compare_func(values[1], values[0])? < 0.0;
-        while sorted_prefix < size {
-            let less = compare_func(values[sorted_prefix], values[sorted_prefix - 1])? < 0.0;
-            if less != descending {
-                break;
-            }
-            sorted_prefix += 1;
-        }
-        drop(values);
-        if descending {
-            arr_to_sort.values_mut()[..sorted_prefix].reverse();
-        }
-    }
-    if sorted_prefix == size {
-        return Ok(());
-    }
-    if size <= 16 {
-        return insertion_sort_range(arr_to_sort, 0, size, sorted_prefix, compare_func);
-    }
-
-    // Allocate one reusable GC-rooted scratch buffer of half the input size for all merge levels.
-    let scratch = MarkedVec::with_capacity(vm, size / 2);
-    scratch.resize(size / 2, Value::UNDEFINED);
-    merge_sort_range(arr_to_sort, &scratch, 0, size, sorted_prefix, compare_func)
 }

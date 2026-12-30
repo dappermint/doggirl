@@ -13,9 +13,9 @@
 
 use std::collections::BTreeMap;
 
+use libhttp_rust::authentication::{find_a_challenge_for_credentials, parse_challenges};
 use liburl_rust::Url;
 use liburl_rust::url::{ExcludeFragment, ExtensionFlavor, default_port_for_scheme, is_extension_scheme};
-use libwebcommon_rust::fetch::authentication::first_challenge;
 use libwebcommon_rust::fetch::request_body::RequestBody;
 use libwebcommon_rust::web_extensions::match_pattern::{MatchPattern, MatchPatternSet};
 use serde_json::{Map, Value, json};
@@ -109,12 +109,12 @@ pub const MAX_DATA_REDIRECT_URL_LENGTH: usize = 512 * 1024;
 pub const DATA_REDIRECT_TYPES: [&str; 6] = ["font", "image", "imageset", "media", "stylesheet", "xmlhttprequest"];
 
 /// The most headers that a blocking listener may give a request or a response, and the longest name and value of one.
-const MAX_HEADER_COUNT: usize = 1000;
-const MAX_HEADER_NAME_LENGTH: usize = 1024;
-const MAX_HEADER_VALUE_LENGTH: usize = 64 * 1024;
+pub(super) const MAX_HEADER_COUNT: usize = 1000;
+pub(super) const MAX_HEADER_NAME_LENGTH: usize = 1024;
+pub(super) const MAX_HEADER_VALUE_LENGTH: usize = 64 * 1024;
 
 /// The headers of a request that RequestServer manages itself, which a listener may not set.
-const MANAGED_REQUEST_HEADERS: [&str; 9] = [
+pub(super) const MANAGED_REQUEST_HEADERS: [&str; 9] = [
     "connection",
     "content-length",
     "host",
@@ -145,13 +145,35 @@ struct Listener {
     /// The tab and the window whose requests alone the listener sees, if the filter names them.
     tab_id: Option<i64>,
     window_id: Option<i64>,
-    /// Whether the listener sees the requests of private windows only, which no listener sees.
-    private_only: bool,
+    /// Whether the listener sees only the requests of private windows, or only those of the others, if the filter says.
+    incognito: Option<bool>,
     blocking: bool,
     /// Whether the listener sees the headers of the request or the response that the event is for.
     with_headers: bool,
     /// Whether the listener of onBeforeRequest sees the body of the request.
     with_request_body: bool,
+}
+
+/// The tab and the window of a request, and whether it's of a private window.
+#[derive(Clone, Copy)]
+pub struct RequestPlace {
+    pub tab_id: i64,
+    pub window_id: i64,
+    pub incognito: bool,
+}
+
+impl Listener {
+    /// Whether the event of the request goes to the listener, of an extension that may see the request.
+    fn matches(&self, event: &str, url: &Url, resource_type: &str, place: RequestPlace) -> bool {
+        self.event == event
+            && self.urls.matches(url)
+            && self
+                .types
+                .is_none_or(|types| resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0))
+            && self.tab_id.is_none_or(|tab_id| tab_id == place.tab_id)
+            && self.window_id.is_none_or(|window_id| window_id == place.window_id)
+            && self.incognito.is_none_or(|incognito| incognito == place.incognito)
+    }
 }
 
 /// A request that the extension may see, as RequestServer described it.
@@ -162,11 +184,17 @@ pub struct RequestInfo<'a> {
     pub resource_type: &'a str,
     /// The URL of the document that the request is for, if there is one.
     pub document_url: Option<&'a str>,
+    pub parent_document_url: Option<&'a str>,
     /// The headers of the request, for onBeforeSendHeaders.
     pub request_headers: &'a [Header],
     /// The status code and the headers of the response, for onHeadersReceived and the events after it.
     pub status_code: Option<u32>,
+    pub status_line: &'a str,
+    pub ip: &'a str,
     pub response_headers: &'a [Header],
+    /// The headers that the server sent with a response that asks for authentication, if listeners of onHeadersReceived
+    /// changed them, for onAuthRequired to name the challenge of the server.
+    pub challenge_headers: Option<&'a [Header]>,
     /// Whether the response is one that the HTTP cache stored.
     pub from_cache: bool,
     /// The ID of the tab that the request is for, or -1.
@@ -182,6 +210,8 @@ pub struct RequestInfo<'a> {
     pub request_body: Option<&'a Value>,
     /// The error that the request failed with, for onErrorOccurred.
     pub error: Option<&'a str>,
+    /// Whether the request is one of a private session.
+    pub incognito: bool,
 }
 
 /// The listeners of one document that a request goes to: those that block it, or those that only see it.
@@ -380,6 +410,9 @@ impl WebRequestListeners {
         let Some(Value::Array(urls)) = filter.get("urls") else {
             return Err("The filter has no list of URLs".to_owned());
         };
+        if urls.is_empty() {
+            return Err("The filter has no URLs".to_owned());
+        }
         if urls.len() > MAX_FILTER_URLS {
             return Err("The filter has too many URLs".to_owned());
         }
@@ -421,9 +454,9 @@ impl WebRequestListeners {
         };
         let tab_id = integer("tabId")?;
         let window_id = integer("windowId")?;
-        let private_only = match filter.get("incognito") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(incognito)) => *incognito,
+        let incognito = match filter.get("incognito") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(incognito)) => Some(*incognito),
             Some(_) => return Err("The incognito of the filter is not a boolean".to_owned()),
         };
         let mut blocking = false;
@@ -466,7 +499,7 @@ impl WebRequestListeners {
             types,
             tab_id,
             window_id,
-            private_only,
+            incognito,
             blocking,
             with_headers,
             with_request_body,
@@ -483,9 +516,7 @@ impl WebRequestListeners {
             .into_iter()
             .flat_map(BTreeMap::values)
             .filter(|listener| {
-                listener.blocking
-                    && !listener.private_only
-                    && (!listener.url_patterns.is_empty() || !listener.own_file_patterns.is_empty())
+                listener.blocking && (!listener.url_patterns.is_empty() || !listener.own_file_patterns.is_empty())
             })
             .collect();
         let filter_of = |listener: &Listener| {
@@ -503,6 +534,9 @@ impl WebRequestListeners {
                     .map(|(_, name)| *name)
                     .collect();
                 filter["types"] = json!(names);
+            }
+            if let Some(incognito) = listener.incognito {
+                filter["incognito"] = json!(incognito);
             }
             let mut recorded = json!({ "event": listener.event, "filter": filter });
             if listener.with_request_body {
@@ -633,7 +667,7 @@ impl WebRequestListeners {
     }
 
     /// Whether a blocking listener of the last session matches the event of the request, which then waits.
-    pub fn holds_at_start(&self, event: &str, url: &str, resource_type: &str) -> bool {
+    pub fn holds_at_start(&self, event: &str, url: &str, resource_type: &str, incognito: bool) -> bool {
         if self.primed.is_empty() {
             return false;
         }
@@ -650,13 +684,18 @@ impl WebRequestListeners {
                 && listener
                     .types
                     .is_none_or(|types| resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0))
+                && listener
+                    .incognito
+                    .is_none_or(|listener_incognito| listener_incognito == incognito)
         })
     }
 
     /// Forgets the listeners of each document that is not one of the documents, which are those of the extension that
-    /// are still active.
-    pub fn retain_documents(&mut self, documents: &[DocumentKey]) {
+    /// are still active. Returns whether it forgot any.
+    pub fn retain_documents(&mut self, documents: &[DocumentKey]) -> bool {
+        let count_before = self.listeners.len();
         self.listeners.retain(|document, _| documents.contains(document));
+        self.listeners.len() != count_before
     }
 
     /// Whether a page of the extension has a listener of any event.
@@ -750,6 +789,28 @@ impl WebRequestListeners {
             && self.may_see_request(&url, document_url.as_ref(), normalized_resource_type(resource_type))
     }
 
+    /// Whether the event of the request goes to any listener.
+    pub fn has_recipients(
+        &self,
+        event: &str,
+        url: &str,
+        resource_type: &str,
+        document_url: Option<&str>,
+        place: RequestPlace,
+    ) -> bool {
+        let Some(url) = parse_url(url) else {
+            return false;
+        };
+        let document_url = document_url.and_then(parse_url);
+        let resource_type = normalized_resource_type(resource_type);
+        self.may_see_request(&url, document_url.as_ref(), resource_type)
+            && self
+                .listeners
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|listener| listener.matches(event, &url, resource_type, place))
+    }
+
     /// The listeners that the event of the request goes to, by document.
     pub fn recipients(&self, event: &str, request: &RequestInfo) -> Vec<Recipient> {
         let Some(url) = parse_url(request.url) else {
@@ -774,6 +835,7 @@ impl WebRequestListeners {
         details.insert("tabId".to_owned(), json!(request.tab_id));
         details.insert("frameId".to_owned(), json!(request.frame_id));
         details.insert("parentFrameId".to_owned(), json!(request.parent_frame_id));
+        details.insert("incognito".to_owned(), json!(request.incognito));
         let time_stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
@@ -782,7 +844,13 @@ impl WebRequestListeners {
         //          origin with initiator. Extensions read whichever their browser has. A top-level navigation has no
         //          document yet, only the one that started it.
         if may_see_document && let Some(document_url) = request.document_url {
-            if resource_type != "main_frame" {
+            if resource_type == "sub_frame" {
+                if let Some(parent) = request.parent_document_url
+                    && parse_url(parent).is_some_and(|url| self.may_see_document(&url))
+                {
+                    details.insert("documentUrl".to_owned(), json!(parent));
+                }
+            } else if resource_type != "main_frame" {
                 details.insert("documentUrl".to_owned(), json!(document_url));
             }
             details.insert("originUrl".to_owned(), json!(document_url));
@@ -790,12 +858,18 @@ impl WebRequestListeners {
                 details.insert("initiator".to_owned(), json!(initiator));
             }
         }
-        if RESPONSE_HEADERS_EVENTS.contains(&event)
-            && let Some(status_code) = request.status_code
-        {
+        let has_response_headers = RESPONSE_HEADERS_EVENTS.contains(&event);
+        if has_response_headers && let Some(status_code) = request.status_code {
             details.insert("statusCode".to_owned(), json!(status_code));
-            // FIXME: Give the HTTP version and the reason phrase of the response.
-            details.insert("statusLine".to_owned(), json!(format!("HTTP/1.1 {status_code}")));
+            let status_line = if request.status_line.is_empty() {
+                json!(format!("HTTP/1.1 {status_code}"))
+            } else {
+                json!(request.status_line)
+            };
+            details.insert("statusLine".to_owned(), status_line);
+        }
+        if (has_response_headers || event == "onErrorOccurred") && !request.ip.is_empty() {
+            details.insert("ip".to_owned(), json!(request.ip));
         }
         if matches!(
             event,
@@ -815,7 +889,8 @@ impl WebRequestListeners {
             }
             "onAuthRequired" => {
                 let is_proxy = request.status_code == Some(407);
-                let (scheme, realm) = challenge_of(request.response_headers, is_proxy);
+                let (scheme, realm) =
+                    challenge_of(request.challenge_headers.unwrap_or(request.response_headers), is_proxy);
                 details.insert("scheme".to_owned(), json!(scheme));
                 if let Some(realm) = realm {
                     details.insert("realm".to_owned(), json!(realm));
@@ -836,7 +911,7 @@ impl WebRequestListeners {
         let details_without_headers = Value::Object(details.clone());
         if REQUEST_HEADERS_EVENTS.contains(&event) {
             details.insert("requestHeaders".to_owned(), headers_json(request.request_headers));
-        } else if RESPONSE_HEADERS_EVENTS.contains(&event) {
+        } else if has_response_headers {
             details.insert("responseHeaders".to_owned(), headers_json(request.response_headers));
         }
         let details_with_headers = Value::Object(details);
@@ -853,6 +928,11 @@ impl WebRequestListeners {
                 details
             });
 
+        let place = RequestPlace {
+            tab_id: request.tab_id,
+            window_id: request.window_id,
+            incognito: request.incognito,
+        };
         let mut recipients = Vec::new();
         for (document, listeners) in &self.listeners {
             for (blocking, with_headers, with_request_body) in [
@@ -866,19 +946,10 @@ impl WebRequestListeners {
                 let ids: Vec<u64> = listeners
                     .iter()
                     .filter(|(_, listener)| {
-                        listener.event == event
-                            && listener.blocking == blocking
+                        listener.blocking == blocking
                             && listener.with_headers == with_headers
                             && (listener.with_request_body && details_with_request_body.is_some()) == with_request_body
-                            && listener.urls.matches(&url)
-                            && listener.types.is_none_or(|types| {
-                                resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0)
-                            })
-                            && listener.tab_id.is_none_or(|tab_id| tab_id == request.tab_id)
-                            && listener
-                                .window_id
-                                .is_none_or(|window_id| window_id == request.window_id)
-                            && !listener.private_only
+                            && listener.matches(event, &url, resource_type, place)
                     })
                     .map(|(id, _)| *id)
                     .collect();
@@ -900,23 +971,42 @@ impl WebRequestListeners {
     }
 }
 
-/// The scheme, in lowercase, and the realm of the first challenge of a response that asks for authentication.
+/// The scheme, in lowercase, and the realm of the challenge of a response that asks for authentication. For a 401, that
+/// is the challenge that credentials answer, if there is one, and otherwise the first.
 fn challenge_of(headers: &[Header], is_proxy: bool) -> (String, Option<String>) {
     let header_name: &[u8] = if is_proxy {
         b"proxy-authenticate"
     } else {
         b"www-authenticate"
     };
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(header_name))
-        .map_or((String::new(), None), |(_, value)| first_challenge(value))
+    let values = || {
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(header_name))
+            .map(|(_, value)| value.as_slice())
+    };
+    // FIXME: Pick the challenge of a proxy that credentials answer, once they answer a 407.
+    let answered_challenge = if is_proxy {
+        None
+    } else {
+        find_a_challenge_for_credentials(values())
+    };
+    answered_challenge
+        .or_else(|| values().flat_map(parse_challenges).next())
+        .map_or((String::new(), None), |challenge| {
+            (
+                String::from_utf8_lossy(&challenge.scheme).to_ascii_lowercase(),
+                challenge
+                    .realm()
+                    .map(|realm| String::from_utf8_lossy(realm).into_owned()),
+            )
+        })
 }
 
 /// The requestBody of the details of onBeforeRequest, with the bytes of a body that is not a form in base64, which the
 /// pages of the extension decode to an ArrayBuffer.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRequest#requestbody
-pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8]) -> String) -> Value {
+pub fn request_body_json(request_body: &RequestBody) -> Value {
     match request_body {
         RequestBody::FormData(pairs) => {
             let mut form_data = Map::new();
@@ -928,7 +1018,8 @@ pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8
             json!({ "formData": form_data })
         }
         RequestBody::Raw { bytes, original_size } => {
-            let mut chunk = json!({ "bytes": encode_base64(bytes) });
+            let mut chunk =
+                json!({ "bytes": ak::base64::encode_to_string(bytes, ak::base64::Alphabet::Standard, false) });
             // INTEROP: A body over the limit is cut, and says so, as other browsers do.
             if *original_size > bytes.len() as u64
                 && let Value::Object(chunk) = &mut chunk
@@ -956,7 +1047,7 @@ fn headers_json(headers: &[Header]) -> Value {
 }
 
 // https://httpwg.org/specs/rfc9110.html#tokens
-fn is_token(bytes: &[u8]) -> bool {
+pub(super) fn is_token(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes
             .iter()
@@ -964,7 +1055,7 @@ fn is_token(bytes: &[u8]) -> bool {
 }
 
 // https://httpwg.org/specs/rfc9110.html#fields.values
-fn is_field_value(bytes: &[u8]) -> bool {
+pub(super) fn is_field_value(bytes: &[u8]) -> bool {
     !bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0'))
 }
 
@@ -1177,10 +1268,14 @@ mod tests {
             method: "GET",
             resource_type,
             document_url,
+            parent_document_url: None,
             request_headers: &[],
             status_code: None,
+            status_line: "",
+            ip: "",
             from_cache: false,
             response_headers: &[],
+            challenge_headers: None,
             tab_id: 3,
             window_id: 7,
             frame_id: 0,
@@ -1188,12 +1283,26 @@ mod tests {
             redirect_url: None,
             error: None,
             request_body: None,
+            incognito: false,
         }
     }
 
     fn recipient_ids(listeners: &WebRequestListeners, request: &RequestInfo) -> Vec<(bool, Value)> {
-        listeners
-            .recipients("onBeforeRequest", request)
+        let recipients = listeners.recipients("onBeforeRequest", request);
+        let place = RequestPlace {
+            tab_id: request.tab_id,
+            window_id: request.window_id,
+            incognito: request.incognito,
+        };
+        let has_recipients = listeners.has_recipients(
+            "onBeforeRequest",
+            request.url,
+            request.resource_type,
+            request.document_url,
+            place,
+        );
+        assert_eq!(has_recipients, !recipients.is_empty());
+        recipients
             .into_iter()
             .map(|recipient| {
                 let arguments: Value = serde_json::from_str(&recipient.arguments_json).unwrap();
@@ -1216,6 +1325,11 @@ mod tests {
         }
         let page = request("https://a.example.com/", "main_frame", None);
         assert_eq!(recipient_ids(&listeners, &page), [(false, json!([1, 3]))]);
+        let private_page = RequestInfo {
+            incognito: true,
+            ..request("https://a.example.com/", "main_frame", None)
+        };
+        assert_eq!(recipient_ids(&listeners, &private_page), [(false, json!([1, 5]))]);
         for arguments in [
             r#"["onBeforeRequest",6,{"urls":["<all_urls>"],"tabId":"3"},null]"#,
             r#"["onBeforeRequest",6,{"urls":["<all_urls>"],"windowId":1.5},null]"#,
@@ -1292,6 +1406,19 @@ mod tests {
             serde_json::from_str(&listeners.recipients("onBeforeRequest", &navigation)[0].arguments_json).unwrap();
         assert!(details[1].get("documentUrl").is_none());
         assert_eq!(details[1]["originUrl"], "https://b.example.com/page");
+        let subframe = RequestInfo {
+            parent_document_url: Some("https://page.org/"),
+            ..request(
+                "https://a.example.com/",
+                "sub_frame",
+                Some("https://b.example.com/page"),
+            )
+        };
+        let details: Value =
+            serde_json::from_str(&listeners.recipients("onBeforeRequest", &subframe)[0].arguments_json).unwrap();
+        assert!(details[1].get("documentUrl").is_none());
+        assert_eq!(details[1]["originUrl"], "https://b.example.com/page");
+        assert_eq!(details[1]["initiator"], "https://b.example.com");
         // A type that the API does not have.
         let unknown_type = request("https://a.example.com/x.js", "nothing", None);
         let details: Value =
@@ -1324,7 +1451,10 @@ mod tests {
 
         assert!(listeners.handle(DOCUMENT, "removeListener", &[json!(1)]).is_ok());
         assert!(recipient_ids(&listeners, &image).is_empty());
-        listeners.retain_documents(&[]);
+        assert!(!listeners.retain_documents(&[DOCUMENT]));
+        assert!(!recipient_ids(&listeners, &script).is_empty());
+        assert!(listeners.retain_documents(&[]));
+        assert!(!listeners.retain_documents(&[]));
         assert!(recipient_ids(&listeners, &script).is_empty());
     }
 
@@ -1360,6 +1490,7 @@ mod tests {
             r#"["onNothing",1,{"urls":["<all_urls>"]},null]"#,
             r#"["onBeforeRequest",-1,{"urls":["<all_urls>"]},null]"#,
             r#"["onBeforeRequest",1,{},null]"#,
+            r#"["onBeforeRequest",1,{"urls":[]},null]"#,
             r#"["onBeforeRequest",1,{"urls":["not a pattern"]},null]"#,
             r#"["onBeforeRequest",1,{"urls":["<all_urls>"],"types":["nothing"]},null]"#,
             r#"["onBeforeRequest",1,{"urls":["<all_urls>"]},["nothing"]]"#,
@@ -1596,7 +1727,7 @@ mod tests {
         assert!(listeners.may_block_event("onAuthRequired"));
         assert!(listeners.blocking_listeners_of(DOCUMENT).contains("onAuthRequired"));
         assert!(!listeners.blocking_listeners_of(DOCUMENT).contains("onBeforeRequest"));
-        assert!(!listeners.holds_at_start("onBeforeRequest", "https://a.org/", "script"));
+        assert!(!listeners.holds_at_start("onBeforeRequest", "https://a.org/", "script", false));
         manifest.permissions.api.retain(|name| name != "webRequestAuthProvider");
         assert!(listeners.permissions_did_change(&manifest));
         assert_eq!(listeners.blocking_listeners_of(DOCUMENT), "[]");
@@ -1847,6 +1978,48 @@ mod tests {
     }
 
     #[test]
+    fn auth_requests_name_the_challenge_that_credentials_answer() {
+        let header = |name: &str, value: &str| (name.as_bytes().to_vec(), value.as_bytes().to_vec());
+        let named = |scheme: &str, realm: Option<&str>| (scheme.to_owned(), realm.map(str::to_owned));
+        let www_authenticate = |value: &str| [header("WWW-Authenticate", value)];
+
+        assert_eq!(
+            challenge_of(&www_authenticate(r#"Negotiate, Basic realm="x""#), false),
+            named("basic", Some("x"))
+        );
+        assert_eq!(
+            challenge_of(
+                &[
+                    header("WWW-Authenticate", "Negotiate"),
+                    header("www-authenticate", r#"Basic realm="x""#)
+                ],
+                false
+            ),
+            named("basic", Some("x"))
+        );
+        assert_eq!(
+            challenge_of(
+                &www_authenticate(r#"Digest realm="d", nonce="1", Basic realm="b""#),
+                false
+            ),
+            named("basic", Some("b"))
+        );
+        assert_eq!(
+            challenge_of(&www_authenticate(r#"Basic realm="one", Basic realm="two""#), false),
+            named("basic", Some("one"))
+        );
+        assert_eq!(
+            challenge_of(&www_authenticate(r#"Digest realm="d", nonce="1""#), false),
+            named("digest", Some("d"))
+        );
+        assert_eq!(
+            challenge_of(&[header("Proxy-Authenticate", r#"Negotiate, Basic realm="p""#)], true),
+            named("negotiate", None)
+        );
+        assert_eq!(challenge_of(&[], false), named("", None));
+    }
+
+    #[test]
     fn blocking_listeners_of_the_last_session_hold_requests_until_cleared() {
         let mut last_session = listeners(&["webRequest", "webRequestBlocking", "https://*.a.org/*"]);
         add(
@@ -1866,13 +2039,13 @@ mod tests {
         started.prime(&recorded);
         assert!(started.has_listeners("onBeforeRequest"));
         assert_eq!(started.observed_url_patterns(), vec!["https://*/*".to_owned()]);
-        assert!(started.holds_at_start("onBeforeRequest", "https://x.a.org/s.js", "script"));
-        assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/i.png", "image"));
-        assert!(!started.holds_at_start("onBeforeRequest", "https://b.org/s.js", "script"));
-        assert!(!started.holds_at_start("onHeadersReceived", "https://x.a.org/s.js", "script"));
+        assert!(started.holds_at_start("onBeforeRequest", "https://x.a.org/s.js", "script", false));
+        assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/i.png", "image", false));
+        assert!(!started.holds_at_start("onBeforeRequest", "https://b.org/s.js", "script", false));
+        assert!(!started.holds_at_start("onHeadersReceived", "https://x.a.org/s.js", "script", false));
         assert!(started.clear_primed());
         assert!(!started.clear_primed());
-        assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/s.js", "script"));
+        assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/s.js", "script", false));
 
         // NB: The body of a request that a listener of the last session holds is read for it as the request starts.
         add(
@@ -1917,6 +2090,32 @@ mod tests {
     }
 
     #[test]
+    fn blocking_listeners_of_the_last_session_keep_their_privacy() {
+        let mut last_session = listeners(&["webRequest", "webRequestBlocking", "https://*.a.org/*"]);
+        add(
+            &mut last_session,
+            r#"["onBeforeRequest",1,{"urls":["https://*.a.org/p"],"incognito":true},["blocking"]]"#,
+        )
+        .unwrap();
+        add(
+            &mut last_session,
+            r#"["onBeforeRequest",2,{"urls":["https://*.a.org/n"],"incognito":false},["blocking"]]"#,
+        )
+        .unwrap();
+        let recorded = last_session.blocking_listeners_of(DOCUMENT);
+        assert_eq!(
+            recorded,
+            r#"[{"event":"onBeforeRequest","filter":{"urls":["https://*.a.org/p"],"incognito":true}},{"event":"onBeforeRequest","filter":{"urls":["https://*.a.org/n"],"incognito":false}}]"#
+        );
+        let mut started = listeners(&["webRequest", "webRequestBlocking", "https://*.a.org/*"]);
+        started.prime(&recorded);
+        assert!(started.holds_at_start("onBeforeRequest", "https://x.a.org/p", "script", true));
+        assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/p", "script", false));
+        assert!(started.holds_at_start("onBeforeRequest", "https://x.a.org/n", "script", false));
+        assert!(!started.holds_at_start("onBeforeRequest", "https://x.a.org/n", "script", true));
+    }
+
+    #[test]
     fn blocking_listeners_for_own_files_hold_requests_at_start() {
         let own_file = format!("moz-extension://{UUID}/war/probe.js");
         let mut last_session = listeners(&["webRequest", "webRequestBlocking"]);
@@ -1928,8 +2127,13 @@ mod tests {
         let recorded = last_session.blocking_listeners_of(DOCUMENT);
         let mut started = listeners(&["webRequest", "webRequestBlocking"]);
         started.prime(&recorded);
-        assert!(started.holds_at_start("onBeforeRequest", &own_file, "script"));
-        assert!(!started.holds_at_start("onBeforeRequest", &format!("moz-extension://{UUID}/other.js"), "script"));
+        assert!(started.holds_at_start("onBeforeRequest", &own_file, "script", false));
+        assert!(!started.holds_at_start(
+            "onBeforeRequest",
+            &format!("moz-extension://{UUID}/other.js"),
+            "script",
+            false
+        ));
 
         // NB: Too many listeners keep a pattern of all of the extension's files.
         for id in 0..=MAX_RECORDED_LISTENERS as u64 {
@@ -1949,7 +2153,7 @@ mod tests {
         );
         let mut started = listeners(&["webRequest", "webRequestBlocking"]);
         started.prime(&recorded);
-        assert!(started.holds_at_start("onBeforeRequest", &own_file, "script"));
+        assert!(started.holds_at_start("onBeforeRequest", &own_file, "script", false));
     }
 
     #[test]
@@ -1965,10 +2169,10 @@ mod tests {
         }
         assert_eq!(listeners.request_body_url_patterns(), ["*://a.example.com/form"]);
 
-        let body = request_body_json(
-            &RequestBody::FormData(vec![("a".into(), "1".into()), ("a".into(), "2".into())]),
-            &|_| unreachable!(),
-        );
+        let body = request_body_json(&RequestBody::FormData(vec![
+            ("a".into(), "1".into()),
+            ("a".into(), "2".into()),
+        ]));
         assert_eq!(body, json!({ "formData": { "a": ["1", "2"] } }));
         let details_of = |request: &RequestInfo| -> Vec<(Value, Option<Value>)> {
             listeners
@@ -2015,29 +2219,22 @@ mod tests {
 
     #[test]
     fn raw_request_bodies_say_whether_they_were_cut() {
-        let encode = |bytes: &[u8]| format!("<{}>", bytes.len());
         assert_eq!(
-            request_body_json(
-                &RequestBody::Raw {
-                    bytes: vec![1, 2],
-                    original_size: 2
-                },
-                &encode
-            ),
-            json!({ "raw": [{ "bytes": "<2>" }] })
+            request_body_json(&RequestBody::Raw {
+                bytes: vec![1, 2],
+                original_size: 2,
+            }),
+            json!({ "raw": [{ "bytes": "AQI=" }] })
         );
         assert_eq!(
-            request_body_json(
-                &RequestBody::Raw {
-                    bytes: vec![1, 2],
-                    original_size: 9
-                },
-                &encode
-            ),
-            json!({ "raw": [{ "bytes": "<2>", "truncated": true, "originalSize": 9 }] })
+            request_body_json(&RequestBody::Raw {
+                bytes: vec![1, 2],
+                original_size: 9,
+            }),
+            json!({ "raw": [{ "bytes": "AQI=", "truncated": true, "originalSize": 9 }] })
         );
         assert_eq!(
-            request_body_json(&RequestBody::Error("Form data is too large"), &encode),
+            request_body_json(&RequestBody::Error("Form data is too large")),
             json!({ "error": "Form data is too large" })
         );
     }

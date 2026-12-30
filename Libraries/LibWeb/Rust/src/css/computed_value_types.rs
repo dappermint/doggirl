@@ -95,6 +95,8 @@ pub struct AlignmentValues {
     pub align_items_is_last_baseline: bool,
     pub align_self_is_last_baseline: bool,
     pub align_content_is_last_baseline: bool,
+    pub justify_items_is_last_baseline: bool,
+    pub justify_self_is_last_baseline: bool,
     pub justify_content: u8,
     pub justify_items: u8,
     pub justify_self: u8,
@@ -253,60 +255,12 @@ pub const STYLE_GROUP_ROOT_START: usize = 19;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct InheritedBits(pub u32);
 
-pub const INHERITED_BITS_WRITING_MODE_SHIFT: u32 = 0;
-pub const INHERITED_BITS_WRITING_MODE_WIDTH: u32 = 3;
-pub const INHERITED_BITS_DIRECTION_SHIFT: u32 = 3;
-pub const INHERITED_BITS_DIRECTION_WIDTH: u32 = 1;
-pub const INHERITED_BITS_VISIBILITY_SHIFT: u32 = 4;
-pub const INHERITED_BITS_VISIBILITY_WIDTH: u32 = 2;
-pub const INHERITED_BITS_TEXT_ORIENTATION_SHIFT: u32 = 6;
-pub const INHERITED_BITS_TEXT_ORIENTATION_WIDTH: u32 = 2;
-pub const INHERITED_BITS_POINTER_EVENTS_SHIFT: u32 = 8;
-pub const INHERITED_BITS_POINTER_EVENTS_WIDTH: u32 = 4;
-pub const INHERITED_BITS_LIST_STYLE_POSITION_SHIFT: u32 = 12;
-pub const INHERITED_BITS_LIST_STYLE_POSITION_WIDTH: u32 = 1;
-pub const INHERITED_BITS_BORDER_COLLAPSE_SHIFT: u32 = 13;
-pub const INHERITED_BITS_BORDER_COLLAPSE_WIDTH: u32 = 1;
-pub const INHERITED_BITS_CAPTION_SIDE_SHIFT: u32 = 14;
-pub const INHERITED_BITS_CAPTION_SIDE_WIDTH: u32 = 1;
-pub const INHERITED_BITS_EMPTY_CELLS_SHIFT: u32 = 15;
-pub const INHERITED_BITS_EMPTY_CELLS_WIDTH: u32 = 1;
-pub const INHERITED_BITS_TEXT_ALIGN_SHIFT: u32 = 16;
-pub const INHERITED_BITS_TEXT_ALIGN_WIDTH: u32 = 4;
-pub const INHERITED_BITS_WHITE_SPACE_COLLAPSE_SHIFT: u32 = 20;
-pub const INHERITED_BITS_WHITE_SPACE_COLLAPSE_WIDTH: u32 = 3;
-pub const INHERITED_BITS_TEXT_WRAP_MODE_SHIFT: u32 = 23;
-pub const INHERITED_BITS_TEXT_WRAP_MODE_WIDTH: u32 = 1;
-pub const INHERITED_BITS_WORD_BREAK_SHIFT: u32 = 24;
-pub const INHERITED_BITS_WORD_BREAK_WIDTH: u32 = 2;
-pub const INHERITED_BITS_TEXT_ALIGN_LAST_SHIFT: u32 = 26;
-pub const INHERITED_BITS_TEXT_ALIGN_LAST_WIDTH: u32 = 3;
-pub const INHERITED_BITS_HYPHENS_SHIFT: u32 = 29;
-pub const INHERITED_BITS_HYPHENS_WIDTH: u32 = 2;
-
 /// The keywords of few values of properties that do not inherit a style holds as bits in its
 /// root beside its own groups, in place of fields of its box group: each the code of its keyword
 /// in the CSS enum of the property, at the field's shift.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ResetBits(pub u32);
-
-pub const RESET_BITS_POSITION_SHIFT: u32 = 0;
-pub const RESET_BITS_POSITION_WIDTH: u32 = 3;
-pub const RESET_BITS_FLOAT_SHIFT: u32 = 3;
-pub const RESET_BITS_FLOAT_WIDTH: u32 = 3;
-pub const RESET_BITS_CLEAR_SHIFT: u32 = 6;
-pub const RESET_BITS_CLEAR_WIDTH: u32 = 3;
-pub const RESET_BITS_OVERFLOW_X_SHIFT: u32 = 9;
-pub const RESET_BITS_OVERFLOW_X_WIDTH: u32 = 3;
-pub const RESET_BITS_OVERFLOW_Y_SHIFT: u32 = 12;
-pub const RESET_BITS_OVERFLOW_Y_WIDTH: u32 = 3;
-pub const RESET_BITS_BOX_SIZING_SHIFT: u32 = 15;
-pub const RESET_BITS_BOX_SIZING_WIDTH: u32 = 1;
-pub const RESET_BITS_UNICODE_BIDI_SHIFT: u32 = 16;
-pub const RESET_BITS_UNICODE_BIDI_WIDTH: u32 = 3;
-pub const RESET_BITS_TABLE_LAYOUT_SHIFT: u32 = 19;
-pub const RESET_BITS_TABLE_LAYOUT_WIDTH: u32 = 1;
 
 /// What a style's inherited set holds beside its groups for its readers to read directly: the
 /// inherited longhands held as bits, and the effective zoom.
@@ -568,22 +522,6 @@ pub struct ComputedTextIndent {
     pub hanging: bool,
 }
 
-/// The layout-facing prefix of the C++-owned inherited-text style group,
-/// pinned by static asserts beside the C++ group definition. The computed
-/// tab-size is stored as an explicit length-or-number triple because the
-/// C++ Variant it replaced has no FFI-stable layout.
-#[repr(C)]
-pub struct InheritedTextLayoutFacts {
-    pub text_justify: u8,
-    pub line_break: u8,
-    pub tab_size_is_number: bool,
-    pub letter_spacing: crate::css::css_pixels::CssPixels,
-    pub word_spacing: crate::css::css_pixels::CssPixels,
-    pub tab_size_length: crate::css::css_pixels::CssPixels,
-    pub tab_size_number: f64,
-    pub text_indent: ComputedTextIndent,
-}
-
 /// A computed text-box-edge: its over and under edge codes.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -610,37 +548,55 @@ pub struct ComputedTextUnderlineOffset {
 }
 
 /// Layout of the inherited text computed values.
+/// NB: Each distinct text style of a document has one of these, so the fields go from the largest alignment to the
+///     smallest, which leaves no padding between them.
 #[repr(C)]
 pub struct InheritedTextValues {
-    pub text_justify: u8,
-    pub line_break: u8,
-    pub tab_size_is_number: bool,
-    pub text_security: u8,
-    pub letter_spacing: crate::css::css_pixels::CssPixels,
-    pub word_spacing: crate::css::css_pixels::CssPixels,
-    pub tab_size_length: crate::css::css_pixels::CssPixels,
     pub tab_size_number: f64,
     pub text_indent: ComputedTextIndent,
-    pub color: u32,
     pub color_style_value: ComputedStyleValueHandle,
-    pub webkit_text_fill_color: u32,
-    pub webkit_text_fill_color_is_current_color: bool,
-    pub webkit_text_stroke_color: StyleColor,
     pub webkit_text_stroke_width: f64,
-    pub font_smoothing: u8,
     pub text_shadow: RetainedComputedShadowList,
-    pub text_transform: u8,
-    pub text_wrap_style: u8,
-    pub text_decoration_skip_ink: u8,
-    pub text_underline_position: ComputedTextUnderlinePosition,
-    pub text_box_edge: ComputedTextBoxEdge,
+    pub text_emphasis_style: ComputedStyleValueHandle,
+    pub text_emphasis_position: ComputedStyleValueHandle,
     pub text_underline_offset: ComputedTextUnderlineOffset,
-    pub overflow_wrap: u8,
     pub block_ellipsis: ComputedStyleValueHandle,
     pub word_spacing_style_value: ComputedStyleValueHandle,
     pub letter_spacing_style_value: ComputedStyleValueHandle,
     pub orphans: u64,
     pub widows: u64,
+    pub letter_spacing: crate::css::css_pixels::CssPixels,
+    pub word_spacing: crate::css::css_pixels::CssPixels,
+    pub tab_size_length: crate::css::css_pixels::CssPixels,
+    pub color: u32,
+    pub webkit_text_fill_color: u32,
+    pub webkit_text_stroke_color: StyleColor,
+    pub text_emphasis_color: StyleColor,
+    pub text_justify: u8,
+    pub line_break: u8,
+    pub tab_size_is_number: bool,
+    pub text_security: u8,
+    pub webkit_text_fill_color_is_current_color: bool,
+    pub font_smoothing: u8,
+    pub text_transform: u8,
+    pub text_wrap_style: u8,
+    pub text_decoration_skip_ink: u8,
+    pub text_underline_position: ComputedTextUnderlinePosition,
+    pub text_box_edge: ComputedTextBoxEdge,
+    pub overflow_wrap: u8,
+    /// The text-autospace flags, see [`text_autospace`].
+    pub text_autospace: u8,
+}
+
+const _: () = assert!(size_of::<InheritedTextValues>() == 184);
+
+/// The flags of a computed text-autospace value. No flags is no-autospace.
+/// https://drafts.csswg.org/css-text-4/#text-autospace-property
+pub mod text_autospace {
+    pub const IDEOGRAPH_ALPHA: u8 = 1 << 0;
+    pub const IDEOGRAPH_NUMERIC: u8 = 1 << 1;
+    pub const PUNCTUATION: u8 = 1 << 2;
+    pub const REPLACE: u8 = 1 << 3;
 }
 
 /// The animation and transition computed values. Each handle retains the
@@ -776,6 +732,40 @@ pub struct FirstAvailableFontMetrics {
     pub zero_advance: f32,
 }
 
+/// What the host reads of a font of a style, lent while the style holds the font.
+#[repr(C)]
+pub struct FfiFontOfStyle {
+    pub family: *const ak::Utf16FlyString,
+    pub point_size: f32,
+    pub pixel_size: f32,
+    pub ascent: f32,
+    /// The value of the font's `opsz` axis, or NaN for a font that sets none.
+    pub optical_size: f32,
+    pub weight: u16,
+    pub slope: u8,
+}
+
+impl FfiFontOfStyle {
+    pub fn new(font: &libgfx_rust::font::FontHandle) -> Self {
+        let facts = font.facts();
+        let optical_size = facts
+            .request
+            .variations
+            .as_slice()
+            .iter()
+            .find(|axis| axis.tag == *b"opsz");
+        Self {
+            family: &raw const font.typeface().facts().family,
+            point_size: facts.request.point_size,
+            pixel_size: facts.pixel_size,
+            ascent: facts.metrics.ascent,
+            optical_size: optical_size.map_or(f32::NAN, |axis| axis.value),
+            weight: facts.style.weight,
+            slope: facts.style.slope,
+        }
+    }
+}
+
 impl FontValues {
     /// The computed font size, which `font_size` holds rounded to the nearest pixel fraction, as
     /// the lengths relative to it read it: An em or rem length scales the size unrounded.
@@ -820,12 +810,20 @@ impl FontValues {
         if is_normal && let Some(font) = self.first_available_font() {
             let facts = font.facts();
             return crate::css::css_pixels::CssPixels::from_integer(
-                i64::from(facts.ascent.round_ties_even() as i32)
-                    + i64::from(facts.descent.round_ties_even() as i32)
-                    + i64::from(facts.line_gap.round_ties_even() as i32),
+                i64::from(facts.metrics.ascent.round_ties_even() as i32)
+                    + i64::from(facts.metrics.descent.round_ties_even() as i32)
+                    + i64::from(facts.metrics.line_gap.round_ties_even() as i32),
             );
         }
         self.resolved_line_height_used
+    }
+
+    /// https://drafts.csswg.org/css-values-4/#ic
+    /// The advance of the CJK water ideograph in the first font of the cascade with a glyph for it, read through the
+    /// frozen cascade like [`FontValues::first_available_font`]. None where no font has one, or for a cascade nobody
+    /// published.
+    pub fn ideographic_advance(&self) -> Option<f32> {
+        self.frozen_font_list.list()?.ideographic_advance()
     }
 
     /// The metrics of [`FontValues::first_available_font`].
@@ -834,11 +832,11 @@ impl FontValues {
             Some(font) => {
                 let facts = font.facts();
                 FirstAvailableFontMetrics {
-                    ascent: facts.ascent,
-                    descent: facts.descent,
-                    x_height: facts.x_height,
-                    cap_height: facts.cap_height,
-                    zero_advance: facts.zero_advance,
+                    ascent: facts.metrics.ascent,
+                    descent: facts.metrics.descent,
+                    x_height: facts.metrics.x_height,
+                    cap_height: facts.metrics.cap_height,
+                    zero_advance: facts.metrics.advance_of_ascii_zero,
                 }
             }
             None => FirstAvailableFontMetrics {
@@ -1000,12 +998,18 @@ pub struct RetainedTextDecorationLineList {
     pub length: usize,
 }
 
+pub mod text_decoration_thickness_kind {
+    pub const AUTO: u8 = 0;
+    pub const FROM_FONT: u8 = 1;
+    pub const LENGTH_PERCENTAGE: u8 = 2;
+}
+
 /// Layout of the computed text-decoration and white-space-trim values.
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct TextResetValues {
     pub text_decoration_lines: RetainedTextDecorationLineList,
-    /// 0 = auto, 1 = from-font, 2 = length-percentage.
+    /// One of the `text_decoration_thickness_kind` values.
     pub text_decoration_thickness_kind: u8,
     pub text_decoration_thickness: ComputedStyleValueHandle,
     pub text_decoration_style: u8,
@@ -1247,10 +1251,13 @@ pub const SVG_PAINT_URL: u8 = 2;
 pub struct ComputedSvgPaint {
     /// One of `SVG_PAINT_NONE`, `SVG_PAINT_COLOR`, `SVG_PAINT_URL`.
     pub kind: u8,
-    pub url: ComputedStyleValueHandle,
     pub has_color: bool,
     pub color: StyleColor,
+    pub url: ComputedStyleValueHandle,
 }
+
+// The bytes and the color lead the handle so that they share its first eight bytes.
+const _: () = assert!(size_of::<ComputedSvgPaint>() == 24);
 
 /// One computed stroke-dasharray item: either a plain SVG number or a
 /// retained length-percentage value.
@@ -1272,21 +1279,23 @@ pub struct RetainedComputedSvgDashList {
 #[repr(C)]
 #[derive(Clone, PartialEq)]
 pub struct InheritedSVGValues {
+    // NB: The pointer-sized fields lead, then the four-byte ones, then the bytes, so that the group packs without padding.
     pub fill: ComputedSvgPaint,
     pub stroke: ComputedSvgPaint,
     pub marker_start: ComputedStyleValueHandle,
     pub marker_mid: ComputedStyleValueHandle,
     pub marker_end: ComputedStyleValueHandle,
-    pub fill_rule: u8,
-    pub clip_rule: u8,
-    pub fill_opacity: f32,
-    pub stroke_opacity: f32,
-    pub stroke_linecap: u8,
-    pub stroke_linejoin: u8,
     pub stroke_dasharray: RetainedComputedSvgDashList,
     pub stroke_dashoffset: ComputedStyleValueHandle,
-    pub stroke_miterlimit: f64,
     pub stroke_width: ComputedStyleValueHandle,
+    pub fill_opacity: f32,
+    pub stroke_opacity: f32,
+    /// Held as the f32 its one reader, the stroke style, uses.
+    pub stroke_miterlimit: f32,
+    pub fill_rule: u8,
+    pub clip_rule: u8,
+    pub stroke_linecap: u8,
+    pub stroke_linejoin: u8,
     pub color_interpolation: u8,
     pub color_interpolation_filters: u8,
     pub paint_order: [u8; 3],
@@ -1298,27 +1307,4 @@ pub struct InheritedSVGValues {
     pub shape_rendering: u8,
 }
 
-// Registered indices of the style groups the computed-values view reads,
-// pinned to the C++ StyleGroupIndex enum by static_asserts in
-// LayoutRustBridge.cpp.
-pub const STYLE_GROUP_INDEX_INHERITED_LIST_TABLE: usize = 0;
-pub const STYLE_GROUP_INDEX_INHERITED_UI: usize = 1;
-pub const STYLE_GROUP_INDEX_INHERITED_SVG: usize = 2;
-pub const STYLE_GROUP_INDEX_INHERITED_TEXT: usize = 3;
-pub const STYLE_GROUP_INDEX_FONT: usize = 4;
-pub const STYLE_GROUP_INDEX_SVG_RESET: usize = 6;
-pub const STYLE_GROUP_INDEX_GRID: usize = 7;
-pub const STYLE_GROUP_INDEX_ANCHOR: usize = 8;
-pub const STYLE_GROUP_INDEX_CONTENT: usize = 9;
-pub const STYLE_GROUP_INDEX_ALIGNMENT: usize = 10;
-pub const STYLE_GROUP_INDEX_MISC_LAYOUT: usize = 11;
-pub const STYLE_GROUP_INDEX_MISC_INTERACTION: usize = 12;
-pub const STYLE_GROUP_INDEX_EFFECTS: usize = 13;
-pub const STYLE_GROUP_INDEX_MASK: usize = 14;
-pub const STYLE_GROUP_INDEX_TEXT_RESET: usize = 15;
-pub const STYLE_GROUP_INDEX_TRANSFORM: usize = 16;
-pub const STYLE_GROUP_INDEX_BACKGROUND: usize = 17;
-pub const STYLE_GROUP_INDEX_BORDER: usize = 18;
-pub const STYLE_GROUP_INDEX_SIZING: usize = 19;
-pub const STYLE_GROUP_INDEX_SURROUND: usize = 20;
-pub const STYLE_GROUP_INDEX_BOX: usize = 21;
+const _: () = assert!(size_of::<InheritedSVGValues>() == 136);

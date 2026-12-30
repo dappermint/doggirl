@@ -4,94 +4,49 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, ordinary_create_from_constructor_of};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::error::ErrorKind;
-use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intl::abstract_operations::{
     ResolvedOptions, SpecialBehaviors, canonicalize_locale_list, filter_locales, resolve_options,
 };
 use crate::runtime::intl::segmenter::Segmenter;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::realm::Realm;
 use crate::unicode::intl as unicode;
 use crate::utf16::Utf16View;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct SegmenterConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    SegmenterConstructor,
-    initialize: SegmenterConstructor::initialize,
-    call: SegmenterConstructor::call,
-    construct: SegmenterConstructor::construct
-);
+define_constructor!(SegmenterConstructor, Segmenter, requires_new: "Intl.Segmenter");
 
 impl SegmenterConstructor {
     // 19.1 The Intl.Segmenter Constructor, https://tc39.es/ecma402/#sec-intl-segmenter-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SegmenterConstructor> {
-        realm.create_object(vm, |_| SegmenterConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Segmenter.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 19.2.1 Intl.Segmenter.prototype, https://tc39.es/ecma402/#sec-intl.segmenter.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().intl_segmenter_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_segmenter_prototype(vm));
+        object.define_function_length(vm, 0);
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.supportedLocalesOf,
-            raw_native!(SegmenterConstructor::supported_locales_of),
-            1,
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
-            None,
+            &[(
+                &NAMES.supportedLocalesOf,
+                raw_native!(SegmenterConstructor::supported_locales_of),
+                1,
+            )],
         );
-    }
-
-    // 19.1.1 Intl.Segmenter ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-intl.segmenter
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Intl.Segmenter"],
-        )
     }
 
     // 19.1.1 Intl.Segmenter ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-intl.segmenter
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let realm = vm.current_realm().expect("a constructor runs in a realm");
 
         let locales_value = vm.argument(0);
@@ -130,7 +85,7 @@ impl SegmenterConstructor {
         let granularity = get_option(
             vm,
             &options,
-            &vm.names.granularity,
+            &NAMES.granularity,
             OptionType::String,
             &["grapheme", "word", "sentence"],
             OptionDefault::string("grapheme"),

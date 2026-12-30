@@ -6,7 +6,7 @@
 
 use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
+use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -14,13 +14,12 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::get_prototype_from_constructor;
 use crate::runtime::aggregate_error::AggregateError;
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::{IteratorHint, get_iterator_impl, iterator_to_list};
 use crate::runtime::native_function::{NativeFunction, define_native_function_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 
@@ -52,19 +51,9 @@ impl AggregateErrorConstructor {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 20.5.7.2.1 AggregateError.prototype, https://tc39.es/ecma262/#sec-aggregate-error.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().aggregate_error_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().aggregate_error_prototype(vm));
 
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 2);
     }
 
     // 20.5.7.1.1 AggregateError ( errors, message [ , options ] ), https://tc39.es/ecma262/#sec-aggregate-error
@@ -99,8 +88,8 @@ impl AggregateErrorConstructor {
             // b. Perform CreateNonEnumerableDataPropertyOrThrow(O, "message", msg).
             aggregate_error.create_non_enumerable_data_property_or_throw(
                 vm,
-                &vm.names.message,
-                Value::from_string(PrimitiveString::create(vm, msg)),
+                &NAMES.message,
+                Value::from_utf16_string(vm, msg),
             );
         }
 
@@ -119,7 +108,7 @@ impl AggregateErrorConstructor {
             ..Default::default()
         };
         aggregate_error
-            .define_property_or_throw(vm, &vm.names.errors, &mut descriptor)
+            .define_property_or_throw(vm, &NAMES.errors, &mut descriptor)
             .must();
 
         // 7. Return O.

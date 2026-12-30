@@ -15,6 +15,7 @@ use crate::css::counter_representation::{
     CounterStyle, decimal, generate_a_counter_representation, resolve_counter_style_value,
 };
 use crate::css::css_enums::keyword;
+use crate::css::style::column::BitColumn;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{COUNTER_FUNCTION_COUNTER, StyleValueData};
 use crate::css::style_value::{ContentPayload, CounterPayload};
@@ -34,12 +35,11 @@ pub(crate) fn marker_gradient(style: ComputedValuesView<'_>) -> Option<&StyleVal
     if !style.content_keyword_is_normal() {
         return None;
     }
-    match style.inherited_list().list_style_image.data()? {
-        gradient @ (StyleValueData::LinearGradient { .. }
-        | StyleValueData::ConicGradient { .. }
-        | StyleValueData::RadialGradient { .. }) => Some(gradient),
-        _ => None,
-    }
+    style
+        .inherited_list()
+        .list_style_image
+        .data()
+        .filter(|image| image.is_generated_image())
 }
 
 /// What a list marker whose `content` is `normal` shows, resolved from the published records of the
@@ -58,43 +58,16 @@ pub(crate) struct GeneratedContent {
     accessible_texts: crate::cow_map::CowMap<CounterOwner, Vec<u16>>,
     /// Owners whose generated content can change when a counter value changes.
     owners_showing_counter_values: crate::cow_map::CowSet<CounterOwner>,
-    /// A bit per element slot, clear where none of the element's pseudo-elements hold entries here.
-    may_hold_content: Arc<Vec<u64>>,
+    /// Whether a content named the `list-item` counter, which only list markers show otherwise.
+    any_content_named_list_item_counter: bool,
+    /// The elements that could own something in the tables above, themselves or through a pseudo-element, by slot.
+    elements_with_content: BitColumn,
 }
 
 impl GeneratedContent {
-    #[inline]
-    fn element_may_hold_content(&self, element: StyleNodeID) -> bool {
-        let slot = element.element_slot();
-        self.may_hold_content
-            .get(slot / 64)
-            .is_some_and(|word| word & (1 << (slot % 64)) != 0)
-    }
-
-    fn mark_element_may_hold_content(&mut self, element: StyleNodeID) {
-        let slot = element.element_slot();
-        let word_index = slot / 64;
-        let bit = 1u64 << (slot % 64);
-        if self
-            .may_hold_content
-            .get(word_index)
-            .is_some_and(|word| word & bit != 0)
-        {
-            return;
-        }
-        let bits = Arc::make_mut(&mut self.may_hold_content);
-        if bits.len() <= word_index {
-            bits.resize(word_index + 1, 0);
-        }
-        bits[word_index] |= bit;
-    }
-
     /// The text the content of `owner` last resolved to, the way accessibility reads it: the alt text
     /// when there is one, otherwise every string in order.
     pub(crate) fn accessible_text(&self, owner: CounterOwner) -> &[u16] {
-        if !self.element_may_hold_content(owner.element) {
-            return &[];
-        }
         self.accessible_texts.get(&owner).map_or(&[], Vec::as_slice)
     }
 
@@ -102,13 +75,14 @@ impl GeneratedContent {
         !self.owners_showing_counter_values.is_empty()
     }
 
+    pub(crate) fn any_content_named_list_item_counter(&self) -> bool {
+        self.any_content_named_list_item_counter
+    }
+
     /// Whether the content `owner` last resolved to shows the value of a counter, which a counter changing before it
     /// changes: a `counter()` or `counters()` of its content, or the counter style its marker shows, that represents
     /// some values differently.
     pub(crate) fn shows_counter_value(&self, owner: CounterOwner) -> bool {
-        if !self.element_may_hold_content(owner.element) {
-            return false;
-        }
         self.owners_showing_counter_values.contains(&owner)
     }
 
@@ -116,9 +90,10 @@ impl GeneratedContent {
     pub(crate) fn note_content(&mut self, owner: CounterOwner, record: ContentRecord) {
         let ContentRecord {
             shows_counter_value,
+            names_list_item_counter,
             accessible_text,
         } = record;
-        self.mark_element_may_hold_content(owner.element);
+        self.any_content_named_list_item_counter |= names_list_item_counter;
         match accessible_text {
             AccessibleText::Unchanged => {}
             AccessibleText::Remove => {
@@ -128,12 +103,14 @@ impl GeneratedContent {
                 if text.is_empty() {
                     self.accessible_texts.remove(&owner);
                 } else {
+                    self.elements_with_content.set(owner.element.element_slot(), true);
                     self.accessible_texts.insert(owner, text);
                 }
             }
             AccessibleText::Pending => unreachable!("a content is recorded once its accessible text is known"),
         }
         if shows_counter_value {
+            self.elements_with_content.set(owner.element.element_slot(), true);
             self.owners_showing_counter_values.insert(owner);
         } else {
             self.owners_showing_counter_values.remove(&owner);
@@ -142,24 +119,15 @@ impl GeneratedContent {
 
     /// Drops everything kept for an element's pseudo-elements, once its identity is retired.
     pub(crate) fn forget(&mut self, element: StyleNodeID) {
-        if !self.element_may_hold_content(element) {
-            return;
-        }
         // NB: One lookup per owner, not a walk over every pseudo-element of the document: a removed
         //     subtree retires its identities one at a time.
-        if !self.accessible_texts.is_empty() {
-            for owner in CounterOwner::every_owner_of(element) {
-                self.accessible_texts.remove(&owner);
-            }
+        let (had_content, _) = self.elements_with_content.set(element.element_slot(), false);
+        if !had_content {
+            return;
         }
-        if self.any_content_shows_counter_value() {
-            for owner in CounterOwner::every_owner_of(element) {
-                self.owners_showing_counter_values.remove(&owner);
-            }
-        }
-        let slot = element.element_slot();
-        if let Some(word) = Arc::make_mut(&mut self.may_hold_content).get_mut(slot / 64) {
-            *word &= !(1 << (slot % 64));
+        for owner in CounterOwner::every_owner_of(element) {
+            self.accessible_texts.remove(&owner);
+            self.owners_showing_counter_values.remove(&owner);
         }
     }
 }
@@ -169,6 +137,8 @@ impl GeneratedContent {
 #[derive(Clone)]
 pub(crate) struct ContentRecord {
     pub(crate) shows_counter_value: bool,
+    /// Whether the content names the `list-item` counter in a `counter()` or `counters()`.
+    pub(crate) names_list_item_counter: bool,
     pub(crate) accessible_text: AccessibleText,
 }
 
@@ -681,6 +651,7 @@ mod tests {
         let mut generated_content = GeneratedContent::default();
         let mut record = ContentRecord {
             shows_counter_value: true,
+            names_list_item_counter: false,
             accessible_text: AccessibleText::Set(vec![42]),
         };
         generated_content.note_content(owner, record.clone());

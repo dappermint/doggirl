@@ -4,6 +4,15 @@
 // Answers "echo" at once, puts a script into the tab that asks with "inject", keeps "hold" waiting for an answer that
 // never comes, and reloads the extension for "reload", after which it puts a script into the tab that asked.
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message === "invalid reload") {
+        try {
+            browser.runtime.reload({ invalid: true });
+            sendResponse("accepted");
+        } catch (error) {
+            sendResponse(error.name);
+        }
+        return;
+    }
     if (message === "reload") {
         browser.storage.local.set({ injectInto: sender.tab.id }).then(() => browser.runtime.reload());
         return;
@@ -77,8 +86,6 @@ browser.webRequest.onBeforeRequest.addListener(
     { urls: ["*://*.unload.localhost/*"] }
 );
 
-// Puts a script into the tab of a request that names the ID of this extension with "inject", to run once its page is
-// complete, and then requests the URL that "injected" names, once the browser has taken the injection.
 browser.webRequest.onBeforeRequest.addListener(
     async details => {
         const parameters = new URL(details.url).searchParams;

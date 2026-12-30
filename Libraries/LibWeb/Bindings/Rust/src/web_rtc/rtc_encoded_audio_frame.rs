@@ -6,10 +6,8 @@
 
 //! RTCEncodedAudioFrame, https://w3c.github.io/webrtc-encoded-transform/#rtcencodedaudioframe
 
-use core::cell::Cell;
-
 use ak::Utf16String;
-use libjs_rust::api::{ArrayBuffer, ArrayBufferShared, Gc, Object, Realm, Trace, Value, Vm};
+use libjs_rust::api::{ArrayBuffer, ArrayBufferShared, Gc, Object, Realm, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
@@ -38,17 +36,13 @@ pub(crate) struct RTCEncodedAudioFrameOptions {
 #[derive(Trace)]
 pub(crate) struct RTCEncodedAudioFrame {
     // [[data]]
-    data: Cell<FrameData>,
+    data: RecordedCell<FrameData>,
     // [[metadata]]
     #[gc(untraced)]
     metadata: RTCEncodedAudioFrameMetadata,
 }
 
 impl Wrappable for RTCEncodedAudioFrame {}
-
-fn data_clone_error(message: &[u8]) -> Exception {
-    Exception::Dom("DataCloneError", Utf16String::from_ascii(message))
-}
 
 impl RTCEncodedAudioFrame {
     // https://w3c.github.io/webrtc-encoded-transform/#dom-rtcencodedaudioframe-rtcencodedaudioframe
@@ -72,7 +66,7 @@ impl RTCEncodedAudioFrame {
         }
 
         Ok(Self {
-            data: Cell::new(FrameData::new(data)),
+            data: RecordedCell::new(FrameData::new(data)),
             metadata,
         })
     }
@@ -123,7 +117,7 @@ impl Serializable for RTCEncodedAudioFrame {
     ) -> WebIdlResult<()> {
         // 1. If forStorage is true, then throw a DataCloneError.
         if for_storage {
-            return Err(data_clone_error(b"RTCEncodedAudioFrame is not storable"));
+            return Err(Exception::dom("DataCloneError", "RTCEncodedAudioFrame is not storable"));
         }
 
         // 2. Set serialized.[[metadata]] to an internal representation of value's metadata.
@@ -183,7 +177,7 @@ impl Serializable for RTCEncodedAudioFrame {
         let mime_type = read_optional(serialized, SerializationReader::read_utf16_string)?;
         let sequence_number = read_optional(serialized, |serialized| {
             i16::try_from(serialized.read_i32()?)
-                .map_err(|_| data_clone_error(b"Invalid RTCEncodedAudioFrame sequence number"))
+                .map_err(|_| Exception::dom("DataCloneError", "Invalid RTCEncodedAudioFrame sequence number"))
         })?;
         let audio_level = read_optional(serialized, SerializationReader::read_f64)?;
         let metadata = RTCEncodedAudioFrameMetadata {
@@ -207,10 +201,15 @@ impl Serializable for RTCEncodedAudioFrame {
             .is_object()
             .then(|| data.as_object())
             .and_then(|object| object.downcast::<ArrayBuffer>())
-            .ok_or_else(|| data_clone_error(b"RTCEncodedAudioFrame.[[data]] did not deserialize to an ArrayBuffer"))?;
+            .ok_or_else(|| {
+                Exception::dom(
+                    "DataCloneError",
+                    "RTCEncodedAudioFrame.[[data]] did not deserialize to an ArrayBuffer",
+                )
+            })?;
 
         Ok(Self {
-            data: Cell::new(FrameData::new(data)),
+            data: RecordedCell::new(FrameData::new(data)),
             metadata,
         })
     }
@@ -248,7 +247,7 @@ pub(crate) fn create_frame(
         ..RTCEncodedAudioFrameMetadata::default()
     };
     allocate(vm, |_| RTCEncodedAudioFrame {
-        data: Cell::new(FrameData::new(data)),
+        data: RecordedCell::new(FrameData::new(data)),
         metadata,
     })
 }
@@ -258,7 +257,7 @@ pub(crate) fn create_frame(
 pub(crate) fn create_frame_of_bytes(vm: &Vm, realm: Gc<Realm>, bytes: &[u8]) -> Ref<RTCEncodedAudioFrame> {
     let data = ArrayBuffer::create_from_bytes(vm, realm, bytes, ArrayBufferShared::No);
     allocate(vm, |_| RTCEncodedAudioFrame {
-        data: Cell::new(FrameData::new(data)),
+        data: RecordedCell::new(FrameData::new(data)),
         metadata: RTCEncodedAudioFrameMetadata::default(),
     })
 }

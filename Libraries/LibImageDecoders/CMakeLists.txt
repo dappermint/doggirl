@@ -1,17 +1,5 @@
-set(LIBGFX_IMAGE_FORMATS_DIR "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/ImageFormats")
-
 set(SOURCES
-    ${LIBGFX_IMAGE_FORMATS_DIR}/AVIFLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/BMPLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/ExifReader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/GIFLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/ICOLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/ImageDecoder.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/JPEGGainMap.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/JPEGLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/JPEGXLLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/PNGLoader.cpp
-    ${LIBGFX_IMAGE_FORMATS_DIR}/WebPLoader.cpp
+    ${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/ImageFormats/ImageDecoder.cpp
 )
 
 ladybird_lib(LibImageDecoders imagedecoders)
@@ -24,40 +12,19 @@ import_rust_crate(
     PANIC_UNWIND
 )
 
-target_link_libraries(LibImageDecoders PRIVATE
-    LibCore
-    LibCrypto
-    LibFileSystem
-    LibGfx
-    LibIPC
-    LibTextCodec
-    LibUnicode
-    LibXML
-    JPEG::JPEG
-    WebP::webp
-    WebP::webpdecoder
-    WebP::webpdemux
-    WebP::libwebpmux
-    avif
-    libimagedecoders_rust
+# What the decoders call in C++. This is apart from LibImageDecoders, as the crate of the ImageDecoder includes the decoders
+# themselves.
+set(SOURCES
+    AVIFShim.cpp
+    GIFShim.cpp
+    WebPShim.cpp
 )
+ladybird_lib(LibImageDecoderShims imagedecodershims TYPE STATIC)
+# NB: The header of the crate includes headers of LibGfx, which the shims do not link.
+add_dependencies(LibImageDecoderShims libimagedecoders_rust-ffi-headers generate_PointCodecs.h generate_SizeCodecs.h)
+target_include_directories(LibImageDecoderShims PRIVATE ${WUFFS_INCLUDE_DIR})
+target_link_libraries(LibImageDecoderShims PRIVATE LibCore WebP::webpdecoder WebP::webpdemux avif)
 
-target_include_directories(LibImageDecoders PRIVATE ${WUFFS_INCLUDE_DIR})
+target_link_libraries(LibImageDecoders PRIVATE LibCore LibGfx LibIPC libimagedecoders_rust LibImageDecoderShims)
 
-set(generated_sources TIFFMetadata.h TIFFTagHandler.cpp)
-list(TRANSFORM generated_sources PREPEND "${CMAKE_BINARY_DIR}/Libraries/LibGfx/ImageFormats/")
-
-add_custom_command(
-        OUTPUT  ${generated_sources}
-        COMMAND ${Python3_EXECUTABLE} "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/TIFFGenerator.py" -o "${CMAKE_BINARY_DIR}/Libraries/LibGfx/ImageFormats"
-        DEPENDS "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/TIFFGenerator.py"
-        VERBATIM
-)
-target_sources(LibImageDecoders PRIVATE ${generated_sources})
-add_custom_target(generate_tiff_files_handler DEPENDS ${generated_sources})
-add_dependencies(ladybird_codegen_accumulator generate_tiff_files_handler)
-add_dependencies(LibImageDecoders generate_tiff_files_handler)
-
-if (ENABLE_INSTALL_HEADERS)
-    install(FILES ${generated_sources} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/LibGfx/ImageFormats")
-endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libimagedecoders_rust)

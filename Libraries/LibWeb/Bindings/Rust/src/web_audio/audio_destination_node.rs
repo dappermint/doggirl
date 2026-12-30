@@ -8,51 +8,25 @@
 
 #![allow(clippy::collapsible_if, reason = "preserve the C++ branch structure")]
 
-use std::ffi::c_void;
-use std::ptr::NonNull;
-
-use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libweb_rust::web_audio::rendering::render_nodes::create_destination_render_node;
+use libweb_webaudio::rendering::render_nodes::create_destination_render_node;
 
 use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#AudioDestinationNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioDestinationNode {
     node: AudioNode,
 }
 
-impl Inherits<AudioNode> for AudioDestinationNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
-
-impl Wrappable for AudioDestinationNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for AudioDestinationNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(AudioDestinationNode, AudioNode);
 
 impl AudioDestinationNode {
     // https://webaudio.github.io/web-audio-api/#dom-audiodestinationnode-maxchannelcount
@@ -91,7 +65,7 @@ impl AudioDestinationNode {
         let default_options = AudioNodeDefaultOptions {
             channel_count,
             channel_count_mode: ChannelCountMode::Explicit,
-            channel_interpretation: ChannelInterpretation::Speakers,
+            ..Default::default()
         };
 
         // FIXME: Set tail-time to no
@@ -124,19 +98,16 @@ impl AudioDestinationNode {
         //     taking precedence over the range check here.
         if matches!(self.node.context_value(), AnyBaseAudioContext::AudioContext(_)) {
             if channel_count > self.max_channel_count_value() {
-                return Err(Exception::Dom(
-                    "IndexSizeError",
-                    Utf16String::from_ascii(b"Channel index is out of range"),
-                ));
+                return Err(Exception::dom("IndexSizeError", "Channel index is out of range"));
             }
         }
 
         // OfflineAudioContext: This value may not be changed; a NotSupportedError exception MUST be thrown if
         // channelCount is changed to a different value.
         if matches!(self.node.context_value(), AnyBaseAudioContext::OfflineAudioContext(_)) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Cannot change channel count in an OfflineAudioContext"),
+                "Cannot change channel count in an OfflineAudioContext",
             ));
         }
         self.node.set_channel_count_impl(channel_count)

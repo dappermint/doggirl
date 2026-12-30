@@ -6,6 +6,8 @@
 
 //! Points, tangents and subdivisions of the segments of a path, computed in double precision.
 
+use core::ops::{Add, Div, Mul, Sub};
+
 use super::geometry::Segment;
 use crate::geometry::FloatPoint;
 use ak::math;
@@ -44,8 +46,19 @@ impl Point {
         Self::new(self.x * factor, self.y * factor)
     }
 
+    pub fn squared_length(self) -> f64 {
+        self.x * self.x + self.y * self.y
+    }
+
     pub fn length(self) -> f64 {
-        math::hypot(self.x, self.y)
+        // Path coordinates are floats widened to double. Squaring them leaves plenty of exponent
+        // range. Keep hypot's scaling for exceptional results of intermediate computations.
+        let squared = self.squared_length();
+        if squared.is_normal() {
+            squared.sqrt()
+        } else {
+            math::hypot(self.x, self.y)
+        }
     }
 
     pub fn distance_to(self, other: Self) -> f64 {
@@ -67,6 +80,7 @@ pub enum Curve {
 }
 
 impl Curve {
+    #[inline(always)]
     pub fn from_segment(segment: &Segment) -> Self {
         let convert = Point::from_float;
         match segment {
@@ -93,6 +107,7 @@ impl Curve {
         *self.control_points().last().expect("a curve has points")
     }
 
+    #[inline(always)]
     pub fn point_at(&self, t: f64) -> Point {
         let u = 1.0 - t;
         match *self {
@@ -120,30 +135,50 @@ impl Curve {
     }
 
     /// The derivative of the curve with respect to its parameter.
+    #[inline]
     pub fn derivative_at(&self, t: f64) -> Point {
-        let u = 1.0 - t;
+        let [x, y] = self.derivative_components(t);
+        Point::new(x, y)
+    }
+
+    /// Components of the derivative, either at one parameter or at a vector of quadrature nodes.
+    // Inline into the sampling loop to hoist differences of control points and their factors.
+    #[inline(always)]
+    pub(super) fn derivative_components<T>(&self, t: T) -> [T; 2]
+    where
+        T: Copy + From<f64> + Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Div<Output = T>,
+    {
+        let u = T::from(1.0) - t;
+        let scale = |point: Point, factor: T| [T::from(point.x) * factor, T::from(point.y) * factor];
+        let plus = |a: [T; 2], b: [T; 2]| [a[0] + b[0], a[1] + b[1]];
         match *self {
-            Self::Line([p0, p1]) => p1.minus(p0),
-            Self::Quad([p0, p1, p2]) => p1.minus(p0).scaled(2.0 * u).plus(p2.minus(p1).scaled(2.0 * t)),
-            Self::Conic([p0, p1, p2], weight) => {
-                // The quotient rule on numerator / denominator.
-                let (a, b, c) = (u * u, 2.0 * weight * u * t, t * t);
-                let (da, db, dc) = (-2.0 * u, 2.0 * weight * (u - t), 2.0 * t);
-                let denominator = a + b + c;
-                let denominator_derivative = da + db + dc;
-                let numerator = Point::new(a * p0.x + b * p1.x + c * p2.x, a * p0.y + b * p1.y + c * p2.y);
-                let numerator_derivative =
-                    Point::new(da * p0.x + db * p1.x + dc * p2.x, da * p0.y + db * p1.y + dc * p2.y);
-                numerator_derivative
-                    .scaled(denominator)
-                    .minus(numerator.scaled(denominator_derivative))
-                    .scaled(1.0 / (denominator * denominator))
+            Self::Line([p0, p1]) => {
+                let difference = p1.minus(p0);
+                [T::from(difference.x), T::from(difference.y)]
             }
-            Self::Cubic([p0, p1, p2, p3]) => p1
-                .minus(p0)
-                .scaled(3.0 * u * u)
-                .plus(p2.minus(p1).scaled(6.0 * u * t))
-                .plus(p3.minus(p2).scaled(3.0 * t * t)),
+            Self::Quad([p0, p1, p2]) => plus(
+                scale(p1.minus(p0), T::from(2.0) * u),
+                scale(p2.minus(p1), T::from(2.0) * t),
+            ),
+            Self::Conic([p0, p1, p2], weight) => {
+                // Collecting terms in N'D - ND' leaves just a quadratic in the differences of
+                // control points. This also avoids cancellation for curves far from the origin.
+                let (a, b, c) = (u * u, u * t, t * t);
+                let denominator = T::from(1.0) + T::from(2.0 * (weight - 1.0)) * b;
+                let factor = T::from(2.0) / (denominator * denominator);
+                let [x, y] = plus(
+                    plus(scale(p1.minus(p0).scaled(weight), a), scale(p2.minus(p0), b)),
+                    scale(p2.minus(p1).scaled(weight), c),
+                );
+                [x * factor, y * factor]
+            }
+            Self::Cubic([p0, p1, p2, p3]) => plus(
+                plus(
+                    scale(p1.minus(p0).scaled(3.0), u * u),
+                    scale(p2.minus(p1).scaled(6.0), u * t),
+                ),
+                scale(p3.minus(p2).scaled(3.0), t * t),
+            ),
         }
     }
 
@@ -151,7 +186,7 @@ impl Curve {
     /// an end whose control point coincides with it, the direction comes from the next points.
     pub fn direction_at(&self, t: f64) -> Option<Point> {
         let derivative = self.derivative_at(t);
-        if derivative.length() > 0.0 {
+        if derivative != Point::default() {
             return Some(derivative);
         }
         let points = self.control_points();
@@ -160,22 +195,23 @@ impl Curve {
             points[1..]
                 .iter()
                 .map(|point| point.minus(start))
-                .find(|vector| vector.length() > 0.0)
+                .find(|vector| *vector != Point::default())
         } else {
             let end = points[points.len() - 1];
             points[..points.len() - 1]
                 .iter()
                 .rev()
                 .map(|point| end.minus(*point))
-                .find(|vector| vector.length() > 0.0)
+                .find(|vector| *vector != Point::default())
         }
     }
 
-    /// The parameters strictly between 0 and 1 where the curve turns in the given coordinate, in increasing
-    /// order.
-    pub fn turning_parameters(&self, coordinate: impl Fn(Point) -> f64) -> Vec<f64> {
-        let mut roots = match *self {
-            Self::Line(_) => Vec::new(),
+    /// The two roots of the derivative in the given coordinate, in increasing order.
+    /// Missing roots are represented by zero, outside every open subinterval of (0, 1).
+    #[inline]
+    pub fn turning_parameters(&self, coordinate: impl Fn(Point) -> f64) -> [f64; 2] {
+        let [first, second] = match *self {
+            Self::Line(_) => [0.0; 2],
             Self::Quad([p0, p1, p2]) => {
                 let (v0, v1, v2) = (coordinate(p0), coordinate(p1), coordinate(p2));
                 // The derivative is linear: (v1 - v0) + t (v0 - 2 v1 + v2), up to a factor of 2.
@@ -197,30 +233,65 @@ impl Curve {
                 solve_quadratic(a, b, c)
             }
         };
-        roots.retain(|t| *t > 0.0 && *t < 1.0);
-        roots.sort_by(f64::total_cmp);
-        roots.dedup();
-        roots
+        if first > second {
+            [second, first]
+        } else {
+            [first, second]
+        }
     }
 }
 
-/// The real roots of a t^2 + b t + c.
-fn solve_quadratic(a: f64, b: f64, c: f64) -> Vec<f64> {
+/// The real roots of a t^2 + b t + c. Only roots in (0, 1) will be used.
+#[inline]
+fn solve_quadratic(a: f64, b: f64, c: f64) -> [f64; 2] {
     if a == 0.0 {
-        if b == 0.0 {
-            return Vec::new();
-        }
-        return vec![-c / b];
+        return if b == 0.0 { [0.0; 2] } else { [-c / b, 0.0] };
     }
     let discriminant = b * b - 4.0 * a * c;
     if discriminant < 0.0 {
-        return Vec::new();
+        return [0.0; 2];
     }
     // The form that avoids subtracting nearly equal values.
     let root = discriminant.sqrt();
     let q = -0.5 * (b + if b < 0.0 { -root } else { root });
     if q == 0.0 {
-        return vec![0.0];
+        return [0.0; 2];
     }
-    vec![q / a, c / q]
+    [q / a, c / q]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lengths_of_vectors_at_different_scales() {
+        for scale in [
+            0.0,
+            1e-200,
+            f64::from(f32::from_bits(1)),
+            1.0,
+            f64::from(f32::MAX),
+            1e200,
+        ] {
+            let vector = Point::new(3.0 * scale, -4.0 * scale);
+            let expected = 5.0 * scale;
+            assert!((vector.length() - expected).abs() <= expected * f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn conic_derivatives_do_not_depend_on_the_origin() {
+        let points = [Point::new(-8.0, 0.0), Point::new(0.0, 8.0), Point::new(8.0, 0.0)];
+        let translated = points.map(|point| point.plus(Point::new(8_000_000.0, -4_000_000.0)));
+        for weight in [f64::from(f32::MIN_POSITIVE), 0.5, 1.0, 10.0, f64::from(f32::MAX)] {
+            let curve = Curve::Conic(points, weight);
+            let shifted = Curve::Conic(translated, weight);
+            assert_eq!(curve.derivative_at(0.0), Point::new(16.0 * weight, 16.0 * weight));
+            assert_eq!(curve.derivative_at(1.0), Point::new(16.0 * weight, -16.0 * weight));
+            for t in [0.0, 0.125, 0.5, 0.7, 1.0] {
+                assert_eq!(shifted.derivative_at(t), curve.derivative_at(t));
+            }
+        }
+    }
 }

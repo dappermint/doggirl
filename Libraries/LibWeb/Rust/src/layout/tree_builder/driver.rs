@@ -119,19 +119,16 @@ struct ChildLists {
 ///
 /// A read of the element's geometry goes by this while the build is pending, so each way a build reaches a box
 /// outside the lists the marks ask for has an answer here.
-pub(in crate::layout) fn pending_build_keeps_boxes_of(arena: &mut LayoutNodeArena, inherited_from: &[u32]) -> bool {
+pub(in crate::layout) fn pending_build_keeps_boxes_of(
+    arena: &mut LayoutNodeArena,
+    inherited_from: &[u32],
+    checked_generation: u64,
+) -> bool {
     let marks = arena.layout_tree_update_marks();
-    let mut chain = Vec::with_capacity(inherited_from.len());
-    for &raw in inherited_from {
-        let Some(node) = StyleNodeID::from_raw(raw) else {
-            return false;
-        };
-        chain.push(node);
-    }
-    let Some((&element, ancestors)) = chain.split_first() else {
-        return false;
-    };
-    if chain.iter().any(|&node| marks.may_build_box_again(node)) {
+    // The host checked the chain before asking for the box. A frame may have returned different
+    // marks or a queued write may have changed them since then.
+    let marks_generation = marks.generation();
+    if marks_generation != checked_generation && !marks.chain_allows_box_reuse(inherited_from) {
         return false;
     }
     if !marks.need_build() {
@@ -148,6 +145,11 @@ pub(in crate::layout) fn pending_build_keeps_boxes_of(arena: &mut LayoutNodeAren
     if !arena.with_style_store(RetainedState::holds_no_records_opening_or_closing_quotes) {
         return false;
     }
+    let mut chain = inherited_from
+        .iter()
+        .map(|&raw| StyleNodeID::from_raw(raw).expect("validated style node ID"));
+    let mut ancestors = chain.clone();
+    let element = ancestors.next().expect("nonempty inheritance chain");
     // NB: The build plans the list of the element itself from a window where the list only gained or lost children
     //     (see `marked_children_of_window_candidates`). Any other change of the list may change its box too.
     let gains_or_loses_children_only = marks.reuse_reasons(element)
@@ -157,10 +159,9 @@ pub(in crate::layout) fn pending_build_keeps_boxes_of(arena: &mut LayoutNodeAren
     if marks.needs(element) && !gains_or_loses_children_only {
         return false;
     }
-    if ancestors.iter().any(|&ancestor| marks.needs(ancestor)) {
+    if ancestors.clone().any(|ancestor| marks.needs(ancestor)) {
         return false;
     }
-    let marks_generation = marks.generation();
     if arena.pending_build_child_lists.marks_generation != marks_generation {
         arena.pending_build_child_lists = PendingBuildChildLists {
             marks_generation,
@@ -170,13 +171,13 @@ pub(in crate::layout) fn pending_build_keeps_boxes_of(arena: &mut LayoutNodeAren
     let Some(lists) = &arena.pending_build_child_lists.lists else {
         return false;
     };
-    if ancestors.iter().any(|ancestor| lists.elements.contains(ancestor)) {
+    if ancestors.any(|ancestor| lists.elements.contains(&ancestor)) {
         return false;
     }
     // NB: The build fixes up the nearest table above a list of a part of a table (see `finish_planned_list`), which
     //     may be a table that holds the element.
     !lists.fixes_table_up
-        || !chain.iter().any(|&node| {
+        || !chain.any(|node| {
             let row = arena.bound_row(node);
             !row.is_invalid() && display_of_box(arena, row).is_table_inside()
         })
@@ -214,6 +215,14 @@ fn child_lists_of_pending_build(arena: &LayoutNodeArena) -> Option<ChildLists> {
         }
         let row = row_of(arena, root);
         if row.is_invalid() || !arena.layout_change_is_noted_in_row(row) {
+            return None;
+        }
+        // NB: A list that moves a counter that a box after it shows has the build make every box again (see
+        //     `run_unit`). The document marks the lists whose items it moves.
+        if arena.generated_content().any_content_shows_counter_value()
+            && (arena.generated_content().any_content_named_list_item_counter()
+                || crate::layout::counters::has_counters_beside_list_items(arena, element))
+        {
             return None;
         }
         lists.fixes_table_up |= child_list_change_fixes_table_up_again(display_of_box(arena, row));
@@ -509,6 +518,20 @@ fn run_unit(
         marked_children,
     };
     update_child_list(host, state, unit.row, element, &place);
+    // NB: The list resolved counters for its new boxes alone. Where another box shows a counter value that the list moved,
+    //     only a build of every box shows the new one.
+    let kept_after_changes = std::mem::take(&mut state.counter_owners_kept_after_changes);
+    if matches!(unit.root, UnitRoot::Element(_))
+        && !state.asks_for_every_box_again
+        && !host.arena().has_no_counters()
+        && crate::layout::counters::resolve_counters_after_changed_child_list(
+            host.arena_mut(),
+            element,
+            &kept_after_changes,
+        )
+    {
+        state.asks_for_every_box_again = true;
+    }
 }
 
 /// Retires the marks of `dirty`, the nodes the build was asked to build. A node marked during the build keeps its mark

@@ -2,10 +2,8 @@ ladybird_test_suite(Compositor)
 
 set(TEST_SOURCES
     TestBitmapExport.cpp
-    TestCanvas2DCommandPlayer.cpp
-    TestCanvasSurfaceRegistry.cpp
+    TestCanvas2DDrawImage.cpp
     TestOpenGLContext.cpp
-    TestVideoFrameHolds.cpp
     TestVSyncScheduler.cpp
 )
 
@@ -27,7 +25,7 @@ if (LINUX AND USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 target_sources(TestCompositor PRIVATE ${TEST_SOURCES})
-target_link_libraries(TestCompositor PRIVATE compositorservice LibCompositing LibGfx skia)
+target_link_libraries(TestCompositor PRIVATE compositorservice LibCompositing LibGfx ${ANGLE_TARGETS} skia)
 if ("TestVulkanVideoFrameAlpha.cpp" IN_LIST TEST_SOURCES)
     target_link_libraries(TestCompositor PRIVATE LibMedia LibMediaCodecs LibPlatformFeatures Vulkan::Vulkan libmedia_test_demuxer)
 endif()

@@ -12,15 +12,17 @@ use core::ptr::{NonNull, null_mut};
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ErrorKind, ErrorType, Gc, MarkedVec, Object, PrimitiveString, PropertyKey, PropertyKind, Realm, Trace, Value,
-    Visitor, Vm, get_iterator_from_method_impl, iterator_step_value,
+    ErrorKind, ErrorType, Gc, MarkedVec, Object, PropertyKey, PropertyKind, Realm, Trace, Value, Visitor, Vm,
+    get_iterator_from_method_impl, is_host_instance_of, iterator_step_value,
 };
-pub(crate) use libweb_rust::web_animations::CompositeOperation;
+use libweb_rust::typed_om::parse_a_numeric_value;
+pub(crate) use libweb_rust::web_animations::{CompositeOperation, IterationCompositeOperation};
 use libweb_rust::web_animations::{
     CompositeOperationOrAuto, CssKeyframeValues, EffectRecordRef, KeyframePropertyName, KeyframeSetInput,
     KeyframeSetRef, PROPERTY_ID_CUSTOM, PROPERTY_ID_FLOAT, PROPERTY_ID_OFFSET, ParsedEasing, ParsedPseudoElement,
     StyleValue, camel_case_property_name, clone_property_value, is_animatable_property, parse_easing_function,
     parse_property_value, parse_pseudo_element_selector, property_id_from_camel_case, serialize_property_value,
+    split_named_range_keyframe_selector, timeline_range_name_from_string, timeline_range_name_to_string,
 };
 
 use super::animation_effect::{
@@ -28,22 +30,25 @@ use super::animation_effect::{
     units_equal,
 };
 use super::animation_timeline::element_wrapper;
-use crate::bindings::conversions::{CppInterface, iterator_method};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::conversions::{
+    CppInterface, dictionary_member, dictionary_object, iterator_method, to_dom_string,
+};
+use crate::bindings::interface::{
+    Interface, Ref, Wrappable, allocate, cell_into_abi, implementation_if_wrapper, inherits, wrap,
+};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
-
-unsafe extern "C" {
-    fn web_animation_effect_set_target(effect: *const c_void, element: *mut c_void, update: bool);
-    fn web_animation_effect_set_keyframe_set(effect: *const c_void, keyframe_set: *const c_void);
-}
+use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumericValue};
+use crate::css::css_unit_value::CSSUnitValue;
+use crate::css::typed_om::reify_a_numeric_value;
 
 // https://www.w3.org/TR/web-animations-1/#dictdef-keyframeeffectoptions
 pub(crate) struct KeyframeEffectOptions {
     pub(crate) parent: EffectTiming,
     pub(crate) composite: CompositeOperation,
     pub(crate) pseudo_element: Option<Utf16String>,
+    pub(crate) iteration_composite: IterationCompositeOperation,
 }
 
 /// The union (unrestricted double or KeyframeEffectOptions) of the options of the KeyframeEffect constructor.
@@ -71,7 +76,7 @@ impl<T> MaybeList<T> {
 // NB: This is an intermediate structure used only when parsing Keyframes provided by the caller in a slightly
 //     different format. It is converted to BaseKeyframe, which is why it doesn't need to store the parsed properties.
 struct BasePropertyIndexedKeyframe {
-    offset: MaybeList<Option<f64>>,
+    offset: MaybeList<Option<KeyframeOffset>>,
     easing: MaybeList<Utf16String>,
     composite: MaybeList<CompositeOperationOrAuto>,
     properties: Vec<(Utf16String, Vec<Utf16String>)>,
@@ -92,6 +97,10 @@ impl Default for BasePropertyIndexedKeyframe {
 // NB: A keyframe before its property values and its easing are parsed.
 struct BaseKeyframe {
     offset: Option<f64>,
+    /// https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes
+    /// The named timeline range, the host's `TimelineRangeName`, and the percentage of it the keyframe is attached to,
+    /// in place of an offset, if any.
+    named_range_offset: Option<(u8, f64)>,
     easing: Utf16String,
     composite: CompositeOperationOrAuto,
     computed_offset: Option<f64>,
@@ -102,6 +111,7 @@ impl Default for BaseKeyframe {
     fn default() -> Self {
         Self {
             offset: None,
+            named_range_offset: None,
             easing: Utf16String::from_ascii(b"linear"),
             composite: CompositeOperationOrAuto::Auto,
             computed_offset: None,
@@ -114,6 +124,9 @@ impl Default for BaseKeyframe {
 /// its easing parsed.
 pub(crate) struct ProcessedKeyframe {
     offset: Option<f64>,
+    /// The named timeline range and the percentage of it the keyframe is attached to, if any, where the computed
+    /// offset is where the timeline places them instead.
+    named_range_offset: Option<(u8, f64)>,
     computed_offset: f64,
     easing: ParsedEasing,
     composite: CompositeOperationOrAuto,
@@ -123,7 +136,8 @@ pub(crate) struct ProcessedKeyframe {
 impl From<CssKeyframeValues> for ProcessedKeyframe {
     fn from(keyframe: CssKeyframeValues) -> Self {
         Self {
-            offset: Some(keyframe.offset),
+            offset: keyframe.named_range_offset.is_none().then_some(keyframe.offset),
+            named_range_offset: keyframe.named_range_offset,
             computed_offset: keyframe.offset,
             easing: keyframe.easing,
             composite: keyframe.composite,
@@ -136,6 +150,7 @@ impl Clone for ProcessedKeyframe {
     fn clone(&self) -> Self {
         Self {
             offset: self.offset,
+            named_range_offset: self.named_range_offset,
             computed_offset: self.computed_offset,
             easing: self.easing.clone(),
             composite: self.composite,
@@ -149,7 +164,7 @@ impl Clone for ProcessedKeyframe {
 }
 
 fn type_error(message: String) -> Exception {
-    Exception::TypeError(Utf16String::from_utf8(&message))
+    Exception::type_error(&message)
 }
 
 fn display(string: &Utf16String) -> String {
@@ -191,9 +206,103 @@ fn convert_value_to_maybe_list<T>(
     Ok(MaybeList::Single(value_converter(value)?))
 }
 
-fn to_offset(vm: &Vm, value: Value) -> WebIdlResult<Option<f64>> {
+/// https://drafts.csswg.org/web-animations-2/#keyframe-offset-type
+/// A keyframe offset script gave: a fraction of an iteration, or a point of a named timeline range.
+#[derive(Clone, Copy)]
+enum KeyframeOffset {
+    Offset(f64),
+    NamedRange { name: u8, percentage: f64 },
+}
+
+impl KeyframeOffset {
+    /// The offset `percentage` of the named timeline range `range_name`, or the offset it is without a range name.
+    fn of_percentage(range_name: Option<u8>, percentage: f64) -> Self {
+        match range_name {
+            Some(name) => Self::NamedRange { name, percentage },
+            None => Self::Offset(percentage / 100.0),
+        }
+    }
+}
+
+fn invalid_keyframe_offset() -> Exception {
+    Exception::type_error("Keyframe offset must be a number, a percentage, or a timeline range name and percentage")
+}
+
+/// The percentage `value` is, where it is one that resolves without an element.
+fn percentage_of_numeric_value(vm: &Vm, value: AnyCSSNumericValue) -> WebIdlResult<f64> {
+    value
+        .to_unit(vm, "percent")
+        .map(|unit| unit.raw_value())
+        .map_err(|_| invalid_keyframe_offset())
+}
+
+/// https://drafts.csswg.org/web-animations-2/#keyframe-offset-type
+/// The keyframe offset a DOMString gives, which is parsed according to the syntax of <keyframe-selector>, or as a
+/// <number>.
+fn parse_keyframe_offset(vm: &Vm, text: &Utf16String) -> WebIdlResult<KeyframeOffset> {
+    let text = String::from_utf16_lossy(&text.to_utf16());
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let numeric_value = |text: &str| {
+        let value = parse_a_numeric_value(&Utf16String::from_utf8(text))?;
+        reify_a_numeric_value(vm, &value)
+    };
+    // <number> | <percentage>
+    if let Some(value) = numeric_value(text) {
+        if let Ok(number) = value.to_unit(vm, "number") {
+            return Ok(KeyframeOffset::Offset(number.raw_value()));
+        }
+        return Ok(KeyframeOffset::of_percentage(
+            None,
+            percentage_of_numeric_value(vm, value)?,
+        ));
+    }
+    // <timeline-range-name> <percentage>
+    // NB: The range name is read as a CSS identifier, so comments and escapes count, and the value after it is parsed
+    //     like a lone percentage, so calculations count too.
+    let (name, percentage) = split_named_range_keyframe_selector(&Utf16String::from_utf8(text).to_utf16())
+        .ok_or_else(invalid_keyframe_offset)?;
+    let percentage = numeric_value(&String::from_utf16_lossy(&percentage)).ok_or_else(invalid_keyframe_offset)?;
+    Ok(KeyframeOffset::of_percentage(
+        Some(name),
+        percentage_of_numeric_value(vm, percentage)?,
+    ))
+}
+
+/// https://drafts.csswg.org/web-animations-2/#keyframe-offset-type
+/// The keyframe offset `value` gives as a `(double? or TimelineRangeOffset or DOMString)`.
+fn to_offset(vm: &Vm, value: Value) -> WebIdlResult<Option<KeyframeOffset>> {
     if value.is_nullish() {
         return Ok(None);
+    }
+    if value.is_object() {
+        // NB: The members of the TimelineRangeOffset dictionary are read as its conversion reads them.
+        let object = dictionary_object(vm, value, "TimelineRangeOffset")?;
+        let offset = dictionary_member(vm, object, const { &PropertyKey::from_constant_string("offset") })?;
+        // NB: The offset member converts to a CSSNumericValue before the next member is read.
+        if offset.is_some_and(|offset| {
+            !offset.is_object() || !is_host_instance_of(&offset.as_object(), CSSNumericValue::wrapper_class())
+        }) {
+            return Err(Exception::type_error(
+                "TimelineRangeOffset offset must be a CSSNumericValue",
+            ));
+        }
+        let range_name = dictionary_member(vm, object, const { &PropertyKey::from_constant_string("rangeName") })?;
+        let range_name = match range_name.filter(|name| !name.is_nullish()) {
+            Some(name) => Some(
+                timeline_range_name_from_string(&String::from_utf16_lossy(&to_dom_string(vm, name)?.to_utf16()))
+                    .ok_or_else(invalid_keyframe_offset)?,
+            ),
+            None => None,
+        };
+        let offset = offset
+            .filter(|offset| offset.is_object())
+            .and_then(|offset| implementation_if_wrapper::<CSSUnitValue>(offset.as_object()))
+            .ok_or_else(invalid_keyframe_offset)?;
+        let percentage = percentage_of_numeric_value(vm, AnyCSSNumericValue::CSSUnitValue(offset))?;
+        return Ok(Some(KeyframeOffset::of_percentage(range_name, percentage)));
+    }
+    if !value.is_number() {
+        return parse_keyframe_offset(vm, &value.to_utf16_string(vm)?).map(Some);
     }
     let double_value = value.to_double(vm)?;
     if double_value.is_nan() || double_value.is_infinite() {
@@ -202,7 +311,17 @@ fn to_offset(vm: &Vm, value: Value) -> WebIdlResult<Option<f64>> {
             display(&value.to_utf16_string(vm)?)
         )));
     }
-    Ok(Some(double_value))
+    Ok(Some(KeyframeOffset::Offset(double_value)))
+}
+
+impl BaseKeyframe {
+    fn set_offset(&mut self, offset: Option<KeyframeOffset>) {
+        (self.offset, self.named_range_offset) = match offset {
+            None => (None, None),
+            Some(KeyframeOffset::Offset(offset)) => (Some(offset), None),
+            Some(KeyframeOffset::NamedRange { name, percentage }) => (None, Some((name, percentage))),
+        };
+    }
 }
 
 fn to_string(vm: &Vm, value: Value) -> WebIdlResult<Utf16String> {
@@ -283,7 +402,7 @@ fn animation_properties(vm: &Vm, keyframe_object: Gc<Object>) -> WebIdlResult<Ve
     }
 
     // 6. Sort animation properties in ascending order by the Unicode codepoints that define each property name.
-    animation_properties.sort_by(|a, b| a.to_utf16().cmp(&b.to_utf16()));
+    animation_properties.sort();
 
     Ok(animation_properties)
 }
@@ -295,9 +414,7 @@ fn animation_properties(vm: &Vm, keyframe_object: Gc<Object>) -> WebIdlResult<Ve
 fn keyframe_member(vm: &Vm, keyframe_object: Gc<Object>, name: &str, default: Option<&[u8]>) -> WebIdlResult<Value> {
     let value = keyframe_object.get(vm, &PropertyKey::from_utf8(name))?;
     Ok(match default {
-        Some(default) if value.is_undefined() => {
-            Value::from_string(PrimitiveString::create(vm, Utf16String::from_ascii(default)))
-        }
+        Some(default) if value.is_undefined() => Value::from_utf16_string(vm, Utf16String::from_ascii(default)),
         _ => value,
     })
 }
@@ -393,7 +510,7 @@ fn process_a_keyframe_like_object(vm: &Vm, keyframe_input: Value) -> WebIdlResul
     let easing = keyframe_member(vm, keyframe_object, "easing", Some(b"linear"))?;
     keyframe_output.easing = to_string(vm, easing)?;
     let offset = keyframe_member(vm, keyframe_object, "offset", None)?;
-    keyframe_output.offset = to_offset(vm, offset)?;
+    keyframe_output.set_offset(to_offset(vm, offset)?);
 
     // 3. through 6.
     let animation_properties = animation_properties(vm, keyframe_object)?;
@@ -427,9 +544,15 @@ fn process_a_keyframe_like_object(vm: &Vm, keyframe_input: Value) -> WebIdlResul
 
 // https://www.w3.org/TR/web-animations-1/#compute-missing-keyframe-offsets
 fn compute_missing_keyframe_offsets(keyframes: &mut [BaseKeyframe]) {
+    // NB: Keyframes attached to named timeline ranges take no part, as the timeline places them.
+    let mut keyframes: Vec<&mut BaseKeyframe> = keyframes
+        .iter_mut()
+        .filter(|keyframe| keyframe.named_range_offset.is_none())
+        .collect();
+
     // 1. For each keyframe, in keyframes, let the computed keyframe offset of the keyframe be equal to its keyframe
     //    offset value.
-    for keyframe in keyframes.iter_mut() {
+    for keyframe in &mut keyframes {
         keyframe.computed_offset = keyframe.offset;
     }
 
@@ -451,14 +574,14 @@ fn compute_missing_keyframe_offsets(keyframes: &mut [BaseKeyframe]) {
     //    - A appears before B in keyframes, and
     //    - A and B have a computed keyframe offset that is not null, and
     //    - all keyframes between A and B have a null computed keyframe offset,
-    let find_next_index_of_keyframe_with_computed_offset = |keyframes: &[BaseKeyframe], starting_index: usize| {
+    let find_next_index_of_keyframe_with_computed_offset = |keyframes: &[&mut BaseKeyframe], starting_index: usize| {
         (starting_index..keyframes.len()).find(|&index| keyframes[index].computed_offset.is_some())
     };
 
-    let Some(mut index_a) = find_next_index_of_keyframe_with_computed_offset(keyframes, 0) else {
+    let Some(mut index_a) = find_next_index_of_keyframe_with_computed_offset(&keyframes, 0) else {
         return;
     };
-    let mut maybe_index_b = find_next_index_of_keyframe_with_computed_offset(keyframes, index_a + 1);
+    let mut maybe_index_b = find_next_index_of_keyframe_with_computed_offset(&keyframes, index_a + 1);
 
     while let Some(index_b) = maybe_index_b {
         // calculate the computed keyframe offset of each keyframe between A and B as follows:
@@ -485,7 +608,7 @@ fn compute_missing_keyframe_offsets(keyframes: &mut [BaseKeyframe]) {
         }
 
         index_a = index_b;
-        maybe_index_b = find_next_index_of_keyframe_with_computed_offset(keyframes, index_b + 1);
+        maybe_index_b = find_next_index_of_keyframe_with_computed_offset(&keyframes, index_b + 1);
     }
 }
 
@@ -667,7 +790,7 @@ pub(crate) fn process_a_keyframes_argument(
         // 6. Assign each value in offsets to the keyframe offset of the keyframe with the corresponding position in
         //    processed keyframes until the end of either sequence is reached.
         for (keyframe, offset) in processed_keyframes.iter_mut().zip(offsets) {
-            keyframe.offset = offset;
+            keyframe.set_offset(offset);
         }
 
         // 7. Let easings be a sequence of DOMString values assigned based on the type of the "easing" member of the
@@ -792,9 +915,9 @@ pub(crate) fn process_a_keyframes_argument(
 
         keyframes.push(ProcessedKeyframe {
             offset: keyframe.offset,
-            computed_offset: keyframe
-                .computed_offset
-                .expect("a processed keyframe has a computed keyframe offset"),
+            named_range_offset: keyframe.named_range_offset,
+            // NB: A keyframe attached to a named timeline range has its computed keyframe offset from the timeline.
+            computed_offset: keyframe.computed_offset.unwrap_or(0.0),
             easing,
             composite: keyframe.composite,
             properties: parsed_properties,
@@ -815,7 +938,8 @@ pub(crate) fn process_a_keyframes_argument(
 /// The keyframes of the effect as they are reflected to script, read before any script runs.
 struct ReflectedKeyframe {
     offset: Option<f64>,
-    computed_offset: f64,
+    named_range_offset: Option<(u8, f64)>,
+    computed_offset: Option<f64>,
     easing: Utf16String,
     composite: &'static str,
     properties: Vec<(Utf16String, Utf16String)>,
@@ -829,10 +953,10 @@ pub(super) fn pseudo_element_parsing(value: Option<&Utf16String>) -> WebIdlResul
     };
     match parse_pseudo_element_selector(value) {
         Some(pseudo_element) => Ok(Some(pseudo_element)),
-        None => Err(Exception::syntax_error(Utf16String::from_utf8(&format!(
-            "Invalid pseudo-element selector: \"{}\"",
-            display(value)
-        )))),
+        None => Err(Exception::dom(
+            "SyntaxError",
+            &format!("Invalid pseudo-element selector: \"{}\"", display(value)),
+        )),
     }
 }
 
@@ -844,6 +968,7 @@ pub(crate) enum KeyframesArgument<'w> {
 }
 
 // https://www.w3.org/TR/web-animations-1/#the-keyframeeffect-interface
+#[repr(C)]
 pub(crate) struct KeyframeEffect {
     effect: AnimationEffect,
     // https://www.w3.org/TR/web-animations-1/#keyframe
@@ -857,11 +982,7 @@ unsafe impl Trace for KeyframeEffect {
     }
 }
 
-impl Inherits<AnimationEffect> for KeyframeEffect {
-    fn parent(&self) -> &AnimationEffect {
-        &self.effect
-    }
-}
+inherits!(KeyframeEffect, AnimationEffect, effect);
 
 impl Wrappable for KeyframeEffect {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
@@ -900,10 +1021,6 @@ impl KeyframeEffect {
         &self.effect
     }
 
-    fn record_ptr(&self) -> *const c_void {
-        self.effect.record().as_host_ptr()
-    }
-
     fn invalidate(&self) {
         self.effect.record().invalidate();
     }
@@ -911,19 +1028,25 @@ impl KeyframeEffect {
     /// Sets the target element of the effect to the host's `DOM::Element`, or to none, invalidating what that changes
     /// where `update`.
     pub(crate) fn set_target_element(&self, element: *mut c_void, update: bool) {
-        // SAFETY: The effect holds a reference to the record, and the element is null or a live element.
-        unsafe { web_animation_effect_set_target(self.record_ptr(), element, update) };
+        self.effect.record().set_target_element(NonNull::new(element), update);
     }
 
     fn set_target_pseudo_element(&self, pseudo_element: Option<&ParsedPseudoElement>) {
         self.effect.record().set_pseudo_element(pseudo_element);
-        self.invalidate();
+        // NB: The target is styled for the pseudo-elements its animations target, so it hears of the animation again.
+        let element = self.effect.record().target_element();
+        self.set_target_element(element.map_or(null_mut(), NonNull::as_ptr), true);
         // FIXME: We don't remove the animated style from the old target element as part of normal animated style update
         //        and it will remain "stuck" until its style is fully invalidated for some other reason.
     }
 
     fn set_composite_operation(&self, composite: CompositeOperation) {
         self.effect.record().set_composite(composite);
+        self.invalidate();
+    }
+
+    fn set_iteration_composite_operation(&self, iteration_composite: IterationCompositeOperation) {
+        self.effect.record().set_iteration_composite(iteration_composite);
         self.invalidate();
     }
 
@@ -939,6 +1062,7 @@ impl KeyframeEffect {
             .iter()
             .map(|keyframe| KeyframeSetInput {
                 computed_offset: keyframe.computed_offset,
+                named_range_offset: keyframe.named_range_offset,
                 composite: keyframe.composite,
                 easing: &keyframe.easing,
                 properties: &keyframe.properties,
@@ -952,8 +1076,7 @@ impl KeyframeEffect {
         // NB: Keyframes script sets replace those of CSS for good.
         self.effect.record().note_keyframes_set_by_script();
         *self.keyframes.borrow_mut() = keyframes;
-        // SAFETY: The effect holds a reference to the record, and hands over the reference to the keyframe set.
-        unsafe { web_animation_effect_set_keyframe_set(self.record_ptr(), keyframe_set.into_host_ptr()) };
+        self.effect.record().set_keyframe_set(keyframe_set);
     }
 
     /// The bytes the effect holds, as Animation's memory report counts them.
@@ -1007,11 +1130,11 @@ impl KeyframeEffect {
         // NB: This is the default when constructed.
 
         // 4. Let timing input be the result corresponding to the first matching condition below:
-        let (timing_input, composite) = match options {
+        let (timing_input, composites) = match options {
             //     If options is a KeyframeEffectOptions object,
             //         Let timing input be options.
             UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
-                (options.parent, Some(options.composite))
+                (options.parent, Some((options.composite, options.iteration_composite)))
             }
             //     Otherwise (if options is a double),
             //         Let timing input be a new EffectTiming object with all members set to their default values and
@@ -1057,8 +1180,9 @@ impl KeyframeEffect {
         //    When assigning this property, the error-handling defined for the corresponding setter on the KeyframeEffect
         //    interface is applied. If the setter requires an exception to be thrown for the value specified by options,
         //    this procedure must throw the same exception and abort all further steps.
-        if let Some(composite) = composite {
+        if let Some((composite, iteration_composite)) = composites {
             effect.set_composite_operation(composite);
+            effect.set_iteration_composite_operation(iteration_composite);
         }
 
         // 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes() passing keyframes as
@@ -1108,6 +1232,7 @@ impl KeyframeEffect {
 
         //   - composite operation, and
         effect.set_composite_operation(source.effect.record().composite());
+        effect.set_iteration_composite_operation(source.effect.record().iteration_composite());
 
         //   - all specified timing properties:
 
@@ -1177,6 +1302,24 @@ impl KeyframeEffect {
         Ok(())
     }
 
+    // https://drafts.csswg.org/web-animations-2/#dom-keyframeeffect-iterationcomposite
+    pub(crate) fn iteration_composite(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<IterationCompositeOperation> {
+        self.effect.update_style_if_needed();
+        Ok(self.effect.record().iteration_composite())
+    }
+
+    pub(crate) fn set_iteration_composite(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        value: IterationCompositeOperation,
+    ) -> WebIdlResult<()> {
+        self.set_iteration_composite_operation(value);
+        Ok(())
+    }
+
     // https://www.w3.org/TR/web-animations-1/#dom-keyframeeffect-getkeyframes
     pub(crate) fn get_keyframes<'w>(
         &self,
@@ -1189,16 +1332,20 @@ impl KeyframeEffect {
 
         // NB: The keyframes of a CSS animation or transition are those its style sheet or style change declares, as
         //     they compute over the style of the target.
-        let css_keyframes: Vec<ProcessedKeyframe> = if self.effect.record().keyframes_from_css() {
-            self.effect
-                .record()
-                .computed_css_keyframes()
-                .into_iter()
-                .map(ProcessedKeyframe::from)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let (css_keyframes, css_computed_offsets): (Vec<ProcessedKeyframe>, Vec<Option<f64>>) =
+            if self.effect.record().keyframes_from_css() {
+                self.effect
+                    .record()
+                    .computed_css_keyframes(&*cx)
+                    .into_iter()
+                    .map(|keyframe| {
+                        let computed_offset = keyframe.computed_offset;
+                        (ProcessedKeyframe::from(keyframe), computed_offset)
+                    })
+                    .unzip()
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
         // NB: The keyframes are read before any script runs, as setting a property of a new object can call a setter
         //     on its prototype that changes them.
@@ -1208,11 +1355,18 @@ impl KeyframeEffect {
         } else {
             &script_keyframes
         };
+        let record = self.effect.record();
         let reflected_keyframes: Vec<ReflectedKeyframe> = keyframes_to_reflect
             .iter()
-            .map(|keyframe| ReflectedKeyframe {
+            .enumerate()
+            .map(|(index, keyframe)| ReflectedKeyframe {
                 offset: keyframe.offset,
-                computed_offset: keyframe.computed_offset,
+                named_range_offset: keyframe.named_range_offset,
+                computed_offset: match keyframe.named_range_offset {
+                    Some(_) if !css_computed_offsets.is_empty() => css_computed_offsets[index],
+                    Some(_) => record.named_range_keyframe_offset(index),
+                    None => Some(keyframe.computed_offset),
+                },
                 easing: keyframe.easing.serialization().clone(),
                 composite: match keyframe.composite {
                     CompositeOperationOrAuto::Replace => "replace",
@@ -1247,24 +1401,45 @@ impl KeyframeEffect {
 
         // NB: The getKeyframes() algorithm returns a fresh sequence of fresh objects on every invocation.
         let keyframes = MarkedVec::new(vm);
-        let string = |string: Utf16String| Value::from_string(PrimitiveString::create(vm, string));
+        let string = |string: Utf16String| Value::from_utf16_string(vm, string);
         for keyframe in reflected_keyframes {
             let object = Object::create(vm, realm, Some(realm.intrinsics().object_prototype(vm)));
             keyframes.push(StoredValue::from(Value::from_object(object)));
             // NB: The members of the keyframe and its animation properties are its own data properties, whatever the
             //     prototype of the object defines.
             let set = |key: &PropertyKey, value: Value| object.create_data_property_or_throw(vm, key, value);
+            let offset = match keyframe.named_range_offset {
+                // https://drafts.csswg.org/web-animations-2/#keyframe-offset-type
+                // NB: A keyframe attached to a named timeline range reflects its offset as a TimelineRangeOffset.
+                Some((name, percentage)) => {
+                    let offset = Object::create(vm, realm, Some(realm.intrinsics().object_prototype(vm)));
+                    let range_name = timeline_range_name_to_string(name).expect("a keyframe names a timeline range");
+                    offset.create_data_property_or_throw(
+                        vm,
+                        const { &PropertyKey::from_constant_string("rangeName") },
+                        string(Utf16String::from_ascii(range_name.as_bytes())),
+                    )?;
+                    let percentage = CSSUnitValue::create(vm, percentage, "percent");
+                    offset.create_data_property_or_throw(
+                        vm,
+                        const { &PropertyKey::from_constant_string("offset") },
+                        Value::from_object(wrap(cx, percentage)),
+                    )?;
+                    Value::from_object(offset)
+                }
+                None => keyframe.offset.map_or(Value::NULL, Value::from_f64),
+            };
+            set(const { &PropertyKey::from_constant_string("offset") }, offset)?;
             set(
-                &PropertyKey::from_utf8("offset"),
-                keyframe.offset.map_or(Value::NULL, Value::from_f64),
+                const { &PropertyKey::from_constant_string("computedOffset") },
+                keyframe.computed_offset.map_or(Value::NULL, Value::from_f64),
             )?;
             set(
-                &PropertyKey::from_utf8("computedOffset"),
-                Value::from_f64(keyframe.computed_offset),
+                const { &PropertyKey::from_constant_string("easing") },
+                string(keyframe.easing),
             )?;
-            set(&PropertyKey::from_utf8("easing"), string(keyframe.easing))?;
             set(
-                &PropertyKey::from_utf8("composite"),
+                const { &PropertyKey::from_constant_string("composite") },
                 string(Utf16String::from_ascii(keyframe.composite.as_bytes())),
             )?;
             for (key, value) in keyframe.properties {

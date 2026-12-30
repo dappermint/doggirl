@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::manifest::{ContentScriptWorld, RunAt};
 use super::tabs::{
     Action, Injection, InjectionKind, InjectionSource, Tab, TabAccess, invalid_tab_id, optional_bool, optional_string,
-    optional_strings, properties, tab_id_of,
+    optional_strings, parse_document_id, properties, tab_id_of,
 };
 
 /// The most files and frames that one injection may name.
@@ -108,20 +108,23 @@ impl TabAccess {
         if all_frames && has_document_ids {
             return Err("Cannot specify both 'allFrames' and 'documentIds'.".to_owned());
         }
-        // FIXME: Inject into the documents that documentIds names, once extensions see the IDs of documents.
-        if has_document_ids {
-            return Err("documentIds is not supported".to_owned());
+        let mut document_ids = Vec::new();
+        if let Some(ids) = optional_strings(target, "documentIds")? {
+            if ids.len() > MAX_FRAME_IDS {
+                return Err("documentIds has too many entries".to_owned());
+            }
+            for id in ids {
+                let id = parse_document_id(id).ok_or_else(|| format!("Invalid documentId: {id}"))?;
+                if !document_ids.contains(&id) {
+                    document_ids.push(id);
+                }
+            }
         }
-        let frame_ids = if all_frames {
+        let frame_ids = if all_frames || has_document_ids {
             Vec::new()
         } else {
             frame_ids.unwrap_or_else(|| vec![0])
         };
-        // NB: An empty list of frames is not wrong, and nothing goes into it.
-        if !all_frames && frame_ids.is_empty() {
-            return Ok(Action::Result("[]".to_owned()));
-        }
-
         let world = match optional_string(details, "world")? {
             None | Some("ISOLATED") => ContentScriptWorld::Isolated,
             Some("MAIN") if kind == InjectionKind::Script => ContentScriptWorld::Main,
@@ -137,6 +140,10 @@ impl TabAccess {
         } else {
             RunAt::DocumentIdle
         };
+        // An empty selection still needs valid injection options.
+        if !all_frames && frame_ids.is_empty() && document_ids.is_empty() {
+            return Ok(Action::Result("[]".to_owned()));
+        }
         Ok(Action::Inject {
             tab_id,
             injection: Injection {
@@ -144,6 +151,7 @@ impl TabAccess {
                 sources,
                 all_frames,
                 frame_ids,
+                document_ids,
                 // NB: An injection of the scripting API goes into about:blank and about:srcdoc frames, and into the
                 //     frames of data: URLs and the like, as the document that they inherit their origin from.
                 match_about_blank: true,
@@ -151,6 +159,7 @@ impl TabAccess {
                 world,
                 is_user_style_sheet,
                 is_of_scripting_api: true,
+                clone_result: optional_bool(details, "cloneResult")?.unwrap_or(false),
             },
         })
     }

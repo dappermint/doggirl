@@ -12,7 +12,6 @@ use super::host::{
     FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts,
     FfiReplacedImagePaintFacts, FfiVideoPaintFacts,
 };
-use super::image_content::ImageContent;
 use super::image_map_areas::PublishedImageMapArea;
 use super::layer_image_paint_facts::LayerImagePaintFactsEntry;
 use super::paint_read::GeometryRead;
@@ -27,13 +26,17 @@ use super::visual_context::dirty::VisualContextBoxDirtyKind;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
+use crate::html::decoded_image::DecodedImageDataRef;
+use crate::html::html_video_element;
 use crate::html::image_provider;
 use crate::layout::LayoutNodeArena;
 use crate::layout::generated_image::GeneratedImage;
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::replaced_sizing::SizeWithAspectRatio;
 use crate::layout::tree_update_marks::MarkedBox;
+use crate::painting::image_content::ImageContent;
 use crate::render_state::{ArenaChange, DocumentHost};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -119,7 +122,6 @@ pub(crate) enum PaintChange {
     NoteVisualContextBoxDirty {
         node: NodeSlotId,
         kind: VisualContextBoxDirtyKind,
-        check_table_wrapper: bool,
     },
     /// The visual context tree is built again whole before it is published next.
     RequestFullVisualContextRebuild(super::visual_context::dirty::VisualContextUpdateScope),
@@ -236,23 +238,16 @@ impl PaintChange {
             Self::SetReplacedPaintFacts { target, facts } => arena.set_replaced_paint_facts(target, facts),
             Self::SupersededReplacedPaintFacts => {}
             Self::PublishImageMapAreas { node, areas } => arena.image_map_areas_mut().publish(node, areas),
-            Self::NoteVisualContextBoxDirty {
-                node,
-                kind,
-                check_table_wrapper,
-            } => {
+            Self::NoteVisualContextBoxDirty { node, kind } => {
                 if arena.paintable_row_is_populated(node) {
                     arena.note_visual_context_box_dirty(node, kind);
-                    if check_table_wrapper {
-                        let parent = arena.data(node).parent.get();
-                        if !parent.is_invalid()
-                            && arena.data(parent).kind.get() == crate::layout::node_data::NodeKind::TableWrapper
-                            && arena.paintable_row_is_populated(parent)
-                            && crate::layout::node_facts::node_style_view(arena.data(node))
-                                .is_some_and(|style| style.display().is_table_inside())
-                        {
-                            arena.note_visual_context_box_dirty(parent, kind);
-                        }
+                    // A table box's wrapper carries some of its properties, such as its clip and what makes
+                    // its stacking context. Look it up here so the host need not read back a layout snapshot
+                    // to find the parent of every restyled box.
+                    if let Some(parent) = arena.table_wrapper_of(node)
+                        && arena.paintable_row_is_populated(parent)
+                    {
+                        arena.note_visual_context_box_dirty(parent, kind);
                     }
                 }
             }
@@ -322,8 +317,7 @@ pub(crate) fn apply_search_text(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_search_text(host: &DocumentHost) {
+pub(crate) fn clear_search_text(host: &DocumentHost) {
     // Rows that show no search text have none to clear, which spares the write that would leave the rows the host
     // holds stale.
     if !host.host_tables().shows_search_text.replace(false) {
@@ -338,8 +332,7 @@ pub(crate) fn apply_spelling_errors(host: &DocumentHost, viewport: NodeSlotId, e
     queue(host, PaintChange::ApplySpellingErrors { viewport, errors });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_spelling_errors(host: &DocumentHost) {
+pub(crate) fn clear_spelling_errors(host: &DocumentHost) {
     // Rows that show no spelling errors have none to clear.
     if !host.host_tables().shows_spelling_errors.replace(false) {
         return;
@@ -368,8 +361,7 @@ pub(crate) fn apply_custom_highlights(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_clear_custom_highlights(host: &DocumentHost) {
+pub(crate) fn clear_custom_highlights(host: &DocumentHost) {
     // Rows that show no custom highlights have none to clear.
     if !host.host_tables().shows_custom_highlights.replace(false) {
         return;
@@ -377,45 +369,22 @@ pub extern "C" fn render_state_clear_custom_highlights(host: &DocumentHost) {
     queue(host, PaintChange::ClearCustomHighlights);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_has_registered_custom_highlight_ranges(host: &DocumentHost, has_ranges: bool) {
+pub(crate) fn set_has_registered_custom_highlight_ranges(host: &DocumentHost, has_ranges: bool) {
     queue(host, PaintChange::SetHasRegisteredCustomHighlightRanges(has_ranges));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_custom_highlight_row_generation(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> u64 {
+pub(crate) fn custom_highlight_row_generation(host: &DocumentHost, read: &crate::render_state::BegunRead) -> u64 {
     super::ffi::read_arena(host, read, (), |arena, ()| {
         arena.paint_state().custom_highlight_row_generation
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_sync_custom_highlight_pseudo_styles(
-    host: &DocumentHost,
-    element: u32,
-    names: ak::Span<'_, u32>,
-    style_records: ak::Span<'_, u64>,
-) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
-    let style_records = names
-        .as_slice()
-        .iter()
-        .zip(style_records.as_slice())
-        .map(|(&name, &record)| (StyleAtomID(name), record))
-        .collect();
-    queue(
-        host,
-        PaintChange::SyncCustomHighlightPseudoStyles { element, style_records },
-    );
+/// The generation of the `user-select` of the rows.
+pub(crate) fn user_select_generation(host: &DocumentHost, read: &crate::render_state::BegunRead) -> u64 {
+    super::ffi::read_arena(host, read, (), |arena, ()| arena.paint_state().user_select_generation)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_sync_highlight_pseudo_styles(
+pub(crate) fn render_state_sync_highlight_pseudo_styles(
     host: &DocumentHost,
     element: u32,
     selection_style_record: u64,
@@ -535,15 +504,12 @@ pub unsafe extern "C" fn render_state_set_element_image_paint_facts(
 unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts> {
     // SAFETY: Guaranteed by the caller.
     let (image_data, natural_size) = unsafe { image_provider::shown_image_of(element) }?;
-    // SAFETY: Guaranteed by the caller; the element keeps its image data alive.
-    let content = unsafe { image_provider::content_of_image_data(image_data) };
     // SAFETY: Guaranteed by the caller.
     let (preserve_aspect_ratio_align, preserve_aspect_ratio_meet_or_slice) =
         unsafe { image_provider::shown_image_preserve_aspect_ratio(element) };
     Some(ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&natural_size),
-        // SAFETY: The frame of the content, if any, is live for the call.
-        content: unsafe { ImageContent::from_ffi(&content) },
+        content: image_data.map_or(ImageContent::None, DecodedImageDataRef::content),
         preserve_aspect_ratio_align,
         preserve_aspect_ratio_meet_or_slice,
     })
@@ -569,12 +535,11 @@ pub unsafe extern "C" fn render_state_set_element_shown_image_paint_facts(
 
 /// The facts of the image of generated content `image` that a box shows.
 fn generated_image_paint_facts(image: &GeneratedImage) -> ImagePaintFacts {
-    // SAFETY: The image data is null or live, and the image is only used on the main thread.
-    let content = unsafe { image_provider::content_of_image_data(image.image_data()) };
     ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&image.shown_natural_size()),
-        // SAFETY: The frame of the content, if any, is live for the call.
-        content: unsafe { ImageContent::from_ffi(&content) },
+        content: image
+            .image_data()
+            .map_or(ImageContent::None, DecodedImageDataRef::content),
         ..ImagePaintFacts::default()
     }
 }
@@ -608,37 +573,6 @@ pub unsafe extern "C" fn render_state_set_row_shown_image_paint_facts(
     }
 }
 
-/// The image data of the image an image box `node` shows, or null, with the natural size it shows it at in
-/// `natural_size`: that of the image of generated content it owns, if any, or else that of its element `element`, which
-/// may be null. Answers in `shows_image` whether the box shows an image.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_layout_box_shown_image(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    element: Option<&NodeCell>,
-    natural_size: &mut FfiNaturalSize,
-    shows_image: &mut bool,
-) -> *mut c_void {
-    let generated = host
-        .host_tables()
-        .with_owned_image(node, |image| (image.image_data(), image.shown_natural_size()));
-    if let Some((image_data, shown_natural_size)) = generated {
-        *shows_image = true;
-        *natural_size = shown_natural_size;
-        return image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
-    }
-    let Some(element) = element else {
-        *shows_image = false;
-        return core::ptr::null_mut();
-    };
-    // SAFETY: Guaranteed by the caller.
-    unsafe { rust_html_element_shown_image(element, natural_size, shows_image) }
-}
-
 /// Writes the natural size of the C++ HTML::DecodedImageData `image_data` to `natural_size`: that of the option of an
 /// image-set() at `resolution` it is the image of, or its own where that is 0.
 ///
@@ -652,7 +586,29 @@ pub unsafe extern "C" fn rust_image_data_natural_size(
     natural_size: &mut FfiNaturalSize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    *natural_size = unsafe { image_provider::natural_size_of_image_data_at(image_data, resolution) };
+    *natural_size = unsafe { DecodedImageDataRef::from_cell(image_data) }.natural_size_at(resolution);
+}
+
+/// The facts of the poster frame of the video element `video`, if it has one.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub(crate) unsafe fn poster_frame_paint_facts(video: &NodeCell) -> Option<ImagePaintFacts> {
+    // SAFETY: Guaranteed by the caller.
+    let image_data = unsafe { image_provider::poster_frame_of(video) }?;
+    Some(ImagePaintFacts {
+        natural: SizeWithAspectRatio::from_ffi(&image_data.natural_size()),
+        content: image_data.content(),
+        ..Default::default()
+    })
+}
+
+/// Writes the natural size of the playback area of the video element `video`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_video_element_natural_size(video: EntryNode<'_>, natural_size: &mut FfiNaturalSize) {
+    let (_, video) = video.enter();
+    *natural_size = html_video_element::natural_size(video);
 }
 
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, with the natural size it
@@ -674,12 +630,12 @@ pub unsafe extern "C" fn rust_html_element_shown_image(
     };
     *shows_image = true;
     *natural_size = shown_natural_size;
-    image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr)
+    image_data.map_or(core::ptr::null_mut(), |image_data| image_data.cell().as_ptr())
 }
 
 /// # Safety
 ///
-/// `host` must be a live document host, on the document's thread, and the poster frame `facts` names, if any, must be
+/// `host` must be a live document host, on the document's thread, and the video element `facts` names, if any, must be
 /// live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_set_video_paint_facts(
@@ -710,66 +666,13 @@ pub extern "C" fn render_state_note_visual_context_style_change(
     node: NodeSlotId,
     changes_structure: bool,
 ) {
-    note_visual_context_style_change(host, node, changes_structure, false);
-}
-
-fn note_visual_context_style_change(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    changes_structure: bool,
-    check_table_wrapper: bool,
-) {
     let kind = if changes_structure {
         VisualContextBoxDirtyKind::StyleStructuralChange
     } else {
         VisualContextBoxDirtyKind::StyleValueChange
     };
-    queue(
-        host,
-        PaintChange::NoteVisualContextBoxDirty {
-            node,
-            kind,
-            check_table_wrapper,
-        },
-    );
-    // The compositor checks this flag before it drains queued paint changes. A new
-    // animation can require a visual context node even when layout is already current.
+    queue(host, PaintChange::NoteVisualContextBoxDirty { node, kind });
     host.paint_preparation().visual_contexts_need_update.set(true);
-}
-
-/// Notes a style change of the committed box bound to `style_node` (and `generated_for`, or 0 for the element itself)
-/// for its visual contexts, including an enclosing table wrapper if applicable, without making C++ layout shells or
-/// flushing queued style writes. Answers whether a committed box was scheduled for update.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_note_visual_context_style_change_for_style_node(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    style_node: u32,
-    generated_for: u8,
-    changes_structure: bool,
-) -> bool {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return false;
-    };
-    let identities = host.row_identities(read);
-    let node = if generated_for == 0 {
-        identities.bound_row(style_node)
-    } else {
-        identities.bound_pseudo_element_row(style_node, generated_for)
-    };
-    let Some(node) = node else {
-        return false;
-    };
-    let populated = host.known_paintable_row_is_populated(node).unwrap_or_else(|| {
-        crate::layout::shell_reads::read_arena(host, read, node, |arena, node| {
-            arena.paintable_rows().paintable_row_is_populated(node)
-        })
-    });
-    if !populated {
-        return false;
-    }
-    note_visual_context_style_change(host, node, changes_structure, true);
-    true
 }
 
 #[unsafe(no_mangle)]
@@ -789,21 +692,13 @@ pub(crate) fn begin_visual_context_trace(host: &DocumentHost) {
     queue(host, PaintChange::BeginVisualContextTrace);
 }
 
-/// Hands `append_line` each line of what the updates of the visual context tree of `host`'s document did since the
-/// trace began, and stops tracing: whether the line is indented, the element of the box it is about or zero, the name
-/// of a box without an element, and the rest of the line.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `append_line` must copy the bytes synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_take_visual_context_trace(
+/// The lines of what the updates of the visual context tree of `host`'s document did since the trace began, which stops
+/// tracing.
+pub(crate) fn take_visual_context_trace(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    context: *mut std::ffi::c_void,
-    append_line: unsafe extern "C" fn(*mut std::ffi::c_void, bool, u32, *const u8, usize, *const u8, usize),
-) {
-    let lines = crate::layout::shell_reads::read_arena(host, read, (), |arena, ()| {
+    wait: impl crate::render_state::RenderWait,
+) -> Vec<crate::painting::visual_context::trace::TraceLine> {
+    crate::layout::shell_reads::read_arena(host, wait, (), |arena, ()| {
         arena
             .paint_state_mut()
             .visual_context
@@ -811,20 +706,5 @@ pub unsafe extern "C" fn render_state_take_visual_context_trace(
             .take()
             .map(|trace| trace.lines)
             .unwrap_or_default()
-    });
-    for line in lines {
-        let name = line.name_without_element;
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            append_line(
-                context,
-                line.indented,
-                line.element.map_or(0, |element| element.raw()),
-                name.as_ptr(),
-                name.len(),
-                line.text.as_ptr(),
-                line.text.len(),
-            );
-        };
-    }
+    })
 }

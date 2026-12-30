@@ -9,10 +9,12 @@
 
 use core::cell::Cell;
 
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Array, Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, HostObject, JSHostClass,
-    Must, NativeFunction, Object, Promise, PropertyAttributes, PropertyKey, RawNativeFunctionPointer, Realm, Throw,
-    ThrowCompletionOr, Trace, Value, Vm, call, create_iterator_result_object, host_data_of, is_host_instance_of,
+    Must, NativeFunction, Object, Promise, PropertyAttributes, PropertyKey, RawNativeFunctionPointer, Realm,
+    RecordedCell, Throw, ThrowCompletionOr, Trace, Value, Vm, call, create_iterator_result_object, host_data_of,
+    is_host_instance_of,
 };
 
 use crate::bindings::CallContext;
@@ -74,7 +76,7 @@ pub(crate) struct DefaultAsyncIterator<T: AsyncIterable> {
     state: T::IteratorState,
     #[gc(untraced)]
     kind: AsyncIterationKind,
-    ongoing_promise: Cell<Option<Gc<Promise>>>,
+    ongoing_promise: RecordedCell<Option<Gc<Promise>>>,
     is_finished: Cell<bool>,
 }
 
@@ -97,7 +99,7 @@ pub(crate) fn define_async_iterator_properties(
     prototype.define_direct_property(
         vm,
         &PropertyKey::from(vm.well_known_symbols().async_iterator),
-        prototype.get_without_side_effects(vm, &vm.names.values),
+        prototype.get_without_side_effects(vm, &NAMES.values),
         PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
     );
 }
@@ -117,7 +119,7 @@ pub(crate) fn define_pair_async_iterator_properties(
     prototype.define_direct_property(
         vm,
         &PropertyKey::from(vm.well_known_symbols().async_iterator),
-        prototype.get_without_side_effects(vm, &vm.names.entries),
+        prototype.get_without_side_effects(vm, &NAMES.entries),
         PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
     );
     define_operation(vm, realm, prototype, "keys", keys, length);
@@ -152,7 +154,7 @@ pub(crate) fn create_default_async_iterator<T: DefaultAsyncIteratorClasses>(
         realm,
         state,
         kind,
-        ongoing_promise: Cell::new(None),
+        ongoing_promise: RecordedCell::new(None),
         is_finished: Cell::new(false),
     });
     let prototype = ensure_iterator_prototype_object(vm, realm, T::INTERFACE_NAME);
@@ -251,7 +253,7 @@ fn native_function<C: Trace + Copy + 'static>(
         },
         |vm: &Vm, function: &NativeSteps<C, BuiltinSteps<C>>| (function.steps)(vm, function.captures),
         0,
-        &PropertyKey::from_utf8(""),
+        const { &PropertyKey::from_constant_string("") },
         Some(realm),
         None,
         None,

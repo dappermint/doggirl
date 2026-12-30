@@ -10,6 +10,7 @@
 //! place, for as long as it borrows a field, and swaps the strings of the fields it writes, see their replace().
 
 use ak::Utf16StringUnits;
+use ak::character_types::is_ascii_space;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 
@@ -23,7 +24,7 @@ pub struct FlyStringField(UnsafeCell<usize>);
 impl FlyStringField {
     /// A field that holds `value`, whose reference passes to it.
     #[inline(always)]
-    pub(super) fn from_owned(value: ak::Utf16FlyString) -> Self {
+    pub(crate) fn from_owned(value: ak::Utf16FlyString) -> Self {
         Self(UnsafeCell::new(value.into_raw()))
     }
 
@@ -61,7 +62,7 @@ impl FlyStringField {
     ///
     /// The field must hold a live AK::Utf16FlyString, which nothing reads after this.
     #[inline(always)]
-    pub(super) unsafe fn take(&self) -> ak::Utf16FlyString {
+    pub(crate) unsafe fn take(&self) -> ak::Utf16FlyString {
         // SAFETY: Guaranteed by the caller.
         unsafe { ak::Utf16FlyString::from_raw_owned(*self.0.get()) }
     }
@@ -119,21 +120,11 @@ impl OptionalFlyStringField {
 #[repr(transparent)]
 pub struct StringField(UnsafeCell<usize>);
 
-/// The size of the memory outside the heap that the string whose raw word is `raw` holds, as
-/// JS::utf16_string_external_memory_size() measures it.
-///
-/// # Safety
-///
-/// `raw` must be zero or the raw word of a live AK::Utf16String.
-#[inline(always)]
-pub(super) unsafe fn raw_external_memory_size(raw: usize) -> usize {
-    if raw == 0 || raw & ak::SHORT_STRING_FLAG != 0 {
-        return 0;
-    }
-    // SAFETY: Guaranteed by the caller.
-    match unsafe { ak::utf16_string_units(&raw) } {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-        Utf16StringUnits::Utf16(units) => units.len().saturating_mul(size_of::<u16>()),
+impl PartialEq<ak::Utf16String> for StringField {
+    #[inline]
+    fn eq(&self, other: &ak::Utf16String) -> bool {
+        // SAFETY: Both strings are live and the comparison cannot change the field.
+        unsafe { raw_strings_equal(self.raw(), other.raw_identity()) }
     }
 }
 
@@ -143,7 +134,14 @@ impl StringField {
     #[inline(always)]
     pub(super) fn external_memory_size(&self) -> usize {
         // SAFETY: C++ does not write the field while Rust borrows it.
-        unsafe { raw_external_memory_size(*self.0.get()) }
+        let raw = unsafe { *self.0.get() };
+        if raw == 0 || raw & ak::SHORT_STRING_FLAG != 0 {
+            return 0;
+        }
+        match self.units() {
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
+            Utf16StringUnits::Utf16(units) => units.len().saturating_mul(size_of::<u16>()),
+        }
     }
 
     /// The string's code units, where the string keeps them.
@@ -209,7 +207,10 @@ impl StringField {
     #[inline(always)]
     pub(crate) unsafe fn replace(&self, value: ak::Utf16String) -> ak::Utf16String {
         // SAFETY: Guaranteed by the caller: the field holds a reference to a live string, which passes to the caller,
-        //         and takes over the reference of `value`.
+        //         and takes over the reference of `value`. A cell that holds the field is live, and is dirtied as the
+        //         memory it holds outside the heap changes.
+        unsafe { libgc_api::member::remember(self) };
+        // SAFETY: As above.
         unsafe { ak::Utf16String::from_raw_owned(core::ptr::replace(self.0.get(), value.into_raw())) }
     }
 }
@@ -297,6 +298,12 @@ impl<'a> BorrowedString<'a> {
         Self(raw, PhantomData)
     }
 
+    /// The interned string `string`, a constant: a short string, or a static string.
+    pub const fn constant(string: &str) -> BorrowedString<'static> {
+        let raw = ak::utf16_constant_fly_string_raw(string).expect("the string is a constant fly string");
+        BorrowedString(raw, PhantomData)
+    }
+
     /// The string `string` lends for as long as it is borrowed.
     #[inline(always)]
     pub fn of(string: &'a impl RawString) -> Self {
@@ -304,7 +311,7 @@ impl<'a> BorrowedString<'a> {
     }
 
     #[inline(always)]
-    pub fn raw(self) -> usize {
+    pub const fn raw(self) -> usize {
         self.0
     }
 
@@ -327,6 +334,14 @@ impl<'a> BorrowedString<'a> {
 /// raw words are.
 #[inline(always)]
 pub fn is_short_raw(raw: usize) -> bool {
+    ak::has_short_ascii_storage(raw)
+}
+
+/// Whether the raw word of a string is all there is of it: a string kept in place, or a static string, which AK keeps
+/// in a table that it builds with the engine. No other word holds the same code units as such a word, so two of them
+/// are equal exactly when the words are.
+#[inline(always)]
+pub fn is_unique_raw(raw: usize) -> bool {
     raw & ak::SHORT_STRING_FLAG != 0
 }
 
@@ -337,29 +352,31 @@ pub fn is_short_raw(raw: usize) -> bool {
 /// `a` and `b` must be the raw words of live strings, which live for the call.
 #[inline(always)]
 pub unsafe fn raw_strings_equal(a: usize, b: usize) -> bool {
-    if a == b {
-        return true;
+    // SAFETY: Both strings stay live for the comparison.
+    unsafe { ak::utf16_strings_equal(a, b) }
+}
+
+/// The code units of the view C++ passes for `latin1`, `utf16` and `length`: `length` Latin-1 code units at `latin1`
+/// where it is not null, and UTF-16 code units at `utf16` otherwise.
+///
+/// # Safety
+///
+/// The code units must be live for the lifetime the caller picks.
+#[inline(always)]
+pub(crate) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        match latin1.is_null() {
+            false => Utf16StringUnits::Latin1(ak::slice_from_raw_parts(latin1, length)),
+            true => Utf16StringUnits::Utf16(ak::slice_from_raw_parts(utf16, length)),
+        }
     }
-    // NB: A string of fewer than 8 ASCII code units that is not kept in place can only be one that AK made from wider
-    //     storage, so only two strings kept in place compare by their raw words alone.
-    if is_short_raw(a) && is_short_raw(b) {
-        return false;
-    }
-    // SAFETY: Both words name live strings, see the safety section.
-    unsafe { units_equal(ak::utf16_string_units(&a), ak::utf16_string_units(&b)) }
 }
 
 /// Whether two strings have the same code units, however AK stores them.
 #[inline]
 pub fn units_equal(a: Utf16StringUnits<'_>, b: Utf16StringUnits<'_>) -> bool {
-    use Utf16StringUnits::*;
-    match (a, b) {
-        (Ascii(a) | Latin1(a), Ascii(b) | Latin1(b)) => a == b,
-        (Utf16(a), Utf16(b)) => a == b,
-        (Ascii(narrow) | Latin1(narrow), Utf16(wide)) | (Utf16(wide), Ascii(narrow) | Latin1(narrow)) => {
-            narrow.len() == wide.len() && narrow.iter().zip(wide).all(|(&n, &w)| u16::from(n) == w)
-        }
-    }
+    ak::Utf16View::from(a) == ak::Utf16View::from(b)
 }
 
 /// Whether `string` has the code units of `ascii`.
@@ -371,52 +388,28 @@ pub fn units_equal_ascii(string: Utf16StringUnits<'_>, ascii: &str) -> bool {
 /// Whether `string` contains the code units of `ascii`.
 #[inline]
 pub fn units_contain_ascii_string(string: Utf16StringUnits<'_>, ascii: &str) -> bool {
-    let ascii = ascii.as_bytes();
-    match string {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-            units.windows(ascii.len()).any(|window| window == ascii)
-        }
-        Utf16StringUnits::Utf16(units) => units
-            .windows(ascii.len())
-            .any(|window| window.iter().zip(ascii).all(|(&unit, &byte)| unit == u16::from(byte))),
-    }
+    ak::Utf16View::from(string)
+        .find(ak::Utf16View::Latin1(ascii.as_bytes()))
+        .is_some()
 }
 
 /// Whether `string` starts with the code units of `ascii`.
 #[inline]
 pub fn units_start_with_ascii(string: Utf16StringUnits<'_>, ascii: &str) -> bool {
-    let prefix = ascii.as_bytes();
-    match string {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.starts_with(prefix),
-        Utf16StringUnits::Utf16(units) => {
-            units.len() >= prefix.len() && units.iter().zip(prefix).all(|(&unit, &byte)| unit == u16::from(byte))
-        }
-    }
+    ak::Utf16View::from(string).starts_with(ak::Utf16View::Latin1(ascii.as_bytes()))
 }
 
 /// Whether `string` has the code units of `other` in ASCII lowercase.
 #[inline]
 pub fn units_equal_ascii_lowercased(string: Utf16StringUnits<'_>, other: Utf16StringUnits<'_>) -> bool {
-    fn lowercase(code_unit: u16) -> u16 {
-        match u8::try_from(code_unit) {
-            Ok(byte) => u16::from(byte.to_ascii_lowercase()),
-            Err(_) => code_unit,
-        }
-    }
-    let (string_length, string) = code_units(string);
-    let (other_length, other) = code_units(other);
-    string_length == other_length && string.eq(other.map(lowercase))
+    let string = ak::Utf16View::from(string);
+    string.equals_ignoring_ascii_case(other.into()) && !string.contains_ascii_uppercase()
 }
 
 /// Whether `string` has an ASCII uppercase code unit.
 #[inline]
 pub fn units_contain_ascii_uppercase(string: Utf16StringUnits<'_>) -> bool {
-    match string {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.iter().any(u8::is_ascii_uppercase),
-        Utf16StringUnits::Utf16(units) => units
-            .iter()
-            .any(|&unit| (u16::from(b'A')..=u16::from(b'Z')).contains(&unit)),
-    }
+    ak::Utf16View::from(string).contains_ascii_uppercase()
 }
 
 /// Whether `string` contains the ASCII code unit `ascii`.
@@ -429,64 +422,34 @@ pub fn units_contain_ascii(string: Utf16StringUnits<'_>, ascii: u8) -> bool {
     }
 }
 
-/// The raw word of the string kept in place whose raw word is `raw`, in ASCII lowercase.
-#[inline(always)]
-pub fn ascii_lowercase_short_raw(raw: usize) -> usize {
-    debug_assert!(is_short_raw(raw));
-    // NB: Every byte of the word is below 0x80: the tag byte, which holds the length and the flag and is never an ASCII
-    //     uppercase letter, the ASCII code units, and the zero bytes after them. So adding to each byte carries into
-    //     no other, and a byte's high bit after adding says whether it is at least the letter the addend makes 0x80.
-    const ONES: usize = usize::MAX / 0xff;
-    let at_least_upper_a = raw + ONES * (0x80 - b'A' as usize);
-    let above_upper_z = raw + ONES * (0x80 - b'Z' as usize - 1);
-    let is_upper = at_least_upper_a & !above_upper_z & (ONES * 0x80);
-    raw | (is_upper >> 2)
-}
-
-/// The hash AK gives a string, as AK::Utf16String::hash() works it out: AK::string_hash() of its code units, which a
-/// long string caches in its header once it is worked out.
-///
-/// # Safety
-///
-/// `raw` must be the raw word of a live string, which lives for the call.
-pub unsafe fn string_hash(raw: usize) -> u32 {
-    if raw != 0 && !is_short_raw(raw) {
-        // SAFETY: The string is live, see the safety section, and its storage starts with its header.
-        let header = unsafe { &*core::ptr::with_exposed_provenance::<ak::Utf16StringDataHeader>(raw) };
-        let hash = header.hash.load(core::sync::atomic::Ordering::Relaxed);
-        if hash != 0 {
-            return hash;
+/// Whether every code unit of `string` is ASCII whitespace as AK has it, which includes U+000B.
+pub(crate) fn units_are_ascii_whitespace(string: Utf16StringUnits<'_>) -> bool {
+    match string {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+            units.iter().all(|&unit| is_ascii_space(unit))
         }
+        Utf16StringUnits::Utf16(units) => units.iter().all(|&unit| is_ascii_space(unit)),
     }
-    // SAFETY: The string is live, see the safety section.
-    units_hash(&unsafe { ak::utf16_string_units(&raw) })
 }
 
-/// The hash AK gives a string with the code units `units`, as AK::Utf16View::hash() works it out.
+/// Whether the last code unit of `string` is ASCII whitespace as AK has it, which includes U+000B.
+pub(crate) fn units_end_in_ascii_whitespace(string: Utf16StringUnits<'_>) -> bool {
+    !string.is_empty() && is_ascii_space(string.code_unit_at(string.len() - 1))
+}
+
+pub use ak::ascii_lowercase_short_raw;
+
+pub use ak::utf16_string_hash as string_hash;
+
+/// The hash AK gives a string with the code units `units`.
 pub fn units_hash(units: &Utf16StringUnits<'_>) -> u32 {
-    #[inline(always)]
-    fn step(hash: u32, unit: u32) -> u32 {
-        let hash = hash.wrapping_add(unit);
-        let hash = hash.wrapping_add(hash << 10);
-        hash ^ (hash >> 6)
-    }
-    // OPTIMIZATION: Each storage is hashed in a loop of its own, rather than through an iterator chained over both.
-    let (length, mut hash) = match *units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => (
-            units.len(),
-            units.iter().fold(0, |hash, &unit| step(hash, u32::from(unit))),
-        ),
-        Utf16StringUnits::Utf16(units) => (
-            units.len(),
-            units.iter().fold(0, |hash, &unit| step(hash, u32::from(unit))),
-        ),
-    };
-    if length == 0 {
-        return 0;
-    }
-    hash = hash.wrapping_add(hash << 3);
-    hash ^= hash >> 11;
-    hash.wrapping_add(hash << 15)
+    ak::Utf16View::from(*units).string_hash()
+}
+
+/// The same hash for a non-empty ASCII literal.
+pub const fn ascii_literal_hash(literal: &str) -> u32 {
+    assert!(literal.is_ascii() && !literal.is_empty());
+    ak::Utf16View::Latin1(literal.as_bytes()).string_hash()
 }
 
 /// Appends `units` to `output`.
@@ -540,15 +503,7 @@ pub(crate) fn units_slice(units: Utf16StringUnits<'_>, start: usize, end: usize)
 /// Whether two strings are equal when ASCII letters compare without their case, as AK's equals_ignoring_ascii_case()
 /// has it.
 pub fn equals_ignoring_ascii_case(a: Utf16StringUnits<'_>, b: Utf16StringUnits<'_>) -> bool {
-    fn lowercase(code_unit: u16) -> u16 {
-        match u8::try_from(code_unit) {
-            Ok(byte) => u16::from(byte.to_ascii_lowercase()),
-            Err(_) => code_unit,
-        }
-    }
-    let (a_length, a) = code_units(a);
-    let (b_length, b) = code_units(b);
-    a_length == b_length && a.map(lowercase).eq(b.map(lowercase))
+    ak::Utf16View::from(a).equals_ignoring_ascii_case(b.into())
 }
 
 /// A field that holds the raw word of a test string, which the test leaks.

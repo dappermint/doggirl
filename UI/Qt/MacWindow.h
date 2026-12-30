@@ -18,6 +18,7 @@
 #include <QColor>
 #include <Qt>
 
+class QDialog;
 class QDrag;
 class QMargins;
 class QTimer;
@@ -41,6 +42,9 @@ void make_appkit_window_resizable(QWidget&);
 void keep_appkit_window_visible_while_inactive(QWidget&);
 // For windows that animate their own showing and hiding.
 void disable_appkit_window_animations(QWidget&);
+// For dialogs that draw all of their own background. Opens the dialog as a sheet, without the background AppKit gives
+// every sheet.
+void open_appkit_sheet_without_background(QDialog&);
 void show_appkit_link_cursor(bool is_over_link);
 int appkit_window_corner_radius();
 void ensure_appkit_window_is_exposed(QWidget&);
@@ -69,6 +73,7 @@ void* latest_appkit_scroll_event_of_fingers_in(u64 gesture);
 NSView* appkit_view_of(QWidget&);
 #    endif
 void make_appkit_window_first_responder(QWidget&);
+void give_qt_focus_to_key_appkit_window(QWidget&);
 void install_appkit_first_responder_repair();
 // Rounds the corners of a native child widget's view, which shows what is below it through them, and outlines it.
 void round_appkit_view_corners(QWidget&, qreal radius, QColor const& border_color);
@@ -128,6 +133,8 @@ private:
     size_t m_height { 0 };
 };
 bool start_appkit_window_drag(QWidget&);
+// AppKit brings a window to the front once it has left full screen, so a window that opened meanwhile is raised again.
+void raise_window_after_fullscreen_exit(QWidget& window, QWidget& window_leaving_fullscreen);
 Qt::DropAction execute_appkit_tab_drag(QWidget&, QDrag&);
 void show_appkit_dictionary_lookup(QWidget&, WebView::DictionaryLookup const&, Gfx::IntPoint);
 #endif

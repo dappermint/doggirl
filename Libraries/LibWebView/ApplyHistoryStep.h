@@ -65,7 +65,7 @@ struct WEBVIEW_API ChangingNavigable {
     // Whether extensions were told that a traversal or a reload starts to load another document for the navigable.
     bool extensions_saw_load_start { false };
     // The target entry as the job claimed it, for the processes the job runs in.
-    Web::HTML::SessionHistoryEntryDescriptor target_entry_descriptor() const;
+    Web::HTML::SessionHistoryEntryDescriptor target_entry_descriptor(TraversableSessionHistory const&) const;
 
     // Nothing more comes from the process running the job, and it counts towards completedChangeJobs.
     bool job_ended { false };
@@ -103,20 +103,6 @@ private:
     WeakPtr<CanonicalNavigable> m_navigable;
 };
 
-// The apply-history-step state a traversable navigable shares across runs.
-struct TraversableApplyHistoryStepState {
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#tn-running-nested-apply-history-step
-    bool running_nested_apply_history_step { false };
-
-    // AD-HOC: Concurrent runs share the current-step commit: a run commits its target step only if no newer run (a
-    //         synchronous navigation that jumped the queue while it was paused) has moved the current step first, so
-    //         the current step cannot move backwards past a newer run's commit. A newer run whose commit moves nothing
-    //         (a synchronous replace re-commits the step it started from) leaves the paused run's own commit intact.
-    //         See https://github.com/whatwg/html/issues/12576.
-    u64 generation_counter { 0 };
-    u64 committed_generation { 0 };
-};
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#apply-the-history-step
 //
 // One run of the apply-the-history-step algorithm, coordinated from the UI process. The algorithm's traversal-wide
@@ -141,7 +127,6 @@ public:
         Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params,
         Web::HTML::UserNavigationInvolvement user_involvement,
         Optional<Web::Bindings::NavigationType> navigation_type);
-    ~ApplyHistoryStep();
 
     void apply_the_history_step();
     // The run's operation finished. Its pending jobs end, and it calls none of its jobs from then on.
@@ -151,6 +136,15 @@ public:
     Optional<i32> committed_step() const { return m_committed_step; }
 
     HistoryOperation& operation() const { return m_operation; }
+    // NB: The visit that step names now. Removing a child navigable or a synchronous navigation that jumps the queue can
+    //     change which one that is. A traversal that has made its step the current one goes on for whichever is current,
+    //     as a push may have followed it since. So does a reload, and an update for a navigable's creation or
+    //     destruction, which aren't about a step.
+    i32 target_step() const
+    {
+        auto follows_current_step = m_committed_step.has_value() || !m_navigation_type.has_value() || m_navigation_type == Web::Bindings::NavigationType::Reload;
+        return m_session_history.get_the_used_step(follows_current_step ? m_session_history.current_step() : m_step);
+    }
     Web::HTML::UserNavigationInvolvement user_involvement() const { return m_user_involvement; }
     Optional<Web::Bindings::NavigationType> navigation_type() const { return m_navigation_type; }
     Optional<Web::HTML::NavigationSourceSnapshot> const& source_snapshot_params() const { return m_source_snapshot_params; }
@@ -159,24 +153,38 @@ public:
     ChangingNavigable* changing_navigable(Web::HTML::CrossProcessId) const;
 
     void after_document_populated(ChangingNavigable&, bool update_only);
+    void record_writes_before_switch(ChangingNavigable&, Web::HTML::SessionHistoryEntryIdentity const& previous_entry);
+    void did_switch_navigable(ChangingNavigable&);
     void nonchanging_navigable_updated();
     // The run goes on once its continuations are processed again.
     void end_changing_navigable_job(ChangingNavigable&);
+    void end_loading_jobs();
+    bool is_switching_a_navigable() const { return m_continuation_being_applied; }
+    bool is_switching(CanonicalNavigable const& navigable) const { return m_continuation_being_applied && m_continuation_being_applied->id == navigable.id(); }
+    bool has_begun_to_switch() const
+    {
+        return any_of(m_changing_navigables, [](auto const& changing_navigable) { return changing_navigable->continuation.has_value(); });
+    }
     void process_changing_navigable_continuations();
+    void go_on_in_a_later_turn();
+    void end_jobs_without_a_target();
 
 private:
+    bool initiator_is_allowed_by_sandboxing_to_navigate(CanonicalNavigable const&) const;
     void continue_after_unload_check();
     void update_nonchanging_navigables();
     void set_current_session_history_step();
     void append_the_claimed_target_entry_again(CanonicalNavigable&, CanonicalSessionHistoryEntry& claimed_target_entry);
 
     void set_ongoing_navigation_to_traversal(CanonicalNavigable&, CanonicalSessionHistoryEntry const&);
+    ApplyHistoryStep* other_run_loading_for(CanonicalNavigable const&) const;
+    bool leave_to_other_run(CanonicalNavigable const&, CanonicalSessionHistoryEntry const& target_entry);
+    bool is_in_claimed_slot(ChangingNavigable const&, CanonicalSessionHistoryEntry const& target_entry) const;
     void return_result(Web::HTML::HistoryStepResult);
 
     CanonicalTraversable& m_traversable;
     TraversableSessionHistory& m_session_history;
     SessionHistoryTraversalQueue& m_session_history_traversal_queue;
-    TraversableApplyHistoryStepState& m_traversable_state;
 
     HistoryOperation& m_operation;
     Web::HTML::CrossProcessId const m_operation_id;
@@ -187,13 +195,15 @@ private:
     i32 m_step;
     // NB: The HTML Standard spells this algorithm argument "checkForCancelation".
     bool const m_check_for_cancelation;
+    // Only clearing the forward session history removes the target of such a traversal. The history limit removes the
+    // oldest steps, which are behind.
+    bool const m_is_forward_traversal;
     Optional<Web::HTML::CrossProcessId> const m_initiator_to_check;
     Optional<Web::HTML::NavigationSourceSnapshot> const m_source_snapshot_params;
     Web::HTML::UserNavigationInvolvement const m_user_involvement;
     Optional<Web::Bindings::NavigationType> const m_navigation_type;
 
     // The algorithm's variables.
-    i32 m_target_step { 0 };
     Vector<NonnullOwnPtr<ChangingNavigable>> m_changing_navigables;
     Vector<Web::HTML::CrossProcessId> m_nonchanging_navigables_that_still_need_updates;
     size_t m_completed_change_jobs { 0 };
@@ -202,15 +212,13 @@ private:
     //         traversal queue before the next continuation checks for them.
     ChangingNavigable* m_continuation_being_applied { nullptr };
     HashTable<Web::HTML::CrossProcessId> m_navigables_that_must_wait_before_handling_sync_navigation;
+    bool m_updated_nonchanging_navigables { false };
     size_t m_completed_nonchanging_jobs { 0 };
 
-    // AD-HOC: The generation that orders the runs' commits of the current step (whatwg/html#12576).
-    u64 m_generation;
     // How far the run lets synchronous navigation steps jump.
     Optional<u64> m_synchronous_navigation_steps_to_jump_through;
 
-    // The synchronous navigation steps this run is paused on ("running nested apply history step" is true).
-    RefPtr<Core::Promise<Empty>> m_running_synchronous_navigation_steps;
+    bool m_is_waiting_for_synchronous_navigation_steps { false };
 
     Optional<i32> m_committed_step;
 };

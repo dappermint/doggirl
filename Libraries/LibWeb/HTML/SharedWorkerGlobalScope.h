@@ -13,30 +13,16 @@ namespace Web::HTML {
 
 class WEB_API SharedWorkerGlobalScope
     : public WorkerGlobalScope {
-    WEB_WRAPPABLE(SharedWorkerGlobalScope, WorkerGlobalScope);
+    GC_CELL(SharedWorkerGlobalScope, WorkerGlobalScope);
     GC_DECLARE_ALLOCATOR(SharedWorkerGlobalScope);
 
 public:
+    static constexpr u8 event_target_core_flag = DOM::RustFFI::EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE;
+
     virtual ~SharedWorkerGlobalScope() override;
-
-    void set_constructor_origin(URL::Origin origin) { m_constructor_origin = move(origin); }
-
-    void set_constructor_url(URL::URL url) { m_constructor_url = move(url); }
-
-    Fetch::Infrastructure::Request::CredentialsMode credentials() const { return m_credentials; }
-    void set_credentials(Fetch::Infrastructure::Request::CredentialsMode credentials) { m_credentials = credentials; }
-
-    void close();
 
 private:
     explicit SharedWorkerGlobalScope(GC::Ref<Web::Page>);
-
-    virtual void initialize_web_interfaces_impl() override;
-    virtual void finalize() override;
-
-    Optional<URL::Origin> m_constructor_origin;
-    URL::URL m_constructor_url;
-    Fetch::Infrastructure::Request::CredentialsMode m_credentials;
 };
 
 }

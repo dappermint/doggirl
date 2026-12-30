@@ -1,0 +1,34 @@
+generated ID: true
+same options: true
+shown on both pages: true
+shown: Extension: Notification test, Test title, Body, silent: true
+other extension: {}, clear: false
+clicked after creator closed: true
+closed: true, by user: true
+after click: {}
+empty ID generated: true
+clear: true, again: false
+cleared: true, by user: false
+named: status
+replaced: ["status",false], shown: status
+replacement: 1, same slot: true, Changed
+updating unknown: false
+other extension updated: false
+updated: true
+updated in place: true, Test title, New message, silent: false, renotify: false
+updated options: basic, true, true
+closed by update: false
+SVG: true, 64x32
+icon retained: true, test.svg
+missing icon: false, Keep it
+inline SVG: true, 32x64
+cleared while loading: pending,true
+rejected create stays ordered: pending,true,true
+backend failed: ["unavailable",false], remaining: {}
+failed update: retry, by user: false, left: 0, listed: 0
+failed create: retry, by user: false, left: 0, listed: 0
+evicted: ["0",false], remaining: 1,2,3,4,5,6,7,8
+invalid replacement: Missing notification title
+original still shown: Body
+other extension heard events: false
+remaining after unload: 0

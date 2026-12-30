@@ -20,6 +20,7 @@ use libjs_rust::parser_error::ParserError;
 use libjs_rust::raw_native;
 use libjs_rust::runtime::abstract_operations::call;
 use libjs_rust::runtime::array::Array;
+use libjs_rust::runtime::common_property_names::NAMES;
 use libjs_rust::runtime::completion::{Must, ThrowCompletionOr};
 use libjs_rust::runtime::error::Error;
 use libjs_rust::runtime::error_data::CompactTraceback;
@@ -31,7 +32,7 @@ use libjs_rust::runtime::source_text_module::SourceTextModule;
 use libjs_rust::script::Script;
 use libjs_rust::source_code::SourceCode;
 use libjs_rust::standard_output::{out, outln};
-use libjs_rust::utf16::{Utf16View, utf16_from_wtf8};
+use libjs_rust::utf16::Utf16View;
 
 use libjs_rust::utilities::js::system_error_string;
 
@@ -183,27 +184,24 @@ fn load_entire_file(path: &str) -> Vec<u8> {
     }
 }
 
-/// The code units of a test file, which Utf16String::from_utf8() decodes, stopping the process if it is not UTF-8.
-fn source_text_of(path: &str) -> Vec<u16> {
-    let contents = load_entire_file(path);
-    utf16_from_wtf8(&contents).expect("Utf16String::from_utf8() takes valid UTF-8")
+fn source_text_of(path: &str) -> Utf16String {
+    Utf16String::from_wtf8(&load_entire_file(path)).expect("the test file is valid WTF-8")
 }
 
-fn file_parser_error(errors: Vec<ParserError>, source_text: &[u16]) -> FileParserError {
+fn file_parser_error(errors: Vec<ParserError>, source_text: &Utf16String) -> FileParserError {
     let error = errors.into_iter().next().expect("a failed parse reports an error");
-    let hint = error.source_location_hint(source_text, b' ', b'^');
+    let hint = error.source_location_hint(&source_text.to_utf16(), b' ', b'^');
     FileParserError { error, hint }
 }
 
 pub fn parse_script(vm: &Vm, path: &str, realm: Gc<Realm>) -> Result<Gc<Script>, FileParserError> {
     let source_text = source_text_of(path);
-    let source = Utf16String::from_utf16(&source_text);
-    Script::parse_with_filename(vm, &source, realm, path).map_err(|errors| file_parser_error(errors, &source_text))
+    Script::parse_with_filename(vm, &source_text, realm, path).map_err(|errors| file_parser_error(errors, &source_text))
 }
 
 pub fn parse_module(vm: &Vm, path: &str, realm: Gc<Realm>) -> Result<Gc<SourceTextModule>, FileParserError> {
     let source_text = source_text_of(path);
-    let source_code = SourceCode::create(Utf16String::from_utf8(path), Utf16String::from_utf16(&source_text));
+    let source_code = SourceCode::create(Utf16String::from_utf8(path), source_text.clone());
     SourceTextModule::parse(vm, source_code, realm, path).map_err(|errors| file_parser_error(errors, &source_text))
 }
 
@@ -246,8 +244,8 @@ fn describe_top_level_error(vm: &Vm, error: Value) -> Vec<u8> {
     let mut detail_builder = Vec::new();
 
     let error_object = error.as_object();
-    let name = error_object.get_without_side_effects(vm, &vm.names.name);
-    let message = error_object.get_without_side_effects(vm, &vm.names.message);
+    let name = error_object.get_without_side_effects(vm, &NAMES.name);
+    let message = error_object.get_without_side_effects(vm, &NAMES.message);
 
     if name.is_accessor() || message.is_accessor() {
         detail_builder.extend(wtf8_of(&error.to_utf16_string_without_side_effects()));

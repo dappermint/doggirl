@@ -21,7 +21,7 @@ use crate::bindings::conversions::UsvString;
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::{ToJs, sequence_to_js};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context};
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::with_call_context;
@@ -217,10 +217,7 @@ fn validate_cookie_store_get_options(
 
     // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
     if origin.is_opaque() {
-        return Err(Exception::Dom(
-            "SecurityError",
-            Utf16String::from_utf8("Document origin is opaque"),
-        ));
+        return Err(Exception::dom("SecurityError", "Document origin is opaque"));
     }
 
     // 4. Let url be settings's creation URL.
@@ -273,10 +270,7 @@ fn validate_cookie_store_mutation(realm: Gc<Realm>) -> Result<Url, Exception> {
 
     // 3. If origin is an opaque origin, then return a promise rejected with a "SecurityError" DOMException.
     if origin.is_opaque() {
-        return Err(Exception::Dom(
-            "SecurityError",
-            Utf16String::from_utf8("Document origin is opaque"),
-        ));
+        return Err(Exception::dom("SecurityError", "Document origin is opaque"));
     }
 
     // 4. Let url be settings's creation URL.
@@ -816,12 +810,6 @@ impl Wrappable for CookieStore {
     }
 }
 
-impl GetTheParent for CookieStore {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl CookieStore {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let cookie_store = allocate(vm, |_| Self {
@@ -1141,19 +1129,14 @@ impl CookieStore {
                     // 5. Set event’s changed attribute to changedList.
                     // 6. Set event’s deleted attribute to deletedList.
                     let event_init = CookieChangeEventInit {
-                        parent: EventInit {
-                            bubbles: false,
-                            cancelable: false,
-                            composed: false,
-                        },
+                        parent: EventInit::default(),
                         changed: Some(changed_list),
                         deleted: Some(deleted_list),
                     };
-                    let event =
-                        CookieChangeEvent::create(vm, this.realm, &Utf16String::from_utf8("change"), event_init);
+                    let event = CookieChangeEvent::create(vm, &Utf16String::from_utf8("change"), event_init);
 
                     // 7. Dispatch event at target.
-                    this.event_target.dispatch_event(event.event());
+                    this.event_target.dispatch_event(event);
                 });
             },
         );

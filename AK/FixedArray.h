@@ -39,7 +39,7 @@ public:
     {
         if (size == 0)
             return FixedArray<T>();
-        auto* elements = reinterpret_cast<T*>(kmalloc(storage_allocation_size(size)));
+        auto* elements = kmalloc_array<T>(size);
         if (!elements)
             return Error::from_errno(ENOMEM);
         for (size_t i = 0; i < size; ++i)
@@ -63,7 +63,7 @@ public:
     {
         if (span.size() == 0)
             return FixedArray<T>();
-        auto* elements = reinterpret_cast<T*>(kmalloc(storage_allocation_size(span.size())));
+        auto* elements = kmalloc_array<T>(span.size());
         if (!elements)
             return Error::from_errno(ENOMEM);
         for (size_t i = 0; i < span.size(); ++i)
@@ -116,11 +116,6 @@ public:
         return m_elements[index];
     }
 
-    T& unchecked_at(size_t index)
-    {
-        return m_elements[index];
-    }
-
     T const& at(size_t index) const
     {
         VERIFY(index < m_size);
@@ -154,14 +149,6 @@ public:
         AK::swap(m_elements, other.m_elements);
     }
 
-    void fill_with(T const& value)
-    {
-        if (!m_elements)
-            return;
-        for (size_t i = 0; i < m_size; ++i)
-            m_elements[i] = value;
-    }
-
     using Iterator = SimpleIterator<FixedArray, T>;
     using ConstIterator = SimpleIterator<FixedArray const, T const>;
 
@@ -175,11 +162,6 @@ public:
     ReadonlySpan<T> span() const { return { data(), size() }; }
 
 private:
-    static size_t storage_allocation_size(size_t size)
-    {
-        return size * sizeof(T);
-    }
-
     FixedArray(size_t size, T* elements)
         : m_size(size)
         , m_elements(elements)

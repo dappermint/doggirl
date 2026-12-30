@@ -4,63 +4,34 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::intl::collator::Collator;
 use crate::runtime::intl::collator_compare_function::CollatorCompareFunction;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 
-/// 10.3 Properties of the Intl.Collator Prototype Object, https://tc39.es/ecma402/#sec-properties-of-the-intl-collator-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct CollatorPrototype {
-    base: Object,
-}
-
-define_object_class!(CollatorPrototype, extends: [Object], methods: {
-    initialize: CollatorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 10.3 Properties of the Intl.Collator Prototype Object, https://tc39.es/ecma402/#sec-properties-of-the-intl-collator-prototype-object
+define_prototype!(CollatorPrototype);
 
 fn typed_this_collator(vm: &Vm) -> ThrowCompletionOr<Gc<Collator>> {
     typed_this_object::<Collator>(vm, "Collator")
 }
 
 impl CollatorPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<CollatorPrototype> {
-        realm.create_prototype_object(vm, |_| CollatorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 10.3.4 Intl.Collator.prototype [ %Symbol.toStringTag% ], https://tc39.es/ecma402/#sec-intl.collator.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Intl.Collator")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Intl.Collator");
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         object.define_native_function(
@@ -85,7 +56,7 @@ impl CollatorPrototype {
     // 10.3.2 Intl.Collator.prototype.resolvedOptions ( ), https://tc39.es/ecma402/#sec-intl.collator.prototype.resolvedoptions
     fn resolved_options(vm: &Vm) -> ThrowCompletionOr<Value> {
         let realm = vm.current_realm().expect("a built-in function runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 1. Let collator be the this value.
         // 2. Perform ? RequireInternalSlot(collator, [[InitializedCollator]]).
@@ -93,6 +64,9 @@ impl CollatorPrototype {
 
         // 3. Let options be OrdinaryObjectCreate(%Object.prototype%).
         let options = Object::create(vm, realm, Some(realm.object_prototype()));
+        let create_data_property = |property: &PropertyKey, value: Value| {
+            options.create_data_property_or_throw(vm, property, value).must();
+        };
 
         // 4. For each row of Table 3, except the header row, in table order, do
         //     a. Let p be the Property value of the current row.
@@ -103,40 +77,17 @@ impl CollatorPrototype {
         //             1. Let v be undefined.
         //     d. If v is not undefined, then
         //         i. Perform ! CreateDataPropertyOrThrow(options, p, v).
-        let string = |string: &str| Value::from_string(PrimitiveString::create_from_utf8(vm, string));
-        options
-            .create_data_property_or_throw(
-                vm,
-                &names.locale,
-                Value::from_string(PrimitiveString::create(vm, collator.locale())),
-            )
-            .must();
-        options
-            .create_data_property_or_throw(vm, &names.usage, string(collator.usage_string()))
-            .must();
-        options
-            .create_data_property_or_throw(vm, &names.sensitivity, string(collator.sensitivity_string()))
-            .must();
-        options
-            .create_data_property_or_throw(
-                vm,
-                &names.ignorePunctuation,
-                Value::from_bool(collator.ignore_punctuation()),
-            )
-            .must();
-        options
-            .create_data_property_or_throw(
-                vm,
-                &names.collation,
-                Value::from_string(PrimitiveString::create(vm, collator.collation())),
-            )
-            .must();
-        options
-            .create_data_property_or_throw(vm, &names.numeric, Value::from_bool(collator.numeric()))
-            .must();
-        options
-            .create_data_property_or_throw(vm, &names.caseFirst, string(collator.case_first_string()))
-            .must();
+        let string = |string: &str| Value::from_utf8(vm, string);
+        create_data_property(&names.locale, Value::from_utf16_string(vm, collator.locale()));
+        create_data_property(&names.usage, string(collator.usage_string()));
+        create_data_property(&names.sensitivity, string(collator.sensitivity_string()));
+        create_data_property(
+            &names.ignorePunctuation,
+            Value::from_bool(collator.ignore_punctuation()),
+        );
+        create_data_property(&names.collation, Value::from_utf16_string(vm, collator.collation()));
+        create_data_property(&names.numeric, Value::from_bool(collator.numeric()));
+        create_data_property(&names.caseFirst, string(collator.case_first_string()));
 
         // 5. Return options.
         Ok(Value::from_object(options))

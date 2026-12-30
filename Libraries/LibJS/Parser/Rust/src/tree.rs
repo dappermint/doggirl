@@ -22,13 +22,6 @@ pub enum DeclarationKind {
     Const = 3,
 }
 
-/// Scope analysis result: how this identifier is resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalType {
-    Argument,
-    Variable,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PatternMode {
     /// The pattern of a declaration, a parameter or a catch clause.
@@ -136,6 +129,8 @@ pub struct TreeView<'t> {
     pub ast: AstColumns<'t>,
     pub root: u32,
     pub first_token_start: u32,
+    /// Where the name in the last sourceURL comment starts and ends.
+    pub source_url: Option<(u32, u32)>,
     pub is_strict_mode: bool,
     pub has_top_level_await: bool,
     pub eval_referenced_private_names: &'t [Name],

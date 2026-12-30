@@ -30,6 +30,7 @@ extern "C" {
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImageBuffer.h>
 #ifdef USE_VULKAN_DMABUF_IMAGES
+#    include <LibCore/Handle.h>
 #    include <LibGfx/GBMAllocation.h>
 #    include <LibGfx/VulkanImage.h>
 #endif
@@ -258,7 +259,12 @@ void OpenGLContext::free_color_buffer([[maybe_unused]] ColorBuffer& color_buffer
 static EGLConfig get_egl_config(EGLDisplay display)
 {
     EGLint const config_attribs[] = {
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+        // GBM can expose only window configs. We bind no EGL surface and import the drawing buffer as an EGLImage.
+        EGL_SURFACE_TYPE, EGL_DONT_CARE,
+#    else
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+#    endif
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
@@ -661,22 +667,21 @@ bool OpenGLContext::allocate_d3d_color_buffer(ColorBuffer& color_buffer, Gfx::In
         return false;
     }
 
-    auto texture = Gfx::D3DSharedTexture::create(m_skia_backend_context->direct3d_context(), size);
+    // ANGLE draws into the texture from its own Direct3D 11 device, and Skia composites it from its Direct3D 12 device,
+    // which opens it. The EGL image keeps a reference to the texture of ANGLE's device.
+    auto d3d11_texture = Gfx::D3DSharedTexture::create_d3d11_texture(*d3d11_device.Get(), size);
+    if (d3d11_texture.is_error()) {
+        dbgln("Compositor: Failed to allocate a shared Direct3D texture for WebGL: {}", d3d11_texture.error());
+        return false;
+    }
+
+    auto texture = Gfx::D3DSharedTexture::open(m_skia_backend_context->direct3d_context(), *d3d11_texture.value().Get());
     if (texture.is_error()) {
-        dbgln("Compositor: Failed to allocate a shared Direct3D texture for WebGL: {}", texture.error());
+        dbgln("Compositor: Skia's device failed to open a shared Direct3D texture: {}", texture.error());
         return false;
     }
 
-    // Skia composites the texture from its Direct3D 12 device, and ANGLE draws into it from its own Direct3D 11
-    // device, which opens it through its shared handle. The EGL image keeps a reference to what ANGLE opened.
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d11_texture;
-    auto result = d3d11_device->OpenSharedResource1(texture.value()->shared_handle(), IID_PPV_ARGS(&d3d11_texture));
-    if (FAILED(result)) {
-        dbgln("Compositor: ANGLE failed to open a shared Direct3D texture: {}", Error::from_windows_error(result));
-        return false;
-    }
-
-    color_buffer.egl_image = eglCreateImage(m_impl->display, EGL_NO_CONTEXT, EGL_D3D11_TEXTURE_ANGLE, static_cast<EGLClientBuffer>(d3d11_texture.Get()), nullptr);
+    color_buffer.egl_image = eglCreateImage(m_impl->display, EGL_NO_CONTEXT, EGL_D3D11_TEXTURE_ANGLE, static_cast<EGLClientBuffer>(d3d11_texture.value().Get()), nullptr);
     if (color_buffer.egl_image == EGL_NO_IMAGE) {
         dbgln("Compositor: eglCreateImage for a shared Direct3D texture failed: {:#x}", eglGetError());
         return false;
@@ -736,6 +741,10 @@ bool OpenGLContext::allocate_vkimage_color_buffer(ColorBuffer& color_buffer, Gfx
         return false;
     }
     auto vulkan_image = vulkan_image_or_error.release_value();
+    auto dma_buf = Core::Handle::adopt(vulkan_image->get_dma_buf_fd());
+    if (!dma_buf.is_valid())
+        return false;
+
     color_buffer.painting_surface = Gfx::PaintingSurface::create_from_vkimage(*m_skia_backend_context, vulkan_image, origin);
 
     EGLAttrib attribs[] = {
@@ -746,7 +755,7 @@ bool OpenGLContext::allocate_vkimage_color_buffer(ColorBuffer& color_buffer, Gfx
         EGL_LINUX_DRM_FOURCC_EXT,
         drm_format,
         EGL_DMA_BUF_PLANE0_FD_EXT,
-        vulkan_image->get_dma_buf_fd(), // EGL takes ownership of the fd
+        dma_buf.fd(),
         EGL_DMA_BUF_PLANE0_OFFSET_EXT,
         0,
         EGL_DMA_BUF_PLANE0_PITCH_EXT,
@@ -758,6 +767,7 @@ bool OpenGLContext::allocate_vkimage_color_buffer(ColorBuffer& color_buffer, Gfx
         EGL_NONE,
     };
     color_buffer.egl_image = eglCreateImage(m_impl->display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
+    dma_buf.close();
     if (color_buffer.egl_image == EGL_NO_IMAGE) {
         dbgln("Compositor: eglCreateImage for the DMABUF failed; falling back to a CPU painting surface");
         free_color_buffer(color_buffer);

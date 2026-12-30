@@ -11,12 +11,12 @@ use core::ffi::c_void;
 
 use ak::Span;
 
+use crate::authentication::parse_challenges;
 use crate::cache::{
-    CacheLifetimeStatus, CacheMode, cache_lifetime_status, calculate_age, calculate_freshness_lifetime,
+    CacheLifetimeStatus, cache_lifetime_status, calculate_age, calculate_freshness_lifetime,
     can_freshen_stored_response, compute_maximum_disk_cache_size, contains_cache_control_directive, create_vary_key,
-    extract_cache_control_directive, has_preconditions, is_cacheable_request, is_cacheable_response,
-    is_header_exempted_from_storage, remove_connection_specific_fields, request_permits_stale_responses,
-    update_header_fields,
+    extract_cache_control_directive, is_cacheable_request, is_cacheable_response, is_header_exempted_from_storage,
+    remove_connection_specific_fields, update_header_fields,
 };
 use crate::cookie::{
     CookieToValidate, ParsedCookie, SameSite, cookie_contains_invalid_control_character, default_path, domain_matches,
@@ -24,8 +24,8 @@ use crate::cookie::{
 };
 use crate::header::Header;
 use crate::header::{
-    convert_header_names_to_a_sorted_lowercase_set, extract_header_values, get_decode_and_split_header_value,
-    is_forbidden_request_header, is_forbidden_response_header_name, parse_single_range_header_value,
+    extract_header_values, get_decode_and_split_header_value, is_forbidden_response_header_name,
+    parse_single_range_header_value,
 };
 use crate::header_list::{ExtractedHeaderListValues, ExtractedLength, HeaderList, HeaderListView};
 use crate::http::{is_header_name, is_header_value, normalize_header_value};
@@ -49,6 +49,14 @@ impl HeaderListView for [FfiHeader<'_>] {
 
 type OnBytes = unsafe extern "C" fn(ctx: *mut c_void, bytes: Span<'_, u8>);
 type OnHeader = unsafe extern "C" fn(ctx: *mut c_void, name: Span<'_, u8>, value: Span<'_, u8>);
+type OnChallenge = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    scheme: Span<'_, u8>,
+    takes_credentials: bool,
+    has_a_supported_scheme: bool,
+    has_realm: bool,
+    realm: Span<'_, u8>,
+);
 
 /// What extracting something from a header list came to.
 #[repr(u8)]
@@ -72,15 +80,6 @@ pub struct FfiRangeHeaderValue {
     pub start: u64,
     pub has_end: bool,
     pub end: u64,
-}
-
-#[repr(C)]
-pub struct FfiContentRangeValues {
-    pub is_valid: bool,
-    pub first_byte_pos: u64,
-    pub last_byte_pos: u64,
-    pub has_complete_length: bool,
-    pub complete_length: u64,
 }
 
 #[repr(C)]
@@ -144,11 +143,6 @@ pub unsafe extern "C" fn http_extract_header_values(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn http_is_forbidden_request_header(name: Span<'_, u8>, value: Span<'_, u8>) -> bool {
-    abort_on_panic(|| is_forbidden_request_header(name.as_slice(), value.as_slice()))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn http_is_forbidden_response_header_name(name: Span<'_, u8>) -> bool {
     abort_on_panic(|| is_forbidden_response_header_name(name.as_slice()))
 }
@@ -172,23 +166,32 @@ pub unsafe extern "C" fn http_get_decode_and_split_header_value(
     });
 }
 
-/// Calls `on_name` with each name of the sorted-lowercase set of the header names.
+/// Calls `on_challenge` with the scheme and the realm, if it has one, of each challenge of the value of a
+/// `WWW-Authenticate` or `Proxy-Authenticate` header.
 ///
 /// # Safety
 ///
-/// `on_name` must be safe to call with `ctx`.
+/// `on_challenge` must be safe to call with `ctx`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn http_convert_header_names_to_a_sorted_lowercase_set(
-    header_names: Span<'_, Span<'_, u8>>,
+pub unsafe extern "C" fn http_parse_authentication_challenges(
+    value: Span<'_, u8>,
     ctx: *mut c_void,
-    on_name: OnBytes,
+    on_challenge: OnChallenge,
 ) {
     abort_on_panic(|| {
-        let names =
-            convert_header_names_to_a_sorted_lowercase_set(header_names.as_slice().iter().map(|name| name.as_slice()));
-        for name in &names {
+        for challenge in &parse_challenges(value.as_slice()) {
+            let realm = challenge.realm();
             // SAFETY: The caller passes a callback for `ctx`.
-            unsafe { on_name(ctx, Span::new(name)) };
+            unsafe {
+                on_challenge(
+                    ctx,
+                    Span::new(&challenge.scheme),
+                    challenge.takes_credentials(),
+                    challenge.has_a_supported_scheme(),
+                    realm.is_some(),
+                    Span::new(realm.unwrap_or_default()),
+                );
+            }
         }
     });
 }
@@ -210,25 +213,6 @@ pub extern "C" fn http_parse_single_range_header_value(
             end: end.unwrap_or(0),
         }
     })
-}
-
-/// Calls `on_header` with each header that sorting and combining the header list gives.
-///
-/// # Safety
-///
-/// `on_header` must be safe to call with `ctx`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn http_header_list_sort_and_combine(
-    headers: Span<'_, FfiHeader<'_>>,
-    ctx: *mut c_void,
-    on_header: OnHeader,
-) {
-    abort_on_panic(|| {
-        for header in &headers.as_slice().sort_and_combine() {
-            // SAFETY: The caller passes a callback for `ctx`.
-            unsafe { on_header(ctx, Span::new(&header.name), Span::new(&header.value)) };
-        }
-    });
 }
 
 /// Calls `on_value` with each value extracted from the headers of the name, if the list has any and extracting them
@@ -268,23 +252,6 @@ pub extern "C" fn http_header_list_extract_length(headers: Span<'_, FfiHeader<'_
             ExtractedLength::Failure => (FfiExtraction::Failure, 0),
         };
         FfiExtractedLength { extraction, length }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn http_header_list_extract_content_range_values(
-    headers: Span<'_, FfiHeader<'_>>,
-) -> FfiContentRangeValues {
-    abort_on_panic(|| {
-        let values = headers.as_slice().extract_content_range_values();
-        let complete_length = values.and_then(|values| values.complete_length);
-        FfiContentRangeValues {
-            is_valid: values.is_some(),
-            first_byte_pos: values.map_or(0, |values| values.first_byte_pos),
-            last_byte_pos: values.map_or(0, |values| values.last_byte_pos),
-            has_complete_length: complete_length.is_some(),
-            complete_length: complete_length.unwrap_or(0),
-        }
     })
 }
 
@@ -622,20 +589,6 @@ pub extern "C" fn http_create_vary_key(
 #[unsafe(no_mangle)]
 pub extern "C" fn http_is_cacheable_request(method: Span<'_, u8>, request_headers: Span<'_, FfiHeader<'_>>) -> bool {
     abort_on_panic(|| is_cacheable_request(method.as_slice(), request_headers.as_slice()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn http_has_preconditions(request_headers: Span<'_, FfiHeader<'_>>) -> bool {
-    abort_on_panic(|| has_preconditions(request_headers.as_slice()))
-}
-
-/// `cache_mode` is the value of an HTTP::CacheMode, which may have come from another process unchecked.
-#[unsafe(no_mangle)]
-pub extern "C" fn http_request_permits_stale_responses(
-    cache_mode: u8,
-    request_headers: Span<'_, FfiHeader<'_>>,
-) -> bool {
-    abort_on_panic(|| request_permits_stale_responses(CacheMode::from_u8(cache_mode), request_headers.as_slice()))
 }
 
 #[unsafe(no_mangle)]

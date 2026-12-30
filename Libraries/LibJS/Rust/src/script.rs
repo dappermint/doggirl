@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashSet;
@@ -22,6 +21,7 @@ use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::RecordedCell;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::parser_error::ParserError;
@@ -30,7 +30,7 @@ use crate::runtime::ecmascript_function_object::EcmascriptFunctionObject;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::global_environment::GlobalEnvironment;
-use crate::runtime::module_request::LoadedModuleRequest;
+use crate::runtime::module_request::LoadedModules;
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::source_code::SourceCode;
@@ -43,11 +43,11 @@ pub use crate::compile::LexicalBinding;
 #[derive(Trace)]
 pub struct Script {
     header: CellHeader,
-    realm: Gc<Realm>,                                    // [[Realm]]
-    loaded_modules: GcRefCell<Vec<LoadedModuleRequest>>, // [[LoadedModules]]
-    host_defined: ForeignCellSlot,                       // [[HostDefined]]
+    realm: Gc<Realm>,                         // [[Realm]]
+    loaded_modules: GcRefCell<LoadedModules>, // [[LoadedModules]]
+    host_defined: ForeignCellSlot,            // [[HostDefined]]
     /// The script's top-level code, until it ran. It never runs again, and the functions it created live on without it.
-    executable: Cell<Option<Gc<Executable>>>,
+    executable: RecordedCell<Option<Gc<Executable>>>,
     /// What the script's functions compile themselves from when they are first called.
     #[gc(untraced)]
     source_code: Rc<SourceCode>,
@@ -194,9 +194,9 @@ impl Script {
         vm.heap().allocate(|_| Script {
             header: CellHeader::for_class(Self::CLASS),
             realm,
-            loaded_modules: GcRefCell::new(Vec::new()),
+            loaded_modules: GcRefCell::default(),
             host_defined,
-            executable: Cell::new(Some(executable)),
+            executable: RecordedCell::new(Some(executable)),
             source_code,
             var_names: declarations.var_names.clone(),
             functions_to_initialize: rooted_shared_data.to_vec(),
@@ -211,7 +211,7 @@ impl Script {
         self.realm
     }
 
-    pub fn loaded_modules(&self) -> &GcRefCell<Vec<LoadedModuleRequest>> {
+    pub fn loaded_modules(&self) -> &GcRefCell<LoadedModules> {
         &self.loaded_modules
     }
 

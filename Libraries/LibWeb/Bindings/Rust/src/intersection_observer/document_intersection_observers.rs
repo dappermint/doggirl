@@ -15,37 +15,36 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Trace, Vm};
 
-use super::intersection_observer::{IntersectionObserver, ObserverView};
+use super::intersection_observer::IntersectionObserver;
 use super::intersection_observer_entry::IntersectionObserverEntry;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrapped, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
+use crate::resize_observer::resize_observation::element_node_cell;
+use libcompositing_rust::css_pixels::CssPixelRect;
+use libweb_rust::dom::intersection_observation::{
+    IntersectionObserverCollector, ObservationFacts, ObserverGeometry, TargetGeometry,
+};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_core::DocumentCell;
+
+/// The node whose cell a Document is.
+fn document_node_cell(document: &CppDocument) -> &NodeCell {
+    // SAFETY: The Document is a live node, kept alive for as long as the reference.
+    unsafe { &*document.as_ptr().cast_const().cast::<NodeCell>() }
+}
 
 unsafe extern "C" {
-    /// The intersection observers of the document, see below, or null.
-    fn web_dom_document_intersection_observers(document: *mut c_void) -> *mut c_void;
-    /// Makes the document hold its intersection observers, a cell of the class below.
-    fn web_dom_document_set_intersection_observers(document: *mut c_void, observers: *mut c_void);
     /// The relevant settings object of the document's Window, or null if it has none.
     fn web_intersection_observer_document_settings_object(document: *mut c_void) -> *mut c_void;
-    /// Computes the root intersection rectangle of the observer, and the geometry of each of the targets, with the
-    /// visual animations sampled at the time. Says false if the document of the intersection root has no paint state,
-    /// which skips the observer. See IntersectionObserver/IntersectionObserver.cpp.
-    fn web_intersection_observer_compute_geometry(
-        observer: *const ObserverView,
-        visual_animation_sample_time: *const c_void,
-        targets: *mut TargetGeometry,
-        target_count: usize,
-        root_bounds: *mut Rect,
-    ) -> bool;
 }
 
 #[derive(Clone, Copy, Default)]
-#[repr(C)]
 struct Rect {
     x: f64,
     y: f64,
@@ -53,21 +52,20 @@ struct Rect {
     height: f64,
 }
 
-/// The geometry of a target that the C++ hook computes, steps 2 to 10 of the update.
-#[repr(C)]
-struct TargetGeometry {
-    /// The Element, which the scratch list of the document's observers keeps alive.
-    target: *mut c_void,
-    target_rect: Rect,
-    intersection_rect: Rect,
-    intersection_ratio: f64,
-    /// Whether the target's document has no paint state, which skips the target.
-    skipped: bool,
-    /// Whether steps 4 to 10 ran, which they do not when steps 2 and 3 skip to step 11.
-    computed: bool,
-    /// Whether what is left of the target after the clips of its ancestors intersects rootBounds.
-    intersects: bool,
-    /// The index of the target in [[ObservationTargets]], which the hook does not read.
+impl From<CssPixelRect> for Rect {
+    fn from(rect: CssPixelRect) -> Self {
+        Self {
+            x: rect.x.to_double(),
+            y: rect.y.to_double(),
+            width: rect.width.to_double(),
+            height: rect.height.to_double(),
+        }
+    }
+}
+
+/// The geometry of a target, steps 2 to 10 of the update, with the index of the target in [[ObservationTargets]].
+struct ObservedTargetGeometry {
+    geometry: TargetGeometry,
     observation_index: usize,
 }
 
@@ -90,8 +88,8 @@ pub(crate) struct DocumentIntersectionObservers {
     //     and the targets of the observer whose geometry is computed are kept alive in them for the update.
     scratch_observers: GcRefCell<Vec<Ref<IntersectionObserver>>>,
     scratch_targets: GcRefCell<Vec<CppCell>>,
-    #[gc(untraced = "the targets are kept alive in scratch_targets")]
-    scratch_geometry: RefCell<Vec<TargetGeometry>>,
+    #[gc(untraced)]
+    scratch_geometry: RefCell<Vec<ObservedTargetGeometry>>,
 }
 
 static DOCUMENT_INTERSECTION_OBSERVERS_CLASS: EmbedderClass<DocumentIntersectionObservers> =
@@ -104,10 +102,8 @@ impl EmbedderValue for DocumentIntersectionObservers {
 type DocumentIntersectionObserversRef = Gc<EmbedderCell<DocumentIntersectionObservers>>;
 
 fn intersection_observers_of(document: &CppDocument) -> Option<DocumentIntersectionObserversRef> {
-    // SAFETY: The Document is live.
-    let observers = unsafe { web_dom_document_intersection_observers(document.as_ptr()) };
-    // SAFETY: The document holds a live cell of the class, or none.
-    NonNull::new(observers.cast()).map(|observers| unsafe { Gc::from_non_null(observers) })
+    // SAFETY: The cell is of the class.
+    unsafe { document.embedder_cell(DocumentCell::IntersectionObservers) }
 }
 
 pub(super) fn register_intersection_observer(vm: &Vm, document: &CppDocument, observer: Ref<IntersectionObserver>) {
@@ -120,10 +116,8 @@ pub(super) fn register_intersection_observer(vm: &Vm, document: &CppDocument, ob
                 scratch_targets: GcRefCell::default(),
                 scratch_geometry: RefCell::default(),
             });
-        // SAFETY: The Document is live, and the observers a live cell of the class.
-        unsafe {
-            web_dom_document_set_intersection_observers(document.as_ptr(), intersection_observers.as_ptr().cast());
-        }
+        // SAFETY: The cell is of the class.
+        unsafe { document.set_embedder_cell(DocumentCell::IntersectionObservers, intersection_observers) };
         intersection_observers
     });
     let mut observers = intersection_observers.observers.borrow_mut();
@@ -147,6 +141,16 @@ unsafe fn observers_from_abi(observers: *mut c_void) -> DocumentIntersectionObse
 
 fn dom_rect(vm: &Vm, rect: Rect) -> Ref<DOMRectReadOnly> {
     allocate(vm, |_| DOMRectReadOnly::new(rect.x, rect.y, rect.width, rect.height))
+}
+
+/// When a rendering update observes intersections.
+struct ObservationUpdate {
+    /// The time of the entries it queues.
+    time: f64,
+    /// Its serial number, which targets that script began to observe beside it wait for a later one of.
+    rendering_update_serial: u64,
+    /// The time the compositor's animations are sampled at.
+    visual_animation_sample_time_ns: i64,
 }
 
 impl DocumentIntersectionObservers {
@@ -235,8 +239,7 @@ impl DocumentIntersectionObservers {
         &self,
         vm: &Vm,
         document: &CppDocument,
-        time: f64,
-        visual_animation_sample_time: *const c_void,
+        update: &ObservationUpdate,
     ) -> bool {
         // 1. Let observer list be a list of all IntersectionObservers whose root is in the DOM tree of document.
         //    For the top-level browsing context, this includes implicit root observers.
@@ -255,10 +258,12 @@ impl DocumentIntersectionObservers {
             });
         }
 
+        // NB: C++ answers the facts of each document the update reads once.
+        let mut facts = ObservationFacts::default();
         let observer_count = self.scratch_observers.borrow().len();
         for observer_index in 0..observer_count {
             let observer = self.scratch_observers.borrow()[observer_index];
-            self.update_observations_of(vm, document, observer, time, visual_animation_sample_time);
+            self.update_observations_of(vm, document, observer, update, &mut facts);
         }
 
         self.scratch_observers.borrow_mut(vm).clear();
@@ -271,8 +276,8 @@ impl DocumentIntersectionObservers {
         vm: &Vm,
         document: &CppDocument,
         observer: Ref<IntersectionObserver>,
-        time: f64,
-        visual_animation_sample_time: *const c_void,
+        update: &ObservationUpdate,
+        facts: &mut ObservationFacts,
     ) {
         observer.remove_dead_observation_targets();
 
@@ -282,17 +287,14 @@ impl DocumentIntersectionObservers {
             let mut scratch_targets = self.scratch_targets.borrow_mut(vm);
             scratch_targets.clear();
             for (index, observed_target) in observer.observation_targets().borrow().iter().enumerate() {
+                if observed_target.first_rendering_update > update.rendering_update_serial {
+                    continue;
+                }
                 let Some(target) = observed_target.target.get() else {
                     continue;
                 };
-                geometry.push(TargetGeometry {
-                    target: target.as_ptr(),
-                    target_rect: Rect::default(),
-                    intersection_rect: Rect::default(),
-                    intersection_ratio: 0.0,
-                    skipped: false,
-                    computed: false,
-                    intersects: false,
+                geometry.push(ObservedTargetGeometry {
+                    geometry: TargetGeometry::default(),
                     observation_index: index,
                 });
                 scratch_targets.push(target);
@@ -304,24 +306,22 @@ impl DocumentIntersectionObservers {
             return;
         }
 
+        // NB: Queueing the entries of the last observer allocated, and only this document of those whose facts were
+        //     answered is known to be alive since.
+        let cx = on_main_thread(vm);
+        facts.forget_all_but(cx, document_node_cell(document));
+
         // 1. Let rootBounds be observer’s root intersection rectangle.
-        // NB: The C++ hook computes it, and steps 2 to 10 for each target, which read from layout.
-        let view = observer.view();
-        let mut root_bounds = Rect::default();
-        // SAFETY: The view, the geometry and the root bounds outlive the call, and the targets are kept alive in the
-        //         scratch list.
-        let has_paint_state = unsafe {
-            web_intersection_observer_compute_geometry(
-                &raw const view,
-                visual_animation_sample_time,
-                geometry.as_mut_ptr(),
-                geometry.len(),
-                &raw mut root_bounds,
-            )
-        };
-        if !has_paint_state {
+        // NB: The geometry of the root and of each target, steps 2 to 10, is read from layout.
+        let Some(observer_geometry) =
+            observer.with_view(|view| ObserverGeometry::of(cx, facts, view, update.visual_animation_sample_time_ns))
+        else {
             self.scratch_targets.borrow_mut(vm).clear();
             return;
+        };
+        let root_bounds = Rect::from(observer_geometry.root_bounds());
+        for (target, target_geometry) in self.scratch_targets.borrow().iter().zip(geometry.iter_mut()) {
+            target_geometry.geometry = observer_geometry.target_geometry(cx, facts, element_node_cell(target));
         }
 
         // 2. For each target in observer’s internal [[ObservationTargets]] slot, processed in the same order that
@@ -329,6 +329,7 @@ impl DocumentIntersectionObservers {
         let thresholds = observer.thresholds_list();
         for (target_index, target_geometry) in geometry.iter().enumerate() {
             let index = target_geometry.observation_index;
+            let target_geometry = &target_geometry.geometry;
             if target_geometry.skipped {
                 continue;
             }
@@ -385,10 +386,10 @@ impl DocumentIntersectionObservers {
                     vm,
                     document,
                     observer,
-                    time,
+                    update.time,
                     root_bounds,
-                    target_geometry.target_rect,
-                    target_geometry.intersection_rect,
+                    Rect::from(target_geometry.target_rect),
+                    Rect::from(target_geometry.intersection_rect),
                     is_intersecting,
                     intersection_ratio,
                     target,
@@ -459,6 +460,38 @@ pub extern "C" fn web_rust_document_intersection_observers_has_observation_targe
     unsafe { observers_from_abi(observers) }.has_observation_targets()
 }
 
+/// Whether `matches`, called with `context`, answers yes for a target of an observer of the document.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_document_intersection_observers_any_target(
+    observers: *mut c_void,
+    context: *const c_void,
+    matches: extern "C" fn(*const c_void, *mut c_void) -> bool,
+) -> bool {
+    // SAFETY: The document lends its live intersection observers.
+    unsafe { observers_from_abi(observers) }
+        .observers
+        .borrow()
+        .iter()
+        .filter_map(|observer| observer.get())
+        .any(|observer| observer.any_target(|node| matches(context, node)))
+}
+
+/// Whether `matches`, called with `context`, answers yes for the root of an observer of the document that has a target.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_document_intersection_observers_any_root(
+    observers: *mut c_void,
+    context: *const c_void,
+    matches: extern "C" fn(*const c_void, *mut c_void) -> bool,
+) -> bool {
+    // SAFETY: The document lends its live intersection observers.
+    unsafe { observers_from_abi(observers) }
+        .observers
+        .borrow()
+        .iter()
+        .filter_map(|observer| observer.get())
+        .any(|observer| observer.root_of_targets_matches(|node| matches(context, node)))
+}
+
 /// Runs the update intersection observations steps for the document, which lends its intersection observers, and says
 /// whether the document still needs them. A document that does not lets go of the cell, so that its rendering updates
 /// make no call here.
@@ -467,7 +500,8 @@ pub extern "C" fn web_rust_document_intersection_observers_run_update_steps(
     document: &LentCppCell<cpp_class::Document>,
     observers: *mut c_void,
     time: f64,
-    visual_animation_sample_time: *const c_void,
+    rendering_update_serial: u64,
+    visual_animation_sample_time_ns: i64,
 ) -> bool {
     let vm = document.vm();
     let document = CppDocument::from_lent(document);
@@ -475,22 +509,22 @@ pub extern "C" fn web_rust_document_intersection_observers_run_update_steps(
     unsafe { observers_from_abi(observers) }.run_the_update_intersection_observations_steps(
         vm,
         &document,
-        time,
-        visual_animation_sample_time,
+        &ObservationUpdate {
+            time,
+            rendering_update_serial,
+            visual_animation_sample_time_ns,
+        },
     )
 }
 
-/// Calls `on_observer` with each observer that has observation targets, and then `on_target` with each of its live
-/// targets. Neither may run script.
+/// Hands each observer that has observation targets, and then each of its live targets, to `collector`, an
+/// IntersectionObserverCollector. Runs no script.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_intersection_observers_visit(
-    observers: *mut c_void,
-    context: *mut c_void,
-    on_observer: unsafe extern "C" fn(*mut c_void, *const ObserverView),
-    on_target: unsafe extern "C" fn(*mut c_void, *mut c_void),
-) {
+pub extern "C" fn web_rust_document_intersection_observers_collect(observers: *mut c_void, collector: *mut c_void) {
     // SAFETY: The document lends its live intersection observers.
     let intersection_observers = unsafe { observers_from_abi(observers) };
+    // SAFETY: The core hands a live collector, for the call.
+    let collector = unsafe { &mut *collector.cast::<IntersectionObserverCollector<'_, '_, '_>>() };
     for observer in intersection_observers.observers.borrow().iter() {
         let Some(observer) = observer.get() else {
             continue;
@@ -499,13 +533,10 @@ pub extern "C" fn web_rust_document_intersection_observers_visit(
         if observation_targets.is_empty() {
             continue;
         }
-        let view = observer.view();
-        // SAFETY: The view outlives the call.
-        unsafe { on_observer(context, &raw const view) };
+        observer.with_view(|view| collector.push_observer(view));
         for observed_target in observation_targets.iter() {
             if let Some(target) = observed_target.target.get() {
-                // SAFETY: The target is a live Element.
-                unsafe { on_target(context, target.as_ptr()) };
+                collector.push_target(element_node_cell(&target));
             }
         }
     }
@@ -557,15 +588,24 @@ pub extern "C" fn web_intersection_observer_unobserve(
     observer: &InterfaceCell,
     target: &LentCppCell<cpp_class::Element>,
 ) {
-    IntersectionObserver::unobserve_element(&observer.object::<IntersectionObserver>(), &CppCell::from_lent(target));
+    IntersectionObserver::unobserve_element(
+        &observer.object::<IntersectionObserver>(),
+        observer.vm(),
+        &CppCell::from_lent(target),
+    );
 }
 
+/// Whether an update of intersection observations has observed the target yet. `is_intersecting` is set to whether the
+/// last one found it intersecting.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_intersection_observer_target_is_intersecting(
     observer: &InterfaceCell,
     target: &LentCppCell<cpp_class::Element>,
+    is_intersecting: &mut bool,
 ) -> bool {
-    observer
+    let observed = observer
         .implementation::<IntersectionObserver>()
-        .target_is_intersecting(CppCell::from_lent(target).as_ptr())
+        .target_is_intersecting(CppCell::from_lent(target).as_ptr());
+    *is_intersecting = observed.unwrap_or(false);
+    observed.is_some()
 }

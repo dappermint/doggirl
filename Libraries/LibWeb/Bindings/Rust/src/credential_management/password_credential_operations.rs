@@ -5,7 +5,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16String;
 use libjs_rust::api::Vm;
 use liburl_rust::origin::Origin;
 
@@ -50,13 +49,16 @@ pub(crate) fn create_password_credential_from_form(
         let field = elements.get(index).expect("the index is in range");
 
         // 1. If field does not have an autocomplete attribute, then skip to the next field.
-        let Some(autocomplete_attribute) = field.attribute("autocomplete").filter(|value| !value.is_empty()) else {
+        let Some(autocomplete_attribute) = field
+            .get_attribute(&ak::fly_string!("autocomplete"))
+            .filter(|value| !value.is_empty())
+        else {
             continue;
         };
 
         // 2. Let name be the value of field’s name attribute.
         // 3. If formData’s has() method returns false when executed on name, then skip to the next field.
-        let Some(name) = field.attribute("name") else {
+        let Some(name) = field.get_attribute(&ak::fly_string!("name")) else {
             continue;
         };
         let name = UsvString::from_utf16_string(&name);
@@ -147,14 +149,10 @@ pub(crate) fn create_password_credential_from_data(
     //            in the constructor.
     //    - data’s password member’s value
     if data.parent.id.as_utf16_string().is_empty() {
-        return Err(Exception::TypeError(Utf16String::from_ascii(
-            b"'id' must not be empty.",
-        )));
+        return Err(Exception::type_error("'id' must not be empty."));
     }
     if data.password.as_utf16_string().is_empty() {
-        return Err(Exception::TypeError(Utf16String::from_ascii(
-            b"'password' must not be empty.",
-        )));
+        return Err(Exception::type_error("'password' must not be empty."));
     }
 
     // 3. Set c’s properties as follows:

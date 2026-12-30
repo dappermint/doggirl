@@ -9,8 +9,6 @@
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibMediaCodecs/Limits.h>
-#include <LibMediaCodecs/VideoFrame.h>
-#include <LibMediaCodecs/VideoFramePool.h>
 
 #include "VideoFrameMetadata.h"
 
@@ -51,19 +49,6 @@ ErrorOr<FramePlaneLayout> frame_plane_layout(Gfx::IntSize size, u8 bit_depth, Su
     };
 }
 
-}
-
-bool ladybird_media_frame_plane_layout(i32 width, i32 height, u8 bit_depth, bool subsampling_x, bool subsampling_y, bool has_alpha, Media::FramePlaneLayout* layout)
-{
-    auto layout_or_error = Media::frame_plane_layout({ width, height }, bit_depth, { subsampling_x, subsampling_y }, has_alpha);
-    if (layout_or_error.is_error())
-        return false;
-    *layout = layout_or_error.release_value();
-    return true;
-}
-
-namespace Media {
-
 bool VideoFrameMetadata::is_valid() const
 {
     if (duration.is_negative())
@@ -85,21 +70,7 @@ bool VideoFrameMetadata::is_valid() const
         if (attached_alpha_bit_depth != 8 && attached_alpha_bit_depth != 10 && attached_alpha_bit_depth != 12)
             return false;
     }
-    return color_metadata.cicp.is_valid_or_unspecified();
-}
-
-VideoFrameMetadata VideoFrameMetadata::for_frame(VideoFrame const& frame)
-{
-    return VideoFrameMetadata {
-        .timestamp = frame.timestamp(),
-        .duration = frame.duration(),
-        .size = frame.size().to_type<int>(),
-        .bit_depth = frame.bit_depth(),
-        .subsampling = frame.subsampling(),
-        .color_metadata = frame.color_metadata(),
-        .alpha_type = frame.alpha_type(),
-        .attached_alpha_bit_depth = frame.attached_alpha().map([](auto const& attached_alpha) { return attached_alpha.bit_depth; }),
-    };
+    return true;
 }
 
 }

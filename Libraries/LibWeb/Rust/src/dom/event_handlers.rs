@@ -10,14 +10,17 @@
 //!
 //! The maps live in the target's data (see EventTargetData), and the target traces them. A map is a list of the event
 //! handlers that were set, keyed by the raw word of the interned string of their name, which is the event handler
-//! event type. The callbacks of event handlers are WebIDL::CallbackType cells, and their listeners DOM::DOMEventListener
-//! cells, which C++ allocates. The Rust bindings compile an event handler whose value is an internal raw uncompiled
-//! handler, and run the event handler processing algorithm.
+//! event type. The callbacks of event handlers are WebIDL::CallbackType cells, which the Rust bindings allocate, as they
+//! do their listeners. The Rust bindings compile an event handler whose value is an internal raw uncompiled handler, and
+//! run the event handler processing algorithm.
 //!
 //! The event handlers that script of a wrapper world other than the main one gets and sets through the event handler
 //! IDL attributes are of that world: they are in an event handler map of the target for that world, apart from the
 //! main world's, which content attributes set.
 
+use crate::bindings_hooks::security_hooks;
+use crate::dom::entry_node::EntryEventTarget;
+use crate::dom::hooks::InlineType;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
@@ -26,27 +29,25 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use ak::Utf16String;
+use ak::Utf16StringUnits;
+use ak::fly_string_raw;
 use libgc_api::Trace;
+use smallvec::SmallVec;
 
+use super::attributes::changed_attribute_value;
 use super::dispatch;
 use super::event_listeners::EventListenerMember;
-use super::event_listeners::EventListenerRef;
-use super::event_listeners::add_an_event_listener;
-use super::event_listeners::event_listener_list_changed;
 use super::event_listeners::remove_an_event_listener;
 use super::event_target::EventTargetRef;
 use super::node::heap_region_base;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
-use super::strings::BorrowedString;
-use super::strings::units_equal_ascii;
+use super::qualified_name::QualifiedNameImpl;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// A field that holds a cell that is neither a node nor an event target, such as a WebIDL::CallbackType or a
-/// Bindings::WrapperWorld, or null, laid out as C++'s GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
+/// A field that holds a cell that is neither a node nor an event target, such as a WebIDL::CallbackType or a wrapper
+/// world, or null, laid out as C++'s GC::Member: a compressed cell pointer in 32 bits, with 0 for null.
 #[repr(transparent)]
 pub(super) struct CellMember(Cell<u32>);
 
@@ -71,8 +72,7 @@ impl CellMember {
         let compressed = cell.map_or(0, |cell| {
             libgc_api::member::compress(heap_region_base(), cell.as_ptr().expose_provenance())
         });
-        libgc_api::member::write_barrier(self.0.as_ptr(), compressed);
-        self.0.set(compressed);
+        libgc_api::member::store_member(&self.0, compressed);
     }
 }
 
@@ -142,7 +142,7 @@ unsafe impl Trace for EventHandler {
 // Spec Note: The order of the entries of event handler map could be arbitrary. It is not observable through any
 //            algorithms that operate on the map.
 #[derive(Default)]
-struct EventHandlerMap(UnsafeCell<Vec<EventHandler>>);
+struct EventHandlerMap(UnsafeCell<SmallVec<[EventHandler; 1]>>);
 
 impl EventHandlerMap {
     /// The handlers, for as long as the map is borrowed, during which it does not change: nothing may call into C++.
@@ -177,7 +177,7 @@ impl EventHandlerMap {
 
     fn external_memory_size(&self) -> usize {
         // SAFETY: See handlers().
-        unsafe { (*self.0.get()).capacity() * size_of::<EventHandler>() }
+        crate::heap_size::small_vec_bytes(unsafe { &*self.0.get() })
     }
 }
 
@@ -192,7 +192,7 @@ unsafe impl Trace for EventHandlerMap {
 
 /// The event handler map of a wrapper world other than the main one, whose script set an event handler of the target.
 struct OtherWorldEventHandlerMap {
-    /// The Bindings::WrapperWorld.
+    /// The cell of the wrapper world.
     world: CellMember,
     map: EventHandlerMap,
 }
@@ -264,16 +264,21 @@ unsafe impl Trace for EventHandlerMaps {
     }
 }
 
-/// The event handler maps of `target`, if it ever needed its data.
+/// The event handler maps of `target`, if it ever had an event handler.
 fn event_handler_maps(target: &EventTargetRef) -> Option<&EventHandlerMaps> {
     // SAFETY: The target is alive for as long as the reference is held, and keeps its data until it dies.
-    unsafe { target.prefix().data.data() }.map(|data| &data.event_handlers)
+    unsafe { target.prefix().data.data() }?
+        .event_handlers
+        .get()
+        .map(Box::as_ref)
 }
 
-/// The event handler maps of `target`, which this makes if the target never needed its data before.
+/// The event handler maps of `target`, which this makes on first use.
 fn ensure_event_handler_maps(target: &EventTargetRef) -> &EventHandlerMaps {
     // SAFETY: See event_handler_maps().
-    unsafe { &target.prefix().data.ensure().event_handlers }
+    unsafe { target.prefix().data.ensure() }
+        .event_handlers
+        .get_or_init(Box::default)
 }
 
 /// The current value of an event handler, as getting it finds it.
@@ -307,37 +312,39 @@ impl UncompiledEventHandler {
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#window-reflecting-body-element-event-handler-set
-fn is_window_reflecting_body_element_event_handler(name: &BorrowedString) -> bool {
-    is_one_of(name, &["blur", "error", "focus", "load", "resize", "scroll"])
-}
-
-/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
-fn is_window_event_handler(name: &BorrowedString) -> bool {
-    is_one_of(
+fn is_window_reflecting_body_element_event_handler(name: usize) -> bool {
+    matches!(
         name,
-        &[
-            "afterprint",
-            "beforeprint",
-            "beforeunload",
-            "hashchange",
-            "languagechange",
-            "message",
-            "messageerror",
-            "offline",
-            "online",
-            "pagehide",
-            "pageshow",
-            "popstate",
-            "rejectionhandled",
-            "storage",
-            "unhandledrejection",
-            "unload",
-        ],
+        fly_string_raw!("blur")
+            | fly_string_raw!("error")
+            | fly_string_raw!("focus")
+            | fly_string_raw!("load")
+            | fly_string_raw!("resize")
+            | fly_string_raw!("scroll")
     )
 }
 
-pub(super) fn is_one_of(string: &BorrowedString, strings: &[&str]) -> bool {
-    strings.iter().any(|ascii| units_equal_ascii(string.units(), ascii))
+/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
+fn is_window_event_handler(name: usize) -> bool {
+    matches!(
+        name,
+        fly_string_raw!("afterprint")
+            | fly_string_raw!("beforeprint")
+            | fly_string_raw!("beforeunload")
+            | fly_string_raw!("hashchange")
+            | fly_string_raw!("languagechange")
+            | fly_string_raw!("message")
+            | fly_string_raw!("messageerror")
+            | fly_string_raw!("offline")
+            | fly_string_raw!("online")
+            | fly_string_raw!("pagehide")
+            | fly_string_raw!("pageshow")
+            | fly_string_raw!("popstate")
+            | fly_string_raw!("rejectionhandled")
+            | fly_string_raw!("storage")
+            | fly_string_raw!("unhandledrejection")
+            | fly_string_raw!("unload")
+    )
 }
 
 fn is_body_or_frameset_element(node: NodeRef) -> bool {
@@ -363,9 +370,7 @@ fn determine_target_of_event_handler(
 
     // 2. If name is not the name of an attribute member of the WindowEventHandlers interface mixin and the
     //    Window-reflecting body element event handler set does not contain name, then return eventTarget.
-    // SAFETY: The caller holds a reference to the name for the call.
-    let name = unsafe { BorrowedString::from_raw(name) };
-    if !is_window_event_handler(&name) && !is_window_reflecting_body_element_event_handler(&name) {
+    if !is_window_event_handler(name) && !is_window_reflecting_body_element_event_handler(name) {
         return Some(event_target);
     }
 
@@ -409,9 +414,7 @@ fn event_handler_owner(
             let element = object.as_node().expect("the owner of an HTMLElement is a node");
             // NB: The event handlers of the Window-reflecting body element event handler set on a body or frameset
             //     element, the one that document.body returns, are those of the window of its node document.
-            // SAFETY: The caller holds a reference to the name for the call.
-            let name = unsafe { BorrowedString::from_raw(name) };
-            if !is_body_or_frameset_element(element) || !is_window_reflecting_body_element_event_handler(&name) {
+            if !is_body_or_frameset_element(element) || !is_window_reflecting_body_element_event_handler(name) {
                 return Some(object);
             }
             element
@@ -506,21 +509,15 @@ fn activate_event_handler(
     //    processing algorithm. [DOM]
     // 5. Let listener be a new event listener whose type is the event handler event type corresponding to eventHandler
     //    and callback is callback.
-    // NB: C++ creates the listener, whose callback the Rust bindings create, in the realm of the event handler's value
-    //     if that is a callback, and otherwise in the realm of the relevant settings object of the document of
-    //     eventTarget, an element or a Window, whose handler is uncompiled.
-    let value = event_handler.callback();
-    let listener = dispatch::create_event_handler_listener(main_thread, event_target, name, value, other_world);
-
     // 6. Add an event listener with eventTarget and listener.
-    add_an_event_listener(main_thread, event_target, listener);
+    let (name, value) = (event_handler.name.clone(), event_handler.callback());
+    let listener = dispatch::add_event_handler_listener(main_thread, event_target, name, value, other_world);
 
     // 7. Set eventHandler's listener to listener.
     // NB: Adding a listener runs no script, so the event handler is still in its map.
-    find()
-        .expect("adding a listener leaves the event handler in its map")
-        .listener
-        .set(Some(listener));
+    let event_handler = find().expect("adding a listener leaves the event handler in its map");
+    event_target.prefix().data.record_change();
+    event_handler.listener.set(Some(listener));
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#deactivate-an-event-handler
@@ -535,6 +532,7 @@ fn deactivate_event_handler(main_thread: &mut MainThread<'_>, event_target: Even
     // 3. Set eventHandler's value to null.
     // NB: Our equivalent of setting value to null is removing the event handler from the map, which is done here, out
     //     of order, as the listener is all that the next steps need of it.
+    event_target.prefix().data.record_change();
     let Some(event_handler) = maps.main.take(name) else {
         return;
     };
@@ -543,14 +541,7 @@ fn deactivate_event_handler(main_thread: &mut MainThread<'_>, event_target: Even
     // 5. If listener is not null, then remove an event listener with eventTarget and listener.
     // 6. Set eventHandler's listener to null.
     if let Some(listener) = event_handler.listener.get() {
-        remove_event_listener(main_thread, event_target, listener);
-    }
-}
-
-/// Removes an event listener with `event_target` and `listener`, and runs the steps that follow from that.
-fn remove_event_listener(main_thread: &mut MainThread<'_>, event_target: EventTargetRef, listener: EventListenerRef) {
-    if remove_an_event_listener(event_target, listener) {
-        event_listener_list_changed(main_thread, event_target, listener, false);
+        remove_an_event_listener(main_thread, event_target, listener);
     }
 }
 
@@ -631,12 +622,13 @@ fn set_other_world_event_handler_attribute(
         let Some(maps) = event_handler_maps(&event_target) else {
             return;
         };
+        event_target.prefix().data.record_change();
         let Some(event_handler) = maps.other_world(world).and_then(|map| map.take(name)) else {
             return;
         };
         maps.remove_other_world_if_empty(world);
         if let Some(listener) = event_handler.listener.get() {
-            remove_event_listener(main_thread, event_target, listener);
+            remove_an_event_listener(main_thread, event_target, listener);
         }
         return;
     };
@@ -661,136 +653,6 @@ fn set_other_world_event_handler_attribute(
     activate_event_handler(main_thread, event_target, name, Some(world));
 }
 
-/// The event names of the event handler content attributes of elements, by their local names: those of the
-/// GlobalEventHandlers interface mixin, the first GLOBAL_EVENT_HANDLER_COUNT, and those of the WindowEventHandlers
-/// interface mixin.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#globaleventhandlers
-/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
-const EVENT_HANDLER_CONTENT_ATTRIBUTES: [(&str, &str); 120] = [
-    ("onabort", "abort"),
-    ("onanimationcancel", "animationcancel"),
-    ("onanimationend", "animationend"),
-    ("onanimationiteration", "animationiteration"),
-    ("onanimationstart", "animationstart"),
-    ("onauxclick", "auxclick"),
-    ("onbeforeinput", "beforeinput"),
-    ("onbeforematch", "beforematch"),
-    ("onbeforetoggle", "beforetoggle"),
-    ("onblur", "blur"),
-    ("oncancel", "cancel"),
-    ("oncanplay", "canplay"),
-    ("oncanplaythrough", "canplaythrough"),
-    ("onchange", "change"),
-    ("onclick", "click"),
-    ("onclose", "close"),
-    ("oncommand", "command"),
-    ("oncontextlost", "contextlost"),
-    ("oncontextmenu", "contextmenu"),
-    ("oncontextrestored", "contextrestored"),
-    ("oncopy", "copy"),
-    ("oncuechange", "cuechange"),
-    ("oncut", "cut"),
-    ("ondblclick", "dblclick"),
-    ("ondrag", "drag"),
-    ("ondragend", "dragend"),
-    ("ondragenter", "dragenter"),
-    ("ondragleave", "dragleave"),
-    ("ondragover", "dragover"),
-    ("ondragstart", "dragstart"),
-    ("ondrop", "drop"),
-    ("ondurationchange", "durationchange"),
-    ("onemptied", "emptied"),
-    ("onended", "ended"),
-    ("onerror", "error"),
-    ("onfocus", "focus"),
-    ("onfocusin", "focusin"),
-    ("onfocusout", "focusout"),
-    ("onformdata", "formdata"),
-    ("ongotpointercapture", "gotpointercapture"),
-    ("oninput", "input"),
-    ("oninvalid", "invalid"),
-    ("onkeydown", "keydown"),
-    ("onkeypress", "keypress"),
-    ("onkeyup", "keyup"),
-    ("onload", "load"),
-    ("onloadeddata", "loadeddata"),
-    ("onloadedmetadata", "loadedmetadata"),
-    ("onloadstart", "loadstart"),
-    ("onlostpointercapture", "lostpointercapture"),
-    ("onmousedown", "mousedown"),
-    ("onmouseenter", "mouseenter"),
-    ("onmouseleave", "mouseleave"),
-    ("onmousemove", "mousemove"),
-    ("onmouseout", "mouseout"),
-    ("onmouseover", "mouseover"),
-    ("onmouseup", "mouseup"),
-    ("onmousewheel", "mousewheel"),
-    ("onpaste", "paste"),
-    ("onpause", "pause"),
-    ("onplay", "play"),
-    ("onplaying", "playing"),
-    ("onpointercancel", "pointercancel"),
-    ("onpointerdown", "pointerdown"),
-    ("onpointerenter", "pointerenter"),
-    ("onpointerleave", "pointerleave"),
-    ("onpointermove", "pointermove"),
-    ("onpointerout", "pointerout"),
-    ("onpointerover", "pointerover"),
-    ("onpointerrawupdate", "pointerrawupdate"),
-    ("onpointerup", "pointerup"),
-    ("onprogress", "progress"),
-    ("onratechange", "ratechange"),
-    ("onreset", "reset"),
-    ("onresize", "resize"),
-    ("onscroll", "scroll"),
-    ("onscrollend", "scrollend"),
-    ("onsecuritypolicyviolation", "securitypolicyviolation"),
-    ("onseeked", "seeked"),
-    ("onseeking", "seeking"),
-    ("onselect", "select"),
-    ("onselectionchange", "selectionchange"),
-    ("onselectstart", "selectstart"),
-    ("onslotchange", "slotchange"),
-    ("onstalled", "stalled"),
-    ("onsubmit", "submit"),
-    ("onsuspend", "suspend"),
-    ("ontimeupdate", "timeupdate"),
-    ("ontoggle", "toggle"),
-    ("ontransitioncancel", "transitioncancel"),
-    ("ontransitionend", "transitionend"),
-    ("ontransitionrun", "transitionrun"),
-    ("ontransitionstart", "transitionstart"),
-    ("onvolumechange", "volumechange"),
-    ("onwaiting", "waiting"),
-    ("onwebkitanimationend", "webkitAnimationEnd"),
-    ("onwebkitanimationiteration", "webkitAnimationIteration"),
-    ("onwebkitanimationstart", "webkitAnimationStart"),
-    ("onwebkittransitionend", "webkitTransitionEnd"),
-    ("onwheel", "wheel"),
-    ("onafterprint", "afterprint"),
-    ("onbeforeprint", "beforeprint"),
-    ("onbeforeunload", "beforeunload"),
-    ("ongamepadconnected", "gamepadconnected"),
-    ("ongamepaddisconnected", "gamepaddisconnected"),
-    ("onhashchange", "hashchange"),
-    ("onlanguagechange", "languagechange"),
-    ("onmessage", "message"),
-    ("onmessageerror", "messageerror"),
-    ("onoffline", "offline"),
-    ("ononline", "online"),
-    ("onpagehide", "pagehide"),
-    ("onpagereveal", "pagereveal"),
-    ("onpageshow", "pageshow"),
-    ("onpageswap", "pageswap"),
-    ("onpopstate", "popstate"),
-    ("onrejectionhandled", "rejectionhandled"),
-    ("onstorage", "storage"),
-    ("onunhandledrejection", "unhandledrejection"),
-    ("onunload", "unload"),
-];
-
-const GLOBAL_EVENT_HANDLER_COUNT: usize = 100;
-
 /// The event handler content attributes that an element has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventHandlerContentAttributes {
@@ -800,33 +662,172 @@ pub(crate) enum EventHandlerContentAttributes {
     GlobalAndWindow,
 }
 
-/// The event name of the event handler content attribute among `attributes` whose local name is `local_name`, if it is
-/// one.
+/// The raw word of the event name of the event handler content attribute among `attributes` whose local name is the
+/// fly string whose raw word is `local_name`, if it is one.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#globaleventhandlers
+/// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers
 fn event_name_of_event_handler_content_attribute(
-    local_name: &BorrowedString,
+    local_name: usize,
     attributes: EventHandlerContentAttributes,
-) -> Option<&'static str> {
-    let units = local_name.units();
-    let count = match attributes {
-        EventHandlerContentAttributes::Global => GLOBAL_EVENT_HANDLER_COUNT,
-        EventHandlerContentAttributes::GlobalAndWindow => EVENT_HANDLER_CONTENT_ATTRIBUTES.len(),
+) -> Option<usize> {
+    let event_name = match local_name {
+        // GlobalEventHandlers
+        fly_string_raw!("onabort") => fly_string_raw!("abort"),
+        fly_string_raw!("onanimationcancel") => fly_string_raw!("animationcancel"),
+        fly_string_raw!("onanimationend") => fly_string_raw!("animationend"),
+        fly_string_raw!("onanimationiteration") => fly_string_raw!("animationiteration"),
+        fly_string_raw!("onanimationstart") => fly_string_raw!("animationstart"),
+        fly_string_raw!("onauxclick") => fly_string_raw!("auxclick"),
+        fly_string_raw!("onbeforeinput") => fly_string_raw!("beforeinput"),
+        fly_string_raw!("onbeforematch") => fly_string_raw!("beforematch"),
+        fly_string_raw!("onbeforetoggle") => fly_string_raw!("beforetoggle"),
+        fly_string_raw!("onblur") => fly_string_raw!("blur"),
+        fly_string_raw!("oncancel") => fly_string_raw!("cancel"),
+        fly_string_raw!("oncanplay") => fly_string_raw!("canplay"),
+        fly_string_raw!("oncanplaythrough") => fly_string_raw!("canplaythrough"),
+        fly_string_raw!("onchange") => fly_string_raw!("change"),
+        fly_string_raw!("onclick") => fly_string_raw!("click"),
+        fly_string_raw!("onclose") => fly_string_raw!("close"),
+        fly_string_raw!("oncommand") => fly_string_raw!("command"),
+        fly_string_raw!("oncontentvisibilityautostatechange") => fly_string_raw!("contentvisibilityautostatechange"),
+        fly_string_raw!("oncontextlost") => fly_string_raw!("contextlost"),
+        fly_string_raw!("oncontextmenu") => fly_string_raw!("contextmenu"),
+        fly_string_raw!("oncontextrestored") => fly_string_raw!("contextrestored"),
+        fly_string_raw!("oncopy") => fly_string_raw!("copy"),
+        fly_string_raw!("oncuechange") => fly_string_raw!("cuechange"),
+        fly_string_raw!("oncut") => fly_string_raw!("cut"),
+        fly_string_raw!("ondblclick") => fly_string_raw!("dblclick"),
+        fly_string_raw!("ondrag") => fly_string_raw!("drag"),
+        fly_string_raw!("ondragend") => fly_string_raw!("dragend"),
+        fly_string_raw!("ondragenter") => fly_string_raw!("dragenter"),
+        fly_string_raw!("ondragleave") => fly_string_raw!("dragleave"),
+        fly_string_raw!("ondragover") => fly_string_raw!("dragover"),
+        fly_string_raw!("ondragstart") => fly_string_raw!("dragstart"),
+        fly_string_raw!("ondrop") => fly_string_raw!("drop"),
+        fly_string_raw!("ondurationchange") => fly_string_raw!("durationchange"),
+        fly_string_raw!("onemptied") => fly_string_raw!("emptied"),
+        fly_string_raw!("onended") => fly_string_raw!("ended"),
+        fly_string_raw!("onerror") => fly_string_raw!("error"),
+        fly_string_raw!("onfocus") => fly_string_raw!("focus"),
+        fly_string_raw!("onfocusin") => fly_string_raw!("focusin"),
+        fly_string_raw!("onfocusout") => fly_string_raw!("focusout"),
+        fly_string_raw!("onformdata") => fly_string_raw!("formdata"),
+        fly_string_raw!("ongotpointercapture") => fly_string_raw!("gotpointercapture"),
+        fly_string_raw!("oninput") => fly_string_raw!("input"),
+        fly_string_raw!("oninvalid") => fly_string_raw!("invalid"),
+        fly_string_raw!("onkeydown") => fly_string_raw!("keydown"),
+        fly_string_raw!("onkeypress") => fly_string_raw!("keypress"),
+        fly_string_raw!("onkeyup") => fly_string_raw!("keyup"),
+        fly_string_raw!("onload") => fly_string_raw!("load"),
+        fly_string_raw!("onloadeddata") => fly_string_raw!("loadeddata"),
+        fly_string_raw!("onloadedmetadata") => fly_string_raw!("loadedmetadata"),
+        fly_string_raw!("onloadstart") => fly_string_raw!("loadstart"),
+        fly_string_raw!("onlostpointercapture") => fly_string_raw!("lostpointercapture"),
+        fly_string_raw!("onmousedown") => fly_string_raw!("mousedown"),
+        fly_string_raw!("onmouseenter") => fly_string_raw!("mouseenter"),
+        fly_string_raw!("onmouseleave") => fly_string_raw!("mouseleave"),
+        fly_string_raw!("onmousemove") => fly_string_raw!("mousemove"),
+        fly_string_raw!("onmouseout") => fly_string_raw!("mouseout"),
+        fly_string_raw!("onmouseover") => fly_string_raw!("mouseover"),
+        fly_string_raw!("onmouseup") => fly_string_raw!("mouseup"),
+        fly_string_raw!("onmousewheel") => fly_string_raw!("mousewheel"),
+        fly_string_raw!("onpaste") => fly_string_raw!("paste"),
+        fly_string_raw!("onpause") => fly_string_raw!("pause"),
+        fly_string_raw!("onplay") => fly_string_raw!("play"),
+        fly_string_raw!("onplaying") => fly_string_raw!("playing"),
+        fly_string_raw!("onpointercancel") => fly_string_raw!("pointercancel"),
+        fly_string_raw!("onpointerdown") => fly_string_raw!("pointerdown"),
+        fly_string_raw!("onpointerenter") => fly_string_raw!("pointerenter"),
+        fly_string_raw!("onpointerleave") => fly_string_raw!("pointerleave"),
+        fly_string_raw!("onpointermove") => fly_string_raw!("pointermove"),
+        fly_string_raw!("onpointerout") => fly_string_raw!("pointerout"),
+        fly_string_raw!("onpointerover") => fly_string_raw!("pointerover"),
+        fly_string_raw!("onpointerrawupdate") => fly_string_raw!("pointerrawupdate"),
+        fly_string_raw!("onpointerup") => fly_string_raw!("pointerup"),
+        fly_string_raw!("onprogress") => fly_string_raw!("progress"),
+        fly_string_raw!("onratechange") => fly_string_raw!("ratechange"),
+        fly_string_raw!("onreset") => fly_string_raw!("reset"),
+        fly_string_raw!("onresize") => fly_string_raw!("resize"),
+        fly_string_raw!("onscroll") => fly_string_raw!("scroll"),
+        fly_string_raw!("onscrollend") => fly_string_raw!("scrollend"),
+        fly_string_raw!("onsecuritypolicyviolation") => fly_string_raw!("securitypolicyviolation"),
+        fly_string_raw!("onseeked") => fly_string_raw!("seeked"),
+        fly_string_raw!("onseeking") => fly_string_raw!("seeking"),
+        fly_string_raw!("onselect") => fly_string_raw!("select"),
+        fly_string_raw!("onselectionchange") => fly_string_raw!("selectionchange"),
+        fly_string_raw!("onselectstart") => fly_string_raw!("selectstart"),
+        fly_string_raw!("onslotchange") => fly_string_raw!("slotchange"),
+        fly_string_raw!("onstalled") => fly_string_raw!("stalled"),
+        fly_string_raw!("onsubmit") => fly_string_raw!("submit"),
+        fly_string_raw!("onsuspend") => fly_string_raw!("suspend"),
+        fly_string_raw!("ontimeupdate") => fly_string_raw!("timeupdate"),
+        fly_string_raw!("ontoggle") => fly_string_raw!("toggle"),
+        fly_string_raw!("ontransitioncancel") => fly_string_raw!("transitioncancel"),
+        fly_string_raw!("ontransitionend") => fly_string_raw!("transitionend"),
+        fly_string_raw!("ontransitionrun") => fly_string_raw!("transitionrun"),
+        fly_string_raw!("ontransitionstart") => fly_string_raw!("transitionstart"),
+        fly_string_raw!("onvolumechange") => fly_string_raw!("volumechange"),
+        fly_string_raw!("onwaiting") => fly_string_raw!("waiting"),
+        fly_string_raw!("onwebkitanimationend") => fly_string_raw!("webkitAnimationEnd"),
+        fly_string_raw!("onwebkitanimationiteration") => fly_string_raw!("webkitAnimationIteration"),
+        fly_string_raw!("onwebkitanimationstart") => fly_string_raw!("webkitAnimationStart"),
+        fly_string_raw!("onwebkittransitionend") => fly_string_raw!("webkitTransitionEnd"),
+        fly_string_raw!("onwheel") => fly_string_raw!("wheel"),
+        _ if attributes == EventHandlerContentAttributes::Global => return None,
+        // WindowEventHandlers
+        fly_string_raw!("onafterprint") => fly_string_raw!("afterprint"),
+        fly_string_raw!("onbeforeprint") => fly_string_raw!("beforeprint"),
+        fly_string_raw!("onbeforeunload") => fly_string_raw!("beforeunload"),
+        fly_string_raw!("ongamepadconnected") => fly_string_raw!("gamepadconnected"),
+        fly_string_raw!("ongamepaddisconnected") => fly_string_raw!("gamepaddisconnected"),
+        fly_string_raw!("onhashchange") => fly_string_raw!("hashchange"),
+        fly_string_raw!("onlanguagechange") => fly_string_raw!("languagechange"),
+        fly_string_raw!("onmessage") => fly_string_raw!("message"),
+        fly_string_raw!("onmessageerror") => fly_string_raw!("messageerror"),
+        fly_string_raw!("onoffline") => fly_string_raw!("offline"),
+        fly_string_raw!("ononline") => fly_string_raw!("online"),
+        fly_string_raw!("onpagehide") => fly_string_raw!("pagehide"),
+        fly_string_raw!("onpagereveal") => fly_string_raw!("pagereveal"),
+        fly_string_raw!("onpageshow") => fly_string_raw!("pageshow"),
+        fly_string_raw!("onpageswap") => fly_string_raw!("pageswap"),
+        fly_string_raw!("onpopstate") => fly_string_raw!("popstate"),
+        fly_string_raw!("onrejectionhandled") => fly_string_raw!("rejectionhandled"),
+        fly_string_raw!("onstorage") => fly_string_raw!("storage"),
+        fly_string_raw!("onunhandledrejection") => fly_string_raw!("unhandledrejection"),
+        fly_string_raw!("onunload") => fly_string_raw!("unload"),
+        _ => return None,
     };
-    EVENT_HANDLER_CONTENT_ATTRIBUTES[..count]
-        .iter()
-        .find(|(attribute, _)| units_equal_ascii(units, attribute))
-        .map(|(_, event_name)| *event_name)
+    Some(event_name)
 }
 
-/// Whether the attribute whose local name is the string whose raw word is `local_name` is an event handler content
-/// attribute.
-///
-/// # Safety
-///
-/// The caller must hold a reference to the string for the call.
-pub unsafe fn is_event_handler_content_attribute(local_name: usize) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let local_name = unsafe { BorrowedString::from_raw(local_name) };
-    event_name_of_event_handler_content_attribute(&local_name, EventHandlerContentAttributes::GlobalAndWindow).is_some()
+/// Whether the attribute whose local name is `local_name` is an event handler content attribute.
+pub fn is_event_handler_content_attribute(local_name: &Utf16FlyString) -> bool {
+    event_name_of_event_handler_content_attribute(
+        local_name.raw_identity(),
+        EventHandlerContentAttributes::GlobalAndWindow,
+    )
+    .is_some()
+}
+
+/// The attribute change steps for the event handler content attributes that every element supports.
+pub(crate) fn global_event_handler_attribute_change_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+) {
+    if name.namespace().is_some()
+        || !matches!(name.local_name().units(), Utf16StringUnits::Ascii(units) if units.starts_with(b"on"))
+    {
+        return;
+    }
+    let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
+    element_event_handler_attribute_changed(
+        main_thread,
+        element,
+        EventHandlerContentAttributes::Global,
+        name.local_name().raw_identity(),
+        value,
+    );
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
@@ -834,17 +835,15 @@ pub(crate) fn element_event_handler_attribute_changed(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     attributes: EventHandlerContentAttributes,
-    local_name: &BorrowedString,
+    local_name: usize,
     value: Option<usize>,
 ) {
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then
     //    return.
     // NB: The caller checks the namespace.
-    let Some(event_name) = event_name_of_event_handler_content_attribute(local_name, attributes) else {
+    let Some(name) = event_name_of_event_handler_content_attribute(local_name, attributes) else {
         return;
     };
-    let event_name = Utf16FlyString::from_utf8(event_name);
-    let name = event_name.raw_identity();
 
     // 2. Let eventTarget be the result of determining the target of an event handler given element and localName.
     // 3. If eventTarget is null, then return.
@@ -861,7 +860,10 @@ pub(crate) fn element_event_handler_attribute_changed(
     // 5. Otherwise:
     //  1. If the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked"
     //     when executed upon element, "script attribute", and value, then return. [CSP]
-    if dispatch::inline_event_handler_is_blocked(main_thread, element, value) {
+    // SAFETY: The caller keeps the string alive.
+    let source = unsafe { ak::Utf16String::from_raw_borrowed(value) };
+    if (security_hooks(main_thread).inline_behavior_is_blocked)(element.cell(), InlineType::ScriptAttribute, &source) {
+        ak::dbgln!("EventTarget: Refusing to add inline event handler as it violates the Content Security Policy.");
         return;
     }
 
@@ -877,19 +879,18 @@ pub(crate) fn element_event_handler_attribute_changed(
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
-fn erase_all_event_listeners_and_handlers(main_thread: &mut MainThread<'_>, event_target: EventTargetRef) {
-    let Some(maps) = event_handler_maps(&event_target) else {
-        return;
-    };
-
+pub(super) fn erase_all_event_listeners_and_handlers(main_thread: &mut MainThread<'_>, event_target: EventTargetRef) {
     // 1. If eventTarget has an associated event handler map, then for each name -> eventHandler of eventTarget's
     //    associated event handler map, deactivate an event handler given eventTarget and name.
-    // NB: Deactivating an event handler removes it from the map.
-    while let Some(name) = maps.main.handlers().first().map(|handler| handler.name.raw_identity()) {
-        deactivate_event_handler(main_thread, event_target, name);
+    if let Some(maps) = event_handler_maps(&event_target) {
+        // NB: Deactivating an event handler removes it from the map.
+        while let Some(name) = maps.main.handlers().first().map(|handler| handler.name.raw_identity()) {
+            deactivate_event_handler(main_thread, event_target, name);
+        }
+        // NB: The event handlers of the other wrapper worlds go too, whose listeners the next step removes.
+        event_target.prefix().data.record_change();
+        maps.clear_other_worlds();
     }
-    // NB: The event handlers of the other wrapper worlds go too, whose listeners the next step removes.
-    maps.clear_other_worlds();
 
     // 2. Remove all event listeners given eventTarget.
     super::event_listeners::remove_all_event_listeners(main_thread, event_target);
@@ -970,8 +971,7 @@ pub unsafe fn current_event_handler_for_event(
     world: Option<NonNull<c_void>>,
 ) -> CurrentEventHandlerValue {
     let main_thread = MainThread::of(cx);
-    // SAFETY: The event is live.
-    let event = unsafe { super::event::EventRef::from_cell(event, &main_thread) };
+    let event = super::event::EventRef::from_cell(event, &main_thread);
     // SAFETY: The event is live, which keeps its current target alive.
     let Some(event_target) = (unsafe { event.core().current_target() }) else {
         return CurrentEventHandlerValue::Null;
@@ -1014,52 +1014,15 @@ pub unsafe fn set_uncompiled_event_handler_value(handler: &UncompiledEventHandle
         return;
     };
     if event_handler.is_uncompiled() {
+        handler.event_target.prefix().data.record_change();
         event_handler.set_value(EventHandlerValue::Callback(CellMember::new(value)));
     }
 }
 
-/// The attribute change steps of the event handler content attributes of GlobalEventHandlers of `element`, given the
-/// attribute without a namespace whose local name is the string whose raw word is `local_name`, whose value is now the
-/// string whose raw word is `value`, or none, for C++.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
-///
-/// # Safety
-///
-/// The element must be live, the caller must hold references to the strings, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_event_handler_attribute_changed(
-    element: &super::node::NodeCell,
-    local_name: usize,
-    value: usize,
-    has_value: bool,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The caller holds a reference to the local name.
-    let local_name = unsafe { BorrowedString::from_raw(local_name) };
-    element_event_handler_attribute_changed(
-        &mut main_thread,
-        element,
-        EventHandlerContentAttributes::Global,
-        &local_name,
-        has_value.then_some(value),
-    );
-}
-
 /// Erases all event listeners and handlers of `event_target`, for C++.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#erase-all-event-listeners-and-handlers
-///
-/// # Safety
-///
-/// The target must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(
-    event_target: &super::event_target::EventTargetCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The target is live.
-    let event_target = unsafe { EventTargetRef::from_cell(event_target, &main_thread) };
+pub extern "C" fn rust_dom_erase_all_event_listeners_and_handlers(event_target: EntryEventTarget<'_>) {
+    let (mut main_thread, event_target) = event_target.enter();
     erase_all_event_listeners_and_handlers(&mut main_thread, event_target);
 }

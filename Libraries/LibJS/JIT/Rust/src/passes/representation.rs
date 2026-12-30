@@ -84,12 +84,7 @@ const UNBOXED: [Unboxed; 3] = [
     },
 ];
 
-#[cfg(test)]
 pub fn run(graph: &mut Graph, work: &Zone) {
-    run_checked(graph, work);
-}
-
-pub fn run_checked(graph: &mut Graph, work: &Zone) -> bool {
     let mut phis = ZoneVec::from_iter_in(
         graph
             .blocks
@@ -99,7 +94,7 @@ pub fn run_checked(graph: &mut Graph, work: &Zone) -> bool {
         work,
     );
     if phis.is_empty() {
-        return false;
+        return;
     }
     // Only the first input of a check or branch can make unboxing
     // worthwhile. Find these uses of tagged phis once for all representations.
@@ -118,14 +113,12 @@ pub fn run_checked(graph: &mut Graph, work: &Zone) -> bool {
             }
         }
     }
-    let mut changed = false;
     for unboxed in &UNBOXED {
         let start = graph.nodes.len();
         if unbox_phis(graph, unboxed, &phis, &users, work) {
-            changed = true;
             phis.retain(|phi| graph.node(*phi).repr == Some(Repr::Tagged));
             if phis.is_empty() {
-                return true;
+                return;
             }
             // Existing nodes can only gain uses of phis we just unboxed,
             // which aren't candidates anymore. A new check at the end of
@@ -137,7 +130,6 @@ pub fn run_checked(graph: &mut Graph, work: &Zone) -> bool {
             );
         }
     }
-    changed
 }
 
 /// Whether `node` is among the phis being unboxed. Nodes added by the pass
@@ -205,11 +197,8 @@ fn checkable_inputs<'w>(
     };
     let mut entering = ZoneVec::new_in(work);
     for (index, block) in graph.blocks.iter().enumerate() {
-        if !block.phis.iter().any(|phi| checked.contains(phi.index())) {
-            continue;
-        }
         let block_id = BlockId::from_index(index);
-        if !edit::can_check_at_entry(graph, block_id, kind) {
+        if block.phis.is_empty() || !edit::can_check_at_entry(graph, block_id, kind) {
             continue;
         }
         // OPTIMIZATION: The frame state entering the block from a predecessor is the same for every phi, and blocks of
@@ -335,9 +324,7 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, phis: &[NodeId], users: &[No
                         .or_insert_with(|| convert_int32(graph, integer)),
                 },
                 None => {
-                    let (block, states) = *checkable
-                        .get(&phi_id)
-                        .expect("candidate phis with unboxable inputs are checkable");
+                    let (block, states) = *checkable.get(&phi_id).expect("the input can be checked");
                     let predecessor = graph.block(block).predecessors[index];
                     let (template, values) = states[index].expect("candidate phis only have unboxable inputs");
                     *checks.entry((predecessor, input)).or_insert_with(|| {

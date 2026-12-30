@@ -7,8 +7,9 @@
 use super::builder::{DisplayListBuilder, HEADER_SIZE, OpenGroup, PendingInlineClip};
 use super::chunks::Chunk;
 use super::commands::*;
+use crate::css::css_enums::font_smoothing;
 use crate::layout::node_data::NodeSlotId;
-use crate::painting::display_list::ffi_bytes::FfiBytes;
+use crate::painting::display_list::{Immutable, IntoBytes};
 use crate::painting::force_dark::{ForceDarkResolver, ForceDarkRole, ForceDarkSettings};
 use libgfx_rust::*;
 
@@ -55,15 +56,16 @@ impl CommandPayloadBuilder {
         self.data_span_from(payload_relative_offset)
     }
 
-    pub fn append_objects<T: FfiBytes>(&mut self, objects: impl IntoIterator<Item = T>) -> DisplayListDataSpan {
+    pub fn append_objects<T: Immutable + IntoBytes>(
+        &mut self,
+        objects: impl IntoIterator<Item = T>,
+    ) -> DisplayListDataSpan {
         let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<T>());
-        let object_size = std::mem::size_of::<T>();
         let objects = objects.into_iter();
-        self.inline_payload.reserve(objects.size_hint().0 * object_size);
+        self.inline_payload
+            .reserve(objects.size_hint().0 * std::mem::size_of::<T>());
         for object in objects {
-            let object_start = self.inline_payload.len();
-            self.inline_payload.resize(object_start + object_size, 0);
-            object.write_ffi_bytes(&mut self.inline_payload[object_start..]);
+            self.inline_payload.extend_from_slice(object.as_bytes());
         }
         self.data_span_from(payload_relative_offset)
     }
@@ -88,47 +90,13 @@ impl CommandPayloadBuilder {
         }
     }
 
-    pub fn append_f32s(&mut self, values: &[f32]) -> DisplayListDataSpan {
-        if values.is_empty() {
-            return DisplayListDataSpan::default();
-        }
-        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<f32>());
-        self.inline_payload.reserve(std::mem::size_of_val(values));
-        for value in values {
-            self.inline_payload.extend_from_slice(&value.to_ne_bytes());
-        }
-        self.data_span_from(payload_relative_offset)
-    }
-
-    pub fn append_colors(&mut self, colors: &[Color]) -> DisplayListDataSpan {
-        if colors.is_empty() {
-            return DisplayListDataSpan::default();
-        }
-        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<u32>());
-        self.inline_payload.reserve(std::mem::size_of_val(colors));
-        for color in colors {
-            self.inline_payload.extend_from_slice(&color.0.to_ne_bytes());
-        }
-        self.data_span_from(payload_relative_offset)
+    fn append_slice<T: Immutable + IntoBytes>(&mut self, values: &[T]) -> DisplayListDataSpan {
+        self.append_data(values.as_bytes(), std::mem::align_of::<T>())
     }
 
     pub fn inline_data(&self) -> &[u8] {
         &self.inline_payload
     }
-}
-
-/// An image layer blends either with the group being painted or with its own opaque background color.
-#[derive(Clone, Copy)]
-pub struct ImageBlend {
-    pub operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: Option<Color>,
-}
-
-impl ImageBlend {
-    pub const NORMAL: Self = Self {
-        operator: CompositingAndBlendingOperator::Normal,
-        isolated_backdrop_color: None,
-    };
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -142,8 +110,8 @@ impl ColorStops {
     fn append_to(&self, payload: &mut CommandPayloadBuilder) -> DisplayListGradientColorStops {
         assert_eq!(self.colors.len(), self.positions.len());
         DisplayListGradientColorStops {
-            colors: payload.append_colors(&self.colors),
-            positions: payload.append_f32s(&self.positions),
+            colors: payload.append_slice(&self.colors),
+            positions: payload.append_slice(&self.positions),
             repeating: self.repeating,
         }
     }
@@ -171,103 +139,90 @@ pub struct ConicGradientData {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RadialGradientData {
+    pub start_radius: f32,
+    pub end_radius: f32,
     pub color_stops: ColorStops,
     pub interpolation_method: GradientInterpolationMethod,
 }
 
+/// A gradient that paints a path: between two circles if it is radial, and between their centers if it is linear.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathGradientData {
+    pub transform: AffineTransform,
+    pub start_point: FloatPoint,
+    pub start_radius: f32,
+    pub end_point: FloatPoint,
+    pub end_radius: f32,
+    pub color_stops: ColorStops,
+    pub spread_method: DisplayListGradientSpreadMethod,
+    pub color_space: InterpolationColorSpace,
+}
+
+impl PathGradientData {
+    fn append_to(&self, payload: &mut CommandPayloadBuilder) -> DisplayListDataSpan {
+        let gradient = PathGradient {
+            transform: self.transform,
+            start_point: self.start_point,
+            start_radius: self.start_radius,
+            end_point: self.end_point,
+            end_radius: self.end_radius,
+            color_stops: self.color_stops.append_to(payload),
+            spread_method: self.spread_method,
+            color_space: self.color_space,
+        };
+        payload.append_objects([gradient])
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaintStyle {
-    LinearGradient {
-        gradient_transform: OptionalAffineTransform,
-        spread_method: DisplayListGradientSpreadMethod,
-        color_space: InterpolationColorSpace,
-        color_stops: ColorStops,
-        start_point: FloatPoint,
-        end_point: FloatPoint,
-    },
-    RadialGradient {
-        gradient_transform: OptionalAffineTransform,
-        spread_method: DisplayListGradientSpreadMethod,
-        color_space: InterpolationColorSpace,
-        color_stops: ColorStops,
-        start_center: FloatPoint,
-        start_radius: f32,
-        end_center: FloatPoint,
-        end_radius: f32,
-    },
+    LinearGradient(PathGradientData),
+    RadialGradient(PathGradientData),
     Pattern {
         tile_records: std::sync::Arc<Vec<u8>>,
         tile_rect: FloatRect,
         content_scale: FloatSize,
-        pattern_transform: OptionalAffineTransform,
+        pattern_transform: AffineTransform,
     },
-}
-
-impl PaintStyle {
-    fn append_to(&self, payload: &mut CommandPayloadBuilder) -> DisplayListPaintStyle {
-        let mut style = DisplayListPaintStyle::default();
-        match self {
-            PaintStyle::LinearGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
-                start_point,
-                end_point,
-            } => {
-                style.paint_style_type = DisplayListPaintStyleType::LinearGradient;
-                style.gradient = DisplayListGradientPaintStyle {
-                    gradient_transform: *gradient_transform,
-                    spread_method: *spread_method,
-                    color_space: *color_space,
-                    color_stops: color_stops.append_to(payload),
-                };
-                style.linear_gradient_start_point = *start_point;
-                style.linear_gradient_end_point = *end_point;
-            }
-            PaintStyle::RadialGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
-                start_center,
-                start_radius,
-                end_center,
-                end_radius,
-            } => {
-                style.paint_style_type = DisplayListPaintStyleType::RadialGradient;
-                style.gradient = DisplayListGradientPaintStyle {
-                    gradient_transform: *gradient_transform,
-                    spread_method: *spread_method,
-                    color_space: *color_space,
-                    color_stops: color_stops.append_to(payload),
-                };
-                style.radial_gradient_start_center = *start_center;
-                style.radial_gradient_start_radius = *start_radius;
-                style.radial_gradient_end_center = *end_center;
-                style.radial_gradient_end_radius = *end_radius;
-            }
-            PaintStyle::Pattern {
-                tile_records,
-                tile_rect,
-                content_scale,
-                pattern_transform,
-            } => {
-                style.paint_style_type = DisplayListPaintStyleType::Pattern;
-                style.pattern_tile = payload.append_data(tile_records, super::builder::COMMAND_ALIGNMENT);
-                style.pattern_tile_rect = *tile_rect;
-                style.pattern_content_scale = *content_scale;
-                style.pattern_transform = *pattern_transform;
-            }
-        }
-        style
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaintStyleOrColor {
     Color(Color),
     PaintStyle(PaintStyle),
+}
+
+impl PaintStyleOrColor {
+    fn append_to(&self, payload: &mut CommandPayloadBuilder) -> PathPaint {
+        let (kind, style) = match self {
+            Self::Color(color) => return PathPaint::with_color(*color),
+            Self::PaintStyle(PaintStyle::LinearGradient(gradient)) => {
+                (PathPaintKind::LinearGradient, gradient.append_to(payload))
+            }
+            Self::PaintStyle(PaintStyle::RadialGradient(gradient)) => {
+                (PathPaintKind::RadialGradient, gradient.append_to(payload))
+            }
+            Self::PaintStyle(PaintStyle::Pattern {
+                tile_records,
+                tile_rect,
+                content_scale,
+                pattern_transform,
+            }) => {
+                let pattern = PathPattern {
+                    tile: payload.append_data(tile_records, super::builder::COMMAND_ALIGNMENT),
+                    tile_rect: *tile_rect,
+                    content_scale: *content_scale,
+                    transform: *pattern_transform,
+                };
+                (PathPaintKind::Pattern, payload.append_objects([pattern]))
+            }
+        };
+        PathPaint {
+            kind,
+            style,
+            ..PathPaint::default()
+        }
+    }
 }
 
 pub struct FillPathParams<'a> {
@@ -293,10 +248,21 @@ pub struct StrokePathParams<'a> {
     pub should_anti_alias: ShouldAntiAlias,
 }
 
+fn font_smoothing_of_style(value: u8) -> FontSmoothing {
+    match value {
+        font_smoothing::NONE => FontSmoothing::None,
+        font_smoothing::ANTIALIASED => FontSmoothing::Antialiased,
+        font_smoothing::SUBPIXEL_ANTIALIASED => FontSmoothing::SubpixelAntialiased,
+        _ => FontSmoothing::Auto,
+    }
+}
+
 pub struct GlyphRunForRecording<Glyphs: IntoIterator<Item = DisplayListGlyph>> {
     pub font_smoothing: u8,
     pub font_id: FontResourceId,
     pub glyphs: Glyphs,
+    /// How much the glyphs and their positions are drawn narrower than they are shaped.
+    pub horizontal_scale: f32,
 }
 
 pub struct IsolatedGroupEffects {
@@ -551,41 +517,15 @@ impl DisplayListRecorder {
     /// A gradient paint style resolves stop by stop, like a gradient-painted rectangle; a pattern's colors live in
     /// its tile records, which were already filtered when they were recorded.
     fn resolve_paint_style(&mut self, style: &PaintStyle, force_dark_role: ForceDarkRole) -> Option<PaintStyle> {
+        let mut resolve_gradient = |gradient: &PathGradientData| {
+            Some(PathGradientData {
+                color_stops: self.resolve_color_stops(&gradient.color_stops, force_dark_role)?,
+                ..gradient.clone()
+            })
+        };
         match style {
-            PaintStyle::LinearGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
-                start_point,
-                end_point,
-            } => Some(PaintStyle::LinearGradient {
-                gradient_transform: *gradient_transform,
-                spread_method: *spread_method,
-                color_space: *color_space,
-                color_stops: self.resolve_color_stops(color_stops, force_dark_role)?,
-                start_point: *start_point,
-                end_point: *end_point,
-            }),
-            PaintStyle::RadialGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
-                start_center,
-                start_radius,
-                end_center,
-                end_radius,
-            } => Some(PaintStyle::RadialGradient {
-                gradient_transform: *gradient_transform,
-                spread_method: *spread_method,
-                color_space: *color_space,
-                color_stops: self.resolve_color_stops(color_stops, force_dark_role)?,
-                start_center: *start_center,
-                start_radius: *start_radius,
-                end_center: *end_center,
-                end_radius: *end_radius,
-            }),
+            PaintStyle::LinearGradient(gradient) => resolve_gradient(gradient).map(PaintStyle::LinearGradient),
+            PaintStyle::RadialGradient(gradient) => resolve_gradient(gradient).map(PaintStyle::RadialGradient),
             PaintStyle::Pattern { .. } => None,
         }
     }
@@ -714,18 +654,6 @@ impl DisplayListRecorder {
         );
     }
 
-    fn resolve_paint(
-        payload: &mut CommandPayloadBuilder,
-        paint: &PaintStyleOrColor,
-    ) -> (PathPaintKind, Color, DisplayListPaintStyle) {
-        match paint {
-            PaintStyleOrColor::Color(color) => (PathPaintKind::Color, *color, DisplayListPaintStyle::default()),
-            PaintStyleOrColor::PaintStyle(style) => {
-                (PathPaintKind::PaintStyle, Color::default(), style.append_to(payload))
-            }
-        }
-    }
-
     pub fn fill_path(&mut self, params: FillPathParams<'_>) {
         self.fill_path_scaled(params, 1.0, None);
     }
@@ -758,14 +686,12 @@ impl DisplayListRecorder {
         let scratch = std::mem::take(&mut self.scratch_inline_payload);
         let mut payload = CommandPayloadBuilder::new_with_buffer::<FillPath>(&self.builder, scratch);
         let path_data = payload.append_path_scaled(params.path, scale);
-        let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
+        let paint = resolved_paint.append_to(&mut payload);
         let command = FillPath {
             path_bounding_rect,
             path_data,
             opacity: params.opacity,
-            paint_kind,
-            color,
-            paint_style,
+            paint,
             winding_rule: params.winding_rule,
             should_anti_alias: params.should_anti_alias,
         };
@@ -812,8 +738,8 @@ impl DisplayListRecorder {
         let scratch = std::mem::take(&mut self.scratch_inline_payload);
         let mut payload = CommandPayloadBuilder::new_with_buffer::<StrokePath>(&self.builder, scratch);
         let path_data = payload.append_path_scaled(params.path, scale);
-        let dash_array = payload.append_f32s(params.dash_array);
-        let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
+        let dash_array = payload.append_slice(params.dash_array);
+        let paint = resolved_paint.append_to(&mut payload);
         let command = StrokePath {
             cap_style: params.cap_style,
             join_style: params.join_style,
@@ -823,9 +749,7 @@ impl DisplayListRecorder {
             path_bounding_rect,
             path_data,
             opacity: params.opacity,
-            paint_kind,
-            color,
-            paint_style,
+            paint,
             thickness: params.thickness,
             should_anti_alias: params.should_anti_alias,
         };
@@ -841,18 +765,21 @@ impl DisplayListRecorder {
         self.append_command(&DrawEllipse { rect, color, thickness }, &[]);
     }
 
-    fn resolve_backdrop_color(&mut self, blend: ImageBlend) -> OptionalColor {
-        blend
-            .isolated_backdrop_color
-            .map(|color| self.resolve_color(color, ForceDarkRole::Background))
-            .into()
+    fn resolve_blend(&mut self, blend: Blend) -> Blend {
+        let backdrop_color = blend.isolated_backdrop_color();
+        Blend {
+            isolated_backdrop_color: backdrop_color.map_or(Color::TRANSPARENT, |color| {
+                self.resolve_color(color, ForceDarkRole::Background)
+            }),
+            ..blend
+        }
     }
 
     pub fn fill_rect_with_linear_gradient(
         &mut self,
-        gradient_rect: IntRect,
+        gradient_rect: FloatRect,
         data: &LinearGradientData,
-        blend: ImageBlend,
+        blend: Blend,
         force_dark_role: ForceDarkRole,
     ) {
         if gradient_rect.is_empty() {
@@ -869,8 +796,7 @@ impl DisplayListRecorder {
             first_stop_position: data.first_stop_position,
             repeat_length: data.repeat_length,
             interpolation_method: data.interpolation_method,
-            compositing_and_blending_operator: blend.operator,
-            isolated_backdrop_color: self.resolve_backdrop_color(blend),
+            blend: self.resolve_blend(blend),
         };
         self.append_command(&command, payload.inline_data());
     }
@@ -879,8 +805,8 @@ impl DisplayListRecorder {
         &mut self,
         rect: IntRect,
         data: &ConicGradientData,
-        position: IntPoint,
-        blend: ImageBlend,
+        position: FloatPoint,
+        blend: Blend,
         force_dark_role: ForceDarkRole,
     ) {
         if rect.is_empty() {
@@ -898,8 +824,7 @@ impl DisplayListRecorder {
             repeat_length: data.repeat_length,
             interpolation_method: data.interpolation_method,
             position,
-            compositing_and_blending_operator: blend.operator,
-            isolated_backdrop_color: self.resolve_backdrop_color(blend),
+            blend: self.resolve_blend(blend),
         };
         self.append_command(&command, payload.inline_data());
     }
@@ -908,9 +833,9 @@ impl DisplayListRecorder {
         &mut self,
         rect: IntRect,
         data: &RadialGradientData,
-        center: IntPoint,
-        size: IntSize,
-        blend: ImageBlend,
+        center: FloatPoint,
+        size: FloatSize,
+        blend: Blend,
         force_dark_role: ForceDarkRole,
     ) {
         if rect.is_empty() {
@@ -921,23 +846,24 @@ impl DisplayListRecorder {
         let mut payload = CommandPayloadBuilder::new::<PaintRadialGradient>(&self.builder);
         let color_stops = stops.append_to(&mut payload);
         let command = PaintRadialGradient {
+            start_radius: data.start_radius,
+            end_radius: data.end_radius,
             rect,
             color_stops,
             interpolation_method: data.interpolation_method,
             center,
             size,
-            compositing_and_blending_operator: blend.operator,
-            isolated_backdrop_color: self.resolve_backdrop_color(blend),
+            blend: self.resolve_blend(blend),
         };
         self.append_command(&command, payload.inline_data());
     }
 
-    pub fn draw_rect(&mut self, rect: IntRect, color: Color, rough: bool, force_dark_role: ForceDarkRole) {
+    pub fn draw_rect(&mut self, rect: IntRect, color: Color, force_dark_role: ForceDarkRole) {
         if rect.is_empty() || color.alpha() == 0 {
             return;
         }
         let color = self.resolve_color(color, force_dark_role);
-        self.append_command(&DrawRect { rect, color, rough }, &[]);
+        self.append_command(&DrawRect { rect, color }, &[]);
     }
 
     pub fn draw_composited_context(
@@ -1003,7 +929,7 @@ impl DisplayListRecorder {
         src_rect: Option<FloatRect>,
         frame_id: ImageFrameResourceId,
         scaling_mode: ScalingMode,
-        blend: ImageBlend,
+        blend: Blend,
         force_dark_role: ForceDarkRole,
     ) {
         if dst_rect.is_empty() {
@@ -1012,16 +938,15 @@ impl DisplayListRecorder {
         if src_rect.is_some_and(|src| src.is_empty()) {
             return;
         }
-        let isolated_backdrop_color = self.resolve_backdrop_color(blend);
+        let blend = self.resolve_blend(blend);
         let apply_force_dark = self.force_dark_applies(force_dark_role);
         self.append_command(
             &DrawScaledDecodedImageFrame {
                 dst_rect,
-                src_rect: OptionalFloatRect::from(src_rect),
+                src_rect: src_rect.unwrap_or_default(),
                 frame_id,
                 scaling_mode,
-                compositing_and_blending_operator: blend.operator,
-                isolated_backdrop_color,
+                blend,
                 apply_force_dark,
                 force_dark_as_fill: force_dark_role == ForceDarkRole::BackgroundFill,
             },
@@ -1038,13 +963,13 @@ impl DisplayListRecorder {
         scaling_mode: ScalingMode,
         repeat_x: bool,
         repeat_y: bool,
-        blend: ImageBlend,
+        blend: Blend,
         force_dark_role: ForceDarkRole,
     ) {
         if dst_rect.is_empty() || clip_rect.is_empty() {
             return;
         }
-        let isolated_backdrop_color = self.resolve_backdrop_color(blend);
+        let blend = self.resolve_blend(blend);
         let apply_force_dark = self.force_dark_applies(force_dark_role);
         self.append_command(
             &DrawRepeatedDecodedImageFrame {
@@ -1056,8 +981,7 @@ impl DisplayListRecorder {
                     x: repeat_x,
                     y: repeat_y,
                 },
-                compositing_and_blending_operator: blend.operator,
-                isolated_backdrop_color,
+                blend,
                 apply_force_dark,
                 force_dark_as_fill: force_dark_role == ForceDarkRole::BackgroundFill,
             },
@@ -1205,7 +1129,7 @@ impl DisplayListRecorder {
         tile_size: IntSize,
         tile_step: FloatSize,
         scaling_mode: ScalingMode,
-        blend: ImageBlend,
+        blend: Blend,
         repeat: Repeat,
     ) {
         debug_assert_eq!(self.context, group.context);
@@ -1219,8 +1143,7 @@ impl DisplayListRecorder {
             tile_step,
             tile: self.builder.group_content_span(&group.group),
             scaling_mode,
-            compositing_and_blending_operator: blend.operator,
-            isolated_backdrop_color: self.resolve_backdrop_color(blend),
+            blend: self.resolve_blend(blend),
             repeat,
         };
         self.builder
@@ -1232,36 +1155,33 @@ impl DisplayListRecorder {
     pub fn draw_tiled_decoded_image_frame(
         &mut self,
         tile_rect: FloatRect,
-        clip_rect: IntRect,
+        painted_rect: FloatRect,
         src_rect: FloatRect,
         tile_step: FloatSize,
         frame_id: ImageFrameResourceId,
         scaling_mode: ScalingMode,
-        tile_count_x: Option<u32>,
-        tile_count_y: Option<u32>,
+        repeat: Repeat,
         force_dark_role: ForceDarkRole,
     ) {
-        if tile_rect.is_empty() || clip_rect.is_empty() || src_rect.is_empty() {
+        if tile_rect.is_empty() || painted_rect.is_empty() || src_rect.is_empty() {
             return;
         }
         let apply_force_dark = self.force_dark_applies(force_dark_role);
         self.append_command(
             &DrawTiledDecodedImageFrame {
                 tile_rect,
-                clip_rect,
+                painted_rect,
                 src_rect,
                 tile_step,
                 frame_id,
                 scaling_mode,
-                tile_count_x: OptionalU32::from(tile_count_x),
-                tile_count_y: OptionalU32::from(tile_count_y),
+                repeat,
                 apply_force_dark,
             },
             &[],
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_line(
         &mut self,
         from: IntPoint,
@@ -1269,14 +1189,12 @@ impl DisplayListRecorder {
         color: Color,
         thickness: i32,
         style: LineStyle,
-        alternate_color: Color,
         force_dark_role: ForceDarkRole,
     ) {
         if color.alpha() == 0 || thickness == 0 {
             return;
         }
         let color = self.resolve_color(color, force_dark_role);
-        let alternate_color = self.resolve_color(alternate_color, force_dark_role);
         self.append_command(
             &DrawLine {
                 color,
@@ -1284,7 +1202,6 @@ impl DisplayListRecorder {
                 to,
                 thickness,
                 style,
-                alternate_color,
             },
             &[],
         );
@@ -1316,13 +1233,14 @@ impl DisplayListRecorder {
         let glyph_bounding_rect = glyph_bounding_rect.inflated_edges(margin, margin, margin, margin);
         let command = DrawGlyphRun {
             stroke_width,
-            font_smoothing: run.font_smoothing,
+            font_smoothing: font_smoothing_of_style(run.font_smoothing),
             font_id: run.font_id,
             glyphs,
             rect,
             glyph_bounding_rect,
             translation: baseline_start,
             scale: scale as f32,
+            horizontal_scale: run.horizontal_scale,
             color,
             orientation,
         };
@@ -1348,7 +1266,7 @@ impl DisplayListRecorder {
     pub fn paint_path_box_shadow(
         &mut self,
         color: Color,
-        blur_radius: i32,
+        blur_radius: f32,
         spread_distance: f32,
         offset: FloatPoint,
         shape_path: &libgfx_rust::path::Path,
@@ -1400,7 +1318,7 @@ impl DisplayListRecorder {
             ..*layer
         }));
         let command = PaintTextShadow {
-            font_smoothing: run.font_smoothing,
+            font_smoothing: font_smoothing_of_style(run.font_smoothing),
             font_id: run.font_id,
             glyphs,
             layers,
@@ -1408,6 +1326,7 @@ impl DisplayListRecorder {
             rect,
             translation,
             scale: glyph_run_scale as f32,
+            horizontal_scale: run.horizontal_scale,
             orientation,
         };
         self.append_command(&command, payload.inline_data());

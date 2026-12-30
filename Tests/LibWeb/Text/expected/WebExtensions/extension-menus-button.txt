@@ -1,18 +1,74 @@
+create without an ID: menus.create requires an id for non-persistent background scripts.
+The "tab" context requires the "tabs" permission.
+The "bookmark" context requires the "bookmarks" permission.
 page: Page, All
+    shown: {"menuIds":["page","all"],"contexts":["page","all"],"viewType":"tab","editable":false,"frameId":0}
+link without host access: All
+    shown: {"menuIds":["all"],"contexts":["editable","link","selection","all"],"viewType":"tab","editable":true,"frameId":0}
+hidden when replaced: []
 button: Box, First (checked), Second, ---, Parent, Child (child), Off (disabled)
     of other extensions: false
+    shown: {"menuIds":["box","first","second","separator","parent","child","off"],"contexts":["action","all"],"editable":false}
+hidden when opening a button menu: []
 click Box: ""
 onClicked: {"menuItemId":"box","editable":false,"wasChecked":false,"checked":true,"modifiers":[],"button":0}, tab: true
+hidden after a click: []
 click Second: ""
 onClicked: {"menuItemId":"second","editable":false,"wasChecked":false,"checked":true,"modifiers":["Shift","Alt","Command"],"button":0}, tab: true
 button after clicks: Box (checked), First, Second (checked), ---, Parent, Child (child), Off (disabled)
     of other extensions: false
+    shown: {"menuIds":["box","first","second","separator","parent","child","off"],"contexts":["action","all"],"editable":false}
 click Child: ""
 onClicked: {"menuItemId":"child","parentMenuItemId":"parent","editable":false,"modifiers":[],"button":0}, tab: true
+action clicks: same tab
+tab: This tab
+    shown: {"menuIds":["tab"],"contexts":["tab"],"editable":false}
+click This tab: ""
+onClicked: {"menuItemId":"tab","editable":false,"modifiers":[],"button":0}, tab: true
+action clicks: none
+tools: Run extension
+    shown: {"menuIds":["tools"],"contexts":["tools_menu"],"editable":false}
+click Run extension: ""
+onClicked: {"menuItemId":"tools","editable":false,"modifiers":[],"button":0}, tab: true
+action clicks: same tab
+button before update: Box (checked), First, Second (checked), ---, Parent, Child (child), Off (disabled)
+    of other extensions: false
+    shown: {"menuIds":["box","first","second","separator","parent","child","off"],"contexts":["action","all"],"editable":false}
 update box: undefined
 remove first: undefined
-button after update: Box again (checked), Second (checked), ---, Parent, Child (child), Off (disabled), All
+before refresh: Box (checked), First, Second (checked), ---, Parent, Child (child), Off (disabled)
+refresh: undefined
+after refresh: Box again (checked), Second (checked), ---, Parent, Child (child), Off (disabled), All
+removed before click: The menu has no such item
+still disabled: The item is gone
+click Child: ""
+onClicked: {"menuItemId":"child","parentMenuItemId":"parent","editable":false,"modifiers":[],"button":0}, tab: true
+action clicks: same tab
+click Box again: ""
+onClicked: {"menuItemId":"box","editable":false,"wasChecked":true,"checked":false,"modifiers":[],"button":0}, tab: true
+button after update: Box again, Second (checked), ---, Parent, Child (child), Off (disabled), All
     of other extensions: false
+    shown: {"menuIds":["box","second","separator","parent","child","off","all"],"contexts":["action","all"],"editable":false}
+previous opening: The menu has no such item
 removeAll: undefined
-button after removeAll: 
+refresh: undefined
+after removing all: (empty)
+button after removeAll: (empty)
     of other extensions: false
+    shown: {"menuIds":[],"contexts":["action","all"],"editable":false}
+page with view filters: Any, Document
+    shown: {"menuIds":["Any","Document"],"contexts":["page","all"],"viewType":"tab","editable":false,"frameId":0}
+button with view filters: Any
+    of other extensions: false
+    shown: {"menuIds":["Any"],"contexts":["action","all"],"editable":false}
+tab strip with view filters: Any
+    shown: {"menuIds":["Any"],"contexts":["tab"],"editable":false}
+invalid remove(): TypeError
+invalid removeAll(): TypeError
+invalid refresh(): TypeError
+add tab view: undefined
+no views: error: viewTypes is not a nonempty list of view types
+unknown view: error: Invalid enumeration value "background" for viewTypes
+page after changing views: Any, Document, Panel
+    shown: {"menuIds":["Any","Document","Panel"],"contexts":["page","all"],"viewType":"tab","editable":false,"frameId":0}
+additional onShown events: 0

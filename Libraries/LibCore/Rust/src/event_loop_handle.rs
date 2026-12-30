@@ -6,7 +6,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::time::Duration;
+use ak::time::{Duration, MonotonicTime};
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -18,7 +18,8 @@ pub type EventLoopTask = Box<dyn FnOnce() + Send>;
 // An event loop runs every task on its one thread, and runs the tasks that were posted to it in the order they were
 // posted in. A task posted with a delay runs once the delay has passed, after the tasks that were due before it.
 pub trait EventLoop: Send + Sync {
-    fn post(&self, task: EventLoopTask);
+    // Returns false if the loop is gone and will never run the task.
+    fn post(&self, task: EventLoopTask) -> bool;
     fn post_after(&self, delay: Duration, task: EventLoopTask);
     fn thread(&self) -> ThreadId;
 }
@@ -117,12 +118,12 @@ impl EventLoopHandle {
         Self { event_loop }
     }
 
-    pub fn post(&self, task: EventLoopTask) {
-        self.event_loop.post(task);
+    pub fn post(&self, task: EventLoopTask) -> bool {
+        self.event_loop.post(task)
     }
 
-    pub fn deferred_invoke(&self, invokee: impl FnOnce() + Send + 'static) {
-        self.post(Box::new(invokee));
+    pub fn deferred_invoke(&self, invokee: impl FnOnce() + Send + 'static) -> bool {
+        self.post(Box::new(invokee))
     }
 
     pub fn post_after(&self, delay: Duration, task: EventLoopTask) {
@@ -194,7 +195,12 @@ impl<T: 'static> LoopBoundWeak<T> {
 struct TimerState {
     active: bool,
     interval: Duration,
-    start_generation: u64,
+    // When the timer times out, if it is active.
+    deadline: MonotonicTime,
+    // The number of the last event that was posted, and when it comes if it is still to come. One that comes before the
+    // deadline of a timer that was restarted posts the next, so that restarting a timer over and over posts no events.
+    last_event: u64,
+    pending_event_time: Option<MonotonicTime>,
 }
 
 struct TimerShared {
@@ -241,7 +247,9 @@ impl Timer {
                 state: Mutex::new(TimerState {
                     active: false,
                     interval,
-                    start_generation: 0,
+                    deadline: MonotonicTime::now(),
+                    last_event: 0,
+                    pending_event_time: None,
                 }),
             }),
         }
@@ -269,9 +277,12 @@ impl Timer {
         TimerShared::restart_while_locked(&self.shared, &mut state, interval);
     }
 
+    pub fn is_active(&self) -> bool {
+        self.shared.state.lock().unwrap().active
+    }
+
     pub fn stop(&self) {
-        let mut state = self.shared.state.lock().unwrap();
-        TimerShared::stop_while_locked(&mut state);
+        self.shared.state.lock().unwrap().active = false;
     }
 }
 
@@ -283,52 +294,54 @@ impl Drop for Timer {
 
 impl TimerShared {
     fn start_while_locked(shared: &Arc<Self>, state: &mut TimerState, interval: Duration) {
-        if state.active {
-            return;
+        if !state.active {
+            Self::restart_while_locked(shared, state, interval);
         }
-        state.interval = interval;
-        Self::post_timeout_while_locked(shared, state, interval);
-        state.active = true;
     }
 
     fn restart_while_locked(shared: &Arc<Self>, state: &mut TimerState, interval: Duration) {
-        if state.active {
-            Self::stop_while_locked(state);
-        }
-        Self::start_while_locked(shared, state, interval);
+        state.active = true;
+        state.interval = interval;
+        state.deadline = MonotonicTime::now() + interval;
+        Self::post_event_while_locked(shared, state, interval);
     }
 
-    fn stop_while_locked(state: &mut TimerState) {
-        if !state.active {
+    fn post_event_while_locked(shared: &Arc<Self>, state: &mut TimerState, delay: Duration) {
+        if state.pending_event_time.is_some_and(|time| time <= state.deadline) {
             return;
         }
-        state.start_generation = state.start_generation.wrapping_add(1);
-        state.active = false;
-    }
-
-    fn post_timeout_while_locked(shared: &Arc<Self>, state: &TimerState, interval: Duration) {
+        state.pending_event_time = Some(state.deadline);
+        state.last_event = state.last_event.wrapping_add(1);
+        let event = state.last_event;
         let weak_shared = Arc::downgrade(shared);
-        let start_generation = state.start_generation;
-        shared.event_loop.post_after(
-            interval,
-            Box::new(move || Self::timer_event(&weak_shared, start_generation)),
-        );
+        shared
+            .event_loop
+            .post_after(delay, Box::new(move || Self::timer_event(&weak_shared, event)));
     }
 
-    fn timer_event(weak_shared: &Weak<Self>, start_generation: u64) {
+    fn timer_event(weak_shared: &Weak<Self>, event: u64) {
         let Some(shared) = weak_shared.upgrade() else {
             return;
         };
         {
             let mut state = shared.state.lock().unwrap();
-            if !state.active || state.start_generation != start_generation {
+            if state.last_event != event {
                 return;
             }
-            if shared.single_shot {
-                Self::stop_while_locked(&mut state);
-            } else {
+            state.pending_event_time = None;
+            if !state.active {
+                return;
+            }
+            let now = MonotonicTime::now();
+            if now < state.deadline {
+                let delay = state.deadline - now;
+                Self::post_event_while_locked(&shared, &mut state, delay);
+                return;
+            }
+            state.active = false;
+            if !shared.single_shot {
                 let interval = state.interval;
-                Self::post_timeout_while_locked(&shared, &state, interval);
+                Self::restart_while_locked(&shared, &mut state, interval);
             }
         }
 
@@ -441,20 +454,37 @@ mod tests {
         assert_eq!(*shared_log.lock().unwrap(), [2, 4, 5]);
     }
 
+    // NB: What a rejected post leaves behind, which only a build that unwinds sees after the panic.
+    #[cfg(panic = "unwind")]
     #[test]
-    fn local_tasks_may_only_be_posted_on_the_thread_of_the_loop() {
+    fn a_local_task_posted_off_the_thread_of_the_loop_is_not_queued() {
         let event_loop = ManuallyPumpedEventLoop::create();
         let handle = event_loop.handle();
         let posted = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    assert!(!handle.is_current());
                     handle.deferred_invoke_local(|| {});
                 })
                 .join()
         });
         assert!(posted.is_err());
         assert_eq!(event_loop.pump(), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn local_tasks_may_only_be_posted_on_the_thread_of_the_loop() {
+        let event_loop = ManuallyPumpedEventLoop::create();
+        let handle = event_loop.handle();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(!handle.is_current());
+                    handle.deferred_invoke_local(|| {});
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     #[test]
@@ -496,18 +526,24 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_bound_value_is_reached_only_on_its_thread() {
-        let value = Arc::new(ThreadBound::new(Rc::new(1)));
+    fn a_thread_bound_value_is_reached_on_its_thread() {
+        let value = ThreadBound::new(Rc::new(1));
         assert_eq!(**value.get(), 1);
-        let reached = std::thread::scope(|scope| {
+        assert_eq!(*value.into_inner(), 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_thread_bound_value_is_reached_only_on_its_thread() {
+        let value = ThreadBound::new(Rc::new(1));
+        std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _ = value.get();
                 })
                 .join()
+                .unwrap();
         });
-        assert!(reached.is_err());
-        assert_eq!(*Arc::into_inner(value).unwrap().into_inner(), 1);
     }
 
     #[test]
@@ -562,18 +598,19 @@ mod tests {
     }
 
     #[test]
+    #[should_panic]
     fn a_loop_bound_weak_reaches_its_value_only_on_the_thread_of_the_loop() {
         let event_loop = ManuallyPumpedEventLoop::create();
         let value = Rc::new(());
         let weak = LoopBoundWeak::new(event_loop.handle(), Rc::downgrade(&value));
-        let reached = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _ = weak.upgrade();
                 })
                 .join()
+                .unwrap();
         });
-        assert!(reached.is_err());
     }
 
     #[test]
@@ -678,6 +715,27 @@ mod tests {
         timer.restart_with_interval(Duration::zero());
         event_loop.pump();
         assert_eq!(timeouts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_timer_that_is_restarted_waits_with_one_event() {
+        let event_loop = ManuallyPumpedEventLoop::create();
+        let interval = Duration::from_milliseconds(30);
+        let (timer, timeouts) = counting_timer(&event_loop, true, interval);
+
+        let mut last_restart = MonotonicTime::now();
+        let mut event_count = 0;
+        for _ in 0..100 {
+            last_restart = MonotonicTime::now();
+            timer.restart();
+            event_count += event_loop.pump();
+        }
+        while timeouts.load(Ordering::SeqCst) == 0 {
+            event_count += event_loop.pump_waiting_for_tasks(TEST_TIME_LIMIT);
+        }
+        assert!(MonotonicTime::now() - last_restart >= interval);
+        assert!(event_count < 50, "{event_count} events");
+        assert!(!timer.is_active());
     }
 
     #[test]

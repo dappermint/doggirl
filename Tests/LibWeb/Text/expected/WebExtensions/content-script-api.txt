@@ -1,9 +1,10 @@
 page: browser undefined, chrome keys [loadTimes,csi,app]
 browser: extension, i18n, runtime, storage
-runtime: OnInstalledReason, OnRestartRequiredReason, PlatformArch, PlatformOs, RequestUpdateCheckStatus, connect, getManifest, getURL, getVersion, id, lastError, onConnect, onMessage, sendMessage
+runtime: OnInstalledReason, OnRestartRequiredReason, PlatformArch, PlatformOs, RequestUpdateCheckStatus, connect, getDocumentId, getFrameId, getManifest, getURL, getVersion, id, lastError, onConnect, onMessage, sendMessage
 chrome: extension, i18n, runtime, storage
 getURL: moz-extension://c0ffee00-0000-4000-8000-000000000001/page.html
 i18n: Hello, content script!
+i18n.detectLanguage(): {"isReliable":false,"languages":[]}
 i18n.getAcceptLanguages(): true
 i18n.getPreferredSystemLanguages(): ["en-US"]
 echo: hello
@@ -13,13 +14,32 @@ storage: "stored"
 storage.session: object
 storage areas that changed: local, local
 getManifest: Basic test extension
+content script URLs: moz-extension://c0ffee00-0000-4000-8000-000000000001/content/end.js, moz-extension://c0ffee00-0000-4000-8000-000000000001/content/style.css
 port: from a content script, sender tab object
+port and message from same document: true
+sender lifecycle: message active, port active
 frame sender: url true, frameId true
-to the top frame: {"answer":"top","fromExtensionPage":true,"senderId":true}
-to the frame: {"answer":"frame","fromExtensionPage":true,"senderId":true}
+frame lifecycle: active
+distinct documents: true
+new document after navigation: true
+missing message: true
+string tab ID: true
+misspelled frame: true
+non-finite frame: true
+Map as options: true
+extra options: true
+to the top frame: {"answer":"top","fromExtensionPage":true,"senderId":true,"senderDocumentId":"string","senderOrigin":true}
+to the frame: {"answer":"frame","fromExtensionPage":true,"senderId":true,"senderDocumentId":"string","senderOrigin":true}
 to the frame, only to frame 0: undefined
+to the frame's document: {"answer":"frame","fromExtensionPage":true,"senderId":true,"senderDocumentId":"string","senderOrigin":true}
+to the frame's document, answered by top: undefined
+to the frame's document in frame 0: error: Could not establish connection. Receiving end does not exist.
+to the replaced document: error: Could not establish connection. Receiving end does not exist.
+to an empty document ID: error: Could not establish connection. Receiving end does not exist.
 to a tab without content scripts: error: Could not establish connection. Receiving end does not exist.
 to no tab: error: Invalid tab ID: 1125899906842624
-port to the top frame: {"answer":"top","message":"hello","name":"to the top frame","fromExtensionPage":true}
-port to a document: documentId is not supported
+port to the top frame: {"answer":"top","message":"hello","name":"to the top frame","fromExtensionPage":true,"senderDocumentId":"string","senderOrigin":true}
+port to a document: frame
+port to an empty document ID: Could not establish connection. Receiving end does not exist.
+port to a missing document: Could not establish connection. Receiving end does not exist.
 port to a tab without content scripts: Could not establish connection. Receiving end does not exist.

@@ -4,68 +4,33 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::intl::segment_iterator::SegmentIterator;
 use crate::runtime::intl::segmenter::{Direction, create_segment_data_object, find_boundary};
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::object::define_prototype;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::utf16::Utf16View;
 
-/// 19.6.2 The %IntlSegmentIteratorPrototype% Object, https://tc39.es/ecma402/#sec-%intlsegmentiteratorprototype%-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct SegmentIteratorPrototype {
-    base: Object,
-}
-
-define_object_class!(SegmentIteratorPrototype, extends: [Object], methods: {
-    initialize: SegmentIteratorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 19.6.2 The %IntlSegmentIteratorPrototype% Object, https://tc39.es/ecma402/#sec-%intlsegmentiteratorprototype%-object
+define_prototype!(SegmentIteratorPrototype, prototype: |vm, realm| realm.intrinsics().iterator_prototype(vm));
 
 impl SegmentIteratorPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SegmentIteratorPrototype> {
-        realm.create_prototype_object(vm, |_| SegmentIteratorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.intrinsics().iterator_prototype(vm)),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 19.6.2.2 %IntlSegmentIteratorPrototype% [ %Symbol.toStringTag% ], https://tc39.es/ecma402/#sec-%intlsegmentiteratorprototype%.%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Segmenter String Iterator")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Segmenter String Iterator");
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.next,
-            raw_native!(SegmentIteratorPrototype::next),
-            0,
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
-            None,
+            &[(&NAMES.next, raw_native!(SegmentIteratorPrototype::next), 0)],
         );
     }
 

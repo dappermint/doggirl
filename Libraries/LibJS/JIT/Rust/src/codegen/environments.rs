@@ -46,7 +46,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             cache,
             environment,
             object,
-            temp,
+            ..
         } = registers;
 
         let (realm, executable) = (self.input(node, context), self.input(node, context + 1));
@@ -82,7 +82,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             environment_binding,
         );
         let expected = Address::new(cache, layout.global_variable_cache_dictionary_generation as i32);
-        self.branch_unless_dictionary_generation_is(scratch, expected, [temp, scratch], environment_binding);
+        self.branch_unless_dictionary_generation_is(scratch, expected, scratch, environment_binding);
         Ok(registers)
     }
 
@@ -105,16 +105,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Puts the index of the global declarative environment binding the
     /// cache is for in `temp`, or branches to `slow` if it is for none.
     fn load_global_binding_index(&mut self, registers: &GlobalRegisters, slow: Label) {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
-        self.masm.load8(
-            scratch,
+        self.masm.branch_test8_memory(
+            Condition::Zero,
             &Address::new(
                 registers.cache,
                 layout.global_variable_cache_has_environment_binding as i32,
             ),
+            u8::MAX,
+            slow,
         );
-        self.masm.branch_test32(Condition::Zero, scratch, 0xFF, slow);
         self.masm.load32(
             registers.temp,
             &Address::new(
@@ -150,11 +150,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let slow = failure.0;
         let environment_binding = self.masm.new_label();
         let registers = self.emit_global_variable_prologue(node, 0, cache_index, environment_binding, slow)?;
-        let object = registers.object;
+        let (object, temp) = (registers.object, registers.temp);
 
         let property = self.global_property_address(&registers);
         self.masm.load64(object, &property);
-        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, slow);
+        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, temp, slow);
         self.masm.move64(output, object);
         self.masm.jump(done);
 
@@ -186,13 +186,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let property = self.global_property_address(&registers);
         // NB: The address uses `temp` and the scratch register; `object` is free.
         self.masm.load64(object, &property);
-        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, slow);
-        self.masm.load8(
-            object,
+        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, object, slow);
+        self.masm.branch_test8_memory(
+            Condition::Zero,
             &Address::new(cache, layout.global_variable_cache_writes_data_property as i32),
+            u8::MAX,
+            slow,
         );
-        self.masm.branch_test32(Condition::Zero, object, 0xFF, slow);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(stored);
 
         self.masm.bind(environment_binding);
@@ -201,10 +202,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.load64(object, &binding);
         self.masm
             .branch64_imm(Condition::Equal, object, value::EMPTY as i64, slow);
-        self.masm.store64(&binding, source);
+        self.store_value_in_cell(&binding, source);
         self.masm.bind(stored);
-        self.masm.move_imm32(output, 1);
-        self.bind_probe_failure(output, 0, failure, done);
+        self.finish_store_probe(output, failure, done);
         Ok(())
     }
 }

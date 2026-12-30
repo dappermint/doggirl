@@ -14,11 +14,11 @@ use super::buffer_source::{destination_bytes, source_bytes, write_checked};
 use super::byte_ranges::size_of_zero_filled_texture;
 use super::constants::{
     GL_ALPHA, GL_FLOAT, GL_HALF_FLOAT_OES, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LUMINANCE,
-    GL_LUMINANCE_ALPHA, GL_OUT_OF_MEMORY, GL_RGB, GL_RGBA, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT_4_4_4_4,
+    GL_LUMINANCE_ALPHA, GL_OUT_OF_MEMORY, GL_RGB, GL_RGBA, GL_RGBA32F, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT_4_4_4_4,
     GL_UNSIGNED_SHORT_5_5_5_1, GL_UNSIGNED_SHORT_5_6_5,
 };
 use super::proxy::recorder::Proxy;
-use super::state::{RenderingContext, TextureTargets, UploadSource, Version, WebGL1};
+use super::state::{RenderingContext, TextureTargets, UploadSource, Version, WebGL1, WebGLVersion};
 use super::types::Float32List;
 use super::web_gl_uniform_location::WebGLUniformLocation;
 use crate::bindings::WebIdlResult;
@@ -97,6 +97,12 @@ impl RenderingContext<WebGL1> {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
         };
+        if r#type == GL_FLOAT
+            && !matches!(view, ArrayBufferView::TypedArray(array) if array.kind() == TypedArrayKind::Float32Array)
+        {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        }
         let Ok(destination_bytes) = destination_bytes(&view, 0) else {
             self.set_error(GL_INVALID_OPERATION);
             return Ok(());
@@ -133,12 +139,18 @@ impl RenderingContext<WebGL1> {
         if !self.validate_texture_upload_type(r#type, pixels) {
             return Ok(());
         }
+        if !self.accepts_internal_format(internalformat) {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(());
+        }
+        let internalformat = self.color_renderable_internal_format(internalformat, format, r#type);
         if let Some(pixels) = pixels {
             let Ok(texture_data) = self.texture_data_for_2d_upload(pixels, 0, width, height, format, r#type) else {
                 self.set_error(GL_INVALID_OPERATION);
                 return Ok(());
             };
             let buf_size = texture_data.gl_size();
+            self.count_texture_image(target, level, (width, height, 1), format, r#type);
             // SAFETY: Recording the command neither runs script nor allocates a cell.
             unsafe {
                 self.upload_texture_data(&texture_data, |texture_data| {
@@ -162,6 +174,7 @@ impl RenderingContext<WebGL1> {
         // https://registry.khronos.org/webgl/specs/latest/1.0/#TEXIMAGE2D
         // If pixels is null, a buffer of sufficient size initialized to 0 is passed.
         if r#type == GL_FLOAT || r#type == GL_HALF_FLOAT_OES {
+            self.count_texture_image(target, level, (width, height, 1), format, r#type);
             self.proxy.tex_image2d_robust_angle(
                 target,
                 level,
@@ -200,6 +213,7 @@ impl RenderingContext<WebGL1> {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
         };
+        self.count_texture_image(target, level, (width, height, 1), format, r#type);
         let zeroes = vec![0; size.get()];
         self.proxy.tex_image2d_robust_angle(
             target,
@@ -426,6 +440,7 @@ impl<V: Version> RenderingContext<V> {
         size: i64,
         usage: u32,
     ) -> WebIdlResult<()> {
+        self.count_buffer_memory(target, size);
         self.proxy.buffer_data(target, size, None, usage);
         Ok(())
     }
@@ -460,6 +475,7 @@ impl<V: Version> RenderingContext<V> {
             return;
         };
         let size = i64::from(bytes.gl_size());
+        self.count_buffer_memory(target, size);
         // SAFETY: Recording the command neither runs script nor allocates a cell.
         unsafe {
             self.upload_through_nullable_pointer(&bytes, |bytes| {
@@ -500,6 +516,26 @@ impl<V: Version> RenderingContext<V> {
         }
     }
 
+    fn accepts_internal_format(&self, internalformat: i32) -> bool {
+        self.version() != WebGLVersion::WebGL1
+            || matches!(
+                internalformat.cast_unsigned(),
+                GL_ALPHA | GL_LUMINANCE | GL_LUMINANCE_ALPHA | GL_RGB | GL_RGBA
+            )
+    }
+
+    fn color_renderable_internal_format(&self, internalformat: i32, format: u32, r#type: u32) -> i32 {
+        // ANGLE only renders to a floating-point texture that has a sized internal format.
+        if internalformat == GL_RGBA.cast_signed()
+            && format == GL_RGBA
+            && r#type == GL_FLOAT
+            && self.extension_enabled("WEBGL_color_buffer_float")
+        {
+            return GL_RGBA32F.cast_signed();
+        }
+        internalformat
+    }
+
     pub(crate) fn tex_image2d_with_source(
         &self,
         _: &BrandedCallContext<'_>,
@@ -513,9 +549,15 @@ impl<V: Version> RenderingContext<V> {
         if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::Image(&source))? {
             return Ok(());
         }
+        if !self.accepts_internal_format(internalformat) {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(());
+        }
         let Some((frame, upload)) = self.read_texture_image_source(&source, format, r#type)? else {
             return Ok(());
         };
+        let internalformat = self.color_renderable_internal_format(internalformat, format, r#type);
+        self.count_texture_image_from_frame(target, level, &source, &frame, format, r#type);
         self.proxy
             .tex_image2d_from_bitmap(target, level, internalformat, format, r#type, frame, upload);
         Ok(())
@@ -567,6 +609,7 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         };
         let size = bytes.gl_size();
+        self.count_texture_image_of_size(target, level, usize::try_from(size).ok());
         // SAFETY: Recording the command neither runs script nor allocates a cell.
         unsafe {
             self.upload(&bytes, |bytes| {

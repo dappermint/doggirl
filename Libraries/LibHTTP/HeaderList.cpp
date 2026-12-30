@@ -167,37 +167,9 @@ void HeaderList::set(Header header)
     }
 }
 
-// https://fetch.spec.whatwg.org/#concept-header-list-combine
-void HeaderList::combine(Header header)
-{
-    // 1. If list contains name, then set the value of the first such header to its value, followed by 0x2C 0x20,
-    //    followed by value.
-    auto matching_header = m_headers.first_matching([&](auto const& existing_header) {
-        return existing_header.name.equals_ignoring_ascii_case(header.name);
-    });
-
-    if (matching_header.has_value()) {
-        matching_header->value = ByteString::formatted("{}, {}", matching_header->value, header.value);
-    }
-    // 2. Otherwise, append (name, value) to list.
-    else {
-        append(move(header));
-    }
-}
-
 static void append_byte_string_from_ffi(void* ctx, ReadonlyBytes bytes)
 {
     static_cast<Vector<ByteString>*>(ctx)->append(ByteString { bytes });
-}
-
-// https://fetch.spec.whatwg.org/#concept-header-list-sort-and-combine
-Vector<Header> HeaderList::sort_and_combine() const
-{
-    Vector<Header> headers;
-    FFI::http_header_list_sort_and_combine(lend_to_ffi(m_headers).span(), &headers, [](void* ctx, ReadonlyBytes name, ReadonlyBytes value) {
-        static_cast<Vector<Header>*>(ctx)->empend(ByteString { name }, ByteString { value });
-    });
-    return headers;
 }
 
 // https://fetch.spec.whatwg.org/#extract-header-list-values
@@ -228,19 +200,6 @@ Variant<Empty, u64, HeaderList::ExtractLengthFailure> HeaderList::extract_length
         return ExtractLengthFailure {};
     }
     VERIFY_NOT_REACHED();
-}
-
-// https://wicg.github.io/background-fetch/#extract-content-range-values
-Variant<HeaderList::ContentRangeValues, HeaderList::ExtractContentRangeFailure> HeaderList::extract_content_range_values() const
-{
-    auto values = FFI::http_header_list_extract_content_range_values(lend_to_ffi(m_headers).span());
-    if (!values.is_valid)
-        return ExtractContentRangeFailure {};
-    return ContentRangeValues {
-        .first_byte_pos = values.first_byte_pos,
-        .last_byte_pos = values.last_byte_pos,
-        .complete_length = values.has_complete_length ? Optional<u64> { values.complete_length } : Optional<u64> {},
-    };
 }
 
 // Non-standard

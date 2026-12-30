@@ -7,24 +7,25 @@
 //! The records an SVG image's document was recorded as, and how a tape that names them takes them into the payloads
 //! of the commands that paint them, which is the form the compositor replays a tape in.
 
+use crate::painting::display_list::IntoBytes;
 use crate::painting::display_list::builder::{
     COMMAND_ALIGNMENT, HEADER_SIZE, RecordedDisplayList, append_record, for_each_command, read_command, read_header,
 };
 use crate::painting::display_list::chunks::{Chunk, DisplayListChunk};
 use crate::painting::display_list::commands::{
-    DeclareMaskContent, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType, DisplayListDataSpan,
-    DisplayListGradientColorStops, DisplayListGradientPaintStyle, DisplayListInlineClip, DisplayListPaintStyle,
-    DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillPath, FillRect, FillRectWithRoundedCorners,
-    INLINE_CLIP_ENTRY_SIZE, ImageFrameResourceId, PaintVectorImage, StrokePath,
+    Blend, DeclareMaskContent, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
+    DisplayListDataSpan, DisplayListInlineClip, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillPath,
+    FillRect, FillRectWithRoundedCorners, INLINE_CLIP_ENTRY_SIZE, ImageFrameResourceId, PaintVectorImage, PathPaint,
+    PathPaintKind, PathPattern, StrokePath,
 };
-use crate::painting::display_list::ffi_bytes::FfiBytes;
 use crate::painting::display_list::ids::allocate_display_list_id;
 use crate::painting::display_list::nested_records::for_each_nested_record_span;
-use crate::painting::display_list::recorder::{DisplayListRecorder, ImageBlend};
+use crate::painting::display_list::recorder::DisplayListRecorder;
 use crate::painting::display_list::summary::{
     records_blend_with_content_painted_before_them, vector_image_records_require_direct_replay,
 };
 use crate::painting::display_list_resources::DisplayListResources;
+use crate::painting::drawn_image::DrawnImage;
 use crate::painting::force_dark::ForceDarkRole;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{CompositingAndBlendingOperator, FloatRect, FloatSize, IntSize, MaskKind, ScalingMode};
@@ -32,7 +33,6 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The records an SVG image's document was recorded as, which name no visual context, and what they draw. They hold
 /// the records of the SVG images that the image itself draws.
@@ -40,9 +40,6 @@ pub(crate) struct VectorImageRecords {
     id: u64,
     pub(crate) records: Vec<u8>,
     pub(crate) requires_direct_replay: bool,
-    /// Whether force dark inverts the image as a whole, as it does a raster image it classifies so: the host classifies
-    /// the image once its records are kept, before any recording draws them.
-    pub(crate) force_dark: AtomicBool,
     /// The fonts and image frames the records draw.
     pub(crate) resources: DisplayListResources,
 }
@@ -68,13 +65,14 @@ impl VectorImageRecords {
         if records_blend_with_content_painted_before_them(&records) {
             records = records_in_isolated_group(&records, viewport_size);
         }
+        // The records live as long as the image does, and were reserved for every image they might name.
+        records.shrink_to_fit();
         let mut drawn = DisplayListResources::default();
-        drawn.include_fonts_and_image_frames(&resources.with_vector_image_resources());
+        drawn.include_fonts_and_images(&resources.with_vector_image_resources());
         Arc::new(Self {
             id: allocate_display_list_id(),
             requires_direct_replay: vector_image_records_require_direct_replay(&records),
             records,
-            force_dark: AtomicBool::new(false),
             resources: drawn,
         })
     }
@@ -87,17 +85,16 @@ impl VectorImageRecords {
             None,
             ImageFrameResourceId(frame.id()),
             ScalingMode::Bilinear,
-            ImageBlend::NORMAL,
+            Blend::NORMAL,
             ForceDarkRole::None,
         );
         let mut resources = DisplayListResources::default();
-        resources.image_frames.insert(frame.id(), frame);
+        resources.images.insert(frame.id(), DrawnImage::Frame(frame));
         Arc::new(Self {
             id: allocate_display_list_id(),
             records: recorder.into_builder().finish().bytes,
             // A raster of the records would hold the pixels the frame holds already.
             requires_direct_replay: true,
-            force_dark: AtomicBool::new(false),
             resources,
         })
     }
@@ -108,7 +105,6 @@ impl VectorImageRecords {
             id: allocate_display_list_id(),
             records: Vec::new(),
             requires_direct_replay: false,
-            force_dark: AtomicBool::new(false),
             resources: DisplayListResources::default(),
         })
     }
@@ -157,7 +153,7 @@ fn forget_visual_context_nodes_named_by(records: &mut [u8]) {
         },
     );
     for offset in effect_field_offsets {
-        EffectNodeIndex::NONE.write_ffi_bytes(&mut records[offset..offset + size_of::<EffectNodeIndex>()]);
+        records[offset..offset + size_of::<EffectNodeIndex>()].copy_from_slice(EffectNodeIndex::NONE.as_bytes());
     }
 }
 
@@ -178,18 +174,17 @@ fn offset_after_growth(offset: u32, growths: &[PayloadGrowth]) -> u32 {
             .sum::<u32>()
 }
 
-// The offsets, in the payload of a command that can hold nested records, of every span its command struct holds.
-fn span_field_offsets_of(command_type: DisplayListCommandType) -> SmallVec<[usize; 6]> {
-    fn paint_style_span_field_offsets(paint_style: usize) -> [usize; 3] {
-        let color_stops = paint_style
-            + offset_of!(DisplayListPaintStyle, gradient)
-            + offset_of!(DisplayListGradientPaintStyle, color_stops);
+// The offsets, in the payload of a command that holds nested records, of every span the payload holds outside them.
+fn span_field_offsets_of(command_type: DisplayListCommandType, payload: &[u8]) -> SmallVec<[usize; 6]> {
+    // NB: Of the paints of a path, only a pattern holds nested records.
+    let path_paint_span_field_offsets = |paint_offset: usize| {
+        let paint = read_command::<PathPaint>(&payload[paint_offset..]);
+        debug_assert_eq!(paint.kind, PathPaintKind::Pattern);
         [
-            color_stops + offset_of!(DisplayListGradientColorStops, colors),
-            color_stops + offset_of!(DisplayListGradientColorStops, positions),
-            paint_style + offset_of!(DisplayListPaintStyle, pattern_tile),
+            paint_offset + offset_of!(PathPaint, style),
+            paint.style.offset as usize + offset_of!(PathPattern, tile),
         ]
-    }
+    };
     let mut offsets = SmallVec::new();
     match command_type {
         DisplayListCommandType::DrawIsolatedGroup => offsets.extend([
@@ -202,11 +197,11 @@ fn span_field_offsets_of(command_type: DisplayListCommandType) -> SmallVec<[usiz
         DisplayListCommandType::PaintVectorImage => offsets.push(offset_of!(PaintVectorImage, records)),
         DisplayListCommandType::FillPath => {
             offsets.push(offset_of!(FillPath, path_data));
-            offsets.extend(paint_style_span_field_offsets(offset_of!(FillPath, paint_style)));
+            offsets.extend(path_paint_span_field_offsets(offset_of!(FillPath, paint)));
         }
         DisplayListCommandType::StrokePath => {
             offsets.extend([offset_of!(StrokePath, dash_array), offset_of!(StrokePath, path_data)]);
-            offsets.extend(paint_style_span_field_offsets(offset_of!(StrokePath, paint_style)));
+            offsets.extend(path_paint_span_field_offsets(offset_of!(StrokePath, paint)));
         }
         _ => {}
     }
@@ -218,7 +213,7 @@ fn read_span(bytes: &[u8], offset: usize) -> DisplayListDataSpan {
 }
 
 fn write_span(bytes: &mut [u8], offset: usize, span: DisplayListDataSpan) {
-    span.write_ffi_bytes(&mut bytes[offset..offset + size_of::<DisplayListDataSpan>()]);
+    bytes[offset..offset + size_of::<DisplayListDataSpan>()].copy_from_slice(span.as_bytes());
 }
 
 // Appends the record `header` and `payload` make to `out`, with the records of the SVG images it paints, and of those
@@ -249,11 +244,10 @@ fn append_record_holding_vector_image_records(
     if header.command_type == DisplayListCommandType::PaintVectorImage {
         let command = read_command::<PaintVectorImage>(payload);
         if command.records.is_empty()
-            && let Some(vector_image) = vector_images.get(&command.vector_image_id.0)
+            && let Some(vector_image) = vector_images.get(&{ command.vector_image_id.0 })
             && !vector_image.records.is_empty()
         {
-            const { assert!(size_of::<PaintVectorImage>().is_multiple_of(8)) };
-            let position = size_of::<PaintVectorImage>();
+            let position = size_of::<PaintVectorImage>().next_multiple_of(COMMAND_ALIGNMENT);
             out.extend_from_slice(&payload[..position]);
             out.extend_from_slice(&vector_image.records);
             copied_up_to = position;
@@ -268,7 +262,6 @@ fn append_record_holding_vector_image_records(
                     size: growth,
                 },
                 vector_image.requires_direct_replay,
-                command.apply_force_dark && vector_image.force_dark.load(Ordering::Relaxed),
             ));
         }
     }
@@ -294,14 +287,14 @@ fn append_record_holding_vector_image_records(
         let total_growth: u32 = growths.iter().map(|growth| growth.growth).sum();
         grown_header.payload_size += total_growth;
         let grown_payload = &mut out[payload_start..];
-        let mut span_field_offsets = span_field_offsets_of(header.command_type);
+        let mut span_field_offsets = span_field_offsets_of(header.command_type, payload);
         // The paths of the inline clips sit after everything else the payload holds but the entries that name them.
-        let clip_entries_start =
-            payload.len() + total_growth as usize - usize::from(header.inline_clip_count) * INLINE_CLIP_ENTRY_SIZE;
+        let clip_entries_start = payload.len() - usize::from(header.inline_clip_count) * INLINE_CLIP_ENTRY_SIZE;
         span_field_offsets.extend((0..usize::from(header.inline_clip_count)).map(|index| {
             clip_entries_start + index * INLINE_CLIP_ENTRY_SIZE + offset_of!(DisplayListInlineClip, path_data)
         }));
         for field_offset in span_field_offsets {
+            let field_offset = offset_after_growth(field_offset as u32, &growths) as usize;
             let mut span = read_span(grown_payload, field_offset);
             if let Some(&(_, grown_size)) = grown_span_sizes.iter().find(|(offset, _)| *offset == span.offset)
                 && !span.is_empty()
@@ -311,13 +304,12 @@ fn append_record_holding_vector_image_records(
             span.offset = offset_after_growth(span.offset, &growths);
             write_span(grown_payload, field_offset, span);
         }
-        if let Some((records_span, requires_direct_replay, apply_force_dark)) = vector_image_records_span {
+        if let Some((records_span, requires_direct_replay)) = vector_image_records_span {
             write_span(grown_payload, offset_of!(PaintVectorImage, records), records_span);
             grown_payload[offset_of!(PaintVectorImage, requires_direct_replay)] = u8::from(requires_direct_replay);
-            grown_payload[offset_of!(PaintVectorImage, apply_force_dark)] = u8::from(apply_force_dark);
         }
     }
-    grown_header.write_ffi_bytes(&mut out[record_start..record_start + HEADER_SIZE]);
+    out[record_start..record_start + HEADER_SIZE].copy_from_slice(grown_header.as_bytes());
 }
 
 fn append_records_holding_vector_image_records(
@@ -396,6 +388,8 @@ pub(crate) fn chunk_holding_vector_image_records(
             ..*run
         });
     }
+    // The chunk is kept for as long as the compositor keeps it, and its bytes grew by doubling as images were taken in.
+    bytes.shrink_to_fit();
     Chunk::named(bytes, runs)
 }
 
@@ -504,8 +498,7 @@ mod tests {
                 },
                 tile: tile_span,
                 scaling_mode: ScalingMode::Bilinear,
-                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
-                isolated_backdrop_color: None.into(),
+                blend: Blend::NORMAL,
                 repeat: Repeat { x: true, y: true },
             },
             context,
@@ -584,9 +577,9 @@ mod tests {
             groups.push(read_command::<DrawIsolatedGroup>(payload));
         });
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].clip_rect, FloatRect::new(-1.0, -1.0, 12.0, 12.0));
+        assert_eq!({ groups[0].clip_rect }, FloatRect::new(-1.0, -1.0, 12.0, 12.0));
         assert_eq!(
-            groups[0].compositing_and_blending_operator,
+            { groups[0].compositing_and_blending_operator },
             CompositingAndBlendingOperator::Normal
         );
 

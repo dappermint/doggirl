@@ -46,6 +46,8 @@ struct Verifier<'a> {
     expected_entries_by_root: HashMap<NodeSlotId, ExpectedEntries>,
     expected_roots: Vec<NodeSlotId>,
     report: Report,
+    /// How many boxes that skip their contents the visited box is in.
+    skipping_boxes_around: usize,
 }
 
 impl Verifier<'_> {
@@ -65,9 +67,9 @@ impl Verifier<'_> {
             None => self.report.note(format_args!("{slot:?} has no visual context record")),
         }
         let paintable_rows = self.arena.paintable_rows();
-        if paintable_rows.paintable_data(slot).establishes_stacking_context != fresh.establishes_stacking_context {
+        if paintable_rows.paintable_data(slot).establishes_stacking_context() != fresh.establishes_stacking_context {
             self.report.note(format_args!(
-                "PaintableData.establishes_stacking_context of {slot:?} diverges from a fresh query"
+                "The stacking context flag of the row of {slot:?} diverges from a fresh query"
             ));
         }
 
@@ -107,9 +109,17 @@ impl Verifier<'_> {
             enclosing
         };
         let mut children = Vec::new();
-        paint_order::for_each_paint_child(&self.arena.paintable_rows(), slot, |child| children.push(child));
+        paint_order::for_each_laid_out_child(&self.arena.paintable_rows(), slot, |child| children.push(child));
+        let skips_contents = self.arena.data(slot).skips_contents();
+        self.skipping_boxes_around += usize::from(skips_contents);
         for child in children {
             self.visit(child, enclosing_for_children);
+        }
+        self.skipping_boxes_around -= usize::from(skips_contents);
+
+        // NB: Skipped contents that a script had laid out do not paint, so nothing assigns their fragments an owner.
+        if skips_contents || self.skipping_boxes_around > 0 {
+            return;
         }
 
         let paintable_rows = self.arena.paintable_rows();
@@ -228,6 +238,7 @@ pub(crate) fn verification_report(arena: &LayoutNodeArena, viewport: NodeSlotId)
             text: String::new(),
             line_count: 0,
         },
+        skipping_boxes_around: 0,
     };
     verifier.compare_pre_order_labels(viewport);
     verifier.visit(viewport, NodeSlotId::INVALID);

@@ -22,7 +22,6 @@
 #include <QIcon>
 #include <QLabel>
 #include <QPointer>
-#include <QTimer>
 #include <QVBoxLayout>
 
 namespace Ladybird {
@@ -61,7 +60,13 @@ ExtensionWindow::ExtensionWindow(QString extension_name, URL::URL const& url)
         .id_of_page_host_in_hub = {},
         .is_tab = true,
     };
+    // Making the view creates this window's native window on macOS, and when that lands on another screen than the
+    // primary one, Qt delivers the move, resize, and screen change before m_view is set. So the view learns them here.
     m_view = new WebContentView(this, {}, view_initial_state);
+    m_view->set_window_position({ x(), y() });
+    m_view->set_window_size({ width(), height() });
+    m_view->set_device_pixel_ratio(m_screen_observer->device_pixel_ratio());
+    m_view->set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->high_dynamic_range_headroom());
     m_view->show_in_page_host_of_its_own();
     m_view->set_current_tab_of_window(true);
     m_screen_observer->on_device_pixel_ratio_change = [this] {
@@ -134,13 +139,12 @@ void ExtensionWindow::connect_view()
     m_view->on_tab_indicator_change = [this](auto, auto) {
         update_in_use_label();
     };
-    m_view->on_top_level_navigation_commit = [this] {
+    // What the page shares can change while it goes on sharing.
+    m_view->on_state_change = [this](auto const&) {
+        update_in_use_label();
+    };
+    m_view->on_top_level_navigation_commit = [this](bool) {
         m_page_dialogs->did_commit_navigation();
-        // The answer of a page whether the window may close does not hold for the next one.
-        if (m_close_preflight_on_complete)
-            ask_page_to_close();
-        else
-            cancel_window_close_preflight();
     };
     m_view->on_web_content_crashed = [this](auto) {
         m_page_dialogs->did_crash();
@@ -153,6 +157,16 @@ void ExtensionWindow::connect_view()
     };
     m_view->on_close = [this] {
         m_page_is_closed = true;
+        if (is_deciding_on_downloads()) {
+            Application::the().last_page_closed_during_download_prompt([window = QPointer { this }] {
+                if (!window)
+                    return;
+                if (window->is_last_window())
+                    Application::the().open_new_window(WebView::IsPrivate::No);
+                window->close_after_checks();
+            });
+            return;
+        }
         close();
     };
     m_view->on_restore_window = [this] {
@@ -191,11 +205,18 @@ void ExtensionWindow::connect_view()
     };
 }
 
+void ExtensionWindow::title_preface_changed()
+{
+    update_title();
+    report_to_hub();
+}
+
 // The title names the extension as the Hub knows it, so that its page cannot pass as part of the browser.
 void ExtensionWindow::update_title()
 {
     auto title = qstring_from_utf16_string(m_view->title());
-    setWindowTitle(title.isEmpty() ? m_extension_name : QStringLiteral("%1 - %2").arg(title, m_extension_name));
+    auto window_title = title.isEmpty() ? m_extension_name : QStringLiteral("%1 - %2").arg(title, m_extension_name);
+    setWindowTitle(qstring_from_ak_string(title_preface()) + window_title);
 }
 
 // The window has no tab or address field that would tell what the page uses.
@@ -204,10 +225,20 @@ void ExtensionWindow::update_in_use_label()
     QStringList in_use;
     if (m_view->tab_indicator_visible(WebView::TabIndicator::UsingLocation))
         in_use.append("Using your location");
-    if (m_view->tab_indicator_visible(WebView::TabIndicator::UsingMicrophone))
-        in_use.append("Using your microphone");
-    if (m_view->tab_indicator_visible(WebView::TabIndicator::UsingCamera))
-        in_use.append("Using your camera");
+    for (auto device : WebView::CAPTURE_DEVICES) {
+        if (!m_view->tab_indicator_visible(WebView::tab_indicator_of(device)))
+            continue;
+        switch (device) {
+        case WebView::CaptureDevice::Microphone:
+            in_use.append("Using your microphone");
+            break;
+        case WebView::CaptureDevice::Camera:
+            in_use.append("Using your camera");
+            break;
+        }
+    }
+    if (m_view->tab_indicator_visible(WebView::TabIndicator::SharingDisplay))
+        in_use.append(m_view->display_sharing_text());
     m_in_use_label->setText(in_use.join(QStringLiteral(" \u00B7 ")));
     m_in_use_label->setVisible(!in_use.isEmpty());
 }
@@ -246,64 +277,28 @@ void ExtensionWindow::report_to_hub()
     hub->async_window_did_report(report);
 }
 
-void ExtensionWindow::close_once_page_agrees()
+bool ExtensionWindow::is_window_close_approved() const
 {
-    request_close_preflight([weak_this = QPointer { this }](bool approved) {
-        // A close that did not wait for the page may be asking about the downloads already.
-        if (!approved || !weak_this || weak_this->m_is_deciding_on_downloads)
-            return;
-        weak_this->m_is_deciding_on_downloads = true;
-        // Downloads are stopped only once the page has agreed, and the page goes only once they may stop, so whichever
-        // keeps the window open leaves the other as it was.
-        QTimer::singleShot(0, weak_this, [weak_this] {
-            // Another caller has taken over the close since.
-            if (!weak_this->m_is_deciding_on_downloads)
-                return;
-            auto may_stop_downloads = !weak_this->m_close_approved || weak_this->may_stop_active_downloads_on_close();
-            // The question about the downloads runs an event loop of its own, in which the window can go away.
-            if (!weak_this)
-                return;
-            weak_this->m_is_deciding_on_downloads = false;
-            // Without an approval, another page has taken the place of the one that agreed, so that page is asked too.
-            if (!may_stop_downloads)
-                weak_this->cancel_window_close_preflight();
-            else if (weak_this->m_close_approved)
-                weak_this->close();
-            else if (!weak_this->m_close_preflight_on_complete)
-                weak_this->close_once_page_agrees();
-        });
-    });
+    return m_window_close_approved && (m_page_is_closed || m_page_dialogs->is_close_preflight_current());
 }
 
 void ExtensionWindow::request_close_preflight(Function<void(bool approved)> on_complete)
 {
-    // Whoever asks for the check closes the window, and has to ask about the downloads.
-    m_is_deciding_on_downloads = false;
     // A page that closed itself has nothing left to ask.
     if (m_page_is_closed)
-        m_close_approved = true;
-    if (m_close_approved) {
+        m_window_close_approved = true;
+    if (is_window_close_approved()) {
         on_complete(true);
         return;
     }
     // A check that already runs gives way to that of the caller.
     cancel_window_close_preflight();
     m_close_preflight_on_complete = AK::move(on_complete);
-    ask_page_to_close();
-}
-
-void ExtensionWindow::ask_page_to_close()
-{
     auto generation = ++m_close_preflight_generation;
     m_page_dialogs->request_close_preflight([weak_this = QPointer { this }, generation](bool approved) {
         if (!weak_this || weak_this->m_close_preflight_generation != generation)
             return;
-        // A refusal of the user has ended the check before this, so any other is of a page that went away while it was
-        // asked, and the page that took its place is asked instead.
-        if (approved)
-            weak_this->finish_close_preflight(true);
-        else
-            weak_this->ask_page_to_close();
+        weak_this->finish_close_preflight(approved);
     });
 }
 
@@ -312,7 +307,7 @@ void ExtensionWindow::finish_close_preflight(bool approved)
     // An answer that is still on its way is for a check that is over.
     ++m_close_preflight_generation;
     auto on_complete = AK::move(m_close_preflight_on_complete);
-    m_close_approved = approved;
+    m_window_close_approved = approved;
     if (!approved)
         m_page_dialogs->cancel_close_preflight();
     on_complete(approved);
@@ -322,8 +317,8 @@ void ExtensionWindow::cancel_window_close_preflight()
 {
     if (m_close_preflight_on_complete) {
         finish_close_preflight(false);
-    } else if (m_close_approved) {
-        m_close_approved = false;
+    } else if (m_window_close_approved) {
+        m_window_close_approved = false;
         m_page_dialogs->cancel_close_preflight();
     }
 }
@@ -349,21 +344,36 @@ void ExtensionWindow::changeEvent(QEvent* event)
 void ExtensionWindow::moveEvent(QMoveEvent* event)
 {
     QWidget::moveEvent(event);
-    m_view->set_window_position({ x(), y() });
+    if (m_view)
+        m_view->set_window_position({ x(), y() });
     report_to_hub();
 }
 
 void ExtensionWindow::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
-    m_view->set_window_size({ width(), height() });
+    if (m_view)
+        m_view->set_window_size({ width(), height() });
     report_to_hub();
+}
+
+bool ExtensionWindow::close_for_extension()
+{
+    if (!can_request_window_close() || is_closing_individually() || is_deciding_on_downloads())
+        return false;
+    cancel_window_close_preflight();
+    QPointer weak_this { this };
+    m_closing_for_extension = true;
+    auto closed = close();
+    if (weak_this)
+        m_closing_for_extension = false;
+    return closed;
 }
 
 void ExtensionWindow::closeEvent(QCloseEvent* event)
 {
     // The close that is under way goes on once it is known whether the downloads may stop.
-    if (m_is_deciding_on_downloads) {
+    if (is_deciding_on_downloads()) {
         event->ignore();
         return;
     }
@@ -373,27 +383,29 @@ void ExtensionWindow::closeEvent(QCloseEvent* event)
     auto is_asking_page = static_cast<bool>(m_close_preflight_on_complete);
     auto page_is_unresponsive = is_asking_page && !m_page_dialogs->is_asking_user_to_leave();
 
-    if (m_close_approved) {
+    if (is_closing_after_checks()) {
         if (!m_page_is_closed)
             m_page_dialogs->prepare_for_close()();
-    } else if (m_page_is_closed || page_is_unresponsive) {
+    } else if (m_page_is_closed || m_closing_for_extension || page_is_unresponsive) {
         QPointer weak_this { this };
-        m_is_deciding_on_downloads = true;
-        auto may_stop_downloads = may_stop_active_downloads_on_close();
+        auto stop_downloads = prepare_to_stop_downloads_on_close();
         // The question about the downloads runs an event loop of its own, in which the window can go away.
         if (!weak_this)
             return;
-        m_is_deciding_on_downloads = false;
-        if (!may_stop_downloads) {
+        if (!stop_downloads || (m_closing_for_extension && !m_view->confirm_extension_close())) {
             // The page may still answer, which must not close the window or ask about the downloads again.
             cancel_window_close_preflight();
             event->ignore();
+            // Qt ignored the close() of a page that closed itself during the question.
+            if (m_page_is_closed && !is_last_window())
+                QMetaObject::invokeMethod(this, [this] { close_after_checks(); }, Qt::QueuedConnection);
             return;
         }
+        stop_downloads();
     } else {
         event->ignore();
         if (!is_asking_page)
-            close_once_page_agrees();
+            request_window_close([](bool) { });
         return;
     }
 

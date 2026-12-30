@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelRect, CssPixelSize, CssPixels};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge, OppositeRun};
@@ -12,20 +12,28 @@ use crate::layout::script_entries::FfiCaretPosition;
 use crate::layout::svg_formatting_context;
 use crate::layout::used_values::FfiCssPixelPoint;
 use crate::layout::used_values::FfiCssPixelRect;
+use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_changes::{PaintChange, queue};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::paintable_rows::{PaintableRowsRead, with_inline_pieces};
+use crate::painting::space::{PagePoint, PageRect, PlacedContext, Space};
 use crate::painting::visual_animation_builder::CompositorAnimationEffectState;
+use crate::painting::visual_context::ClipBehavior;
 use crate::render_state::{DocumentHost, RenderWait};
 use std::ffi::c_void;
 
 mod main_thread_entries;
 
 pub(crate) use main_thread_entries::{
-    MainThreadFfiEntry, all_point_hits, caret_at_point, hit_caret_position, layout_row_paintable_maximum_scroll_offset,
-    layout_row_paintable_minimum_scroll_offset, layout_row_paintable_wheel_scrollable_axes, main_visual_context_tree,
-    render_state_is_scroll_snap_container, render_state_sticky_device_offset, take_recording_traces, topmost_point_hit,
+    MainThreadFfiEntry, all_point_hits, caret_at_point, event_dispatch_target_of_paintable,
+    first_wheel_scrollable_box_along_axis_in_containing_block_chain, hit_caret_position, is_scroll_snap_container,
+    layout_row_paintable_maximum_scroll_offset, layout_row_paintable_minimum_scroll_offset,
+    layout_row_paintable_wheel_scrollable_axes, layout_row_scroll_snapport_rect, main_visual_context_tree,
+    render_state_box_ending_scroll_chain, render_state_first_wheel_scrollable_box_in_containing_block_chain,
+    render_state_sticky_device_offset, render_state_translations_snap_to_device_pixels, resizer_cursor,
+    select_resnap_destination, select_snap_destination, take_recording_traces, topmost_point_hit,
+    update_visual_viewport_transform,
 };
 
 crate::render_state::held_node_entries!();
@@ -42,33 +50,15 @@ pub(crate) fn read_arena<A, R>(
     host.ask(wait, |state| answer(state.arena_mut(), args))
 }
 
-/// Clears the committed box of `layout_node` and tells the document's chrome state, at once or
-/// once the change that clears it is over.
-pub(crate) fn paintable_cleared_from_node(
-    host_calls: crate::layout::tree_mutation::HostCalls<'_>,
-    arena: &mut LayoutNodeArena,
-    layout_node: NodeSlotId,
-) {
+/// Clears the committed box of `layout_node` and invalidates the ancestors that held it.
+#[track_caller]
+pub(crate) fn paintable_cleared_from_node(arena: &mut LayoutNodeArena, layout_node: NodeSlotId) {
     // NB: A box can stay in the tree after it gives up its committed box, until its parent's rebuild frees it, and a
     //     layout before that keeps the fragments of its ancestors that hold it.
     if arena.slot_is_live(layout_node) {
         arena.invalidate_committed_geometry_of_ancestors(layout_node);
     }
-    paintable_cleared_from_node_leaving_ancestors(host_calls, arena, layout_node);
-}
-
-/// As [`paintable_cleared_from_node`], for a box whose ancestors the build that takes it out of the tree invalidates as
-/// far as its leaving changes them.
-pub(crate) fn paintable_cleared_from_node_leaving_ancestors(
-    host_calls: crate::layout::tree_mutation::HostCalls<'_>,
-    arena: &mut LayoutNodeArena,
-    layout_node: NodeSlotId,
-) {
-    arena.clear_committed_fragment_link(layout_node);
-    if let Some(reset) = arena.prepare_paintable_row_cleared_reset(layout_node) {
-        host_calls.paintable_row_reset(reset);
-        arena.paintable_row_cleared(reset);
-    }
+    arena.clear_committed_box(layout_node);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,28 +88,11 @@ pub struct FfiPhysicalResizeAxes {
     pub vertical: bool,
 }
 
-/// Copies the row in `slot` to `row`, where it is populated. The host reads it from the rows it holds where they still
-/// read as the arena, and asks otherwise.
 #[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_row(host: &DocumentHost, slot: NodeSlotId, row: &mut PaintableData) -> bool {
-    let known = host.read_known_rows(|rows, _| {
-        rows.paintable
-            .paintable_row_is_populated(slot)
-            .then(|| *rows.paintable.paintable_data(slot))
-    });
-    let answer = known.unwrap_or_else(|| {
-        read_arena(host, node_read(), slot, |arena, slot| {
-            let paintable_rows = arena.paintable_rows();
-            paintable_rows
-                .paintable_row_is_populated(slot)
-                .then(|| *paintable_rows.paintable_data(slot))
-        })
-    });
-    let Some(answer) = answer else {
-        return false;
-    };
-    *row = answer;
-    true
+pub extern "C" fn render_state_row_has_stacking_context(host: &DocumentHost, slot: NodeSlotId) -> bool {
+    host.read_rows(node_read(), false, |rows| {
+        rows.paintable_row_is_populated(slot) && rows.paintable_data(slot).establishes_stacking_context()
+    })
 }
 
 /// Whether the row in `slot` is populated, which the host answers without asking where it knows.
@@ -131,12 +104,6 @@ pub extern "C" fn render_state_has_paintable_row(host: &DocumentHost, slot: Node
     read_arena(host, node_read(), slot, |arena, slot| {
         arena.paintable_rows().paintable_row_is_populated(slot)
     })
-}
-
-#[repr(C)]
-pub struct FfiPhysicalOverflowDirections {
-    pub horizontal_axis_is_positive: bool,
-    pub vertical_axis_is_positive: bool,
 }
 
 /// # Safety
@@ -170,12 +137,6 @@ pub unsafe extern "C" fn document_host_set_paint_preparation_host(
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_visual_contexts_need_update(host: &DocumentHost) -> bool {
     host.paint_preparation().visual_contexts_need_update.get()
-}
-
-/// Whether `host`'s document currently holds any published compositor animations on its visual context tree.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_has_published_compositor_animations(host: &DocumentHost) -> bool {
-    host.has_published_compositor_animations()
 }
 
 /// Notes that the visual context tree of `host`'s document changed in a way the compositor has not been sent.
@@ -238,13 +199,13 @@ pub struct FfiOptionalOverflowData {
 impl FfiOptionalOverflowData {
     /// The scrollable overflow of the row in `slot` of `rows`, whose overflow is measured.
     fn of(rows: &impl GeometryRead, slot: NodeSlotId) -> Self {
-        let Some(rect) = crate::painting::paintable_geometry::scrollable_overflow_rect(rows, slot) else {
+        let Some(rect) = crate::painting::paintable_geometry::page_scrollable_overflow_rect(rows, slot) else {
             return Self::default();
         };
         Self {
             has_value: true,
             value: crate::painting::paintable_data::FfiOverflowData {
-                rect: rect.into(),
+                rect: rect.on_page().into(),
                 has_scrollable_overflow: crate::painting::paintable_geometry::has_scrollable_overflow(rows, slot),
             },
         }
@@ -313,31 +274,38 @@ pub(crate) fn render_state_paintable_is_transformable(host: &DocumentHost, slot:
     })
 }
 
-/// The transform reference box of the box in `slot`, where the box was laid out.
+/// The transform reference box of the box in `slot` on the page, where the box was laid out.
 pub(crate) fn committed_transform_reference_box(rows: &impl PaintRead, slot: NodeSlotId) -> Option<CssPixelRect> {
     if !rows.paintable_row_is_populated(slot) {
         return None;
     }
     let style = rows.node_style_if_live(slot)?;
     Some(crate::painting::visual_context::node_values::transform_reference_box(
-        style, rows, slot,
+        style,
+        rows,
+        slot,
+        Space::PAGE,
     ))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_physical_overflow_directions(
+/// The size of the transform reference box of the box in `slot`, where the box was laid out.
+pub(crate) fn committed_transform_reference_box_size(rows: &impl PaintRead, slot: NodeSlotId) -> Option<CssPixelSize> {
+    if !rows.paintable_row_is_populated(slot) {
+        return None;
+    }
+    let style = rows.node_style_if_live(slot)?;
+    Some(crate::painting::visual_context::node_values::transform_reference_box_size(style, rows, slot))
+}
+
+pub(crate) fn physical_overflow_directions(
     host: &DocumentHost,
     paintable: NodeSlotId,
-) -> FfiPhysicalOverflowDirections {
+) -> crate::painting::scrollable_overflow::PhysicalOverflowDirections {
     read_arena(host, node_read(), paintable, |arena, paintable| {
-        let directions = if arena.paintable_row_is_populated(paintable) {
+        if arena.paintable_row_is_populated(paintable) {
             crate::painting::scrollable_overflow::physical_overflow_directions(arena, paintable)
         } else {
             crate::painting::scrollable_overflow::PhysicalOverflowDirections::default()
-        };
-        FfiPhysicalOverflowDirections {
-            horizontal_axis_is_positive: directions.horizontal_axis_is_positive,
-            vertical_axis_is_positive: directions.vertical_axis_is_positive,
         }
     })
 }
@@ -421,6 +389,57 @@ pub enum FfiRecordingLanding {
 }
 
 /// The part of `rect`, in the viewport, that the content clips of the containing blocks of the box in `slot` leave.
+/// Maps `rect`, on the page, of what the box in `slot` paints, into the viewport.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_rect_to_viewport(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
+    rect: FfiCssPixelRect,
+    space: crate::painting::viewport_mapping::ViewportSpace,
+    out: &mut FfiCssPixelRect,
+) {
+    let viewport_mapping = viewport_mapping.resolve();
+    let viewport_mapping = viewport_mapping.mapping();
+    *out = host.read_rows(node_read(), false, |rows| {
+        viewport_mapping
+            .rect_to_viewport(rows, slot, PageRect::new(rect.into()), space)
+            .into()
+    });
+}
+
+/// Maps `point`, in the viewport, to where on the page the box in `slot` paints what shows there, or gives false where
+/// the box paints nothing or its transforms hide the point. Clips are ignored: C++ maps points over a box it hit or captured, and the
+/// corners of a rect it clipped already.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_point_to_page(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
+    point: FfiCssPixelPoint,
+    space: crate::painting::viewport_mapping::ViewportSpace,
+    out: &mut FfiCssPixelPoint,
+) -> bool {
+    let viewport_mapping = viewport_mapping.resolve();
+    let viewport_mapping = viewport_mapping.mapping();
+    let page_point = host.read_rows(node_read(), false, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return None;
+        }
+        viewport_mapping.point_to_page(
+            PlacedContext::of_box(rows, slot),
+            point.into(),
+            space,
+            ClipBehavior::Ignore,
+        )
+    });
+    let Some(page_point) = page_point else {
+        return false;
+    };
+    *out = to_css_point(page_point).into();
+    true
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_visible_rect_in_containing_blocks(
     host: &DocumentHost,
@@ -439,24 +458,6 @@ pub extern "C" fn render_state_visible_rect_in_containing_blocks(
     });
 }
 
-/// Hands `push_box` the boxes with 'content-visibility: auto' that the last layout tree change collected.
-///
-/// # Safety
-///
-/// `push_box` is called synchronously with `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_boxes_with_auto_content_visibility(
-    host: &DocumentHost,
-    context: *mut c_void,
-    push_box: unsafe extern "C" fn(*mut c_void, NodeSlotId),
-) {
-    let boxes = host.host_tables().boxes_with_auto_content_visibility.borrow().clone();
-    for slot in boxes {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { push_box(context, slot) };
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &DocumentHost) -> bool {
     !host
@@ -466,94 +467,40 @@ pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &Do
         .is_empty()
 }
 
-#[repr(C)]
-pub struct FfiOptionalCssPixelPoint {
-    pub has_value: bool,
-    pub x: CssPixels,
-    pub y: CssPixels,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_inline_paintable_first_piece_position(
+/// Where the first piece of the inline box `inline_paintable` has its padding edge, if the box is one that is in pieces.
+pub(crate) fn inline_paintable_first_piece_position(
     host: &DocumentHost,
     inline_paintable: NodeSlotId,
-    out: &mut FfiOptionalCssPixelPoint,
-) {
-    *out = {
-        read_arena(host, node_read(), inline_paintable, |arena, inline_paintable| {
-            let mut result = FfiOptionalCssPixelPoint {
-                has_value: false,
-                x: CssPixels::from_raw(0),
-                y: CssPixels::from_raw(0),
-            };
-            let paintable_rows = arena.paintable_rows();
-            let Some(root) = paintable_rows.inline_pieces_root(inline_paintable) else {
-                return result;
-            };
-            let border_widths = crate::painting::paintable_geometry::committed_border(arena, inline_paintable);
-            with_inline_pieces(&paintable_rows, inline_paintable, |piece| {
-                let border_rect = CssPixelRect::from(piece.border_box_rect);
-                let rect = if piece.is_geometry_only_placeholder {
-                    border_rect
-                } else {
-                    piece.shrunken_by_present_edges(border_rect, border_widths)
-                };
-                let root_position = crate::painting::paintable_geometry::absolute_line_root_position(
-                    &paintable_rows,
-                    root,
-                    piece.line_index as usize,
-                );
-                result.has_value = true;
-                result.x = rect.x + root_position.x;
-                result.y = rect.y + root_position.y;
-                false
-            });
-            result
-        })
-    };
-}
-
-/// The DOM offsets a line renders of a DOM text.
-#[repr(C)]
-pub struct FfiVisualLine {
-    pub start_offset: usize,
-    pub end_offset: usize,
-}
-
-/// Pushes the lines that hold rendered text of the DOM text whose layout node is `primary`, in DOM order.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_text_visual_lines(
-    host: &DocumentHost,
-    primary: NodeSlotId,
-    context: *mut c_void,
-    push: unsafe extern "C" fn(*mut c_void, FfiVisualLine),
-) {
-    let lines = {
-        read_arena(host, node_read(), primary, |arena, primary| {
-            InlineCursor::new(&arena.paintable_rows()).lines_of_text(primary)
-        })
-    };
-    for line in lines.into_iter().filter(|line| line.has_fragments) {
-        // SAFETY: The consumer copies the POD line synchronously.
-        unsafe {
-            push(
-                context,
-                FfiVisualLine {
-                    start_offset: line.start_offset,
-                    end_offset: line.end_offset,
-                },
-            );
-        }
+) -> Option<PagePoint> {
+    if !crate::layout::shell_reads::row_is_fragmented_inline(host, inline_paintable) {
+        return None;
     }
+    read_arena(host, node_read(), inline_paintable, |arena, inline_paintable| {
+        let paintable_rows = arena.paintable_rows();
+        let root = paintable_rows.inline_pieces_root(inline_paintable)?;
+        let border_widths = crate::painting::paintable_geometry::committed_border(arena, inline_paintable);
+        let mut position = None;
+        with_inline_pieces(&paintable_rows, inline_paintable, |piece| {
+            let border_rect = CssPixelRect::from(piece.border_box_rect);
+            let rect = if piece.is_geometry_only_placeholder {
+                border_rect
+            } else {
+                piece.shrunken_by_present_edges(border_rect, border_widths)
+            };
+            let root_position = crate::painting::paintable_geometry::page_line_root_position(
+                &paintable_rows,
+                root,
+                piece.line_index as usize,
+            );
+            position = Some(root_position.translated_by(rect.location()));
+            false
+        });
+        position
+    })
 }
 
 /// Whether a line holds rendered text of the DOM text whose layout node is `primary`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_has_rendered_text(host: &DocumentHost, primary: NodeSlotId) -> bool {
+pub(crate) fn render_state_text_has_rendered_text(host: &DocumentHost, primary: NodeSlotId) -> bool {
     read_arena(host, node_read(), primary, |arena, primary| {
         InlineCursor::new(&arena.paintable_rows())
             .lines_of_text(primary)
@@ -661,7 +608,7 @@ fn has_rendered_text_matching(
 ) -> bool {
     let mut found = false;
     crate::painting::text_fragment::for_each_fragment_of_nodes(arena, node_slots, |_, _, fragment| {
-        if fragment.length_in_code_units > 0 && matches(fragment) {
+        if fragment.length_in_code_units() > 0 && matches(fragment) {
             found = true;
             return false;
         }
@@ -679,7 +626,7 @@ pub(crate) fn render_state_text_has_rendered_text_before(
         let fragments = arena.text_fragments(primary);
         let node_slots = fragments.as_slice();
         has_rendered_text_matching(&arena.paintable_rows(), node_slots, |fragment| {
-            fragment.dom_start_offset_in_node < offset
+            fragment.dom_start_offset_in_node() < offset
         })
     })
 }
@@ -693,7 +640,7 @@ pub(crate) fn render_state_text_has_rendered_text_after(
         let fragments = arena.text_fragments(primary);
         let node_slots = fragments.as_slice();
         has_rendered_text_matching(&arena.paintable_rows(), node_slots, |fragment| {
-            fragment.dom_end_offset_in_node > offset
+            fragment.dom_end_offset_in_node() > offset
         })
     })
 }
@@ -1064,28 +1011,23 @@ pub unsafe extern "C" fn render_state_paintable_grid_layout_json(
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_used_grid_tracks(
+/// The tracks of the grid container in the row `paintable` along one axis, as the used value of its property.
+pub(crate) fn used_grid_tracks(
     host: &DocumentHost,
     paintable: NodeSlotId,
     columns: bool,
-) -> *const c_void {
+) -> Option<crate::css::style_value_arc::StyleValueArc> {
     read_arena(
         host,
         node_read(),
         (paintable, columns),
         |arena, (paintable, columns)| {
             if !arena.paintable_row_is_populated(paintable) {
-                return std::ptr::null();
+                return None;
             }
-            let Some(tracks) = crate::painting::paintable_geometry::committed_used_grid_tracks(arena, paintable) else {
-                return std::ptr::null();
-            };
+            let tracks = crate::painting::paintable_geometry::committed_used_grid_tracks(arena, paintable)?;
             let list = if columns { &tracks.columns } else { &tracks.rows };
-            crate::css::style_value_arc::StyleValueArc::into_raw(crate::css::style_value_arc::StyleValueArc::new(
-                list.style_value(),
-            ))
-            .cast()
+            Some(crate::css::style_value_arc::StyleValueArc::new(list.style_value()))
         },
     )
 }
@@ -1102,8 +1044,7 @@ pub extern "C" fn render_state_has_visual_context_tree(
 }
 
 /// Sends the compositor the visual context tree of `host`'s document again where it runs visual animations.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_republish_visual_animations(host: &DocumentHost, read: &crate::render_state::BegunRead) {
+pub(crate) fn render_state_republish_visual_animations(host: &DocumentHost, read: &crate::render_state::BegunRead) {
     let has_visual_animations = read_arena(host, read, (), |arena, ()| {
         let paint_state = arena.paint_state();
         paint_state
@@ -1115,47 +1056,6 @@ pub extern "C" fn render_state_republish_visual_animations(host: &DocumentHost, 
     if has_visual_animations {
         document_host_note_visual_context_tree_needs_compositor_update(host);
         crate::animations::rendering_trace::note_rendering_trace_event("compositor animations updated");
-    }
-}
-
-/// Hands `push_keyframe_color` the keyframe colors of each background color animation the visual context tree runs on
-/// the effect node, in keyframe order.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_background_color_animation_keyframe_colors(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    effect_node_index: u32,
-    context: *mut c_void,
-    push_keyframe_color: unsafe extern "C" fn(*mut c_void, libgfx_rust::Color),
-) {
-    use crate::painting::host::FfiVisualAnimationTargetKind;
-    use crate::painting::visual_animation::VisualAnimationValue;
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        read_arena(
-            host,
-            read,
-            (effect_node_index, context, push_keyframe_color),
-            |arena, (effect_node_index, context, push_keyframe_color)| {
-                let paint_state = arena.paint_state();
-                let Some(tree) = paint_state.visual_context.tree.as_deref() else {
-                    return;
-                };
-                let animations_of_node = tree.visual_animations().iter().filter(|animation| {
-                    animation.target_kind == FfiVisualAnimationTargetKind::BackgroundColor
-                        && animation.node_indices.contains(&effect_node_index)
-                });
-                for keyframe in animations_of_node.flat_map(|animation| &animation.keyframes) {
-                    if let VisualAnimationValue::BackgroundColor(color) = keyframe.value {
-                        push_keyframe_color(context, color);
-                    }
-                }
-            },
-        );
     }
 }
 

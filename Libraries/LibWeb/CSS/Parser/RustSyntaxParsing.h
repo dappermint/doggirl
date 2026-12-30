@@ -9,10 +9,8 @@
 #include <AK/Function.h>
 #include <AK/Vector.h>
 #include <LibGC/Forward.h>
-#include <LibWeb/CSS/DescriptorNameAndID.h>
 #include <LibWeb/CSS/Parser/RuleContext.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
-#include <LibWeb/CSS/RustDescriptorBlock.h>
 #include <LibWeb/CSS/RustRule.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -21,7 +19,6 @@ namespace Web::CSS::Parser {
 
 class Parser;
 struct ParsingParams;
-struct DevToolsStyleDeclaration;
 
 // A shared immutable Rust parse result can be transferred from a worker to the document thread.
 class RustStyleSheetParse {
@@ -44,6 +41,7 @@ public:
     }
 
     auto* handle() const { return m_parse; }
+    [[nodiscard]] auto* leak_handle() { return exchange(m_parse, nullptr); }
     RustRuleList native_rules() const;
 
 private:

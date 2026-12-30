@@ -82,6 +82,9 @@ let
       }
       // lib.optionalAttrs (profile.tabs.verticalTabsExpandedWidth != null) {
         inherit (profile.tabs) verticalTabsExpandedWidth;
+      }
+      // lib.optionalAttrs (profile.tabs.extensionSidePanelWidth != null) {
+        inherit (profile.tabs) extensionSidePanelWidth;
       };
 
       customSearchEngines = map (

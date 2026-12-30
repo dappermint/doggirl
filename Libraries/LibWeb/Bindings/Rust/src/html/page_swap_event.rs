@@ -6,17 +6,14 @@
 
 //! PageSwapEvent, https://html.spec.whatwg.org/multipage/browsing-the-web.html#pageswapevent
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
 use libjs_rust::api::Trace;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 use crate::html::navigation_activation::NavigationActivation;
 use crate::view_transition::view_transition::ViewTransition;
 
@@ -29,17 +26,16 @@ pub(crate) struct PageSwapEventInit {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#pageswapevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct PageSwapEvent {
-    event: CppEvent,
+    event: Event,
     activation: Option<Ref<NavigationActivation>>,
     view_transition: Option<Ref<ViewTransition>>,
 }
 
-impl Wrappable for PageSwapEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(PageSwapEvent, Event, event);
+
+impl Wrappable for PageSwapEvent {}
 
 impl PageSwapEvent {
     pub(crate) fn construct(
@@ -48,24 +44,13 @@ impl PageSwapEvent {
         event_init_dict: PageSwapEventInit,
     ) -> WebIdlResult<Ref<PageSwapEvent>> {
         let event_init = event_init_dict.parent;
-        let event = CppEvent::create_for_owner(
-            cx.realm(),
-            &r#type,
-            event_init.bubbles,
-            event_init.cancelable,
-            event_init.composed,
-        );
+        let event = Event::new::<PageSwapEvent>(&r#type, &event_init);
         let object = allocate(cx.vm(), |_| PageSwapEvent {
             event,
             activation: event_init_dict.activation,
             view_transition: event_init_dict.view_transition,
         });
-        object.event.set_owner(object);
         Ok(object)
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#dom-pageswapevent-activation

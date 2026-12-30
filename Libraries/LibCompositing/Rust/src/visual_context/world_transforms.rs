@@ -23,6 +23,16 @@ use std::sync::Arc;
 pub struct RasterRoot {
     pub anchor: SpatialNodeIndex,
     pub raster_scale: f32,
+    /// How far into the rasters the origin of the anchor's space is, in the coordinates of that space.
+    pub room_before_origin: f32,
+}
+
+impl RasterRoot {
+    /// From the coordinates of the rasters to those of the anchor's space.
+    pub fn raster_to_space(&self) -> AffineTransform {
+        let (scale, room) = (1.0 / self.raster_scale, self.room_before_origin);
+        AffineTransform::new(scale, 0.0, 0.0, scale, -room, -room)
+    }
 }
 
 /// Homogeneous coordinates this close to the eye plane have no meaningful projection.
@@ -39,6 +49,7 @@ pub const MINIMUM_PROJECTION_W: f32 = 0.0001;
 /// any other transform they stay exact.
 pub struct WorldTransforms {
     entry_by_spatial_index: Vec<EntryOfSpatialNode>,
+    has_sorting_contexts: bool,
 }
 
 /// The translation by `offset` of a scroll, sticky or anchor scroll shift node whose translations snap, on whole device
@@ -126,8 +137,8 @@ fn entry_of_spatial_node(
     let raster_root_here = raster_root.filter(|raster_root| raster_root.anchor == node);
     let local_outside_raster_root = raster_root_here.map(|_| local);
     if let Some(raster_root) = raster_root_here {
-        let scale = scale_matrix(raster_root.raster_scale, raster_root.raster_scale, 1.0);
-        local.matrix = scale;
+        let (scale, room) = (raster_root.raster_scale, raster_root.room_before_origin);
+        local.matrix = scale_matrix(scale, scale, 1.0).multiplied(translation_matrix(room, room, 0.0));
         local.flattens_inherited_transform = false;
     }
     let keeps_content_on_whole_device_pixels =
@@ -199,14 +210,21 @@ impl WorldTransforms {
             entry_by_spatial_index: (0..tree.spatial_nodes.len() as u32)
                 .map(|index| EntryOfSpatialNode::of_node_without_entry(SpatialNodeIndex(index)))
                 .collect(),
+            has_sorting_contexts: false,
         };
         for index in tree.spatial_dependency_order() {
             let node = SpatialNodeIndex(index);
             let local = tree.local_transform(node, scroll_offsets);
+            world.has_sorting_contexts |= local.sorting_context_root.is_some();
             world.entry_by_spatial_index[index as usize] =
                 entry_of_spatial_node(tree, node, local, root_parent_matrix, None, |read| world.entry_of(read));
         }
         world
+    }
+
+    /// Whether resolving the tree's 3D sorting contexts would produce any entries.
+    pub fn has_sorting_contexts(&self) -> bool {
+        self.has_sorting_contexts
     }
 
     /// The matrix from `node`'s space to the viewport, in a table filled without a root parent matrix.
@@ -713,6 +731,7 @@ mod tests {
         let raster = world_with_raster_root(Some(RasterRoot {
             anchor: flipped,
             raster_scale: 2.0,
+            room_before_origin: 0.0,
         }));
         assert!(raster.draw_matrix(marker) == scale_matrix(2.0, 2.0, 1.0));
         assert!(raster.is_backface_culled(marker));

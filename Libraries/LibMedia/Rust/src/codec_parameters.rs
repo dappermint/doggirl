@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::codec_id::CodecID;
+use crate::codec_id::{ALL_CODEC_IDS, CodecID, track_type_from_codec_id};
+use crate::codecs::nal_unit::{AnnexBNALUnitIterator, configuration_is_annex_b};
 use crate::codecs::{aac, av1, h264, h265, mpeg4_audio, vp9};
 use crate::coded_frame::CodedFrame;
 use crate::color::coding_independent_code_points::{
     CodingIndependentCodePoints, MatrixCoefficients, VideoFullRangeFlag,
 };
 use crate::subsampling::Subsampling;
+use crate::track_type::TrackType;
 use ak::GenericLexer;
 use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
 use std::fmt::Write;
@@ -486,13 +488,55 @@ fn parse_codec_config_from_frame_data(codec_id: CodecID, coded_data: &[u8]) -> O
     }
 }
 
+// The codec that an H.264 or H.265 sequence parameter set of the base layer describes. Empty for any other NAL unit.
+pub fn parsed_codec_of_sequence_parameter_set(codec_id: CodecID, nal_unit: &[u8]) -> Option<ParsedCodec> {
+    match codec_id {
+        CodecID::H264 => {
+            let set = h264::parse_sequence_parameter_set(nal_unit)?;
+            Some(ParsedCodec::from_h264(h264::Parameters {
+                profile_idc: set.profile_idc,
+                constraint_set_flags: set.constraint_set_flags,
+                level_idc: set.level_idc,
+            }))
+        }
+        CodecID::H265 => {
+            if h265::parse_nal_unit_header(nal_unit)?.nuh_layer_id != 0 {
+                return None;
+            }
+            let set = h265::parse_sequence_parameter_set(nal_unit)?;
+            Some(ParsedCodec::from_h265(set.parameters))
+        }
+        _ => None,
+    }
+}
+
+// The codec that the first sequence parameter set of an H.264 or H.265 frame in the format of Annex B describes.
+pub fn parsed_codec_of_annex_b_frame(codec_id: CodecID, data: &[u8]) -> Option<ParsedCodec> {
+    AnnexBNALUnitIterator::new(data).find_map(|nal_unit| parsed_codec_of_sequence_parameter_set(codec_id, nal_unit))
+}
+
+// Whether a frame that starts a decode sequence says enough about its codec to choose a decoder by. An H.264 or H.265
+// frame without a configuration record needs a sequence parameter set.
+pub fn coded_frame_describes_its_codec(coded_frame: &CodedFrame) -> bool {
+    let Some(configuration) = coded_frame.new_codec_configuration() else {
+        return true;
+    };
+    !configuration_is_annex_b(coded_frame.codec_id(), configuration)
+        || parsed_codec_of_annex_b_frame(coded_frame.codec_id(), coded_frame.data()).is_some()
+}
+
 pub fn parsed_codec_for_coded_frame(coded_frame: &CodedFrame, container_codec: &ParsedCodec) -> ParsedCodec {
     let codec_id = coded_frame.codec_id();
 
-    if let Some(frame_config) = coded_frame.new_codec_configuration()
-        && let Some(parsed_frame_config) = parse_configuration_record(codec_id, frame_config)
-    {
-        return parsed_frame_config;
+    if let Some(frame_config) = coded_frame.new_codec_configuration() {
+        if let Some(parsed_frame_config) = parse_configuration_record(codec_id, frame_config) {
+            return parsed_frame_config;
+        }
+        if configuration_is_annex_b(codec_id, frame_config)
+            && let Some(parsed_bitstream_config) = parsed_codec_of_annex_b_frame(codec_id, coded_frame.data())
+        {
+            return parsed_bitstream_config;
+        }
     }
 
     if container_codec.codec_id() == codec_id && container_codec.has_parameters() {
@@ -557,6 +601,86 @@ pub fn normalize_parsed_codec_for_support_keying(codec: &ParsedCodec) -> ParsedC
         }
         _ => *codec,
     }
+}
+
+fn vp9_formats() -> Vec<ParsedCodec> {
+    let mut formats = Vec::new();
+    for profile in 0..=3 {
+        // The profile says whether the format has a high bit depth, and whether it is 4:2:0.
+        let bit_depths: &[u8] = if profile < 2 { &[8] } else { &[10, 12] };
+        let subsamplings: &[Subsampling] = if profile % 2 == 0 {
+            &[Subsampling::yuv420()]
+        } else {
+            // The last is 4:4:0, which only the bitstream can name.
+            &[
+                Subsampling::yuv422(),
+                Subsampling::yuv444(),
+                Subsampling::new(false, true),
+            ]
+        };
+        for &bit_depth in bit_depths {
+            for &subsampling in subsamplings {
+                formats.push(ParsedCodec::from_vp9(vp9::Parameters {
+                    profile,
+                    level: None,
+                    bit_depth,
+                    color_parameters: vp9::ColorParameters {
+                        subsampling,
+                        ..Default::default()
+                    },
+                }));
+            }
+        }
+    }
+    formats
+}
+
+fn av1_formats() -> Vec<ParsedCodec> {
+    let mut formats = Vec::new();
+    for profile in 0..=2 {
+        for bit_depth in [8, 10, 12] {
+            for subsampling in [Subsampling::yuv420(), Subsampling::yuv422(), Subsampling::yuv444()] {
+                for (monochrome, chroma_sample_position) in [(true, 0), (false, 0), (false, 1), (false, 2), (false, 3)]
+                {
+                    let mut parameters = av1::Parameters {
+                        profile,
+                        bit_depth,
+                        ..Default::default()
+                    };
+                    parameters.optional_fields.monochrome = monochrome;
+                    parameters.optional_fields.subsampling = subsampling;
+                    parameters.optional_fields.chroma_sample_position = chroma_sample_position;
+                    if av1::parameters_are_valid(&parameters) {
+                        formats.push(ParsedCodec::from_av1(parameters));
+                    }
+                }
+            }
+        }
+    }
+    formats
+}
+
+// Every key that normalize_parsed_codec_for_support_keying() gives for a video format.
+pub fn all_video_support_keys() -> Vec<ParsedCodec> {
+    ALL_CODEC_IDS
+        .into_iter()
+        .filter(|codec_id| track_type_from_codec_id(*codec_id) == TrackType::Video)
+        .flat_map(|codec_id| match codec_id {
+            CodecID::VP9 => vp9_formats(),
+            CodecID::AV1 => av1_formats(),
+            // The default parameters name no profile, so they stand for the profiles that we do not recognize.
+            CodecID::H264 => std::iter::once(h264::Parameters::default())
+                .chain(h264::ALL_PROFILES.map(h264::canonical_parameters_for_profile))
+                .map(ParsedCodec::from_h264)
+                .collect(),
+            CodecID::H265 => std::iter::once(h265::Parameters::default())
+                .chain(h265::ALL_PROFILES.map(h265::canonical_parameters_for_profile))
+                .map(ParsedCodec::from_h265)
+                .collect(),
+            _ => vec![ParsedCodec::new(codec_id)],
+        })
+        .map(|format| normalize_parsed_codec_for_support_keying(&format))
+        .collect()
 }
 
 impl Encode for ParsedCodec {

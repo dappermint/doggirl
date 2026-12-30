@@ -17,32 +17,11 @@ namespace Web::HTML {
 extern "C" {
 // Defined in Bindings/Rust/src/html/custom_element_registry.rs.
 CustomElementRegistry* web_rust_custom_element_registry_create_global(DOM::Document*);
-bool web_rust_custom_element_registry_is_scoped(CustomElementRegistry const*);
 }
 
 GC::Ref<CustomElementRegistry> CustomElementRegistry::create_global(DOM::Document& document)
 {
     return *web_rust_custom_element_registry_create_global(&document);
-}
-
-bool CustomElementRegistry::is_scoped() const
-{
-    return web_rust_custom_element_registry_is_scoped(this);
-}
-
-// https://html.spec.whatwg.org/multipage/custom-elements.html#look-up-a-custom-element-registry
-// NB: libweb_rust looks the registry up, see Rust/src/html/custom_element_registry.rs.
-GC::Ptr<CustomElementRegistry> look_up_a_custom_element_registry(DOM::Node const& node)
-{
-    return DOM::RustFFI::rust_html_look_up_a_custom_element_registry(&node);
-}
-
-// https://dom.spec.whatwg.org/#is-a-global-custom-element-registry
-bool is_a_global_custom_element_registry(GC::Ptr<CustomElementRegistry> registry)
-{
-    // Null or a CustomElementRegistry object registry is a global custom element registry if registry is non-null and
-    // registry’s is scoped is false.
-    return registry && !registry->is_scoped();
 }
 
 extern "C" {

@@ -15,16 +15,15 @@
 #include <LibFetch/MixedContent/AbstractOperations.h>
 #include <LibFetch/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibGC/Heap.h>
+#include <LibGC/WeakInlines.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/WebSocket.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -221,7 +220,7 @@ ErrorOr<void> WebSocketConnection::establish_web_socket_connection(URL::URL cons
         return Error::from_string_literal("WebSocket connection was blocked");
     }
 
-    auto host = Fetch::Fetching::host_to_match_against_known_hsts_hosts(*request);
+    auto host = Fetch::Fetching::host_to_match_against_known_hsts_hosts(request->current_url());
     if (!host.has_value())
         return connect(request, protocols, client, loader_config);
     if (ResourceLoader::is_preloaded_hsts_host(*host)) {
@@ -253,9 +252,7 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
     if (may_connect == MayConnect::Disappeared)
         return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
 
-    auto* window_or_worker = HTML::global_window_or_worker_global_scope_if_any(client);
-    VERIFY(window_or_worker);
-    auto origin_string = window_or_worker->origin().to_byte_string();
+    auto origin_string = client.origin().serialize().to_byte_string();
 
     Vector<ByteString> protocol_byte_strings;
     for (auto const& protocol : protocols)

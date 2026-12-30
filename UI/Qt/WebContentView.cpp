@@ -12,28 +12,32 @@
 #include <AK/ByteBuffer.h>
 #include <AK/Format.h>
 #include <AK/GenericShorthands.h>
+#include <AK/HashMap.h>
 #include <AK/LexicalPath.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Types.h>
 #include <AK/kmalloc.h>
+#include <LibCore/ConfigFile.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Resource.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/Palette.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibIPC/Limits.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebCommon/UIEvents/PhysicalKey.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CrashReport.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebContentClient.h>
@@ -41,6 +45,8 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
+#include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/ScreenshotViewer.h>
@@ -57,6 +63,7 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/VerticalTextCursor.h>
 #include <UI/Qt/WaylandPointerLock.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WheelInput.h>
@@ -77,6 +84,7 @@
 #include <QEvent>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QInputDevice>
 #include <QInputMethod>
 #include <QKeySequence>
@@ -116,14 +124,12 @@ constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
 
 namespace Ladybird {
 
-// A website color scheme of its own wins over the interface theme, so pages can stay light in a dark window.
+// The system preference for websites is independent of the browser's own appearance.
 static bool websites_prefer_dark()
 {
     auto const& appearance = Application::settings().appearance();
     switch (appearance.website_color_scheme) {
     case WebView::ThemePreference::System:
-        if (appearance.interface_theme != WebView::ThemePreference::System)
-            return appearance.interface_theme == WebView::ThemePreference::Dark;
         return SystemAppearance::the().prefers_dark();
     case WebView::ThemePreference::Light:
         return false;
@@ -162,6 +168,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .page_host_id = initial_state.id_of_page_host_in_hub,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
+              .restore_extension_values_from = initial_state.restore_extension_values_from,
+              .duplicate = initial_state.duplicate,
           })
 {
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -282,8 +290,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             return;
         }
         m_accessibility_whole_tree_pending = false;
+#if defined(Q_OS_MACOS)
+        auto changes = text_control_changes(*m_accessibility_manager, nodes.value());
+#endif
         m_accessibility_manager->update_tree(nodes.release_value(), sequence);
         did_update_accessibility_tree({});
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_tree_changed = [this](u64 base_sequence, u64 sequence, auto const& encoded_delta) {
@@ -291,6 +305,11 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (m_accessibility_whole_tree_pending)
             return;
         auto delta = encoded_delta.decode();
+#if defined(Q_OS_MACOS)
+        Vector<TextControlChange> changes;
+        if (!delta.is_error())
+            changes = text_control_changes(*m_accessibility_manager, delta.value().changed_nodes);
+#endif
         auto removed_ids = delta.is_error() ? Optional<Vector<i64>> {} : m_accessibility_manager->apply_delta(delta.value(), base_sequence, sequence);
         if (!removed_ids.has_value()) {
             // A change to a tree this view doesn't hold (one it dropped while it didn't display the tab, e.g.), or one
@@ -303,6 +322,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         announce_accessibility_objects_arriving();
 #endif
         did_update_accessibility_tree(removed_ids.release_value());
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_focus_changed = [this](i64 node_id) {
@@ -364,6 +386,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (!is_page_covered_by_overlay()) {
             schedule_repaint();
         }
+        if (m_frame_notification_interest)
+            emit frame_presented();
     };
 
     on_cursor_change = [this](auto cursor) {
@@ -435,62 +459,73 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     m_select_dropdown = new SelectDropdown(this);
-    m_select_dropdown->on_closed = [this](u64 request_id, Optional<u32> const& selected_item_id) {
-        select_dropdown_closed(request_id, selected_item_id);
-    };
 
     on_show_validation_message = [this](Gfx::IntPoint position, Utf16String const& message) {
         if (isVisible() && this->window()->isActiveWindow())
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
-        if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
-            if (!m_data_list_popup) {
-                m_data_list_popup = new DataListPopup(this);
-                m_data_list_popup->on_closed = [this](u64 id, Optional<u32> const& choice) {
-                    select_dropdown_closed(id, choice);
-                };
-            }
-            auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
-            auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
-            m_data_list_popup->open(request_id, QRectF(position, size).toAlignedRect(), items);
-            return;
-        }
-        // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
-        //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, request_id, select_rect, item_font_size, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
-            // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
-            //     has closed since. The page hears that the request closed without a choice, as it can be another
-            //     select's.
-            if (crash_count != m_select_dropdown_crash_count)
-                return;
-            if (refreshes_showing_menu && !m_select_dropdown->isVisible()) {
-                select_dropdown_closed(request_id, {});
-                return;
-            }
-            // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
-            //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
-            if (m_select_dropdown->parentWidget() != this->window())
-                m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-            auto top_left = map_point_to_global_position(select_rect.top_left());
-            auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
-            auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
-            m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
-        });
+    on_request_select_dropdown = [this](Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, auto reply) {
+        reply.on_cancelled([this] { close_select_dropdown(); });
+        ++m_select_dropdown_request_id;
+        show_select_dropdown(select_rect, item_font_size, AK::move(items), AK::move(reply));
     };
 
-    // NB: The close comes after any request still queued above, so it closes the menu that request shows. And a request
-    //     that comes after it is for a menu of its own, not new options for the menu it closes.
-    on_close_select_dropdown = [this] {
-        if (m_data_list_popup)
-            m_data_list_popup->close_without_reporting();
-        ++m_select_dropdown_closes_queued;
-        QTimer::singleShot(0, m_select_dropdown, [this] {
-            --m_select_dropdown_closes_queued;
-            m_select_dropdown->close_without_reporting();
-        });
+    on_update_select_dropdown = [this](Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+        show_select_dropdown(select_rect, item_font_size, AK::move(items), {});
     };
+}
+
+// Without a reply, the items are new ones for the menu that is open.
+void WebContentView::show_select_dropdown(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items, Optional<IPC::Reply<Optional<u32>>> reply)
+{
+    if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
+        if (!m_data_list_popup)
+            m_data_list_popup = new DataListPopup(this);
+        if (reply.has_value())
+            m_data_list_popup->on_closed = [reply = reply.release_value()](u64, Optional<u32> const& choice) { reply(choice); };
+        auto position = mapToGlobal(QPointF(select_rect.x(), select_rect.y()) / device_pixel_ratio());
+        auto size = QSizeF(select_rect.width(), select_rect.height()) / device_pixel_ratio();
+        m_data_list_popup->open(m_select_dropdown_request_id, QRectF(position, size).toAlignedRect(), items);
+        return;
+    }
+    // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
+    //     runs with nothing of the request on the stack.
+    QTimer::singleShot(0, m_select_dropdown, [this, request_id = m_select_dropdown_request_id, select_rect, item_font_size, items = AK::move(items), reply = AK::move(reply), crash_count = m_select_dropdown_crash_count]() mutable {
+        // NB: A request from a page that crashed since doesn't open.
+        if (crash_count != m_select_dropdown_crash_count)
+            return;
+        // The user can have closed the menu before its new items came.
+        if (!reply.has_value() && !m_select_dropdown->is_open())
+            return;
+        // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
+        //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
+        if (m_select_dropdown->parentWidget() != this->window())
+            m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
+        auto top_left = map_point_to_global_position(select_rect.top_left());
+        auto bottom_left = map_point_to_global_position(select_rect.bottom_left());
+        auto size = QSize(qRound(select_rect.width() / device_pixel_ratio()), bottom_left.y() - top_left.y());
+        if (reply.has_value()) {
+            m_select_dropdown->on_closed = [request_id, reply = reply.release_value()](u64 id, Optional<u32> const& choice) {
+                if (id == request_id)
+                    reply(choice);
+            };
+        }
+        m_select_dropdown->open(request_id, { top_left, size }, item_font_size, items);
+    });
+}
+
+void WebContentView::close_select_dropdown()
+{
+    if (m_data_list_popup) {
+        m_data_list_popup->close_without_reporting();
+        m_data_list_popup->on_closed = nullptr;
+    }
+    // NB: The close comes after any request still queued above, so it closes the menu that request shows.
+    QTimer::singleShot(0, m_select_dropdown, [this] {
+        m_select_dropdown->close_without_reporting();
+        m_select_dropdown->on_closed = nullptr;
+    });
 }
 
 WebContentView::~WebContentView()
@@ -666,6 +701,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_9, Web::UIEvents::Key_9 },
         { Qt::Key_A, Web::UIEvents::Key_A },
         { Qt::Key_Alt, Web::UIEvents::Key_LeftAlt },
+        { Qt::Key_AltGr, Web::UIEvents::Key_AltGr },
         { Qt::Key_Ampersand, Web::UIEvents::Key_Ampersand },
         { Qt::Key_Apostrophe, Web::UIEvents::Key_Apostrophe },
         { Qt::Key_AsciiCircum, Web::UIEvents::Key_Circumflex },
@@ -703,6 +739,13 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_F10, Web::UIEvents::Key_F10 },
         { Qt::Key_F11, Web::UIEvents::Key_F11 },
         { Qt::Key_F12, Web::UIEvents::Key_F12 },
+        { Qt::Key_F13, Web::UIEvents::Key_F13 },
+        { Qt::Key_F14, Web::UIEvents::Key_F14 },
+        { Qt::Key_F15, Web::UIEvents::Key_F15 },
+        { Qt::Key_F16, Web::UIEvents::Key_F16 },
+        { Qt::Key_F17, Web::UIEvents::Key_F17 },
+        { Qt::Key_F18, Web::UIEvents::Key_F18 },
+        { Qt::Key_F19, Web::UIEvents::Key_F19 },
         { Qt::Key_F2, Web::UIEvents::Key_F2 },
         { Qt::Key_F3, Web::UIEvents::Key_F3 },
         { Qt::Key_F4, Web::UIEvents::Key_F4 },
@@ -723,6 +766,11 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_Left, Web::UIEvents::Key_Left },
         { Qt::Key_Less, Web::UIEvents::Key_LessThan },
         { Qt::Key_M, Web::UIEvents::Key_M },
+        { Qt::Key_MediaNext, Web::UIEvents::Key_NextTrack },
+        { Qt::Key_MediaPlay, Web::UIEvents::Key_PlayPause },
+        { Qt::Key_MediaPrevious, Web::UIEvents::Key_PreviousTrack },
+        { Qt::Key_MediaStop, Web::UIEvents::Key_Stop },
+        { Qt::Key_MediaTogglePlayPause, Web::UIEvents::Key_PlayPause },
         { Qt::Key_Menu, Web::UIEvents::Key_Menu },
         { Qt::Key_Meta, Web::UIEvents::Key_LeftSuper },
         { Qt::Key_Minus, Web::UIEvents::Key_Minus },
@@ -736,6 +784,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
         { Qt::Key_Paste, Web::UIEvents::Key_Paste },
+        { Qt::Key_Pause, Web::UIEvents::Key_PauseBreak },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },
@@ -846,7 +895,7 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     }
 
 #if defined(AK_OS_MACOS)
-    if (modifiers == Qt::ControlModifier && key == Qt::Key_H)
+    if (QKeyCombination(modifiers, static_cast<Qt::Key>(key)) == hide_application_shortcut)
         return true;
 
     if (modifiers == Qt::MetaModifier && key == Qt::Key_Tab)
@@ -879,8 +928,68 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     return false;
 }
 
+FindInPageWidget* WebContentView::visible_find_bar() const
+{
+    for (auto const& floating : m_floating_surfaces) {
+        if (auto* bar = qobject_cast<FindInPageWidget*>(floating.surface.data()); bar && bar->isVisible())
+            return bar;
+    }
+    return nullptr;
+}
+
+// What a key types can change while it is held, such as when Shift is released before it, but its native code does not.
+static i64 held_key_id(QKeyEvent const& event)
+{
+    // An event that did not come from a keyboard has no native code. The ID is negative, to be unlike any native code.
+    if (event.nativeScanCode() == 0)
+        return -static_cast<i64>(event.key());
+#if defined(AK_OS_MACOS)
+    // Qt gives every key the same scan code on macOS, where the virtual key stands for the key itself.
+    return event.nativeVirtualKey();
+#else
+    return event.nativeScanCode();
+#endif
+}
+
+static HashMap<i64, QPointer<QWidget>>& widgets_that_got_held_keys()
+{
+    static NeverDestroyed<HashMap<i64, QPointer<QWidget>>> widgets;
+    return *widgets;
+}
+
+void WebContentView::did_press_key(QKeyEvent const& event, QWidget& receiver)
+{
+    widgets_that_got_held_keys().set(held_key_id(event), &receiver);
+}
+
+void WebContentView::did_release_key(QKeyEvent const& event)
+{
+    widgets_that_got_held_keys().remove(held_key_id(event));
+}
+
+// A key can close a dialog or a popup as it is pressed, which gives the focus back to the page while the key is still
+// held. The page then ignores the rest of that key press, as it would act on a key that was meant for the dialog.
+// A release without any known press still counts, since an input method can take just the press for itself. So does Tab,
+// which moves the focus into the page and goes on through it while it is held.
+bool WebContentView::is_rest_of_key_press_in_other_widget(QKeyEvent const& event) const
+{
+    if (event.type() == QEvent::KeyPress && !event.isAutoRepeat())
+        return false;
+    if (first_is_one_of(event.key(), Qt::Key_Tab, Qt::Key_Backtab))
+        return false;
+    auto widget = widgets_that_got_held_keys().get(held_key_id(event));
+    return widget.has_value() && *widget != this;
+}
+
 void WebContentView::keyPressEvent(QKeyEvent* event)
 {
+    if (is_rest_of_key_press_in_other_widget(*event)) {
+        event->accept();
+        return;
+    }
+    if (!event->isAutoRepeat())
+        did_press_key(*event, *this);
+
     // NB: Escape is the default unlock gesture of a locked pointer, which the view takes ahead of the shortcuts below.
     if (pointer_is_locked() && event->key() == Qt::Key_Escape) {
         enqueue_native_event(Web::KeyEvent::Type::KeyDown, *event);
@@ -905,7 +1014,7 @@ void WebContentView::keyPressEvent(QKeyEvent* event)
         return;
     }
 
-    if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && is_loading()) {
+    if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && is_loading() && !visible_find_bar()) {
         stop_loading();
         event->accept();
         return;
@@ -918,6 +1027,11 @@ void WebContentView::keyPressEvent(QKeyEvent* event)
 
 void WebContentView::keyReleaseEvent(QKeyEvent* event)
 {
+    if (is_rest_of_key_press_in_other_widget(*event)) {
+        event->accept();
+        return;
+    }
+
     if (m_compositor_layer_picker.has_value() || is_node_picker_active()) {
         event->accept();
         return;
@@ -1329,6 +1443,12 @@ void WebContentView::dragEnterEvent(QDragEnterEvent* event)
     if (!event->mimeData()->hasUrls())
         return;
 
+    // The page gets every file as an attachment of a single message.
+    if (static_cast<size_t>(event->mimeData()->urls().size()) > IPC::MAX_MESSAGE_FD_COUNT) {
+        event->ignore();
+        return;
+    }
+
     enqueue_native_event(Web::DragEvent::Type::DragStart, *event);
     event->acceptProposedAction();
 }
@@ -1370,6 +1490,7 @@ void WebContentView::dropEvent(QDropEvent* event)
 void WebContentView::focusInEvent(QFocusEvent*)
 {
     update_page_focus();
+    update_input_panel();
 #if !defined(Q_OS_MACOS)
     // Notify Orca that the document now has focus. This handles the case where the user navigates from the address bar
     // to the document area by tabbing or clicking. The 1000ms timer in on_accessibility_tree_received skips this
@@ -1396,19 +1517,18 @@ void WebContentView::focusOutEvent(QFocusEvent*)
     update_page_focus();
 
     // NB: As QWidget::focusOutEvent() does, close the input panel of a field that loses the focus.
-    if (qApp->autoSipEnabled() && wants_input_panel(input_method_state()))
+    if (exchange(m_focused_field_wants_input_panel, false) && qApp->autoSipEnabled())
         QGuiApplication::inputMethod()->hide();
 }
 
-// Closes the input panel when the focus moves from a field that wants one to something that does not, as a native text
-// field does when it loses the focus. Whether text input is enabled at all is Qt::ImEnabled, which updateMicroFocus()
-// has the platform read again.
 void WebContentView::update_input_panel()
 {
+    if (!hasFocus() || !qApp->autoSipEnabled())
+        return;
+
     auto wants_panel = wants_input_panel(input_method_state());
-    auto wanted_panel = exchange(m_focused_field_wants_input_panel, wants_panel);
-    if (wanted_panel && !wants_panel && hasFocus() && qApp->autoSipEnabled())
-        QGuiApplication::inputMethod()->hide();
+    if (exchange(m_focused_field_wants_input_panel, wants_panel) != wants_panel)
+        QGuiApplication::inputMethod()->setVisible(wants_panel);
 }
 
 // Asks for the input panel when a click leaves a field that wants one focused, as a native text field does on each
@@ -1482,11 +1602,6 @@ void WebContentView::did_change_whether_page_host_shows_view()
 #else
     update();
 #endif
-}
-
-void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
-{
-    (void)damage_rect;
 }
 
 #if !defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -1638,6 +1753,15 @@ void WebContentView::take_visible_snapshot(Function<void(QImage)> on_snapshot)
         QImage image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_RGB32);
         on_snapshot(image.copy());
     });
+}
+
+bool WebContentView::has_frame_at_viewport_size() const
+{
+    auto frame = backing_stores().displayed_frame();
+    if (!frame.has_value() || frame->size != m_viewport_size || frame->device_pixel_ratio != device_pixel_ratio())
+        return false;
+    // A remote layer has no local image. A local image without a bitmap ID is a backup from an earlier page.
+    return !frame->shared_image_buffer || frame->bitmap_id.has_value();
 }
 
 void WebContentView::add_frame_notification_interest()
@@ -1804,10 +1928,13 @@ private:
 
 void WebContentView::close_select_dropdown_after_crash()
 {
-    if (m_data_list_popup)
+    if (m_data_list_popup) {
         m_data_list_popup->close_without_reporting();
+        m_data_list_popup->on_closed = nullptr;
+    }
     ++m_select_dropdown_crash_count;
     m_select_dropdown->close_without_reporting();
+    m_select_dropdown->on_closed = nullptr;
 }
 
 void WebContentView::set_crash_overlay_visible(bool visible)
@@ -2280,8 +2407,11 @@ void WebContentView::push_viewport_size()
 
 void WebContentView::set_device_pixel_ratio(double device_pixel_ratio)
 {
+    auto scale_changed = device_pixel_ratio != this->device_pixel_ratio();
     set_device_pixel_ratio_and_viewport(device_pixel_ratio, viewport_size());
     update_viewport_size();
+    if (scale_changed && m_scale_dependent_cursor.has_value() && !m_cursor_requested_while_pointer_locked.has_value())
+        on_cursor_change(*m_scale_dependent_cursor);
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     schedule_repaint();
 #endif
@@ -2314,6 +2444,15 @@ void WebContentView::set_page_dim(qreal dim)
 {
     m_page_dim = dim;
     // NB: Elsewhere, the dialog dims the page by painting over it.
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    if (is_shown_by_page_host())
+        m_page_host->update_page_dim();
+#endif
+}
+
+void WebContentView::set_page_cover_color(Optional<QColor> cover_color)
+{
+    m_page_cover_color = cover_color;
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     if (is_shown_by_page_host())
         m_page_host->update_page_dim();
@@ -2363,15 +2502,13 @@ void WebContentView::did_open_view()
     update_viewport_size();
     set_system_visibility_state(isVisible() ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     set_has_system_focus(hasFocus());
+    emit view_opened_on_retry();
 }
 
 void WebContentView::update_viewport_size()
 {
-    auto scaled_width = int(width() * device_pixel_ratio());
-    auto scaled_height = int(height() * device_pixel_ratio());
-    Gfx::IntRect rect(0, 0, scaled_width, scaled_height);
-
-    set_viewport_rect(rect);
+    auto scaled_size = size() * device_pixel_ratio();
+    set_viewport_rect({ 0, 0, scaled_size.width(), scaled_size.height() });
 }
 
 void WebContentView::update_zoom()
@@ -2442,14 +2579,25 @@ void WebContentView::hideEvent(QHideEvent* event)
 #endif
 }
 
+static Core::ConfigFile const& theme_file(bool dark)
+{
+    // The first call loads both files, as a package update can remove them while the browser runs.
+    static auto load = [](StringView uri) -> ErrorOr<NonnullRefPtr<Core::ConfigFile>> {
+        return Core::ConfigFile::open(TRY(Core::Resource::load_from_uri(uri))->filesystem_path());
+    };
+    static NeverDestroyed<ErrorOr<NonnullRefPtr<Core::ConfigFile>>> default_theme { load("resource://themes/Default.ini"sv) };
+    static NeverDestroyed<ErrorOr<NonnullRefPtr<Core::ConfigFile>>> dark_theme { load("resource://themes/Dark.ini"sv) };
+    auto const& theme = dark ? *dark_theme : *default_theme;
+    auto const& other_theme = dark ? *default_theme : *dark_theme;
+    return theme.is_error() ? *other_theme.value() : *theme.value();
+}
+
 static Core::AnonymousBuffer make_system_theme_from_qt_palette(QWidget& widget, WebContentView::PaletteMode mode)
 {
     auto qt_palette = widget.palette();
     auto dark = websites_prefer_dark();
 
-    auto theme_file = mode == WebContentView::PaletteMode::Dark || dark ? "Dark"sv : "Default"sv;
-    auto theme_ini = MUST(Core::Resource::load_from_uri(MUST(String::formatted("resource://themes/{}.ini", theme_file))));
-    auto theme = Gfx::load_system_theme(theme_ini->filesystem_path().to_byte_string()).release_value_but_fixme_should_propagate_errors();
+    auto theme = MUST(Gfx::load_system_theme(theme_file(mode == WebContentView::PaletteMode::Dark || dark)));
 
     auto palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(theme);
     auto palette = Gfx::Palette(move(palette_impl));
@@ -3059,8 +3207,45 @@ static QCursor make_zoom_cursor(bool zoom_in, qreal device_pixel_ratio)
     return QCursor { pixmap, qRound(lens_center.x()), qRound(lens_center.y()) };
 }
 
+static QCursor make_vertical_text_cursor(qreal device_pixel_ratio)
+{
+    auto is_x11 = QGuiApplication::platformName() == "xcb";
+#ifdef AK_OS_MACOS
+    if (auto cursor = system_vertical_text_cursor(device_pixel_ratio); cursor.has_value())
+        return cursor.release_value();
+#elif defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+    if (auto cursor = system_vertical_text_cursor(device_pixel_ratio, is_x11, qEnvironmentVariableIntValue("XCURSOR_SIZE")); cursor.has_value())
+        return cursor.release_value();
+#endif
+    return draw_vertical_text_cursor(device_pixel_ratio, is_x11);
+}
+
+QCursor draw_vertical_text_cursor(qreal device_pixel_ratio, bool is_x11)
+{
+    static constexpr int size = 24;
+    QPixmap pixmap { qRound(size * device_pixel_ratio), qRound(size * device_pixel_ratio) };
+    pixmap.setDevicePixelRatio(device_pixel_ratio);
+    pixmap.fill(Qt::transparent);
+
+    QPainter painter { &pixmap };
+    painter.setRenderHint(QPainter::Antialiasing);
+    auto draw_beam = [&](QColor const& color, qreal width) {
+        painter.setPen(QPen { color, width });
+        painter.drawLine(QPointF { 4, 12 }, QPointF { 20, 12 });
+        painter.drawLine(QPointF { 4, 9 }, QPointF { 4, 15 });
+        painter.drawLine(QPointF { 20, 9 }, QPointF { 20, 15 });
+    };
+    draw_beam(Qt::white, 4);
+    draw_beam(Qt::black, 2);
+    painter.end();
+
+    auto hotspot = is_x11 ? pixmap.width() / 2 : size / 2;
+    return QCursor { pixmap, hotspot, hotspot };
+}
+
 void WebContentView::update_cursor(Gfx::Cursor cursor)
 {
+    m_scale_dependent_cursor.clear();
     cursor.visit([this](Gfx::StandardCursor standard_cursor) {
         switch (standard_cursor) {
         case Gfx::StandardCursor::Hidden:
@@ -3075,6 +3260,15 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
         case Gfx::StandardCursor::IBeam:
             setCursor(Qt::IBeamCursor);
             break;
+        case Gfx::StandardCursor::VerticalIBeam: {
+            m_scale_dependent_cursor = standard_cursor;
+            static QHash<qreal, QCursor> cursors;
+            auto scale = device_pixel_ratio();
+            if (!cursors.contains(scale))
+                cursors.insert(scale, make_vertical_text_cursor(scale));
+            setCursor(cursors.value(scale));
+            break;
+        }
         case Gfx::StandardCursor::ResizeHorizontal:
             setCursor(Qt::SizeHorCursor);
             break;
@@ -3129,10 +3323,9 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
             setCursor(Qt::ForbiddenCursor);
             break;
         case Gfx::StandardCursor::ZoomIn:
-            setCursor(make_zoom_cursor(true, devicePixelRatioF()));
-            break;
         case Gfx::StandardCursor::ZoomOut:
-            setCursor(make_zoom_cursor(false, devicePixelRatioF()));
+            m_scale_dependent_cursor = standard_cursor;
+            setCursor(make_zoom_cursor(standard_cursor == Gfx::StandardCursor::ZoomIn, device_pixel_ratio()));
             break;
         case Gfx::StandardCursor::Eyedropper:
             // FIXME: No corresponding Qt cursor, default to Arrow
@@ -3146,13 +3339,12 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
                 return;
             }
             auto const& bitmap = *image_cursor.bitmap.bitmap();
-            auto qimage = image_borrowing_bitmap(bitmap);
+            auto qimage = image_from_bitmap(bitmap);
             if (qimage.isNull()) {
                 dbgln("Failed to set cursor: Null QImage.");
                 return;
             }
-            // NB: QPixmap can share the image's pixels, and the system may draw the cursor after we unmap the bitmap.
-            auto qpixmap = QPixmap::fromImage(qimage.copy());
+            auto qpixmap = QPixmap::fromImage(qimage);
             if (qpixmap.isNull()) {
                 dbgln("Failed to set cursor: Couldn't create QPixmap from QImage.");
                 return;
@@ -3165,6 +3357,7 @@ void WebContentView::start_compositor_layer_picker(CompositorLayerPicker picker)
 {
     stop_compositor_layer_picker();
     m_compositor_layer_picker = AK::move(picker);
+    m_scale_dependent_cursor.clear();
     setCursor(Qt::CrossCursor);
     // The page takes the Escape key that cancels the picking.
     window()->activateWindow();
@@ -3196,6 +3389,10 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
 
 void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
+    if (request.hide_default_items && request.extension_menus.is_empty()) {
+        HubConnection::the().async_view_hide_extension_menu(view_id(), request.id);
+        return;
+    }
     auto& menu = create_context_menu(*this, request);
     execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
 }
@@ -3271,7 +3468,7 @@ bool WebContentView::event(QEvent* event)
 
     if (event->type() == QEvent::ShortcutOverride) {
         auto* key_event = static_cast<QKeyEvent*>(event);
-        if (is_browser_reserved_shortcut(*key_event, *window())) {
+        if (!hasFocus() || is_browser_reserved_shortcut(*key_event, *window())) {
             event->ignore();
             return false;
         }
@@ -3432,6 +3629,7 @@ struct KeyData : Web::BrowserInputData {
     }
 
     NonnullOwnPtr<QKeyEvent> event;
+    Optional<u64> find_bar_session_id;
 };
 
 static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const& event)
@@ -3468,6 +3666,21 @@ static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent con
     return Web::UIEvents::Key_Invalid;
 }
 
+String extension_digit_shortcut(QKeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    auto key = get_keycode_from_qt_key_event(event);
+    auto physical_key = get_physical_key_from_qt_key_event(event);
+    if (!(physical_key >= Key_0 && physical_key <= Key_9) && !(key >= Key_0 && key <= Key_9))
+        return {};
+    return WebView::ExtensionActions::command_shortcut({
+        .type = Web::KeyEvent::Type::KeyDown,
+        .key = key,
+        .modifiers = get_modifiers_from_qt_key_event(event),
+        .physical_key = physical_key,
+    });
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
@@ -3488,7 +3701,12 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
             return { type, Web::UIEvents::KeyCode::Key_Return, modifiers, '\n', event.isAutoRepeat(), should_insert_text, make<KeyData>(event) };
         }
 
-        return { type, keycode, modifiers, code_point, event.isAutoRepeat(), should_insert_text, make<KeyData>(event) };
+        auto key_data = make<KeyData>(event);
+        if (type == Web::KeyEvent::Type::KeyDown && event.key() == Qt::Key_Escape && event.modifiers() == Qt::NoModifier) {
+            if (auto* bar = visible_find_bar())
+                key_data->find_bar_session_id = bar->session_id();
+        }
+        return { type, keycode, modifiers, code_point, event.isAutoRepeat(), should_insert_text, AK::move(key_data) };
     };
 
     auto web_event = to_web_event();
@@ -3511,6 +3729,12 @@ void WebContentView::finish_handling_key_event(Web::KeyEvent const& key_event)
 
     switch (key_event.type) {
     case Web::KeyEvent::Type::KeyDown:
+        if (browser_data.find_bar_session_id.has_value() && hasFocus()) {
+            if (auto* bar = visible_find_bar(); bar && bar->session_id() == browser_data.find_bar_session_id.value()) {
+                bar->close_bar();
+                return;
+            }
+        }
         WebContentViewBase::keyPressEvent(&event);
         break;
     case Web::KeyEvent::Type::KeyUp:

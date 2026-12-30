@@ -8,7 +8,6 @@
 //! own by the ID of the tree's context.
 
 use super::frameworks::{CGAffineTransform, CGColorCreateSRGB, CGPoint, CGRect, CfRetained};
-use super::objc::Id;
 use super::path::{outline_of_path, outline_of_rect_with_rounded_corners};
 use super::quartz_core::{
     Context, Layer, MAX_X_MAX_Y_CORNER, MAX_X_MIN_Y_CORNER, MIN_X_MAX_Y_CORNER, MIN_X_MIN_Y_CORNER,
@@ -24,6 +23,7 @@ use crate::window_server::{
     Backdrop, Frame, Group, MediaToShow, PlacedContent, RemoteLayer, SublayerContent, VideoFrameAlpha,
     VideoFrameForWindowServer, rect_fitting_frame,
 };
+use ladybird_objc::Id;
 use libcompositing_rust::display_list::window_server_placement::{RoundedCorners, WindowServerPlacement};
 use libcompositing_rust::ipc_types::{Compositing_RemoteLayerHostHandle, Compositing_RemoteLayerHostKind};
 use libgfx_rust::{AffineTransform, Color, CornerRadii, FloatRect, IntRect, IntSize, ScalingMode, WindingRule};
@@ -132,6 +132,8 @@ struct Sublayer {
     shown_rect: Option<IntRect>,
     shown_color: Option<Color>,
     shown_as_opaque: Option<bool>,
+    /// The part of its surface that a tile was last shown with. Other tiles can show other parts of the surface.
+    shown_rect_in_surface: Option<IntRect>,
     shown_backdrop: Option<Backdrop>,
     shown_at_device_pixel_ratio: f64,
 }
@@ -391,6 +393,7 @@ impl NativeSublayers for Natives {
             shown_rect: None,
             shown_color: None,
             shown_as_opaque: None,
+            shown_rect_in_surface: None,
             shown_backdrop: None,
             shown_at_device_pixel_ratio: 0.0,
         })
@@ -595,6 +598,7 @@ impl Natives {
         }
         if let ShownContent::Surface(shown) = &native.content
             && Rc::ptr_eq(shown.surface(), surface.surface())
+            && native.shown_rect_in_surface == Some(rect_in_surface)
         {
             return;
         }
@@ -603,6 +607,7 @@ impl Natives {
         };
         surface.surface().did_hand_to_window_server();
         tile_layer.set_contents_rect(unit_rect_of_surface_part(rect_in_surface, surface.surface().size()));
+        native.shown_rect_in_surface = Some(rect_in_surface);
         let holds_extended_range = surface.surface().pixel_range() == PixelRange::Extended;
         tile_layer.let_show_high_dynamic_range(holds_extended_range);
         tile_layer.let_window_server_tone_map_contents(!holds_extended_range);
@@ -906,8 +911,6 @@ fn update_path_clip_mask(native: &mut Sublayer, placement: &WindowServerPlacemen
 
 #[cfg(test)]
 mod tests {
-    use super::super::frameworks::{CFDictionaryRef, CFStringRef, IOSurfaceRef};
-    use super::super::objc::{sel, send};
     use super::*;
     use crate::cpp_object::FfiCppObject;
     use crate::surfaces::painting_surface::testing::surface_for_testing;
@@ -915,24 +918,12 @@ mod tests {
         FfiWindowServerSurface, PresentableSurface, WindowServerSurfaceKind, compositor_presentable_surface_create,
     };
     use crate::window_server::FrameSublayer;
+    use ladybird_objc::{sel, send};
+    use libcore_rust::io_surface::{IOSurfaceHandle, four_character_code};
     use std::ffi::c_void;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
-
-    #[link(name = "IOSurface", kind = "framework")]
-    unsafe extern "C" {
-        static kIOSurfaceWidth: CFStringRef;
-        static kIOSurfaceHeight: CFStringRef;
-        static kIOSurfaceBytesPerElement: CFStringRef;
-        static kIOSurfacePixelFormat: CFStringRef;
-
-        fn IOSurfaceCreate(properties: CFDictionaryRef) -> IOSurfaceRef;
-        fn IOSurfaceLock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
-        fn IOSurfaceUnlock(surface: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
-        fn IOSurfaceGetBaseAddress(surface: IOSurfaceRef) -> *mut u8;
-        fn IOSurfaceGetBytesPerRow(surface: IOSurfaceRef) -> usize;
-    }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -952,42 +943,21 @@ mod tests {
     /// An IOSurface of BGRA pixels whose rows have the colors given in RGBA, shown by a surface the window server can
     /// show.
     fn presentable_surface_with_rows(width: i32, colors_of_rows: &[[u8; 4]]) -> Rc<PresentableSurface> {
-        const BGRA: f64 = 0x4247_5241 as f64;
-        let height = colors_of_rows.len();
-        // SAFETY: The keys are constants of IOSurface.
-        let properties = unsafe {
-            CfRetained::dictionary(&[
-                (kIOSurfaceWidth, CfRetained::number(f64::from(width)).as_ptr()),
-                (kIOSurfaceHeight, CfRetained::number(height as f64).as_ptr()),
-                (kIOSurfaceBytesPerElement, CfRetained::number(4.0).as_ptr()),
-                (kIOSurfacePixelFormat, CfRetained::number(BGRA).as_ptr()),
-            ])
-        };
-        // SAFETY: The properties describe a surface of 32-bit pixels, the answer is a new surface the caller owns, and
-        // the pixels are written within its rows while it is locked.
-        let io_surface = unsafe {
-            let io_surface =
-                CfRetained::adopt(IOSurfaceCreate(properties.as_ptr()).cast_const()).expect("an IOSurface");
-            let pointer = io_surface.as_mut_ptr();
-            IOSurfaceLock(pointer, 0, std::ptr::null_mut());
-            let base = IOSurfaceGetBaseAddress(pointer);
-            let bytes_per_row = IOSurfaceGetBytesPerRow(pointer);
-            for (row, [red, green, blue, alpha]) in colors_of_rows.iter().enumerate() {
-                for column in 0..width as usize {
-                    let pixel = base.add(row * bytes_per_row + column * 4);
+        let height = colors_of_rows.len() as i32;
+        let io_surface = IOSurfaceHandle::create(width, height, 4, four_character_code(b"BGRA")).expect("an IOSurface");
+        assert!(io_surface.lock_for_writing());
+        for (row, [red, green, blue, alpha]) in colors_of_rows.iter().enumerate() {
+            for column in 0..width as usize {
+                let offset = row * io_surface.bytes_per_row() + column * 4;
+                // SAFETY: The pixel is within the rows of the surface, which is locked.
+                unsafe {
+                    let pixel = io_surface.data().cast::<u8>().add(offset);
                     std::ptr::copy_nonoverlapping([*blue, *green, *red, *alpha].as_ptr(), pixel, 4);
                 }
             }
-            IOSurfaceUnlock(pointer, 0, std::ptr::null_mut());
-            io_surface
-        };
-        let painting_surface = surface_for_testing(
-            IntSize {
-                width,
-                height: height as i32,
-            },
-            0,
-        );
+        }
+        io_surface.unlock_after_writing();
+        let painting_surface = surface_for_testing(IntSize { width, height }, 0);
         // SAFETY: The painting surface is live, and the IOSurface, which the surface retains, is of the kind given.
         unsafe {
             Rc::from_raw(compositor_presentable_surface_create(
@@ -995,7 +965,7 @@ mod tests {
                 false,
                 FfiWindowServerSurface {
                     kind: WindowServerSurfaceKind::IOSurface,
-                    handle: io_surface.as_mut_ptr(),
+                    handle: io_surface.core_foundation_pointer(),
                     owner: FfiCppObject::default(),
                 },
             ))
@@ -1033,29 +1003,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_new_tile_shows_the_part_of_its_surface_from_the_top() {
-        let remote_layer = CoreAnimationRemoteLayer::create().expect("a remote layer");
-        let surface = presentable_surface_with_rows(4, &[RED, RED, BLUE, BLUE]);
-        let size = IntSize { width: 4, height: 2 };
-        let tile = FrameSublayer {
-            identity: 1,
-            group_index: None,
-            content: SublayerContent::Tile {
-                surface: surface.lease(),
-                rect: rect_of_size(size),
-                rect_in_surface: rect_of_size(size),
-                every_pixel_is_opaque: true,
-            },
-        };
-        assert!(remote_layer.show_frame(Frame {
+    fn frame_with_tile(surface: &Rc<PresentableSurface>, size: IntSize, rect_in_surface: IntRect) -> Frame {
+        Frame {
             store: None,
             shows_no_store: true,
             painted_size: size,
             device_pixel_ratio: 1.0,
             fit_within: None,
-            sublayers: vec![tile],
-        }));
+            sublayers: vec![FrameSublayer {
+                identity: 1,
+                group_index: None,
+                content: SublayerContent::Tile {
+                    surface: surface.lease(),
+                    rect: rect_of_size(size),
+                    rect_in_surface,
+                    every_pixel_is_opaque: true,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn a_new_tile_shows_the_part_of_its_surface_from_the_top() {
+        let remote_layer = CoreAnimationRemoteLayer::create().expect("a remote layer");
+        let surface = presentable_surface_with_rows(4, &[RED, RED, BLUE, BLUE]);
+        let size = IntSize { width: 4, height: 2 };
+        assert!(remote_layer.show_frame(frame_with_tile(&surface, size, rect_of_size(size))));
         assert_eq!(rendered_pixels(&remote_layer, size), vec![RED; 8]);
+    }
+
+    #[test]
+    fn a_tile_that_moved_within_its_surface_shows_the_part_it_moved_to() {
+        let remote_layer = CoreAnimationRemoteLayer::create().expect("a remote layer");
+        let surface = presentable_surface_with_rows(4, &[RED, RED, BLUE, BLUE]);
+        let size = IntSize { width: 4, height: 2 };
+        assert!(remote_layer.show_frame(frame_with_tile(&surface, size, rect_of_size(size))));
+        assert!(remote_layer.show_frame(frame_with_tile(&surface, size, IntRect::new(0, 2, 4, 2))));
+        assert_eq!(rendered_pixels(&remote_layer, size), vec![BLUE; 8]);
     }
 }

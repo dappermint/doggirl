@@ -9,10 +9,13 @@
 #include <AK/DistinctNumeric.h>
 #include <AK/Platform.h>
 #include <AK/Traits.h>
+#include <LibIPC/Forward.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
+
+using ExtensionAPIReply = IPC::Reply<Optional<String>, Optional<String>>;
 
 class Application;
 class ApplyHistoryStep;
@@ -21,6 +24,9 @@ class CameraServerControlClient;
 class Autocomplete;
 class AutocompleteService;
 class BlobURLStore;
+struct BookmarkChange;
+struct BookmarkItem;
+class BookmarkStore;
 class BrowsingSession;
 class CanonicalBrowsingContext;
 class CanonicalBrowsingContextGroup;
@@ -31,6 +37,7 @@ class CanonicalWindowEnvironmentSettingsObject;
 class CanonicalWorkerEnvironmentSettingsObject;
 class CanonicalSessionHistoryEntry;
 class CanonicalNavigable;
+struct CanonicalNavigableContainer;
 class CanonicalNavigation;
 class CanonicalSimilarOriginWindowAgent;
 class CanonicalTraversable;
@@ -40,19 +47,21 @@ class CompositorClient;
 class CompositorPresentationClient;
 class CookieJar;
 class DefaultBrowser;
+class DisplayCaptureManager;
 class DownloadStore;
 class Extension;
 class ExtensionBackgroundPage;
 class ExtensionPopup;
 class ExtensionRegistry;
+class ExtensionSidebar;
+class ExtensionsUI;
 struct ExtensionInstallPrompt;
 struct ExtensionPermissionPrompt;
+struct ExtensionTabsAction;
 class ExternalURLHandler;
 class FaviconStore;
 class FetchController;
 class FileSystemStore;
-class FontService;
-class FontServiceHost;
 class HelperOutputRelay;
 class HistoryStore;
 class HSTSStore;
@@ -62,7 +71,7 @@ class IndexedDBStore;
 class NavigationLoader;
 class NavigationParamsCreation;
 class NetworkLoader;
-class OutOfProcessWebView;
+class PageCoverHold;
 class NotificationBackend;
 class NotificationManager;
 class PageHost;
@@ -75,6 +84,7 @@ class ProcessManager;
 class RequestServerInstance;
 class RequestServerManager;
 class RequestServerSiteBindings;
+class ScreenCaptureServerControlClient;
 class ServiceWorkerCacheStore;
 class ServiceWorkerRegistry;
 class ServiceWorkerStore;
@@ -98,13 +108,14 @@ class WebDriverBrowserConnection;
 class WebWorkerClient;
 class WebUI;
 
-struct DownloadRecord;
 struct BrowserOptions;
 struct NavigationFrame;
 struct NavigationParams;
 struct NavigationPopulationResult;
+struct NavigationToRetry;
 struct ChangingNavigable;
 struct CookieStorageKey;
+struct DisplayCaptureChoice;
 struct HistoryEntry;
 struct HistoryOperation;
 struct SearchEngine;
@@ -116,8 +127,10 @@ enum class AllowPOST : u8;
 enum class IsPrivate : u8;
 enum class MayReadLocalFile : u8;
 enum class ProfileOwnership : u8;
+enum class ShowPendingURL : u8;
 enum class StartedInBrowserUI : u8;
 enum class UpdateCheckTrigger : u8;
+enum class UpdateDownloadResult : u8;
 
 // Names a page, worker or navigation that loads the files of extensions. An ID is never given out twice, so that one of
 // a requester that is gone never names a newer one.

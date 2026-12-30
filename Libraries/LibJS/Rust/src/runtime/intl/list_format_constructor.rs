@@ -4,97 +4,52 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, ordinary_create_from_constructor_of};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::error::ErrorKind;
-use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intl::abstract_operations::{
     ResolvedOptions, SpecialBehaviors, canonicalize_locale_list, filter_locales, resolve_options,
 };
 use crate::runtime::intl::list_format::ListFormat;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::realm::Realm;
 use crate::unicode::intl as unicode;
 use crate::utf16::Utf16View;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ListFormatConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ListFormatConstructor,
-    initialize: ListFormatConstructor::initialize,
-    call: ListFormatConstructor::call,
-    construct: ListFormatConstructor::construct
-);
+define_constructor!(ListFormatConstructor, ListFormat, requires_new: "Intl.ListFormat");
 
 impl ListFormatConstructor {
     // 14.1 The Intl.ListFormat Constructor, https://tc39.es/ecma402/#sec-intl-listformat-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ListFormatConstructor> {
-        realm.create_object(vm, |_| ListFormatConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.ListFormat.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 14.2.1 Intl.ListFormat.prototype, https://tc39.es/ecma402/#sec-Intl.ListFormat.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().intl_list_format_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_list_format_prototype(vm));
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.supportedLocalesOf,
-            raw_native!(ListFormatConstructor::supported_locales_of),
-            1,
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
-            None,
+            &[(
+                &NAMES.supportedLocalesOf,
+                raw_native!(ListFormatConstructor::supported_locales_of),
+                1,
+            )],
         );
 
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 14.1.1 Intl.ListFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-Intl.ListFormat
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Intl.ListFormat"],
-        )
+        object.define_function_length(vm, 0);
     }
 
     // 14.1.1 Intl.ListFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-Intl.ListFormat
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let realm = vm.current_realm().expect("a constructor runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         let locales_value = vm.argument(0);
         let options_value = vm.argument(1);

@@ -14,13 +14,15 @@ use super::edit;
 use crate::ir::Graph;
 use crate::ir::Op;
 use ak::Zone;
-use ak::ZoneBitSet;
 use ak::ZoneVec;
 
 /// Whether a node can be dropped when its value is unused.
-#[inline]
 fn is_removable(op: &Op) -> bool {
-    matches!(op, Op::Phi | Op::Int32Binary { .. }) || op.meta().is_dce_removable()
+    if matches!(op, Op::Phi | Op::Int32Binary { .. }) {
+        return true;
+    }
+    let info = op.info();
+    !info.is_control && info.exit_kind.is_none() && info.properties().has_no_effects()
 }
 
 pub struct Sweep<'w> {
@@ -45,25 +47,25 @@ pub fn run<'w>(graph: &mut Graph, work: &'w Zone) -> Sweep<'w> {
 
 fn remove_dead_nodes<'w>(graph: &mut Graph, work: &'w Zone) -> &'w [bool] {
     let count = graph.nodes.len();
-    let mut live = ZoneBitSet::new_in(count, work);
+    let live = work.alloc_slice_fill(count, false);
     let live_frames = work.alloc_slice_fill(graph.frame_states.len(), false);
     let mut pending = ZoneVec::with_capacity_in(count.min(256), work);
     // Visit users before their inputs where possible. By the time we reach
     // a live input we've already marked it and needn't look at its effects.
     for root in graph.blocks.iter().flat_map(|block| block.nodes()).rev() {
-        if live.contains(root.index()) {
+        if live[root.index()] {
             continue;
         }
         let data = graph.node(root);
         if data.repr.is_some() && is_removable(&data.op) {
             continue;
         }
-        live.insert(root.index());
+        live[root.index()] = true;
         let mut current = Some(data);
         while let Some(data) = current {
             for &input in &data.inputs {
-                if !live.contains(input.index()) {
-                    live.insert(input.index());
+                if !live[input.index()] {
+                    live[input.index()] = true;
                     pending.push(input);
                 }
             }
@@ -75,8 +77,8 @@ fn remove_dead_nodes<'w>(graph: &mut Graph, work: &'w Zone) -> &'w [bool] {
                 live_frames[id.index()] = true;
                 let state = graph.frame_state(id);
                 for &(_, value) in &state.values {
-                    if !live.contains(value.index()) {
-                        live.insert(value.index());
+                    if !live[value.index()] {
+                        live[value.index()] = true;
                         pending.push(value);
                     }
                 }
@@ -86,8 +88,8 @@ fn remove_dead_nodes<'w>(graph: &mut Graph, work: &'w Zone) -> &'w [bool] {
         }
     }
     for block in &mut graph.blocks {
-        block.body.retain(|node| live.contains(node.index()));
-        block.phis.retain(|node| live.contains(node.index()));
+        block.body.retain(|node| live[node.index()]);
+        block.phis.retain(|node| live[node.index()]);
     }
     live_frames
 }

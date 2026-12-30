@@ -15,11 +15,11 @@ use libjs_rust::api::{Gc, Realm, Trace, Visitor, Vm};
 
 use crate::animations::animation::Animation;
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 
 // https://drafts.csswg.org/css-animations-2/#cssanimation
+#[repr(C)]
 pub(crate) struct CSSAnimation {
     animation: Animation,
 }
@@ -31,11 +31,7 @@ unsafe impl Trace for CSSAnimation {
     }
 }
 
-impl Inherits<Animation> for CSSAnimation {
-    fn parent(&self) -> &Animation {
-        &self.animation
-    }
-}
+inherits!(CSSAnimation, Animation, animation);
 
 impl Wrappable for CSSAnimation {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
@@ -51,12 +47,6 @@ impl Wrappable for CSSAnimation {
 
     fn finalize(object: Ref<Self>) {
         object.animation.finalize_animation();
-    }
-}
-
-impl GetTheParent for CSSAnimation {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

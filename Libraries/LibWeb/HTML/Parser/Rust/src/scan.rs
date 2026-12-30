@@ -148,7 +148,11 @@ impl CodeUnit for u16 {
 
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    unsafe fn probe_ascii_8<const N: usize>(code_units: *const u16, stops: [u8; N], advance: &mut usize) -> Option<usize> {
+    unsafe fn probe_ascii_8<const N: usize>(
+        code_units: *const u16,
+        stops: [u8; N],
+        advance: &mut usize,
+    ) -> Option<usize> {
         unsafe { block::probe_wide_ascii_8(code_units, stops, advance) }
     }
 

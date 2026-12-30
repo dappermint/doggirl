@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
-
 use ak::{ScopeGuard, Utf16FlyString};
 use libgc_api::Trace;
 
@@ -23,9 +21,7 @@ use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::json_object::JSONObject;
-use crate::runtime::module::{
-    ExportStarSet, MODULE_METHODS, Module, ModuleMethods, ResolveSet, ResolvedBinding, ResolvedBindingType,
-};
+use crate::runtime::module::{MODULE_METHODS, Module, ModuleMethods, ResolvedBinding, ResolvedBindingType};
 use crate::runtime::module_environment::ModuleEnvironment;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
@@ -69,18 +65,10 @@ pub struct SyntheticModule {
 
 define_cell!(SyntheticModule, Other, extends: [Module]);
 
-impl Deref for SyntheticModule {
-    type Target = Module;
-
-    fn deref(&self) -> &Module {
-        &self.base
-    }
-}
-
 pub const SYNTHETIC_MODULE_METHODS: ModuleMethods = ModuleMethods {
     load_requested_modules: |module, vm, _| as_synthetic_module(module).load_requested_modules(vm),
-    get_exported_names: |module, _, _: &ExportStarSet<'_>| as_synthetic_module(module).get_exported_names(),
-    resolve_export: |module, _, export_name, _: ResolveSet<'_>| as_synthetic_module(module).resolve_export(export_name),
+    get_exported_names: |module, _, _| as_synthetic_module(module).get_exported_names(),
+    resolve_export: |module, _, export_name, _| as_synthetic_module(module).resolve_export(export_name),
     link: |module, vm| as_synthetic_module(module).link(vm),
     evaluate: |module, vm| as_synthetic_module(module).evaluate(vm),
     ..MODULE_METHODS

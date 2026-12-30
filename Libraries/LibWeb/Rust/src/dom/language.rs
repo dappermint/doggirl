@@ -4,33 +4,31 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The language of elements, which each element caches in DOM::Element::m_lang_value.
+//! The language of elements, which each element caches in its core.
 //! https://html.spec.whatwg.org/multipage/dom.html#the-lang-and-xml:lang-attributes
 
 use super::attributes::SVG_NAMESPACE;
 use super::element::as_element;
-use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_ref::NodeRef;
 use super::qualified_name::XML_NAMESPACE;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
 use super::strings::units_equal_ascii;
+use crate::dom::entry_node::EntryNode;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The field `element` caches its language in, read for `'a`.
 fn lang_value<'a>(_: &'a MainThread<'_>, element: NodeRef) -> &'a OptionalStringField {
-    let field: *const OptionalStringField = element.element_prefix().expect("the node is an element").lang_value();
+    let field: *const OptionalStringField = element.element_core().expect("the node is an element").lang_value();
     // SAFETY: The element lives while the main thread is borrowed, and only invalidate() empties the field, which
     //         borrows the main thread mutably.
     unsafe { &*field }
 }
 
 /// The parent of `element` where it is an element, or the host of its parent where that is a shadow root.
-fn parent_or_shadow_host_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn parent_or_shadow_host_element(element: NodeRef) -> Option<NodeRef> {
     let parent = element.parent()?;
     match parent.is_shadow_root() {
         true => parent.host(),
@@ -50,7 +48,7 @@ fn source_of_language(main_thread: &MainThread<'_>, element: NodeRef) -> Source 
     //      Use the value of that attribute.
     let xml_lang = view.attributes().iter().find(|attribute| {
         let name = attribute.name();
-        units_equal_ascii(name.local_name().units(), "lang")
+        name.local_name().raw_identity() == ak::fly_string_raw!("lang")
             && name
                 .namespace()
                 .is_some_and(|namespace| units_equal_ascii(namespace.units(), XML_NAMESPACE))
@@ -69,7 +67,7 @@ fn source_of_language(main_thread: &MainThread<'_>, element: NodeRef) -> Source 
             .is_some_and(|namespace| units_equal_ascii(namespace.units(), SVG_NAMESPACE))
     };
     if (element.class_id().is_a(NodeClassId::HTMLElement) || is_in_svg_namespace())
-        && let Some(lang) = attribute(view, "lang")
+        && let Some(lang) = attribute(view, ak::fly_string_raw!("lang"))
     {
         return Source::Own(lang.to_utf16_string());
     }
@@ -130,7 +128,7 @@ pub(crate) fn language<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) ->
 
 /// Drops the language `element` cached.
 pub(crate) fn invalidate(_: &mut MainThread<'_>, element: NodeRef) {
-    let field: *const OptionalStringField = element.element_prefix().expect("the node is an element").lang_value();
+    let field: *const OptionalStringField = element.element_core().expect("the node is an element").lang_value();
     // SAFETY: The mutable borrow of the main thread keeps any borrow of the field's code units from outliving this.
     drop(unsafe { (*field).replace(None) });
 }
@@ -149,15 +147,8 @@ pub(crate) fn invalidate_inclusive_ancestors(main_thread: &mut MainThread<'_>, e
 
 /// The language of `element`, as DOM::Element::lang() gives it: the raw word of the string the element caches, which
 /// the caller takes a reference to before it next changes the element, or 0 for none.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_language(element: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub extern "C" fn rust_dom_element_language(element: EntryNode<'_>) -> usize {
+    let (main_thread, element) = element.enter();
     language(&main_thread, element).map_or(0, StringField::raw)
 }

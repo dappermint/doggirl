@@ -11,7 +11,6 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
-#include <LibIPC/Forward.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/Forward.h>
 
@@ -35,7 +34,6 @@ struct WEBCOMMON_API ChildListMutation {
 struct WEBCOMMON_API Mutation {
     using Type = Variant<AttributeMutation, CharacterDataMutation, ChildListMutation>;
 
-    String type;
     Web::UniqueNodeID target { 0 };
     String serialized_target;
     Type mutation;
@@ -43,30 +41,4 @@ struct WEBCOMMON_API Mutation {
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::AttributeMutation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::AttributeMutation> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::CharacterDataMutation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::CharacterDataMutation> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::ChildListMutation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::ChildListMutation> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, WebView::Mutation const&);
-
-template<>
-WEBCOMMON_API ErrorOr<WebView::Mutation> decode(Decoder&);
-
-}
+#include <LibWebCommon/WebView/MutationCodecs.h>

@@ -7,11 +7,13 @@ set(TEST_SOURCES
     TestGCContainers.cpp
     TestGCEphemeron.cpp
     TestGCFunction.cpp
+    TestGCGenerations.cpp
     TestGCHeapGroup.cpp
     TestGCIdleCollection.cpp
     TestGCIncrementalSweep.cpp
     TestGCRustAPI.cpp
     TestGCThreads.cpp
+    TestGCTimer.cpp
     TestGCTypeIsolation.cpp
     TestGCVisitor.cpp
     TestMember.cpp
@@ -35,6 +37,15 @@ import_rust_crate(MANIFEST_PATH RustAPI/Cargo.toml CRATE_NAME libgc_api_test FEA
 
 target_sources(TestLibGC PRIVATE ${TEST_SOURCES})
 target_link_libraries(TestLibGC PRIVATE LibGC LibThreading libgc_api_test)
+
+# The cage of a small address space, which a 39-bit one gets.
+add_test(
+    NAME TestLibGCSmallPrimitiveStorageCage
+    COMMAND TestLibGC "cage_*"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+set_tests_properties(TestLibGCSmallPrimitiveStorageCage PROPERTIES ENVIRONMENT "LIBGC_PRIMITIVE_STORAGE_CAGE_GIB=16")
+ladybird_python_test(test-primitive-storage-small-cage.py ARGS $<TARGET_FILE:js>)
 
 # Only Linux limits a process's address space with RLIMIT_AS, and a sanitizer's shadow memory needs more than the limit.
 if (LINUX AND NOT ENABLE_ADDRESS_SANITIZER AND NOT ENABLE_MEMORY_SANITIZER AND NOT ENABLE_THREAD_SANITIZER)

@@ -10,6 +10,7 @@
 //! Their getters ask C++ for what the layout nodes of the nodes they collect text from are, see
 //! [`hooks::rendered_text_box`].
 
+use crate::dom::entry_node::EntryNode;
 use ak::Utf16StringUnits;
 
 use crate::dom::character_data::replace_data;
@@ -31,7 +32,6 @@ use crate::dom::hooks::RENDERED_TEXT_BOX_TABLE_ROW;
 use crate::dom::hooks::RENDERED_TEXT_BOX_TEXT;
 use crate::dom::hooks::RENDERED_TEXT_BOX_VISIBLE;
 use crate::dom::insert::with_nodes_to_insert;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_document_fragment;
 use crate::dom::node_objects::create_text;
@@ -45,8 +45,6 @@ use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::editing::algorithms::is_text;
 use crate::html::option;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// Appends `node`, a new node, to `fragment`, a new DocumentFragment node.
 fn append_to_fragment(main_thread: &mut MainThread<'_>, node: NodeRef, fragment: NodeRef) {
@@ -201,14 +199,9 @@ pub(crate) fn set_outer_text(
     }
 
     // 6. Replace this with fragment within this's parent.
-    // SAFETY: The list is only used for the call.
-    let validity = unsafe {
-        with_rooted_node_list(|list| {
-            with_nodes_to_insert(fragment, list, |nodes| {
-                replace(main_thread, this, fragment, parent, nodes)
-            })
-        })
-    };
+    let validity = with_nodes_to_insert(main_thread, fragment, None, |main_thread, nodes| {
+        replace(main_thread, this, fragment, parent, nodes)
+    });
     if validity != PreInsertValidity::Valid {
         return Err(OuterTextException::Replace(validity));
     }
@@ -480,16 +473,27 @@ fn apply_white_space_processing_rules(items: &mut [RenderedTextItem], starts_and
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
-fn collect_select_rendered_text(
-    main_thread: &mut MainThread<'_>,
-    node: NodeRef,
-    items: &mut Vec<RenderedTextItem>,
-    inside_optgroup: bool,
-) {
+fn collect_select_rendered_text(main_thread: &mut MainThread<'_>, node: NodeRef, items: &mut Vec<RenderedTextItem>) {
     // A select's light-DOM children have no layout nodes: Its shadow tree renders the control's labels instead.
     // Collect the option text separately, retaining the required line breaks for empty options and groups.
+    // NB: Script can nest nodes deeper than the stack has room for, so this keeps the siblings to go on with after the
+    //     descendants of a node, and whether that node is the optgroup these are in, rather than recurse.
+    let mut enclosing: Vec<(Option<NodeRef>, bool)> = Vec::new();
+    let mut inside_optgroup = false;
     let mut child = node.first_child();
-    while let Some(current) = child {
+    loop {
+        let Some(current) = child else {
+            let Some((next, is_optgroup)) = enclosing.pop() else {
+                return;
+            };
+            if is_optgroup {
+                items.push(RenderedTextItem::RequiredLineBreakCount(1));
+                inside_optgroup = false;
+            }
+            child = next;
+            continue;
+        };
+        child = current.next_sibling();
         match current.class_id() {
             NodeClassId::HTMLOptionElement => {
                 items.push(RenderedTextItem::RequiredLineBreakCount(1));
@@ -502,13 +506,16 @@ fn collect_select_rendered_text(
             NodeClassId::HTMLOptGroupElement => {
                 if !inside_optgroup {
                     items.push(RenderedTextItem::RequiredLineBreakCount(1));
-                    collect_select_rendered_text(main_thread, current, items, true);
-                    items.push(RenderedTextItem::RequiredLineBreakCount(1));
+                    enclosing.push((child, true));
+                    inside_optgroup = true;
+                    child = current.first_child();
                 }
             }
-            _ => collect_select_rendered_text(main_thread, current, items, inside_optgroup),
+            _ => {
+                enclosing.push((child, false));
+                child = current.first_child();
+            }
         }
-        child = current.next_sibling();
     }
 }
 
@@ -525,15 +532,73 @@ fn units_to_vec(units: Utf16StringUnits<'_>) -> Vec<u16> {
     }
 }
 
-/// Appends the items that the rendered text collection steps give for `node` to `items`.
-/// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
-fn rendered_text_collection_steps(
+/// A node whose child nodes the rendered text collection steps are running for.
+struct NodeCollectingFromChildren {
+    node: NodeRef,
+    rendered_box: hooks::RenderedTextBox,
+    /// Where the items of the node start.
+    start: usize,
+    next_sibling: Option<NodeRef>,
+    parent_has_shadow_root: bool,
+}
+
+/// Appends the items that the rendered text collection steps give for each child of `node` to `items`, in tree order.
+fn collect_rendered_text_of_children(
     main_thread: &mut MainThread<'_>,
     read: *const c_void,
     node: NodeRef,
     items: &mut Vec<RenderedTextItem>,
 ) {
-    let start = items.len();
+    let is_shadow_host = |node: NodeRef| node.is_element() && node.shadow_root().is_some();
+    // NB: Script can nest nodes deeper than the stack has room for, so the steps do not recurse.
+    let mut enclosing: Vec<NodeCollectingFromChildren> = Vec::new();
+    let mut parent_has_shadow_root = is_shadow_host(node);
+    let mut child = node.first_child();
+    loop {
+        let Some(current) = child else {
+            let Some(parent) = enclosing.pop() else {
+                return;
+            };
+            finish_rendered_text_collection_steps(main_thread, &parent.rendered_box, parent.node, parent.start, items);
+            child = parent.next_sibling;
+            parent_has_shadow_root = parent.parent_has_shadow_root;
+            continue;
+        };
+        child = current.next_sibling();
+        // NB: The children of a shadow host are slotted in its shadow tree, where a slot may skip its contents, as that
+        //     of a closed details element does.
+        if parent_has_shadow_root
+            && crate::dom::element_visibility::is_in_content_visibility_hidden_skipped_contents(main_thread, current)
+        {
+            continue;
+        }
+        let start = items.len();
+        let Some(rendered_box) = begin_rendered_text_collection_steps(main_thread, read, current, items) else {
+            continue;
+        };
+        // 1. Let items be the result of running the rendered text collection steps with each child node of node in tree
+        //    order, and then concatenating the results to a single list.
+        enclosing.push(NodeCollectingFromChildren {
+            node: current,
+            rendered_box,
+            start,
+            next_sibling: child,
+            parent_has_shadow_root,
+        });
+        parent_has_shadow_root = is_shadow_host(current);
+        child = current.first_child();
+    }
+}
+
+/// Begins the rendered text collection steps for `node`. Returns what the rest of the steps, which follow those of its
+/// child nodes, need to know about its box, or None if no steps are left.
+/// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
+fn begin_rendered_text_collection_steps(
+    main_thread: &mut MainThread<'_>,
+    read: *const c_void,
+    node: NodeRef,
+    items: &mut Vec<RenderedTextItem>,
+) -> Option<hooks::RenderedTextBox> {
     let rendered_box = hooks::rendered_text_box(main_thread, read, node);
     let has = |flag: u16| rendered_box.flags & flag != 0;
     if node.class_id() == NodeClassId::HTMLSelectElement && has(RENDERED_TEXT_BOX_HAS_LAYOUT_NODE) {
@@ -541,21 +606,26 @@ fn rendered_text_collection_steps(
             if has(RENDERED_TEXT_BOX_ATOMIC_INLINE) {
                 items.push(RenderedTextItem::AtomicInlineStart);
             }
-            collect_select_rendered_text(main_thread, node, items, false);
+            collect_select_rendered_text(main_thread, node, items);
             if has(RENDERED_TEXT_BOX_ATOMIC_INLINE) {
                 items.push(RenderedTextItem::AtomicInlineEnd);
             }
         }
-        return;
+        return None;
     }
+    Some(rendered_box)
+}
 
-    // 1. Let items be the result of running the rendered text collection steps with each child node of node in tree
-    //    order, and then concatenating the results to a single list.
-    let mut child = node.first_child();
-    while let Some(current) = child {
-        rendered_text_collection_steps(main_thread, read, current, items);
-        child = current.next_sibling();
-    }
+/// Runs the rendered text collection steps for `node` that follow those of its child nodes, on the items from `start`.
+/// https://html.spec.whatwg.org/multipage/dom.html#rendered-text-collection-steps
+fn finish_rendered_text_collection_steps(
+    main_thread: &mut MainThread<'_>,
+    rendered_box: &hooks::RenderedTextBox,
+    node: NodeRef,
+    start: usize,
+    items: &mut Vec<RenderedTextItem>,
+) {
+    let has = |flag: u16| rendered_box.flags & flag != 0;
 
     // NOTE: Steps are re-ordered here a bit.
 
@@ -572,13 +642,19 @@ fn rendered_text_collection_steps(
         return;
     }
 
-    // 2. If node's computed value of 'visibility' is not 'visible', then return items.
-    if !has(RENDERED_TEXT_BOX_VISIBLE) {
+    // AD-HOC: If node's computed value of 'content-visibility' is 'hidden', then return items. Where node skips its
+    //         contents, those are not rendered either, so that leaves out what its children added.
+    if has(RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN) {
+        if node.is_element()
+            && crate::dom::element_visibility::skips_contents_for_content_visibility_hidden(main_thread, node)
+        {
+            items.truncate(start);
+        }
         return;
     }
 
-    // AD-HOC: If node's computed value of 'content-visibility' is 'hidden', then return items.
-    if has(RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN) {
+    // 2. If node's computed value of 'visibility' is not 'visible', then return items.
+    if !has(RENDERED_TEXT_BOX_VISIBLE) {
         return;
     }
 
@@ -666,17 +742,13 @@ fn get_the_text_steps(
     let mut results = Vec::new();
 
     if element.class_id() == NodeClassId::HTMLSelectElement {
-        collect_select_rendered_text(main_thread, element, &mut results, false);
+        collect_select_rendered_text(main_thread, element, &mut results);
     } else {
         // 3. For each child node node of element:
         //    1. Let current be the list resulting in running the rendered text collection steps with node.
         //       Each item in results will either be a string or a positive integer (a required line break count).
         //    2. For each item item in current, append item to results.
-        let mut child = element.first_child();
-        while let Some(current) = child {
-            rendered_text_collection_steps(main_thread, read, current, &mut results);
-            child = current.next_sibling();
-        }
+        collect_rendered_text_of_children(main_thread, read, element, &mut results);
     }
 
     // NB: Apply the CSS 'white-space' processing rules to the text that remains unprocessed. The start and the end of
@@ -727,11 +799,10 @@ fn get_the_text_steps(
 /// The element must be live, `read` held for the call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_get_the_text_steps(
-    element: &NodeCell,
+    element: EntryNode<'_>,
     read: *const c_void,
     element_is_inline: bool,
 ) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let (mut main_thread, element) = element.enter();
     get_the_text_steps(&mut main_thread, read, element, element_is_inline).into_raw()
 }

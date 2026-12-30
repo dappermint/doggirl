@@ -442,6 +442,12 @@ let
             description = "Optional width of the expanded vertical tabs sidebar in pixels (u16).";
           };
 
+          extensionSidePanelWidth = mkOption {
+            type = types.nullOr types.ints.u16;
+            default = null;
+            description = "Optional width of the extension side panel in pixels (u16).";
+          };
+
           everythingInSidebar = mkOption {
             type = types.bool;
             default = false;

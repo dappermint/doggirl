@@ -46,6 +46,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use libgc_api::ForeignCellRoot;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
     CellRoot, EmbedderCell, ErrorKind, ErrorType, Gc, GcWeak, Object, Realm, Throw, ThrowCompletionOr, Trace, Value,
     Visitor, Vm,
@@ -57,9 +58,7 @@ use libwasm_engine::types::FuncType;
 
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::interface::{Interface, Ref, Wrapped, implementation_if_wrapper};
-use crate::content_security_policy::blocking_algorithms::{
-    ensure_csp_does_not_block_wasm_byte_compilation, policies_of_global_govern_compilation_in,
-};
+use crate::content_security_policy::blocking_algorithms::ensure_csp_does_not_block_wasm_byte_compilation;
 use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
 use crate::web_assembly::exception::Exception;
 use crate::web_assembly::exported_function::exported_function_address;
@@ -87,6 +86,11 @@ unsafe impl<T: Entity + 'static> Trace for EntityRef<T> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.visit(visitor);
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: A handle is a plain value, which nothing changes in place.
+        unsafe { EdgeStores::assume_immutable() }
+    }
 }
 
 impl<T: Entity + 'static> EntityRef<T> {
@@ -109,6 +113,11 @@ unsafe impl Trace for CellReference {
         let cell = NonNull::new(self.0 as *mut c_void).expect("a reference is the address of a cell");
         // SAFETY: The reference is the address of a live cell of the heap.
         unsafe { visitor.visit_foreign_cell(cell) };
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: A reference is a plain value, which nothing changes in place.
+        unsafe { EdgeStores::assume_immutable() }
     }
 }
 
@@ -308,11 +317,11 @@ pub(crate) type CompiledModule = Arc<CoreModule>;
 pub(crate) fn compile_a_webassembly_module(
     vm: &Vm,
     realm: Gc<Realm>,
-    bytes: &[u8],
+    bytes: Vec<u8>,
 ) -> ThrowCompletionOr<CompiledModule> {
     host_ensure_can_compile_wasm_bytes(vm, realm)?;
 
-    match libwasm_engine::compile(bytes) {
+    match libwasm_engine::compile_owned(bytes.into_boxed_slice()) {
         Ok(module) => Ok(Arc::new(module)),
         Err(error) => Err(throw_webassembly_error(
             vm,
@@ -325,11 +334,6 @@ pub(crate) fn compile_a_webassembly_module(
 
 // https://webassembly.github.io/content-security-policy/js-api/#abstract-opdef-hostensurecancompilewasmbytes
 pub(crate) fn host_ensure_can_compile_wasm_bytes(vm: &Vm, realm: Gc<Realm>) -> ThrowCompletionOr<()> {
-    // NB: See policies_of_global_govern_compilation_in().
-    if !policies_of_global_govern_compilation_in(vm, realm) {
-        return Ok(());
-    }
-
     // 2. Perform EnsureCSPDoesNotBlockWasmByteCompilation(realm)
     // This algorithm does not return a value, but raises a CompileError exception if the operation cannot complete
     // successfully.

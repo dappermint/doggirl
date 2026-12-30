@@ -17,11 +17,12 @@ use crate::css::css_pixels::{CssPixels, FIXED_POINT_DENOMINATOR};
 use crate::css::declaration_block::DeclarationBlockHeader;
 use crate::css::property_metadata::{longhands_for_shorthand, property_id, property_is_shorthand};
 use crate::css::serialize::shorthand_value_of_longhands;
+use crate::css::style::computed_style_read;
 use crate::css::style_compute::{absolute_size_font_mapping, font_family_is_monospace};
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::editability;
-use crate::dom::element::as_element;
+use crate::dom::element::{as_element, inline_style_declarations};
 use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::element_factory::{self, CreatedElementName};
 use crate::dom::hooks::{self, DIRECTIONALITY_LTR, ResolvedDisplay};
@@ -29,8 +30,9 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{
-    RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, position_of_boundary_point,
-    range_boundary_points, range_common_ancestor, range_contains_node, set_the_start_or_end,
+    RangeCell, RangeException, RelativeBoundaryPointPosition, StartOrEnd, boundary_points_set,
+    position_of_boundary_point, range_boundary_points, range_common_ancestor, range_contains_node,
+    set_the_start_or_end,
 };
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::units_equal_ascii;
@@ -38,8 +40,6 @@ use crate::editing::history;
 use crate::html::directionality::directionality;
 use crate::html::presentational_hints::parse_legacy_font_size;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 pub(crate) fn is_text(node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::Text)
@@ -217,7 +217,7 @@ pub(crate) fn resolved_value(
     node: NodeRef,
     property: u16,
 ) -> Option<RetainedStyleValueData> {
-    hooks::resolved_value(main_thread, nearest_inclusive_ancestor_element(node)?, property)
+    computed_style_read::resolved_value(main_thread, nearest_inclusive_ancestor_element(node)?, property)
 }
 
 /// The value that the declarations `block` set the property numbered `property` to, and whether they do so with
@@ -251,7 +251,7 @@ pub(crate) fn property_in_style_attribute(
     element: NodeRef,
     property: u16,
 ) -> Option<StyleValueArc> {
-    let block = hooks::inline_style_declarations(main_thread, element)?;
+    let block = inline_style_declarations(main_thread, element)?;
     declared_value(&block, property).map(|(value, _)| value)
 }
 
@@ -1388,8 +1388,7 @@ pub(crate) fn block_extend_a_range(
     ((start_node, start_offset), (end_node, end_offset))
 }
 
-/// The paragraph around (`text`, `offset`), for triple-click selection and spellchecking. A paragraph is delimited by
-/// block nodes or <br> elements.
+/// The paragraph around (`text`, `offset`), for spellchecking. A paragraph is delimited by block nodes or <br> elements.
 pub(crate) fn paragraph_bounds_containing(
     main_thread: &mut MainThread<'_>,
     text: NodeRef,
@@ -2543,6 +2542,11 @@ pub(crate) fn move_node_preserving_ranges(
         let new_next_sibling = child_at_index(new_parent, new_index as usize);
         history::insert_node_before(main_thread, node, new_parent, new_next_sibling);
 
+        // NB: The ranges only follow the node if it was inserted.
+        if node.parent() != Some(new_parent) {
+            return;
+        }
+
         for (index, preserved_range) in preserved_ranges.iter().enumerate() {
             let adjust_boundary = |(mut boundary_node, mut boundary_offset): BoundaryPoint| -> BoundaryPoint {
                 // 2. If a boundary point's node is the same as or a descendant of node, leave it unchanged, so it
@@ -2598,7 +2602,7 @@ fn set_the_start_and_end(
     }
     // NB: C++ told the owner document, the selection and the highlights of the range after setting each of the start
     //     and the end. Telling them once after both leaves them as telling them twice did.
-    hooks::range_boundary_points_set(main_thread, range);
+    boundary_points_set(main_thread, range);
 }
 
 /// Moves the children of `node` into its parent before it, preserving ranges, then removes `node`.
@@ -2718,7 +2722,7 @@ pub(crate) fn split_the_parent_of_nodes(
             rooted.push(cloned_parent);
 
             // 2. If original parent has an id attribute, unset it.
-            history::remove_attribute(main_thread, original_parent, &ak::Utf16FlyString::from_utf8("id"));
+            history::remove_attribute(main_thread, original_parent, &ak::fly_string!("id"));
 
             // 3. Insert cloned parent into the parent of original parent immediately before original parent.
             let parent = original_parent.parent().expect("original parent has a parent");

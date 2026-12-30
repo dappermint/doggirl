@@ -12,13 +12,12 @@
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibGC/Ptr.h>
-#include <LibWeb/CSS/Descriptor.h>
+#include <LibURL/URL.h>
 #include <LibWeb/CSS/DescriptorID.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/Parser/RuleContext.h>
 #include <LibWeb/CSS/Parser/RustSyntaxHandle.h>
 #include <LibWeb/CSS/Parser/RustSyntaxParsing.h>
-#include <LibWeb/CSS/Parser/SubstitutionFunctionsPresence.h>
 #include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/Supports.h>
@@ -40,45 +39,22 @@ using ValueParsingContext = Variant<PropertyID, SpecialContext>;
 
 enum class ParsingMode {
     Normal,
+    ContentBlocker,
     SVGPresentationAttribute, // See https://svgwg.org/svg2-draft/types.html#presentation-attribute-css-value
-};
-
-enum class PseudoElementParsingMode {
-    Selector,
-    ComputedStyle,
-};
-
-enum class IsUAStyleSheet {
-    Yes,
-    No,
 };
 
 struct WEB_API ParsingParams {
     explicit ParsingParams(ParsingMode = ParsingMode::Normal);
     explicit ParsingParams(ValueParsingContext);
-    explicit ParsingParams(IsUAStyleSheet);
     explicit ParsingParams(DOM::Document const&, ParsingMode = ParsingMode::Normal);
 
     GC::Ptr<DOM::Document const> document;
     ParsingMode mode { ParsingMode::Normal };
-    IsUAStyleSheet is_ua_style_sheet { IsUAStyleSheet::No };
 
     Vector<ValueParsingContext> value_context;
     Vector<RuleContext> rule_context;
     RustNamespaceContext declared_namespaces;
 };
-
-struct DevToolsStyleDeclaration {
-    Utf16FlyString name;
-    Utf16String value;
-    Important important { Important::No };
-    bool is_custom_property { false };
-    bool is_name_valid { false };
-    bool is_valid { false };
-};
-
-WEB_API Vector<DevToolsStyleDeclaration> parse_css_declaration_block_for_devtools(ParsingParams const&, StringView);
-WEB_API Vector<DevToolsStyleDeclaration> parse_css_declaration_block_for_devtools(ParsingParams const&, Utf16View);
 
 // Main-thread context extraction and result wrapping for the Rust CSS parser.
 class Parser {
@@ -96,35 +72,15 @@ public:
 
     // NB: When given, `parsed_cleanly` is set to whether the parse reported no diagnostics or rejected declarations.
     RustDeclarationBlock parse_as_property_declaration_block(Utf16View, bool* parsed_cleanly = nullptr);
-    Vector<DevToolsStyleDeclaration> parse_as_devtools_property_declaration_block(Utf16View);
     Optional<RustRule> parse_as_css_rule(Utf16View);
     RustRuleList parse_as_stylesheet_contents(Utf16View);
 
-    enum class SelectorParsingMode {
-        Standard,
-        // `<forgiving-selector-list>` and `<forgiving-relative-selector-list>`
-        // are handled with this parameter, not as separate functions.
-        // https://drafts.csswg.org/selectors/#forgiving-selector
-        Forgiving
-    };
-    // Contrary to the name, these parse a comma-separated list of selectors, according to the spec.
-    Optional<SelectorList> parse_as_selector(Utf16View, SelectorParsingMode = SelectorParsingMode::Standard);
+    RustStyleValueHandle parse_as_css_value(Utf16View, PropertyID);
+    RustStyleValueHandle parse_as_descriptor_value(Utf16View, AtRuleID, DescriptorID);
 
-    Optional<Selector::PseudoElementSelector> parse_as_pseudo_element_selector(Utf16View, PseudoElementParsingMode = PseudoElementParsingMode::Selector);
+    [[nodiscard]] double source_size_in_pixels(Utf16View sizes, double const* auto_width);
 
-    RefPtr<StyleValue const> parse_as_css_value(Utf16View, PropertyID);
-    RefPtr<StyleValue const> parse_as_descriptor_value(Utf16View, AtRuleID, DescriptorNameAndID const&);
-    RefPtr<StyleValue const> parse_primitive_value_from_source(ValueType, Utf16View, NumericRange const& = infinite_range);
-
-    [[nodiscard]] NonnullRefPtr<StyleValue const> parse_as_sizes_attribute(Utf16View, HTML::HTMLImageElement const* img = nullptr);
-
-    NonnullRefPtr<StyleValue const> parse_with_a_syntax(Utf16View input, RustSyntaxHandle const& syntax);
-
-    enum class ParseError : u8 {
-        SyntaxError,
-    };
-    template<typename T>
-    using ParseErrorOr = ErrorOr<T, ParseError>;
+    RustStyleValueHandle parse_with_a_syntax(Utf16View input, RustSyntaxHandle const& syntax);
 
 private:
     RustStyleSheetParse parse_stylesheet(Utf16View);
@@ -144,11 +100,11 @@ private:
         ParseContextStorage(Parser&, ParseContextMode, Optional<PropertyID>);
 
         Vector<ValueParserFFI::FfiValueParsingContext, 2> value_contexts;
-        Optional<ComputedValuesFFI::FfiLengthResolutionContext> length_resolution_context;
+        Optional<ValueParserFFI::FfiViewportSize> viewport_size;
+        StringView document_url;
         ValueParserFFI::ParseContext context {};
     };
 
-    ParseErrorOr<NonnullRefPtr<StyleValue const>> parse_css_value_from_source(PropertyID, Utf16View);
     ParseContextStorage make_parse_context(ParseContextMode, Optional<PropertyID> direct_property_context = {});
 
     bool in_quirks_mode() const;
@@ -162,7 +118,6 @@ private:
 
     GC::Ptr<DOM::Document const> m_document;
     ParsingMode m_parsing_mode { ParsingMode::Normal };
-    IsUAStyleSheet m_is_ua_style_sheet { IsUAStyleSheet::No };
 
     Vector<ValueParsingContext> m_value_context;
     size_t m_random_function_index = 0;
@@ -177,12 +132,9 @@ namespace Web {
 NonnullRefPtr<CSS::StyleSheetState> parse_css_stylesheet(CSS::Parser::ParsingParams const&, StringView, Optional<::URL::URL> location = {}, CSS::RustMediaList media_list = {});
 NonnullRefPtr<CSS::StyleSheetState> parse_css_stylesheet(CSS::Parser::ParsingParams const&, Utf16View, Optional<::URL::URL> location = {}, CSS::RustMediaList media_list = {});
 CSS::RustDeclarationBlock parse_css_property_declaration_block(CSS::Parser::ParsingParams const&, Utf16View, bool* parsed_cleanly = nullptr);
-RefPtr<CSS::StyleValue const> parse_css_value(CSS::Parser::ParsingParams const&, StringView, CSS::PropertyID);
-RefPtr<CSS::StyleValue const> parse_css_value(CSS::Parser::ParsingParams const&, Utf16View, CSS::PropertyID);
-RefPtr<CSS::StyleValue const> parse_css_type(CSS::Parser::ParsingParams const&, Utf16View, CSS::ValueType);
-RefPtr<CSS::StyleValue const> parse_css_descriptor(CSS::Parser::ParsingParams const&, CSS::AtRuleID, CSS::DescriptorNameAndID const&, Utf16View);
-Optional<CSS::SelectorList> parse_selector(CSS::Parser::ParsingParams const&, Utf16View);
-Optional<CSS::Selector::PseudoElementSelector> parse_pseudo_element_selector(CSS::Parser::ParsingParams const&, Utf16View, CSS::Parser::PseudoElementParsingMode = CSS::Parser::PseudoElementParsingMode::Selector);
+WEB_API CSS::RustStyleValueHandle parse_css_value(CSS::Parser::ParsingParams const&, StringView, CSS::PropertyID);
+CSS::RustStyleValueHandle parse_css_value(CSS::Parser::ParsingParams const&, Utf16View, CSS::PropertyID);
+CSS::RustStyleValueHandle parse_css_descriptor(CSS::Parser::ParsingParams const&, CSS::AtRuleID, CSS::DescriptorID, Utf16View);
 Optional<CSS::RustRule> parse_css_rule(CSS::Parser::ParsingParams const&, Utf16View);
 WEB_API ErrorOr<Utf16String> css_decode_bytes(Optional<StringView> const& environment_encoding, Optional<StringView> mime_type_charset, ReadonlyBytes encoded_string);
 

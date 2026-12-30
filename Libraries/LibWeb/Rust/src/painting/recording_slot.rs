@@ -19,6 +19,7 @@
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::{LayoutNodeArena, RowsVersion};
 use crate::paint_stage::Presenting;
+use crate::painting::display_list::commands::UniqueNodeId;
 use crate::painting::ffi::FfiFlightBlocker;
 use crate::painting::paint_read::PaintSource;
 use crate::painting::paint_state::{PendingRecording, PendingRecordingTrace};
@@ -34,6 +35,7 @@ use crate::render_state::{LockstepProof, SampledFrame, TaskBoundary};
 use crate::stage_thread::InFlight;
 #[cfg(not(test))]
 use crate::stage_thread::{ParkedJob, StopWord};
+use libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -293,11 +295,15 @@ impl RecordingJob {
             held_frame,
         } = self;
         let (pending, trace) = record_frame(frame, &mut recorder, viewport, trace_recordings, inputs);
-        // A recording that renders an SVG image the recording published last did not draw leaves its frame for the host
-        // to present, which renders it.
+        // A recording that draws an SVG image only the host renders leaves its frame for the host to present.
         let rendered_vector_images = match crate::painting::record::publish::renders_vector_images(&pending) {
             false => Some(None),
-            true => crate::painting::record::publish::published_vector_image_records(&pending, &recorder).map(Some),
+            true => crate::painting::record::publish::vector_image_records_beside_host(
+                &pending,
+                &recorder,
+                crate::painting::record::publish::VectorImagesAtNewSizes::Render,
+            )
+            .map(Some),
         };
         let recorded = match (presentation.as_mut(), presenting, rendered_vector_images) {
             (Some(presentation), Some(presenting), Some(rendered_vector_images)) => {
@@ -499,7 +505,7 @@ fn window_to_record(
     Some(crate::painting::record::window::window_of_frame(
         published.and_then(|published| published.window.as_ref().zip(published.visual_context_tree.as_deref())),
         tree,
-        inputs.uncaptured.device_viewport_size,
+        inputs.device_viewport_size(),
         inputs.device_pixels_per_css_pixel,
         paint_state.scroll_own_offsets(),
     ))
@@ -516,10 +522,10 @@ pub(crate) fn record_frame(
         published_recording,
         published_recording_count,
         scratch,
-        absolute_rects,
+        page_rects,
         published_inputs,
     } = recorder;
-    let source = PaintSource::new(&frame, absolute_rects);
+    let source = PaintSource::new(&frame, page_rects);
     let publishes_recording = published_recording_count.note_recording(inputs.publishes_recording);
     let window = window_to_record(&frame, &inputs, published_recording.as_deref());
     let mut recording = crate::painting::record::traversal::record_display_list(
@@ -533,9 +539,20 @@ pub(crate) fn record_frame(
     );
     let output = &mut recording.output;
     output.surface_clear_color = inputs.surface_clear_color;
-    output.async_scrolling_metadata = inputs.async_scrolling_metadata.clone().map(|mut metadata| {
-        metadata.has_blocking_wheel_event_listeners |= output.has_blocking_wheel_event_listeners;
-        metadata
+    let covers_viewport_with_blocking_wheel_event_region =
+        inputs.uncaptured.has_blocking_wheel_event_region_covering_viewport;
+    let viewport_chains_to_ancestors =
+        crate::painting::chrome_geometry::scroll_boundary_behavior(&source, viewport).chains_to_ancestors;
+    output.async_scrolling_metadata = Some(Compositing_AsyncScrollingMetadata {
+        document_id: Some(UniqueNodeId(inputs.document_id)),
+        viewport_rect: inputs.device_viewport_rect,
+        wheel_event_listener_state_generation: inputs.wheel_event_listener_state_generation,
+        has_blocking_wheel_event_listeners: covers_viewport_with_blocking_wheel_event_region
+            || output.has_blocking_wheel_event_listeners,
+        has_blocking_wheel_event_region_covering_viewport: covers_viewport_with_blocking_wheel_event_region,
+        viewport_keeps_horizontal_scrolls: !viewport_chains_to_ancestors.horizontal,
+        viewport_keeps_vertical_scrolls: !viewport_chains_to_ancestors.vertical,
+        device_pixels_per_css_pixel: inputs.device_pixels_per_css_pixel,
     });
     let trace = trace_recordings.then_some(PendingRecordingTrace {
         viewport,
@@ -595,7 +612,7 @@ pub(crate) struct FrameInputs {
     pub(crate) css_viewport_rect: crate::css::css_pixels::CssPixelRect,
     pub(crate) publishes_recording: bool,
     /// The canvas rect the root background painted in the recording published last, if any.
-    pub(crate) published_root_background_canvas_rect: Option<crate::css::css_pixels::CssPixelRect>,
+    pub(crate) published_root_background_canvas_rect: Option<crate::painting::space::PageRect>,
 }
 
 /// A document's frame, frozen for a recording, with what the recording reads beside it, and the rows version it was
@@ -604,8 +621,6 @@ pub(crate) struct FrozenFrame {
     pub(crate) frame: crate::painting::published_frame::PublishedFrame,
     pub(crate) tree_inputs: crate::painting::host::FfiVisualContextTreeInputs,
     pub(crate) root_background_source: crate::painting::host::RootBackgroundSource,
-    pub(crate) viewport_keeps_horizontal_scrolls: bool,
-    pub(crate) viewport_keeps_vertical_scrolls: bool,
     pub(crate) trace_recordings: bool,
     pub(crate) rows_version: crate::layout::RowsVersion,
     /// The frame again, for the clock lane of a committed frame to keep.
@@ -620,13 +635,6 @@ pub(crate) fn freeze_recording_frame(arena: &mut LayoutNodeArena, inputs: FrameI
     if !arena.paintable_row_is_populated(inputs.viewport) || arena.stacking_context_entries(inputs.viewport).is_none() {
         return None;
     }
-    let (viewport_keeps_horizontal_scrolls, viewport_keeps_vertical_scrolls) = {
-        let rows = arena.paintable_rows();
-        (
-            crate::painting::scroll_chain::box_ending_scroll_chain(&rows, inputs.viewport, 1.0, 0.0) == inputs.viewport,
-            crate::painting::scroll_chain::box_ending_scroll_chain(&rows, inputs.viewport, 0.0, 1.0) == inputs.viewport,
-        )
-    };
     // The root background paints the union of the viewport and the root's overflow, so it is the
     // one output a viewport move can change. Drop its caches before the frame is published instead
     // of treating the viewport position as a frame-wide input.
@@ -659,8 +667,6 @@ pub(crate) fn freeze_recording_frame(arena: &mut LayoutNodeArena, inputs: FrameI
         root_background_source: paint_state
             .root_background_source
             .expect("a recording follows paint preparation"),
-        viewport_keeps_horizontal_scrolls,
-        viewport_keeps_vertical_scrolls,
         trace_recordings: paint_state.trace_recordings,
         held: None,
     })
@@ -940,6 +946,14 @@ impl RecordingSlot {
         }
     }
 
+    /// The inputs of the last recording that published, where no recording in flight has them.
+    pub(crate) fn published_inputs(&self) -> Option<RecordingInputs> {
+        match &self.recorder {
+            Recorder::Here(recorder) => recorder.published_inputs.clone(),
+            Recorder::InFlight(_) => None,
+        }
+    }
+
     /// The committed frame that waits for the host to render its SVG images, with the recorder state, which goes with
     /// it to the Paint thread again: the host hands the frame back to the slot to fly with.
     pub(crate) fn take_vector_image_frame(&mut self) -> Option<(SampledFrame<VectorImageFrame>, RecorderState)> {
@@ -956,6 +970,15 @@ impl RecordingSlot {
             && let Recorder::Here(recorder) = &mut self.recorder
         {
             recorder.forget_published_recording();
+        }
+    }
+
+    /// Lets go of the recording the document published last and of what its recordings leave for the next one to reuse,
+    /// so that the next one records from scratch. A recording in flight keeps what it has.
+    pub(crate) fn release_recordings(&mut self) {
+        self.discard_pending_recording();
+        if let Recorder::Here(recorder) = &mut self.recorder {
+            recorder.release_recordings();
         }
     }
 }

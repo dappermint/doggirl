@@ -33,7 +33,6 @@ fn register_moves() {
         "mov rax, rbx" => |a| a.mov_rr(W64, RAX, RBX);
         "mov r8d, r15d" => |a| a.mov_rr(W32, R8, R15);
         "mov rsp, rbp" => |a| a.mov_rr(W64, RSP, RBP);
-        "xchg rcx, r9" => |a| a.xchg_rr(W64, RCX, R9);
         "movzx eax, sil" => |a| a.movzx8_rr(RAX, RSI);
         "movzx r10d, r11b" => |a| a.movzx8_rr(R10, R11);
         "movzx eax, cx" => |a| a.movzx16_rr(RAX, RCX);
@@ -104,6 +103,9 @@ fn memory_operands() {
         "movsxd rax, dword ptr [rcx]" => |a| a.movsxd_rm(RAX, &base(RCX, 0));
         "lea rax, [rbx+rcx*8+0x10]" => |a| a.lea(W64, RAX, &indexed(RBX, RCX, Scale::Eight, 0x10));
         "lea eax, [rbx+5]" => |a| a.lea(W32, RAX, &base(RBX, 5));
+        "lea eax, [rcx*4]" => |a| a.lea_scaled(W32, RAX, RCX, Scale::Four);
+        "lea r9d, [r13*8]" => |a| a.lea_scaled(W32, R9, R13, Scale::Eight);
+        "lea r9, [rbp*2]" => |a| a.lea_scaled(W64, R9, RBP, Scale::Two);
         "lea r12, [rsp-8]" => |a| a.lea(W64, R12, &base(RSP, -8));
     });
     // [rbp] and [r13] need an explicit zero displacement.
@@ -112,6 +114,14 @@ fn memory_operands() {
     // [rsp] and [r12] need a SIB byte.
     assert_eq!(bytes(|a| a.mov_rm(W64, RAX, &base(RSP, 0))), [0x48, 0x8b, 0x04, 0x24]);
     assert_eq!(bytes(|a| a.mov_rm(W64, RAX, &base(R12, 0))), [0x49, 0x8b, 0x04, 0x24]);
+}
+
+#[test]
+#[should_panic(expected = "addresses have no 32-bit index registers")]
+fn index_registers_are_not_32_bits_wide() {
+    let mut address = indexed(RAX, RCX, Scale::One, 0);
+    address.index.as_mut().unwrap().width = IndexWidth::Low32;
+    bytes(|a| a.mov_rm(W64, RAX, &address));
 }
 
 #[test]
@@ -136,20 +146,20 @@ fn arithmetic_and_logic() {
         "add rax, 0xffffffffffffffff" => |a| a.add_ri(W64, RAX, -1);
         "sub r15d, 0xffffff80" => |a| a.sub_ri(W32, R15, -128);
         "and eax, 0xff" => |a| a.and_ri(W32, RAX, 0xff);
-        "or r9, 0x7f" => |a| a.or_ri(W64, R9, 0x7f);
         "xor esp, 0x80000000" => |a| a.xor_ri(W32, RSP, i32::MIN);
         "cmp r12, 0xffffffffffff8000" => |a| a.cmp_ri(W64, R12, -0x8000);
         "add rax, qword ptr [rbx]" => |a| a.alu_rm(AluOp::Add, W64, RAX, &base(RBX, 0));
         "add qword ptr [rbx], rax" => |a| a.alu_mr(AluOp::Add, W64, &base(RBX, 0), RAX);
         "sub dword ptr [rbx+8], 1" => |a| a.alu_mi(AluOp::Sub, W32, &base(RBX, 8), 1);
         "cmp dword ptr [rax], 0x12345678" => |a| a.cmp_mi(W32, &base(RAX, 0), 0x1234_5678);
+        "cmp cx, 0xfff9" => |a| a.cmp16_ri8(RCX, -7);
+        "cmp r13w, 0xffff" => |a| a.cmp16_ri8(R13, -1);
         "cmp word ptr [r13+0xe], 0xfffc" => |a| a.cmp16_mi8(&base(R13, 14), -4);
         "cmp qword ptr [r12], r13" => |a| a.cmp_mr(W64, &base(R12, 0), R13);
         "test rax, rax" => |a| a.test_rr(W64, RAX, RAX);
         "test r8d, ecx" => |a| a.test_rr(W32, R8, RCX);
         "test eax, 0x100" => |a| a.test_ri(W32, RAX, 0x100);
         "test r14, 0x100" => |a| a.test_ri(W64, R14, 0x100);
-        "test qword ptr [rax], 1" => |a| a.test_mi(W64, &base(RAX, 0), 1);
         "test byte ptr [rax+1], 0x80" => |a| a.test8_mi(&base(RAX, 1), 0x80);
         "neg rax" => |a| a.neg(W64, RAX);
         "not r9d" => |a| a.not(W32, R9);
@@ -412,7 +422,6 @@ fn data_emission() {
 #[test]
 fn scalar_doubles() {
     assert_encodings!(Assembler, disassembler::x86_64, {
-        "movsd xmm0, xmm1" => |a| a.movsd_rr(XMM0, XMM1);
         "movapd xmm8, xmm15" => |a| a.movapd_rr(XMM8, XMM15);
         "movsd xmm0, qword ptr [rax+8]" => |a| a.movsd_rm(XMM0, &base(RAX, 8));
         "movsd xmm11, qword ptr [r12+r13*8]" => |a| a.movsd_rm(XMM11, &indexed(R12, R13, Scale::Eight, 0));
@@ -422,6 +431,10 @@ fn scalar_doubles() {
         "movq xmm12, r13" => |a| a.movq_xr(XMM12, R13);
         "movq rax, xmm1" => |a| a.movq_rx(RAX, XMM1);
         "movq r10, xmm10" => |a| a.movq_rx(R10, XMM10);
+        "movd xmm0, eax" => |a| a.movd_xr(XMM0, RAX);
+        "movd xmm12, r13d" => |a| a.movd_xr(XMM12, R13);
+        "movd eax, xmm1" => |a| a.movd_rx(RAX, XMM1);
+        "movd r10d, xmm10" => |a| a.movd_rx(R10, XMM10);
         "addsd xmm0, xmm1" => |a| a.addsd(XMM0, XMM1);
         "subsd xmm2, xmm3" => |a| a.subsd(XMM2, XMM3);
         "mulsd xmm14, xmm4" => |a| a.mulsd(XMM14, XMM4);
@@ -497,9 +510,33 @@ mod macro_assembler {
     }
 
     #[test]
+    fn high_bits_are_replaced_without_a_copy_on_cpus_with_bmi1() {
+        for (cpu_features, expected) in [
+            (
+                CpuFeatures::X86_64_V3,
+                "andn rax, rbx, qword ptr [0x10]; xor rax, qword ptr [0x18]",
+            ),
+            (
+                CpuFeatures::X86_64_V2,
+                "mov rax, rbx; and rax, qword ptr [0x18]; or rax, qword ptr [0x20]",
+            ),
+        ] {
+            let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+            let mut masm = MacroAssembler::new(&mut code, &work);
+            masm.assembler.cpu_features = Some(cpu_features);
+            masm.replace_high_bits64(RAX, RBX, 0x7_ffff_ffff, 0x7f00_0000_0000);
+            let end = masm.finish().unwrap();
+            assert_eq!(disassembler::x86_64(&code[..end]).join("; "), expected);
+        }
+    }
+
+    #[test]
     fn operations_are_legalized() {
         assert_encodings!(MacroAssembler, disassembler::x86_64, {
             "add rax, rbx" => |m| m.add64(RAX, RBX, RAX);
+            "lea ecx, [rdx+rsi]" => |m| m.add32(RCX, RDX, RSI);
+            "lea rcx, [rsi+r13]" => |m| m.add64(RCX, R13, RSI);
+            "lea rcx, [rsp+rsi]" => |m| m.add64(RCX, RSI, RSP);
             "mov r11, rbx; sub r11, rax; mov rax, r11" => |m| m.sub64(RAX, RBX, RAX);
             "mov ecx, edx; sub ecx, esi" => |m| m.sub32(RCX, RDX, RSI);
             "lea rax, [rbx+8]" => |m| m.add64_imm(RAX, RBX, 8);
@@ -508,17 +545,70 @@ mod macro_assembler {
             "and rax, qword ptr [8]" => |m| m.and64_imm(RAX, RAX, 0xffff_0000_0000_0000);
             "mov rax, rbx; or rax, qword ptr [0x10]" => |m| m.or64_imm(RAX, RBX, 0xffff_0000_0000_0000);
             "mov rax, rbx; sub rax, qword ptr [0x10]" => |m| m.sub64_imm(RAX, RBX, 1 << 40);
-            "mov r11, rbx; mov r10, rcx; mov rcx, rdx; shl r11, cl; mov rcx, r10; mov rax, r11" => |m| m.shl64(RAX, RBX, RDX);
-            "mov eax, ebx; shl eax, cl" => |m| m.shl32(RAX, RBX, RCX);
+            "mov r11, rbx; mov r10, rcx; mov rcx, rdx; shl r11, cl; mov rcx, r10; mov rax, r11" => |m| {
+                m.assembler.cpu_features = Some(CpuFeatures::X86_64_V2);
+                m.shl64(RAX, RBX, RDX);
+            };
+            "mov eax, ebx; shl eax, cl" => |m| {
+                m.assembler.cpu_features = Some(CpuFeatures::X86_64_V2);
+                m.shl32(RAX, RBX, RCX);
+            };
+            "shlx ecx, ebx, edx" => |m| {
+                m.assembler.cpu_features = Some(CpuFeatures::X86_64_V3);
+                m.shl32(RCX, RBX, RDX);
+            };
             "mov eax, eax" => |m| m.shl32_imm(RAX, RAX, 32);
             "cmp rbx, rcx; setl al; movzx eax, al" => |m| m.compare64_set(Condition::LessThan, RAX, RBX, RCX);
+            "ucomisd xmm0, xmm1; setne al; movzx eax, al" => |m| m.compare_double_set(DoubleCondition::NotEqual, RAX, XMM0, XMM1);
             "cmp edi, esi; mov eax, ecx; cmovl eax, edx" => |m| m.select32(Condition::LessThan, RDI, RSI, RAX, RDX, RCX);
             "cmp edi, esi; cmovge edx, ecx" => |m| m.select32(Condition::LessThan, RDI, RSI, RDX, RDX, RCX);
             "call qword ptr [8]" => |m| m.call_absolute(0x1234_5678_9abc);
+            "roundsd xmm0, xmm1, 0xb" => |m| m.trunc_double(XMM0, XMM1);
+            "cvtsd2ss xmm0, xmm1; cvtss2sd xmm0, xmm0" => |m| m.round_double_to_float(XMM0, XMM1);
+            "mov eax, ebx; bswap eax" => |m| m.byte_swap32(RAX, RBX);
+            "bswap eax" => |m| m.byte_swap32(RAX, RAX);
+            "mov r9d, r12d; bswap r9d" => |m| m.byte_swap32(R9, R12);
+            "mov rax, rbx; bswap rax" => |m| m.byte_swap64(RAX, RBX);
+            "bswap r15" => |m| m.byte_swap64(R15, R15);
+            "movd xmm0, ecx; cvtss2sd xmm0, xmm0" => |m| m.move_float_bits_to_double(XMM0, RCX);
+            "movd xmm9, r8d; cvtss2sd xmm9, xmm9" => |m| m.move_float_bits_to_double(XMM9, R8);
+            "cvtsd2ss xmm15, xmm1; movd eax, xmm15" => |m| m.move_double_as_float_bits(RAX, XMM1);
+            "cvtsd2ss xmm15, xmm10; movd r11d, xmm15" => |m| m.move_double_as_float_bits(R11, XMM10);
+            "movq r11, xmm1; movsd xmm15, qword ptr [0x78]; andpd xmm15, xmm1; movsd xmm0, qword ptr [0x80]; maxsd xmm0, xmm15; movq r10, xmm0; shr r10, 0x34; sub r10, 0xa; shl r10, 0x34; movq xmm0, r10; divsd xmm15, xmm0; roundsd xmm15, xmm15, 8; mulsd xmm15, xmm0; movsd xmm0, qword ptr [0x88]; mulsd xmm15, xmm0; movsd xmm0, qword ptr [0x90]; mulsd xmm15, xmm0; shr r11, 0x3f; shl r11, 0x3f; movq r10, xmm15; or r10, r11; movq xmm0, r10" => |m| m.round_double_to_half(XMM0, XMM1);
             "mov r11, 0x10000000000; cmp qword ptr [rdi+8], r11; je short 0" => |m| {
                 let label = m.new_label();
                 m.bind(label);
                 m.branch64_memory_imm(Condition::Equal, &base(RDI, 8), 1 << 40, label);
+            };
+            "test eax, ecx; jne short 0" => |m| {
+                let label = m.new_label();
+                m.bind(label);
+                m.branch_test32_register(Condition::NonZero, RAX, RCX, label);
+            };
+            "test byte ptr [r9+0xc], 0x18; jne short 0" => |m| {
+                let label = m.new_label();
+                m.bind(label);
+                m.branch_test16_memory(Condition::NonZero, &base(R9, 12), 0x18, label);
+            };
+            "test byte ptr [r9+0xc], 4; je short 0" => |m| {
+                let label = m.new_label();
+                m.bind(label);
+                m.branch_test8_memory(Condition::Zero, &base(R9, 12), 4, label);
+            };
+            "cmp byte ptr [r9+0xb], 0x81; jne short 0" => |m| {
+                let label = m.new_label();
+                m.bind(label);
+                m.branch8_memory_imm(Condition::NotEqual, &base(R9, 11), 0x81, label);
+            };
+            "test byte ptr [r9+0xd], 0x80; jne short 0" => |m| {
+                let label = m.new_label();
+                m.bind(label);
+                m.branch_test16_memory(Condition::NonZero, &base(R9, 12), 0x8000, label);
+            };
+            "test word ptr [r9+0xc], 0x8001; je short 0" => |m| {
+                let label = m.new_label();
+                m.bind(label);
+                m.branch_test16_memory(Condition::Zero, &base(R9, 12), 0x8001, label);
             };
             "test rax, rax; je short 0" => |m| {
                 let label = m.new_label();
@@ -540,7 +630,16 @@ mod macro_assembler {
             };
             "movapd xmm15, xmm1; subsd xmm15, xmm0; movapd xmm0, xmm15" => |m| m.sub_double(XMM0, XMM1, XMM0);
             "movsd xmm15, qword ptr [0x18]; movapd xmm2, xmm3; xorpd xmm2, xmm15" => |m| m.neg_double(XMM2, XMM3);
-            "cvttsd2si eax, xmm0; xorpd xmm15, xmm15; cvtsi2sd xmm15, eax; ucomisd xmm15, xmm0; jne short 0; jp short 0; test eax, eax; jne 0x2d; movmskpd r11d, xmm0; test r11d, 1; jne short 0" => |m| {
+            "cvttsd2si eax, xmm0; movapd xmm15, xmm0; cvtsi2sd xmm15, eax; ucomisd xmm15, xmm0; jne short 0; jp short 0; test eax, eax; jne 0x2d; movmskpd r11d, xmm0; test r11d, 1; jne short 0" => |m| {
+                m.assembler.pad_branches = false;
+                m.assembler.cpu_features = Some(CpuFeatures::X86_64_V2);
+                let fail = m.new_label();
+                m.bind(fail);
+                m.branch_convert_double_to_int32(RAX, XMM0, fail);
+            };
+            "cvttsd2si eax, xmm0; vcvtsi2sd xmm15, xmm0, eax; ucomisd xmm15, xmm0; jne short 0; jp short 0; test eax, eax; jne 0x27; movmskpd r11d, xmm0; test r11d, 1; jne short 0" => |m| {
+                m.assembler.pad_branches = false;
+                m.assembler.cpu_features = Some(CpuFeatures::X86_64_V3);
                 let fail = m.new_label();
                 m.bind(fail);
                 m.branch_convert_double_to_int32(RAX, XMM0, fail);
@@ -559,6 +658,12 @@ mod macro_assembler {
                 m.emit_prologue(&frame);
                 m.emit_epilogue(&frame);
             };
+            "push rbp; mov rbp, rsp; sub rsp, 0x2010; lea r11, [rsp+0x2010]; cmp r11d, dword ptr [r11-0x1000]; cmp r11d, dword ptr [r11-0x2000]; cmp r11d, dword ptr [rsp]" => |m| {
+                let frame = MacroAssembler::frame(GprSet::EMPTY, FprSet::EMPTY, 0x2010);
+                m.emit_prologue(&frame);
+            };
+            "mov r11d, dword ptr [rsp]; sub rsp, 0x7f0" => |m| m.allocate_stack(0x7f0);
+            "mov r11d, dword ptr [rsp]; mov r10, rsp; lea r11, [rsp-0x800]; cmp r10d, dword ptr [r11]; mov rsp, r11" => |m| m.allocate_stack(0x800);
             "push rbp; mov rbp, rsp; pop rbp" => |m| {
                 let frame = MacroAssembler::frame(GprSet::EMPTY, FprSet::EMPTY, 0);
                 m.emit_prologue(&frame);

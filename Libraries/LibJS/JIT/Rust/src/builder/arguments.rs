@@ -72,9 +72,7 @@ pub(super) fn may_write_parameter_bindings(opcode: OpCode) -> bool {
             | O::DynamicInitializeLexicalBinding
             | O::SetLexicalBinding
             | O::SetInitializedBinding
-            | O::SetVariableBinding
             | O::DynamicSetLexicalBinding
-            | O::DynamicSetVariableBinding
             | O::SetResolvedBinding
             | O::DeleteVariable
             | O::EnterObjectEnvironment
@@ -385,7 +383,7 @@ impl<'a> GraphBuilder<'a, '_> {
         } else {
             let forwarded_slice = self
                 .call_feedback(*call_feedback)
-                .and_then(|feedback| feedback.forwarded)
+                .and_then(|feedback| self.snapshot.optional(feedback.forwarded))
                 .filter(|forwarded| forwarded.target_intrinsic == Some(Intrinsic::ArrayPrototypeSlice));
             let Some(forwarded_slice) = forwarded_slice else {
                 return Ok(None);
@@ -413,9 +411,13 @@ impl<'a> GraphBuilder<'a, '_> {
         let Instruction::Call { callee, arguments, .. } = instruction else {
             return None;
         };
-        let [_, forwarded] = *arguments else {
+        let [this_argument, forwarded] = *arguments else {
             return None;
         };
+        // NB: `f.apply(arguments, arguments)` passes the object itself as the this value, so it has to exist.
+        if this_argument == forwarded {
+            return None;
+        }
         // NB: CallForwardingArguments reads the running frame, which is not an
         //     inlined callee's.
         if !self.holds_virtual_arguments(*forwarded) || self.function.is_virtual() {

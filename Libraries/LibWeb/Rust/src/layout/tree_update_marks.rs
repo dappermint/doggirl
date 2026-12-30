@@ -14,13 +14,14 @@ use super::node_data::{GENERATED_FOR_BACKDROP, NodeFlag, NodeKind, NodeSlotId};
 use crate::css::computed_value_types::ComputedSize;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::style::bridge::element_adjustment_fact;
+use crate::css::style::reaction_application::DisplayListInvalidation;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::change_ticks::RowPaintChange;
 use crate::render_state::DocumentHost;
 
-/// Which narrower rebuild the marks a node has collected so far still permit, as
-/// `Node::LayoutTreeUpdateReuseReason` spells them. Nothing set means only a full rebuild will do.
+/// Which narrower rebuild the marks a node has collected so far still permit. Nothing set means only a full rebuild will
+/// do.
 pub(crate) mod layout_tree_update_reuse_reason {
     pub(crate) const CHILD_LIST_INSERTION: u8 = 1;
     pub(crate) const PSEUDO_ELEMENT_CHANGE: u8 = 2;
@@ -124,6 +125,14 @@ impl LayoutTreeUpdateMarks {
     pub(crate) fn may_build_box_again(&self, node: StyleNodeID) -> bool {
         let reasons = self.reuse_reasons(node);
         self.needs(node) && (reasons == 0 || reasons & layout_tree_update_reuse_reason::RESTYLE != 0)
+    }
+
+    /// A geometry read needs a valid chain with no node marked to have its box built again.
+    pub(crate) fn chain_allows_box_reuse(&self, chain: &[u32]) -> bool {
+        !chain.is_empty()
+            && chain
+                .iter()
+                .all(|&raw| StyleNodeID::from_raw(raw).is_some_and(|node| !self.may_build_box_again(node)))
     }
 
     /// Whether a style change of the element changed what its box does to the counters or the quote depth after it.
@@ -253,7 +262,7 @@ fn fold_marks(marks: u8, other: u8) -> u8 {
 #[derive(Clone, Copy)]
 pub(crate) enum LayoutTreeUpdateMarkWrite {
     /// See [`LayoutTreeUpdateMarks::merge`].
-    Merge(StyleNodeID, bool, u8),
+    Merge(StyleNodeID, u8),
     /// See [`LayoutTreeUpdateMarks::clear`].
     Clear(StyleNodeID),
 }
@@ -262,7 +271,7 @@ impl LayoutTreeUpdateMarkWrite {
     /// Makes the write to `marks`, answering what the write it makes answers.
     pub(crate) fn apply(self, marks: &mut LayoutTreeUpdateMarks) -> bool {
         match self {
-            Self::Merge(node, value, reuse_reason) => marks.merge(node, value, reuse_reason),
+            Self::Merge(node, reuse_reason) => marks.merge(node, true, reuse_reason),
             Self::Clear(node) => {
                 marks.clear(node);
                 false
@@ -303,25 +312,19 @@ pub extern "C" fn render_state_needs_layout_tree_update(host: &DocumentHost, sty
 }
 
 /// Which narrower rebuilds the marks the node `style_node` names has collected still permit.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_tree_update_reuse_reasons(host: &DocumentHost, style_node: u32) -> u8 {
+pub(crate) fn render_state_layout_tree_update_reuse_reasons(host: &DocumentHost, style_node: u32) -> u8 {
     read_marks(host, style_node, LayoutTreeUpdateMarks::reuse_reasons)
 }
 
 /// Folds a layout tree update mark into the one the node `style_node` names holds, answering
 /// whether it is a transition the mark site widens the rebuild from (see
 /// [`LayoutTreeUpdateMarks::merge`]).
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_merge_layout_tree_update_mark(
+pub(crate) fn render_state_merge_layout_tree_update_mark(
     host: &DocumentHost,
-    style_node: u32,
-    value: bool,
+    style_node: StyleNodeID,
     reuse_reason: u8,
 ) -> bool {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return false;
-    };
-    write_marks(host, LayoutTreeUpdateMarkWrite::Merge(style_node, value, reuse_reason))
+    write_marks(host, LayoutTreeUpdateMarkWrite::Merge(style_node, reuse_reason))
 }
 
 /// Retires the layout tree update marks the node `style_node` names holds. An identity handed to a node holds none,
@@ -336,18 +339,17 @@ pub extern "C" fn render_state_clear_layout_tree_update_marks(host: &DocumentHos
 
 /// A layout tree update mark as the render owner applies it, which says what the reason the DOM made it for asks of the
 /// box it marks.
-#[repr(C)]
 #[derive(Clone, Copy)]
-pub struct FfiLayoutTreeUpdateMark {
+pub(crate) struct LayoutTreeUpdateMark {
     /// See [`layout_tree_update_reuse_reason`].
-    pub reuse_reason: u8,
+    pub(crate) reuse_reason: u8,
     /// The mark is for children inserted under the node, whose layout invalidation waits for the build.
-    pub is_child_list_insertion: bool,
+    pub(crate) is_child_list_insertion: bool,
     /// A partial relayout boundary marked for this reason rebuilds as itself alone.
-    pub is_structural_boundary_self_rebuild: bool,
+    pub(crate) is_structural_boundary_self_rebuild: bool,
 }
 
-impl FfiLayoutTreeUpdateMark {
+impl LayoutTreeUpdateMark {
     /// What a node insertion marks the node and its parent with.
     pub(crate) const NODE_INSERT: Self = Self {
         reuse_reason: layout_tree_update_reuse_reason::CHILD_LIST_INSERTION,
@@ -377,7 +379,7 @@ impl LayoutNodeArena {
     /// [`Self::apply_layout_tree_update_mark`] does. What only the DOM side knows
     /// of, the resources an SVG element lends its references and a display: contents element's parent, is not for a
     /// node with a box.
-    pub(crate) fn mark_layout_tree_update(&mut self, node: Option<StyleNodeID>, mark: FfiLayoutTreeUpdateMark) {
+    pub(crate) fn mark_layout_tree_update(&mut self, node: Option<StyleNodeID>, mark: LayoutTreeUpdateMark) {
         let document = self.document_style_node();
         let Some(style_node) = node.or(document) else {
             return;
@@ -394,7 +396,7 @@ impl LayoutNodeArena {
     /// Invalidates the box of the node `node` names, or the document's for `None`, as a layout tree update mark on it
     /// asks, and marks the node whose child list its box is built again in. A node without a box has nothing to
     /// invalidate.
-    pub(crate) fn apply_layout_tree_update_mark(&mut self, node: Option<StyleNodeID>, mark: FfiLayoutTreeUpdateMark) {
+    pub(crate) fn apply_layout_tree_update_mark(&mut self, node: Option<StyleNodeID>, mark: LayoutTreeUpdateMark) {
         // NB: A node whose box is built again is an entry of the child list of the box it is laid out in, which the
         //     build plans again around it.
         let builds_box_again =
@@ -406,11 +408,11 @@ impl LayoutNodeArena {
         // NB: Only the child list of the box a restyled element is laid out in decides whether its box stays, so one that
         //     has none is built again.
         if mark.reuse_reason & layout_tree_update_reuse_reason::RESTYLE != 0 && layout_parent.is_none() {
-            self.mark_layout_tree_update(node, FfiLayoutTreeUpdateMark::style_change(0));
+            self.mark_layout_tree_update(node, LayoutTreeUpdateMark::style_change(0));
             return;
         }
         if let Some(layout_parent) = layout_parent {
-            self.mark_layout_tree_update(Some(layout_parent), FfiLayoutTreeUpdateMark::NODE_INSERT);
+            self.mark_layout_tree_update(Some(layout_parent), LayoutTreeUpdateMark::NODE_INSERT);
         }
         let row = match node {
             Some(node) => self.bound_row(node),
@@ -432,7 +434,7 @@ impl LayoutNodeArena {
             && node.is_some()
             && self.node_style_record_is_derived(row)
         {
-            self.mark_layout_tree_update(node, FfiLayoutTreeUpdateMark::style_change(0));
+            self.mark_layout_tree_update(node, LayoutTreeUpdateMark::style_change(0));
             return;
         }
         if builds_box_again
@@ -445,7 +447,7 @@ impl LayoutNodeArena {
         }
         let classification = self.classify_layout_tree_update(row, mark.is_structural_boundary_self_rebuild);
         if classification.marks_partial_relayout_boundary_self_only {
-            self.set_needs_layout_update(row, false);
+            self.relayout_boundary_contents(row);
         } else if mark.is_child_list_insertion {
             // NB: What a child entering or leaving the list invalidates depends on the boxes the build attaches or
             //     drops, which the build's change of the list invalidates.
@@ -581,11 +583,10 @@ impl LayoutNodeArena {
 /// Has the render state invalidate the box of the DOM node `style_node` names, or the document's for 0, as the layout
 /// tree update `mark` on the node asks, as it applies the host's writes: the classification reads the arena, which the
 /// host does not wait for.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_apply_layout_tree_update_mark(
+pub(crate) fn render_state_apply_layout_tree_update_mark(
     host: &DocumentHost,
     style_node: u32,
-    mark: FfiLayoutTreeUpdateMark,
+    mark: LayoutTreeUpdateMark,
 ) {
     use super::layout_changes::{LayoutChange, queue};
     let node = StyleNodeID::from_raw(style_node);
@@ -692,6 +693,16 @@ impl FfiBoxMarks {
             || self.has_editing_facts
     }
 
+    pub(crate) fn display_list_invalidation(&self) -> DisplayListInvalidation {
+        if self.repaint_hit_testing || self.repaint_subtree || self.has_dom_paint_facts {
+            DisplayListInvalidation::PaintCommandsAndHitTestList
+        } else if self.repaint {
+            DisplayListInvalidation::PaintCommands
+        } else {
+            DisplayListInvalidation::No
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         let Self {
             layout_update,
@@ -729,11 +740,19 @@ impl FfiBoxMarks {
         };
         let is_text = super::node_facts::kind_is_text(kind);
         if self.text_data_changed && is_text {
-            if !arena.text_has_source_range(row) {
+            if arena.text_has_source_range(row) {
+                if let Some(owner) = arena.first_letter_owner_of_split_text(row) {
+                    arena.mark_layout_tree_update(Some(owner), LayoutTreeUpdateMark::CHARACTER_DATA_REPLACE_DATA);
+                }
+            } else if !arena.node_needs_layout_update(row)
+                || arena
+                    .text_content(row)
+                    .is_none_or(|content| content.rendering_key.is_some())
+            {
+                // For unsplit text only a data change clears the key. Until the text is rendered again, the first
+                // such change already enrolled the row and invalidated its ancestors, including intrinsic sizes.
                 arena.invalidate_text_content(row);
                 arena.set_needs_layout_update(row, true);
-            } else if let Some(owner) = arena.first_letter_owner_of_split_text(row) {
-                arena.mark_layout_tree_update(Some(owner), FfiLayoutTreeUpdateMark::CHARACTER_DATA_REPLACE_DATA);
             }
         }
         if self.image_data_changed {
@@ -748,7 +767,7 @@ impl FfiBoxMarks {
                 && arena.style_view(row).is_some_and(|style| style.content_opens_or_closes_quotes()
                     && matches!(style.quotes_value(), Some(crate::css::style_value::StyleValueData::Keyword { keyword }) if *keyword == crate::css::css_enums::keyword::AUTO))
             {
-                arena.mark_layout_tree_update(Some(generator), FfiLayoutTreeUpdateMark::style_change(layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE));
+                arena.mark_layout_tree_update(Some(generator), LayoutTreeUpdateMark::style_change(layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE));
             }
             if super::rendered_text::enroll_text_after_language_change(arena, row) {
                 arena.set_needs_layout_update(row, true);
@@ -854,7 +873,7 @@ pub(crate) fn repaint(arena: &mut LayoutNodeArena, row: NodeSlotId, includes_hit
     }
 }
 
-fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
+pub(crate) fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
     if marks.is_empty() {
         return;
     }
@@ -862,15 +881,13 @@ fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
 }
 
 /// Marks the box bound to the node with `style_node`, or the document's for 0.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_mark_node_box(host: &DocumentHost, style_node: u32, marks: FfiBoxMarks) {
+pub(crate) fn render_state_mark_node_box(host: &DocumentHost, style_node: u32, marks: FfiBoxMarks) {
     let target = MarkedBox::Node(StyleNodeID::from_raw(style_node));
     queue_marks(host, target, marks);
 }
 
 /// Marks the box bound to the pseudo-element of kind `generated_for` on the element with `generator`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_mark_pseudo_element_box(
+pub(crate) fn render_state_mark_pseudo_element_box(
     host: &DocumentHost,
     generator: u32,
     generated_for: u8,
@@ -897,6 +914,37 @@ pub extern "C" fn render_state_mark_row_box(host: &DocumentHost, row: NodeSlotId
 mod tests {
     use super::layout_tree_update_reuse_reason::{CHILD_LIST_INSERTION, PSEUDO_ELEMENT_CHANGE, RESTYLE};
     use super::*;
+
+    #[test]
+    fn box_reuse_requires_a_valid_chain_without_rebuild_marks() {
+        let mut marks = LayoutTreeUpdateMarks::default();
+        assert!(!marks.chain_allows_box_reuse(&[]));
+        assert!(!marks.chain_allows_box_reuse(&[3, 0, 1]));
+        assert!(marks.chain_allows_box_reuse(&[3, 2, 1]));
+
+        marks.merge(StyleNodeID::element(2), true, RESTYLE);
+        assert!(!marks.chain_allows_box_reuse(&[3, 2, 1]));
+        assert!(!marks.chain_allows_box_reuse(&[2, 1]));
+        assert!(marks.chain_allows_box_reuse(&[4, 1]));
+    }
+
+    #[test]
+    fn folding_in_streamed_marks_invalidates_an_ancestor_check() {
+        let chain = [3, 2, 1];
+        let mut host = LayoutTreeUpdateMarks::default();
+        let mut streamed = LayoutTreeUpdateMarks::default();
+        host.merge(StyleNodeID::element(4), true, RESTYLE);
+        streamed.merge(StyleNodeID::element(2), true, RESTYLE);
+
+        assert!(host.chain_allows_box_reuse(&chain));
+        assert_ne!(host.generation(), streamed.generation());
+        assert!(!streamed.chain_allows_box_reuse(&chain));
+
+        let generation = host.generation();
+        host.fold(streamed);
+        assert_ne!(host.generation(), generation);
+        assert!(!host.chain_allows_box_reuse(&chain));
+    }
 
     #[test]
     fn a_reason_that_forbids_reuse_cannot_be_narrowed_again() {

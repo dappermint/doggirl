@@ -120,6 +120,12 @@ Optional<URL::URL const&> Response::url() const
     return url_list().last();
 }
 
+bool Response::redirected_by_extension() const
+{
+    auto const& transport = network_transport();
+    return transport.has_value() && transport->handle->request()->redirected_by_extension();
+}
+
 // https://fetch.spec.whatwg.org/#concept-response-location-url
 ErrorOr<Optional<URL::URL>> Response::location_url(Optional<StringView> request_fragment) const
 {
@@ -145,7 +151,9 @@ ErrorOr<Optional<URL::URL>> Response::location_url(Optional<StringView> request_
         return Error::from_string_literal("Invalid 'Location' header URL");
 
     // 4. If location is a URL whose fragment is null, then set location’s fragment to requestFragment.
-    if (!location->fragment().has_value())
+    // INTEROP: A webRequest listener or declarativeNetRequest rule supplies the complete target URL.
+    //          Inheriting the fragment on the synthetic 307 would undo an explicit removal.
+    if (!location->fragment().has_value() && !redirected_by_extension())
         location->set_fragment(request_fragment);
 
     // 5. Return location.
@@ -278,11 +286,11 @@ NonnullRefPtr<CORSFilteredResponse> CORSFilteredResponse::create(NonnullRefPtr<R
     // A CORS filtered response is a filtered response whose type is "cors" and header list excludes
     // any headers in internal response’s header list whose name is not a CORS-safelisted response-header
     // name, given internal response’s CORS-exposed header-name list.
-    Vector<StringView> cors_exposed_header_name_list;
+    Vector<ReadonlyBytes> cors_exposed_header_name_list;
     cors_exposed_header_name_list.ensure_capacity(internal_response->cors_exposed_header_name_list().size());
 
     for (auto const& header_name : internal_response->cors_exposed_header_name_list())
-        cors_exposed_header_name_list.unchecked_append(header_name);
+        cors_exposed_header_name_list.unchecked_append(header_name.bytes());
 
     auto header_list = HTTP::HeaderList::create();
     for (auto const& header : *internal_response->header_list()) {

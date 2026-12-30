@@ -23,11 +23,15 @@ pub const NO_CACHE_INDEX: u16 = u16::MAX;
 /// operands of the instruction.
 pub(crate) const MAX_OPERAND_LIST_LENGTH: usize = 200;
 
-/// The completion saved on entry to a finalizer. A break, continue or return
-/// uses the index of its dispatch arm starting at FINALLY_FIRST_EXIT.
+/// The completion saved on entry to a finalizer, which is `finally_exit_kind()` for a break, continue or return.
 pub(crate) const FINALLY_NORMAL: i32 = 0;
 pub(crate) const FINALLY_THROW: i32 = 1;
-pub(crate) const FINALLY_FIRST_EXIT: i32 = 2;
+const FINALLY_FIRST_EXIT: i32 = 2;
+
+/// The completion of the exit whose dispatch arm is at `position`.
+pub(crate) fn finally_exit_kind(position: usize) -> i32 {
+    FINALLY_FIRST_EXIT + i32::try_from(position).expect("a function has few exits")
+}
 
 /// The kind of a disposable resource, as the hint operand of AddDisposableResource encodes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +144,7 @@ impl Operand {
     const INDEX_MASK: u32 = 0x1FFF_FFFF;
     pub const INVALID: u32 = 0xFFFF_FFFF;
 
-    pub fn register(reg: Register) -> Self {
+    pub const fn register(reg: Register) -> Self {
         Self((0 << Self::TYPE_SHIFT) | reg.0)
     }
 
@@ -202,10 +206,6 @@ impl Operand {
     pub fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
-
-    pub fn optional_from_raw(raw: u32) -> Option<Self> {
-        if raw == Self::INVALID { None } else { Some(Self(raw)) }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,25 +224,9 @@ pub struct Label(pub u32);
 #[derive(Debug, Clone, Copy)]
 pub struct StringTableIndex(pub u32);
 
-impl StringTableIndex {
-    pub const INVALID: u32 = 0xFFFF_FFFF;
-
-    pub fn optional_from_raw(raw: u32) -> Option<Self> {
-        if raw == Self::INVALID { None } else { Some(Self(raw)) }
-    }
-}
-
 /// Index into the identifier table.
 #[derive(Debug, Clone, Copy)]
 pub struct IdentifierTableIndex(pub u32);
-
-impl IdentifierTableIndex {
-    pub const INVALID: u32 = 0xFFFF_FFFF;
-
-    pub fn optional_from_raw(raw: u32) -> Option<Self> {
-        if raw == Self::INVALID { None } else { Some(Self(raw)) }
-    }
-}
 
 /// Index into the property key table.
 #[derive(Debug, Clone, Copy)]

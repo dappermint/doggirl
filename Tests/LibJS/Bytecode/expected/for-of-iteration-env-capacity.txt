@@ -1,5 +1,5 @@
 $22e65fad for-of-iteration-env-capacity.js:1:12
-  Registers: 11
+  Registers: 10
   Blocks:    5
   Locals:    x~0
   Constants:
@@ -12,24 +12,23 @@ block0:
   [   4] Mov dst:x~0, src:<Empty>
   [   7] NewPrimitiveArray dst:reg6, elements:[1, 2, 3]
   [  25] Mov dst:reg5, src:Undefined
-  [  28] GetIterator dst_iterator_object:reg7, dst_iterator_next:reg8, dst_iterator_done:reg9, iterable:reg6, mode:SyncAllowFastArray
+  [  28] GetIterator dst_iterator_object:reg6, dst_iterator_next:reg7, dst_iterator_done:reg8, iterable:reg6, mode:SyncAllowFastArray, keyed_feedback:0
 
 block1:
-  [  30] IteratorNextUnpack dst_value:reg6, iterator_object:reg7, iterator_next:reg8, iterator_done:reg9
-  [  35] JumpTrue condition:reg9, target:block4
+  [  32] IteratorNextUnpack dst_value:x~0, iterator_object:reg6, iterator_next:reg7, iterator_done:reg8, keyed_feedback:0
+  [  39] JumpTrue condition:reg8, target:block4
 
 block2:
-  [  3b] Mov dst:x~0, src:reg6
-  [  3e] Mov dst:reg5, src:x~0
-  [  41] JumpLoop target:block1
+  [  3f] Mov dst:reg5, src:x~0
+  [  42] JumpLoop target:block1
 
 block3:
-  [  46] Catch value_feedback:0, dst:reg10
-  [  4a] IteratorClose iterator_object:reg7, iterator_next:reg8, completion_value:reg10
-  [  51] Throw src:reg10
+  [  47] Catch value_feedback:0, dst:reg9
+  [  4b] IteratorClose iterator_object:reg6, iterator_next:reg7, exception:reg9
+  [  51] Throw src:reg9
 
 block4:
   [  53] End value:reg5
 
 Exception handlers:
-  [  3b ..   46] => handler block3
+  [  3f ..   47] => handler block3

@@ -24,10 +24,14 @@ pub struct FlyStringSlot(usize);
 pub struct ForeignCellSlot(usize);
 
 #[repr(transparent)]
-pub struct Utf16StringSlot(usize);
+pub struct StringStorage(u64);
 
 #[repr(transparent)]
 pub struct RawNativeFunctionPointer(usize);
+
+#[derive(Default)]
+#[repr(transparent)]
+pub struct OwnedSlot<T>(core::cell::Cell<T>);
 
 pub struct DescriptorArray;
 pub struct ShapeStorage;
@@ -46,7 +50,6 @@ pub struct TypedArrayBaseStorage;
 pub struct Utf16StringDataHeader {
     pub reference_count: u32,
     pub length_in_code_units: u32,
-    pub length_in_code_points: u32,
     pub hash: u32,
     pub flags: u32,
 }
@@ -62,18 +65,28 @@ pub unsafe fn cell_identity_hash(cell: *const core::ffi::c_void) -> u32 {
 
 /// The compressed cell pointers of LibGC, which the tests take from libgc_api. The build script only lays out the members
 /// that hold them, and never encodes or decodes one.
-#[cfg(test)]
-pub use libgc_api::member as gc_member;
-#[cfg(not(test))]
 pub mod gc_member {
+    #[cfg(test)]
+    pub use libgc_api::member::{COMPRESSED_POINTER_RANGE, COMPRESSED_POINTER_SHIFT, decompress};
+
+    #[cfg(not(test))]
     pub const COMPRESSED_POINTER_SHIFT: u32 = 3;
+    #[cfg(not(test))]
     pub const COMPRESSED_POINTER_RANGE: u64 = 1 << (32 + COMPRESSED_POINTER_SHIFT);
 
+    #[cfg(not(test))]
     pub fn decompress(_base: usize, _compressed: u32) -> usize {
         unreachable!()
     }
 
-    pub fn write_barrier(_slot: *const u32, _compressed: u32) {}
+    /// # Safety
+    ///
+    /// None, unlike the real one.
+    pub unsafe fn remember<T: ?Sized>(_slot: *const T) {}
+
+    pub fn store_member(slot: &core::cell::Cell<u32>, compressed: u32) {
+        slot.set(compressed);
+    }
 }
 
 /// The build script never decodes compressed pointers. The crate's tests decode them against this base, which is

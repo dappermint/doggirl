@@ -27,7 +27,7 @@ impl ScriptCreatedParser {
         test_host::reset();
         let mut parser = Self {
             parser: TreeConstruction::default(),
-            tokenizer: HtmlTokenizer::new(Vec::<u8>::new()),
+            tokenizer: HtmlTokenizer::new(Utf16View::Latin1(&[])),
         };
         parser.tokenizer().set_input_stream_closed(false);
         parser.tokenizer().update_insertion_point();
@@ -75,7 +75,9 @@ impl ScriptCreatedParser {
     fn close(&mut self) {
         self.tokenizer().insert_eof();
         self.run(false);
-        unsafe { TreeConstruction::pop_all_open_elements(&raw mut self.parser, &TEST_HOST) };
+        unsafe {
+            TreeConstruction::pop_all_open_elements(&raw mut self.parser, &TEST_HOST, test_host::fake_parser_host())
+        };
     }
 }
 
@@ -199,16 +201,5 @@ fn text_is_inserted_as_one_node_however_the_tokenizer_emits_it() {
     assert_eq!(
         text_of_each_paragraph("<p>a &amp; b &lt;<p>x\r\ny\rz<p>&amp;<p>\u{1f600} first"),
         ["a & b <", "x\ny\nz", "&", "\u{1f600} first"]
-    );
-    // A surrogate without its other half becomes U+FFFD.
-    let mut parser = ScriptCreatedParser::open();
-    parser
-        .tokenizer()
-        .append_input(Utf16View::Utf16(&[0x3C, 0x70, 0x3E, 0x61, 0xD83D, 0x62]));
-    parser.close();
-    let paragraph = test_host::children(body_element())[0];
-    assert_eq!(
-        kinds_of(&test_host::children(paragraph)),
-        [FakeNodeKind::Text("a\u{fffd}b".to_string())]
     );
 }

@@ -56,24 +56,32 @@ fn hex_value(c: u32) -> Option<u32> {
 }
 
 impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
-    /// The unit at `index`, which may be in the padding after the source.
+    /// The unit at `index`, or zero past the end of the source.
     #[inline(always)]
     pub fn at(&self, index: usize) -> u32 {
-        // SAFETY: The lexer never goes further than one block into the padding.
-        unsafe { (*self.src.wrapping_add(index)).code() }
+        self.source.get(index).map_or(0, |unit| unit.code())
     }
 
     /// The source text from `start` up to `end`.
     pub(crate) fn source_view(&self, start: usize, end: usize) -> &[U] {
-        debug_assert!(start <= end && end <= self.len as usize);
-        // SAFETY: The range is within the source.
-        unsafe { ak::slice_from_raw_parts(self.src.wrapping_add(start), end - start) }
+        &self.source[start..end]
     }
 
     #[inline(always)]
     fn block(&self, index: usize) -> Block {
-        // SAFETY: As for at().
-        unsafe { U::load(self.src.wrapping_add(index)) }
+        let units = self.source.get(index..).unwrap_or_default();
+        match units.first_chunk::<BLOCK>() {
+            Some(block) => U::load(block),
+            None => Self::last_block(units),
+        }
+    }
+
+    /// Zero-pad only a scan that reaches the end. This lets the lexer read directly from the source string.
+    #[cold]
+    fn last_block(units: &[U]) -> Block {
+        let mut block = [U::default(); BLOCK];
+        block[..units.len()].copy_from_slice(units);
+        U::load(&block)
     }
 
     #[inline(always)]
@@ -91,7 +99,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     }
 
     pub(crate) fn lex(&mut self) {
-        // NB: A parse that has failed lexes no further into the source, whose end may have no padding.
         if self.err.is_some() {
             self.tok = T::Eof;
             return;
@@ -109,7 +116,11 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 0x2F => {
                     let d = self.at(p + 1);
                     if d == 0x2F {
-                        p = self.skip_line_comment(p + 2);
+                        let end = self.skip_line_comment(p + 2);
+                        if matches!(self.at(p + 2), 0x23 | 0x40) {
+                            self.note_source_url_comment(p + 3, end);
+                        }
+                        p = end;
                     } else if d == 0x2A {
                         match self.skip_block_comment(p + 2) {
                             Some((end, had_newline)) => {
@@ -117,7 +128,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                                 newline |= had_newline;
                             }
                             None => {
-                                self.fail(self.len, "Unterminated multi-line comment");
+                                self.fail(self.source.len() as u32, "Unterminated multi-line comment");
                                 return;
                             }
                         }
@@ -322,7 +333,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
             b'#' => self.lex_identifier_slow(p + 1, true),
             b'\\' => self.lex_identifier_slow(p, false),
-            0 if p >= self.len as usize => {
+            0 if p >= self.source.len() => {
                 self.tok = T::Eof;
                 self.tok_end = p as u32;
                 self.pos = p as u32;
@@ -336,7 +347,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
 
     fn skip_line_comment(&mut self, start: usize) -> usize {
         let mut p = start;
-        let len = self.len as usize;
+        let len = self.source.len();
         loop {
             let x = self.block(p);
             // SAFETY: The block came from a load.
@@ -360,9 +371,37 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
     }
 
+    /// Notes the name in a comment `//# sourceURL=name`, or `//@ sourceURL=name` as older tools write it, which goes on
+    /// from `start`, after the `#` or `@`, up to `end`. A name with whitespace in it does not count.
+    #[cold]
+    fn note_source_url_comment(&mut self, start: usize, end: usize) {
+        const DIRECTIVE: &[u8] = b" sourceURL=";
+        let is_directive = (start..)
+            .zip(DIRECTIVE)
+            .all(|(index, &byte)| self.at(index) == u32::from(byte));
+        if !is_directive {
+            return;
+        }
+        let is_whitespace = |index: usize| {
+            let c = self.at(index);
+            matches!(c, 0x20 | 0x09 | 0x0B | 0x0C) || (c >= 0x80 && is_unicode_whitespace(c))
+        };
+        let mut name = start + DIRECTIVE.len()..end;
+        while !name.is_empty() && is_whitespace(name.start) {
+            name.start += 1;
+        }
+        while !name.is_empty() && is_whitespace(name.end - 1) {
+            name.end -= 1;
+        }
+        if name.is_empty() || name.clone().any(is_whitespace) {
+            return;
+        }
+        self.source_url = Some((name.start as u32, name.end as u32));
+    }
+
     fn skip_block_comment(&mut self, start: usize) -> Option<(usize, bool)> {
         let mut p = start;
-        let len = self.len as usize;
+        let len = self.source.len();
         let mut newline = false;
         loop {
             let x = self.block(p);
@@ -699,7 +738,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     fn lex_string(&mut self, start: usize, quote: u8) {
         self.tok_legacy = false;
         self.tok_escaped = false;
-        let len = self.len as usize;
+        let len = self.source.len();
         let mut p = start + 1;
         loop {
             let x = self.block(p);
@@ -772,7 +811,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 self.tok_legacy = true;
                 Some(p + 1)
             }
-            0 if p >= self.len as usize => {
+            0 if p >= self.source.len() => {
                 self.fail(p as u32, "Unterminated string literal");
                 None
             }
@@ -783,7 +822,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     /// Reads template characters from `self.pos`. Returns whether the chunk ended the template, and whether it has an
     /// escape that only a tagged template may contain, and leaves `self.pos` after the closing `` ` `` or `${`.
     pub(crate) fn read_template_chunk(&mut self) -> (bool, bool) {
-        let len = self.len as usize;
+        let len = self.source.len();
         let mut p = self.pos as usize;
         let mut invalid = false;
         loop {
@@ -849,7 +888,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     /// Reads a regular expression literal in place of the `/` or `/=` token.
     pub(crate) fn rescan_regex(&mut self) {
         let start = self.tok_start as usize;
-        let len = self.len as usize;
+        let len = self.source.len();
         let mut p = start + 1;
         let mut in_class = false;
         loop {

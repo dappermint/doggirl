@@ -12,6 +12,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Environment, Gc, JSONObject, OwnedExecutionContext, ScriptOrModule,
     Throw, ThrowCompletionOr, Trace, Value, Vm, log_exception_if_enabled,
@@ -30,8 +31,9 @@ use crate::html::environments::{clean_up_after_running_script, prepare_to_run_sc
 use crate::html::exception_reporting::{OmitError, report_an_exception, report_an_exception_for_script};
 use crate::html::microtask_queue::{perform_a_microtask_checkpoint, verify_script_is_allowed};
 use crate::html::scripts::javascript_state_of;
-use crate::webidl::dom_exception::DOMExceptionFields;
-use crate::webidl::quota_exceeded_error::{self, QuotaExceededErrorFields};
+use crate::web_extensions::extension_api::encode_script_result;
+use crate::webidl::dom_exception::AnyDOMException;
+use crate::webidl::quota_exceeded_error;
 
 unsafe extern "C" {
     /// Step 2 of running the HTML::ClassicScript, which answers whether it can run script with its settings object,
@@ -128,7 +130,7 @@ pub(crate) fn run_a_classic_script(
             // 2. Throw a "NetworkError" DOMException.
             let realm = state.world_realm().unwrap_or_else(|| settings.realm());
             let exception = with_call_context(vm, realm, |cx| {
-                Exception::Dom("NetworkError", ak::Utf16String::from_utf8("Script error.")).throw(cx)
+                Exception::dom("NetworkError", "Script error.").throw(cx)
             });
             log_exception_if_enabled(vm, exception.value());
             return Err(exception);
@@ -192,13 +194,15 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_string_result(
     true
 }
 
-/// The JSON of the value, as JSON.stringify() gives it, run with the settings object of the script. A value that has no
-/// JSON, such as undefined, or whose serialization throws, is null.
-fn json_of_result(vm: &Vm, settings: &CppEnvironmentSettingsObject, value: Value) -> ak::Utf16String {
-    prepare_to_run_script(vm, settings);
-    let json = JSONObject::stringify_impl(vm, value, Value::UNDEFINED, Value::UNDEFINED);
-    clean_up_after_running_script(vm, settings);
-    match json {
+/// The chrome API takes JSON, falling back to null. The browser API takes a structured clone, encoded as
+/// a JSON string like a message reply. In that case null means that the value could not be cloned.
+fn json_of_result(vm: &Vm, value: Value, clone_result: bool) -> ak::Utf16String {
+    let value = if clone_result {
+        encode_script_result(vm, value)
+    } else {
+        value
+    };
+    match JSONObject::stringify_impl(vm, value, Value::UNDEFINED, Value::UNDEFINED) {
         Ok(Some(json)) => json,
         _ => ak::Utf16String::from_utf8("null"),
     }
@@ -211,14 +215,14 @@ fn message_of_thrown_value(vm: &Vm, value: Value) -> ak::Utf16String {
     if !value.is_object() {
         return value.to_utf16_string_without_side_effects();
     }
-    let object = value.as_object();
-    if let Some(fields) = DOMExceptionFields::of_if_dom_exception(object) {
-        return fields.message;
+    if let Some(exception) = AnyDOMException::of_value(value) {
+        return exception.message_string().clone();
     }
-    let has_message = !object.is_proxy_object() && matches!(object.has_own_property(vm, &vm.names.message), Ok(true));
+    let object = value.as_object();
+    let has_message = !object.is_proxy_object() && matches!(object.has_own_property(vm, &NAMES.message), Ok(true));
     if has_message {
         return object
-            .get_without_side_effects(vm, &vm.names.message)
+            .get_without_side_effects(vm, &NAMES.message)
             .to_utf16_string_without_side_effects();
     }
     value.to_utf16_string_without_side_effects()
@@ -236,8 +240,8 @@ fn report_settled_result(on_settled: OnResultSettled, context: u64, threw: bool,
 
 /// run_a_classic_script(), for C++: runs the HTML::ClassicScript with rethrow errors set to false, and calls
 /// `on_settled` once with the message of what it threw, or else with the JSON of its result if `wants_result` is true,
-/// and null if not. A result that is an object settles first as await would settle it, so that the callback hears of a
-/// promise once it is fulfilled or rejected, which may be after this returns, or never.
+/// and null if not. With `clone_result`, the JSON carries a structured clone. A result that is an object settles
+/// first as await would settle it. A promise may fulfill or reject after this returns, or never.
 ///
 /// # Safety
 /// `on_settled` must be safe to call once with `context`.
@@ -245,6 +249,7 @@ fn report_settled_result(on_settled: OnResultSettled, context: u64, threw: bool,
 pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
     script: NonNull<c_void>,
     wants_result: bool,
+    clone_result: bool,
     context: u64,
     on_settled: OnResultSettled,
 ) {
@@ -280,21 +285,20 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
     // SAFETY: LibWeb writes the live settings object of the script, which the script keeps alive.
     let settings = unsafe { CppEnvironmentSettingsObject::from_raw(settings) };
     if !value.is_object() {
-        let json = json_of_result(vm, &settings, value);
+        prepare_to_run_script(vm, &settings);
+        let json = json_of_result(vm, value, clone_result);
+        clean_up_after_running_script(vm, &settings);
         return report_settled_result(on_settled, context, false, json);
     }
 
-    fn on_fulfilled(_: &BrandedCallContext<'_>, captures: (u64, usize), value: Value) -> WebIdlResult<Value> {
+    fn on_fulfilled(_: &BrandedCallContext<'_>, captures: (u64, usize, bool), value: Value) -> WebIdlResult<Value> {
         let vm = Vm::of_this_thread();
         // NB: The reaction runs as a promise job of the realm of the script, which prepared its settings object.
-        let json = match JSONObject::stringify_impl(vm, value, Value::UNDEFINED, Value::UNDEFINED) {
-            Ok(Some(json)) => json,
-            _ => ak::Utf16String::from_utf8("null"),
-        };
+        let json = json_of_result(vm, value, captures.2);
         report_settled_result(callback_of(captures.1), captures.0, false, json);
         Ok(Value::UNDEFINED)
     }
-    fn on_rejected(_: &BrandedCallContext<'_>, captures: (u64, usize), reason: Value) -> WebIdlResult<Value> {
+    fn on_rejected(_: &BrandedCallContext<'_>, captures: (u64, usize, bool), reason: Value) -> WebIdlResult<Value> {
         let message = message_of_thrown_value(Vm::of_this_thread(), reason);
         report_settled_result(callback_of(captures.1), captures.0, true, message);
         Ok(Value::UNDEFINED)
@@ -310,7 +314,7 @@ pub unsafe extern "C" fn web_html_run_a_classic_script_for_settled_json_result(
         react_to_promise(
             vm,
             promise,
-            (context, on_settled as usize),
+            (context, on_settled as usize, clone_result),
             Some(on_fulfilled),
             Some(on_rejected),
         );
@@ -375,17 +379,8 @@ pub(crate) fn run_a_module_script(vm: &Vm, script: NonNull<c_void>, prevent_erro
         let evaluation_promise = match record.evaluate(vm) {
             Ok(promise) => promise,
             Err(_) => {
-                let error = quota_exceeded_error::create(
-                    realm,
-                    &QuotaExceededErrorFields {
-                        dom_exception: DOMExceptionFields {
-                            name: ak::Utf16String::from_utf8("QuotaExceededError"),
-                            message: ak::Utf16String::from_utf8("Failed to evaluate module script"),
-                        },
-                        quota: None,
-                        requested: None,
-                    },
-                );
+                let message = ak::Utf16String::from_utf8("Failed to evaluate module script");
+                let error = quota_exceeded_error::create(realm, message);
                 create_rejected_promise(vm, realm, Value::from_object(error))
             }
         };

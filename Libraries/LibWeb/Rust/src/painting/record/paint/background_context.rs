@@ -13,7 +13,7 @@ use super::background_resolution::{
 };
 use super::{fieldset, inline_box, table_backgrounds};
 use crate::css::css_enums::{background_attachment, background_box};
-use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::border_radii::fragment_border_box_and_radii;
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
@@ -22,11 +22,13 @@ use crate::painting::node_painting;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::paintable_data::FfiPixelBox;
 use crate::painting::paintable_geometry as geometry;
+use crate::painting::space::Space;
 use crate::painting::style_queries;
 use crate::painting::visual_context::{
-    BackgroundPart, ClipData, ClipMode, ClipNodeData, ContextRef, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
-    VisualContextNodeSink,
+    AttachedBackgroundContext, BackgroundPart, ClipData, ClipMode, ClipNodeData, ContextRef, SpatialData,
+    SpatialNodeIndex, TransformDataRole, VISUAL_VIEWPORT_NODE_INDEX, VisualContextNodeSink,
 };
+use libgfx_rust::IntPoint;
 
 pub(super) fn fragment_background_rect(
     border_box: CssPixelRect,
@@ -43,17 +45,18 @@ pub(super) fn fragment_background_rect(
     rect
 }
 
-/// The same painting boxes and slices used when recording the box's image layers.
+/// The same painting boxes and slices used when recording the box's image layers, in `space`.
 fn for_each_background_box(
     arena: &impl PaintRead,
     slot: NodeSlotId,
+    space: Space,
     source: RootBackgroundSource,
     mut visit: impl FnMut(BackgroundPart, BackgroundBox, FfiPixelBox, FfiPixelBox, Option<BackgroundBox>, bool),
 ) {
     let padding = geometry::committed_padding(arena, slot);
     let border = geometry::committed_border_box_edges(arena, slot);
     if node_painting::is_fragmented_inline(arena, slot) {
-        inline_box::for_each_background_piece(arena, slot, |part, background, slice| {
+        inline_box::for_each_background_piece(arena, slot, space, |part, background, slice| {
             visit(part, background, padding, border, slice, false);
         });
     } else if geometry::fragment_count(arena, slot) > 1 {
@@ -62,6 +65,7 @@ fn for_each_background_box(
         let mut offset = CssPixels::default();
         for index in 0..geometry::fragment_count(arena, slot) {
             let (rect, radii) = fragment_border_box_and_radii(arena, slot, index);
+            let rect = rect.in_space(space);
             let strip = fragment_background_rect(rect, height, &mut offset);
             visit(
                 BackgroundPart::Fragment(index),
@@ -73,9 +77,9 @@ fn for_each_background_box(
             );
         }
     } else if table_backgrounds::paints_background_in_cells(style_queries::display(arena, slot)) {
-        let background = BackgroundBox::square(geometry::absolute_border_box_rect(arena, slot));
-        for cell in table_backgrounds::originating_cells(arena, slot) {
-            let slice = BackgroundBox::square(geometry::absolute_border_box_rect(arena, cell));
+        let background = BackgroundBox::square(geometry::page_border_box_rect(arena, slot).in_space(space));
+        for cell in table_backgrounds::originating_cells(arena, slot, &mut Default::default()) {
+            let slice = BackgroundBox::square(geometry::page_border_box_rect(arena, cell).in_space(space));
             visit(
                 BackgroundPart::Cell(cell.index),
                 background,
@@ -92,15 +96,15 @@ fn for_each_background_box(
             rect.unite(root_background_canvas_rect(
                 arena,
                 slot,
-                geometry::absolute_rect(arena, viewport),
+                geometry::page_rect(arena, viewport).on_page(),
             ));
         }
         let slice = (arena.node_kind_if_live(slot) == Some(NodeKind::FieldSetBox))
-            .then(|| BackgroundBox::square(fieldset::visual_border_box_rect(arena, slot)));
+            .then(|| BackgroundBox::square(fieldset::visual_border_box_rect(arena, slot).in_space(space)));
         visit(
             BackgroundPart::Box,
             BackgroundBox {
-                rect,
+                rect: rect.in_space(space),
                 radii: background.border_radii,
             },
             padding,
@@ -114,6 +118,7 @@ fn for_each_background_box(
 pub(crate) fn build_background_contexts<Arena: crate::painting::paintable_rows::PaintableRowsRead>(
     env: &crate::painting::visual_context::box_build::BoxBuildEnvironment<'_, Arena>,
     slot: NodeSlotId,
+    space: Space,
     own: ContextRef,
     descendants: ContextRef,
     scroll: SpatialNodeIndex,
@@ -152,7 +157,14 @@ pub(crate) fn build_background_contexts<Arena: crate::painting::paintable_rows::
         let mut spatial = own.spatial;
         while spatial != VISUAL_VIEWPORT_NODE_INDEX {
             let node = sink.spatial_node_at(spatial);
-            if node.data.is_scroll_like() {
+            // NB: A box with will-change has a transform node though it has no transform, which moves what it holds with
+            //     its space.
+            let is_node_of_will_change = matches!(
+                &node.data,
+                SpatialData::Transform(transform)
+                    if transform.role == TransformDataRole::CssTransform && !transform.synthetic_plane
+            );
+            if node.data.is_scroll_like() || is_node_of_will_change {
                 fixed_space = node.parent;
             }
             spatial = node.parent;
@@ -162,7 +174,7 @@ pub(crate) fn build_background_contexts<Arena: crate::painting::paintable_rows::
     layers.retain(|(attachment, _)| match *attachment {
         background_attachment::FIXED => fixed_space != own.spatial,
         background_attachment::LOCAL => {
-            scroll != VISUAL_VIEWPORT_NODE_INDEX && geometry::scrollable_overflow_rect(arena, slot).is_some()
+            scroll != VISUAL_VIEWPORT_NODE_INDEX && geometry::page_scrollable_overflow_rect(arena, slot).is_some()
         }
         _ => canvas_space.is_some(),
     });
@@ -170,63 +182,97 @@ pub(crate) fn build_background_contexts<Arena: crate::painting::paintable_rows::
     if layers.is_empty() {
         return contexts;
     }
-    let insets = opaque_border_insets(arena, slot, converter);
-    for_each_background_box(arena, slot, source, |part, border_box, padding, border, slice, root| {
-        let contour = background_contour(arena, slot, converter, border_box, root);
-        for &(attachment, clip_box) in &layers {
-            let local = attachment == background_attachment::LOCAL;
-            let spatial = match attachment {
-                background_attachment::LOCAL => scroll,
-                background_attachment::FIXED => fixed_space,
-                _ => canvas_space.unwrap_or(own.spatial),
-            };
-            if attachment == background_attachment::SCROLL {
-                // https://drafts.csswg.org/css-backgrounds-3/#root-background
-                // NB: Only the root has such a context, and its background painting area covers the whole canvas,
-                //     whatever its background-clip.
-                contexts.push(((part, attachment, clip_box), ContextRef { spatial, ..own }));
-                continue;
-            }
-            let mut clip = if local { descendants.clip } else { own.clip };
-            let mut append = |data| clip = sink.append_clip_node(data, clip, own.spatial);
-            let painting_box = background_box_for(clip_box, border_box, padding, border);
-            let rect = converter.rounded_device_rect(painting_box.rect);
-            let mut bounds = rect;
-            if !root && !local && clip_box == background_box::BORDER_BOX {
-                bounds = rect.shrunken(insets.0, insets.1, insets.2, insets.3);
-            }
-            let rect_clip = |rect: libgfx_rust::IntRect, corner_radii| {
-                ClipNodeData::Rect(ClipData {
-                    rect: rect.to_float(),
-                    corner_radii,
-                    mode: ClipMode::Intersect,
-                })
-            };
-            if let Some(slice) = slice {
-                let slice_rect = converter.rounded_device_rect(slice.rect);
-                bounds = bounds.intersected(slice_rect);
-                let radii = slice.radii.as_corners(&converter);
-                if radii.has_any_radius() {
-                    append(rect_clip(slice_rect, radii));
+    let origin_of_box_space_in = |ancestor: SpatialNodeIndex| {
+        let mut origin = IntPoint::default();
+        let mut spatial = own.spatial;
+        while spatial != ancestor {
+            let node = sink.spatial_node_at(spatial);
+            if let SpatialData::Transform(transform) = &node.data {
+                // NB: The user space of an SVG viewport stands in for the page.
+                if transform.role == TransformDataRole::SvgViewportTransform {
+                    break;
                 }
+                origin.x += transform.position.x;
+                origin.y += transform.position.y;
             }
-            let mut radii = libgfx_rust::CornerRadii::default();
-            if !root {
-                if let Some(path) = contour(painting_box.rect) {
-                    append(ClipNodeData::Path(path));
-                } else {
-                    radii = painting_box.radii.corners_unconditionally(&converter);
-                }
-            }
-            if radii.has_any_radius() && bounds != rect {
-                append(rect_clip(rect, radii));
-                radii = Default::default();
-            }
-            append(rect_clip(bounds, radii));
-            let context = ContextRef { spatial, clip, ..own };
-            contexts.push(((part, attachment, clip_box), context));
+            spatial = node.parent;
         }
-    });
+        env.space_origins.css_offset(origin)
+    };
+    let origin_of_box_space_in_fixed_space = origin_of_box_space_in(fixed_space);
+    let origin_of_box_space_in_canvas_space = origin_of_box_space_in(canvas_space.unwrap_or(own.spatial));
+    let insets = opaque_border_insets(arena.node_style_if_live(slot), converter);
+    for_each_background_box(
+        arena,
+        slot,
+        space,
+        source,
+        |part, border_box, padding, border, slice, root| {
+            let contour = background_contour(arena, slot, space, converter, border_box, root);
+            for &(attachment, clip_box) in &layers {
+                let local = attachment == background_attachment::LOCAL;
+                let (spatial, origin_of_box_space) = match attachment {
+                    background_attachment::LOCAL => (scroll, CssPixelPoint::default()),
+                    background_attachment::FIXED => (fixed_space, origin_of_box_space_in_fixed_space),
+                    _ => (canvas_space.unwrap_or(own.spatial), origin_of_box_space_in_canvas_space),
+                };
+                let mut push = |context| {
+                    contexts.push((
+                        (part, attachment, clip_box),
+                        AttachedBackgroundContext {
+                            context,
+                            origin_of_box_space,
+                        },
+                    ));
+                };
+                if attachment == background_attachment::SCROLL {
+                    // https://drafts.csswg.org/css-backgrounds-3/#root-background
+                    // NB: Only the root has such a context, and its background painting area covers the whole canvas,
+                    //     whatever its background-clip.
+                    push(ContextRef { spatial, ..own });
+                    continue;
+                }
+                let mut clip = if local { descendants.clip } else { own.clip };
+                let mut append = |data| clip = sink.append_clip_node(data, clip, own.spatial);
+                let painting_box = background_box_for(clip_box, border_box, padding, border);
+                let rect = converter.rounded_device_rect(painting_box.rect);
+                let mut bounds = rect;
+                if !root && !local && clip_box == background_box::BORDER_BOX {
+                    bounds = rect.shrunken(insets.0, insets.1, insets.2, insets.3);
+                }
+                let rect_clip = |rect: libgfx_rust::IntRect, corner_radii| {
+                    ClipNodeData::Rect(ClipData {
+                        rect: rect.to_float(),
+                        corner_radii,
+                        mode: ClipMode::Intersect,
+                    })
+                };
+                if let Some(slice) = slice {
+                    let slice_rect = converter.rounded_device_rect(slice.rect);
+                    bounds = bounds.intersected(slice_rect);
+                    let radii = slice.radii.as_corners(&converter);
+                    if radii.has_any_radius() {
+                        append(rect_clip(slice_rect, radii));
+                    }
+                }
+                let mut radii = libgfx_rust::CornerRadii::default();
+                if !root {
+                    if let Some(path) = contour(painting_box.rect) {
+                        append(ClipNodeData::Path(path));
+                    } else {
+                        radii = painting_box.radii.corners_unconditionally(&converter);
+                    }
+                }
+                if radii.has_any_radius() && bounds != rect {
+                    append(rect_clip(rect, radii));
+                    radii = Default::default();
+                }
+                append(rect_clip(bounds, radii));
+                let context = ContextRef { spatial, clip, ..own };
+                push(context);
+            }
+        },
+    );
     contexts.sort_unstable_by_key(|(key, _)| *key);
     contexts
 }

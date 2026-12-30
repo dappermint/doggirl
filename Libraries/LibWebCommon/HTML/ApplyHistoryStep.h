@@ -27,11 +27,17 @@ enum class HistoryStepResult {
     Applied,
 };
 
+enum class HistoryStepPopulation : u8 {
+    None,
+    UseProvidedSource,
+    SnapshotActiveDocument,
+};
+
 enum class ChangingNavigableHistoryStepJobDisposition : u8 {
     // The job ran and enqueued its changing navigable continuation.
     Ready,
-    // AD-HOC: The job did not apply to its navigable (for example, the navigable is gone, or a newer navigation
-    //         owns it); the rest of the history step continues without this navigable.
+    // AD-HOC: The job did not apply to its navigable (for example, the navigable is gone, or its target
+    //         entry's load got no document); the rest of the history step continues without this navigable.
     Skipped,
 };
 

@@ -20,6 +20,7 @@
 //! threads that run.
 
 use crate::render_state::TaskBoundary;
+use ak::thread_qos::{ThreadQoS, set_current_thread_qos};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::marker::PhantomData;
@@ -102,8 +103,12 @@ thread_local! {
 
 static THREAD_SETUP: OnceLock<extern "C" fn()> = OnceLock::new();
 
-/// Runs the setup `stage_thread_set_thread_setup` installed, on a thread that serves the same purpose as a stage thread.
+/// Gives the calling thread the class of a stage thread, and runs the setup `stage_thread_set_thread_setup` installed.
+/// For stage threads and those that serve the same purpose.
 pub(crate) fn run_thread_setup() {
+    // NB: The main thread waits for these threads to produce a frame, so they run at its own class. Below it, any busy
+    //     thread of another process could keep it waiting. They still work at a lower one.
+    let _ = set_current_thread_qos(ThreadQoS::UserInteractive, -1);
     if let Some(setup) = THREAD_SETUP.get() {
         setup();
     }
@@ -290,11 +295,7 @@ impl StageThread {
     }
 
     /// Posts `job` to run under `hold`, and registers it as tail-reclaimable from the calling thread.
-    pub(crate) fn post_reclaimable_on_owner(
-        &self,
-        job: impl FnOnce() + Send + 'static,
-        hold: fn(&mut dyn FnMut()),
-    ) {
+    pub(crate) fn post_reclaimable_on_owner(&self, job: impl FnOnce() + Send + 'static, hold: fn(&mut dyn FnMut())) {
         let job: ReclaimRunner = Box::new(job);
         let handle = self.post_reclaimable(job, move |mut claim| {
             hold(&mut || {
@@ -312,10 +313,7 @@ impl StageThread {
         handle: Reclaimable<T>,
         run: impl FnOnce(T) + Send + 'static,
     ) {
-        self.push_pending_reclaimable(Box::new(PendingReclaimAdapter {
-            handle,
-            run: Some(run),
-        }));
+        self.push_pending_reclaimable(Box::new(PendingReclaimAdapter { handle, run: Some(run) }));
     }
 
     /// Appends `item` to the calling thread's tail-reclaimable queue for this stage thread after dropping already-taken
@@ -324,7 +322,10 @@ impl StageThread {
         let key = self.key();
         UNFINISHED_HANDED.with_borrow_mut(|handed| {
             if let Some((_, _, pending)) = handed.iter_mut().find(|(of, _, _)| *of == key) {
-                let first_pending = pending.iter().position(|entry| !entry.is_taken()).unwrap_or(pending.len());
+                let first_pending = pending
+                    .iter()
+                    .position(|entry| !entry.is_taken())
+                    .unwrap_or(pending.len());
                 if first_pending > 0 {
                     pending.drain(..first_pending);
                 }
@@ -463,12 +464,15 @@ impl StageThread {
     pub(crate) fn only_claimed_jobs_unfinished_from_here(&self) -> bool {
         let key = self.key();
         UNFINISHED_HANDED.with_borrow(|handed| {
-            handed.iter().find(|(of, _, _)| *of == key).is_none_or(|(_, counts, _)| {
-                // NB: The jobs unfinished are counted before the claimed ones. No job is made meanwhile, so every job
-                //     counted claimed then was unfinished before: as many claimed as were unfinished means all were.
-                let unfinished = counts.unfinished.load(Ordering::Acquire);
-                unfinished <= counts.claimed.load(Ordering::Acquire)
-            })
+            handed
+                .iter()
+                .find(|(of, _, _)| *of == key)
+                .is_none_or(|(_, counts, _)| {
+                    // NB: The jobs unfinished are counted before the claimed ones. No job is made meanwhile, so every job
+                    //     counted claimed then was unfinished before: as many claimed as were unfinished means all were.
+                    let unfinished = counts.unfinished.load(Ordering::Acquire);
+                    unfinished <= counts.claimed.load(Ordering::Acquire)
+                })
         })
     }
 
@@ -955,6 +959,14 @@ impl<R> InFlight<R> {
         self.flight.wait_for_answer()
     }
 
+    /// Waits for the job as [`Self::join`] does, but has it run to its end: it hears no stop word.
+    pub(crate) fn join_whole(self, _right: R::JoinRight) -> R
+    where
+        R: Flown,
+    {
+        self.flight.wait_for_answer()
+    }
+
     /// Takes the job back where it was submitted with [`StageThread::submit_reclaimable`] and the thread has not
     /// claimed it yet, for the submitting thread to run it itself. The flight never lands then, so its thread is told as
     /// it would be of a landing: what waits behind the flight on its event loop goes on only once that wakes.
@@ -1300,6 +1312,8 @@ mod tests {
         assert!(test_thread().ran_every_job_handed_from_here());
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_job_that_panics_panics_in_the_thread_that_waits_for_it() {
         let panicked = std::panic::catch_unwind(|| test_thread().run(|| panic!("the job panicked")));
@@ -1361,6 +1375,8 @@ mod tests {
         assert_eq!(order, (0..8).collect::<Vec<_>>());
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_submitted_job_that_panics_panics_where_it_is_taken_in() {
         let flight = test_thread().submit(|_| -> u32 { panic!("the job panicked") });
@@ -1412,6 +1428,8 @@ mod tests {
         assert_eq!(landed_here.join(()), 3);
     }
 
+    // NB: A build that aborts on a panic, as the browser's does, has nothing of this to test.
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_relay_dropped_unlanded_lands_a_panic() {
         let flight = test_thread().submit_relayed(|relay: Relay<u32>| drop(relay));

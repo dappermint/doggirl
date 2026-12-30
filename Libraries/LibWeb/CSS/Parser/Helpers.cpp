@@ -12,6 +12,7 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 
 namespace Web {
 
@@ -38,47 +39,28 @@ CSS::RustDeclarationBlock parse_css_property_declaration_block(CSS::Parser::Pars
     return CSS::Parser::Parser { context }.parse_as_property_declaration_block(css, parsed_cleanly);
 }
 
-RefPtr<CSS::StyleValue const> parse_css_value(CSS::Parser::ParsingParams const& context, StringView string, CSS::PropertyID property_id)
+CSS::RustStyleValueHandle parse_css_value(CSS::Parser::ParsingParams const& context, StringView string, CSS::PropertyID property_id)
 {
     if (string.is_empty())
-        return nullptr;
+        return {};
     return parse_css_value(context, Utf16String::from_utf8(string), property_id);
 }
 
-RefPtr<CSS::StyleValue const> parse_css_value(CSS::Parser::ParsingParams const& context, Utf16View string, CSS::PropertyID property_id)
+CSS::RustStyleValueHandle parse_css_value(CSS::Parser::ParsingParams const& context, Utf16View string, CSS::PropertyID property_id)
 {
     if (string.is_empty())
-        return nullptr;
+        return {};
     return CSS::Parser::Parser { context }.parse_as_css_value(string, property_id);
 }
 
-RefPtr<CSS::StyleValue const> parse_css_type(CSS::Parser::ParsingParams const& context, Utf16View string, CSS::ValueType value_type)
+CSS::RustStyleValueHandle parse_css_descriptor(CSS::Parser::ParsingParams const& parsing_params, CSS::AtRuleID at_rule_id, CSS::DescriptorID descriptor_id, Utf16View string)
 {
-    if (string.is_empty())
-        return nullptr;
-    return CSS::Parser::Parser { context }.parse_primitive_value_from_source(value_type, string);
-}
-
-RefPtr<CSS::StyleValue const> parse_css_descriptor(CSS::Parser::ParsingParams const& parsing_params, CSS::AtRuleID at_rule_id, CSS::DescriptorNameAndID const& descriptor_name_and_id, Utf16View string)
-{
-    if (string.is_empty())
-        return nullptr;
-    return CSS::Parser::Parser { parsing_params }.parse_as_descriptor_value(string, at_rule_id, descriptor_name_and_id);
+    return CSS::Parser::Parser { parsing_params }.parse_as_descriptor_value(string, at_rule_id, descriptor_id);
 }
 
 Optional<CSS::RustRule> parse_css_rule(CSS::Parser::ParsingParams const& context, Utf16View css_text)
 {
     return CSS::Parser::Parser { context }.parse_as_css_rule(css_text);
-}
-
-Optional<CSS::SelectorList> parse_selector(CSS::Parser::ParsingParams const& context, Utf16View selector_text)
-{
-    return CSS::Parser::Parser { context }.parse_as_selector(selector_text);
-}
-
-Optional<CSS::Selector::PseudoElementSelector> parse_pseudo_element_selector(CSS::Parser::ParsingParams const& context, Utf16View selector_text, CSS::Parser::PseudoElementParsingMode mode)
-{
-    return CSS::Parser::Parser { context }.parse_as_pseudo_element_selector(selector_text, mode);
 }
 
 // https://drafts.csswg.org/css-syntax/#css-decode-bytes

@@ -7,14 +7,13 @@
 //! The window's chrome object, which pages expect of a browser whose User-Agent says Chrome.
 
 use libjs_rust::api::{
-    Attribute, DEFAULT_ATTRIBUTES, ErrorKind, Gc, Object, PrimitiveString, PropertyAttributes, PropertyKey,
-    RawNativeFunction, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Value, Vm,
+    DEFAULT_ATTRIBUTES, ErrorKind, Gc, Object, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
+    ThrowCompletionOr, Value, Vm,
 };
 
 use crate::bindings::Exception;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
-use crate::bindings::interface::Inherits;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world_boundary::web_native;
@@ -24,10 +23,6 @@ use crate::navigation_timing::performance_timing::PerformanceTiming;
 
 const INSTALL_STATE_NOT_INSTALLED: &str = "not_installed";
 const RUNNING_STATE_CANNOT_RUN: &str = "cannot_run";
-
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create_from_utf8(vm, string))
-}
 
 fn plain_object(vm: &Vm, realm: Gc<Realm>, properties: &[(&str, Value)]) -> Gc<Object> {
     let object = Object::create(vm, realm, Some(realm.object_prototype()));
@@ -80,7 +75,7 @@ fn navigation_facts(realm: Gc<Realm>, window: CppWindow) -> NavigationFacts {
                 .unwrap_or(NavigationTimingType::Navigate),
             next_hop_protocol: entry
                 .as_ref()
-                .and_then(|entry| entry.parent().next_hop_protocol(cx).ok())
+                .and_then(|entry| entry.next_hop_protocol(cx).ok())
                 .map(|protocol| String::from_utf8_lossy(protocol.as_bytes()).into_owned())
                 .unwrap_or_default(),
             is_secure_transport: window.associated_document().url().scheme() == "https",
@@ -125,15 +120,15 @@ fn load_times(vm: &Vm) -> ThrowCompletionOr<Value> {
             ("finishLoadTime", seconds(facts.load_event_end)),
             ("firstPaintTime", Value::from_f64(0.0)),
             ("firstPaintAfterLoadTime", Value::from_f64(0.0)),
-            ("navigationType", string_value(vm, navigation_type)),
+            ("navigationType", Value::from_utf8(vm, navigation_type)),
             (
                 "wasFetchedViaSpdy",
                 if fetched_via_spdy { Value::TRUE } else { Value::FALSE },
             ),
             ("wasNpnNegotiated", if negotiated { Value::TRUE } else { Value::FALSE }),
-            ("npnNegotiatedProtocol", string_value(vm, negotiated_protocol)),
+            ("npnNegotiatedProtocol", Value::from_utf8(vm, negotiated_protocol)),
             ("wasAlternateProtocolAvailable", Value::FALSE),
-            ("connectionInfo", string_value(vm, connection_protocol)),
+            ("connectionInfo", Value::from_utf8(vm, connection_protocol)),
         ],
     );
     Ok(Value::from_object(object))
@@ -193,7 +188,7 @@ fn get_is_installed(vm: &Vm) -> ThrowCompletionOr<Value> {
 
 fn running_state(vm: &Vm) -> ThrowCompletionOr<Value> {
     check_no_arguments(vm, "runningState")?;
-    Ok(string_value(vm, RUNNING_STATE_CANNOT_RUN))
+    Ok(Value::from_utf8(vm, RUNNING_STATE_CANNOT_RUN))
 }
 
 fn install_state(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -214,7 +209,7 @@ fn install_state(vm: &Vm) -> ThrowCompletionOr<Value> {
         TaskSource::DOMManipulation,
         callback,
         |vm, callback| {
-            let state = string_value(vm, INSTALL_STATE_NOT_INSTALLED);
+            let state = Value::from_utf8(vm, INSTALL_STATE_NOT_INSTALLED);
             // An exception of the callback goes to the console only, with no error event.
             if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (state,)) {
                 report_exception_to_console(vm, error.value(), callback.callback_realm(), false);
@@ -229,18 +224,18 @@ fn app_object(vm: &Vm, realm: Gc<Realm>) -> Gc<Object> {
         vm,
         realm,
         &[
-            ("DISABLED", string_value(vm, "disabled")),
-            ("INSTALLED", string_value(vm, "installed")),
-            ("NOT_INSTALLED", string_value(vm, INSTALL_STATE_NOT_INSTALLED)),
+            ("DISABLED", Value::from_utf8(vm, "disabled")),
+            ("INSTALLED", Value::from_utf8(vm, "installed")),
+            ("NOT_INSTALLED", Value::from_utf8(vm, INSTALL_STATE_NOT_INSTALLED)),
         ],
     );
     let running_states = plain_object(
         vm,
         realm,
         &[
-            ("CANNOT_RUN", string_value(vm, RUNNING_STATE_CANNOT_RUN)),
-            ("READY_TO_RUN", string_value(vm, "ready_to_run")),
-            ("RUNNING", string_value(vm, "running")),
+            ("CANNOT_RUN", Value::from_utf8(vm, RUNNING_STATE_CANNOT_RUN)),
+            ("READY_TO_RUN", Value::from_utf8(vm, "ready_to_run")),
+            ("RUNNING", Value::from_utf8(vm, "running")),
         ],
     );
     plain_object(
@@ -283,8 +278,8 @@ pub(crate) fn define_chrome_property(realm: Gc<Realm>) {
     );
     realm.global_object().define_direct_property(
         vm,
-        &PropertyKey::from_utf8("chrome"),
+        const { &PropertyKey::from_constant_string("chrome") },
         Value::from_object(chrome),
-        PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE),
+        DEFAULT_ATTRIBUTES,
     );
 }

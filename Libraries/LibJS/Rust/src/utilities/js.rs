@@ -8,7 +8,6 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::{c_char, c_int};
-use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -38,6 +37,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::lexical_path;
 use crate::parser_error::ParserError;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error::{Error, ErrorKind};
 use crate::runtime::error_data::CompactTraceback;
@@ -46,7 +46,6 @@ use crate::runtime::global_object::GlobalObject;
 use crate::runtime::json_object::JSONObject;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{ORDINARY_OBJECT_METHODS, PropertyLookupPhase, allocate_object, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::print::{PrintContext, print};
 use crate::runtime::promise::{Promise, PromiseState};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
@@ -56,7 +55,9 @@ use crate::runtime::source_text_module::SourceTextModule;
 use crate::script::Script;
 use crate::source_code::SourceCode;
 use crate::standard_output::{self, StandardOutputWriter, UnbufferedWriter};
-use crate::utf16::{Utf16View, string_from_utf8_with_replacement_character, utf16_formatted, utf16_from_wtf8};
+use crate::utf16::{
+    Utf16StringBuilder, Utf16View, string_from_utf8_with_replacement_character, utf16_formatted, utf16_from_wtf8,
+};
 use crate::utilities::initialize_realm_with_global_object;
 use crate::utilities::line_editor::{self, JSLineEditor};
 
@@ -298,7 +299,7 @@ impl ReplObject {
         object.define_native_accessor(
             vm,
             realm,
-            &vm.names.underscore,
+            &NAMES.underscore,
             raw_native!(ReplObject::last_value_getter),
             raw_native!(ReplObject::last_value_setter),
             attr,
@@ -316,12 +317,12 @@ impl ReplObject {
         standard_output::outln(b"Disable writing last value to '_'");
 
         // We must delete first otherwise this setter gets called recursively.
-        global_object.internal_delete(vm, &vm.names.underscore)?;
+        global_object.internal_delete(vm, &NAMES.underscore)?;
 
         let value = vm.argument(0);
         global_object.internal_set(
             vm,
-            &vm.names.underscore,
+            &NAMES.underscore,
             value,
             Value::from_object(global_object),
             None,
@@ -797,12 +798,17 @@ fn run_debugger_prompt(
                 eprintln!("Usage: print <expression>");
                 continue;
             }
-            let Some(expression) = utf16_from_wtf8(expression) else {
+            let Some(expression) = Utf16String::from_wtf8(expression) else {
                 eprintln!("Expression is not valid UTF-8.");
                 continue;
             };
             let context = pause_info.execution_context(0);
-            match debugger.evaluate_in_frame(vm, context, Utf16View::Utf16(&expression), UpdateOriginalBindings::No) {
+            match debugger.evaluate_in_frame(
+                vm,
+                context,
+                Utf16View::of_string(&expression),
+                UpdateOriginalBindings::No,
+            ) {
                 Ok(value) => {
                     let _ = print_value(vm, value, PrintTarget::StandardOutput, PrintEnd::Newline);
                 }
@@ -860,7 +866,7 @@ fn run_debugger_prompt(
                 eprintln!("Usage: break <line>[:column] [condition] or break <file>:<line>[:column] [condition]");
                 continue;
             };
-            let Some(condition) = utf16_from_wtf8(condition_text) else {
+            let Some(condition) = Utf16String::from_wtf8(condition_text) else {
                 eprintln!("Breakpoint condition is not valid UTF-8.");
                 continue;
             };
@@ -878,9 +884,7 @@ fn run_debugger_prompt(
             if condition.is_empty() {
                 breakpoint_conditions.borrow_mut().remove(&breakpoint_id);
             } else {
-                breakpoint_conditions
-                    .borrow_mut()
-                    .insert(breakpoint_id, Utf16String::from_utf16(&condition));
+                breakpoint_conditions.borrow_mut().insert(breakpoint_id, condition);
             }
 
             let breakpoints = debugger.breakpoints();
@@ -1068,17 +1072,13 @@ fn parse_and_run(
     vm: &'static Vm,
     realm: Gc<Realm>,
     options: &Options,
-    source: &[u8],
+    source_text: Utf16String,
     source_name: &str,
     parse_only: bool,
     sleep_for_async_waits: bool,
 ) -> Result<bool, String> {
     let mut result: ThrowCompletionOr<Value> = Ok(Value::UNDEFINED);
     let mut module_evaluation = None;
-    // Like Utf16String::from_utf8(), this stops the process for a source that is not valid UTF-8, which the caller
-    // has ruled out.
-    let source_text = Utf16String::from_utf8(core::str::from_utf8(source).expect("the source is valid UTF-8"));
-
     let program_type = if options.as_module {
         ProgramType::Module
     } else {
@@ -1240,7 +1240,7 @@ fn load_ini_impl(vm: &Vm) -> ThrowCompletionOr<Value> {
             group_object.define_direct_property(
                 vm,
                 &PropertyKey::from_utf16_string(&utf16_from_utf8(entry_key)),
-                Value::from_string(PrimitiveString::create(vm, utf16_from_utf8(entry))),
+                Value::from_utf16_string(vm, utf16_from_utf8(entry)),
                 attributes,
             );
         }
@@ -1411,6 +1411,7 @@ define_cell!(ReplConsoleClient, Other, extends: [ConsoleClient]);
 
 static REPL_CONSOLE_CLIENT_METHODS: ConsoleClientMethods = ConsoleClientMethods {
     printer: ReplConsoleClient::printer,
+    wants_table: |_| true,
     add_css_style_to_current_message: |_, _| {},
     report_exception: |_, _, _, _, _| {},
     clear: ReplConsoleClient::clear,
@@ -1509,14 +1510,6 @@ impl ReplConsoleClient {
     }
 }
 
-impl Deref for ReplConsoleClient {
-    type Target = ConsoleClient;
-
-    fn deref(&self) -> &ConsoleClient {
-        &self.base
-    }
-}
-
 mod repl {
     use core::ops::ControlFlow;
 
@@ -1525,7 +1518,6 @@ mod repl {
     use crate::lexer::Lexer;
     use crate::runtime::global_environment::GlobalEnvironment;
     use crate::runtime::shape::Shape;
-    use crate::runtime::string_prototype::WHITESPACE_CHARACTER_CODE_UNITS;
     use crate::token::TokenType;
     use crate::utf16::TrimMode;
 
@@ -1781,16 +1773,16 @@ mod repl {
     fn repl(vm: &'static Vm, realm: Gc<Realm>, options: &Options, line_editor: &JSLineEditor) -> Result<(), String> {
         while KEEP_RUNNING_REPL.load(Ordering::Relaxed) {
             let piece = read_next_piece(line_editor)?;
-            let code = utf16_from_wtf8(&piece).expect("the lines of a piece are valid UTF-8");
-            if Utf16View::Utf16(&code)
-                .trim(&WHITESPACE_CHARACTER_CODE_UNITS, TrimMode::Both)
+            let code = Utf16String::from_wtf8(&piece).expect("the lines of a piece are valid UTF-8");
+            if Utf16View::of_string(&code)
+                .trim_js_whitespace_range(TrimMode::Both)
                 .is_empty()
             {
                 continue;
             }
 
-            REPL_STATEMENTS.with_borrow_mut(|statements| statements.push(piece.clone()));
-            parse_and_run(vm, realm, options, &piece, "REPL", false, false)?;
+            REPL_STATEMENTS.with_borrow_mut(|statements| statements.push(piece));
+            parse_and_run(vm, realm, options, code, "REPL", false, false)?;
         }
         Ok(())
     }
@@ -1851,7 +1843,7 @@ fn history_path() -> Result<CString, String> {
         .unwrap_or_default();
     let mut history_path = canonicalized_path_of_bytes(&home_directory);
     history_path.extend_from_slice(b"/.js-history");
-    if utf16_from_wtf8(&history_path).is_none() {
+    if !ak::validate_wtf8(&history_path) {
         return Err(STRING_FROM_UTF8_ERROR.to_string());
     }
     Ok(CString::new(history_path).expect("a home directory has no NULs"))
@@ -1903,13 +1895,30 @@ fn decode_to_utf8_with_windows_1252_fallback(input: &[u8]) -> String {
         .collect()
 }
 
-fn read_file(path: &str) -> Result<Vec<u8>, ()> {
+fn read_script(path: &str) -> Result<Utf16String, ()> {
     let mut file =
         std::fs::File::open(path).map_err(|error| report_runtime_error(&system_error_string("open", &error)))?;
     let mut file_contents = Vec::new();
     file.read_to_end(&mut file_contents)
         .map_err(|error| report_runtime_error(&system_error_string("read", &error)))?;
-    Ok(file_contents)
+    Ok(Utf16String::from_wtf8(&file_contents)
+        .unwrap_or_else(|| Utf16String::from_utf8(&decode_to_utf8_with_windows_1252_fallback(&file_contents))))
+}
+
+/// Release the file buffers before the parser needs its own work memory.
+fn read_scripts(paths: &[String]) -> Result<Utf16String, ()> {
+    if let [path] = paths {
+        return read_script(path);
+    }
+
+    eprintln!(
+        "Warning: Multiple files supplied, this will concatenate the sources and resolve modules as if it was the first file"
+    );
+    let mut builder = Utf16StringBuilder::new();
+    for path in paths {
+        builder.append(Utf16View::of_string(&read_script(path)?));
+    }
+    Ok(builder.into_utf16_string())
 }
 
 fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_int {
@@ -2009,34 +2018,16 @@ fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_i
     vm.heap()
         .set_should_collect_on_every_allocation(options.gc_on_every_allocation);
 
-    let mut builder = Vec::new();
-    let source_name = if options.evaluate_script.is_empty() {
-        if options.script_paths.len() > 1 {
-            eprintln!(
-                "Warning: Multiple files supplied, this will concatenate the sources and resolve modules as if it was the first file"
-            );
-        }
-
-        for path in &options.script_paths {
-            let Ok(file_contents) = read_file(path) else {
-                return 1;
-            };
-            if utf16_from_wtf8(&file_contents).is_some() {
-                builder.extend_from_slice(&file_contents);
-            } else {
-                builder.extend_from_slice(decode_to_utf8_with_windows_1252_fallback(&file_contents).as_bytes());
-            }
-        }
-
-        options.script_paths[0].as_str()
+    let (source_name, source) = if options.evaluate_script.is_empty() {
+        let Ok(source) = read_scripts(&options.script_paths) else {
+            return 1;
+        };
+        (options.script_paths[0].as_str(), source)
     } else {
-        builder.extend_from_slice(options.evaluate_script.as_bytes());
-        "eval"
+        ("eval", Utf16String::from_utf8(&options.evaluate_script))
     };
 
-    // We resolve modules as if it is the first file
-
-    let result = parse_and_run(vm, realm, &options, &builder, source_name, options.parse_only, true);
+    let result = parse_and_run(vm, realm, &options, source, source_name, options.parse_only, true);
     // NB: The VM lives until the process exits.
     vm.jit.flush_coverage();
     vm.jit.print_hint_stats();

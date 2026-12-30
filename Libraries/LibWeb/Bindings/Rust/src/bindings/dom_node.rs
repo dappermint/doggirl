@@ -14,27 +14,33 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
-    ErrorKind, ErrorType, Gc, Object, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor, Vm,
-    log_exception_if_enabled, wrappable_of,
+    ErrorKind, ErrorType, Gc, JS_HOST_OBJECT_WRAPPABLE_OFFSET, NodeClassIds, Object, Realm, Throw, ThrowCompletionOr,
+    Trace, Value, Visitor, Vm, wrappable_of,
 };
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, CollectionFilter, HookException, NodeOrString, NodeOrStringKind, NodesOrStringsMethod,
-    PreInsertValidity,
+    self as dom_bindings, CollectionFilter, HookException, KeptObject, NodeOrString, NodeOrStringKind,
+    NodesOrStringsMethod, OnMainThreadByContract, PreInsertValidity,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::{NodeClass, NodeClassId, NodeSubclass, node_classes};
+use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::dom::qualified_name;
 
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::global_object::realm_window_associated_document;
-use crate::bindings::interface::{ConstructedCppObject, SecurityCheckType, perform_a_security_check};
+use crate::bindings::interface::{
+    ConstructedCppObject, Interface, InterfaceCell, Ref, SecurityCheckType, cell_from_abi, cell_into_abi,
+    perform_a_security_check,
+};
 use crate::bindings::pending_exception::take_pending_exception;
 use crate::bindings::services::web_bindings_take_hook_exception;
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, with_call_context};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::webidl::dom_exception::AnyDOMException;
 use crate::webidl::promise::{SimpleExceptionType, simple_exception_value};
 
 /// A node that a binding runs on, receives or returns, as the start of its cell.
@@ -73,21 +79,35 @@ impl<Class: NodeSubclass> Deref for DomNode<Class> {
     }
 }
 
-impl DomNode {
-    /// The node whose cell starts at `cell`.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must be the start of a live node.
+impl From<&NodeCell> for DomNode {
+    /// The node whose cell is `cell`, which is live, as every cell of a node that is borrowed is.
     #[inline(always)]
-    pub(crate) unsafe fn from_cell(cell: &NodeCell) -> Self {
+    fn from(cell: &NodeCell) -> Self {
         Self(NonNull::from(cell), PhantomData)
     }
+}
 
+impl From<NodeRef> for DomNode {
+    /// The node, which the handle keeps alive as the reference does: both live only on the stack.
+    #[inline(always)]
+    fn from(node: NodeRef) -> Self {
+        Self(NonNull::from(node.cell()), PhantomData)
+    }
+}
+
+impl DomNode {
     #[inline(always)]
     pub(crate) fn cell(&self) -> &NodeCell {
         // SAFETY: A DomNode holds a live node, see above.
         unsafe { self.0.as_ref() }
+    }
+
+    /// The proof that code that holds the node runs on the main thread: a handle to a node is neither Send nor Sync, and
+    /// only the main thread has nodes.
+    #[inline(always)]
+    pub(crate) fn on_main_thread(&self) -> OnMainThreadByContract {
+        // SAFETY: See above.
+        unsafe { OnMainThreadByContract::new() }
     }
 
     /// The start of the node's cell, the DOM::Node, which the engine functions of LibWeb take.
@@ -110,11 +130,26 @@ impl DomNode {
     /// one.
     #[inline(always)]
     pub(crate) fn of_wrapper(object: &Object, class: NodeClassId) -> Option<Self> {
+        Self::of_wrapper_whose_class_id(object, |class_id| class_id.is_a(class))
+    }
+
+    /// Whether the object is a wrapper of a node whose class id is one of the ids.
+    #[inline(always)]
+    #[cfg_attr(
+        not(web_idl_bindings),
+        allow(dead_code, reason = "only the generated bindings use the function")
+    )]
+    pub(crate) fn is_wrapper_with_class_id_in(object: &Object, ids: NodeClassIds) -> bool {
+        Self::of_wrapper_whose_class_id(object, |class_id| ids.contains(class_id.index() as u16)).is_some()
+    }
+
+    #[inline(always)]
+    fn of_wrapper_whose_class_id(object: &Object, test: impl FnOnce(NodeClassId) -> bool) -> Option<Self> {
         let wrappable = wrappable_of(object)?;
         // SAFETY: The wrappable slot of a platform object holds a live Bindings::Wrappable, which its wrapper keeps
         //         alive.
         let class_id = unsafe { dom_bindings::node_class_id_of_wrappable(wrappable) };
-        class_id.is_a(class).then(|| Self(wrappable.cast(), PhantomData))
+        test(class_id).then(|| Self(wrappable.cast(), PhantomData))
     }
 
     #[inline(always)]
@@ -125,12 +160,42 @@ impl DomNode {
     }
 }
 
+impl<Class: NodeClass> DomNode<Class> {
+    /// The node that a wrapper wraps, whose class the caller has checked, read without checking it again.
+    ///
+    /// # Safety
+    ///
+    /// `object` must be a wrapper of a node of the class or of a class that descends from it, as the receiver check of
+    /// a host member finds it (see bindings/host_member.rs). Only the generated entries of members call this.
+    #[inline(always)]
+    #[cfg_attr(
+        not(web_idl_bindings),
+        allow(dead_code, reason = "only the generated bindings use the function")
+    )]
+    pub(crate) unsafe fn of_checked_wrapper(object: &Object) -> Self {
+        // SAFETY: A wrapper of a node is a host object, whose wrappable slot holds the node, as the caller guarantees.
+        let wrappable = unsafe {
+            core::ptr::from_ref(object)
+                .byte_add(JS_HOST_OBJECT_WRAPPABLE_OFFSET)
+                .cast::<*mut c_void>()
+                .read()
+        };
+        // SAFETY: The wrappable slot of a wrapper of a node is not empty, as the caller guarantees.
+        Self(unsafe { NonNull::new_unchecked(wrappable.cast()) }, PhantomData)
+    }
+}
+
 // SAFETY: Visits the node in place, which keeps it where it is, as the list that holds the handle cannot be rewritten.
 //         A sequence of nodes that a binding returns holds them in a MarkedVec while their wrappers are made.
 unsafe impl<Class> Trace for DomNode<Class> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: A DomNode holds a live node, see above.
         unsafe { visitor.visit_foreign_cell(self.0.cast()) };
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: Nothing changes the node of a DomNode.
+        unsafe { EdgeStores::assume_immutable() }
     }
 }
 
@@ -214,13 +279,36 @@ pub(crate) fn wrap_node_in_realm(realm: Gc<Realm>, node: &NodeCell) -> Gc<Object
 }
 
 /// The HTMLCollection rooted at `this` with the filter `filter`, which `this` keeps, and so returns each time, as the
-/// attributes of the HTML elements that return a collection with the [SameObject] extended attribute do.
+/// attributes of the HTML elements that return a collection with the [SameObject] extended attribute do. `T` must be the
+/// interface of the collections with the filter.
 #[inline(always)]
-pub(crate) fn kept_collection(this: &DomNode, cx: &BrandedCallContext<'_>, filter: CollectionFilter) -> CppInterface {
+pub(crate) fn kept_collection<T: Interface>(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    filter: CollectionFilter,
+) -> Ref<T> {
     let collection = dom_bindings::kept_collection(cx, this.cell(), filter);
-    // SAFETY: The node keeps the collection alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of an
-    //         HTMLCollection.
-    unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, collection)) }
+    // SAFETY: The node keeps the cell of the collection alive.
+    unsafe { cell_from_abi(collection.as_ptr()) }
+}
+
+/// The object of `this` that `which` names, which `create` makes the first time it is asked for, and which `this` keeps
+/// and so returns each time, as the attributes with the [SameObject] extended attribute do. `T` must be the interface
+/// of the objects that `which` names.
+pub(crate) fn kept_object<T: Interface>(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    which: KeptObject,
+    create: impl FnOnce(&Vm) -> Ref<T>,
+) -> Ref<T> {
+    // SAFETY: `create` makes an object of the interface of the objects that `which` names.
+    let object = unsafe {
+        dom_bindings::kept_object(cx, this.cell(), which, || {
+            NonNull::new(cell_into_abi(create(cx.vm()))).expect("an object has a cell")
+        })
+    };
+    // SAFETY: The node keeps the cell of the object alive.
+    unsafe { cell_from_abi(object.as_ptr()) }
 }
 
 /// The wrapper of the Bindings::Wrappable whose cell starts at `wrappable` in the wrapper world of the realm of the
@@ -390,7 +478,7 @@ pub(crate) fn validity_exception(validity: PreInsertValidity) -> Exception {
             "Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'",
         ),
     };
-    Exception::Dom(name, Utf16String::from_utf8(message))
+    Exception::dom(name, message)
 }
 
 /// The DOMException that validating and extracting a namespace and a qualified name throws for `error`, one of the
@@ -425,14 +513,7 @@ pub(crate) fn validate_and_extract_exception(error: u8) -> Exception {
         ),
         _ => unreachable!("{error} is not an error of validating and extracting"),
     };
-    dom_exception(name, message)
-}
-
-/// A DOMException with the name and the message, made only as it is thrown.
-#[cold]
-#[inline(never)]
-pub(crate) fn dom_exception(name: &'static str, message: &str) -> Exception {
-    Exception::Dom(name, Utf16String::from_utf8(message))
+    Exception::dom(name, message)
 }
 
 /// The exception that a step of a DOM algorithm that C++ runs threw, which `exception` holds, as the exception to
@@ -452,14 +533,24 @@ pub(crate) fn hook_exception_in_realm(realm: Gc<Realm>, exception: &mut HookExce
     Exception::Thrown(Throw::new(hook_exception_value(realm, exception)))
 }
 
-/// Throws the WebIDL::Exception that the slot holds, which C++ gives up, in the realm, for the special operations of the
-/// interfaces implemented in C++: a simple exception as a new error of the current realm, a DOMException as its wrapper
-/// in the wrapper world of the realm, and the pending JavaScript exception as itself.
-pub(crate) fn throw_hook_exception(realm: Gc<Realm>, exception: &mut HookException) -> Throw {
-    let value = hook_exception_value(realm, exception);
-    // NB: This is where the generated C++ bindings throw, so the exception is logged here if exceptions are logged.
-    log_exception_if_enabled(Vm::of_this_thread(), value);
-    Throw::new(value)
+/// Drops the exception that the slot holds, for steps whose caller only needs to know that they threw.
+pub(crate) fn discard_hook_exception(exception: &mut HookException) {
+    let (mut simple_exception_type, mut message, mut dom_exception) = (0, 0, core::ptr::null_mut());
+    // SAFETY: The slot holds an exception, which LibWeb takes.
+    let kind = unsafe {
+        web_bindings_take_hook_exception(
+            core::ptr::from_mut(exception),
+            &mut simple_exception_type,
+            &mut message,
+            &mut dom_exception,
+        )
+    };
+    match kind {
+        // SAFETY: LibWeb hands over the message.
+        0 => drop(unsafe { Utf16String::from_raw_owned(message) }),
+        1 => {}
+        _ => drop(take_pending_exception()),
+    }
 }
 
 #[cold]
@@ -486,14 +577,11 @@ fn hook_exception_value(realm: Gc<Realm>, exception: &mut HookException) -> Valu
             SimpleExceptionType::from_raw(simple_exception_type),
             unsafe { Utf16String::from_raw_owned(message) },
         ),
-        // SAFETY: LibWeb writes a live DOMException.
-        1 => Value::from_object(unsafe {
-            wrap_wrappable_in_realm(
-                vm,
-                realm,
-                NonNull::new(dom_exception).expect("LibWeb writes a DOMException"),
-            )
-        }),
+        1 => {
+            // SAFETY: LibWeb writes a live DOMException.
+            let dom_exception = AnyDOMException::of_cell(unsafe { InterfaceCell::from_raw(dom_exception) });
+            Value::from_object(with_call_context(vm, realm, |cx| dom_exception.wrap(cx)))
+        }
         _ => take_pending_exception(),
     }
 }

@@ -7,11 +7,16 @@
 #include "HeadlessTest.h"
 #include <AK/LexicalPath.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Promise.h>
 #include <LibCore/System.h>
+#include <LibGfx/Bitmap.h>
+#include <LibGfx/GpuDeviceIdentity.h>
+#include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/Utilities.h>
@@ -25,6 +30,69 @@ static void kill_compositor()
         if (process.type() == WebView::ProcessType::Compositor)
             MUST(Core::System::kill(process.pid(), SIGKILL));
     });
+}
+
+namespace {
+
+enum class FirstLaunch {
+    FindsNoExecutable,
+    LosesCompositor,
+};
+
+template<FirstLaunch first_launch>
+class FailingFirstLaunchApplication : public Test::HeadlessApplication {
+    WEB_VIEW_APPLICATION(FailingFirstLaunchApplication)
+
+public:
+    explicit FailingFirstLaunchApplication(Optional<ByteString> ladybird_binary_path)
+        : Test::HeadlessApplication(move(ladybird_binary_path))
+    {
+    }
+
+    // In test mode, the Hub only asks for this right before it launches a Compositor.
+    virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const override
+    {
+        if constexpr (first_launch == FirstLaunch::FindsNoExecutable) {
+            WebView::Application::the().clear_helper_executables_for_testing();
+            WebView::set_helper_process_directory_for_testing("/no-helpers"sv);
+        }
+        return {};
+    }
+
+    // The Hub asks for this once the process of the Compositor runs, before it connects to it for presentation.
+    virtual bool platform_reports_scroll_momentum() const override
+    {
+        if constexpr (first_launch == FirstLaunch::LosesCompositor) {
+            if (!exchange(m_has_lost_compositor, true))
+                kill_compositor();
+        }
+        return Test::HeadlessApplication::platform_reports_scroll_momentum();
+    }
+
+private:
+    mutable bool m_has_lost_compositor { false };
+};
+
+}
+
+TEST_CASE(a_compositor_that_ends_during_startup_is_launched_again)
+{
+    Test::HeadlessTestEnvironment environment { "TestCompositorRelaunchFailure"sv };
+
+    auto app = TRY_OR_FAIL(environment.create_application<FailingFirstLaunchApplication<FirstLaunch::LosesCompositor>>());
+    EXPECT(!app->has_compositor_process());
+
+    Core::EventLoop::current().spin_until([&] { return app->has_compositor_process(); });
+    EXPECT_EQ(app->compositor_restart_count(), 1u);
+}
+
+TEST_CASE(a_compositor_that_cannot_start_ends_the_startup_with_an_error)
+{
+    Test::HeadlessTestEnvironment environment { "TestCompositorRelaunchFailure"sv };
+
+    auto app = environment.create_application<FailingFirstLaunchApplication<FirstLaunch::FindsNoExecutable>>();
+    WebView::set_helper_process_directory_for_testing({});
+    EXPECT(app.is_error());
 }
 
 TEST_CASE(a_compositor_that_cannot_be_relaunched_at_once_is_relaunched_later)
@@ -47,6 +115,76 @@ TEST_CASE(a_compositor_that_cannot_be_relaunched_at_once_is_relaunched_later)
     WebView::set_helper_process_directory_for_testing({});
     Core::EventLoop::current().spin_until([&] { return app->has_compositor_process(); });
     EXPECT(app->compositor_generation() > generation);
+}
+
+TEST_CASE(crashes_of_a_compositor_that_ran_for_a_while_do_not_add_up)
+{
+    Test::HeadlessTestEnvironment environment { "TestCompositorRelaunchFailure"sv };
+
+    auto app = TRY_OR_FAIL(environment.create_application());
+    app->set_compositor_stable_uptime_for_testing(AK::Duration::zero());
+    Core::EventLoop::current().spin_until([&] { return app->has_compositor_process(); });
+
+    // More crashes than the restart limit, each of which starts the count over.
+    for (size_t i = 0; i < 5; ++i) {
+        auto generation = app->compositor_generation();
+        kill_compositor();
+        Core::EventLoop::current().spin_until([&] { return app->compositor_generation() > generation && app->has_compositor_process(); });
+        EXPECT_EQ(app->compositor_restart_count(), 1u);
+    }
+}
+
+TEST_CASE(an_iframe_with_a_pending_history_entry_paints_after_compositor_reconnect)
+{
+    Test::HeadlessTestEnvironment environment { "TestCompositorRelaunchFailure"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
+    auto view = WebView::HeadlessWebView::create(theme, { 320, 200 });
+    auto& loop = Core::EventLoop::current();
+    bool loaded = false;
+    view->on_load_finish = [&](auto const&) { loaded = true; };
+    loop.spin_until([&] { return loaded && app->has_compositor_process(); });
+
+    RefPtr<Core::Promise<Empty>> resume_history;
+    view->traversable().append_history_queue_steps([&](auto done) { resume_history = move(done); });
+    loop.spin_until([&] { return !!resume_history; });
+    bool ready = false;
+    view->on_title_change = [&](auto const& title) { ready = title == "ready"sv; };
+    view->run_javascript(R"js(
+        const child = document.createElement("iframe");
+        child.style.background = "magenta";
+        document.body.append(child);
+        child.contentDocument.body.style.background = "lime";
+        document.title = "ready";
+    )js"_string);
+    loop.spin_until([&] { return ready; });
+
+    auto sample_iframe = [&] {
+        Optional<Gfx::Color> pixel;
+        auto request = app->request_screenshot(view->page(), [&](auto screenshot) {
+            VERIFY(screenshot.has_value());
+            pixel = screenshot->bitmap()->get_pixel(50, 50);
+        });
+        view->page().async_take_document_screenshot(request, true);
+        loop.spin_until([&] { return pixel.has_value(); });
+        return pixel.release_value();
+    };
+
+    EXPECT_EQ(sample_iframe(), Gfx::Color(0, 255, 0));
+    auto generation = app->compositor_generation();
+    kill_compositor();
+    loop.spin_until([&] { return app->has_compositor_process() && app->compositor_generation() > generation; });
+    EXPECT_EQ(sample_iframe(), Gfx::Color(0, 255, 0));
+
+    resume_history->resolve({});
+    bool drained = false;
+    view->traversable().append_history_queue_steps([&](auto done) {
+        drained = true;
+        done->resolve({});
+    });
+    loop.spin_until([&] { return drained; });
+    EXPECT_EQ(sample_iframe(), Gfx::Color(0, 255, 0));
 }
 
 // The Compositor connections of macOS are Mach ports, which take no file descriptors.

@@ -37,6 +37,7 @@ use super::arguments;
 use crate::CompileFailure;
 use crate::builder::Handling;
 use crate::builder::handling;
+use crate::bytecode::ACCUMULATOR_REGISTER;
 use crate::bytecode::Instruction;
 use crate::bytecode::OpCode;
 use crate::bytecode::Operand;
@@ -49,8 +50,10 @@ use crate::ir::Block;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
 use crate::ir::CALLEE_SLOT;
+use crate::ir::FrameField;
 use crate::ir::FrameState;
 use crate::ir::FrameStateId;
+use crate::ir::GenericCall;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::ShapeCheck;
@@ -60,6 +63,8 @@ use crate::snapshot::CellId;
 use crate::snapshot::ConstructTarget;
 use crate::snapshot::Forwarding;
 use crate::snapshot::Intrinsic;
+use crate::snapshot::NativeCallTarget;
+use crate::snapshot::Snapshot;
 use crate::snapshot::SuperConstructTarget;
 use crate::snapshot::call_feedback_flags;
 use ak::Zone;
@@ -79,8 +84,9 @@ pub(super) struct InlineCall<'a> {
     /// frames run.
     pub closure: Option<NodeId>,
     /// For an inlined builtin that calls its first argument back: what the
-    /// call site's feedback saw that argument be.
-    pub callback: Option<CallbackTarget>,
+    /// call site's feedback saw that argument be, as the feedback of a call
+    /// site whose single callee it is (see `forwarded_callback()`).
+    pub callback: Option<CallFeedbackSnapshot>,
     /// The callee's `this`, or the empty value if it never reads it.
     pub this: NodeId,
     pub passed_argument_count: u32,
@@ -101,22 +107,32 @@ pub(super) struct InlineCall<'a> {
     /// Interpreter stack bytes of this callee's frame and those of the
     /// inlined calls it is in.
     pub frame_bytes: u64,
-    /// Whether the call is a construct, whose result is `this`.
-    pub construct: bool,
+    /// For a construct, whose result is `this`: what it does. `this` of a
+    /// derived constructor starts empty, and super() binds it.
+    pub construct: Option<ConstructTarget>,
     /// The new target of a construct.
     pub new_target: Option<CellId>,
-    /// For a construct of a derived constructor: what it does (see
-    /// `ConstructTarget`). Its `this` starts empty, and super() binds it.
-    pub derived_construct: Option<ConstructTarget>,
 }
 
-/// The callbacks a call site passed to the builtin it called, which it calls
-/// back: the function at index `index` of the snapshot, the first callback,
-/// or with `closures`, any closure of it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct CallbackTarget {
-    index: u32,
-    closures: bool,
+impl InlineCall<'_> {
+    /// What the call does if it is a construct of a base constructor.
+    pub fn base_construct(&self) -> Option<ConstructTarget> {
+        self.construct.filter(|construct| construct.super_constructor.is_none())
+    }
+
+    /// What the call does if it is a construct of a derived constructor.
+    pub fn derived_construct(&self) -> Option<ConstructTarget> {
+        self.construct.filter(|construct| construct.super_constructor.is_some())
+    }
+}
+
+/// A builtin a call site that saw several callees saw, as
+/// `try_inline_callee_cases()` calls it.
+#[derive(Clone, Copy)]
+struct FeedbackBuiltin {
+    target: CellId,
+    bits: u64,
+    intrinsic: Intrinsic,
 }
 
 /// How many functions a call whose callee is a phi of function constants may
@@ -141,8 +157,7 @@ fn can_inline(callee: &Function<'_>, virtual_arguments: bool, derived_construct:
         //     interpreter runs the handler in the callee's materialized frame (see `translate::leave()` in the
         //     runtime). A handler that caught before would make the code leave again and again.
         if opcode == OpCode::Catch {
-            return callee.executable.unprofiled
-                || !super::has_run(callee.snapshot, callee.executable, instruction);
+            return !super::has_run(callee.snapshot, callee.executable, instruction);
         }
         // NB: An inlined callee reads what its call passed for constant indices (see `try_build_argument()`).
         if opcode == OpCode::GetArgument {
@@ -246,13 +261,12 @@ fn calls_super_once_before_returning(callee: &Function<'_>, work: &Zone) -> bool
     }
     let mut super_call_result = None;
     let mut bound_this_at = None;
-    let mut previous_opcode = None;
+    let mut result_is_this = false;
     for instruction in callee.instructions {
         let opcode = instruction.instruction.opcode();
-        // NB: Then nothing changed what super() returned.
-        let follows_bind_this =
-            previous_opcode == Some(OpCode::BindThisFromSuperCall) && !jump_targets.contains(&instruction.pc);
-        previous_opcode = Some(opcode);
+        if jump_targets.contains(&instruction.pc) {
+            result_is_this = false;
+        }
         let called_super = super_call_result.is_some();
         if bound_this_at.is_none() {
             // NB: The instructions up to the BindThisFromSuperCall run once, one after the other.
@@ -266,8 +280,12 @@ fn calls_super_once_before_returning(callee: &Function<'_>, work: &Zone) -> bool
                 _ => {}
             }
             match instruction.instruction {
-                Instruction::BindThisFromSuperCall { result } if Some(result) == super_call_result => {
+                Instruction::BindThisFromSuperCall {
+                    result,
+                    initializes_instance_elements: false,
+                } if Some(result) == super_call_result => {
                     bound_this_at = Some(instruction.pc);
+                    result_is_this = true;
                     continue;
                 }
                 _ => {}
@@ -289,13 +307,16 @@ fn calls_super_once_before_returning(callee: &Function<'_>, work: &Zone) -> bool
             SlotKind::Constant(index) => {
                 callee.snapshot[callee.executable.constants].get(index as usize) == Some(&value::UNDEFINED)
             }
-            _ => follows_bind_this && Some(value) == super_call_result,
+            _ => result_is_this && Some(value) == super_call_result,
         };
         match instruction.instruction {
             Instruction::Return { value } | Instruction::End { value } if !returns_undefined_or_this(value) => {
                 return false;
             }
-            _ => {}
+            // NB: The fields of the class leave what super() returned where it is.
+            Instruction::AddPrivateMethods { .. } | Instruction::DefineField { .. } => {}
+            Instruction::CallFieldInitializer { dst, .. } if Some(dst) != super_call_result => {}
+            _ => result_is_this = false,
         }
         if matches!(
             opcode,
@@ -316,9 +337,6 @@ fn calls_super_once_before_returning(callee: &Function<'_>, work: &Zone) -> bool
 pub(super) enum InlineValue {
     Operand(Operand),
     Constant(u64),
-    /// The running frame's argument at this index, whose arguments object
-    /// the code never created.
-    FrameArgument(u32),
     /// A value the code has, like an argument of an inlined callee.
     Node(NodeId),
 }
@@ -341,6 +359,16 @@ struct InlinableCallee<'a> {
     has_legacy_arguments: bool,
 }
 
+/// Where an inlined call gets its arguments.
+enum ArgumentSource {
+    /// The operands of the Call instruction.
+    Call,
+    /// Values forwarded by the callee of the Call instruction.
+    Forwarded,
+    /// The running frame's arguments. Check their count even when expecting none.
+    Frame,
+}
+
 /// A call to inline.
 struct InlinedCallSite<'a> {
     /// The snapshot index of the callee's executable.
@@ -353,8 +381,7 @@ struct InlinedCallSite<'a> {
     this: InlineValue,
     arguments: ZoneVec<'a, InlineValue>,
     passed_argument_count: u32,
-    /// Whether the callee gets other arguments than the `Call` instruction's.
-    forwarded: bool,
+    argument_source: ArgumentSource,
     dst: Operand,
     /// For a `CallConstruct`: what its construct does.
     construct: Option<ConstructTarget>,
@@ -367,7 +394,7 @@ struct InlinedCallSite<'a> {
     /// ...and whether to check that it is one.
     check_closure: bool,
     /// For a builtin: the callbacks the call site passed it.
-    callback: Option<CallbackTarget>,
+    callback: Option<CallFeedbackSnapshot>,
 }
 
 impl<'a> InlinedCallSite<'a> {
@@ -392,7 +419,7 @@ impl<'a> InlinedCallSite<'a> {
     /// the `Call` instruction's.
     fn forwarded(index: u32, this: InlineValue, arguments: ZoneVec<'a, InlineValue>, count: u32, dst: Operand) -> Self {
         Self {
-            forwarded: true,
+            argument_source: ArgumentSource::Forwarded,
             ..Self::new(index, this, arguments, count, dst)
         }
     }
@@ -413,7 +440,7 @@ impl<'a> InlinedCallSite<'a> {
             this,
             arguments,
             passed_argument_count,
-            forwarded: false,
+            argument_source: ArgumentSource::Call,
             dst,
             construct: None,
             new_target: None,
@@ -616,6 +643,82 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.graph.materialized_frame_bytes = self.graph.materialized_frame_bytes.max(frame_bytes);
     }
 
+    /// Decides what a generic call of the `Call` or `CallConstruct`
+    /// instruction may assume of its callee (see `GenericCall`), which its
+    /// `Generic` and `CallSlowPath` nodes carry: embeds the native function it
+    /// calls (or constructs) directly and reserves the frame it calls it in
+    /// (see `CallFeedbackSnapshot::native_call_of_generic_call()`), and embeds
+    /// the builtin a call makes the call of itself.
+    pub(super) fn prepare_generic_call(&mut self, instruction: &Instruction) {
+        let (Instruction::Call {
+            call_feedback,
+            argument_count,
+            ..
+        }
+        | Instruction::CallConstruct {
+            call_feedback,
+            argument_count,
+            ..
+        }) = instruction
+        else {
+            return;
+        };
+        let feedback = self.call_feedback(*call_feedback);
+        // NB: A construct constructs nothing through `call`, and makes no call
+        //     of the builtins that forward calls.
+        let is_construct = matches!(instruction, Instruction::CallConstruct { .. });
+        let call = GenericCall {
+            native: feedback
+                .and_then(|feedback| feedback.native_call_of_generic_call(self.snapshot))
+                .filter(|(_, call_function)| !is_construct || call_function.is_none()),
+            intrinsic: feedback
+                .filter(|_| !is_construct)
+                .and_then(|feedback| feedback.monomorphic_intrinsic())
+                .filter(|(_, intrinsic)| {
+                    matches!(
+                        intrinsic,
+                        Intrinsic::FunctionPrototypeCall
+                            | Intrinsic::FunctionPrototypeApply
+                            | Intrinsic::ReflectApply
+                            | Intrinsic::ReflectConstruct
+                    )
+                }),
+        };
+        let index = u32::try_from(self.graph.generic_calls.len()).expect("call count fits in u32");
+        self.graph.generic_calls.push(call);
+        self.function.generic_call = Some(index);
+        if let Some((function, _)) = call.intrinsic {
+            self.embed(function);
+        }
+        let Some((native, call_function)) = call.native else {
+            return;
+        };
+        // NB: Through `call`, the native function gets the arguments but the first.
+        let count = if call_function.is_some() {
+            argument_count.saturating_sub(1)
+        } else {
+            *argument_count
+        };
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        self.reserve_call_frame(slots_offset + 8 * u64::from(count));
+        self.embed(native.function);
+        self.embed(native.realm);
+        // NB: A call of a function of another realm makes this code's realm current again when it returns.
+        self.embed(self.runtime.realm);
+        if let Some(call_function) = call_function {
+            self.embed(call_function);
+        }
+    }
+
+    /// For a generic node of an instruction with `opcode`: what it may
+    /// assume of its callee, if it is the `Call` or `CallConstruct` being
+    /// built (see `prepare_generic_call()`).
+    pub(super) fn generic_call_of(&self, opcode: OpCode) -> Option<u32> {
+        matches!(opcode, OpCode::Call | OpCode::CallConstruct)
+            .then_some(self.function.generic_call)
+            .flatten()
+    }
+
     /// Whether a call can take the values of its operands `inputs` as inputs
     /// at all: not if one is the arguments object the code never created,
     /// which only exists once read from the frame.
@@ -624,7 +727,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     /// Whether a direct or native call takes its operands `inputs` as the
-    /// inputs of its node in registers.
+    /// inputs of its node in registers or as constants.
     fn call_takes_inputs(&self, inputs: &[Operand]) -> bool {
         !self.function.is_virtual()
             && inputs.len() <= crate::codegen::DIRECT_CALL_MAX_INPUTS
@@ -650,10 +753,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some(feedback) = self.call_feedback(*call_feedback) else {
             return Ok(None);
         };
-        let Handling::Generic(info) = handling(OpCode::Call) else {
-            unreachable!("calls are generic instructions");
-        };
-        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
         if let Some(native) = feedback.native_call.filter(|native| native.entry.is_some()) {
             if let Some(descriptor) = native.direct_getter
                 && arguments.is_empty()
@@ -674,44 +773,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 2, self.work);
             inputs.extend([*callee, *this_value]);
             inputs.extend(arguments.iter().copied());
-            // NB: Calls without the frames of the inlined calls they are in check their callee (see
-            //     `check_call_without_frames_target()`), and are generic where those checks exited before.
-            let without_frames = self.inlined_frame_bytes_of_call(&inputs);
-            if without_frames.is_some() && !self.may_speculate(ExitKind::BadCallTarget) {
-                return Ok(None);
-            }
-            self.reserve_call_frame(slots_offset + 8 * u64::from(*argument_count));
-            self.embed(native.function);
-            self.embed(native.realm);
-            // NB: A call of a function of another realm makes this code's realm current again when it returns.
-            self.embed(self.runtime.realm);
-            if let Some(inlined_frame_bytes) = without_frames {
-                self.check_callee(*callee, native.function)?;
-                let op = Op::CallNative {
-                    executable: self.function.index,
-                    pc: self.function.pc,
-                    inlined_frame_bytes,
-                    stores_operands: false,
-                    through_call: false,
-                };
-                return self
-                    .build_call_without_inlined_frames(instruction, op, &inputs)
-                    .map(Some);
-            }
-            let stores_operands = !self.call_takes_inputs(&inputs);
-            if stores_operands && !self.call_operands_are_values(&inputs) {
-                inputs.clear();
-            }
-            let op = Op::CallNative {
-                executable: self.function.index,
-                pc: self.function.pc,
-                inlined_frame_bytes: 0,
-                stores_operands: stores_operands && !inputs.is_empty(),
-                through_call: false,
-            };
-            return self
-                .build_generic_node_with_inputs(instruction, info, op, &inputs, None)
-                .map(Some);
+            return self.build_native_call(instruction, native, inputs, *argument_count);
+        }
+        if let Some((function, Intrinsic::FunctionPrototypeApply | Intrinsic::ReflectApply)) =
+            feedback.monomorphic_intrinsic()
+        {
+            // NB: The generic call checks for this function before copying packed elements.
+            self.embed(function);
+            return Ok(None);
         }
         if let Some(function) = feedback.function_prototype_call_target() {
             if let Some(flow) = self.try_native_call_through_call(instruction, function, &feedback)? {
@@ -721,10 +790,101 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             self.embed(function);
             return Ok(None);
         }
-        let Some(target) = feedback.direct_call else {
+        let Some(target) = self.snapshot.optional(feedback.direct_call) else {
             return self.try_direct_call_of_constant(instruction);
         };
-        self.build_direct_call(instruction, target, None)
+        // NB: The index of an environment template is one in the list of the
+        //     executable whose feedback has the target. That of a call of the
+        //     callback of an inlined builtin is the builtin's call site.
+        if target.environment.is_some() && self.callback_call_feedback(*call_feedback).is_some() {
+            return Ok(None);
+        }
+        self.build_direct_call(instruction, target)
+    }
+
+    /// Builds a `CallConstruct` whose feedback saw a single native
+    /// constructor that JIT code can construct directly as a `CallNative`
+    /// node, which calls the construct entry of the site's native callee
+    /// (see `NativeCallTarget`), or returns `None` if it did not.
+    pub(super) fn try_native_construct(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            argument_count,
+            callee,
+            arguments,
+            ..
+        } = instruction
+        else {
+            return Ok(None);
+        };
+        let Some(native) = self
+            .call_feedback(*call_feedback)
+            .and_then(|feedback| feedback.native_call)
+            .filter(|native| native.entry.is_some())
+        else {
+            return Ok(None);
+        };
+        // NB: A native construct takes the callee and the arguments as
+        //     inputs, without a `this` value.
+        let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 1, self.work);
+        inputs.push(*callee);
+        inputs.extend(arguments.iter().copied());
+        self.build_native_call(instruction, native, inputs, *argument_count)
+    }
+
+    /// Builds the `Call` or `CallConstruct` instruction as a `CallNative`
+    /// node that calls `native` at its entry, with the operands `inputs`.
+    fn build_native_call(
+        &mut self,
+        instruction: &Instruction,
+        native: NativeCallTarget,
+        mut inputs: ZoneVec<'_, Operand>,
+        argument_count: u32,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Handling::Generic(info) = handling(instruction.opcode()) else {
+            unreachable!("calls are generic instructions");
+        };
+        // NB: Calls without the frames of the inlined calls they are in check their callee (see
+        //     `check_call_without_frames_target()`), and are generic where those checks exited before.
+        let without_frames = self.inlined_frame_bytes_of_call(&inputs);
+        if without_frames.is_some() && !self.may_speculate(ExitKind::BadCallTarget) {
+            return Ok(None);
+        }
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        self.reserve_call_frame(slots_offset + 8 * u64::from(argument_count));
+        self.embed(native.function);
+        self.embed(native.realm);
+        // NB: A call of a function of another realm makes this code's realm current again when it returns.
+        self.embed(self.runtime.realm);
+        let target = self.native_call_target(native);
+        if let Some(inlined_frame_bytes) = without_frames {
+            self.check_callee(inputs[0], native.function)?;
+            let op = Op::CallNative {
+                executable: self.function.index,
+                pc: self.function.pc,
+                inlined_frame_bytes,
+                stores_operands: false,
+                through_call: false,
+                target,
+            };
+            return self
+                .build_call_without_inlined_frames(instruction, op, &inputs)
+                .map(Some);
+        }
+        let stores_operands = !self.call_takes_inputs(&inputs);
+        if stores_operands && !self.call_operands_are_values(&inputs) {
+            inputs.clear();
+        }
+        let op = Op::CallNative {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes: 0,
+            stores_operands: stores_operands && !inputs.is_empty(),
+            through_call: false,
+            target,
+        };
+        self.build_generic_node_with_inputs(instruction, info, op, &inputs, None)
+            .map(Some)
     }
 
     /// Builds a `Call` of `Function.prototype.call`, the function
@@ -750,8 +910,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        let Some(native) = feedback
-            .forwarded
+        let Some(native) = self
+            .snapshot
+            .optional(feedback.forwarded)
             .filter(|forwarded| forwarded.forwarding == Forwarding::Call)
             .and_then(|forwarded| forwarded.native_call)
             .filter(|native| native.entry.is_some())
@@ -789,6 +950,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             inlined_frame_bytes: without_frames.unwrap_or(0),
             stores_operands: false,
             through_call: true,
+            target: self.native_call_target(native),
         };
         if without_frames.is_some() {
             return self
@@ -797,6 +959,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         self.build_generic_node_with_inputs(instruction, info, op, &inputs, None)
             .map(Some)
+    }
+
+    /// The index of `target` in the graph's `native_call_targets`, for the
+    /// `CallNative` node that calls it.
+    pub(super) fn native_call_target(&mut self, target: crate::snapshot::NativeCallTarget) -> u32 {
+        let index = u32::try_from(self.graph.native_call_targets.len()).expect("target count fits in u32");
+        self.graph.native_call_targets.push(target);
+        index
     }
 
     /// Builds a `Call` of a function the code holds as a constant, like a
@@ -830,18 +1000,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        let index = u32::try_from(self.graph.direct_call_targets.len()).expect("target count fits in u32");
-        self.graph.direct_call_targets.push(target);
-        self.build_direct_call(instruction, target, Some(index))
+        self.build_direct_call(instruction, target)
     }
 
-    /// Builds a `Call` that calls `target` directly as a `CallDirect` node,
-    /// whose `target` is `constant_target` (see `Op::CallDirect`).
+    /// Builds a `Call` that calls `target` directly as a `CallDirect` node.
     fn build_direct_call(
         &mut self,
         instruction: &Instruction,
         target: crate::snapshot::DirectCallTarget,
-        constant_target: Option<u32>,
     ) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
             argument_count,
@@ -873,12 +1039,62 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         // NB: Calls without those frames check their callee, unless it is constant (see
         //     `check_call_without_frames_target()`), and are generic where those checks exited before.
         let without_frames = self.inlined_frame_bytes_of_call(&inputs);
-        if without_frames.is_some() && constant_target.is_none() && !self.may_speculate(ExitKind::BadCallTarget) {
+        let function_bits = self.boxed_object(target.function.function);
+        let constant_callee = !target.closures
+            && self
+                .peek(*callee)
+                .is_some_and(|slot| self.graph.constant_value(slot.node) == Some(function_bits));
+        if without_frames.is_some() && !constant_callee && !self.may_check_callee(target.closures) {
             return Ok(None);
         }
+        if let Some(index) = target.environment {
+            let snapshot = self.snapshot;
+            let Some(template) = snapshot[self.function.executable.environment_templates].get(index as usize) else {
+                return Ok(None);
+            };
+            for cell in &snapshot[template.cells] {
+                self.embed(*cell);
+            }
+        }
+        let index = self.add_direct_call_target(target, *argument_count);
+        if let Some(inlined_frame_bytes) = without_frames {
+            if !constant_callee {
+                self.check_call_without_frames_target(*callee, target)?;
+            }
+            let op = Op::CallDirect {
+                executable: self.function.index,
+                pc: self.function.pc,
+                inlined_frame_bytes,
+                stores_operands: false,
+                target: index,
+                is_proxy_get: false,
+            };
+            return self
+                .build_call_without_inlined_frames(instruction, op, &inputs)
+                .map(Some);
+        }
+        let stores_operands = !self.call_takes_inputs(&inputs);
+        if stores_operands && !self.call_operands_are_values(&inputs) {
+            inputs.clear();
+        }
+        let op = Op::CallDirect {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes: 0,
+            stores_operands: stores_operands && !inputs.is_empty(),
+            target: index,
+            is_proxy_get: false,
+        };
+        self.build_generic_node_with_inputs(instruction, info, op, &inputs, None)
+            .map(Some)
+    }
+
+    /// Adds `target` to the graph's `direct_call_targets`, for a direct call with `argument_count` arguments, and
+    /// returns its index there. Embeds what the call's code refers to, but for the cells of an environment template.
+    fn add_direct_call_target(&mut self, target: crate::snapshot::DirectCallTarget, argument_count: u32) -> u32 {
         let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
         let slot_count = u64::from(target.registers_and_locals_and_constants_count)
-            + u64::from((*argument_count).max(target.function.formal_parameter_count));
+            + u64::from(argument_count.max(target.function.formal_parameter_count));
         self.reserve_call_frame(slots_offset + 8 * slot_count);
         // NB: Calls of closures check the callee's shared data. The code
         //     must not keep the closure the site saw first alive, with all
@@ -894,43 +1110,42 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if target.function.uses_this && !target.function.strict {
             self.embed(target.function.global_this);
         }
-        if let Some(index) = target.environment {
-            let snapshot = self.snapshot;
-            let Some(template) = snapshot[self.function.executable.environment_templates].get(index as usize) else {
-                return Ok(None);
-            };
-            for cell in &snapshot[template.cells] {
-                self.embed(*cell);
-            }
-        }
-        if let Some(inlined_frame_bytes) = without_frames {
-            if constant_target.is_none() {
-                self.check_call_without_frames_target(*callee, target)?;
-            }
-            let op = Op::CallDirect {
-                executable: self.function.index,
-                pc: self.function.pc,
-                inlined_frame_bytes,
-                stores_operands: false,
-                target: constant_target,
-            };
-            return self
-                .build_call_without_inlined_frames(instruction, op, &inputs)
-                .map(Some);
-        }
-        let stores_operands = !self.call_takes_inputs(&inputs);
-        if stores_operands && !self.call_operands_are_values(&inputs) {
-            inputs.clear();
-        }
+        let index = u32::try_from(self.graph.direct_call_targets.len()).expect("target count fits in u32");
+        self.graph.direct_call_targets.push(target);
+        index
+    }
+
+    /// A `CallDirect` node for the accessor function or (if `is_proxy_get`) proxy trap `target`, which checks established
+    /// that the property access being built calls, with the object `this` as its `this` value. Its frame state resumes
+    /// after the instruction with the result in `dst`. It runs without the frames of `inlined_frame_bytes` of the inlined
+    /// calls it is in (see `accessor_inlined_frame_bytes()`).
+    pub(super) fn emit_direct_accessor_call(
+        &mut self,
+        target: crate::snapshot::DirectCallTarget,
+        this: NodeId,
+        arguments: &[NodeId],
+        dst: Operand,
+        inlined_frame_bytes: u32,
+        is_proxy_get: bool,
+    ) -> NodeId {
+        let function = self.boxed_object(target.function.function);
+        let function = self.constant(function);
+        let mut inputs = ZoneVec::with_capacity_in(2 + arguments.len(), self.work);
+        inputs.extend([function, this]);
+        inputs.extend_from_slice(arguments);
+        let argument_count = u32::try_from(arguments.len()).expect("argument count fits in u32");
         let op = Op::CallDirect {
             executable: self.function.index,
             pc: self.function.pc,
-            inlined_frame_bytes: 0,
-            stores_operands: stores_operands && !inputs.is_empty(),
-            target: constant_target,
+            inlined_frame_bytes,
+            stores_operands: false,
+            target: self.add_direct_call_target(target, argument_count),
+            is_proxy_get,
         };
-        self.build_generic_node_with_inputs(instruction, info, op, &inputs, None)
-            .map(Some)
+        let node = self.emit(op, &inputs, Some(Repr::Tagged));
+        let frame_state = self.resume_after_frame_state(dst.raw());
+        self.graph.nodes[node.index()].frame_state = Some(frame_state);
+        node
     }
 
     /// Checks that the callee of a direct call of `target` that runs without
@@ -970,7 +1185,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// `inlined_frames_run_in_compiled_function_script()`). The legacy
     /// `arguments` of those that have them come from their frame states, so
     /// their arguments must all be values.
-    pub(super) fn inlined_frame_bytes_of_call(&self, inputs: &[Operand]) -> Option<u32> {
+    fn inlined_frame_bytes_of_call(&self, inputs: &[Operand]) -> Option<u32> {
         let call = self.function.inline.as_ref()?;
         if inputs.len() > crate::codegen::DIRECT_CALL_MAX_INPUTS
             || inputs.iter().any(|operand| self.holds_virtual_arguments(*operand))
@@ -1037,11 +1252,110 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Ok(Flow::Continue)
     }
 
+    /// The slow path of a `Call` or `CallConstruct` in an inlined callee,
+    /// built in the current block as a `CallNative` node that runs without
+    /// the frames of the inlined calls it is in, like `try_direct_call()`
+    /// builds the call: where the site saw a single native callee that a
+    /// generic call calls directly (see `prepare_generic_call()`), checked
+    /// like it checks it, and the call can run without those frames (see
+    /// `inlined_frame_bytes_of_call()`). Returns `None`, having built
+    /// nothing, otherwise. A `CallSlowPath` node would publish the frames.
+    pub(super) fn try_native_call_in_slow_path(&mut self) -> Result<Option<NodeId>, CompileFailure> {
+        // NB: A construct has no `this` value.
+        let (dst, callee, this_value, arguments) =
+            match self.function.instructions[self.function.instruction_index].instruction {
+                Instruction::Call {
+                    dst,
+                    callee,
+                    this_value,
+                    arguments,
+                    ..
+                } => (dst, callee, Some(this_value), arguments),
+                Instruction::CallConstruct {
+                    dst, callee, arguments, ..
+                } => (dst, callee, None, arguments),
+                _ => return Ok(None),
+            };
+        let Some((native, call_function)) = self
+            .function
+            .generic_call
+            .and_then(|call| self.graph.generic_calls[call as usize].native)
+        else {
+            return Ok(None);
+        };
+        let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 2, self.work);
+        inputs.push(callee);
+        inputs.extend(this_value);
+        inputs.extend(arguments.iter().copied());
+        let Some(inlined_frame_bytes) = self.inlined_frame_bytes_of_call(&inputs) else {
+            return Ok(None);
+        };
+        if !self.may_speculate(ExitKind::BadCallTarget) {
+            return Ok(None);
+        }
+        match (call_function, this_value) {
+            (Some(call_function), Some(this_value)) => {
+                self.check_callee(callee, call_function)?;
+                self.check_callee(this_value, native.function)?;
+            }
+            _ => self.check_callee(callee, native.function)?,
+        }
+        let mut input_nodes = ZoneVec::with_capacity_in(inputs.len(), self.work);
+        for operand in &inputs {
+            let node = self.read(*operand)?;
+            input_nodes.push(node);
+        }
+        let target = self.native_call_target(native);
+        let op = Op::CallNative {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes,
+            stores_operands: false,
+            through_call: call_function.is_some(),
+            target,
+        };
+        let node = self.emit(op, &input_nodes, Some(Repr::Tagged));
+        // NB: Resuming after the call, the frame's destination holds the
+        //     result already.
+        let frame_state = self.resume_after_frame_state(dst.raw());
+        self.graph.nodes[node.index()].frame_state = Some(frame_state);
+        Ok(Some(node))
+    }
+
+    /// The arguments for `f.apply(receiver, args)` when they come from an inlined
+    /// caller or a packed array literal immediately before the call.
+    fn known_apply_arguments(&self, operand: Operand) -> Option<(ZoneVec<'a, InlineValue>, u32)> {
+        if self.holds_virtual_arguments(operand) {
+            return self.inlined_call_arguments();
+        }
+        let array = self.peek(operand)?.node;
+        let Op::AllocateArray { count } = self.graph.node(array).op else {
+            return None;
+        };
+        // NB: Only the literal's initializers may follow the allocation. Nothing
+        //     can have changed its length or elements, and a literal with holes
+        //     uses the slow path instead of AllocateArray.
+        let body = &self.graph.block(self.block).body;
+        let start = body.len().checked_sub(count as usize + 1)?;
+        if body[start] != array {
+            return None;
+        }
+        let mut arguments = ZoneVec::with_capacity_in(count as usize, self.work);
+        for (index, &store) in (0u32..).zip(&body[start + 1..]) {
+            let store = self.graph.node(store);
+            if !matches!(store.op, Op::InitializeElement { index: slot } if slot == index) || store.inputs[0] != array {
+                return None;
+            }
+            arguments.push(InlineValue::Node(store.inputs[1]));
+        }
+        Some((arguments, count))
+    }
+
     /// Inlines a `Call`, if its callee is a function the code knows, or its feedback saw closures of a single function that qualifies,
     /// or a single function its callee forwarded every call to: through
     /// `Function.prototype.call` (`f.call(this_arg, ...)`), through
-    /// `Function.prototype.apply` with the arguments object the code never
-    /// created (`f.apply(this_arg, arguments)`), or as a bound function.
+    /// `Function.prototype.apply` with virtual arguments or a fresh array
+    /// literal, or as a bound function.
     /// Returns `None`, having built nothing that matters, if it does not.
     pub(super) fn try_inline_call(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
@@ -1074,7 +1388,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             let callback = self
                 .call_feedback(*call_feedback)
                 .filter(|feedback| feedback.inline_executable == Some(index))
-                .and_then(|feedback| forwarded_callback(&feedback));
+                .and_then(|feedback| forwarded_callback(self.snapshot, &feedback));
             let call = call_site(self, index, callback);
             if let Some(flow) = self.inline_call(call)? {
                 return Ok(Some(flow));
@@ -1089,12 +1403,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         //     whose callbacks it calls, so it says nothing about this one.
         //     Calls of its callback inline what its call site passed it.
         if self.function.executable.is_inlined_builtin() {
-            let callback = self.function.inline.as_ref().and_then(|call| call.callback);
-            let callback_argument = Operand::from_raw(self.function.layout.arguments_base());
-            let Some(callback) = callback.filter(|_| *callee == callback_argument) else {
+            let Some(Some(callback)) = self.callback_call_feedback(*call_feedback) else {
                 return Ok(None);
             };
-            return checked_call(self, callback.index, callback.closures, None);
+            let Some(index) = callback.inline_executable else {
+                return Ok(None);
+            };
+            let closures = callback.flags & call_feedback_flags::POLYMORPHIC != 0;
+            return checked_call(self, index, closures, None);
         }
         if let Some(flow) = self.try_inline_callee_cases(instruction)? {
             return Ok(Some(flow));
@@ -1104,14 +1420,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         };
         if let Some(index) = feedback.inline_executable {
             let closures = feedback.flags & call_feedback_flags::POLYMORPHIC != 0;
-            return checked_call(self, index, closures, forwarded_callback(&feedback));
+            return checked_call(self, index, closures, forwarded_callback(self.snapshot, &feedback));
         }
-        if feedback.forwarded.is_none()
+        if feedback.forwarded.is_empty()
             && let Some(flow) = self.try_inline_constant_callee(instruction)?
         {
             return Ok(Some(flow));
         }
-        let Some(forwarded) = feedback.forwarded else {
+        let Some(forwarded) = self.snapshot.optional(feedback.forwarded) else {
             return Ok(None);
         };
         let Some(index) = forwarded.inline_executable else {
@@ -1132,24 +1448,32 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.checked_call_target(call, *this_value, forwarded_closures)?
             }
             Forwarding::Apply => {
-                let [this, forwarded_arguments] = *arguments else {
+                // NB: `Reflect.apply(f, this, list)` calls what `f.apply(this, list)` calls where the list is an
+                //     object, which a known list is.
+                let (function, this, forwarded_arguments) = match arguments[..] {
+                    [this, list] if self.constant_intrinsic(*callee) == Some(Intrinsic::FunctionPrototypeApply) => {
+                        (*this_value, this, list)
+                    }
+                    [function, this, list] => (function, this, list),
+                    _ => return Ok(None),
+                };
+                let this = InlineValue::Operand(this);
+                let call = if let Some((arguments, count)) = self.known_apply_arguments(forwarded_arguments) {
+                    InlinedCallSite::forwarded(index, this, arguments, count, *dst)
+                } else if self.holds_virtual_arguments(forwarded_arguments)
+                    && self.may_speculate(ExitKind::UnexpectedValue)
+                {
+                    InlinedCallSite {
+                        argument_source: ArgumentSource::Frame,
+                        ..InlinedCallSite::new(index, this, ZoneVec::new_in(self.work), forwarded.argument_count, *dst)
+                    }
+                } else {
                     return Ok(None);
                 };
-                if self.constant_intrinsic(*callee) != Some(Intrinsic::FunctionPrototypeApply)
-                    || !self.holds_virtual_arguments(*forwarded_arguments)
-                {
+                if arguments.len() == 3 && !self.callee_is_intrinsic(*callee, &feedback, Intrinsic::ReflectApply)? {
                     return Ok(None);
                 }
-                let (arguments, count) = match self.inlined_call_arguments() {
-                    Some(arguments) => arguments,
-                    None if self.may_speculate(ExitKind::UnexpectedValue) => (
-                        ZoneVec::from_iter_in((0..forwarded.argument_count).map(InlineValue::FrameArgument), self.work),
-                        forwarded.argument_count,
-                    ),
-                    None => return Ok(None),
-                };
-                let call = InlinedCallSite::forwarded(index, InlineValue::Operand(*this), arguments, count, *dst);
-                self.checked_call_target(call, *this_value, forwarded_closures)?
+                self.checked_call_target(call, function, forwarded_closures)?
             }
             Forwarding::Bound => {
                 let Some(bound_function) = feedback.target else {
@@ -1161,24 +1485,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 else {
                     return Ok(None);
                 };
-                // NB: The code embeds the bound values as constants, so it lists the cells among them, which keeps them
-                //     where they are.
-                let bound_values = core::iter::once(forwarded.bound_this).chain(bound_arguments.iter().copied());
-                let (pattern, base, mask) = (
-                    self.runtime.shifted_is_cell_pattern,
-                    self.runtime.heap_region_base,
-                    self.runtime.heap_region_offset_mask,
-                );
-                for bits in bound_values.filter(|bits| bits & pattern == pattern) {
-                    let cell = CellId::from_address(base + (bits & mask));
-                    if !self.graph.embedded_cells.contains(&cell) {
-                        self.graph.embedded_cells.push(cell);
-                    }
+                for bits in core::iter::once(forwarded.bound_this).chain(bound_arguments.iter().copied()) {
+                    self.embed_value(bits);
                 }
                 InlinedCallSite {
                     callee: Some(*callee),
                     expected_callee: Some(bound_function),
-                    forwarded: true,
+                    argument_source: ArgumentSource::Forwarded,
                     ..InlinedCallSite::new(
                         index,
                         InlineValue::Constant(forwarded.bound_this),
@@ -1197,6 +1510,49 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
         };
         self.inline_call(call)
+    }
+
+    /// For the `Call` being built, with the call feedback `slot`, if it calls
+    /// the callback of the inlined builtin being built (its first argument):
+    /// the feedback of the builtin's call site for its callback, if it saw
+    /// one, which the call is built from like a call of a site whose single
+    /// callee it is.
+    pub(super) fn callback_call_feedback(&self, slot: u16) -> Option<Option<CallFeedbackSnapshot>> {
+        if !self.function.executable.is_inlined_builtin() {
+            return None;
+        }
+        let instruction = self.function.instructions.get(self.function.instruction_index)?;
+        let Instruction::Call {
+            call_feedback, callee, ..
+        } = &instruction.instruction
+        else {
+            return None;
+        };
+        if *call_feedback != slot || *callee != Operand::from_raw(self.function.layout.arguments_base()) {
+            return None;
+        }
+        Some(self.function.inline.as_ref().and_then(|call| call.callback))
+    }
+
+    /// Whether the callee of a `Call` is the builtin `intrinsic`: the constant
+    /// the code holds, or the single callee the site's feedback saw, which the
+    /// code then checks the callee is.
+    fn callee_is_intrinsic(
+        &mut self,
+        callee: Operand,
+        feedback: &CallFeedbackSnapshot,
+        intrinsic: Intrinsic,
+    ) -> Result<bool, CompileFailure> {
+        if self.constant_intrinsic(callee) == Some(intrinsic) {
+            return Ok(true);
+        }
+        match feedback.monomorphic_intrinsic() {
+            Some((target, seen)) if seen == intrinsic && self.may_speculate(ExitKind::BadCallTarget) => {
+                self.check_callee(callee, target)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Check the callee against the observed target, or for multiple closures
@@ -1223,9 +1579,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     /// Inlines a `Call` of a function the code holds as a constant, which
     /// needs no feedback: called itself (`f(...)`), through
-    /// `Function.prototype.call` (`f.call(this_arg, ...)`), or in an inlined
-    /// callee, through `Function.prototype.apply` with its virtual arguments
-    /// object (`f.apply(this_arg, arguments)`). Sites that call
+    /// `Function.prototype.call` (`f.call(this_arg, ...)`), or through
+    /// `Function.prototype.apply` with known arguments. Sites that call
     /// several functions, like a method of a constructor every class shares,
     /// call one of them where the code knows which. Returns `None`, having
     /// built nothing that matters, if it does not.
@@ -1241,24 +1596,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        if let Some(index) = self.constant_inlinable_function(*callee) {
-            let call = InlinedCallSite::new(
-                index,
-                InlineValue::Operand(*this_value),
-                self.inline_operands(arguments),
-                *argument_count,
-                *dst,
-            );
-            return self.inline_call(call);
-        }
         let Some(index) = self.constant_inlinable_function(*this_value) else {
             return Ok(None);
         };
-        // NB: An inlined callee forwards what its call passed it.
         if self.constant_intrinsic(*callee) == Some(Intrinsic::FunctionPrototypeApply)
             && let [this, forwarded_arguments] = *arguments
-            && self.holds_virtual_arguments(*forwarded_arguments)
-            && let Some((arguments, count)) = self.inlined_call_arguments()
+            && let Some((arguments, count)) = self.known_apply_arguments(*forwarded_arguments)
         {
             let call = InlinedCallSite::forwarded(index, InlineValue::Operand(*this), arguments, count, *dst);
             return self.inline_call(call);
@@ -1273,6 +1616,40 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             *dst,
             self.work,
         ))
+    }
+
+    /// The builtin the function `bits` is, if the code knows it as one of its
+    /// realm whose calls `build_known_builtin_call()` builds.
+    fn known_builtin(&self, bits: u64) -> Option<Intrinsic> {
+        self.intrinsics
+            .get(&bits)
+            .copied()
+            .filter(|intrinsic| intrinsic.returns_this_value() || intrinsic.helper_call().is_some())
+    }
+
+    /// The builtins a call site that saw several callees saw first and last,
+    /// in that order, that are builtins of the realm of the code whose calls
+    /// `build_known_builtin_call()` builds.
+    fn feedback_builtins(&self, call_feedback: u16) -> ZoneVec<'a, FeedbackBuiltin> {
+        let mut builtins = ZoneVec::new_in(self.work);
+        let Some(feedback) = self.call_feedback(call_feedback) else {
+            return builtins;
+        };
+        if feedback.flags & call_feedback_flags::POLYMORPHIC == 0 {
+            return builtins;
+        }
+        // NB: The snapshot knows no builtin of another realm as an intrinsic.
+        let first = feedback.target.zip(feedback.target_intrinsic);
+        for (target, intrinsic) in first.into_iter().chain(feedback.last_intrinsic) {
+            if intrinsic.returns_this_value() || intrinsic.helper_call().is_some() {
+                builtins.push(FeedbackBuiltin {
+                    target,
+                    bits: self.boxed_object(target),
+                    intrinsic,
+                });
+            }
+        }
+        builtins
     }
 
     /// The functions the callee of a call may be, with the snapshot
@@ -1291,12 +1668,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 cases.push((bits, self.inlinable_functions.get(&bits).copied()));
             }
         }
-        if cases.len() < 2
-            || cases.len() > MAX_CALLEE_CASES
-            || cases
-                .iter()
-                .all(|(bits, index)| index.is_none() && !self.direct_call_functions.contains_key(bits))
-        {
+        if cases.len() < 2 || cases.len() > MAX_CALLEE_CASES {
             return None;
         }
         Some(cases)
@@ -1384,10 +1756,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// `callee_cases()`): an inlined call of each, or the call's slow path
     /// for those that cannot be inlined, on the edges that bring it where
     /// it can (see `callee_case_edges()`), and branching on the callee
-    /// otherwise. Returns `None`, having built nothing, if the callee is no
-    /// such phi.
+    /// otherwise. A call site that saw several callees, the first or the
+    /// last of them a builtin (see `feedback_builtins()`), branches on
+    /// whether the callee is each such builtin, and takes the call's slow
+    /// path for any other callee. A callee the code knows as a constant
+    /// needs no branch: it builds the builtin if it is one of them, and
+    /// nothing otherwise. Returns `None`, having built nothing, if it builds
+    /// no such call.
     fn try_inline_callee_cases(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
+            call_feedback,
             dst,
             callee,
             this_value,
@@ -1398,17 +1776,41 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         else {
             return Ok(None);
         };
-        let Some(cases) = self.callee_cases(*callee) else {
-            return Ok(None);
+        // NB: The cases of a phi are all the callee can be. The builtins of
+        //     the feedback are only the callees the site saw first and last.
+        let (cases, feedback_builtins) = match self.callee_cases(*callee) {
+            Some(cases) => {
+                // NB: Without a case to inline, call directly or call through
+                //     a runtime helper, one generic call does better than a
+                //     slow path call for each case.
+                if !cases.iter().any(|(bits, index)| {
+                    index.is_some_and(|index| self.may_inline_callee_case(index))
+                        || self.direct_call_functions.contains_key(bits)
+                        || self.known_builtin(*bits).is_some()
+                }) {
+                    return Ok(None);
+                }
+                (cases, None)
+            }
+            None => {
+                let mut builtins = self.feedback_builtins(*call_feedback);
+                let Some(callee_state) = self.peek(*callee) else {
+                    return Ok(None);
+                };
+                // NB: A callee the code knows is what the call calls: one of
+                //     the builtins, without a branch, or another function,
+                //     which the paths for known callees call.
+                if let Some(known) = self.graph.constant_value(callee_state.node) {
+                    builtins.retain(|builtin| builtin.bits == known);
+                }
+                if builtins.is_empty() {
+                    return Ok(None);
+                }
+                let cases = ZoneVec::from_iter_in(builtins.iter().map(|builtin| (builtin.bits, None)), self.work);
+                (cases, Some(builtins))
+            }
         };
-        // NB: Without a case to inline or call directly, one generic call does
-        //     better than a slow path call for each case.
-        if !cases.iter().any(|(bits, index)| {
-            index.is_some_and(|index| self.may_inline_callee_case(index))
-                || self.direct_call_functions.contains_key(bits)
-        }) {
-            return Ok(None);
-        }
+        let exhaustive = feedback_builtins.is_none();
         let Handling::Generic(info) = handling(OpCode::Call) else {
             unreachable!("calls are generic instructions");
         };
@@ -1429,16 +1831,37 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         {
             return Ok(None);
         }
-        let SlotState {
+        let Some(SlotState {
             node: callee_phi,
             in_sync: callee_in_sync,
-        } = self.peek(*callee).expect("the callee is a phi");
-        let callee_slot = self
-            .function
-            .layout
-            .tracked_index(*callee)
-            .expect("the callee is in a slot");
-        let edges = self.callee_case_edges(callee_phi, &cases);
+        }) = self.peek(*callee)
+        else {
+            return Ok(None);
+        };
+        let Some(callee_slot) = self.function.layout.tracked_index(*callee) else {
+            return Ok(None);
+        };
+        // NB: The builder knows the builtins of the feedback from here on, as
+        //     their cases call them.
+        if let Some(builtins) = &feedback_builtins {
+            for builtin in builtins {
+                self.embed(builtin.target);
+                self.intrinsics.insert(builtin.bits, builtin.intrinsic);
+            }
+            if let Some(known) = self.graph.constant_value(callee_phi) {
+                let intrinsic = builtins
+                    .iter()
+                    .find(|builtin| builtin.bits == known)
+                    .expect("a known callee is one of the builtins")
+                    .intrinsic;
+                return self.build_known_builtin_call(instruction, intrinsic);
+            }
+        }
+        let edges = if exhaustive {
+            self.callee_case_edges(callee_phi, &cases)
+        } else {
+            None
+        };
         let callee_value = match edges {
             Some(_) => None,
             None => Some(self.read(*callee)?),
@@ -1462,8 +1885,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     self.function.eager_frame_state = None;
                 }
                 // NB: The callee is one of the cases, so the last one needs
-                //     no branch.
-                (None, Some(callee_value)) if case + 1 < cases.len() => {
+                //     no branch, unless there are other callees.
+                (None, Some(callee_value)) if case + 1 < cases.len() || !exhaustive => {
                     let expected = self.constant(*bits);
                     let (if_true, if_false) =
                         self.branch_both_ways(BranchCondition::TaggedEquals { equal: true }, &[callee_value, expected]);
@@ -1481,6 +1904,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     *dst,
                 ))?,
                 _ => None,
+            };
+            let inlined = match (inlined, self.known_builtin(*bits)) {
+                (Some(flow), _) => Some(flow),
+                (None, Some(intrinsic)) => self.build_known_builtin_call(instruction, intrinsic)?,
+                (None, None) => None,
             };
             let inlined = match inlined {
                 Some(flow) => Some(flow),
@@ -1507,6 +1935,18 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             if let Some(next_case) = next_case {
                 self.block = next_case;
             }
+        }
+        if !exhaustive {
+            // NB: Any other callee takes the call's slow path.
+            if let Flow::Continue = self
+                .try_build_slow_path_call(instruction, info)?
+                .expect("calls have a slow path on values")
+            {
+                let node = self.frame.slots[dst_slot].node;
+                results.push((self.block, node, 0));
+                case_shapes.push(self.frame.fresh_shapes.take());
+            }
+            self.frame.clone_from(&frame);
         }
         self.function.eager_frame_state = None;
         if results.is_empty() {
@@ -1549,6 +1989,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Ok(Some(Flow::Continue))
     }
 
+    /// Whether an accessor call of snapshot executable `index` may be inlined, with a closure check if `checks_closure`.
+    pub(super) fn may_inline_accessor_call(&self, index: u32, checks_closure: bool) -> bool {
+        self.inlinable_callee(index, InlinedCallKind::Call, checks_closure, checks_closure, &[])
+            .is_some()
+    }
+
     /// Inlines the call of the getter whose executable is snapshot executable
     /// `index` with `this` as its `this`, into `dst`, for a `GetById` that
     /// checked that it calls that getter, or with `getter`, the function it
@@ -1571,28 +2017,75 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// Inlines the call of the setter whose executable is snapshot executable
     /// `index` with `this` as its `this` and `value` as its argument, for a
     /// `PutById` that checked that it calls that setter, or with `setter`
-    /// like `try_inline_getter_call()`. The setter's result goes into `dst`,
-    /// which nothing reads. Returns `None`, having built nothing that
-    /// matters, if it does not.
+    /// like `try_inline_getter_call()`. Returns `None`, having built nothing
+    /// that matters, if it does not.
     pub(super) fn try_inline_setter_call(
         &mut self,
         index: u32,
         setter: Option<NodeId>,
-        this: Operand,
+        this: InlineValue,
         value: Operand,
-        dst: Operand,
     ) -> Result<Option<Flow>, CompileFailure> {
-        self.inline_call(InlinedCallSite {
+        let accumulator = self.frame.slots[ACCUMULATOR_REGISTER as usize];
+        let flow = self.inline_call(InlinedCallSite {
             closure: setter,
             check_closure: setter.is_some(),
             ..InlinedCallSite::new(
                 index,
-                InlineValue::Operand(this),
+                this,
                 ZoneVec::from_slice_in(&[InlineValue::Operand(value)], self.work),
                 1,
-                dst,
+                Operand::from_raw(ACCUMULATOR_REGISTER),
             )
-        })
+        })?;
+        // NB: Nothing reads a setter's result.
+        self.frame.slots[ACCUMULATOR_REGISTER as usize] = accumulator;
+        Ok(flow)
+    }
+
+    /// Inlines the call of the initializer of the field at `index` of the
+    /// constructor being built, with `this` as its `this`, into `dst`.
+    /// Returns `None`, having built nothing that matters, if it does not.
+    pub(super) fn try_inline_field_initializer(
+        &mut self,
+        dst: Operand,
+        this: Operand,
+        index: u32,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Some(initializers) = self.function.executable.field_initializers else {
+            return Ok(None);
+        };
+        let inline_executable = self.snapshot[initializers.inline_executables].get(index as usize);
+        let Some(inline_executable) = inline_executable.copied().flatten() else {
+            return Ok(None);
+        };
+        // NB: Constructs check that they inline the constructor the initializers are of.
+        if !self.function.is_virtual() {
+            if !self.may_speculate(ExitKind::UnexpectedValue) {
+                return Ok(None);
+            }
+            let constructor = self.frame_field(FrameField::Function)?;
+            let constructor = self.emit(Op::BoxCell, &[constructor], Some(Repr::Tagged));
+            let expected = self.boxed_constructor(initializers.constructor);
+            self.embed(initializers.constructor);
+            self.emit_checked(
+                Op::CheckValue {
+                    expected,
+                    kind: ExitKind::UnexpectedValue,
+                },
+                &[constructor],
+                None,
+            );
+        }
+        let arguments = ZoneVec::new_in(self.work);
+        let call = InlinedCallSite::new(inline_executable, InlineValue::Operand(this), arguments, 0, dst);
+        self.inline_call(call)
+    }
+
+    /// `constructor` like `Op::BoxCell` boxes it, which is the key of cache
+    /// entries for its fields.
+    pub(super) fn boxed_constructor(&self, constructor: CellId) -> u64 {
+        crate::codegen::cell_encoding(self.runtime).value_of(constructor, self.runtime.shifted_is_cell_pattern)
     }
 
     /// Inlines a `Call` of a closure the compiled function creates itself,
@@ -1750,7 +2243,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// constructor: its [[Prototype]], which stays the same while its shape
     /// does.
     pub(super) fn try_build_super_constructor(&mut self, dst: Operand) -> Result<bool, CompileFailure> {
-        let Some(construct) = self.function.inline.as_ref().and_then(|call| call.derived_construct) else {
+        let Some(construct) = self.function.inline.as_ref().and_then(InlineCall::derived_construct) else {
             return Ok(false);
         };
         let (function, target) = self.derived_construct_function(&construct)?;
@@ -1803,10 +2296,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// as the new target. Its result is `this`, which `BindThisFromSuperCall`
     /// binds (see `try_build_bind_this_from_super_call()`).
     pub(super) fn try_inline_super_call(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
-        let Some(construct) = self.function.inline.as_ref().and_then(|call| call.derived_construct) else {
+        let Some(construct) = self.function.inline.as_ref().and_then(InlineCall::derived_construct) else {
             return Ok(None);
         };
-        let (dst, super_constructor, arguments, argument_count, forwarded) = match instruction {
+        let (dst, super_constructor, arguments, argument_count, argument_source) = match instruction {
             Instruction::SuperCall {
                 dst,
                 super_constructor,
@@ -1818,7 +2311,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 super_constructor,
                 self.inline_operands(arguments),
                 *argument_count,
-                false,
+                ArgumentSource::Call,
             ),
             // NB: The passed arguments of the derived constructor are all known, as it keeps them like legacy
             //     `arguments` (see `inline_call()`).
@@ -1843,7 +2336,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                         reason: "forwarded arguments of an inlined derived construct are not known",
                     });
                 }
-                (dst, super_constructor, arguments, count, true)
+                (dst, super_constructor, arguments, count, ArgumentSource::Forwarded)
             }
             _ => return Ok(None),
         };
@@ -1891,7 +2384,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 ..construct
             }),
             new_target: Some(new_target.unwrap_or(function)),
-            forwarded,
+            argument_source,
             ..InlinedCallSite::new(
                 target.executable,
                 InlineValue::Constant(value::UNDEFINED),
@@ -1919,134 +2412,14 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     /// `BindThisFromSuperCall` in an inlined construct of a derived
-    /// constructor whose fields JIT code can define (see
-    /// `ExecutableSnapshot::derived_instance_fields`), whose `this` is still
-    /// empty there and whose super() created `this` in the graph: binds it
-    /// and defines the fields after checking that `this` has the shape they
-    /// start from. Returns false, having built nothing, otherwise.
-    pub(super) fn try_build_bind_this_defining_fields(&mut self, result: Operand) -> Result<bool, CompileFailure> {
-        if self
-            .function
-            .inline
-            .as_ref()
-            .and_then(|call| call.derived_construct)
-            .is_none()
-            || !self.may_speculate(ExitKind::BadShape)
-        {
-            return Ok(false);
-        }
-        let Some(fields) = self.function.executable.derived_instance_fields else {
-            return Ok(false);
-        };
-        let snapshot = self.snapshot;
-        let added_fields = &snapshot[fields.fields];
-        let this_register = Operand::from_raw(THIS_VALUE_REGISTER);
-        let this_value = self.read(this_register)?;
-        if self.graph.constant_value(this_value) != Some(value::EMPTY) {
-            return Ok(false);
-        }
-        let object = self.read(result)?;
-        let added_count = added_fields.iter().map(|(offset, _, _)| offset + 1).max().unwrap_or(0);
-        if !self.try_reserve_properties(object, added_count) {
-            return Ok(false);
-        }
-
-        // NB: The shape check exits before `this` is bound, to the BindThisFromSuperCall in the interpreter.
-        let object = self.check_shapes(
-            object,
-            &[ShapeCheck {
-                shape: fields.shape,
-                dictionary_generation: None,
-            }],
-        );
-        // 13.3.7.1 Runtime Semantics: Evaluation, https://tc39.es/ecma262/#sec-super-keyword-runtime-semantics-evaluation
-        // 9. Perform ? BindThisValue(thisER, result).
-        // NB: The result of the inlined construct is its `this`, an object.
-        self.write(this_register, object)?;
-        // 10. Let funcObj be thisER.[[FunctionObject]].
-        // 11. Assert: funcObj is an ECMAScript function object.
-        // 12. Perform ? InitializeInstanceElements(result, funcObj).
-        // NB: The fields have literal values, so this cannot throw, and since `this` has the shape the fields start
-        //     from (checked above), which allows extensions and has none of their names, each field adds its property
-        //     or sets the value of an earlier field of the same name.
-        for (offset, value, added) in added_fields.iter().copied() {
-            let value = self.constant(value);
-            match added {
-                Some(shape) => {
-                    self.embed(shape);
-                    let address = self.cell_address(object);
-                    self.emit(
-                        Op::AddNamed {
-                            offset,
-                            shape,
-                            property_count: offset + 1,
-                        },
-                        &[object, value, address],
-                        None,
-                    );
-                }
-                None => self.store_named_holding(object, offset, value, true),
-            }
-        }
-        // 13. Return result.
-        Ok(true)
-    }
-
-    /// `BindThisFromSuperCall` in an inlined construct of a derived
-    /// constructor with fields or private methods, whose `this` is still
-    /// empty there (see `calls_super_once_before_returning()`): its slow
-    /// path, which runs in the published frames of the inlined calls, binds
-    /// `this` and initializes the instance elements. Its result is `this`
-    /// once it continues. Returns `None` for other constructors.
-    pub(super) fn try_build_bind_this_initializing_instance_elements(
-        &mut self,
-        instruction: &Instruction,
-        result: Operand,
-    ) -> Result<Option<Flow>, CompileFailure> {
-        if self
-            .function
-            .inline
-            .as_ref()
-            .and_then(|call| call.derived_construct)
-            .is_none()
-            || !self.function.executable.has_instance_elements
-        {
-            return Ok(None);
-        }
-        let this_register = Operand::from_raw(THIS_VALUE_REGISTER);
-        let this_value = self.read(this_register)?;
-        if self.graph.constant_value(this_value) != Some(value::EMPTY) {
-            return Err(CompileFailure::InvalidBytecode {
-                pc: self.function.pc,
-                reason: "super() of an inlined derived construct with this bound",
-            });
-        }
-        let invalid = CompileFailure::InvalidBytecode {
-            pc: self.function.pc,
-            reason: "BindThisFromSuperCall has no slow path call",
-        };
-        let info = super::handling::handling(OpCode::BindThisFromSuperCall)
-            .generic()
-            .ok_or(invalid)?;
-        // NB: The published frame of the derived constructor has the empty this value of the frame state, which the
-        //     slow path binds.
-        let flow = self.try_build_slow_path_call(instruction, info)?.ok_or(invalid)?;
-        // 13.3.7.1 Runtime Semantics: Evaluation, https://tc39.es/ecma262/#sec-super-keyword-runtime-semantics-evaluation
-        // 9. Perform ? BindThisValue(thisER, result).
-        let result = self.read(result)?;
-        self.write(this_register, result)?;
-        Ok(Some(flow))
-    }
-
-    /// `BindThisFromSuperCall` in an inlined construct of a derived
     /// constructor, whose `this` is still empty there (see
-    /// `calls_super_once_before_returning()`) and which has no fields.
+    /// `calls_super_once_before_returning()`).
     pub(super) fn try_build_bind_this_from_super_call(&mut self, result: Operand) -> Result<bool, CompileFailure> {
         if self
             .function
             .inline
             .as_ref()
-            .and_then(|call| call.derived_construct)
+            .and_then(InlineCall::derived_construct)
             .is_none()
         {
             return Ok(false);
@@ -2069,7 +2442,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         // 10. Let funcObj be thisER.[[FunctionObject]].
         // 11. Assert: funcObj is an ECMAScript function object.
         // 12. Perform ? InitializeInstanceElements(result, funcObj).
-        // NB: The derived constructor has no fields or private methods.
+        // NB: The instructions that follow do this.
         // 13. Return result.
         Ok(true)
     }
@@ -2131,10 +2504,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     /// `this` of an inlined construct of `function`: the object its
     /// construct creates, a plain object of the prototype in its
-    /// "prototype", which must still be the one it was at compile time,
-    /// with the `fields` of the base constructor (see
-    /// `ExecutableSnapshot::literal_instance_fields`).
-    fn construct_this(&mut self, function: CellId, construct: &ConstructTarget, fields: &[(u32, u64)]) -> NodeId {
+    /// "prototype", which must still be the one it was at compile time.
+    fn construct_this(&mut self, function: CellId, construct: &ConstructTarget) -> NodeId {
         // 10.1.13 OrdinaryCreateFromConstructor ( constructor, intrinsicDefaultProto [ , internalSlotsList ] ), https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor
         let constructor = self.boxed_object(function);
         let constructor = self.constant(constructor);
@@ -2147,37 +2518,23 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         );
         self.load_constant_named(constructor, construct.prototype_offset, construct.prototype);
         self.embed(construct.this_shape);
-        let property_count = fields.iter().map(|(offset, _)| offset + 1).max().unwrap_or(0);
-        let this = self.emit(
+        self.emit(
             Op::AllocateObject {
                 shape: construct.this_shape,
-                property_count,
-                reserve: construct.reserve.max(property_count),
+                property_count: 0,
+                reserve: construct.reserve,
             },
             &[],
             Some(Repr::Tagged),
-        );
-        // 10.2.2 [[Construct]] ( argumentsList, newTarget ), https://tc39.es/ecma262/#sec-ecmascript-function-objects-construct-argumentslist-newtarget
-        // 6.b. Let initializeResult be Completion(InitializeInstanceElements(thisArgument, F)).
-        // NB: The fields have literal values, so this cannot throw, and `this` has their shape already.
-        for &(offset, value) in fields {
-            let value = self.constant(value);
-            self.emit(Op::InitializeNamed { offset }, &[this, value], None);
-        }
-        this
+        )
     }
 
     /// The value of `value` for an inlined call.
-    fn inline_value(&mut self, value: InlineValue) -> Result<NodeId, CompileFailure> {
+    pub(super) fn inline_value(&mut self, value: InlineValue) -> Result<NodeId, CompileFailure> {
         match value {
             InlineValue::Operand(operand) => self.read(operand),
             InlineValue::Constant(bits) => Ok(self.constant(bits)),
             InlineValue::Node(node) => Ok(node),
-            InlineValue::FrameArgument(index) => {
-                let index = self.int32_constant(index.cast_signed());
-                let arguments_base = self.function.layout.arguments_base();
-                Ok(self.emit_checked(Op::LoadArgument { arguments_base }, &[index], Some(Repr::Tagged)))
-            }
         }
     }
 
@@ -2186,18 +2543,29 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// This lets recursive functions inline their own calls twice over, and lets functions that share one executable
     /// inline each other, like the constructors that `Class.create()` returns in Prototype-style code.
     fn may_inline_calls_of(&self, callee_executable: &crate::snapshot::ExecutableSnapshot) -> bool {
-        self.may_inline_calls_of_below(callee_executable, &[])
+        self.may_inline_calls_of_below(callee_executable, false, &[])
     }
 
-    /// Like `may_inline_calls_of()`, once the calls of the executables
+    /// Whether the call being built may check its callee: that it is the one
+    /// its feedback saw, or with `closure`, one of the closures of a function.
+    fn may_check_callee(&self, closure: bool) -> bool {
+        self.may_speculate(if closure {
+            ExitKind::BadClosure
+        } else {
+            ExitKind::BadCallTarget
+        })
+    }
+
+    /// Like `may_inline_calls_of()`, or with `closure`, for a call that checks
+    /// its callee is a closure of the function, once the calls of the executables
     /// `inlined_above` (their cells) are inlined here, one in the other.
     fn may_inline_calls_of_below(
         &self,
         callee_executable: &crate::snapshot::ExecutableSnapshot,
+        closure: bool,
         inlined_above: &[CellId],
     ) -> bool {
-        self.may_inline_unchecked_calls_of_below(callee_executable, inlined_above)
-            && self.may_speculate(ExitKind::BadCallTarget)
+        self.may_inline_unchecked_calls_of_below(callee_executable, inlined_above) && self.may_check_callee(closure)
     }
 
     /// Like `may_inline_calls_of_below()`, for a call that inlines its
@@ -2245,8 +2613,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         ) else {
             return false;
         };
-        self.inlined_instructions + decoded.instructions.len()
-            <= self.snapshot.options.inlining.budget_instructions as usize
+        let instruction_count = crate::bytecode::inlined_instruction_count(
+            decoded.instructions,
+            &callee_executable.layout,
+            &self.snapshot[callee_executable.feedback.arith],
+        );
+        self.inlined_instructions + instruction_count <= self.snapshot.options.inlining.budget_instructions as usize
     }
 
     /// The snapshot executable `index`, if a call of the
@@ -2272,7 +2644,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return None;
         }
         let may_inline = if checks_callee {
-            self.may_inline_calls_of_below(callee_executable, inlined_above)
+            self.may_inline_calls_of_below(callee_executable, closure, inlined_above)
         } else {
             self.may_inline_unchecked_calls_of_below(callee_executable, inlined_above)
         };
@@ -2281,7 +2653,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         let decoded =
             super::decoded_function(snapshot, callee_executable, &self.decoded[index as usize], self.work).ok()?;
-        let instruction_count = decoded.instructions.len();
+        let instruction_count = crate::bytecode::inlined_instruction_count(
+            decoded.instructions,
+            &callee_executable.layout,
+            &self.snapshot[callee_executable.feedback.arith],
+        );
         let limits = snapshot.options.inlining;
         // NB: Builtins are always inlined (see the snapshot's inlining rules).
         // A call of a freshly allocated closure can eliminate the allocation as well as the call.
@@ -2335,10 +2711,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         let qualifies = match kind {
             InlinedCallKind::Call => true,
-            InlinedCallKind::Construct => {
-                returns_no_object(&callee_function)
-                    && (!callee_executable.has_instance_elements || callee_executable.literal_instance_fields.is_some())
-            }
+            InlinedCallKind::Construct => returns_no_object(&callee_function),
             InlinedCallKind::DerivedConstruct => calls_super_once_before_returning(&callee_function, self.work),
         };
         qualifies.then_some(InlinableCallee {
@@ -2357,7 +2730,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             this,
             arguments,
             passed_argument_count,
-            forwarded,
+            argument_source,
             dst,
             construct,
             new_target,
@@ -2397,7 +2770,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return Ok(None);
         }
         let function = callee_executable.function.expect("inlined callees have a function");
-        let instruction_count = callee_function.instructions.len();
+        let instruction_count = crate::bytecode::inlined_instruction_count(
+            callee_function.instructions,
+            &callee_executable.layout,
+            &self.snapshot[callee_executable.feedback.arith],
+        );
 
         // NB: Bind `this` like the interpreter's inline calls do.
         let receiver = if construct.is_some() {
@@ -2463,19 +2840,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         // NB: super() creates `this` of a derived constructor.
         let receiver = match &construct {
-            Some(construct) if derived_construct.is_none() => self.construct_this(
-                new_target.unwrap_or(function.function),
-                construct,
-                &self.snapshot[callee_executable.literal_instance_fields.unwrap_or_default()],
-            ),
+            Some(construct) if derived_construct.is_none() => {
+                self.construct_this(new_target.unwrap_or(function.function), construct)
+            }
             _ => receiver,
         };
-        // NB: Arguments forwarded from the frame are as many as when the
-        //     forwarding was seen.
-        if arguments
-            .iter()
-            .any(|argument| matches!(argument, InlineValue::FrameArgument(_)))
-        {
+        let mut argument_values = ZoneVec::with_capacity_in(passed_argument_count as usize, self.work);
+        if matches!(argument_source, ArgumentSource::Frame) {
             let count = self.emit(Op::ArgumentCount, &[], Some(Repr::Int32));
             let count = self.tagged(count);
             self.emit_checked(
@@ -2486,11 +2857,19 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 &[count],
                 None,
             );
-        }
-        let mut argument_values = ZoneVec::with_capacity_in(arguments.len(), self.work);
-        for argument in arguments {
-            let value = self.inline_value(argument)?;
-            argument_values.push(value);
+            let arguments_base = self.function.layout.arguments_base();
+            for index in 0..passed_argument_count {
+                let index = self.int32_constant(index.cast_signed());
+                argument_values.push(self.emit_checked(
+                    Op::LoadArgument { arguments_base },
+                    &[index],
+                    Some(Repr::Tagged),
+                ));
+            }
+        } else {
+            for argument in arguments {
+                argument_values.push(self.inline_value(argument)?);
+            }
         }
         let argument_count = &passed_argument_count;
         let dst = &dst;
@@ -2501,7 +2880,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             caller_live.remove(slot);
         }
         let caller_frame_state = FrameState {
-            passed_argument_count: forwarded.then_some(passed_argument_count),
+            passed_argument_count: (!matches!(argument_source, ArgumentSource::Call)).then_some(passed_argument_count),
             ..self.new_frame_state(&caller_live, ResumeMode::ResumeAfter { dst: dst.raw() })
         };
         self.release_slot_set(caller_live);
@@ -2560,9 +2939,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             returns: ZoneVec::new_in(self.work),
             return_fresh_shapes: None,
             frame_bytes,
-            construct: construct.is_some(),
+            construct,
             new_target: construct.map(|_| new_target.unwrap_or(function.function)),
-            derived_construct,
         });
 
         // NB: Charge the callee before its nested calls can spend the same budget.
@@ -2599,6 +2977,17 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         Ok(Some(Flow::Continue))
     }
 
+    /// `value`, with the empty value made `undefined`, like returns do.
+    pub(super) fn empty_to_undefined(&mut self, value: NodeId) -> NodeId {
+        if self.graph.constant_value(value) == Some(value::EMPTY) {
+            return self.constant(value::UNDEFINED);
+        }
+        if self.graph.is_never_empty(value) {
+            return value;
+        }
+        self.emit(Op::EmptyToUndefined, &[value], Some(Repr::Tagged))
+    }
+
     /// Ends the current block of an inlined callee with a return of `value`
     /// to the continuation in the caller.
     pub(super) fn build_inline_return(
@@ -2607,12 +2996,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         empty_is_undefined: bool,
     ) -> Result<Flow, CompileFailure> {
         let call = self.function.inline.as_ref().expect("returns from inlined callees");
-        let construct_this = if call.derived_construct.is_some() {
+        let construct_this = if call.derived_construct().is_some() {
             // NB: The callee returns undefined only, once super() bound `this` (see
             //     `calls_super_once_before_returning()`), so the result is always `this`.
             Some(self.read(Operand::from_raw(THIS_VALUE_REGISTER))?)
         } else {
-            call.construct.then_some(call.this)
+            call.construct.map(|_| call.this)
         };
         let value = if let Some(this) = construct_this {
             // 10.2.2 [[Construct]] ( argumentsList, newTarget ), https://tc39.es/ecma262/#sec-ecmascript-function-objects-construct-argumentslist-newtarget
@@ -2622,12 +3011,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         } else if !empty_is_undefined {
             value
         } else {
-            match self.graph.constant_value(value) {
-                Some(value::EMPTY) => self.constant(value::UNDEFINED),
-                Some(_) => value,
-                None if self.graph.node(value).op.never_empty() => value,
-                None => self.emit(Op::EmptyToUndefined, &[value], Some(Repr::Tagged)),
-            }
+            self.empty_to_undefined(value)
         };
         let continuation = match self.function.inline.as_ref().and_then(|call| call.continuation) {
             Some(continuation) => continuation,
@@ -2654,13 +3038,21 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 }
 
-/// The callback a call of a builtin that takes callbacks passed it, which such builtins record as forwarded calls.
-fn forwarded_callback(feedback: &CallFeedbackSnapshot) -> Option<CallbackTarget> {
-    let forwarded = feedback
-        .forwarded
+/// The callback a call of a builtin that takes callbacks passed it, which such builtins record as forwarded calls, as
+/// the feedback of a call site whose single callee it is: the builtin's calls of its callback are built like the calls
+/// of such a site. Callbacks that were closures of one function are its callees like those of a site that saw them.
+fn forwarded_callback(snapshot: &Snapshot, feedback: &CallFeedbackSnapshot) -> Option<CallFeedbackSnapshot> {
+    let forwarded = snapshot
+        .optional(feedback.forwarded)
         .filter(|forwarded| forwarded.forwarding == Forwarding::Callback)?;
-    Some(CallbackTarget {
-        index: forwarded.inline_executable?,
-        closures: feedback.flags & call_feedback_flags::FORWARDED_CLOSURES != 0,
+    let closures = feedback.flags & call_feedback_flags::FORWARDED_CLOSURES != 0;
+    Some(CallFeedbackSnapshot {
+        target: Some(forwarded.target),
+        flags: if closures { call_feedback_flags::POLYMORPHIC } else { 0 },
+        inline_executable: forwarded.inline_executable,
+        direct_call: forwarded.direct_call,
+        native_call: forwarded.native_call,
+        target_intrinsic: forwarded.target_intrinsic,
+        ..CallFeedbackSnapshot::default()
     })
 }

@@ -7,16 +7,15 @@
 
 //! AudioTrackList, https://html.spec.whatwg.org/multipage/media.html#audiotracklist
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libjs_rust::api::{GcRefCell, RecordedCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::audio_track::AudioTrack;
@@ -25,7 +24,7 @@ use crate::html::audio_track::AudioTrack;
 #[derive(Trace)]
 pub(crate) struct AudioTrackList {
     event_target: CppEventTarget,
-    this: Cell<Option<Ref<AudioTrackList>>>,
+    this: RecordedCell<Option<Ref<AudioTrackList>>>,
     audio_tracks: GcRefCell<Vec<Ref<AudioTrack>>>,
 
     /// The media element whose list this is, if any.
@@ -38,18 +37,12 @@ impl Wrappable for AudioTrackList {
     }
 }
 
-impl GetTheParent for AudioTrackList {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl AudioTrackList {
     /// A new list, of the media element if any.
     pub(crate) fn create(vm: &Vm, media_element: Option<CppCell>) -> Ref<Self> {
         let list = allocate(vm, |_| Self {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             audio_tracks: GcRefCell::new(Vec::new()),
             media_element,
         });
@@ -94,7 +87,7 @@ impl AudioTrackList {
         true
     }
 
-    fn remove_all_tracks(&self, vm: &Vm) {
+    pub(crate) fn remove_all_tracks(&self, vm: &Vm) {
         for track in self.audio_tracks.borrow().iter() {
             track.set_enabled_value(vm, false);
             track.remove_audio_track_list(vm, self.this());
@@ -157,35 +150,8 @@ pub extern "C" fn web_rust_audio_track_list_event_target(list: &InterfaceCell) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_add_track(list: &InterfaceCell, track: &InterfaceCell) {
-    let vm = list.vm();
-    list.implementation::<AudioTrackList>()
-        .add_track(vm, track.object::<AudioTrack>());
-}
-
-/// Removes the track from the list, and answers whether the list had it.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_remove_track(list: &InterfaceCell, track: &InterfaceCell) -> bool {
-    let vm = list.vm();
-    list.implementation::<AudioTrackList>()
-        .remove_track(vm, track.object::<AudioTrack>())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_remove_all_tracks(list: &InterfaceCell) {
-    let vm = list.vm();
-    list.implementation::<AudioTrackList>().remove_all_tracks(vm);
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn web_rust_audio_track_list_length(list: &InterfaceCell) -> usize {
     list.implementation::<AudioTrackList>().audio_tracks.borrow().len()
-}
-
-/// The cell of the track at the index of the list, which is less than its length.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_item(list: &InterfaceCell, index: usize) -> *mut c_void {
-    cell_into_abi(list.implementation::<AudioTrackList>().audio_tracks.borrow()[index])
 }
 
 #[unsafe(no_mangle)]

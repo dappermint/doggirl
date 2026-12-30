@@ -23,7 +23,7 @@ use super::animation_playback_event::time_value_as_css_numberish;
 use super::keyframe_effect::KeyframeEffect;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::Wrappable;
-use crate::bindings::interface::{Inherits, Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_numeric_value::{AnyCSSNumericValue, CSSNumberish};
@@ -232,6 +232,17 @@ impl AnimationEffect {
 
     // https://www.w3.org/TR/web-animations-1/#dom-animationeffect-updatetiming
     pub(crate) fn update_timing(&self, _cx: &BrandedCallContext<'_>, timing: OptionalEffectTiming) -> WebIdlResult<()> {
+        // NB: An infinite iteration count has no meaning for an animation whose timeline is progress-based.
+        //     https://github.com/w3c/csswg-drafts/issues/11343
+        if timing.iterations.is_some_and(f64::is_infinite)
+            && self
+                .associated_animation()
+                .is_some_and(|animation| animation.has_progress_based_timeline())
+        {
+            return Err(Exception::type_error(
+                "The iteration count of an animation with a progress-based timeline cannot be infinite",
+            ));
+        }
         self.update_the_timing_properties(timing)
     }
 
@@ -381,7 +392,7 @@ impl Deref for AnyAnimationEffect {
     fn deref(&self) -> &AnimationEffect {
         match self {
             Self::AnimationEffect(effect) => effect,
-            Self::KeyframeEffect(effect) => effect.parent(),
+            Self::KeyframeEffect(effect) => effect,
         }
     }
 }

@@ -12,6 +12,7 @@ use crate::code::Repr;
 use crate::ir::{NodeId, value};
 use crate::snapshot::{ClassIdRange, DirectGetter, FieldKind, WrapperLink, WrapperOffsets, direct_getter_repr};
 use libjs_abi::direct_getter::DirectIndexedGetter;
+use libjs_abi::host_member::HostReceiver;
 
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     fn branch_class_id(&mut self, cell: Gpr, class: ClassIdRange, condition: Condition, target: Label) {
@@ -68,13 +69,18 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             return;
         }
 
+        self.check_host_class(receiver, class.host, class.subclasses, slow);
+    }
+
+    /// Branches to `slow` unless the host class of the platform object at `receiver` is `host`, or, with
+    /// `subclasses`, derives from it.
+    fn check_host_class(&mut self, receiver: Gpr, host: u64, subclasses: bool, slow: Label) {
         let layout = self.runtime.layout;
         let scratch = self.pinned.scratch;
         self.masm
             .load64(scratch, &Address::new(receiver, layout.host_object_host_class as i32));
-        if !class.subclasses {
-            self.masm
-                .branch64_imm(Condition::NotEqual, scratch, class.host as i64, slow);
+        if !subclasses {
+            self.masm.branch64_imm(Condition::NotEqual, scratch, host as i64, slow);
             return;
         }
 
@@ -82,8 +88,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let check = self.masm.new_label();
         let valid = self.masm.new_label();
         self.masm.bind(check);
-        self.masm
-            .branch64_imm(Condition::Equal, scratch, class.host as i64, valid);
+        self.masm.branch64_imm(Condition::Equal, scratch, host as i64, valid);
         self.masm
             .load64(scratch, &Address::new(scratch, layout.host_class_parent as i32));
         self.masm.branch64_imm(Condition::NotEqual, scratch, 0, check);
@@ -91,8 +96,29 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(valid);
     }
 
+    /// Branches to `slow` unless the object at `receiver` passes the receiver check of a member of a host interface
+    /// (see `HostReceiver`): the check of a direct getter of that class. Clobbers `temp`.
+    pub(super) fn check_host_receiver(&mut self, receiver: Gpr, check: HostReceiver, temp: Gpr, slow: Label) {
+        self.check_platform_object(receiver, slow);
+        match check {
+            HostReceiver::HostClass(class) => {
+                self.check_host_class(receiver, class.address() as u64, true, slow);
+            }
+            HostReceiver::Node(ids) => {
+                self.load_implementation(receiver, self.runtime.layout.host_object_wrappable, temp, slow);
+                let range = ClassIdRange {
+                    offset: ids.offset,
+                    first: ids.first,
+                    last: ids.first.wrapping_add(ids.span),
+                };
+                self.branch_class_id(temp, range, Condition::Above, slow);
+            }
+        }
+    }
+
     /// Share the storage selection and validity checks between `length` and indexed reads.
-    /// Without an index, return the length. Otherwise return the unwrapped cell at that index.
+    /// Without an index, return the length. Otherwise return the unwrapped cell at that index,
+    /// or go to `past_end` where the collection knows its length and the index is not below it.
     fn load_indexed_storage(
         &mut self,
         getter: &DirectIndexedGetter,
@@ -100,34 +126,31 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         index: Option<Gpr>,
         output: Gpr,
         slow: Label,
+        past_end: Option<Label>,
     ) {
         let field = |offset: u32| Address::new(implementation, offset as i32);
-        let scratch = self.pinned.scratch;
         let done = self.masm.new_label();
+        let current = self.masm.new_label();
         if let Some(fixed) = getter.fixed {
-            let cached = self.masm.new_label();
             self.masm.load8(output, &field(fixed.flags));
             self.masm
-                .branch_test32(Condition::Zero, output, u32::from(fixed.mask), cached);
-            self.masm.load32(output, &field(fixed.length));
-            if let Some(index) = index {
-                self.masm.branch32(Condition::AboveOrEqual, index, output, slow);
-                self.masm.load64(output, &field(fixed.items));
-                self.masm.move32(scratch, index);
-                self.masm
-                    .load64(output, &Address::indexed(output, scratch, Scale::Eight, 0));
-            }
-            self.masm.jump(done);
-            self.masm.bind(cached);
+                .branch_test32(Condition::NonZero, output, u32::from(fixed.mask), current);
         }
 
-        self.masm
-            .branch_test8_memory(Condition::NonZero, &field(getter.extra_state), slow);
         self.masm.move_imm64(output, getter.current_generation);
         self.masm.load64(output, &Address::new(output, 0));
         self.masm
             .branch64_memory(Condition::NotEqual, &field(getter.generation), output, slow);
+        self.masm.bind(current);
         if let Some(index) = index {
+            if let Some(past_end) = past_end {
+                let unknown = self.masm.new_label();
+                self.masm
+                    .branch32_memory_imm(Condition::Equal, &field(getter.length), -1, unknown);
+                self.masm
+                    .branch32_memory(Condition::BelowOrEqual, &field(getter.length), index, past_end);
+                self.masm.bind(unknown);
+            }
             let array = self.masm.new_label();
             self.masm.load64(output, &field(getter.items));
             self.masm.branch64_imm(Condition::NotEqual, output, 0, array);
@@ -141,8 +164,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 .branch32_memory_imm(Condition::Equal, &field(getter.length), -1, slow);
             self.masm
                 .branch32_memory(Condition::BelowOrEqual, &field(getter.length), index, slow);
-            self.masm.move32(scratch, index);
-            self.emit_load_compressed_cell_or_branch(output, &Address::indexed(output, scratch, Scale::Four, 0), slow);
+            let item = M::address_with_extended_index32(output, index, Scale::Four, 0);
+            self.emit_load_compressed_cell_or_branch(output, &item, slow);
         } else {
             self.masm.load32(output, &field(getter.length));
         }
@@ -162,24 +185,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     fn load_result_wrapper(&mut self, implementation: Gpr, wrappers: WrapperOffsets, output: Gpr, slow: Label) {
         self.load_main_world_wrapper(implementation, wrappers, output, slow);
         self.masm.branch64_imm(Condition::Equal, output, 0, slow);
-        let scratch = self.pinned.scratch;
-        self.masm
-            .load16(scratch, &Address::new(output, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::NonZero,
-            scratch,
-            u32::from(self.runtime.layout.object_flag_is_global_object),
+            output,
+            self.runtime.layout.object_flag_is_global_object,
             slow,
         );
     }
 
-    /// Follow the implementation link, branching to `null` for an absent result or to `slow` if it needs
-    /// to be created. On success `implementation` holds the cell whose wrapper is the result.
-    fn load_wrapper_link(
+    /// Follow the implementation link and load the wrapper of the cell it ends at, branching to `null` for an absent
+    /// result or to `slow` if it needs to be created. Clobbers `implementation`.
+    fn load_linked_wrapper(
         &mut self,
         receiver: Gpr,
         descriptor: &DirectGetter,
         implementation: Gpr,
+        output: Gpr,
         null: Label,
         slow: Label,
     ) {
@@ -187,11 +208,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let value = field(implementation, descriptor.field.offset);
         if descriptor.field.kind == FieldKind::Pointer {
             self.masm.load64(implementation, &value);
-            if let WrapperLink::Lazy { offset } = descriptor.field.link {
+            if let WrapperLink::Lazy { offset, wrapper } = descriptor.field.link {
                 self.masm.branch64_imm(Condition::Equal, implementation, 0, slow);
                 self.emit_load_compressed_cell_or_branch(implementation, &field(implementation, offset), slow);
+                self.masm.load64(output, &field(implementation, wrapper));
+                self.masm.branch64_imm(Condition::Equal, output, 0, slow);
             } else {
                 self.masm.branch64_imm(Condition::Equal, implementation, 0, null);
+                self.load_result_wrapper(implementation, descriptor.wrappers, output, slow);
             }
             return;
         }
@@ -216,6 +240,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 }
             }
         }
+        self.load_result_wrapper(implementation, descriptor.wrappers, output, slow);
     }
 
     pub(super) fn emit_specialized_getter(&mut self, node: NodeId, descriptor: &DirectGetter) {
@@ -289,7 +314,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                         .expect("an indexed length needs indexed storage");
                     assert!(getter.classes.contains(&descriptor.class.host));
                     assert_eq!(descriptor.field.offset, getter.length);
-                    self.load_indexed_storage(getter, implementation, None, output, slow);
+                    self.load_indexed_storage(getter, implementation, None, output, slow, None);
                 } else {
                     self.masm.load32(output, &value);
                 }
@@ -297,14 +322,17 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm.branch_test32(Condition::Negative, output, u32::MAX, slow);
             }
             FieldKind::Pointer | FieldKind::CompressedPointer => {
-                let wrappers = descriptor.wrappers;
                 let done = self.masm.new_label();
-                self.load_main_world_wrapper(implementation, wrappers, output, slow);
-                self.masm.branch64(Condition::NotEqual, output, receiver, slow);
+                if let Some(offset) = descriptor.receiver_wrapper {
+                    let wrapper = Address::new(implementation, offset as i32);
+                    self.masm.branch64_memory(Condition::NotEqual, &wrapper, receiver, slow);
+                } else {
+                    self.load_main_world_wrapper(implementation, descriptor.wrappers, output, slow);
+                    self.masm.branch64(Condition::NotEqual, output, receiver, slow);
+                }
 
                 let null = self.masm.new_label();
-                self.load_wrapper_link(receiver, descriptor, implementation, null, slow);
-                self.load_result_wrapper(implementation, wrappers, output, slow);
+                self.load_linked_wrapper(receiver, descriptor, implementation, output, null, slow);
                 self.box_object(output);
                 self.masm.jump(done);
 
@@ -316,7 +344,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Hit only for supported property indices. A miss can still find a property on the prototype.
-    pub(super) fn emit_direct_indexed_getter(&mut self, node: NodeId) {
+    /// With `reads_past_end`, an index past the known length reads undefined where the prototype
+    /// chain has no indexed property to find.
+    pub(super) fn emit_direct_indexed_getter(&mut self, node: NodeId, reads_past_end: bool) {
         let getter = self
             .runtime
             .direct_indexed_getter
@@ -344,11 +374,39 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(supported);
 
         self.load_implementation(receiver, getter.wrapper_implementation, implementation, slow);
-        self.load_main_world_wrapper(implementation, getter.wrappers, output, slow);
-        self.masm.branch64(Condition::NotEqual, output, receiver, slow);
-        self.load_indexed_storage(getter, implementation, Some(self.input(node, 1)), receiver, slow);
-        self.load_result_wrapper(receiver, getter.wrappers, output, slow);
+        self.masm.branch64_memory(
+            Condition::NotEqual,
+            &Address::new(implementation, getter.main_world_wrapper as i32),
+            receiver,
+            slow,
+        );
+        let past_end = reads_past_end.then(|| self.masm.new_label());
+        self.load_indexed_storage(
+            getter,
+            implementation,
+            Some(self.input(node, 1)),
+            receiver,
+            slow,
+            past_end,
+        );
+        self.load_result_wrapper(receiver, getter.item_wrappers, output, slow);
         self.box_object(output);
+        if let Some(past_end) = past_end {
+            // NB: Legacy platform objects have no own properties at array indices
+            //     that are not supported property indices, nor look them up as
+            //     named properties, so such a read reads the prototype chain.
+            //     The registration vouches for that; an own indexed property in
+            //     the receiver's storage still takes the slow path.
+            //     %Object.prototype% is an immutable prototype exotic object, so
+            //     the chain ends there.
+            self.masm.jump(done);
+            self.masm.bind(past_end);
+            self.emit_unbox_cell(receiver, self.input(node, 0));
+            self.branch_if_indexed_properties(receiver, slow);
+            self.branch_unless_any_plain_prototype(receiver, implementation, slow);
+            self.branch_unless_plain_prototype(implementation, self.runtime.object_prototype, implementation, slow);
+            self.masm.move_imm64(output, value::UNDEFINED);
+        }
         self.bind_probe_failure(output, value::EMPTY, failure, done);
     }
 }

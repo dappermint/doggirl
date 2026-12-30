@@ -102,8 +102,9 @@ fn buffered_scan_reports_completeness_even_if_time_ranges_do_not_change() {
             duration: Duration::from_seconds(1),
             ..DemuxerScanState::default()
         }),
-    );
-    scan.set_change_handler(event_loop.handle(), Some(Box::new(|| {})));
+    )
+    .unwrap();
+    scan.set_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
     pump_until_deadline(&event_loop, || scan.main_thread_state().duration == Duration::zero());
     assert_eq!(scan.main_thread_state().duration, Duration::from_seconds(1));
     assert!(!scan.main_thread_state().resource_is_complete);
@@ -142,8 +143,9 @@ fn close_during_buffered_scan_requires_another_pass() {
                 }
             }
         }),
-    );
-    scan.set_change_handler(event_loop.handle(), Some(Box::new(|| {})));
+    )
+    .unwrap();
+    scan.set_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
     pump_until_deadline(&event_loop, || !scan.main_thread_state().resource_is_complete);
     assert!(scan.main_thread_state().resource_is_complete);
     assert!(scan.main_thread_state().duration >= Duration::from_seconds(2));
@@ -168,8 +170,9 @@ fn expected_size_changes_request_buffered_scans() {
             reached_end_of_stream: availability.closing_bytes_are_available(),
             ..DemuxerScanState::default()
         }),
-    );
-    scan.set_change_handler(event_loop.handle(), Some(Box::new(|| {})));
+    )
+    .unwrap();
+    scan.set_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
     let await_size = |size: u64| {
         let duration = Duration::from_seconds(size as i64);
         pump_until_deadline(&event_loop, || scan.main_thread_state().duration != duration);
@@ -227,8 +230,9 @@ fn eviction_during_scan_does_not_change_its_availability_snapshot() {
                 }
             }
         }),
-    );
-    scan.set_change_handler(event_loop.handle(), Some(Box::new(|| {})));
+    )
+    .unwrap();
+    scan.set_change_handler(event_loop.handle(), Some(Box::new(|_| {})));
     pump_until_deadline(&event_loop, || {
         scan.main_thread_state().duration < Duration::from_seconds(2)
     });
@@ -415,6 +419,24 @@ fn add_overlapping_chunks() {
     for (i, byte) in buffer.iter().enumerate() {
         assert_eq!(*byte, i as u8);
     }
+}
+
+#[test]
+fn overlapping_chunks_keep_the_bytes_already_buffered() {
+    let stream = IncrementallyPopulatedStream::create_empty();
+
+    stream.add_chunk_at(0, &[0xAA; 10]);
+    stream.add_chunk_at(20, &[0xCC; 10]);
+    stream.add_chunk_at(5, &[0xBB; 20]);
+
+    let mut cursor = stream.create_cursor();
+    let mut buffer = [0u8; 30];
+    let bytes_read = cursor.read_into(&mut buffer).unwrap();
+
+    assert_eq!(bytes_read, 30);
+    assert_eq!(buffer[..10], [0xAA; 10]);
+    assert_eq!(buffer[10..20], [0xBB; 10]);
+    assert_eq!(buffer[20..], [0xCC; 10]);
 }
 
 #[test]
@@ -652,6 +674,60 @@ fn redundant_chunk_within_existing_chunk_at_nonzero_offset() {
     for (i, byte) in buffer.iter().enumerate() {
         assert_eq!(*byte, (100 + i) as u8);
     }
+}
+
+fn expect_close_keeps_every_byte_after_a_late_redundant_chunk(stream: &IncrementallyPopulatedStream, data: &[u8]) {
+    stream.add_chunk_at(0, data);
+    stream.add_chunk_at(10, &data[10..20]);
+    stream.close();
+    assert_eq!(stream.size(), data.len() as u64);
+
+    let mut cursor = stream.create_cursor();
+    cursor.seek(20, StreamSeekMode::SetPosition).unwrap();
+    let mut buffer = vec![0u8; data.len() - 20];
+    assert_eq!(cursor.read_into(&mut buffer).unwrap(), buffer.len());
+    assert_eq!(buffer, data[20..]);
+}
+
+#[test]
+fn close_keeps_the_expected_size_after_a_late_redundant_chunk() {
+    let data = make_test_data(100);
+    let stream = IncrementallyPopulatedStream::create_empty();
+    stream.set_expected_size(data.len() as u64);
+    expect_close_keeps_every_byte_after_a_late_redundant_chunk(&stream, &data);
+}
+
+#[test]
+fn close_ends_a_stream_of_unknown_size_after_its_furthest_chunk() {
+    let data = make_test_data(100);
+    let stream = IncrementallyPopulatedStream::create_empty();
+    expect_close_keeps_every_byte_after_a_late_redundant_chunk(&stream, &data);
+}
+
+#[test]
+fn reading_at_the_end_of_a_closed_stream_past_its_last_chunk_ends_the_stream() {
+    let stream = IncrementallyPopulatedStream::create_empty();
+    stream.add_chunk_at(0, &make_test_data(100));
+    stream.set_expected_size(150);
+    stream.close();
+
+    let mut cursor = stream.create_cursor();
+    cursor.seek(150, StreamSeekMode::SetPosition).unwrap();
+    let read_blocked = Arc::new(AtomicBool::new(false));
+    cursor
+        .control()
+        .set_blocked_change_handler(Some(record_blocked_state(&read_blocked)));
+
+    let thread = spawn_thread("TestReadAtClosedEnd", move || {
+        let mut buffer = [0u8; 10];
+        error_category(&cursor.read_into(&mut buffer))
+    });
+    while !thread.is_finished() && !read_blocked.load(Ordering::SeqCst) {
+        std::hint::spin_loop();
+    }
+    // Release a read that is waiting so that the assertion below can report it.
+    stream.make_missing_data_permanently_unavailable();
+    assert_eq!(thread.join().unwrap(), Some(DecoderErrorCategory::EndOfStream));
 }
 
 #[test]
@@ -1169,6 +1245,35 @@ fn idling_stops_the_request_once_no_read_is_waiting() {
     stream.set_may_idle(true);
     event_loop.pump();
     assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_chunk_near_the_largest_offset_does_not_restart_the_request_for_a_read_behind_it() {
+    let event_loop = ManuallyPumpedEventLoop::create();
+
+    let stream = IncrementallyPopulatedStream::create_empty();
+    let (requests, callback) = record_requests();
+    stream.set_data_request_callback(event_loop.handle(), Some(callback));
+    stream.add_chunk_at(0, &make_test_data(100));
+
+    stream.add_chunk_at(u64::MAX - 10, &[0; 5]);
+
+    // The data arriving near the largest offset is far past the read, so the read waits on the initial fetch.
+    let mut cursor = stream.create_cursor();
+    let control = cursor.control();
+    cursor.seek((2 * MIB) as i64, StreamSeekMode::SetPosition).unwrap();
+    let read_blocked = Arc::new(AtomicBool::new(false));
+    control.set_blocked_change_handler(Some(record_blocked_state(&read_blocked)));
+    let thread = spawn_thread("TestRead", move || {
+        let mut buffer = [0u8; 10];
+        cursor.read_into(&mut buffer)
+    });
+    spin_until_set(&read_blocked);
+    event_loop.pump();
+    assert!(requests.lock().unwrap().is_empty());
+
+    control.abort();
+    assert!(thread.join().unwrap().is_err());
 }
 
 #[test]

@@ -14,10 +14,11 @@
 //! before the header of its attribute list, which only the lists of elements that have a map have. So an element whose
 //! attribute is removed or replaced finds the Attr node to detach from it in Rust, where it has one.
 //!
-//! An Attr node keeps its name, its value and its element in an [`AttrCore`], which DOM::Attr embeds. The value it keeps
+//! An Attr node keeps its name, its value and its element in an [`AttrCore`]. The value it keeps
 //! is the attribute's while it has no element: an Attr node with an element reads its value from the element's
 //! attribute list, which is where the value changes.
 
+use crate::dom::entry_node::EntryNode;
 use core::mem::offset_of;
 use core::ptr::NonNull;
 
@@ -40,13 +41,12 @@ use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::StringField;
 use super::strings::units_contain_ascii_uppercase;
-use super::strings::units_equal_ascii;
 use super::strings::units_start_with_ascii;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The state of an Attr node beyond that of every node, which C++ embeds in DOM::Attr as its only storage of it.
+/// The state of an Attr node beyond that of every node.
 /// https://dom.spec.whatwg.org/#concept-attribute
 #[derive(Trace)]
 #[repr(C)]
@@ -158,7 +158,7 @@ pub(super) fn attr_value(main_thread: &mut MainThread<'_>, core: &AttrCore) -> a
     let element = unsafe { NodeRef::from_pointer(element) };
     let name = core.qualified_name.parts();
     attributes::synchronize_attribute(main_thread, element, || {
-        name.namespace().is_none() && units_equal_ascii(name.local_name().units(), "style")
+        name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("style")
     });
     let attribute = element
         .element_core()
@@ -289,23 +289,6 @@ fn replace_attribute_node(
     attributes::release_qualified_name(main_thread, old_name);
 }
 
-/// The value of the Attr node `attr`, whose reference passes to the caller, for DOM::Attr.
-/// https://dom.spec.whatwg.org/#concept-attribute-value
-///
-/// # Safety
-///
-/// `attr` must be a live Attr node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_attr_value(attr: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, attr) = unsafe { main_thread_and_node(attr) };
-    attr_value(
-        &mut main_thread,
-        attr.attr_core().expect("an Attr node has an Attr core"),
-    )
-    .into_raw()
-}
-
 /// The core of the Attr node `attr`.
 #[inline(always)]
 fn core_of(attr: &NodeRef) -> &AttrCore {
@@ -341,24 +324,24 @@ pub(super) fn ensure_attribute_node_at(main_thread: &mut MainThread<'_>, element
     attr
 }
 
-/// The XLink namespace.
-/// https://infra.spec.whatwg.org/#xlink-namespace
-const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
-
 /// Whether getting the Trusted Type data for an attribute named `name` can find data, on some element: where the name
 /// has no namespace and its local name can be that of an event handler content attribute, or the name is in the table
 /// of the algorithm.
 /// https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-data-for-attribute
 fn trusted_type_data_can_exist(name: &QualifiedNameImpl) -> bool {
-    let local_name_is = |ascii: &str| units_equal_ascii(name.local_name().units(), ascii);
+    let local_name = name.local_name().raw_identity();
     match name.namespace() {
         None => {
             units_start_with_ascii(name.local_name().units(), "on")
-                || local_name_is("srcdoc")
-                || local_name_is("src")
-                || local_name_is("href")
+                || matches!(
+                    local_name,
+                    ak::fly_string_raw!("srcdoc") | ak::fly_string_raw!("src") | ak::fly_string_raw!("href")
+                )
         }
-        Some(namespace) => units_equal_ascii(namespace.units(), XLINK_NAMESPACE) && local_name_is("href"),
+        Some(namespace) => {
+            namespace.raw_identity() == crate::namespace::XLINK.raw_identity()
+                && local_name == ak::fly_string_raw!("href")
+        }
     }
 }
 
@@ -396,7 +379,7 @@ fn change_attribute_node(
     // NB: Script may have changed the declarations of the element's inline style since they were last written to its
     //     style attribute, which they are first, so that changing the attribute replaces what they wrote.
     attributes::synchronize_attribute(main_thread, element, || {
-        name.namespace().is_none() && units_equal_ascii(name.local_name().units(), "style")
+        name.namespace().is_none() && name.local_name().raw_identity() == ak::fly_string_raw!("style")
     });
     let index = element
         .element_core()
@@ -553,20 +536,6 @@ pub(super) fn named_node_map_item(main_thread: &mut MainThread<'_>, element: Nod
     Some(ensure_attribute_node_at(main_thread, element, index))
 }
 
-/// The Attr node for the attribute at `index` of the element's attribute list, if it has one there, for DOM::Element.
-///
-/// # Safety
-///
-/// `element` must be a live element with a NamedNodeMap, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_named_node_map_item(element: &NodeCell, index: usize) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    let attr = named_node_map_item(&mut main_thread, element, index)?;
-    // SAFETY: The NamedNodeMap of the element holds the node.
-    Some(unsafe { &*core::ptr::from_ref(attr.cell()) })
-}
-
 /// Whether to remove the attribute that getting an attribute finds, as removing an attribute by name or by namespace
 /// and local name does, or to only get it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,14 +601,9 @@ pub(super) fn named_node_map_supported_property_names(
 
 /// Gives the attribute list of `element` a field for the element's NamedNodeMap, and answers it, laid out as a
 /// GC::Member<DOM::NamedNodeMap>, for C++ to store the map it makes in.
-///
-/// # Safety
-///
-/// `element` must be a live element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_ensure_attribute_map_slot(element: &NodeCell) -> NonNull<u32> {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_dom_element_ensure_attribute_map_slot(element: EntryNode<'_>) -> NonNull<u32> {
+    let (_, element) = element.enter();
     let slot = element
         .element_core()
         .expect("only an element has a NamedNodeMap")

@@ -110,6 +110,14 @@ impl AnimationRecord {
         events
     }
 
+    /// Whether the animation is a transition that was canceled before any animation frame saw it run, so that no frame
+    /// establishes an event for it.
+    pub(crate) fn is_canceled_transition_without_events(&self) -> bool {
+        matches!(self.kind(), AnimationKind::CssTransition(_))
+            && self.css_transition().previous_phase == TransitionPhase::Idle
+            && self.playback().is_idle_at_any_timeline_time()
+    }
+
     // https://drafts.csswg.org/css-transitions-2/#event-dispatch
     fn establish_transition_events(&mut self, events: &mut CssEvents) {
         let previous_phase = self.css_transition().previous_phase;
@@ -148,6 +156,12 @@ impl AnimationRecord {
                 timing::resolve_timing(effect_timing, current_time, Some(&playback), sample.as_ref()).phase,
             ),
         };
+
+        // NB: One that script revived sends its element no events as it runs, only the cancel event it owed before.
+        if self.is_revived_by_script() && transition_phase != TransitionPhase::Idle {
+            self.css_transition_mut().previous_phase = TransitionPhase::Idle;
+            return;
+        }
 
         // The target for a transition event is the transition’s owning element. If there is no owning element,
         // no transition events are dispatched.
@@ -234,6 +248,11 @@ impl AnimationRecord {
         };
         let resolved = timing::resolve_timing(&effect_timing, current_time, Some(&playback), sample.as_ref());
         let current_phase = resolved.phase;
+        // NB: One that script revived sends its element no events as it runs, only the cancel event it owed before.
+        if self.is_revived_by_script() && current_phase != AnimationEffectPhase::Idle {
+            effect.borrow_mut().previous_phase = AnimationEffectPhase::Idle;
+            return;
+        }
         let current_iteration = timing::current_iteration(&effect_timing, &resolved).unwrap_or(0.0);
         let zero = self.zero_time();
 
@@ -338,6 +357,8 @@ mod tests {
             provisional: false,
             initial_ready_time: None,
             adopted_from_lane: false,
+            dropped_by_style: false,
+            revived_by_script: false,
             effect_started_with: None,
         }));
         animation.borrow_mut().set_owning_element(Some(OwningElement {

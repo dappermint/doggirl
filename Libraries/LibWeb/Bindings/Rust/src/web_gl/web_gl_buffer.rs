@@ -9,11 +9,13 @@
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use super::buffer_kind::{BufferKind, KindOfFirstBinding};
+use super::object_memory::ObjectKind;
 use super::state::ContextState;
 use super::web_gl_object::WebGLObject;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WebGLBuffer {
     object: WebGLObject,
     #[gc(untraced)]
@@ -24,13 +26,21 @@ impl Wrappable for WebGLBuffer {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
     }
-}
 
-impl Inherits<WebGLObject> for WebGLBuffer {
-    fn parent(&self) -> &WebGLObject {
-        &self.object
+    const OWNS_EXTERNAL_MEMORY: bool = true;
+
+    fn external_memory_size(&self) -> usize {
+        self.object.memory_size()
+    }
+
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.object.finalize(ObjectKind::Buffer);
     }
 }
+
+inherits!(WebGLBuffer, WebGLObject, object);
 
 impl WebGLBuffer {
     pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> {

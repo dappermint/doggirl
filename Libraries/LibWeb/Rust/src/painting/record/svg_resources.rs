@@ -196,6 +196,48 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let Some(resource_box) = self.first_child_paintable_of_kind(target, resource_kind) else {
             return;
         };
+        self.record_svg_resource_box_content(
+            target,
+            resource_box,
+            draws_clip_path_geometry,
+            producer,
+            target_to_enclosing_space,
+            consumer_clip_rect,
+        );
+    }
+
+    /// Records the content of `mask_box`, the box of the SVG mask that a mask layer of `target`, a CSS box, names, as
+    /// the image of that layer: clipped to its masking area.
+    pub(crate) fn record_css_mask_layer_svg_mask(&mut self, target: NodeSlotId, mask_box: NodeSlotId) {
+        let Some(area) = crate::painting::svg_masking::css_box_mask_area(self.source, target, mask_box) else {
+            return;
+        };
+        if area.is_empty() {
+            return;
+        }
+        let area = area.in_space(self.space_inside(target));
+        let device_area = self.converter.enclosing_device_rect(area).to_float();
+        self.record_with_inline_clips(&[PendingInlineClip::intersecting_float_rect(device_area)], |this| {
+            this.record_svg_resource_box_content(
+                target,
+                mask_box,
+                false,
+                "svg-mask-layer",
+                AffineTransform::identity(),
+                device_area,
+            );
+        });
+    }
+
+    fn record_svg_resource_box_content(
+        &mut self,
+        target: NodeSlotId,
+        resource_box: NodeSlotId,
+        draws_clip_path_geometry: bool,
+        producer: &'static str,
+        target_to_enclosing_space: AffineTransform,
+        consumer_clip_rect: FloatRect,
+    ) {
         let content_units_object_bbox =
             crate::painting::paintable_geometry::committed_svg_resource_content_units_are_object_bounding_box(
                 self.source,
@@ -211,8 +253,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
             scale_affine_for_device_pixels(content_units_transform_in_recorded_space, device_scale);
         let mut target_to_enclosing_space = target_to_enclosing_space;
         if crate::painting::style_queries::is_clipped_as_css_box(self.source, target) {
-            // A CSS box records in absolute layout pixels.
-            let origin = crate::painting::paintable_geometry::absolute_border_box_rect(self.source, target).location();
+            // A CSS box records in its space, where its border box can lie anywhere.
+            let origin = self.border_box_rect(target).location();
             target_to_enclosing_space = multiply_affine(
                 target_to_enclosing_space,
                 AffineTransform {
@@ -253,6 +295,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             .node_style_if_live(paintable)
             .expect("the mask recording target holds a live layout node");
         let is_root_element = crate::painting::style_queries::node_is_root_element(layout_arena, paintable);
+        let space = self.space_inside(paintable);
         // A mask's output is coverage rather than color anyone sees, and a luminance mask's lightness is its alpha,
         // so force-dark stays out of it.
         let suspended_force_dark = self.recorder.suspend_force_dark();
@@ -261,6 +304,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             let inputs = BackgroundPaintInputs {
                 part,
                 resolved: resolve_mask_layers(self, paintable, style, area.rect),
+                color_animation_effect: None,
                 // https://drafts.csswg.org/css-backgrounds-3/#corner-clipping
                 // Although border images are not affected by border-radius, other effects that clip painting or event
                 // handling to the border, padding, or content edge must clip to their respective curves.
@@ -268,6 +312,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 image_rendering: crate::css::css_enums::image_rendering::AUTO,
                 is_root_element,
                 visible_device_rect: None,
+                style_on_line: None,
             };
             paint_background_slice(self, paintable, inputs, slice);
         };
@@ -280,15 +325,17 @@ impl<O: Observer> PaintRecorder<'_, O> {
             crate::painting::record::paint::inline_box::for_each_background_piece(
                 layout_arena,
                 paintable,
+                space,
                 &mut paint_piece,
             );
             crate::painting::client_rects::for_each_interrupting_block_rect(layout_arena, paintable, |rect| {
-                paint_piece(BackgroundPart::Box, BackgroundBox::square(rect), None);
+                paint_piece(BackgroundPart::Box, BackgroundBox::square(rect.in_space(space)), None);
             });
         }
         if !painted_piece {
             let area = BackgroundBox {
-                rect: crate::painting::paintable_geometry::absolute_border_box_rect(layout_arena, paintable),
+                rect: crate::painting::paintable_geometry::page_border_box_rect(layout_arena, paintable)
+                    .in_space(space),
                 radii: border_radii_data(style, layout_arena, paintable),
             };
             paint(BackgroundPart::Box, area, None);
@@ -321,7 +368,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             crate::painting::paintable_geometry::committed_border(self.source, paintable),
             border::ALL_PIECE_EDGES,
         );
-        let border_box_rect = crate::painting::paintable_geometry::absolute_border_box_rect(self.source, paintable);
+        let border_box_rect = self.border_box_rect(paintable);
         border_image::paint_nine_piece_image(
             self,
             paintable,
@@ -390,7 +437,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
     /// Records the document of an SVG image, whose viewport is `viewport`, as the content of an SVG resource is
     /// recorded: under no visual context, with the transforms, clips and effects of its boxes in the records.
     pub(crate) fn record_svg_image_document(&mut self, viewport: NodeSlotId) {
-        let consumer_clip_rect = self.inputs.bitmap_rect.to_float();
+        let consumer_clip_rect = self.inputs.bitmap_rect().to_float();
         let walk = SvgResourceWalk {
             enclosing_context: self.recorder.accumulated_visual_context(),
             draws_clip_path_geometry: false,
@@ -542,6 +589,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             let viewport_transform_data = compute_svg_viewport_transform_data(
                 self.source,
                 svg_box,
+                self.space_inside(svg_box),
                 svg_viewport_transform,
                 self.inputs.device_pixels_per_css_pixel,
             );

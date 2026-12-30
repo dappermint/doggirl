@@ -152,7 +152,6 @@ fn property_values_are_transitionable(
                 unsafe { &*new_value },
                 0.5,
             )
-            .value
             .is_some();
     }
     let animation_type = crate::css::property_metadata::property_animation_type(property_id);
@@ -168,15 +167,19 @@ fn property_values_are_transitionable(
         return true;
     }
 
-    let result = crate::css::animation::interpolate_value(
-        Some(context),
-        property_id,
-        unsafe { &*old_value },
-        unsafe { &*new_value },
-        0.5,
-    );
-    assert!(result.handled);
-    result.value.is_some()
+    // SAFETY: The transition step keeps both computed values alive for the comparison.
+    let (old_value, new_value) = unsafe { (&*old_value, &*new_value) };
+    if property_id == crate::css::property_metadata::property_id::TRANSFORM
+        && crate::css::animation::can_interpolate_matching_transforms(old_value, new_value)
+    {
+        return true;
+    }
+    // OPTIMIZATION: Two legacy sRGB colors always interpolate.
+    if crate::css::animation::are_legacy_srgb_colors(old_value, new_value) {
+        return true;
+    }
+
+    crate::css::animation::interpolate_value(Some(context), property_id, old_value, new_value, 0.5).is_some()
 }
 
 pub(crate) fn values_equal(first: *const StyleValueData, second: *const StyleValueData) -> bool {
@@ -279,12 +282,14 @@ fn decide_transition(
     if input.has_running_transition && existing_end_value_differs {
         // 1. If the current value of the property in the running transition is equal to the value of the property in the after-change style, or if
         //    these two values are not transitionable, then implementations must cancel the running transition.
+        if values_equal(input.current_value, input.after_change_value) || !can_transition_from(input.current_value) {
+            action.kind = FfiTransitionActionKind::Cancel;
+            return action;
+        }
+
         // 2. Otherwise, if the combined duration is less than or equal to 0s, or if the current value of the property in the running transition is
         //    not transitionable with the value of the property in the after-change style, then implementations must cancel the running transition.
-        if values_equal(input.current_value, input.after_change_value)
-            || combined_duration <= 0.0
-            || !can_transition_from(input.current_value)
-        {
+        if combined_duration <= 0.0 {
             action.kind = FfiTransitionActionKind::Cancel;
             return action;
         }
@@ -431,9 +436,9 @@ fn prepare_transition_values(
             _ => None,
         })
     {
-        property.before_change_value = entry.value_pointer();
-        property.after_change_value = entry.value_pointer();
-        let originates_from_current_color = value_is_current_color(entry.value_pointer());
+        property.before_change_value = entry.value.pointer();
+        property.after_change_value = entry.value.pointer();
+        let originates_from_current_color = value_is_current_color(entry.value.pointer());
         if property.has_running_transition {
             property.current_value = computed_value(after_longhands, after_overlay, property.property_id);
         }
@@ -461,260 +466,12 @@ pub(crate) struct TransitionDecision {
     /// The target's style node, where the target is an element: only an element's own record inherits from its
     /// inheritance parent.
     pub(crate) element: Option<crate::css::style::tree::StyleNodeID>,
-}
-
-/// Lock-free, allocation-free fast check over two un-overlaid records when the target has no
-/// existing transitions and no ancestor animations: returns `true` when the style change cannot
-/// start any transition, avoiding retaining `Arc<Record>` or entering the style engine.
-pub(crate) fn is_noop_without_engine_unoverlaid_records(
-    before: &crate::css::style::pipeline::Record,
-    after: &crate::css::style::pipeline::Record,
-) -> bool {
-    if std::ptr::eq(before, after) {
-        return true;
-    }
-    let after_longhands = crate::css::style::ViewLonghands::of_record(after);
-    if !same_custom_properties(before, after)
-        && crate::css::style_compute::has_active_custom_property_transition(after_longhands)
-    {
-        return false;
-    }
-    let before_longhands = crate::css::style::ViewLonghands::of_record(before);
-    let to_compare = before_longhands
-        .shared_with(after_longhands)
-        .longhands_to_compare(Default::default());
-    !crate::css::style_compute::has_active_changed_longhand_transition(
-        before_longhands,
-        after_longhands,
-        Some(&to_compare),
-        values_equal,
-    )
+    /// The style node of the element the target originates from, where the target is a pseudo-element that inherits
+    /// from it, which highlight pseudo-elements do not.
+    pub(crate) originating_element: Option<crate::css::style::tree::StyleNodeID>,
 }
 
 impl TransitionDecision {
-    /// Lock-free Main-Thread decision when no ancestor animations are active and no custom-property or
-    /// percentage-based `transform` transition needs the style engine or layout reference box.
-    pub(crate) fn try_decide_without_engine(
-        before_record: &crate::css::style::pipeline::Record,
-        after_record: &crate::css::style::pipeline::Record,
-        existing: &[FfiExistingTransition],
-        length_inputs: crate::css::style::engine_sample::TransitionLengthInputs,
-    ) -> Option<Vec<FfiTransitionAction>> {
-        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, property_id as prop};
-
-        if existing.iter().any(|existing| existing.custom_name != 0) {
-            return None;
-        }
-        let (before_longhands, before_overlay) = crate::css::style::ViewLonghands::split_record(before_record);
-        let (after_longhands, after_overlay) = crate::css::style::ViewLonghands::split_record(after_record);
-        let single_zero = crate::css::style_compute::transition_delay_and_duration_are_single_zero(after_longhands);
-        if existing.is_empty() && single_zero {
-            return Some(Vec::new());
-        }
-        if !same_custom_properties(before_record, after_record)
-            && crate::css::style_compute::has_active_custom_property_transition(after_longhands)
-        {
-            return None;
-        }
-        let no_overlays = before_overlay.is_none() && after_overlay.is_none();
-        if existing.is_empty() && no_overlays && before_longhands.same_record_as(after_longhands) {
-            return Some(Vec::new());
-        }
-        let entries = crate::css::style_compute::transition_entries_compact(after_longhands);
-        // O(1) pre-check before iterating longhands: only fall back to the render arena if a changing or
-        // existing `transform` transition actually has percentage/calc translation values that read the
-        // element's reference box.
-        let existing_transform = existing.iter().find(|item| item.property_id == prop::TRANSFORM);
-        let transform_entry = entries.entry_for_transform();
-        if existing_transform.is_some()
-            || transform_entry.is_some_and(|entry| entry.duration.max(0.0) + entry.delay > 0.0)
-        {
-            let before_transform = before_longhands.effective_value(before_overlay, prop::TRANSFORM);
-            let after_transform = after_longhands.effective_value(after_overlay, prop::TRANSFORM);
-            let transform_needs_box = (existing_transform.is_some()
-                || !values_equal(before_transform.pointer(), after_transform.pointer()))
-                && (crate::css::animation::transform_value_needs_reference_box(before_transform.data())
-                    || crate::css::animation::transform_value_needs_reference_box(after_transform.data())
-                    || existing_transform.is_some_and(|item| {
-                        (!item.end_value.is_null()
-                            && crate::css::animation::transform_value_needs_reference_box(unsafe { &*item.end_value }))
-                            || (!item.reversing_adjusted_start_value.is_null()
-                                && crate::css::animation::transform_value_needs_reference_box(unsafe {
-                                    &*item.reversing_adjusted_start_value
-                                }))
-                    }));
-            if transform_needs_box {
-                return None;
-            }
-        }
-        let animated = [before_overlay, after_overlay]
-            .into_iter()
-            .flatten()
-            .flat_map(|overlay| overlay.entries())
-            .map(|entry| entry.property);
-        let to_compare = before_longhands
-            .shared_with(after_longhands)
-            .longhands_to_compare(crate::css::computed_values::longhand_mask(animated));
-        if existing.is_empty() && to_compare.iter().all(|&word| word == 0) {
-            return Some(Vec::new());
-        }
-        let context = std::cell::OnceCell::new();
-        let get_context = || {
-            context.get_or_init(|| crate::css::animation::FfiAnimationContext {
-                allow_discrete: false,
-                allow_keyword_size_interpolation: crate::css::animation::allows_keyword_size_interpolation(
-                    after_longhands,
-                    after_overlay,
-                ),
-                current_color: Some(after_longhands.effective_value(after_overlay, prop::COLOR)),
-                has_length_resolution_context: true,
-                length_resolution_context: length_inputs.for_record(after_record),
-                has_transform_reference_box: false,
-                transform_reference_box_width: 0.0,
-                transform_reference_box_height: 0.0,
-            })
-        };
-        let existing_for = |property_id| existing.iter().find(|existing| existing.property_id == property_id);
-        let mut actions = Vec::new();
-
-        let mut decide_property = |property_id: u16,
-                                   entry: Option<&TransitionEntry>,
-                                   existing_item: Option<&FfiExistingTransition>| {
-            let mut property = TransitionProperty::new(property_id, entry, existing_item);
-            let overlay_values_originate_from_current_color = prepare_transition_values(
-                (before_longhands, before_overlay),
-                after_longhands,
-                after_overlay,
-                None,
-                &mut property,
-            );
-            if existing_item.is_none() && values_equal(property.before_change_value, property.after_change_value) {
-                return;
-            }
-            let values_originate_from_current_color =
-                overlay_values_originate_from_current_color.unwrap_or_else(|| {
-                    !std::ptr::eq(property.before_change_value, property.after_change_value)
-                        && originates_from_current_color(before_longhands, property_id)
-                        && originates_from_current_color(after_longhands, property_id)
-                });
-            let action = decide_transition(get_context(), &property, values_originate_from_current_color);
-            if action.kind != FfiTransitionActionKind::None || !action.start_value.is_null() || existing_item.is_some()
-            {
-                actions.push(action);
-            }
-        };
-
-        // OPTIMIZATION: For `transition-property: all` with a changed-longhand bitmask, visit only the changed,
-        //               overlaid, or existing-transition physical longhands instead of iterating all ~400 CSS
-        //               properties.
-        let mut handled_all_via_bitset = false;
-        if let crate::css::style_compute::TransitionEntries::All {
-            template,
-            writing_mode,
-            direction,
-        } = &entries
-        {
-            let positive_duration = template.duration.max(0.0) + template.delay > 0.0;
-            if !positive_duration && existing.is_empty() {
-                handled_all_via_bitset = true;
-            } else {
-                let mut words = if positive_duration {
-                    to_compare
-                } else {
-                    [0u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]
-                };
-                for existing_item in existing {
-                    if existing_item.custom_name == 0
-                        && let Some(index) = existing_item.property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                    {
-                        let word = usize::from(index) / 64;
-                        if word < words.len() {
-                            words[word] |= 1u64 << (index % 64);
-                        }
-                    }
-                }
-                let (mask, ranks) =
-                    crate::css::computed_values::all_unique_transition_longhands_mask_and_ranks(*writing_mode, *direction);
-                let mut changed = [(0u16, 0u16); 128];
-                let mut changed_count = 0usize;
-                let mut overflowed = false;
-                for (word_index, (&diff_word, &mask_word)) in words.iter().zip(mask.iter()).enumerate() {
-                    let mut bits = diff_word & mask_word;
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        if changed_count == changed.len() {
-                            overflowed = true;
-                            break;
-                        }
-                        let longhand_index = word_index * 64 + bit;
-                        let property_id = FIRST_LONGHAND_PROPERTY_ID + longhand_index as u16;
-                        changed[changed_count] = (ranks[longhand_index], property_id);
-                        changed_count += 1;
-                    }
-                    if overflowed {
-                        break;
-                    }
-                }
-                if !overflowed {
-                    handled_all_via_bitset = true;
-                    // Preserve first-occurrence order of `all_unique_transition_longhands` via insertion sort.
-                    for i in 1..changed_count {
-                        let key = changed[i];
-                        let mut j = i;
-                        while j > 0 && changed[j - 1].0 > key.0 {
-                            changed[j] = changed[j - 1];
-                            j -= 1;
-                        }
-                        changed[j] = key;
-                    }
-                    let mut entry = *template;
-                    for &(_, property_id) in &changed[..changed_count] {
-                        entry.property_id = property_id;
-                        let existing_item = if existing.is_empty() {
-                            None
-                        } else {
-                            existing_for(property_id)
-                        };
-                        decide_property(property_id, Some(&entry), existing_item);
-                    }
-                }
-            }
-        }
-
-        if !handled_all_via_bitset {
-            let _ = entries.for_each_entry(|entry| {
-                let property_id = entry.property_id;
-                let existing_item = if existing.is_empty() {
-                    None
-                } else {
-                    existing_for(property_id)
-                };
-                if existing_item.is_none() {
-                    if entry.duration.max(0.0) + entry.delay <= 0.0 {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                    if let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                        && to_compare[usize::from(index) / 64] & (1u64 << (index % 64)) == 0
-                    {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                }
-                decide_property(property_id, Some(entry), existing_item);
-                std::ops::ControlFlow::Continue(())
-            });
-        }
-
-        for existing_item in existing {
-            if existing_item.custom_name != 0 || entries.contains_property(existing_item.property_id) {
-                continue;
-            }
-            decide_property(existing_item.property_id, None, Some(existing_item));
-        }
-
-        Some(actions)
-    }
-
     /// https://drafts.csswg.org/css-transitions-2/#starting
     /// `actions` as the step takes them, which start nothing where it leaves its target unrendered.
     pub(crate) fn actions_for_rendering<'a>(
@@ -722,18 +479,8 @@ impl TransitionDecision {
         actions: &'a [FfiTransitionAction],
         existing: &[FfiExistingTransition],
     ) -> std::borrow::Cow<'a, [FfiTransitionAction]> {
-        Self::actions_for_rendering_of_record(&self.after, actions, existing)
-    }
-
-    /// https://drafts.csswg.org/css-transitions-2/#starting
-    /// `actions` as the step takes them for `after`, which start nothing where it leaves its target unrendered.
-    pub(crate) fn actions_for_rendering_of_record<'a>(
-        after: &crate::css::style::pipeline::Record,
-        actions: &'a [FfiTransitionAction],
-        existing: &[FfiExistingTransition],
-    ) -> std::borrow::Cow<'a, [FfiTransitionAction]> {
         use FfiTransitionActionKind as Kind;
-        if Self::renders_target_of_record(after, actions, existing) {
+        if self.renders_target(actions, existing) {
             return actions.into();
         }
         // Implementations must also cancel any running transitions on elements that are no longer being rendered and
@@ -766,11 +513,7 @@ impl TransitionDecision {
 
     /// Whether the target's `display` is other than `none` as the step's style change event samples it. A transition of
     /// `display` that the step starts decides this, else the composed animations and retained transitions do.
-    fn renders_target_of_record(
-        after_record: &crate::css::style::pipeline::Record,
-        actions: &[FfiTransitionAction],
-        existing: &[FfiExistingTransition],
-    ) -> bool {
+    fn renders_target(&self, actions: &[FfiTransitionAction], existing: &[FfiExistingTransition]) -> bool {
         let display_action = actions.iter().find(|action| action.property_id == DISPLAY);
         if let Some(action) = display_action.filter(|action| !action.start_value.is_null()) {
             // SAFETY: The records of a started transition hold its timing function.
@@ -804,11 +547,11 @@ impl TransitionDecision {
 
         // FIXME: Where the target's own `display` becomes `none`, the host then terminates the CSS animations that may
         //        have kept it rendered here.
-        let (after_longhands, after_overlay) = crate::css::style::ViewLonghands::split_record(after_record);
-        let overlay = after_overlay.filter(|overlay| {
+        let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
+        let overlay = after.animated_overlay.filter(|overlay| {
             keeps_display_transition || overlay.get(DISPLAY).is_some_and(|entry| !entry.result_of_transition)
         });
-        !after_longhands.effective_display(overlay).is_none()
+        !after.longhands().effective_display(overlay).is_none()
     }
 
     /// Runs the CSS Transitions decision algorithm for every property the after-change style's `transition-*` values
@@ -818,11 +561,10 @@ impl TransitionDecision {
     pub(crate) fn decide(
         &self,
         engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         existing: &[FfiExistingTransition],
     ) -> Vec<FfiTransitionAction> {
-        let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
-        let after_longhands = after.longhands();
+        let after_longhands = crate::css::style::StyleRecordView::of_host_record(&self.after).longhands();
         // A declaration whose delay and duration are each the single value 0s starts nothing, so it matters only to a
         // target holding a transition it could cancel.
         if existing.is_empty()
@@ -830,214 +572,14 @@ impl TransitionDecision {
         {
             return Vec::new();
         }
-        // Identical un-overlaid records cannot start a new transition unless an ancestor holds an animated value.
-        if existing.is_empty()
-            && std::sync::Arc::ptr_eq(&self.before, &self.after)
-            && after.animated_overlay.is_none()
-            && self
-                .element
-                .is_none_or(|element| !engine.ancestors_hold_animated_values(element))
-        {
-            return Vec::new();
-        }
-        let entries = crate::css::style_compute::transition_entries_compact(after_longhands);
-        self.decide_over_compact(engine, reference_box, None, &entries, existing)
-    }
-
-    /// As `decide_entries`, with `after_overlay` in place of the after-change record's overlay where it is given: the
-    /// current values of the target's running transitions, which the record holds none of.
-    fn decide_over_compact(
-        &self,
-        engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
-        after_overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
-        entries: &crate::css::style_compute::TransitionEntries,
-        existing: &[FfiExistingTransition],
-    ) -> Vec<FfiTransitionAction> {
-        use crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
-
-        let element = self.element;
-        let before = crate::css::style::StyleRecordView::of_host_record(&self.before);
-        let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
-        let (before_longhands, before_overlay) = (before.longhands(), before.animated_overlay);
-        let after_longhands = after.longhands();
-        let after_overlay = after_overlay.or(after.animated_overlay);
-        let no_overlays = before_overlay.is_none() && after_overlay.is_none();
-        let ancestors_hold_animated_values = std::cell::OnceCell::new();
-        let inherits_animated_values = |element: crate::css::style::tree::StyleNodeID| {
-            *ancestors_hold_animated_values.get_or_init(|| engine.ancestors_hold_animated_values(element))
-        };
-        if existing.is_empty()
-            && no_overlays
-            && before_longhands.same_record_as(after_longhands)
-            && element.is_none_or(|element| !inherits_animated_values(element))
-        {
-            return Vec::new();
-        }
-        let animated = [before_overlay, after_overlay]
-            .into_iter()
-            .flatten()
-            .flat_map(|overlay| overlay.entries())
-            .map(|entry| entry.property);
-        let to_compare = before_longhands
-            .shared_with(after_longhands)
-            .longhands_to_compare(crate::css::computed_values::longhand_mask(animated));
-        let context = std::cell::OnceCell::new();
-        let get_context = || context.get_or_init(|| self.animation_context(engine, reference_box, after_overlay));
-        let existing_for = |property_id| existing.iter().find(|existing| existing.property_id == property_id);
-        let mut actions = Vec::new();
-
-        let mut decide_property = |property_id: u16,
-                                   entry: Option<&TransitionEntry>,
-                                   existing_item: Option<&FfiExistingTransition>| {
-            let mut property = TransitionProperty::new(property_id, entry, existing_item);
-            let inherited_animation = element
-                .filter(|&element| {
-                    after_longhands.is_inherited(property_id)
-                        && after_overlay
-                            .and_then(|overlay| overlay.get(property_id))
-                            .is_none_or(|entry| !entry.inherited)
-                        && inherits_animated_values(element)
-                })
-                .and_then(|element| engine.inherited_animated_value(element, after_longhands, property_id));
-            let overlay_values_originate_from_current_color = prepare_transition_values(
-                (before_longhands, before_overlay),
-                after_longhands,
-                after_overlay,
-                inherited_animation,
-                &mut property,
-            );
-            if existing_item.is_none() && values_equal(property.before_change_value, property.after_change_value) {
-                return;
-            }
-            let values_originate_from_current_color =
-                overlay_values_originate_from_current_color.unwrap_or_else(|| {
-                    !std::ptr::eq(property.before_change_value, property.after_change_value)
-                        && originates_from_current_color(before_longhands, property_id)
-                        && originates_from_current_color(after_longhands, property_id)
-                });
-            let action = decide_transition(get_context(), &property, values_originate_from_current_color);
-            if action.kind != FfiTransitionActionKind::None || !action.start_value.is_null() || existing_item.is_some()
-            {
-                actions.push(action);
-            }
-        };
-
-        let mut handled_all_via_bitset = false;
-        if let crate::css::style_compute::TransitionEntries::All {
-            template,
-            writing_mode,
-            direction,
-        } = &entries
-            && element.is_none_or(|element| !inherits_animated_values(element))
-        {
-            let positive_duration = template.duration.max(0.0) + template.delay > 0.0;
-            if !positive_duration && existing.is_empty() {
-                handled_all_via_bitset = true;
-            } else {
-                let mut words = if positive_duration {
-                    to_compare
-                } else {
-                    [0u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]
-                };
-                for existing_item in existing {
-                    if existing_item.custom_name == 0
-                        && let Some(index) = existing_item.property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                    {
-                        let word = usize::from(index) / 64;
-                        if word < words.len() {
-                            words[word] |= 1u64 << (index % 64);
-                        }
-                    }
-                }
-                let (mask, ranks) =
-                    crate::css::computed_values::all_unique_transition_longhands_mask_and_ranks(*writing_mode, *direction);
-                let mut changed = [(0u16, 0u16); 128];
-                let mut changed_count = 0usize;
-                let mut overflowed = false;
-                for (word_index, (&diff_word, &mask_word)) in words.iter().zip(mask.iter()).enumerate() {
-                    let mut bits = diff_word & mask_word;
-                    while bits != 0 {
-                        let bit = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        if changed_count == changed.len() {
-                            overflowed = true;
-                            break;
-                        }
-                        let longhand_index = word_index * 64 + bit;
-                        let property_id = FIRST_LONGHAND_PROPERTY_ID + longhand_index as u16;
-                        changed[changed_count] = (ranks[longhand_index], property_id);
-                        changed_count += 1;
-                    }
-                    if overflowed {
-                        break;
-                    }
-                }
-                if !overflowed {
-                    handled_all_via_bitset = true;
-                    for i in 1..changed_count {
-                        let key = changed[i];
-                        let mut j = i;
-                        while j > 0 && changed[j - 1].0 > key.0 {
-                            changed[j] = changed[j - 1];
-                            j -= 1;
-                        }
-                        changed[j] = key;
-                    }
-                    let mut entry = *template;
-                    for &(_, property_id) in &changed[..changed_count] {
-                        entry.property_id = property_id;
-                        let existing_item = if existing.is_empty() {
-                            None
-                        } else {
-                            existing_for(property_id)
-                        };
-                        decide_property(property_id, Some(&entry), existing_item);
-                    }
-                }
-            }
-        }
-
-        if !handled_all_via_bitset {
-            let _ = entries.for_each_entry(|entry| {
-                let property_id = entry.property_id;
-                let existing_item = if existing.is_empty() {
-                    None
-                } else {
-                    existing_for(property_id)
-                };
-                if existing_item.is_none() {
-                    if entry.duration.max(0.0) + entry.delay <= 0.0 {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                    if let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                        && to_compare[usize::from(index) / 64] & (1u64 << (index % 64)) == 0
-                        && (!after_longhands.is_inherited(property_id)
-                            || element.is_none_or(|element| !inherits_animated_values(element)))
-                    {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                }
-                decide_property(property_id, Some(entry), existing_item);
-                std::ops::ControlFlow::Continue(())
-            });
-        }
-
-        for existing_item in existing {
-            if existing_item.custom_name != 0 || entries.contains_property(existing_item.property_id) {
-                continue;
-            }
-            decide_property(existing_item.property_id, None, Some(existing_item));
-        }
-
-        actions
+        self.decide_over(engine, reference_box, None, None, existing)
     }
 
     /// What the values of the decision interpolate in, with `after_overlay` over the after-change record.
     fn animation_context<'a>(
         &'a self,
         engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         after_overlay: Option<&'a crate::css::animated_overlay::AnimatedOverlay>,
     ) -> crate::css::animation::FfiAnimationContext<'a> {
         let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
@@ -1052,8 +594,7 @@ impl TransitionDecision {
             current_color: Some(
                 after_longhands.effective_value(after_overlay, crate::css::property_metadata::property_id::COLOR),
             ),
-            has_length_resolution_context: true,
-            length_resolution_context: engine.transition_length_resolution_context(&self.after),
+            length_resolution_context: Some(engine.transition_length_resolution_context(&self.after)),
             has_transform_reference_box: false,
             transform_reference_box_width: 0.0,
             transform_reference_box_height: 0.0,
@@ -1073,6 +614,12 @@ impl TransitionDecision {
         let mut decisions = CustomPropertyDecisions::default();
         let existing_for = |name: usize| existing.iter().find(|existing| existing.custom_name == name);
         let has_existing = existing.iter().any(|existing| existing.custom_name != 0);
+        // A shared store gives both sides the same values, including the registry defaults.
+        // Existing transitions may still need to be cancelled or reversed.
+        let shared = same_custom_properties(&self.before, &self.after);
+        if !has_existing && shared {
+            return decisions;
+        }
         let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
         let after_longhands = after.longhands();
         if !has_existing && crate::css::style_compute::transition_delay_and_duration_are_single_zero(after_longhands) {
@@ -1087,12 +634,7 @@ impl TransitionDecision {
 
         let mut names: Vec<ak::Utf16FlyString> = entries.named_properties().cloned().collect();
         // A `transition: all` entry names every custom property either style holds.
-        if entries.names_all_properties()
-            && !std::ptr::eq(
-                before_store.map_or(std::ptr::null(), std::sync::Arc::as_ptr),
-                after_store.map_or(std::ptr::null(), std::sync::Arc::as_ptr),
-            )
-        {
+        if entries.names_all_properties() && !shared {
             for store in [before_store, after_store].into_iter().flatten() {
                 names.extend(store.held_names().cloned());
             }
@@ -1138,126 +680,114 @@ impl TransitionDecision {
         decisions
     }
 
-    /// As `decide_entries`, with `after_overlay` in place of the after-change record's overlay where it is given: the
-    /// current values of the target's running transitions, which the record holds none of.
+    /// As `decide`, using the caller's transition entries and animated values where given. A hover step has
+    /// already expanded the entries and sampled the running transitions over the after-change record.
     fn decide_over(
         &self,
         engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         after_overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
-        entries: &[TransitionEntry],
+        entries: Option<&[TransitionEntry]>,
         existing: &[FfiExistingTransition],
     ) -> Vec<FfiTransitionAction> {
-        use crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
-
-        let element = self.element;
+        let inheritance_parent = self
+            .originating_element
+            .or_else(|| self.element.and_then(|element| engine.inheritance_parent(element)));
         let before = crate::css::style::StyleRecordView::of_host_record(&self.before);
         let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
         let (before_longhands, before_overlay) = (before.longhands(), before.animated_overlay);
         let after_longhands = after.longhands();
         let after_overlay = after_overlay.or(after.animated_overlay);
-        let no_overlays = before_overlay.is_none() && after_overlay.is_none();
-        // OPTIMIZATION: An element inherits an animated value only from an ancestor holding one, so one walk up the
+        let context = self.animation_context(engine, reference_box, after_overlay);
+        let existing_for = |property_id| existing.iter().find(|existing| existing.property_id == property_id);
+        // OPTIMIZATION: A target inherits an animated value only from an ancestor holding one, so one walk up the
         //               tree, taken for the first inherited property, answers for every property where none does.
         let ancestors_hold_animated_values = std::cell::OnceCell::new();
-        let inherits_animated_values = |element: crate::css::style::tree::StyleNodeID| {
-            *ancestors_hold_animated_values.get_or_init(|| engine.ancestors_hold_animated_values(element))
+        let inherits_animated_values = |parent: crate::css::style::tree::StyleNodeID| {
+            *ancestors_hold_animated_values.get_or_init(|| engine.inheritance_chain_holds_animated_values(parent))
         };
-        if existing.is_empty()
-            && no_overlays
-            && before_longhands.same_record_as(after_longhands)
-            && element.is_none_or(|element| !inherits_animated_values(element))
-        {
-            return Vec::new();
-        }
-        // Properties whose slots and bitfields agree between before and after hold identical computed values, so
-        // without overlays, existing transitions, or inherited animations they cannot start a transition.
-        let animated = [before_overlay, after_overlay]
-            .into_iter()
-            .flatten()
-            .flat_map(|overlay| overlay.entries())
-            .map(|entry| entry.property);
-        let to_compare = before_longhands
-            .shared_with(after_longhands)
-            .longhands_to_compare(crate::css::computed_values::longhand_mask(animated));
-        let context = std::cell::OnceCell::new();
-        let get_context = || context.get_or_init(|| self.animation_context(engine, reference_box, after_overlay));
-        let existing_for = |property_id| existing.iter().find(|existing| existing.property_id == property_id);
-        let mut actions = Vec::new();
-
-        let mut decide_property = |property_id: u16,
-                                   entry: Option<&TransitionEntry>,
-                                   existing_item: Option<&FfiExistingTransition>| {
-            let mut property = TransitionProperty::new(property_id, entry, existing_item);
-            let inherited_animation = element
-                .filter(|&element| {
-                    after_longhands.is_inherited(property_id)
-                        && after_overlay
-                            .and_then(|overlay| overlay.get(property_id))
-                            .is_none_or(|entry| !entry.inherited)
-                        && inherits_animated_values(element)
-                })
-                .and_then(|element| engine.inherited_animated_value(element, after_longhands, property_id));
-            let overlay_values_originate_from_current_color = prepare_transition_values(
-                (before_longhands, before_overlay),
-                after_longhands,
-                after_overlay,
-                inherited_animation,
-                &mut property,
-            );
-            if existing_item.is_none() && values_equal(property.before_change_value, property.after_change_value) {
-                return;
-            }
-            // OPTIMIZATION: The values originating from currentColor only matters where they differ, and finding out
-            //               reads both tables. A shared value differs from nothing; values compared equal leave the
-            //               decision alone anyway.
-            let values_originate_from_current_color =
-                overlay_values_originate_from_current_color.unwrap_or_else(|| {
-                    !std::ptr::eq(property.before_change_value, property.after_change_value)
-                        && originates_from_current_color(before_longhands, property_id)
-                        && originates_from_current_color(after_longhands, property_id)
-                });
-            let action = decide_transition(get_context(), &property, values_originate_from_current_color);
-            if action.kind != FfiTransitionActionKind::None || !action.start_value.is_null() || existing_item.is_some()
-            {
-                actions.push(action);
-            }
+        let shared_longhands = before_longhands.shared_with(after_longhands);
+        let filtered_entries;
+        let entries = if let Some(entries) = entries {
+            entries
+        } else {
+            // OPTIMIZATION: Avoid expanding `all` into hundreds of entries that the filter below would
+            //               discard. Keep shared values where an animation may change them or there's a
+            //               transition to act on.
+            filtered_entries = crate::css::style_compute::transition_entries(after_longhands, || {
+                if inheritance_parent.is_some_and(inherits_animated_values) {
+                    return None;
+                }
+                let animated = before_overlay
+                    .into_iter()
+                    .chain(after_overlay)
+                    .flat_map(|overlay| overlay.entries())
+                    .map(|entry| entry.property);
+                let active = animated.chain(existing.iter().map(|transition| transition.property_id));
+                Some(shared_longhands.longhands_to_compare(crate::css::computed_values::longhand_mask(active)))
+            });
+            &filtered_entries
         };
-
-        for entry in entries {
-            let property_id = entry.property_id;
-            let existing_item = if existing.is_empty() {
-                None
-            } else {
-                existing_for(property_id)
-            };
-            if existing_item.is_none() {
-                if entry.duration.max(0.0) + entry.delay <= 0.0 {
-                    continue;
+        let matched = entries
+            .iter()
+            .map(|entry| (entry.property_id, Some(entry), existing_for(entry.property_id)));
+        let unmatched = existing
+            .iter()
+            .filter(|existing| {
+                existing.custom_name == 0 && entries.iter().all(|entry| entry.property_id != existing.property_id)
+            })
+            .map(|existing| (existing.property_id, None, Some(existing)));
+        // OPTIMIZATION: A `transition: all` entry names every longhand, and a style change moves few of them. A
+        //               longhand that both records hold the very same value of, with no overlay entry for it, no
+        //               animated value to inherit and no transition to act on, is one the step leaves alone.
+        matched
+            .chain(unmatched)
+            .filter(|&(property_id, _, existing)| {
+                let holds_the_same_value = existing.is_none()
+                    && shared_longhands.holds(property_id)
+                    && before_overlay.is_none_or(|overlay| overlay.get(property_id).is_none())
+                    && after_overlay.is_none_or(|overlay| overlay.get(property_id).is_none())
+                    && !inheritance_parent.is_some_and(|parent| {
+                        after_longhands.is_inherited(property_id) && inherits_animated_values(parent)
+                    });
+                !holds_the_same_value
+            })
+            .filter_map(|(property_id, entry, existing)| {
+                let mut property = TransitionProperty::new(property_id, entry, existing);
+                let inherited_animation = inheritance_parent
+                    .filter(|&parent| {
+                        after_longhands.is_inherited(property_id)
+                            && after_overlay
+                                .and_then(|overlay| overlay.get(property_id))
+                                .is_none_or(|entry| !entry.inherited)
+                            && inherits_animated_values(parent)
+                    })
+                    .and_then(|parent| engine.inherited_animated_value(parent, after_longhands, property_id));
+                let overlay_values_originate_from_current_color = prepare_transition_values(
+                    (before_longhands, before_overlay),
+                    after_longhands,
+                    after_overlay,
+                    inherited_animation,
+                    &mut property,
+                );
+                // Without a transition to update, the only possible action is to start one, which
+                // requires different before- and after-change values.
+                let same_value = std::ptr::eq(property.before_change_value, property.after_change_value);
+                if same_value && existing.is_none() {
+                    return None;
                 }
-                if let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
-                    && to_compare[usize::from(index) / 64] & (1u64 << (index % 64)) == 0
-                    && (!after_longhands.is_inherited(property_id)
-                        || element.is_none_or(|element| !inherits_animated_values(element)))
-                {
-                    continue;
-                }
-            }
-            decide_property(property_id, Some(entry), existing_item);
-        }
-
-        for existing_item in existing {
-            if existing_item.custom_name != 0
-                || entries
-                    .iter()
-                    .any(|entry| entry.property_id == existing_item.property_id)
-            {
-                continue;
-            }
-            decide_property(existing_item.property_id, None, Some(existing_item));
-        }
-
-        actions
+                let values_originate_from_current_color =
+                    overlay_values_originate_from_current_color.unwrap_or_else(|| {
+                        !same_value
+                            && originates_from_current_color(before_longhands, property_id)
+                            && originates_from_current_color(after_longhands, property_id)
+                    });
+                let action = decide_transition(&context, &property, values_originate_from_current_color);
+                // Keep no-op actions only for existing transitions.
+                (existing.is_some() || action.kind != FfiTransitionActionKind::None || !action.start_value.is_null())
+                    .then_some(action)
+            })
+            .collect()
     }
 }
 
@@ -1270,7 +800,7 @@ pub(crate) struct CustomPropertyDecisions {
 }
 
 /// What the transition step a style update's row owes decides, where nothing but the engine's records decides it
-/// (see [`DecidedTransitionStep::of_row`]).
+/// (see [`DecidedTransitionStep::of_rows`]).
 pub(crate) struct RowTransitions {
     pub(crate) node: crate::css::style::tree::StyleNodeID,
     /// The records the step decided over: the before-change style, and the record the row moves the element to.
@@ -1288,8 +818,6 @@ pub(crate) struct RowTransitions {
     /// from, kept until the values it compared are retained.
     #[expect(dead_code, reason = "the actions point into it")]
     after_overlay: Option<Box<crate::css::animated_overlay::AnimatedOverlay>>,
-    /// Whether this decision relied on no inheritance ancestor animating when the host applies it.
-    needs_no_ancestor_animations: bool,
 }
 
 /// Whether `before` and `after` hold the same custom-property environment.
@@ -1455,6 +983,23 @@ impl RowTransitions {
         })
     }
 
+    /// The element of `row` where the step it owes reads nothing of the element but the records it moves between: it
+    /// runs no animation, and no earlier sample of one left anything a sample reads.
+    fn node_deciding_over_records_alone(
+        engine: &crate::css::style::StyleEngine,
+        row: &crate::css::style::bridge::FfiStyleDelta,
+    ) -> Option<crate::css::style::tree::StyleNodeID> {
+        use crate::css::style::bridge::element_adjustment_fact::HAS_ANIMATIONS;
+        if !row.owes_a_transition_step || row.owes_an_animation_plan || row.pseudo_kind != u8::MAX {
+            return None;
+        }
+        let node = crate::css::style::tree::StyleNodeID::from_raw(row.style_node)?;
+        (engine.element_adjustment_facts(node) & HAS_ANIMATIONS == 0
+            && !engine.keyframes_read_parent_reset_values(node)
+            && engine.sampled_custom_property_store(node).is_none())
+        .then_some(node)
+    }
+
     /// The before-change style of the step `row` owes its element `node`: the record the epoch keeps for it, none where
     /// the element held no style before the epoch, or else the record it held.
     fn before_change_record<'a>(
@@ -1478,10 +1023,9 @@ impl RowTransitions {
     fn decide(
         engine: &mut crate::css::style::StyleEngine,
         row: &crate::css::style::bridge::FfiStyleDelta,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         at: Option<f64>,
         lane: Option<LaneTransitions<'_>>,
-        allow_inherited_without_at: bool,
     ) -> Result<Self, &'static str> {
         use crate::css::property_metadata::property_id as prop;
         use crate::css::style::bridge::element_adjustment_fact::HAS_ANIMATIONS;
@@ -1506,12 +1050,15 @@ impl RowTransitions {
                 ),
                 (None, true, None) => return Err("an element with animations"),
             };
-        let before_ref = Self::before_change_record(engine, node, row).ok_or("a record that is gone")?;
-        let after_ref = engine
+        let before = Self::before_change_record(engine, node, row)
+            .ok_or("a record that is gone")?
+            .clone();
+        let after = engine
             .host_record(row.new_style_record)
-            .ok_or("a record that is gone")?;
-        let before_view = crate::css::style::StyleRecordView::of_host_record(before_ref);
-        let after_view = crate::css::style::StyleRecordView::of_host_record(after_ref);
+            .ok_or("a record that is gone")?
+            .clone();
+        let before_view = crate::css::style::StyleRecordView::of_host_record(&before);
+        let after_view = crate::css::style::StyleRecordView::of_host_record(&after);
         let after_longhands = after_view.longhands();
         if (before_view.dependency_flags | after_view.dependency_flags)
             & crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE
@@ -1523,9 +1070,8 @@ impl RowTransitions {
             return Err("an animated record");
         }
         // The host holds the custom property values a transition runs over.
-        if !same_custom_properties(before_ref, after_ref)
-            && !crate::css::style_compute::custom_property_transition_entries(after_longhands).is_empty()
-        {
+        let custom_entries = crate::css::style_compute::custom_property_transition_entries(after_longhands);
+        if !custom_entries.is_empty() && !same_custom_properties(&before, &after) {
             return Err("a transition of a custom property");
         }
         // A declaration whose delay and duration are each the single value 0s starts nothing, so it matters only to an
@@ -1535,9 +1081,9 @@ impl RowTransitions {
         {
             Vec::new()
         } else {
-            if reference_box.is_none()
-                && crate::css::style_compute::transition_property_names_all_or_transform(after_longhands)
-            {
+            // OPTIMIZATION: `all` names transform. Without its reference box we will leave the step to
+            //               the host, so avoid expanding `all` into hundreds of longhands just to find it.
+            if reference_box.is_none() && custom_entries.names_all_properties() {
                 return Err("a transition of transform");
             }
             crate::css::style_compute::transition_entries(after_longhands, || None)
@@ -1546,20 +1092,15 @@ impl RowTransitions {
         if reference_box.is_none() && entries.iter().any(|entry| entry.property_id == prop::TRANSFORM) {
             return Err("a transition of transform");
         }
-        // An inherited value moves with the animations of the ancestors it comes from, which the host composes. Only a
-        // caller that knows the time of the style change (or checks `no_ancestor_animations` on the host) takes the
-        // values of ancestors that run none.
-        let has_inherited_entry = entries
+        // An inherited value moves with the animations of the ancestors it comes from, which the main thread composes. Only a
+        // caller that knows the time of the style change takes the values of ancestors that run none.
+        if entries
             .iter()
-            .any(|entry| after_longhands.is_inherited(entry.property_id));
-        if has_inherited_entry
-            && ((!allow_inherited_without_at && at.is_none()) || engine.inheritance_ancestors_animate(node))
+            .any(|entry| after_longhands.is_inherited(entry.property_id))
+            && (at.is_none() || engine.inheritance_ancestors_animate(node))
         {
             return Err("a transition of an inherited value");
         }
-        let needs_no_ancestor_animations = has_inherited_entry && at.is_none();
-        let before = before_ref.clone();
-        let after = after_ref.clone();
         // The transitions the element runs, as the host's step hands them to the decision.
         let existing: Vec<_> = running
             .iter()
@@ -1610,8 +1151,15 @@ impl RowTransitions {
             before,
             after,
             element: Some(node),
+            originating_element: None,
         };
-        let actions = decision.decide_over(engine, reference_box, after_overlay.as_deref(), &entries, &existing);
+        let actions = decision.decide_over(
+            engine,
+            reference_box,
+            after_overlay.as_deref(),
+            Some(&entries),
+            &existing,
+        );
         let TransitionDecision { before, after, .. } = decision;
         Ok(Self {
             node,
@@ -1622,7 +1170,6 @@ impl RowTransitions {
             running,
             host_seen_before,
             after_overlay,
-            needs_no_ancestor_animations,
         })
     }
 }
@@ -1649,83 +1196,101 @@ pub(crate) struct LaneTransitions<'a> {
 /// reads rather than asking where it decides over the same inputs.
 pub(crate) struct DecidedTransitionStep {
     node: u32,
+    decided: std::sync::Arc<DecidedMove>,
+}
+
+/// What a transition step decides for each element a style update moves from the record `before` to the record `after`.
+pub(crate) struct DecidedMove {
     before: std::sync::Arc<crate::css::style::pipeline::Record>,
     after: std::sync::Arc<crate::css::style::pipeline::Record>,
     actions: Box<[FfiTransitionAction]>,
-    /// Whether this decision relied on no inheritance ancestor animating when the host applies it.
-    needs_no_ancestor_animations: bool,
-    /// The first sample of the transitions the step starts, until a host step that reads the decision takes it.
-    fresh_sample: std::cell::Cell<Option<FreshTransitionSample>>,
+    /// The first sample of the transitions the step starts.
+    fresh_sample: Option<FreshTransitionSample>,
 }
 
-// SAFETY: The values a decision points at live in the records it decided over, which it holds.
-unsafe impl Send for DecidedTransitionStep {}
+// SAFETY: The values a decision points at live in the records it decided over, which it holds, and nothing writes them.
+unsafe impl Send for DecidedMove {}
+// SAFETY: As above.
+unsafe impl Sync for DecidedMove {}
 
 impl DecidedTransitionStep {
-    /// Decides the step `row` owes where the host's step decides over nothing but what the engine holds: the element
+    /// Decides the steps `rows` owe where the host's step decides over nothing but what the engine holds: the element
     /// runs no animation and owes no animation plan, so the record the row moves it to is its after-change style; its
-    /// before-change style is the one the epoch keeps for it, or else the record it held; and no changing property its
-    /// transitions name reads its box, which a frame can lay out first. Inherited properties are decided assuming no
-    /// ancestor animates, which the host verifies via `no_ancestor_animations`. Each transition is decided as one the
-    /// element has none of yet, which the host checks.
-    pub(crate) fn of_row(
+    /// before-change style is the one the epoch keeps for it, or else the record it held; and no property its
+    /// transitions name reads a value it inherits, which an ancestor's animation can move before the host decides, or
+    /// its box, which a frame can lay out first. Each transition is decided as one the element has none of yet, which
+    /// the host checks.
+    // OPTIMIZATION: Such a step reads nothing of its element but the two records, and the elements of a list often make
+    //               the same move, so each move is decided once.
+    pub(crate) fn of_rows(
         engine: &mut crate::css::style::StyleEngine,
-        row: &crate::css::style::bridge::FfiStyleDelta,
-    ) -> Option<Self> {
-        if !row.owes_a_transition_step || row.owes_an_animation_plan || row.pseudo_kind != u8::MAX {
-            return None;
-        }
-        // A single 0s delay+duration declaration produces no actions for an element with no running transitions,
-        // which `decide_transitions` already answers lock-free without allocating or storing a decided step.
-        if let Some(after) = engine.host_record(row.new_style_record)
-            && crate::css::style_compute::transition_delay_and_duration_are_single_zero(
-                crate::css::style::StyleRecordView::of_host_record(after).longhands(),
-            )
-        {
-            return None;
-        }
-        let RowTransitions {
-            node,
-            before,
-            after,
-            actions,
-            needs_no_ancestor_animations,
-            ..
-        } = RowTransitions::decide(engine, row, None, None, None, true).ok()?;
-        let fresh_sample = FreshTransitionSample::of_step(engine, node, &after, &actions);
-        Some(Self {
-            node: row.style_node,
-            before,
-            after,
-            actions: actions.into_boxed_slice(),
-            needs_no_ancestor_animations,
-            fresh_sample: std::cell::Cell::new(fresh_sample),
-        })
+        rows: &[crate::css::style::bridge::FfiStyleDelta],
+    ) -> Vec<Self> {
+        // NB: A move keeps its records alive, so that no other record takes the address one is found by.
+        let mut moves = crate::css::style::fast_hash::FastMap::default();
+        rows.iter()
+            .filter_map(|row| {
+                let node = RowTransitions::node_deciding_over_records_alone(engine, row)?;
+                let records = [
+                    RowTransitions::before_change_record(engine, node, row)?.clone(),
+                    engine.host_record(row.new_style_record)?.clone(),
+                ];
+                let (_, decided) = moves
+                    .entry(records.each_ref().map(std::sync::Arc::as_ptr))
+                    .or_insert_with(|| (records, DecidedMove::of_row(engine, row)));
+                Some(Self {
+                    node: row.style_node,
+                    decided: decided.clone()?,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn node(&self) -> u32 {
         self.node
     }
 
-    /// Answers the step over `before` and `after` from this one, where it asks the same: from the same records, of a
-    /// target with no `existing` transition, and with no ancestor animations when required.
-    pub(crate) fn answer_raw(
+    /// Answers the step `decision` asks from this one, where it asks the same: from the same records, of a target with
+    /// no `existing` transition.
+    pub(crate) fn answer(
         &self,
-        before: *const crate::css::style::pipeline::Record,
-        after: *const crate::css::style::pipeline::Record,
+        decision: &TransitionDecision,
         existing: &[FfiExistingTransition],
-        no_ancestor_animations: bool,
-    ) -> Option<&[FfiTransitionAction]> {
-        (std::ptr::eq(before, std::sync::Arc::as_ptr(&self.before))
-            && std::ptr::eq(after, std::sync::Arc::as_ptr(&self.after))
-            && existing.is_empty()
-            && (!self.needs_no_ancestor_animations || no_ancestor_animations))
-            .then_some(&self.actions)
+    ) -> Option<&std::sync::Arc<DecidedMove>> {
+        (std::sync::Arc::ptr_eq(&decision.before, &self.decided.before)
+            && std::sync::Arc::ptr_eq(&decision.after, &self.decided.after)
+            && existing.is_empty())
+        .then_some(&self.decided)
+    }
+}
+
+impl DecidedMove {
+    fn of_row(
+        engine: &mut crate::css::style::StyleEngine,
+        row: &crate::css::style::bridge::FfiStyleDelta,
+    ) -> Option<std::sync::Arc<Self>> {
+        let RowTransitions {
+            node,
+            before,
+            after,
+            actions,
+            ..
+        } = RowTransitions::decide(engine, row, None, None, None).ok()?;
+        let fresh_sample = FreshTransitionSample::of_step(engine, node, &after, &actions);
+        Some(std::sync::Arc::new(Self {
+            before,
+            after,
+            actions: actions.into_boxed_slice(),
+            fresh_sample,
+        }))
     }
 
-    /// The first sample of the transitions the step starts, which only the host step that read its decision samples.
-    pub(crate) fn take_fresh_sample(&self) -> Option<FreshTransitionSample> {
-        self.fresh_sample.take()
+    pub(crate) fn actions(&self) -> &[FfiTransitionAction] {
+        &self.actions
+    }
+
+    pub(crate) fn fresh_sample(&self) -> Option<&FreshTransitionSample> {
+        self.fresh_sample.as_ref()
     }
 }
 
@@ -1737,7 +1302,7 @@ pub(crate) struct FreshTransitionSample {
     /// The key each transition the step starts samples at, in the order the step starts them.
     keys: Box<[f64]>,
     overlay: crate::css::animated_overlay::AnimatedOverlay,
-    result: crate::css::style_compute::FfiHostAnimationSampleResult,
+    result: crate::css::style_compute::HostAnimationSampleResult,
 }
 
 impl FreshTransitionSample {
@@ -1788,11 +1353,11 @@ impl FreshTransitionSample {
     /// the record it moved its element to, each at the key this one sampled it at. Writes the overlay into the working
     /// set and answers what the sample found, with the timing each effect was sampled with, which the engine keeps.
     pub(crate) fn answer(
-        self,
+        &self,
         input: &crate::css::style_compute::AnimationSampleInput,
         host: &mut dyn crate::css::style_compute::AnimationSampleHost,
     ) -> Option<(
-        crate::css::style_compute::FfiHostAnimationSampleResult,
+        crate::css::style_compute::HostAnimationSampleResult,
         crate::css::style::animations::SampledEffectTimings,
     )> {
         if !input
@@ -1820,10 +1385,10 @@ impl FreshTransitionSample {
             .iter()
             .map(|effect| (effect.description.identity, effect.timing))
             .collect();
-        if self.result.outcome == crate::css::style_compute::FfiHostAnimationSampleOutcome::Evaluated {
-            *host.overlay_for_mutation() = self.overlay;
+        if self.result.outcome == crate::css::style_compute::HostAnimationSampleOutcome::Evaluated {
+            *host.overlay_for_mutation() = self.overlay.clone();
         }
-        Some((self.result, timings))
+        Some((self.result.clone(), timings))
     }
 }
 
@@ -2063,7 +1628,7 @@ impl HoverTransitions {
     pub(crate) fn of_row(
         engine: &mut crate::css::style::StyleEngine,
         row: &crate::css::style::bridge::FfiStyleDelta,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         at: f64,
         lane: Option<LaneTransitions<'_>>,
     ) -> Result<Option<Self>, &'static str> {
@@ -2081,7 +1646,7 @@ impl HoverTransitions {
             }
             return Ok(None);
         }
-        let decision = RowTransitions::decide(engine, row, reference_box, Some(at), lane, false)?;
+        let decision = RowTransitions::decide(engine, row, reference_box, Some(at), lane)?;
         let (effects, runs) = hover_transition_effects(&decision)?;
         let (node, after) = (decision.node, row.new_style_record);
         let decided_over_running = !decision.running.is_empty();
@@ -2243,7 +1808,7 @@ impl HoverTransitions {
         &self,
         engine: &mut crate::css::style::StyleEngine,
         elapsed: f64,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         scroll_snaps: bool,
     ) -> Result<
         (
@@ -2290,7 +1855,6 @@ impl HoverTransitions {
 
 /// One `transition-property` entry's attributes, as they apply to one physical longhand. The timing function is
 /// borrowed from the computed longhand table the entry was read from.
-#[derive(Clone, Copy)]
 pub(crate) struct TransitionEntry {
     pub(crate) property_id: u16,
     pub(crate) delay: f64,
@@ -2317,26 +1881,11 @@ mod tests {
     use super::*;
 
     fn animation_context() -> crate::css::animation::FfiAnimationContext<'static> {
-        let font_metrics = || crate::css::animation::FfiAnimationFontMetrics {
-            font_size: 0.0,
-            x_height: 0.0,
-            cap_height: 0.0,
-            zero_advance: 0.0,
-            line_height: 0.0,
-        };
         crate::css::animation::FfiAnimationContext {
             allow_discrete: false,
             allow_keyword_size_interpolation: false,
             current_color: None,
-            has_length_resolution_context: false,
-            length_resolution_context: crate::css::animation::FfiAnimationLengthResolutionContext {
-                viewport_width: 0.0,
-                viewport_height: 0.0,
-                font_metrics: font_metrics(),
-                root_font_metrics: font_metrics(),
-                font_metrics_depend_on_viewport_metrics: false,
-                root_font_metrics_depend_on_viewport_metrics: false,
-            },
+            length_resolution_context: None,
             has_transform_reference_box: false,
             transform_reference_box_width: 0.0,
             transform_reference_box_height: 0.0,
@@ -2489,6 +2038,7 @@ mod tests {
             before: std::sync::Arc::new(Record::of_test_sample(&record_with_opacity(&base), overlay)),
             after: record_with_opacity(&target),
             element: None,
+            originating_element: None,
         };
         let entry = TransitionEntry {
             property_id: OPACITY,
@@ -2510,7 +2060,7 @@ mod tests {
                 timing_function_output: 0.0,
                 reversing_shortening_factor: 1.0,
             };
-            let actions = decision.decide_over(&engine, None, None, std::slice::from_ref(&entry), &[existing]);
+            let actions = decision.decide_over(&engine, None, None, Some(std::slice::from_ref(&entry)), &[existing]);
             assert_eq!(actions[0].kind, FfiTransitionActionKind::RemoveAndStart);
             actions[0].start_value
         };
@@ -2529,11 +2079,13 @@ mod tests {
         let easing = RetainedStyleValueData::from_owned(StyleValueData::Keyword {
             keyword: crate::css::css_enums::keyword::LINEAR,
         });
+        // NB: Keys are percentages of an iteration, scaled.
+        let key_of = |percentage: f64| percentage * crate::animations::keyframes::KEY_SCALE_FACTOR;
         for (kind, local_time, key, next_key) in [
-            (Kind::None, 600.0, 50_000.0, 75_000.0),
-            (Kind::Start, 0.0, 0.0, 15_000.0),
-            (Kind::RemoveAndStart, 0.0, 0.0, 15_000.0),
-            (Kind::CancelRemoveAndStart, 0.0, 0.0, 15_000.0),
+            (Kind::None, 600.0, key_of(50.0), key_of(75.0)),
+            (Kind::Start, 0.0, 0.0, key_of(15.0)),
+            (Kind::RemoveAndStart, 0.0, 0.0, key_of(15.0)),
+            (Kind::CancelRemoveAndStart, 0.0, 0.0, key_of(15.0)),
         ] {
             let action = FfiTransitionAction {
                 property_id: crate::css::property_metadata::property_id::OPACITY,
@@ -2584,7 +2136,6 @@ mod tests {
                 running,
                 host_seen_before: HostTransitionsSeen::default(),
                 after_overlay: None,
-                needs_no_ancestor_animations: false,
             };
             let (effects, runs) = hover_transition_effects(&decision).unwrap();
             let published_timing = effects[0].timing.as_ref().unwrap();

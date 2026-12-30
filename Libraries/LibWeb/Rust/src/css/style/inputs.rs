@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::pipeline::rule_store::ScopeSheets;
 use super::*;
 use crate::css::selector::SelectorListRef;
 #[cfg(test)]
@@ -94,13 +95,16 @@ impl ReplacedContentInput {
 }
 
 /// What the style mirror says about the element a text node's box takes its style from: the text's
-/// flat-tree parent, which is the slot it is assigned to or else its DOM parent. A text under a
-/// shadow root or the document has no element above it and answers with every field cleared.
+/// flat-tree parent, which is the slot it is assigned to, its DOM parent, or the host of the shadow
+/// root it is a child of. A text under the document has no element above it and answers with every
+/// field cleared.
 #[derive(Clone, Copy, Default)]
 pub struct TextStyleParentFacts {
     pub has_style_parent: bool,
     pub parent_display_is_contents: bool,
     pub parent_collapses_whitespace: bool,
+    /// Whether the parent sets its text as horizontal-in-vertical compositions.
+    pub parent_combines_text_upright: bool,
     pub style_record: u64,
 }
 
@@ -110,6 +114,16 @@ pub struct TextStyleParentFacts {
 pub struct PublishedBoxFacts {
     pub display: crate::css::display::FfiDisplay,
     pub content_visibility: u8,
+}
+
+/// Which pseudo-element styles the layout tree builder can use on one element.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LayoutPseudoElements {
+    pub(crate) before: bool,
+    pub(crate) after: bool,
+    pub(crate) marker: bool,
+    pub(crate) first_letter: bool,
+    pub(crate) highlight: bool,
 }
 
 /// See [`RetainedState::element_layout_inputs`].
@@ -140,6 +154,8 @@ pub(crate) struct PublishedLayoutRecord<'a> {
     /// The record's identity.
     pub(crate) raw: u64,
     pub(crate) payloads: &'a crate::css::computed_values::StyleGroups,
+    /// Whether the element matches rules for `::first-line`.
+    pub(crate) matches_first_line_rules: bool,
 }
 
 impl PublishedLayoutRecord<'_> {
@@ -147,6 +163,7 @@ impl PublishedLayoutRecord<'_> {
     pub(crate) fn summary(&self) -> crate::layout::tree_plan::style_summary::StyleBoxSummary {
         crate::layout::tree_plan::style_summary::StyleBoxSummary::of(
             crate::css::computed_value_views::ComputedValuesView::of(self.payloads),
+            self.matches_first_line_rules,
         )
     }
 }
@@ -159,16 +176,8 @@ pub(crate) struct RetainedCustomPropertyData {
 }
 
 impl RetainedCustomPropertyData {
-    /// # Safety
-    /// `data` must be a live `Web::CSS::CustomPropertyData`, which is a store the host holds a
-    /// reference to.
-    pub(super) unsafe fn retain(data: *const std::ffi::c_void) -> Self {
-        let store = data.cast::<crate::css::custom_properties::CustomPropertyStore>();
-        // SAFETY: Guaranteed by the caller: the store lives in an Arc.
-        unsafe { std::sync::Arc::increment_strong_count(store) };
-        Self {
-            store: unsafe { std::sync::Arc::from_raw(store) },
-        }
+    pub(super) fn new(store: std::sync::Arc<crate::css::custom_properties::CustomPropertyStore>) -> Self {
+        Self { store }
     }
 
     pub(crate) fn data(&self) -> *const std::ffi::c_void {
@@ -293,6 +302,14 @@ impl RetainedState {
         self.html_element_namespace = namespace;
     }
 
+    /// The class list of the captured element of the view transition name `name`, or none where no element of that
+    /// name is captured.
+    pub(super) fn view_transition_classes(&self, name: StyleAtomID) -> &[StyleAtomID] {
+        self.view_transition_classes
+            .get(&name)
+            .map_or(&[], |classes| classes.as_slice())
+    }
+
     #[must_use]
     pub fn tree(&self) -> &HostTree {
         &self.tree
@@ -307,24 +324,6 @@ impl RetainedState {
     #[cfg(test)]
     pub(super) fn rules(&self) -> &RuleStore {
         &self.rules
-    }
-
-    /// The process-global atom for one interned name identity.
-    ///
-    /// Selector names and DOM facts intern through here and nowhere else. Two tables keyed by the
-    /// same word but assigning their own sequences would compare unequal for the same name, which
-    /// is a silent failure to match rather than a loud one.
-    pub fn intern_atom(&mut self, raw: usize) -> StyleAtomID {
-        self.atoms.intern_raw(raw)
-    }
-
-    /// The document-local atom for a name qualified by a namespace.
-    ///
-    /// `[ns|x]` names an attribute that `[x]` does not, and one element can carry both. So the
-    /// qualified form is a name of its own: the attribute is published under it as well as under
-    /// its local name, and the selector that names a namespace tests only this one.
-    pub fn intern_qualified_atom(&mut self, namespace: StyleAtomID, name: StyleAtomID) -> StyleAtomID {
-        self.atoms.intern_qualified(namespace, name)
     }
 
     /// Record what a custom property's name atom spells, and the fly string it is.
@@ -403,13 +402,6 @@ impl RetainedState {
         self.attribute_value_text_requirements_version += 1;
     }
 
-    /// Starts the keys over from `keys`, as a sweep that reclaimed some of their atoms leaves them.
-    pub(super) fn replace_relational_arrival_keys(&mut self, keys: HashSet<DispatchKey>) {
-        self.relational_arrival_keys = Arc::default();
-        self.unresolved_relational_arrival_keys = keys;
-        self.relational_arrival_keys_version += 1;
-    }
-
     /// Resolves the keys rules added since the host last learned them to what it compares an element's names and
     /// states with. The atom table is scanned once for all of them, however many rules added one.
     pub(crate) fn resolve_relational_arrival_keys(&mut self) {
@@ -480,11 +472,7 @@ impl RetainedState {
     /// Write the projection as a test's host, publishing the writes to it at once and counting them.
     #[cfg(test)]
     pub(super) fn write_projection_for_test<R>(&mut self, write: impl FnOnce(&mut ProjectionWrites<'_>) -> R) -> R {
-        let (answer, counts) = self.projection.write_for_test(|writer| write(&mut writer.writes()));
-        for (counter, count) in counts {
-            self.counters.add(counter, count);
-        }
-        answer
+        self.projection.write_for_test(|writer| write(&mut writer.writes()))
     }
 
     /// How `node` stands in the tree as the last transaction committed it: detached in its tree
@@ -541,6 +529,7 @@ impl RetainedState {
         if self.element_replaced_content_input(node) == input {
             return;
         }
+        self.changed_replaced_content_inputs.insert(node);
         if input == ReplacedContentInput::None {
             self.replaced_content_inputs.remove(&node);
         } else {
@@ -554,6 +543,16 @@ impl RetainedState {
         self.replaced_content_inputs.get(&node).copied().unwrap_or_default()
     }
 
+    /// The elements that give the natural size of their replaced content something else than when this was last called.
+    pub(crate) fn take_changed_replaced_content_inputs(&mut self) -> Vec<StyleNodeID> {
+        if self.changed_replaced_content_inputs.is_empty() {
+            return Vec::new();
+        }
+        let changed = self.changed_replaced_content_inputs.iter().copied().collect();
+        self.changed_replaced_content_inputs.clear();
+        changed
+    }
+
     /// The identity of the record the host holds for the element `node`.
     #[must_use]
     pub(crate) fn held_style_record(&self, node: StyleNodeID) -> Option<u64> {
@@ -563,8 +562,11 @@ impl RetainedState {
 
     /// The element asks for another principal box, as its published host facts say.
     pub(crate) fn note_box_kind_change(&mut self, node: StyleNodeID) {
-        if let Some(style_record) = self.held_style_record(node) {
-            self.set_element_container_query_inputs(node, style_record);
+        if let Some(record) = self.held_style_records.get(node)
+            && bridge::host_record_identity(record) != 0
+        {
+            let available = self.record_supports_size_queries(node, record);
+            self.size_container_queries.set_availability(node, available);
         }
     }
 
@@ -581,11 +583,7 @@ impl RetainedState {
     #[must_use]
     pub fn element_construction_facts(&self, node: StyleNodeID) -> u32 {
         if node.text_index().is_some() {
-            return if self.tree.text_is_in_user_agent_shadow_tree(node) {
-                super::bridge::element_construction_fact::IS_IN_USER_AGENT_SHADOW_TREE
-            } else {
-                0
-            };
+            return self.text_flags(node).construction_facts();
         }
         self.projection.construction_facts(node)
     }
@@ -595,7 +593,7 @@ impl RetainedState {
     /// names for `node`, or for its pseudo-element `pseudo`, as the lengths that read their metrics
     /// would once they load: the element's or pseudo-element's own, its parent's, and the document
     /// element's.
-    pub(crate) fn want_first_available_font_loads_for(
+    pub(crate) fn want_font_metric_loads_for(
         &self,
         node: StyleNodeID,
         pseudo: Option<u8>,
@@ -606,7 +604,7 @@ impl RetainedState {
                 .and_then(|record| self.published_record_view(record))
                 .map(|view| view.font());
             if let Some(list) = font.and_then(|font| font.frozen_font_list.list()) {
-                list.want_first_available_font_loads();
+                list.want_font_metric_loads(reads.ideographic_advance);
             }
         };
         let element_record =
@@ -695,6 +693,7 @@ impl RetainedState {
             PublishedLayoutRecord {
                 raw,
                 payloads: &record.payloads,
+                matches_first_line_rules: record.matches_first_line_rules(),
             }
         }
         if !self.tick_shown.is_empty()
@@ -730,10 +729,21 @@ impl RetainedState {
             .map(computed::FinalStyleRecordID::raw)
     }
 
-    /// Whether the element published a record for no pseudo-element at all, which spares asking for each kind.
+    /// A clock frame can temporarily show or hide a built-in pseudo-element's record.
     #[must_use]
-    pub(crate) fn publishes_no_pseudo_element_records(&self, node: StyleNodeID) -> bool {
-        !self.tick_shown.shows_any(node) && self.computed_group_sets.has_no_pseudo_rows(node)
+    pub(crate) fn layout_pseudo_elements(&self, node: StyleNodeID) -> LayoutPseudoElements {
+        use super::publication::pseudo_kind;
+        if !self.tick_shown.shows_any(node) {
+            return self.computed_group_sets.layout_pseudo_elements(node);
+        }
+        let has = |kind| self.published_pseudo_record(node, kind).is_some();
+        LayoutPseudoElements {
+            before: has(pseudo_kind::BEFORE),
+            after: has(pseudo_kind::AFTER),
+            marker: has(pseudo_kind::MARKER),
+            first_letter: has(pseudo_kind::FIRST_LETTER),
+            highlight: self.publishes_highlight_style(node),
+        }
     }
 
     /// Whether a highlight style is published, including one inherited from an ancestor.
@@ -772,13 +782,13 @@ impl RetainedState {
             .is_some_and(crate::css::computed_value_views::ComputedValuesView::counter_reset_has_reversed_counter)
     }
 
-    /// Whether `node` or one of its inclusive ancestors computed `display: none` in its record, as
-    /// the record stood before any animation was layered on it: the host's
-    /// `has_inclusive_ancestor_with_display_none_ignoring_animations()`. A node that holds no
+    /// Whether `node` or one of its inclusive ancestors computed `display: none` in its record, both
+    /// before any animation was layered on it and with its animations: the host's
+    /// `has_inclusive_ancestor_hidden_by_display_none()`. A node that holds no
     /// record, a shadow root or one style has not reached yet, is passed over, as the host passes
     /// over a node that is not an element. A slottable is below the slot it is assigned to.
     #[must_use]
-    pub(crate) fn has_inclusive_ancestor_with_display_none_ignoring_animations(&self, node: StyleNodeID) -> bool {
+    pub(crate) fn has_inclusive_ancestor_hidden_by_display_none(&self, node: StyleNodeID) -> bool {
         std::iter::successors(Some(node), |&current| {
             self.projection
                 .assigned_slot_of(current)
@@ -795,6 +805,7 @@ impl RetainedState {
                             .display()
                             .is_none()
                             && !view.longhands().display_none_is_animated()
+                            && !super::pipeline::are_displayed(view.payloads)
                     })
         })
     }
@@ -834,12 +845,14 @@ impl RetainedState {
     /// What the text node's flat-tree parent publishes, for the anonymous inline wrapper a text
     /// under a `display: contents` element needs.
     #[must_use]
-    pub fn text_style_parent_facts(&self, node: StyleNodeID) -> TextStyleParentFacts {
+    pub(crate) fn text_style_parent_facts(
+        &self,
+        node: StyleNodeID,
+        dom_parent: Option<StyleNodeID>,
+    ) -> TextStyleParentFacts {
         let parent = self
-            .projection
-            .assigned_slot_of(node)
-            .or_else(|| self.tree.text_parent(node))
-            .filter(|parent| self.projection.host_of(*parent).is_none() && !self.tree.is_relation_only(*parent));
+            .text_inheritance_parent(node, dom_parent)
+            .filter(|parent| !self.tree.is_relation_only(*parent));
         let Some(parent) = parent else {
             return TextStyleParentFacts::default();
         };
@@ -852,16 +865,28 @@ impl RetainedState {
             parent_display_is_contents: view.display().is_contents(),
             parent_collapses_whitespace: view.white_space_collapse()
                 == crate::css::css_enums::white_space_collapse::COLLAPSE,
+            parent_combines_text_upright: view.combines_text_upright(),
             style_record: style_record.map_or(0, computed::FinalStyleRecordID::raw),
         }
+    }
+
+    /// Whether `element` publishes a style with `display: contents`.
+    #[must_use]
+    pub(crate) fn displays_contents(&self, element: StyleNodeID) -> bool {
+        self.published_style_record_view(self.published_element_record(element))
+            .is_some_and(|view| view.display().is_contents())
     }
 
     /// Whether the text node collapses its white space, as the element it inherits from publishes: its slot, its
     /// parent, or the host of the shadow root it is a child of. `None` where no element publishes a style for it.
     #[must_use]
-    pub fn text_collapses_white_space(&self, node: StyleNodeID) -> Option<bool> {
+    pub(crate) fn text_collapses_white_space(
+        &self,
+        node: StyleNodeID,
+        dom_parent: Option<StyleNodeID>,
+    ) -> Option<bool> {
         let parent = self
-            .inheritance_parent(node)
+            .text_inheritance_parent(node, dom_parent)
             .filter(|parent| !self.tree.is_relation_only(*parent))?;
         let view = self.published_style_record_view(self.published_element_record(parent))?;
         Some(view.white_space_collapse() == crate::css::css_enums::white_space_collapse::COLLAPSE)
@@ -870,7 +895,7 @@ impl RetainedState {
     /// Whether the text node's data is nothing but ASCII whitespace.
     #[must_use]
     pub fn text_is_ascii_whitespace(&self, node: StyleNodeID) -> bool {
-        self.tree.text_is_ascii_whitespace(node)
+        self.text_flags(node).is_ascii_whitespace()
     }
 
     /// Everything a text node's box renders from, taken in one borrow of the mirror.
@@ -885,7 +910,7 @@ impl RetainedState {
                 .then(|| self.text_language_tag(node))
                 .filter(|tag| !tag.is_empty())
                 .map(<[u16]>::to_vec),
-            is_password_input: self.tree.text_is_password_input(node),
+            is_password_input: self.text_flags(node).is_password_input(),
         }
     }
 
@@ -896,7 +921,7 @@ impl RetainedState {
     }
 
     pub(super) fn generic_font_language(&self, node: StyleNodeID) -> bridge::GenericFontLanguage {
-        if cfg!(target_os = "macos") {
+        if bridge::GenericFontLanguage::CHOOSES_FONTS {
             bridge::GenericFontLanguage::from_tag(self.element_language_tag(node))
         } else {
             bridge::GenericFontLanguage::Default
@@ -972,6 +997,13 @@ impl RetainedState {
 
     /// Record the characters the text node now holds.
     pub fn set_text_data(&mut self, node: StyleNodeID, data: ak::Utf16String) {
+        if let Some(texts) = &mut self.projection.texts
+            && self.tree.text_data(node) != Some(&data)
+        {
+            std::sync::Arc::make_mut(texts)
+                .dirty
+                .extend(self.tree.text_parent(node));
+        }
         self.tree.set_text_data(node, data);
     }
 
@@ -1119,16 +1151,19 @@ impl RetainedState {
 
     /// Splice nodes into the DOM child sequence, given as `(node, parent, previous sibling)`
     /// triples of raw identities in tree order, so that each previous sibling is linked first.
-    pub fn link_style_nodes_in_dom_order(&mut self, links: &[u32]) {
-        for &[node, parent, previous] in links.as_chunks::<3>().0 {
-            if let Some(node) = StyleNodeID::from_raw(node) {
-                self.tree
-                    .link_in_dom_order(node, StyleNodeID::from_raw(parent), StyleNodeID::from_raw(previous));
-            }
+    pub fn link_style_nodes_in_dom_order(&mut self, links: &[[u32; 3]]) {
+        if let Some(texts) = &mut self.projection.texts {
+            std::sync::Arc::make_mut(texts)
+                .dirty
+                .extend(links.iter().filter_map(|link| StyleNodeID::from_raw(link[1])));
         }
+        self.tree.link_nodes_in_dom_order(links);
     }
 
     pub fn unlink_style_node_from_dom_order(&mut self, node: StyleNodeID, parent: Option<StyleNodeID>) {
+        if let Some(texts) = &mut self.projection.texts {
+            std::sync::Arc::make_mut(texts).dirty.extend(parent);
+        }
         self.tree.unlink_from_dom_order(node, parent);
     }
 
@@ -1373,7 +1408,12 @@ impl RetainedState {
     pub fn set_counter_style_environment_identity(&mut self, tree_scope: TreeScopeID, identity: u64) {
         if self.counter_style_environment_identities.get(&tree_scope) != Some(&identity) {
             self.counter_style_environment_identities.insert(tree_scope, identity);
-            self.note_counter_style_environment_moved();
+            // OPTIMIZATION: The records of a shadow tree built from the document's style sheets name the registry of
+            //               the document, so none names this one. A document can have a great many such trees, as each
+            //               SVG use element has one, and looking for records to restyle visits all of its elements.
+            if !self.rules.scope_uses_document_sheets(tree_scope) {
+                self.note_counter_style_environment_moved();
+            }
         }
     }
 
@@ -1385,19 +1425,24 @@ impl RetainedState {
         node: StyleNodeID,
         record: Option<std::sync::Arc<super::pipeline::Record>>,
     ) {
-        let style_record = record.as_deref().map_or(0, bridge::host_record_identity);
+        let available = record.as_deref().is_some_and(|record| {
+            self.record_supports_size_queries(node, record) && bridge::host_record_identity(record) != 0
+        });
+        // The host resolves rem units using the root font, which can change
+        // during a style update.
+        if self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
+            let style_record = record.as_deref().map_or(0, bridge::host_record_identity);
+            self.held_root_font = computed::FinalStyleRecordID::from_raw(style_record)
+                .and_then(|record| Some((node, self.root_font_inputs_from_record(record)?)));
+        }
         let previous = self.held_style_records.set(node, record);
-        if let (Some(previous), Some(current)) = (previous, self.held_style_records.get(node)) {
+        if let Some(previous) = previous
+            && let Some(current) = self.held_style_records.get(node)
+        {
             self.size_container_queries
                 .note_held_record_change(node, previous, current);
         }
-        self.set_element_container_query_inputs(node, style_record);
-        // A `rem` the host resolves reads the font of the record it holds for the document element,
-        // which it can install in the middle of a style update.
-        if self.projection.adjustment_facts(node) & bridge::element_adjustment_fact::IS_DOCUMENT_ELEMENT != 0 {
-            self.held_root_font_inputs = computed::FinalStyleRecordID::from_raw(style_record)
-                .and_then(|record| self.root_font_inputs_from_record(record));
-        }
+        self.size_container_queries.set_availability(node, available);
     }
 
     /// Record the style record the pseudo-element `target` of an element holds; zero is
@@ -1409,7 +1454,9 @@ impl RetainedState {
         target: pipeline::PseudoElementTarget,
         style_record: u64,
     ) {
-        let held = self.held_pseudo_style_records.entry(node).or_default();
+        let held = self
+            .held_pseudo_style_records
+            .get_or_insert_with(node, Default::default);
         let slot = held.iter().position(|&(held_target, _)| held_target == target);
         match slot {
             Some(slot) if style_record == 0 => {
@@ -1438,13 +1485,17 @@ impl RetainedState {
         self.container_query_input_row(node, self.container_style_record(node)?, false)
     }
 
-    /// Follow whether an element answers size queries as a record it is published with says. A
-    /// record without its box group makes it answer none, and so does one naming no container type.
-    pub(super) fn set_element_container_query_inputs(&mut self, node: StyleNodeID, style_record: u64) {
-        let is_available = self
-            .container_query_input_row(node, style_record, false)
-            .is_some_and(|row| row.supports_size_queries());
-        self.size_container_queries.set_availability(node, is_available);
+    /// The caller already has this record in hand. Check its groups directly instead of
+    /// looking it up again by the identity it was installed under.
+    #[inline]
+    pub(super) fn record_supports_size_queries(&self, node: StyleNodeID, record: &super::pipeline::Record) -> bool {
+        // A name or scroll-state alone can make a query container, but never a size container.
+        let values = crate::css::computed_value_views::ComputedValuesView::of(&record.payloads);
+        let box_values = values.box_values();
+        (box_values.is_size_container || box_values.is_inline_size_container)
+            && self
+                .container_query_input_row_of_payloads(node, &record.payloads, 0, false)
+                .is_some_and(|row| row.supports_size_queries())
     }
 
     /// What a record says of its element as a query container: none for a record without its box
@@ -1649,29 +1700,24 @@ impl RetainedState {
         self.scope_roots.get(tree_scope.0 as usize).copied().flatten()
     }
 
-    /// Record that a rule sits in a cascade layer.
-    ///
-    /// Said as the rule is compiled rather than as an input: which layer a rule is in is part of what
-    /// the rule is, and a rule that moves between layers is recompiled.
-    /// Record which longhand properties an element's presentation attributes cover, each with the value it was written
+    /// Record which longhand properties an element's presentational hints cover, each with the value it was written
     /// with.
     ///
     /// An element-attached declaration is a cascade component above layers: a style attribute beats
     /// every layered and unlayered rule in its context, whatever layer they are in.
-    pub fn set_element_declared_properties(
+    pub fn set_presentational_hints(
         &mut self,
         node: StyleNodeID,
-        kind: ElementDeclarationKind,
         declarations: Vec<(DeclarationEntry, RetainedStyleValueData)>,
     ) {
-        let current = self.element_declarations.declarations(node, kind).unwrap_or_default();
+        let current = self.element_declarations.hints(node);
         if current
             .iter()
             .eq(declarations.iter().map(|(declared, written)| (declared, written)))
         {
             return;
         }
-        self.element_declarations.set(node, kind, declarations);
+        self.element_declarations.set_hints(node, declarations);
     }
 }
 
@@ -1707,6 +1753,8 @@ impl StyleEngine {
                 declaration_block_version: Arc::new(std::sync::atomic::AtomicU32::new(1)),
 
                 document_style_computation_inputs: Default::default(),
+                document_fonts: super::pipeline::compute::DocumentFonts::without_document_element(Default::default()),
+                last_font_fill: 0,
                 document_resource_contexts: Default::default(),
                 document_media: Default::default(),
                 document_functions: Default::default(),
@@ -1732,14 +1780,16 @@ impl StyleEngine {
                 position_try_rules: Default::default(),
                 animation_effect_descriptions: Default::default(),
                 hover: Default::default(),
-                held_root_font_inputs: None,
+                held_root_font: None,
                 random_base_values: Default::default(),
                 replaced_content_inputs: Default::default(),
+                changed_replaced_content_inputs: Default::default(),
                 transition_baselines: Default::default(),
                 custom_property_registrations_changed: false,
                 demand_records: Default::default(),
 
                 html_element_namespace: StyleAtomID::NONE,
+                view_transition_classes: HashMap::default(),
                 sibling_positions: crate::fork::ForkReset::default(),
                 containers_counted_by_style_queries: Default::default(),
                 containers_whose_attributes_style_queries_read: Default::default(),
@@ -1794,8 +1844,6 @@ impl StyleEngine {
     /// than of an element or stylesheet rule: the parts `changes` names as `StyleEnvironmentChange`
     /// bits, which restyle the elements reading them, or every element where it names everything.
     pub fn record_environment_change(&mut self, changes: u8) {
-        self.retained.counters.bump(Counter::RawMutationRecords);
-        self.retained.counters.bump(Counter::EnvironmentDeltas);
         if changes & Self::ENVIRONMENT_CHANGE_EVERYTHING != 0 {
             self.host.element_inputs.restyle_everything();
         }
@@ -1806,7 +1854,8 @@ impl StyleEngine {
 
     #[must_use]
     pub fn has_pending_transaction(&self) -> bool {
-        (self.host.deferred_element_style_inputs_are_pending && !self.host.deferred_element_style_inputs.is_empty())
+        self.retained.projection.has_pending_text_changes()
+            || (self.host.deferred_element_style_inputs_are_pending && !self.host.deferred_element_style_inputs.is_empty())
             || !self.host.element_inputs.is_empty()
             || self.retained.projection.has_pending_changes()
             || self.retained.projection.has_sealed_changes()
@@ -1849,27 +1898,14 @@ impl StyleEngine {
 
     /// Record a font input change for every element whose style, or the style of one of its
     /// pseudo-elements, uses a font that resolves differently now: its `font-family` names one of
-    /// the families, packed as one buffer of code units with a length each, or its cascade is one of
-    /// `font_lists`, which are compared by address only. Styles share font groups, so each distinct
+    /// `families`, or its cascade is one of `font_lists`, which are compared by address only. Styles share font groups, so each distinct
     /// group is asked once.
-    pub fn record_font_input_changes(
-        &mut self,
-        family_name_lengths: &[u32],
-        family_name_units: &[u16],
-        font_lists: &[u64],
-    ) {
+    pub(crate) fn record_font_input_changes(&mut self, families: &[Box<[u16]>], font_lists: &[u64]) {
         use crate::css::computed_value_types::FontValues;
         use crate::css::custom_properties::Utf16SliceExt;
         use crate::css::style_value::StyleValueData;
         use crate::css::table_group_builder::group_index;
 
-        let families = || {
-            family_name_lengths.iter().scan(0, |offset, &length| {
-                let start = *offset;
-                *offset += length as usize;
-                Some(&family_name_units[start..*offset])
-            })
-        };
         let names_changed_family = |font: &FontValues| {
             let Some(StyleValueData::ValueList { values, .. }) = font.font_family.data() else {
                 return false;
@@ -1880,7 +1916,7 @@ impl StyleEngine {
                     StyleValueData::CustomIdent { custom_ident } => custom_ident.units(),
                     _ => return false,
                 };
-                families().any(|family| name.eq_ignore_ascii_case_utf16(family))
+                families.iter().any(|family| name.eq_ignore_ascii_case_utf16(family))
             })
         };
         let mut answers = HashMap::<*const FontValues, bool>::default();
@@ -1923,6 +1959,11 @@ impl StyleEngine {
         }
     }
 
+    /// The number of the last fill that [`Self::fill_loaded_font_faces`] applied.
+    pub(crate) fn last_font_fill(&self) -> u64 {
+        self.retained.last_font_fill
+    }
+
     /// Fill the faces that loaded into the frozen cascades that waited on them, which keep their
     /// identities, as a font fallback list resolves a loaded face in place: a style naming a filled
     /// cascade stays as it is, and what renders its text reads the loaded face through it. Only the
@@ -1936,7 +1977,7 @@ impl StyleEngine {
         use crate::css::table_group_builder::group_index;
 
         for fill in fills.fills {
-            fill.apply();
+            self.retained.last_font_fill = fill.apply();
         }
         let font_lists: HashSet<u64> = fills.font_lists.iter().copied().collect();
         let sets = &self.computed_group_sets;
@@ -1998,10 +2039,12 @@ impl StyleEngine {
     /// transaction, and the engine settles it where it can.
     #[cfg(test)]
     pub fn set_shadow_root(&mut self, host: StyleNodeID, shadow_root: StyleNodeID) {
-        let attached = self
+        if let Some(attached) = self
             .retained
-            .write_projection_for_test(|writes| writes.set_shadow_root(host, shadow_root));
-        self.note_shadow_root(host, attached);
+            .write_projection_for_test(|writes| writes.set_shadow_root(host, shadow_root))
+        {
+            self.note_shadow_root(host, attached);
+        }
     }
 
     /// Write the element facts the style computation's adjustments read, as the host does, and publish them.
@@ -2056,9 +2099,7 @@ impl StyleEngine {
         self.retained
             .element_declarations
             .adopt_inline(projection.inline_declarations.clone());
-        for (counter, count) in self.retained.projection.adopt(projection) {
-            self.retained.counters.add(counter, count);
-        }
+        self.retained.projection.adopt(projection);
         for &node in backing_elements {
             self.retained.note_backing_element(node);
         }
@@ -2099,6 +2140,31 @@ impl StyleEngine {
         }
     }
 
+    /// Make each of `classes` a class of the captured element of the view transition name beside it in `names`. The
+    /// named view transition pseudo-elements of `document_element` restyle.
+    pub fn set_view_transition_classes(
+        &mut self,
+        document_element: Option<StyleNodeID>,
+        names: &[StyleAtomID],
+        classes: &[StyleAtomID],
+    ) {
+        let mut class_lists: HashMap<StyleAtomID, SmallVec<[StyleAtomID; 2]>> = HashMap::default();
+        for (&name, &class) in names.iter().zip(classes) {
+            class_lists.entry(name).or_default().push(class);
+        }
+        if class_lists == self.retained.view_transition_classes {
+            return;
+        }
+        self.retained.view_transition_classes = class_lists;
+        if let Some(document_element) = document_element {
+            self.record_derived_element_style_input(
+                document_element,
+                input_types::STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED,
+                0,
+            );
+        }
+    }
+
     pub fn set_custom_highlight_observing_elements(&mut self, nodes: &[StyleNodeID], names: &[StyleAtomID]) {
         let mut moved = Vec::new();
         self.retained.highlight_observers.replace_custom_highlights(
@@ -2122,27 +2188,6 @@ impl StyleEngine {
         }
         self.defer_element_style_input(node, reaction, inherited_style_groups);
         self.host.deferred_element_style_inputs_are_pending = true;
-    }
-
-    pub fn absorb_element_style_input(&mut self, node: StyleNodeID, reaction: u8, inherited_style_groups: u8) -> u32 {
-        let Some(&DeferredElementStyleInput {
-            reaction: pending_reaction,
-            inherited_style_groups: pending_inherited_style_groups,
-        }) = self.host.deferred_element_style_inputs.get(&node)
-        else {
-            return 0;
-        };
-        // A descendant recompute asks nothing of the element its own reaction does not answer, and
-        // the applied reaction carries what it asks of the descendants to the element's children.
-        if pending_reaction & !reaction & !input_types::STYLE_REACTION_RECOMPUTE_DESCENDANT_STYLES != 0
-            || pending_inherited_style_groups & !inherited_style_groups != 0
-        {
-            return 0;
-        }
-        self.host.deferred_element_style_inputs.remove(&node);
-        self.host.deferred_element_style_inputs_moved = true;
-        u32::from(reaction | pending_reaction)
-            | (u32::from(inherited_style_groups | pending_inherited_style_groups) << 8)
     }
 
     /// The element style inputs the engine defers, by element, where they moved since the last time they were taken.
@@ -2180,7 +2225,8 @@ impl StyleEngine {
     /// usually avoid layout: anything not explicitly known to preserve geometry remains observable.
     #[must_use]
     pub fn pending_transaction_may_affect_layout_geometry(&mut self) -> bool {
-        self.host.element_inputs.moves_environment()
+        self.retained.projection.has_pending_text_changes()
+            || self.host.element_inputs.moves_environment()
             || self.retained.projection.has_written_links()
             || self.host.program_staging.is_dirty()
             || self.host.sheet_rule_replacement.is_some()
@@ -2412,35 +2458,21 @@ impl StyleEngine {
         self.replace_rule_version(rule, version);
     }
 
-    /// Make the identities the host minted live, ahead of anything the host records about their
-    /// nodes. Mints are batched because a call per node is exactly the boundary shape this design
-    /// rules out.
-    pub fn mint_style_nodes(&mut self, nodes: &[u32]) {
-        for node in nodes.iter().filter_map(|&raw| StyleNodeID::from_raw(raw)) {
-            if node.text_index().is_some() {
-                self.retained.tree.mint_text(node);
-            } else {
-                self.retained.tree.mint_element(node);
-                #[cfg(test)]
-                self.retained.write_projection_for_test(|writes| writes.mint([node]));
-                self.retained.counters.bump(Counter::StyleNodesAllocated);
-            }
-        }
+    /// Make a batch of element identities live before applying its inputs.
+    pub(super) fn mint_style_elements(&mut self, nodes: &super::identities::MintedElements) {
+        self.retained.tree.mint_elements(nodes);
+        #[cfg(test)]
+        self.retained
+            .write_projection_for_test(|writes| writes.mint(nodes.iter()));
+        self.retained
+            .counters
+            .add(Counter::StyleNodesAllocated, nodes.len() as u64);
     }
 
     #[cfg(test)]
     pub fn record_input(&mut self, key: InputKey, new: InputValue) {
-        let counters = &self.retained.counters;
-        counters.bump(Counter::RawMutationRecords);
-        if let Some(counter) = key.counter() {
-            counters.bump(counter);
-        }
         match (key, new) {
             (InputKey::LocalFeature(node, feature), InputValue::Feature(value)) => {
-                // Every fact of an arriving element is said by its arrival.
-                if self.node_arrival_is_pending(node) {
-                    self.retained.counters.bump(Counter::ArrivingNodeFactsFolded);
-                }
                 self.retained
                     .write_projection_for_test(|writes| writes.apply_feature(node, feature, value));
             }
@@ -2463,8 +2495,8 @@ impl StyleEngine {
 
     /// Attach a compiled program at the end of a scope's sheet order.
     pub(super) fn attach_sheet(&mut self, sheet: SheetID, tree_scope: TreeScopeID) {
-        let mut sheets = self.current_sheets_in_scope(tree_scope).to_vec();
-        sheets.retain(|&candidate| candidate != sheet);
+        let mut sheets = ScopeSheets::from_slice(self.current_sheets_in_scope(tree_scope));
+        sheets.retain(|candidate| *candidate != sheet);
         sheets.push(sheet);
         self.stage_sheets_in_scope(tree_scope, sheets);
     }
@@ -2472,8 +2504,8 @@ impl StyleEngine {
     /// Attach at a position established before the sheet finished loading. Network completion order
     /// does not determine cascade order.
     pub(super) fn attach_sheet_before(&mut self, sheet: SheetID, before: SheetID, tree_scope: TreeScopeID) {
-        let mut sheets = self.current_sheets_in_scope(tree_scope).to_vec();
-        sheets.retain(|&candidate| candidate != sheet);
+        let mut sheets = ScopeSheets::from_slice(self.current_sheets_in_scope(tree_scope));
+        sheets.retain(|candidate| *candidate != sheet);
         let position = sheets
             .iter()
             .position(|&candidate| candidate == before)
@@ -2501,7 +2533,7 @@ impl StyleEngine {
         let Some(position) = sheets.iter().position(|&candidate| candidate == sheet) else {
             return;
         };
-        let mut sheets = sheets.to_vec();
+        let mut sheets = ScopeSheets::from_slice(sheets);
         sheets.remove(position);
         self.stage_sheets_in_scope(tree_scope, sheets);
     }
@@ -2543,8 +2575,6 @@ impl StyleEngine {
     /// Record a registration made through `CSS.registerProperty()`. Stylesheet registrations are
     /// already represented by their `@property` rule's program input.
     pub fn record_custom_property_registration_change(&mut self) {
-        self.retained.counters.bump(Counter::RawMutationRecords);
-        self.retained.counters.bump(Counter::ProgramDeltas);
         // A registration made through `CSS.registerProperty()` moves how the elements declaring
         // or reading its name compute, which the transaction taking the registry in finds.
         self.host.program_staging.note_registration_change();
@@ -2595,6 +2625,8 @@ impl RetainedState {
             process_style: _,
             declaration_block_version: _,
             document_style_computation_inputs: _,
+            document_fonts,
+            last_font_fill: _,
             document_resource_contexts: _,
             document_media: _,
             document_functions: _,
@@ -2622,9 +2654,10 @@ impl RetainedState {
             animation_effect_descriptions,
             // Like the host, a `rem` keeps reading the last document element's font until another
             // takes its place.
-            held_root_font_inputs: _,
+            held_root_font,
             random_base_values,
             replaced_content_inputs,
+            changed_replaced_content_inputs,
             transition_baselines,
             custom_property_registrations_changed: _,
             // Settled or reverted when the transaction's outputs are discarded, before identities are
@@ -2669,6 +2702,7 @@ impl RetainedState {
             scope_by_root: _,
             atoms: _,
             html_element_namespace: _,
+            view_transition_classes: _,
             fold_id_and_class_name_case: _,
         } = self;
         hover.retire(node);
@@ -2704,6 +2738,10 @@ impl RetainedState {
         random_base_values.retire(node);
         if replaced_content_inputs.contains_key(&node) {
             replaced_content_inputs.remove(&node);
+        }
+        changed_replaced_content_inputs.remove(&node);
+        if let Some((_, root_font)) = held_root_font.take_if(|(document_element, _)| *document_element == node) {
+            document_fonts.root = root_font;
         }
         // A retired identity can name another element before the epoch commits.
         transition_baselines.remove(node);

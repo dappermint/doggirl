@@ -23,6 +23,7 @@ Optional<Host> parse_host(StringView input, bool is_opaque = false);
 Optional<Host> parse_host(Utf16View input, bool is_opaque = false);
 Optional<Host> host_from_ffi(FFI::FfiUrlHost const&);
 Origin origin_from_ffi(FFI::FfiOrigin const&);
+URL url_from_ffi(FFI::RustUrl const&);
 void lend_origin_to_ffi(Origin const&, Function<void(FFI::FfiOrigin const&)> const&);
 FFI::RustUrlInput rust_url_input(Utf16View);
 
@@ -38,7 +39,6 @@ public:
     using ErrorOr = AK::ErrorOr<ValueT, ErrorInfo>;
 
     struct Component {
-        String pattern_string;
         struct Result {
             String input;
             OrderedHashMap<String, Variant<String, Empty>> groups;
@@ -76,17 +76,6 @@ public:
 
     ErrorOr<Optional<Result>> match(Input const&, Optional<String> const& base_url_string) const;
 
-    bool has_regexp_groups() const;
-
-    Component const& protocol_component() const { return m_protocol_component; }
-    Component const& username_component() const { return m_username_component; }
-    Component const& password_component() const { return m_password_component; }
-    Component const& hostname_component() const { return m_hostname_component; }
-    Component const& port_component() const { return m_port_component; }
-    Component const& pathname_component() const { return m_pathname_component; }
-    Component const& search_component() const { return m_search_component; }
-    Component const& hash_component() const { return m_hash_component; }
-
 private:
     struct Impl {
         AK_ALLOC_WITH_KMALLOC;
@@ -95,15 +84,6 @@ private:
         ~Impl();
     };
     OwnPtr<Impl> m_impl;
-    Component m_protocol_component;
-    Component m_username_component;
-    Component m_password_component;
-    Component m_hostname_component;
-    Component m_port_component;
-    Component m_pathname_component;
-    Component m_search_component;
-    Component m_hash_component;
-    bool m_has_regexp_groups { false };
 };
 
 }

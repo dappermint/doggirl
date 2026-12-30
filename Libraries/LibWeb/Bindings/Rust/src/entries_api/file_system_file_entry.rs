@@ -12,13 +12,14 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use super::file_system_entry::{EntryType, FileSystemEntry};
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::promise::{TaskSource, queue_a_task};
 use crate::bindings::world::BrandedCallContext;
-use crate::file_api::blob::{Blob, BlobPropertyBag, EndingType};
+use crate::file_api::blob::{BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct FileSystemFileEntry {
     entry: FileSystemEntry,
     file: Ref<File>,
@@ -30,11 +31,7 @@ impl Wrappable for FileSystemFileEntry {
     }
 }
 
-impl Inherits<FileSystemEntry> for FileSystemFileEntry {
-    fn parent(&self) -> &FileSystemEntry {
-        &self.entry
-    }
-}
+inherits!(FileSystemFileEntry, FileSystemEntry, entry);
 
 impl FileSystemFileEntry {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, file: Ref<File>) -> Ref<Self> {
@@ -69,15 +66,14 @@ impl FileSystemFileEntry {
             TaskSource::Unspecified,
             (success_callback, file),
             |vm, (success_callback, file)| {
-                let blob: &Blob = file.parent();
                 let options = FilePropertyBag {
                     parent: BlobPropertyBag {
                         endings: EndingType::Transparent,
-                        r#type: blob.type_string().clone(),
+                        r#type: file.type_string().clone(),
                     },
                     last_modified: Some(file.last_modified_value()),
                 };
-                let new_file = File::create(blob.raw_bytes().to_vec(), file.name_string().clone(), &options);
+                let new_file = File::create(file.raw_bytes().to_vec(), file.name_string().clone(), &options);
                 let new_file = allocate(vm, |_| new_file);
                 success_callback.invoke_and_report(vm, (), (new_file,));
             },

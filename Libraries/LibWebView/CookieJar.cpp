@@ -528,7 +528,10 @@ Optional<HTTP::Cookie::Cookie> CookieJar::set_cookie_and_return_it(URL::URL cons
             return {};
 
         // 3. Update the creation-time of the newly-created cookie to match the creation-time of the old-cookie.
-        cookie.creation_time = old_cookie->creation_time;
+        // AD-HOC: A cookie with a new value keeps its own creation-time, so that "Lax-allowing-unsafe" enforcement
+        //         treats it as recently created.
+        if (cookie.value == old_cookie->value)
+            cookie.creation_time = old_cookie->creation_time;
 
         // 4. Remove the old-cookie from the cookie store.
         // NOTE: Rather than deleting then re-inserting this cookie, we update it in-place.
@@ -700,7 +703,7 @@ Vector<HTTP::Cookie::Cookie> CookieJar::get_matching_cookies(URL::URL const& url
     m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie& cookie) {
         if (cookie.partition_key != partition_key)
             return;
-        if (!HTTP::Cookie::cookie_matches_url(cookie, url, *retrieval_host_canonical, source, same_site_context))
+        if (!HTTP::Cookie::cookie_matches_url(cookie, url, *retrieval_host_canonical, source, same_site_context, m_lax_allowing_unsafe))
             return;
 
         // NOTE: The WebDriver spec expects only step 1 above to be executed to match cookies.
@@ -886,13 +889,20 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
         Vector<HTTP::Cookie::Cookie> page_cookies;
         Vector<HTTP::Cookie::Cookie> host_cookies;
 
+        auto document_may_use_cookies = false;
+        if (view.has_traversable()) {
+            auto const& origin = view.traversable().active_document().origin();
+            document_may_use_cookies = !origin.is_opaque() && view.url().origin().is_same_origin(origin);
+        }
+
         for (auto const& cookie : cookies) {
             if (inform_web_view_about_changed_domains)
                 changed_domains.set(cookie.value.domain);
 
             // NB: Changes go to the view's top-level document, a first-party context for its URL, which never sees the
-            //     cookies set in third-party contexts.
-            if (cookie.value.partition_key.is_empty() && HTTP::Cookie::cookie_matches_url(cookie.value, view.url(), *retrieval_host_canonical, HTTP::Cookie::Source::NonHttp, HTTP::Cookie::SameSiteContext::same_site()))
+            //     cookies set in third-party contexts. A document whose origin is opaque or not that of the URL gets
+            //     none, as the URL's cookies are not its own.
+            if (document_may_use_cookies && cookie.value.partition_key.is_empty() && HTTP::Cookie::cookie_matches_url(cookie.value, view.url(), *retrieval_host_canonical, HTTP::Cookie::Source::NonHttp, HTTP::Cookie::SameSiteContext::same_site(), HTTP::Cookie::LaxAllowingUnsafe::No))
                 page_cookies.append(cookie.value);
 
             if (cookie.value.host_only) {

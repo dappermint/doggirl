@@ -7,18 +7,24 @@
 //! What a copied or cut selection becomes on the clipboard: its text/plain representation, which the stringifier of a
 //! selection shares, and its text/html representation, the styled markup of the rendered selection.
 
+use crate::dom::document::{UpdateLayoutReason, update_layout, update_layout_if_needed_for_node};
+use crate::dom::element_visibility::is_in_content_visibility_hidden_skipped_contents;
+use crate::dom::entry_node::EntryNode;
+use crate::dom::entry_node::EntryRange;
 use std::collections::HashSet;
 use std::ptr::NonNull;
 
-use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
+use ak::{Utf16String, Utf16StringUnits};
 
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{float, keyword, positioning, user_select, visibility, white_space_collapse};
 use crate::css::property_metadata::{property_id, property_name};
 use crate::css::serialize::serialize_style_value_to_utf16;
 use crate::dom::attributes::remove_an_attribute_by_name;
-use crate::dom::editability::{editing_host, is_editing_host};
+use crate::dom::editability::editing_host;
 use crate::dom::element_core::Attribute;
+use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
+use crate::dom::flat_tree::{BoundaryPlace, Document, FlatRange, FlatTree};
 use crate::dom::hooks;
 use crate::dom::html_serialization::html_fragment_serialization;
 use crate::dom::node_class::NodeClassId;
@@ -26,18 +32,19 @@ use crate::dom::node_core::{DOCUMENT_IS_HTML_DOCUMENT, NodeType};
 use crate::dom::node_objects::{create_document_fragment, create_text};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{
-    RangeCell, RelativeBoundaryPointPosition, position_of_boundary_point, range_boundary_points, range_common_ancestor,
+    RangeCell, RelativeBoundaryPointPosition, position_of_boundary_point, range_boundary_points, range_collapsed,
+    range_common_ancestor,
 };
 use crate::dom::remove::remove;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
-use crate::dom::strings::{BorrowedString, push_units, units_equal_ascii};
+use crate::dom::strings::{BorrowedString, push_units};
+use crate::dom::user_select::{user_select_used_value, user_select_used_value_of_element};
 use crate::dom::xml_serialization::xml_serialization_of_children;
 use crate::editing::algorithms::{
     BoundaryPoint, child_at_index, create_html_element, data_consists_of, has_class, has_local_name, is_br,
     is_character_data, is_html_element, is_inline_node, is_li, is_list, is_one_of, is_prohibited_paragraph_child,
     is_text, is_void_element, next_in_pre_order, resolved_keyword, resolved_value,
 };
-use crate::editing::exec_command::is_mutable;
 use crate::editing::formatting::child_count;
 use crate::editing::history;
 use crate::editing::replacement::{
@@ -46,8 +53,10 @@ use crate::editing::replacement::{
 };
 use crate::editing::visible_position::VisiblePosition;
 use crate::html::focus::is_inert;
+use crate::html::input_state;
 use crate::html::offset_parent::flat_tree_parent_element;
 use crate::html::presentational_hints::attribute;
+use crate::html::text_control::{active_text_control, selected_text_of_active_text_control};
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::query::inline_cursor::InlineCursor;
 use crate::layout::row_reads::RowSnapshot;
@@ -56,10 +65,9 @@ use crate::painting::ffi::{render_state_text_has_lines, render_state_text_line_b
 use crate::painting::paint_read::PaintSource;
 use crate::render_state::DocumentHost;
 use crate::selection::caret_navigation::read_layout_for_editing;
+use crate::selection::core::{get_selection, selection_range_of};
 use crate::stage::MainThread;
 use ak::character_types::is_ascii_space;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 const SPACE: u16 = b' ' as u16;
 const TAB: u16 = b'\t' as u16;
@@ -74,84 +82,6 @@ fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
 /// normal serialization mode.
 fn serialized_resolved_value(main_thread: &mut MainThread<'_>, node: NodeRef, property: u16) -> Option<Vec<u16>> {
     resolved_value(main_thread, node, property).map(|value| serialize_style_value_to_utf16(value.data()))
-}
-
-// --- The used value of user-select ---
-
-/// The used value of 'user-select' an element passes down to the children it has, as DOM::UsedUserSelect remembers
-/// it: an element, and its used value.
-#[derive(Clone, Copy)]
-struct UsedUserSelect {
-    element: Option<NodeRef>,
-    value: u8,
-}
-
-impl Default for UsedUserSelect {
-    fn default() -> Self {
-        Self {
-            element: None,
-            value: user_select::TEXT,
-        }
-    }
-}
-
-/// https://drafts.csswg.org/css-ui/#propdef-user-select
-pub(crate) fn used_user_select_of_node(main_thread: &MainThread<'_>, node: NodeRef) -> u8 {
-    // https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
-    // NB: The user can't select the text of inert nodes. The inert flags of HTML elements tell inertness, which a
-    //     modal dialog escapes, so it doesn't pass down to children the way user-select: none does.
-    if is_inert(node) {
-        return user_select::NONE;
-    }
-
-    let element = if node.is_element() {
-        Some(node)
-    } else if is_text(node) {
-        flat_tree_parent_element(node)
-    } else {
-        return user_select::TEXT;
-    };
-    element.map_or(user_select::NONE, |element| {
-        used_user_select_for_element(main_thread, element, UsedUserSelect::default())
-    })
-}
-
-/// The used value of 'user-select' of `element`, where the used value of `inherited.element`, if any, is
-/// `inherited.value`.
-fn used_user_select_for_element(main_thread: &MainThread<'_>, element: NodeRef, inherited: UsedUserSelect) -> u8 {
-    let Some(element_view) = element.read(main_thread).as_element() else {
-        return user_select::NONE;
-    };
-    let Some(style) = element_view.installed_style() else {
-        return user_select::NONE;
-    };
-
-    // The used value is the same as the computed value, except:
-    let computed_value = style.computed_values().misc_interaction().user_select;
-
-    let is_text_control = element.class_id().is_a(NodeClassId::HTMLInputElement)
-        || element.class_id().is_a(NodeClassId::HTMLTextAreaElement);
-    if is_editing_host(main_thread, element) || (is_text_control && is_mutable(main_thread, element)) {
-        return user_select::CONTAIN;
-    }
-
-    if computed_value != user_select::AUTO {
-        return computed_value;
-    }
-
-    if let Some(parent_element) = element_view.element_to_inherit_style_from() {
-        let parent_element = NodeRef::from(parent_element.node());
-        let parent_used_value = if Some(parent_element) == inherited.element {
-            inherited.value
-        } else {
-            used_user_select_for_element(main_thread, parent_element, UsedUserSelect::default())
-        };
-        if parent_used_value == user_select::ALL || parent_used_value == user_select::NONE {
-            return parent_used_value;
-        }
-    }
-
-    user_select::TEXT
 }
 
 // --- Rendered text ---
@@ -194,8 +124,11 @@ impl TextBuilder {
 
     fn flush_pending_breaks(&mut self) {
         if !self.text.is_empty() {
-            self.text
-                .extend(core::iter::repeat_n(LINE_FEED, self.pending_line_breaks));
+            let mut count = self.pending_line_breaks;
+            if count != 0 && !self.pending_break_is_explicit && self.text.last() == Some(&LINE_FEED) {
+                count -= 1;
+            }
+            self.text.extend(core::iter::repeat_n(LINE_FEED, count));
         } else if self.pending_break_is_explicit {
             self.text.push(LINE_FEED);
         }
@@ -242,86 +175,56 @@ struct RangeTextSerializer<'a, 'm> {
     host: &'a DocumentHost,
     rows: &'a RowSnapshot,
     paint: &'a PaintSource<'a>,
-    start: BoundaryPoint,
-    end: BoundaryPoint,
+    tree: Document,
+    start: BoundaryPlace,
+    end: BoundaryPlace,
     destination: TextDestination,
     out: TextBuilder,
-}
-
-/// The children of a node that a range intersects, each with whether the range contains it fully.
-struct ChildrenIntersectingRange {
-    next: Option<NodeRef>,
-    stop_at: Option<NodeRef>,
-    child_on_path_to_start: Option<NodeRef>,
-    child_on_path_to_end: Option<NodeRef>,
-    all_fully_contained: bool,
-}
-
-impl Iterator for ChildrenIntersectingRange {
-    type Item = (NodeRef, bool);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let child = self.next.filter(|&child| Some(child) != self.stop_at)?;
-        self.next = child.next_sibling();
-        let fully_contained = self.all_fully_contained
-            || (Some(child) != self.child_on_path_to_start && Some(child) != self.child_on_path_to_end);
-        Some((child, fully_contained))
-    }
-}
-
-fn child_on_path_to(ancestor: NodeRef, descendant: NodeRef) -> Option<NodeRef> {
-    descendant
-        .inclusive_ancestors()
-        .find(|node| node.parent() == Some(ancestor))
 }
 
 impl RangeTextSerializer<'_, '_> {
     fn serialize(mut self, common_ancestor: NodeRef) -> Vec<u16> {
         let mut table = SelectedTableParts::default();
-        self.collect(common_ancestor, false, &mut table, UsedUserSelect::default());
+        self.collect(common_ancestor, false, &mut table, None);
         if self.out.pending_break_is_explicit {
             self.out.flush_pending_breaks();
         }
         self.out.text
     }
 
+    /// The children of `node` that the range intersects, each with whether the range contains it fully.
     // NB: Only the nodes the range intersects are visited. Those that are not inclusive ancestors of a boundary node
     //     lie entirely inside the range, and so do all of their descendants. Testing each child for intersection
     //     instead would walk its preceding siblings every time, which is quadratic in a wide tree.
-    fn children_intersecting_range(&self, node: NodeRef, node_is_fully_contained: bool) -> ChildrenIntersectingRange {
+    fn children_intersecting_range(&self, node: NodeRef, node_is_fully_contained: bool) -> Vec<(NodeRef, bool)> {
+        let children = self.tree.children(node);
         if node_is_fully_contained {
-            return ChildrenIntersectingRange {
-                next: node.first_child(),
-                stop_at: None,
-                child_on_path_to_start: None,
-                child_on_path_to_end: None,
-                all_fully_contained: true,
-            };
+            return children.map(|child| (child, true)).collect();
         }
 
-        let (start_node, start_offset) = self.start;
-        let (end_node, end_offset) = self.end;
-        let child_on_path_to_start = child_on_path_to(node, start_node);
-        let child_on_path_to_end = child_on_path_to(node, end_node);
-
-        ChildrenIntersectingRange {
-            next: if node == start_node {
-                child_at_index(node, start_offset as usize)
-            } else {
-                child_on_path_to_start.or_else(|| node.first_child())
-            },
-            stop_at: if node == end_node {
-                child_at_index(node, end_offset as usize)
-            } else {
-                child_on_path_to_end.and_then(|child| child.next_sibling())
-            },
-            child_on_path_to_start,
-            child_on_path_to_end,
-            all_fully_contained: false,
+        let on_path_to_start = self.start.child_on_path_from(node);
+        let on_path_to_end = self.end.child_on_path_from(node);
+        let is_before_start = |child: &NodeRef| match node == self.start.container {
+            true => Some(*child) != self.start.child,
+            false => on_path_to_start.is_some_and(|start| *child != start),
+        };
+        let mut intersecting = Vec::new();
+        for child in children.skip_while(is_before_start) {
+            if node == self.end.container && Some(child) == self.end.child {
+                break;
+            }
+            let is_on_path_to_end = Some(child) == on_path_to_end;
+            intersecting.push((child, !is_on_path_to_end && Some(child) != on_path_to_start));
+            if is_on_path_to_end {
+                break;
+            }
         }
+        intersecting
     }
 
-    /// The row of the layout node of `node`, if it has one.
+    /// The row of the layout node of `node`, if it has one. A box in the contents of an element that skips them is
+    /// not rendered, so it counts as none.
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
     fn layout_row(&self, node: NodeRef) -> Option<NodeSlotId> {
         let row = if node.node_type() == NodeType::DOCUMENT_NODE {
             self.rows.bound_viewport_row()
@@ -329,6 +232,12 @@ impl RangeTextSerializer<'_, '_> {
             self.rows.bound_row(node.read(self.main_thread).core().style_node_id()?)
         };
         row.filter(|&row| self.rows.shell_facts(row).is_some())
+            .filter(|&row| !self.is_in_skipped_contents(row))
+    }
+
+    fn is_in_skipped_contents(&self, row: NodeSlotId) -> bool {
+        core::iter::successors(self.parent_row(row), |&row| self.parent_row(row))
+            .any(|row| self.rows.node(row).is_some_and(|node| node.skips_contents))
     }
 
     /// The style of the row, where its layout node is a Layout::NodeWithStyle.
@@ -360,7 +269,7 @@ impl RangeTextSerializer<'_, '_> {
         if !self.has_style_or_parent_with_style(row) {
             return user_select::NONE;
         }
-        used_user_select_of_node(self.main_thread, node)
+        user_select_used_value(self.main_thread, node)
     }
 
     fn has_visible_table_content(&self, node: NodeRef, node_is_fully_contained: bool) -> bool {
@@ -373,6 +282,7 @@ impl RangeTextSerializer<'_, '_> {
             return true;
         }
         self.children_intersecting_range(node, node_is_fully_contained)
+            .into_iter()
             .any(|(child, fully_contained)| self.has_visible_table_content(child, fully_contained))
     }
 
@@ -393,9 +303,13 @@ impl RangeTextSerializer<'_, '_> {
             white_space_collapse::COLLAPSE | white_space_collapse::PRESERVE_BREAKS
         );
         let length = length_of(self.main_thread, text);
-        let range_start = if text == self.start.0 { self.start.1 as usize } else { 0 };
-        let range_end = if text == self.end.0 {
-            self.end.1 as usize
+        let range_start = if text == self.start.container {
+            self.start.offset as usize
+        } else {
+            0
+        };
+        let range_end = if text == self.end.container {
+            self.end.offset as usize
         } else {
             length
         };
@@ -485,7 +399,7 @@ impl RangeTextSerializer<'_, '_> {
                 && !self.rows.text_awaiting_render().contains(&layout_text)
                 && let Some(text) = &slot.rendered
             {
-                text.text.as_slice()
+                text.text.as_ref()
             } else {
                 owned = rendered_text_of_text_row(self.host, layout_text);
                 &owned
@@ -530,7 +444,7 @@ impl RangeTextSerializer<'_, '_> {
         node: NodeRef,
         node_is_fully_contained: bool,
         table: &mut SelectedTableParts,
-        mut inherited: UsedUserSelect,
+        mut inherited: Option<(NodeRef, u8)>,
     ) {
         let layout_row = self.layout_row(node);
         let mut nested_table = SelectedTableParts::default();
@@ -602,21 +516,22 @@ impl RangeTextSerializer<'_, '_> {
             self.out.request_line_breaks(block_line_breaks);
         }
 
+        if self.end.container == node && self.end.offset == 0 && self.out.pending_line_breaks != 0 {
+            self.out.flush_pending_breaks();
+        }
+
         if is_text(node) {
             let Some(row) = layout_row else {
                 return;
             };
             // NB: The row of the layout node of a node is never one generated for a pseudo-element, and it stands for
             //     the node.
-            let can_use_parent_value = inherited.element.is_some()
-                && flat_tree_parent_element(node) == inherited.element
-                && self.has_style_or_parent_with_style(row);
-            let used_value = if can_use_parent_value {
-                inherited.value
-            } else {
-                self.layout_user_select(row, node)
-            };
-            if used_value == user_select::NONE || (can_use_parent_value && is_inert(node)) {
+            let parent_value = inherited
+                .filter(|&(element, _)| flat_tree_parent_element(node) == Some(element))
+                .filter(|_| self.has_style_or_parent_with_style(row))
+                .map(|(_, value)| value);
+            let used_value = parent_value.unwrap_or_else(|| self.layout_user_select(row, node));
+            if used_value == user_select::NONE || (parent_value.is_some() && is_inert(node)) {
                 return;
             }
             // Copied text is the text the page shows, as the selection's stringification is: Whitespace collapsed as
@@ -646,7 +561,7 @@ impl RangeTextSerializer<'_, '_> {
                 if let Some(value) = node
                     .read(self.main_thread)
                     .as_element()
-                    .and_then(|element| attribute(element, "alt"))
+                    .and_then(|element| attribute(element, ak::fly_string_raw!("alt")))
                 {
                     push_units(&mut alt, value.units());
                 }
@@ -654,10 +569,10 @@ impl RangeTextSerializer<'_, '_> {
             }
         } else {
             if self.destination == TextDestination::Selection && node.first_child().is_some() && node.is_element() {
-                inherited = UsedUserSelect {
-                    element: Some(node),
-                    value: used_user_select_for_element(self.main_thread, node, inherited),
-                };
+                inherited = Some((
+                    node,
+                    user_select_used_value_of_element(self.main_thread, node, inherited),
+                ));
             }
             for (child, child_is_fully_contained) in self.children_intersecting_range(node, node_is_fully_contained) {
                 let table = if starts_table { &mut nested_table } else { &mut *table };
@@ -671,11 +586,11 @@ impl RangeTextSerializer<'_, '_> {
         {
             let display = style.display();
             // A space trimmed from the end of a cell's text belongs to that cell, not to the next one.
-            if display.is_table_cell() && node.next_sibling().is_some() {
+            if display.is_table_cell() && self.tree.has_next_sibling_outside_slots(node) {
                 self.out.pending_space = false;
                 self.out.append(&[TAB]);
             }
-            if display.is_table_row() && node.next_sibling().is_some() {
+            if display.is_table_row() && self.tree.has_next_sibling_outside_slots(node) {
                 self.out.request_explicit_line_break();
             }
         }
@@ -686,17 +601,15 @@ impl RangeTextSerializer<'_, '_> {
     }
 }
 
-/// The text `range` serializes to for `destination`, reading the layout as it is.
-fn serialize_range_as_plain_text(
+/// The text of what is in `range`, as it serializes to for `destination`, reading the layout as it is.
+fn serialize_as_plain_text(
     main_thread: &mut MainThread<'_>,
-    range: &RangeCell,
+    range: FlatRange,
     destination: TextDestination,
 ) -> Vec<u16> {
-    let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(main_thread, range);
-    let start = (NodeRef::from(start_node), start_offset);
-    let end = (NodeRef::from(end_node), end_offset);
-    let common_ancestor = NodeRef::from(range_common_ancestor(main_thread, range));
-    let document = start.0.document();
+    let common_ancestor = range.common_ancestor();
+    let FlatRange { tree, start, end } = range;
+    let document = start.container.document();
     read_layout_for_editing(main_thread, document, |main_thread, host, read| {
         host.read_rows_with_snapshot(read, |rows, paint| {
             let serializer = RangeTextSerializer {
@@ -704,6 +617,7 @@ fn serialize_range_as_plain_text(
                 host,
                 rows,
                 paint,
+                tree,
                 start,
                 end,
                 destination,
@@ -715,15 +629,32 @@ fn serialize_range_as_plain_text(
     .unwrap_or_default()
 }
 
+/// The text that copying what is selected from `start` to `end` puts on the clipboard, reading the layout as it is.
+fn serialize_as_plain_text_for_clipboard(
+    main_thread: &mut MainThread<'_>,
+    start: BoundaryPoint,
+    end: BoundaryPoint,
+) -> Vec<u16> {
+    let Some(range) = FlatRange::between(main_thread, start, end) else {
+        return Vec::new();
+    };
+    serialize_as_plain_text(main_thread, range, TextDestination::Clipboard)
+}
+
 /// The text the stringifier of a selection whose range is `range` returns, where the range is not collapsed, the
 /// selection is not within a text control, and the layout is up to date.
 /// https://w3c.github.io/selection-api/#dom-selection-stringifier
 pub(crate) fn serialize_selection_as_plain_text(main_thread: &mut MainThread<'_>, range: &RangeCell) -> Utf16String {
-    Utf16String::from_utf16(&serialize_range_as_plain_text(
-        main_thread,
-        range,
-        TextDestination::Selection,
-    ))
+    let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(main_thread, range);
+    let place_of = |point| BoundaryPlace::of_boundary_point(Document::Dom, point);
+    let (start, end) = (
+        place_of((start_node.into(), start_offset)),
+        place_of((end_node.into(), end_offset)),
+    );
+    let Some(range) = FlatRange::between_places(Document::Dom, start, end) else {
+        return Utf16String::default();
+    };
+    Utf16String::from_utf16(&serialize_as_plain_text(main_thread, range, TextDestination::Selection))
 }
 
 // --- Styled markup ---
@@ -770,7 +701,7 @@ fn insert_interchange_newline(
     history::set_staging_attribute_value(
         main_thread,
         line_break,
-        &Utf16FlyString::from_utf8("class"),
+        &ak::fly_string!("class"),
         Utf16String::from_utf8("Apple-interchange-newline"),
     );
     history::insert_staging_node_before(main_thread, line_break, parent, child);
@@ -870,7 +801,7 @@ fn normalize_content_after_interchange_newline(
         style.extend_from_slice(&color);
         style.push(u16::from(b';'));
         let style = Utf16String::from_utf16(&style);
-        let style_name = Utf16FlyString::from_utf8("style");
+        let style_name = ak::fly_string!("style");
         history::set_staging_attribute_value(main_thread, span, &style_name, style.clone());
         let parent = font.parent().expect("the font element has a parent");
         history::insert_staging_node_before(main_thread, span, parent, Some(font));
@@ -989,6 +920,12 @@ struct StyledMarkupAccumulator<'r, 'l> {
 }
 
 fn should_serialize_node(main_thread: &MainThread<'_>, node: NodeRef) -> bool {
+    // https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
+    // The skipped contents must not be accessible to user agent features.
+    if is_in_content_visibility_hidden_skipped_contents(main_thread, node) {
+        return false;
+    }
+
     if node.read(main_thread).core().has_layout_box() {
         return true;
     }
@@ -1635,7 +1572,7 @@ fn serialize_accumulated_fragment(
             history::set_staging_attribute_value(
                 main_thread,
                 span,
-                &Utf16FlyString::from_utf8("style"),
+                &ak::fly_string!("style"),
                 Utf16String::from_utf16(&style),
             );
             while let Some(child) = fragment.first_child() {
@@ -1665,33 +1602,68 @@ fn serialize_accumulated_fragment(
 
 /// The text/plain representation of `range` for the clipboard, as the raw word of a string the caller takes. The layout
 /// must be up to date.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_serialize_range_as_plain_text_for_clipboard(range: &RangeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    Utf16String::from_utf16(&serialize_range_as_plain_text(
-        &mut main_thread,
-        range,
-        TextDestination::Clipboard,
-    ))
-    .into_raw()
+pub extern "C" fn rust_editing_serialize_range_as_plain_text_for_clipboard(range: EntryRange<'_>) -> usize {
+    let (mut main_thread, range) = range.enter();
+    let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(&main_thread, range);
+    let start = (NodeRef::from(start_node), start_offset);
+    let end = (NodeRef::from(end_node), end_offset);
+    Utf16String::from_utf16(&serialize_as_plain_text_for_clipboard(&mut main_thread, start, end)).into_raw()
 }
 
-/// The text/html representation of `range`, which must not be collapsed, for the clipboard, as the raw word of a string
-/// the caller takes. The layout must be up to date for the common ancestor of the range.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
+/// The text that is selected in `document`, as it is copied. Updates the layout.
+pub(crate) fn selected_text(main_thread: &mut MainThread<'_>, document: NodeRef) -> Utf16String {
+    update_layout(main_thread, document, UpdateLayoutReason::NavigableSelectedText);
+
+    if active_text_control(document).is_some_and(|control| {
+        control.class_id() == NodeClassId::HTMLInputElement
+            && input_state::type_state(control) == INPUT_TYPE_STATE_PASSWORD
+    }) {
+        // Apparently nobody wants bullet characters. We leave the clipboard alone here like other browsers.
+        return Utf16String::default();
+    }
+    if let Some(text) = selected_text_of_active_text_control(main_thread, document) {
+        return text;
+    }
+    let Some((start, end)) = get_selection(document).and_then(|selection| selection.composed_points(main_thread))
+    else {
+        return Utf16String::default();
+    };
+    Utf16String::from_utf16(&serialize_as_plain_text_for_clipboard(main_thread, start, end))
+}
+
+/// The markup of what is selected in `document`, as it is copied, which is empty for a selection in a text control.
+/// Updates the layout.
+pub(crate) fn selected_html(main_thread: &mut MainThread<'_>, document: NodeRef) -> Utf16String {
+    if selected_text_of_active_text_control(main_thread, document).is_some() {
+        return Utf16String::default();
+    }
+    let Some(range) = selection_range_of(document) else {
+        return Utf16String::default();
+    };
+    // SAFETY: The selection keeps its range alive, and serializing it runs no script.
+    let range = unsafe { range.as_ref() };
+    if range_collapsed(range.core()) {
+        return Utf16String::default();
+    }
+    // The markup is that of the DOM range. Where the page shows something else as selected, only the text is copied.
+    let ((start_node, start_offset), (end_node, end_offset)) = range_boundary_points(main_thread, range);
+    let (start, end) = ((start_node.into(), start_offset), (end_node.into(), end_offset));
+    if Document::ordering_selection_between(main_thread, start.0, end.0) == Document::Selectable
+        && FlatRange::shown_with_nodes_of_dom(start, end).is_none()
+    {
+        return Utf16String::default();
+    }
+    let common_ancestor = NodeRef::from(range_common_ancestor(main_thread, range));
+    update_layout_if_needed_for_node(main_thread, common_ancestor, UpdateLayoutReason::NavigableSelectedText);
+    Utf16String::from_utf16(&serialize_styled_markup_for_clipboard(main_thread, range))
+}
+
+/// The text that is selected in `document`, as it is copied, as the raw word of a string the caller takes, for C++.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_serialize_range_as_html_for_clipboard(range: &RangeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    Utf16String::from_utf16(&serialize_styled_markup_for_clipboard(&mut main_thread, range)).into_raw()
+pub extern "C" fn rust_editing_selected_text(document: EntryNode<'_>) -> usize {
+    let (mut main_thread, document) = document.enter();
+    selected_text(&mut main_thread, document).into_raw()
 }
 
 /// Whether `element` is one that clipboard markup must not bring into the document, as it would load, run or apply
@@ -1706,10 +1678,10 @@ fn is_active_element(element: NodeRef) -> bool {
 }
 
 /// Whether `attribute` of `element` runs script, embeds a document, or holds a javascript: URL.
-fn is_unsafe_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, attribute: &Attribute) -> bool {
+fn is_unsafe_attribute(element: NodeRef, attribute: &Attribute) -> bool {
     let name = attribute.name().parts().local_name().units();
     if (name.len() >= 2 && name.code_unit_at(0) == u16::from(b'o') && name.code_unit_at(1) == u16::from(b'n'))
-        || units_equal_ascii(name, "srcdoc")
+        || attribute.name().parts().local_name().raw_identity() == ak::fly_string_raw!("srcdoc")
     {
         return true;
     }
@@ -1728,7 +1700,9 @@ fn is_unsafe_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, attri
     ) {
         return false;
     }
-    hooks::encoding_parse_url(main_thread, element, &attribute.value().to_utf16_string())
+    element
+        .document_object()
+        .encoding_parse_url(attribute.value().units())
         .is_some_and(|url| url.scheme() == "javascript")
 }
 
@@ -1761,7 +1735,7 @@ pub(crate) fn sanitize_clipboard_html(
                 .into_iter()
                 .flat_map(|element| element.attributes())
             {
-                if is_unsafe_attribute(main_thread, current, attribute) {
+                if is_unsafe_attribute(current, attribute) {
                     attributes_to_remove.push(attribute.name().as_string().to_fly_string());
                 }
             }

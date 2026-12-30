@@ -15,11 +15,11 @@ use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ForeignCellMember, Gc, Member, Object,
     PropertyKey, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call, construct,
 };
+use libweb_rust::html::custom_element_registry;
 
 use crate::bindings::conversions::{ToJs, to_promise_in_realm};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::promise::create_rejected_promise;
 use crate::bindings::realm_data::is_of_another_world;
@@ -33,17 +33,7 @@ use crate::html::environments::{
     prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_of_world,
 };
 use crate::html::microtask_queue::verify_script_is_allowed;
-
-unsafe extern "C" {
-    /// Whether the origins of the settings objects are same origin-domain.
-    fn web_bindings_settings_objects_are_same_origin_domain(
-        settings_object: *mut c_void,
-        other_settings_object: *mut c_void,
-    ) -> bool;
-
-    /// Whether the settings object is that of a Window whose associated Document is not fully active.
-    fn web_bindings_is_settings_object_of_inactive_window(settings_object: *mut c_void) -> bool;
-}
+use libweb_rust::dom::bindings::ListenerCallback;
 
 /// The offset of the callback context in a WebIDL::CallbackType, at which CallbackType.cpp reads it.
 const CALLBACK_CONTEXT_OFFSET: usize = 12;
@@ -57,14 +47,35 @@ const _: () = assert!(
         == libweb_rust::dom::event_listeners::CALLBACK_TYPE_CALLBACK_OFFSET
 );
 const _: () = assert!(size_of::<EmbedderCell<CallbackTypeData>>() == 24);
+// An event listener also holds CallbackTypeData inline. See InlineCallback in event_listeners.rs.
+const _: () = assert!(size_of::<CallbackTypeData>() == 8 && align_of::<CallbackTypeData>() == 4);
+const _: () = assert!(core::mem::offset_of!(CallbackTypeData, callback_context) == 0);
+const _: () = assert!(core::mem::offset_of!(CallbackTypeData, callback) == 4);
 
 /// What a WebIDL::CallbackType holds: the object of a callback function value or a callback interface value, and its
 /// callback context, https://webidl.spec.whatwg.org/#dfn-callback-context
 #[repr(C)]
 #[derive(Trace)]
-struct CallbackTypeData {
+pub(crate) struct CallbackTypeData {
     callback_context: ForeignCellMember,
     callback: Member<Object>,
+}
+
+impl CallbackTypeData {
+    pub(crate) fn new(callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
+        let callback_context_cell = NonNull::new(callback_context.as_ptr()).expect("a settings object is a cell");
+        Self {
+            // SAFETY: The settings object is a live cell of the heap.
+            callback_context: unsafe { ForeignCellMember::new(callback_context_cell) },
+            callback: Member::new(callback),
+        }
+    }
+
+    /// The callback of a listener.
+    pub(crate) fn of_listener<'a>(callback: &'a ListenerCallback<'_>) -> &'a Self {
+        // SAFETY: The listener keeps its live CallbackTypeData alive, whose layout is asserted above.
+        unsafe { &*callback.as_ptr().cast() }
+    }
 }
 
 static CALLBACK_TYPE_CLASS: EmbedderClass<CallbackTypeData> = EmbedderClass::new("CallbackType");
@@ -122,12 +133,7 @@ struct CallbackType(Gc<EmbedderCell<CallbackTypeData>>);
 impl CallbackType {
     /// A new WebIDL::CallbackType of the object, with the callback context.
     fn create(vm: &Vm, callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
-        let callback_context = NonNull::new(callback_context.as_ptr()).expect("a settings object is a cell");
-        Self(CALLBACK_TYPE_CLASS.allocate(vm, |_| CallbackTypeData {
-            // SAFETY: The settings object is a live cell of the heap.
-            callback_context: unsafe { ForeignCellMember::new(callback_context) },
-            callback: Member::new(callback),
-        }))
+        Self(CALLBACK_TYPE_CLASS.allocate(vm, |_| CallbackTypeData::new(callback, callback_context)))
     }
 
     /// # Safety
@@ -159,15 +165,25 @@ impl CallbackType {
     fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr().cast()
     }
+}
 
+impl core::ops::Deref for CallbackType {
+    type Target = CallbackTypeData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl CallbackTypeData {
     /// The object of the callback function value or the callback interface value.
     #[inline(always)]
-    fn callback_object(&self) -> Gc<Object> {
-        self.0.callback.get()
+    pub(crate) fn callback_object(&self) -> Gc<Object> {
+        self.callback.get()
     }
 
     /// https://webidl.spec.whatwg.org/#dfn-associated-realm
-    fn associated_realm(&self) -> Gc<Realm> {
+    pub(crate) fn associated_realm(&self) -> Gc<Realm> {
         let object = self.callback_object();
         let realm = object.shape().realm();
         if object.is_function() {
@@ -181,23 +197,24 @@ impl CallbackType {
         // AD-HOC: This also applies to a cross-origin WindowProxy or Location itself, whose relevant realm the
         //         specification would enter. See https://github.com/whatwg/webidl/issues/1640.
         let callback_context = self.callback_context();
-        // SAFETY: Both settings objects are live.
-        if unsafe {
-            web_bindings_settings_objects_are_same_origin_domain(
-                settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
-                callback_context.as_ptr(),
-            )
-        } {
+        let context_realm = callback_context.realm();
+        // OPTIMIZATION: Mostly the two realms are the same one, which is the answer either way. Origins are copied to be
+        //               compared.
+        if context_realm == realm {
             return realm;
         }
-        callback_context.realm()
+        let origin = settings_object_of_realm(Vm::of_this_thread(), realm).origin();
+        if origin.is_same_origin_domain(&callback_context.origin()) {
+            return realm;
+        }
+        context_realm
     }
 
     /// https://webidl.spec.whatwg.org/#dfn-callback-context
     #[inline(always)]
-    fn callback_context(&self) -> CppEnvironmentSettingsObject {
+    pub(crate) fn callback_context(&self) -> CppEnvironmentSettingsObject {
         // SAFETY: The callback keeps its callback context, a live settings object, alive.
-        unsafe { CppEnvironmentSettingsObject::from_raw(self.0.callback_context.get().as_ptr()) }
+        unsafe { CppEnvironmentSettingsObject::from_raw(self.callback_context.get().as_ptr()) }
     }
 
     /// Prepares to run script with the settings object of the realm, and to run a callback with the callback's callback
@@ -216,14 +233,11 @@ impl CallbackType {
         // Let stored settings be value’s callback context.
         let stored_settings = self.callback_context();
 
-        // AD-HOC: See CallbackType::invoke().
-        // SAFETY: The settings object is live.
-        if refuse_from_inactive_window
-            && unsafe { web_bindings_is_settings_object_of_inactive_window(relevant_settings.as_ptr()) }
-        {
-            return Err(Exception::Dom(
+        // AD-HOC: See CallbackTypeData::invoke().
+        if refuse_from_inactive_window && relevant_settings.is_of_inactive_window() {
+            return Err(Exception::dom(
                 "NotSupportedError",
-                ak::Utf16String::from_utf8("Cannot run a callback from a window whose document is not fully active"),
+                "Cannot run a callback from a window whose document is not fully active",
             ));
         }
 
@@ -384,7 +398,7 @@ impl CallbackType {
 
         // 5. Let relevant settings be realm’s settings object.
         // 6. Let stored settings be value’s callback context.
-        // AD-HOC: See CallbackType::invoke().
+        // AD-HOC: See CallbackTypeData::invoke().
         // 7. Prepare to run script with relevant settings.
         // 8. Prepare to run a callback with stored settings.
         let relevant_settings = self
@@ -437,6 +451,26 @@ impl CallbackType {
         //     follow, which convert the abrupt completion to a rejected promise, are never reached.
         completion
     }
+
+    /// Calls the user object's handleEvent operation with the this value and the arguments, converted for the world of
+    /// the user object in its associated realm, as inner invoke does for an event listener, and returns what it throws,
+    /// https://webidl.spec.whatwg.org/#call-a-user-objects-operation. Inner invoke has skipped the listener already if
+    /// the Window of its callback has a Document that is not fully active.
+    pub(crate) fn call_handle_event(
+        &self,
+        vm: &Vm,
+        this_value: impl ToWorldValue,
+        arguments: impl CallbackArguments,
+    ) -> WebIdlResult<()> {
+        let (this_value, arguments) = CallContext::new(vm, self.associated_realm())
+            .with_brand(|cx| (this_value.to_world_value(cx).raw(), arguments.to_world_values(cx)));
+        arguments.with_values(|arguments| {
+            self.call_user_object_operation(vm, "handleEvent", Some(this_value), arguments, false, |_, value| {
+                Ok(value)
+            })
+        })?;
+        Ok(())
+    }
 }
 
 /// Verifies that the this value and the arguments that LibWeb hands a callback are of the wrapper world of the realm
@@ -468,6 +502,18 @@ impl CallbackFunction {
     pub(crate) unsafe fn from_raw(callback: *mut c_void) -> Self {
         // SAFETY: Guaranteed by the caller.
         Self(unsafe { CallbackType::from_raw(callback) })
+    }
+
+    /// The callback function value that libweb_rust holds.
+    pub(crate) fn of_handle(callback: custom_element_registry::CallbackType) -> Self {
+        // SAFETY: The handle is that of a live callback, which libweb_rust has from handle().
+        unsafe { Self::from_raw(callback.cell().as_ptr()) }
+    }
+
+    /// The callback function value, as libweb_rust holds it.
+    pub(crate) fn handle(&self) -> custom_element_registry::CallbackType {
+        // SAFETY: The callback is live.
+        unsafe { custom_element_registry::CallbackType::from_cell(self.0.0.as_non_null().cast()) }
     }
 
     /// The callback function value that a C++ caller lends, which can be a callback function value whose object is not
@@ -584,7 +630,7 @@ impl CallbackFunction {
 
         // 5. Let relevant settings be realm’s settings object.
         // 6. Let stored settings be callable’s callback context.
-        // AD-HOC: See CallbackType::invoke().
+        // AD-HOC: See CallbackTypeData::invoke().
         // 7. Prepare to run script with relevant settings.
         // 8. Prepare to run a callback with stored settings.
         let relevant_settings = self
@@ -667,15 +713,18 @@ impl CallbackInterface {
         )))
     }
 
+    pub(crate) fn from_lent(callback: &LentCppCell<cpp_class::CallbackType>) -> Self {
+        // SAFETY: A lent callback is a live WebIDL::CallbackType.
+        Self(unsafe { CallbackType::from_raw(NonNull::from(callback).as_ptr().cast()) })
+    }
+
     /// The WebIDL::CallbackType, which this keeps alive.
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 
-    /// Keeps alive the callback interface value that C++ lends.
-    pub(crate) fn from_lent(callback: &LentCppCell<cpp_class::CallbackType>) -> Self {
-        // SAFETY: A lent WebIDL::CallbackType is live.
-        Self(unsafe { CallbackType::from_raw(NonNull::from(callback).as_ptr().cast()) })
+    pub(crate) fn cell(&self) -> Gc<EmbedderCell<CallbackTypeData>> {
+        self.0.0
     }
 
     /// Calls the user object's operation `operation_name` with the arguments, converted for the world of the user
@@ -711,27 +760,6 @@ impl CallbackInterface {
             self.0
                 .call_user_object_operation(vm, operation_name, None, arguments, true, convert)
         })?)
-    }
-
-    /// Calls the user object's handleEvent operation with the this value and the arguments, converted for the world of
-    /// the user object in its associated realm, as inner invoke does for an event listener, and returns what it throws,
-    /// https://webidl.spec.whatwg.org/#call-a-user-objects-operation. Inner invoke has skipped the listener already if
-    /// the Window of its callback has a Document that is not fully active.
-    pub(crate) fn call_handle_event(
-        &self,
-        vm: &Vm,
-        this_value: impl ToWorldValue,
-        arguments: impl CallbackArguments,
-    ) -> WebIdlResult<()> {
-        let (this_value, arguments) = CallContext::new(vm, self.associated_realm())
-            .with_brand(|cx| (this_value.to_world_value(cx).raw(), arguments.to_world_values(cx)));
-        arguments.with_values(|arguments| {
-            self.0
-                .call_user_object_operation(vm, "handleEvent", Some(this_value), arguments, false, |_, value| {
-                    Ok(value)
-                })
-        })?;
-        Ok(())
     }
 
     /// The object of the callback interface value.
@@ -900,18 +928,4 @@ impl PromiseCallbackFunction {
         };
         promise.into()
     }
-}
-
-/// The Window that is the global object of the associated realm of the WebIDL::CallbackType, or null if it is not a
-/// Window, for C++, https://webidl.spec.whatwg.org/#dfn-associated-realm
-///
-/// # Safety
-///
-/// `callback` must be a live WebIDL::CallbackType.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_callback_associated_window(callback: *mut c_void) -> *mut c_void {
-    // SAFETY: The caller passes a live callback.
-    let callback = unsafe { CallbackType::from_raw(callback) };
-    window_from_global_object(callback.associated_realm().global_object())
-        .map_or(core::ptr::null_mut(), |window| window.as_ptr())
 }

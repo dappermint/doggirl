@@ -15,7 +15,7 @@ use libjs_rust::api::{EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace,
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{
     Interface, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, implementation_if_wrapper, wrap,
 };
@@ -108,12 +108,6 @@ impl Wrappable for RTCRtpScriptTransformer {
     }
 }
 
-impl GetTheParent for RTCRtpScriptTransformer {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl RTCRtpScriptTransformer {
     // https://w3c.github.io/webrtc-encoded-transform/#create-an-rtcrtpscripttransformer
     fn create(cx: &BrandedCallContext<'_>, options: Value) -> Ref<RTCRtpScriptTransformer> {
@@ -131,7 +125,7 @@ impl RTCRtpScriptTransformer {
         //    on the parent side), so the pull is a no-op.
         // NB: Frames are enqueued into the readable side of a TransformStream whose writable side nothing writes to.
         let readable_source = create_and_set_up(cx, ReadableSourceSteps);
-        let writable = WritableStream::allocate(cx.vm(), cx.realm());
+        let writable = allocate(cx.vm(), |defer_gc| WritableStream::new(defer_gc, cx.realm()));
         let transformer = allocate(cx.vm(), |_| RTCRtpScriptTransformer {
             event_target: CppEventTarget::new(),
             realm: cx.realm(),

@@ -19,7 +19,7 @@
             const iframe = frame(`moz-extension://${uuid}/war/menus-page.html`);
             await nextMessage(message => message.ready);
             frame(`moz-extension://${other.uuid}/page.html`);
-            await nextMessage(message => message.ready);
+            for (const line of (await nextMessage(message => message.ready)).lines) println(line);
             const run = async (command, target = iframe) => {
                 target.contentWindow.postMessage({ command }, "*");
                 const answer = await nextMessage(message => message.command === command);
@@ -38,8 +38,8 @@
                 println(`${label}: ${own.map(describe).join(", ")}`);
                 return { own, without };
             };
-            // NB: A menu that opens waits for the selected text, so this waits for the menu to differ from the last one,
-            //     whose items have IDs of their own.
+            // NB: A menu opens once its request reaches the browser, so this waits for the menu to differ from the last
+            //     one, whose items have IDs of their own.
             const openMenu = async open => {
                 const last = await internals.extensionMenuItemsForTesting("");
                 await open();
@@ -58,24 +58,52 @@
                 delete clicked.pageUrl;
                 // NB: The IDs of frames are not the same from run to run.
                 if (clicked.frameId !== 0) clicked.frameId = typeof clicked.frameId;
+                if ("targetElementId" in clicked) clicked.targetElementId = typeof clicked.targetElementId;
                 println(`onClicked: ${JSON.stringify(clicked)}`);
             };
 
             await run("create");
+            await run("watch");
             const linkItems = await items("link", { linkUrl: "https://a.example/" });
+            const { shown } = await nextMessage(message => message.shown);
+            println(`onShown page: ${shown.pageUrl === location.href}, link: ${shown.linkUrl}, IDs: ${shown.menuIds.join()}`);
+            const { shownWithoutHosts } = await nextMessage(message => message.shownWithoutHosts);
+            println(`onShown without host access: ${JSON.stringify(shownWithoutHosts)}`);
             println(`click without host access: "${await internals.extensionMenuItemClickForTesting(linkItems.without[0].id)}"`);
             const { clickedWithoutHosts, tabHasUrl, tabHasTitle } = await nextMessage(
                 message => message.clickedWithoutHosts !== undefined
             );
             println(`onClicked without host access: ${JSON.stringify(clickedWithoutHosts)}`);
             println(`tab without host access has url: ${tabHasUrl}, title: ${tabHasTitle}`);
+            const { hiddenWithoutHosts } = await nextMessage(message => message.hiddenWithoutHosts);
+            println(`contextMenus.onHidden: ${hiddenWithoutHosts}`);
+
+            // Use a distinct bookmark ID for each concurrent copy of the test.
+            const bookmarkItems = JSON.parse(await internals.extensionMenuItemsForTesting(JSON.stringify({ bookmarkId: id })));
+            const bookmarkItem = bookmarkItems.find(item => item.extension === id);
+            println(`bookmark: ${bookmarkItem.title}, without permission: ${bookmarkItems.some(item => item.extension === other.id)}`);
+            const bookmarkEvent = async key => {
+                const event = await nextMessage(message => message[key]);
+                const { bookmarkId, ...info } = event[key];
+                println(`${key}: ${bookmarkId === id}, no tab: ${event.noTab}, ${JSON.stringify(info)}`);
+            };
+            await bookmarkEvent("bookmarkShown");
+            println(`click bookmark: "${await internals.extensionMenuItemClickForTesting(bookmarkItem.id)}"`);
+            await bookmarkEvent("bookmarkClicked");
+
             await items("image", { srcUrl: "https://a.example/a.png", mediaType: "image" });
             // NB: A click names an item of the last menu.
             const selectionItems = (await items("selection", { selectionText: "  hello world  ", editable: true })).own;
+            await internals.answerNextExtensionPermissionPrompt(id, "allow");
             await click(selectionItems.find(item => item.title === "Box"));
+            println(`menu request: ${(await nextMessage(message => message.menuRequest)).menuRequest}`);
             await items("selection after the click", { selectionText: "hello" });
             const pageItems = (await items("page", {})).own;
             await click(pageItems[0]);
+            println(`item request: ${(await nextMessage(message => message.itemRequest)).itemRequest}`);
+            println(`same click: ${(await nextMessage(message => message.menuRequest)).menuRequest}`);
+            await internals.clickExtensionAction(id);
+            println(`browser action request: ${(await nextMessage(message => message.action)).action}`);
             await run("update");
             const renamed = (await items("page after update", {})).own;
             println(`click disabled: "${await internals.extensionMenuItemClickForTesting(renamed[0].id)}"`);
@@ -130,6 +158,98 @@
             await click((await items("selected link of this page", "")).own[0]);
             getSelection().removeAllRanges();
 
+            // The menu of a link has the selected text only where the click lands in it. Some platforms select a link that
+            // is right clicked outside of the selection.
+            const isMac = navigator.platform.includes("Mac");
+            const checkSelectionInLinkMenu = async (label, x, y, expected) => {
+                await openMenu(() => internals.click(x, y, 1, internals.BUTTON_RIGHT));
+                const openLink = JSON.parse(await internals.extensionMenuItemsForTesting("")).find(
+                    item => item.extension === id
+                );
+                await internals.extensionMenuItemClickForTesting(openLink.id);
+                const { clicked } = await nextMessage(message => message.clicked !== undefined);
+                const selectionText = clicked.selectionText;
+                println(`${label}: ${selectionText === expected ? "PASS" : `FAIL, got ${JSON.stringify(selectionText)}`}`);
+                getSelection().removeAllRanges();
+            };
+
+            // Text that a link covers stays out of its menu, even where the selection ends in the link.
+            const covered = document.createElement("p");
+            covered.textContent = "under the link";
+            covered.style = `position: absolute; z-index: -1; margin: 0; left: ${rect.left}px; top: ${rect.top}px`;
+            link.before(covered);
+            const middle = rect.top + rect.height / 2;
+            for (const zIndex of ["auto", "1"]) {
+                link.style = `position: relative; z-index: ${zIndex}`;
+                getSelection().setBaseAndExtent(covered.firstChild, 0, link.firstChild, 0);
+                await checkSelectionInLinkMenu(
+                    `text under a link with z-index ${zIndex}`,
+                    rect.right - 2,
+                    middle,
+                    isMac ? "a link" : undefined
+                );
+                getSelection().setBaseAndExtent(link.firstChild, 0, link.firstChild, 6);
+                await checkSelectionInLinkMenu(
+                    `text of a link with z-index ${zIndex}`,
+                    rect.right - 2,
+                    middle,
+                    "a link"
+                );
+            }
+            link.removeAttribute("style");
+            covered.remove();
+
+            // The shadow tree shows the link before the text that comes before it in the document.
+            const slots = document.createElement("div");
+            slots.innerHTML = `<span slot="last">one</span><a slot="first" href="https://a.example/slotted">two</a>`;
+            slots.attachShadow({ mode: "open" }).innerHTML = `<slot name="first"></slot><slot name="last"></slot>`;
+            document.body.prepend(slots);
+            const slotted = slots.lastChild.getBoundingClientRect();
+            getSelection().selectAllChildren(slots);
+            await checkSelectionInLinkMenu(
+                "text of a slotted link",
+                slotted.left + 2,
+                slotted.top + slotted.height / 2,
+                "twoone"
+            );
+            slots.remove();
+
+            // The selection of the document holds the shadow tree of an element in it.
+            const holder = document.createElement("div");
+            holder.innerHTML = `<span>before</span><div></div><span>after</span>`;
+            const host = holder.children[1];
+            host.attachShadow({ mode: "open" }).innerHTML = `<a href="https://a.example/shadow">shadow link</a>`;
+            document.body.prepend(holder);
+            const inShadow = host.shadowRoot.firstChild.getBoundingClientRect();
+            const clickInShadow = [inShadow.left + 2, inShadow.top + inShadow.height / 2];
+            getSelection().selectAllChildren(holder);
+            await checkSelectionInLinkMenu(
+                "text of a link in a shadow tree",
+                ...clickInShadow,
+                "before shadow link after"
+            );
+            getSelection().selectAllChildren(holder.firstChild);
+            await checkSelectionInLinkMenu(
+                "text beside the shadow tree of a link",
+                ...clickInShadow,
+                isMac ? "shadow link" : undefined
+            );
+            const shadowText = host.shadowRoot.firstChild.firstChild;
+            getSelection().setBaseAndExtent(holder.firstChild.firstChild, 0, shadowText, 6);
+            await checkSelectionInLinkMenu(
+                "text of a link in a shadow tree that the selection ends in",
+                ...clickInShadow,
+                "before shadow"
+            );
+            getSelection().setBaseAndExtent(holder.firstChild.firstChild, 0, shadowText, 6);
+            await checkSelectionInLinkMenu(
+                "text after a selection that ends in a shadow tree",
+                inShadow.right - 2,
+                clickInShadow[1],
+                isMac ? "shadow link" : undefined
+            );
+            holder.remove();
+
             // NB: The frame is right below the link, so a right click at its top left is on its link.
             const server = httpTestServer();
             const frameUrl = new URL(
@@ -147,15 +267,28 @@
             await nextMessage(message => message.frameReady);
             const frameRect = otherSite.getBoundingClientRect();
             // NB: The frame is in another process, which the input reaches only through the UI process.
-            const [x, y] = [frameRect.left + otherSite.clientLeft + 4, frameRect.top + otherSite.clientTop + 6];
-            await openMenu(async () => {
-                await internals.mouseEventThroughUIProcess("mousedown", x, y, { button: internals.BUTTON_RIGHT });
-                await internals.mouseEventThroughUIProcess("mouseup", x, y, { button: internals.BUTTON_RIGHT });
-            });
+            const rightClickFrame = ({ left, top }) =>
+                openMenu(async () => {
+                    const [x, y] = [left + otherSite.clientLeft + 4, top + otherSite.clientTop + 6];
+                    await internals.mouseEventThroughUIProcess("mousedown", x, y, { button: internals.BUTTON_RIGHT });
+                    await internals.mouseEventThroughUIProcess("mouseup", x, y, { button: internals.BUTTON_RIGHT });
+                });
+            await rightClickFrame(frameRect);
             await click((await items("link of a frame of another site", "")).own[0]);
 
+            await run("ownPages");
+            iframe.scrollIntoView();
+            await rightClickFrame(iframe.getBoundingClientRect());
+            await items("frame of the extension", "");
+
             await run("removeAll");
-            await items("page after removeAll", {});
+            const last = await items("page after removeAll", {});
+            // Changing private window access reloads the extension. The new page registers the same item ID.
+            println(`reload: "${await internals.setExtensionPrivateBrowsingAllowed(other.id, true)}"`);
+            await internals.extensionBackgroundPageLoaded(other.id);
+            frame(`moz-extension://${other.uuid}/page.html`);
+            await nextMessage(message => message.ready);
+            println(`click an item from before reload: "${await internals.extensionMenuItemClickForTesting(last.without[0].id)}"`);
         } finally {
             await internals.unloadExtension(id);
             await internals.unloadExtension(other.id);

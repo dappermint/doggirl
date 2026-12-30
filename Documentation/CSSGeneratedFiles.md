@@ -3,6 +3,8 @@
 We generate a significant amount of CSS-related code, taking in one or more .json files in
 [`Libraries/LibWeb/CSS`](../Libraries/LibWeb/CSS) and producing C++ code from them, located in
 `Build/<build-preset>/Libraries/LibWeb/CSS/`.
+Rust code is generated from the same files by the build scripts of the crates that use it, such as
+[`Libraries/LibWeb/CSS/Parser/Rust/build.rs`](../Libraries/LibWeb/CSS/Parser/Rust/build.rs).
 It's likely that you'll need to work with these if you add or modify a CSS property or its values.
 
 The generators are found in [`Meta/Generators`](../Meta/Generators).
@@ -11,7 +13,7 @@ They are run automatically as part of the build, and most of the time you can ig
 ## Properties.json
 
 Each CSS property has an entry here, which describes what values it accepts, whether it's inherited, and similar data.
-This generates `PropertyID.h`, `PropertyID.cpp`, `GeneratedCSSStyleProperties.cpp` and `GeneratedCSSStyleProperties.idl`.
+This generates `PropertyID.h` and `PropertyID.cpp`, and the property tables of the style engine in Rust.
 Most of this data is found in the information box for that property in the relevant CSS spec.
 
 The file is organized as a single JSON object, with keys being property names, and the values being the data for that property.
@@ -19,26 +21,25 @@ Each property will have some set of these fields on it:
 
 (Note that required fields are not required on properties with `legacy-alias-for` or `logical-alias-for` set.)
 
-| Field                               | Required | Default    | Description                                                                                                 | Generated functions                                                                                                                                                                                                                                         |
-|-------------------------------------|----------|------------|-------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `affects-layout`                    | No       | `true`     | Boolean. Whether changing this property will invalidate the element's layout.                               | `bool property_affects_layout(PropertyID)`                                                                                                                                                                                                                  |
-| `affects-stacking-context`          | No       | `false`    | Boolean. Whether this property can create a stacking context or change stacking order.                      | `bool property_affects_stacking_context(PropertyID)`                                                                                                                                                                                                        |
-| `animation-type`                    | Yes      |            | String. How the property should be animated. Defined by the spec. See below.                                | `AnimationType animation_type_from_longhand_property(PropertyID)`                                                                                                                                                                                           |
-| `inherited`                         | Yes      |            | Boolean. Whether the property is inherited by its child elements. Only applicable to longhand properties.   | `bool is_inherited_property(PropertyID)`                                                                                                                                                                                                                    |
-| `initial`                           | Yes      |            | String. The property's initial value if it is not specified.                                                | `NonnullRefPtr<StyleValue const> property_initial_value(PropertyID)`                                                                                                                                                                                        |
-| `legacy-alias-for`                  | No       | Nothing    | String. The name of a property this is an alias for. See below.                                             |                                                                                                                                                                                                                                                             |
-| `logical-alias-for`                 | No       | Nothing    | An object. See below.                                                                                       | `bool property_is_logical_alias(PropertyID);`<br/>`PropertyID map_logical_alias_to_physical_property(PropertyID, LogicalAliasMappingContext const&)`                                                                                                        |
-| `longhands`                         | No       | `[]`       | Array of strings. If this is a shorthand, these are the property names that it expands out into.            | `Vector<PropertyID> longhands_for_shorthand(PropertyID)`<br/>`Vector<PropertyID> expanded_longhands_for_shorthand(PropertyID)`                                                                                                                              |
-| `max-values`                        | No       | `1`        | Integer. How many values can be parsed for this property. eg, `margin` can have up to 4 values.             |                                                                                                                                                                                                                                                             |
-| `multiplicity`                      | No       | `"single"` | String. Category for whether this property is a single value or a list of values. See below.                | `bool property_is_list_valued(PropertyID)`                                                                                                                                                                                                                  |
-| `percentages-resolve-to`            | No       | Nothing    | String. What type percentages get resolved to. eg, for `width` percentages are resolved to `length` values. | `Optional<ValueType> property_resolves_percentages_relative_to(PropertyID)`                                                                                                                                                                                 |
-| `positional-value-list-shorthand`   | No       | `false`    | Boolean. Whether this property is a "positional value list shorthand". See below.                           | `bool property_is_positional_value_list_shorthand(PropertyID)`                                                                                                                                                                                              |
-| `quirks`                            | No       | `[]`       | Array of strings. Some properties have special behavior in "quirks mode", which are listed here. See below. |                                                                                                                                                                                                                                                             |
-| `requires-computation`              | Yes      |            | String. When a property's value needs to be run through the computation process. See below.                 | `bool property_requires_computation_with_inherited_value(PropertyID)`<br/>`bool property_requires_computation_with_initial_value(PropertyID)`<br/>`bool property_requires_computation_with_cascaded_value(PropertyID)`                                      |
-| `typed-om-multiplicity`             | No       | Nothing    | String. Overrides `multiplicity` for Typed OM. See `multiplicity` below.                                    | `bool property_is_list_valued(PropertyID)`                                                                                                                                                                                                                  |
-| `valid-identifiers`                 | No       | `[]`       | Array of strings. Which keywords the property accepts. See below.                                           | `bool property_accepts_keyword(PropertyID, Keyword)`                                                                                                                                                                                                        |
-| `valid-types`                       | No       | `[]`       | Array of strings. Which value types the property accepts. See below.                                        | `bool property_accepts_type(PropertyID, ValueType)`                                                                                                                                                                                                         |
-| `needs-layout-for-getcomputedstyle` | No       | `false`    | Boolean. Whether this property requires up-to-date layout before it could be queried by getComputedStyle()  | `bool property_needs_layout_for_getcomputedstyle(PropertyID)`                                                                                                                                                                                               |
+| Field                               | Required | Default    | Description                                                                                                 | Generated functions                                                                                                                |
+|-------------------------------------|----------|------------|-------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
+| `affects-layout`                    | No       | `true`     | Boolean. Whether changing this property will invalidate the element's layout.                               | `fn property_affects_layout(u16) -> bool`                                                                                          |
+| `affects-stacking-context`          | No       | `false`    | Boolean. Whether this property can create a stacking context or change stacking order.                      | `fn property_affects_stacking_context(u16) -> bool`                                                                                |
+| `animation-type`                    | Yes      |            | String. How the property should be animated. Defined by the spec. See below.                                | `fn property_animation_type(u16) -> u8`                                                                                            |
+| `inherited`                         | Yes      |            | Boolean. Whether the property is inherited by its child elements. Only applicable to longhand properties.   | `fn property_is_inherited(u16) -> bool`                                                                                            |
+| `initial`                           | Yes      |            | String. The property's initial value if it is not specified.                                                | `fn initial_value(u16) -> Option<&'static StyleValueData>`                                                                         |
+| `legacy-alias-for`                  | No       | Nothing    | String. The name of a property this is an alias for. See below.                                             |                                                                                                                                    |
+| `logical-alias-for`                 | No       | Nothing    | An object. See below.                                                                                       | `fn map_logical_alias_to_physical(u16, u8, u8) -> u16`<br/>`fn map_physical_to_logical_alias(u16, u8, u8) -> u16`                  |
+| `longhands`                         | No       | `[]`       | Array of strings. If this is a shorthand, these are the property names that it expands out into.            | `fn longhands_for_shorthand(u16) -> &'static [u16]`<br/>`fn expanded_longhands_for_shorthand(u16) -> &'static [u16]`               |
+| `max-values`                        | No       | `1`        | Integer. How many values can be parsed for this property. eg, `margin` can have up to 4 values.             |                                                                                                                                    |
+| `multiplicity`                      | No       | `"single"` | String. Category for whether this property is a single value or a list of values. See below.                | `fn property_is_list_valued(u16) -> bool`                                                                                          |
+| `percentages-resolve-to`            | No       | Nothing    | String. What type percentages get resolved to. eg, for `width` percentages are resolved to `length` values. | `fn property_percentages_resolve_to(u16) -> Option<u8>`                                                                            |
+| `positional-value-list-shorthand`   | No       | `false`    | Boolean. Whether this property is a "positional value list shorthand". See below.                           |                                                                                                                                    |
+| `quirks`                            | No       | `[]`       | Array of strings. Some properties have special behavior in "quirks mode", which are listed here. See below. |                                                                                                                                    |
+| `requires-computation`              | Yes      |            | String. When a property's value needs to be run through the computation process. See below.                 | `fn property_requires_computation_level(u16) -> u8`                                                                                |
+| `typed-om-multiplicity`             | No       | Nothing    | String. Overrides `multiplicity` for Typed OM. See `multiplicity` below.                                    | `fn property_is_list_valued(u16) -> bool`                                                                                          |
+| `valid-identifiers`                 | No       | `[]`       | Array of strings. Which keywords the property accepts. See below.                                           | `fn property_accepted_keywords(u16) -> &'static [u16]`                                                                             |
+| `valid-types`                       | No       | `[]`       | Array of strings. Which value types the property accepts. See below.                                        | `fn property_accepts_type(u16, TypedOmValueType) -> bool`<br/>`fn property_numeric_ranges(u16) -> &'static [PropertyNumericRange]` |
 
 ### `animation-type`
 
@@ -164,13 +165,9 @@ that the at-rule can have.
 The generated code provides:
 - An `AtRuleID` enum, mostly used as a parameter for parsing descriptors, as multiple at-rules may have descriptors with 
   the same name.
-- `Utf16FlyString to_string(AtRuleID)`, mostly for debug logging.
 - A `DescriptorID` enum, listing every descriptor.
-- `Optional<DescriptorID> descriptor_id_from_string(AtRuleID, Utf16View)` for getting a DescriptorID from a string, if
-  it exists in that at-rule.
 - `Utf16FlyString const& to_string(DescriptorID)` for serializing descriptor names.
 - `bool at_rule_supports_descriptor(AtRuleID, DescriptorID)` to query if the given at-rule allows the descriptor.
-- `RefPtr<StyleValue const> descriptor_initial_value(AtRuleID, DescriptorID)` for getting a descriptor's initial value.
 
 ### At-rule fields
 
@@ -209,32 +206,24 @@ Each custom descriptor object has the following fields
 ## Keywords.json
 
 This is a single JSON array of strings, each of which is a CSS keyword, for example `auto`, `none`, `medium`, or `currentcolor`.
-This generates `Keyword.h` and `Keyword.cpp`.
+This generates `Keyword.h`.
 All keyword values used by any property or media-feature need to be defined here.
 
 The generated code provides:
-- A `Keyword` enum as used by `KeywordStyleValue`
-- `Optional<Keyword> keyword_from_string(StringView)` to attempt to convert a string into a Keyword
-- `StringView string_from_keyword(Keyword)` to convert a Keyword back into a string
-- `bool is_css_wide_keyword(StringView)` which returns whether the string is one of the special "CSS-wide keywords"
+- A `Keyword` enum
 
 ## Enums.json
 
 This is a single JSON object, with enum names as keys and the values being arrays of keyword names.
-This generates `Enums.h` and `Enums.cpp`.
+This generates `Enums.h`.
 
 We often want to define an enum that's a set of a few keywords.
-`Enums.json` allows you to generate these enums automatically, along with functions to convert them to and from a Keyword,
-or convert them to a string.
+`Enums.json` allows you to generate these enums automatically.
 These enums also can be used in property definitions in `Properties.json` by putting their name in the `valid-types` array.
 This helps reduce repetition, for example the `border-*-style` properties all accept the same set of keywords, so they
 are implemented as a `line-style` enum.
 
-The generated code provides these for each enum, using "foo" as an example:
-- A `Foo` enum for its values
-- `Optional<Foo> keyword_to_foo(Keyword)` to convert a `Keyword` to a `Foo`
-- `Keyword to_keyword(Foo)` to convert the `Foo` back to a `Keyword`
-- `StringView to_string(Foo)` to convert the `Foo` directly to a string
+The generated code provides an enum for each entry, for example a `Foo` enum for "foo".
 
 ## PseudoClasses.json
 
@@ -267,7 +256,6 @@ Each entry has the following properties:
 | `is-allowed-in-has`  | No                         | `false`        | Whether this is a [`:has`-allowed pseudo-element](https://drafts.csswg.org/selectors/#has-allowed-pseudo-element).                                                     |
 | `is-element-backed`  | No                         | `false`        | Whether this is an [element-backed pseudo-element](https://drafts.csswg.org/css-pseudo-4/#element-backed).                                                             |
 | `is-highlight`       | No                         | `false`        | Whether this is a [highlight pseudo-element](https://drafts.csswg.org/css-pseudo-4/#highlight-pseudos).                                                                |
-| `is-pseudo-root`     | No                         | `false`        | Whether this is a [pseudo-element root](https://drafts.csswg.org/css-view-transitions/#pseudo-element-root).                                                           |
 | `is-tree-abiding`    | No                         | `false`        | Whether this is a [tree-abiding pseudo-element](https://drafts.csswg.org/css-pseudo-4/#tree-abiding).                                                                  |
 | `property-whitelist` | No                         | Nothing        | Some pseudo-elements only permit certain properties. If so, name them in an array here. Some special values are allowed here for categories of properties - see below. |
 | `spec`               | No                         | Nothing        | Link to the spec definition, for reference. Not used in generated code.                                                                                                |
@@ -277,8 +265,6 @@ The generated code provides:
 - A `PseudoElement` enum listing every pseudo-element name
 - `StringView pseudo_element_name(PseudoElement)` to convert a `PseudoElement` back into a string
 - `bool is_tree_abiding_pseudo_element(PseudoElement)` returns whether the pseudo-element is tree-abiding
-- `bool is_pseudo_element_root(PseudoElement)` returns whether the pseudo-element is a [pseudo-element root](https://drafts.csswg.org/css-view-transitions/#pseudo-element-root)
-- `bool is_highlight_pseudo_element(PseudoElement)` returns whether the pseudo-element is a [highlight pseudo-element](https://drafts.csswg.org/css-pseudo-4/#highlight-pseudos)
 
 ### `property-whitelist`
 
@@ -316,7 +302,7 @@ NOTE: "element-reference" is an implementation detail and is distinct from the s
 ## MediaFeatures.json
 
 This is a single JSON object, with media-feature names as keys and the values being objects with fields for the media-feature.
-This generates `MediaFeatureID.h`.
+The Rust build script reads it to generate `media_features_generated.rs`.
 
 A `<media-feature>` is a value that a media query can inspect.
 They are listed in the [`@media` descriptor table](https://www.w3.org/TR/mediaqueries-5/#media-descriptor-table) in the latest Media Queries spec.
@@ -329,8 +315,7 @@ The definitions here are like a simplified version of the `Properties.json` defi
 | `values`         | Array of strings. These are directly taken from the spec, with keywords as they are, and `<>` around type names. Types may be `<boolean>`, `<integer>`, `<length>`, `<ratio>`, or `<resolution>`. |
 | `false-keywords` | Array of strings. These are any keywords that should be considered false when the media feature is evaluated as `@media (foo)`. Generally this will be a single value, such as `"none"`.          |
 
-The generated code provides:
-- A `MediaFeatureID` enum, listing each media-feature
+The generated code assigns each feature an ID and describes its accepted value types, keywords and range syntax.
 
 ## MathFunctions.json
 
@@ -398,7 +383,6 @@ The generated code provides:
 
 This is a JSON object with the keys being dimension type names, and the values being objects. Those objects' keys are
 unit names, and their values are data about each unit.
-It generates `Units.h` and `Units.cpp`.
 
 Each unit has the following properties:
 
@@ -406,16 +390,4 @@ Each unit has the following properties:
 |----------------------------|------------------------------------------------------------------------------------------------------------------------------------|
 | `is-canonical-unit`        | Boolean, default `false`. Each dimension has one canonical unit.                                                                   |
 | `number-of-canonical-unit` | Number. How many of the canonical units 1 of this is equivalent to. Ignore this for relative units, and the canonical unit itself. |
-| `is-relative-to`           | String. Some length units are relative to the font or viewport. Set this to `"font"` or `"viewport"` for those.                    |
-
-The generated code provides:
-- A `DimensionType` enum, listing each type of dimension that has units defined.
-- `Optional<DimensionType> dimension_for_unit(StringView)` for querying which dimension a unit applies to, if any.
-- A `FooUnit` enum for each dimension "foo", which lists all the units of that dimension.
-- For each of those...
-  - `constexpr FooUnit canonical_foo_unit()` which is the canonical unit for that type.
-  - `Optional<FooUnit> string_to_foo_unit(StringView)` for parsing a unit from a string.
-  - `StringView to_string(FooUnit)` for serializing those units.
-  - `bool units_are_compatible(FooUnit, FooUnit)` which returns whether these are compatible - basically whether you can convert from one to the other.
-  - `double ratio_between_units(FooUnit, FooUnit)` to get a multiplier for converting the first unit into the second.
-- `bool is_absolute(LengthUnit)`, `bool is_font_relative(LengthUnit)`, `bool is_viewport_relative(LengthUnit)`, and `bool is_relative(LengthUnit)` for checking the category of length units.
+| `relative-to`              | String. A relative length uses `"font"`, `"viewport"` or `"container"` as its reference.                                            |

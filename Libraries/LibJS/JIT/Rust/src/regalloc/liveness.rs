@@ -13,11 +13,13 @@
 use ak::Zone;
 use ak::ZoneVec;
 
+use super::RegisterClass;
 use super::Size;
 use super::check_items;
 use crate::CompileFailure;
 use crate::codegen::lowering_info::Clobbers as LoweringClobbers;
-use crate::codegen::lowering_info::lowering_clobbers;
+use crate::codegen::lowering_info::InputConstraint;
+use crate::codegen::lowering_info::lowering_info;
 use crate::ir::BlockId;
 use crate::ir::FrameStateId;
 use crate::ir::Graph;
@@ -30,37 +32,8 @@ use crate::tables::Run;
 const DEAD_OUTPUT: u8 = 1 << 0;
 /// A value that must have a stack slot that holds it from its definition on.
 const NEEDS_SPILL: u8 = 1 << 1;
-/// A node that is an allocated SSA value (`is_allocated_value`).
-const ALLOCATED_VALUE: u8 = 1 << 2;
-/// A node whose representation is `Repr::Float64`.
-const IS_FLOAT64: u8 = 1 << 3;
-/// A value live across at least one `Clobbers::CallerSaved` node (or in its non-`SiteKind::Call` frame state).
-const CROSSES_CALL: u8 = 1 << 4;
-/// A Float64 value live across at least one `Clobbers::Floats` (or call) node.
-const CROSSES_FLOAT_CLOBBER: u8 = 1 << 5;
-/// A value live across at least one `Clobbers::CallerSaved` node in a non-cold block.
-const CROSSES_HOT_CALL: u8 = 1 << 6;
-/// A Float64 value live across at least one `Clobbers::Floats` (or call) node in a non-cold block.
-const CROSSES_HOT_FLOAT_CLOBBER: u8 = 1 << 7;
-
-/// Whether `op` emits a `SiteKind::Call` site whose inlined caller frame values are read from stack slots while the
-/// callee runs (`codegen/sites.rs`).
-#[inline(always)]
-fn is_inlined_call_site(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::CallDirect {
-            inlined_frame_bytes,
-            ..
-        } | Op::CallNative {
-            inlined_frame_bytes,
-            ..
-        } | Op::CallNativeAccessor {
-            inlined_frame_bytes,
-            ..
-        } if *inlined_frame_bytes != 0
-    )
-}
+/// Two bits, one per input the output may overwrite (see `InPlace`).
+const REUSE_INPUT: u8 = 1 << 2;
 
 /// In place of the frame state uses of a frame state: they are not listed yet.
 const NOT_LISTED: Run = Run::NOT_WRITTEN;
@@ -79,39 +52,36 @@ pub(super) struct ValueLiveness<'w> {
     /// For each node, the values whose last use (on this path) it is, as a part of `dying`.
     deaths: ZoneVec<'w, Run>,
     dying: ZoneVec<'w, NodeId>,
-    /// For each value, `DEAD_OUTPUT` and `NEEDS_SPILL`.
+    /// For each value, `DEAD_OUTPUT`, `NEEDS_SPILL` and the `REUSE_INPUT` bits.
     flags: ZoneVec<'w, u8>,
     /// The position of each node in linear order.
     pub positions: ZoneVec<'w, u32>,
-    /// For each value, the positions of the nodes that use it as an input, in order, as a part of `uses`. A phi input
-    /// is used at the control node of its predecessor, where the moves into the phis are.
-    use_runs: ZoneVec<'w, Run>,
-    uses: ZoneVec<'w, u32>,
-    /// The blocks each block continues at.
-    pub successors: Lists<'w, BlockId>,
-
+    /// For each block, the most registers of each class (indexed by `RegisterClass`) that a node of it needs with every
+    /// value live there in one.
+    pub pressure: ZoneVec<'w, [u32; 2]>,
+    /// For each value, the positions of the nodes that use it as an input, in order. A phi input is used
+    /// at the control node of its predecessor, where the moves into the phis are.
+    uses: Lists<'w, u32>,
     // NB: Only fill() reads what is below.
     /// The block of each node.
     blocks: ZoneVec<'w, u32>,
     /// The uses of values as inputs, as the value in the high half and the position in the low half.
     use_pairs: ZoneVec<'w, u64>,
-    /// Where cross-block liveness starts: the value in the high half and the block in the low half.
+    /// Where the walks up start: the value in the high half and the block in the low half.
     seeds: ZoneVec<'w, u64>,
-    /// What the dataflow found: the block in the high half and the value in the low half, in ascending value order.
+    /// For each block, the value (plus one) that was last found live into it.
+    marks: ZoneVec<'w, u32>,
+    /// The blocks a walk up has still to pass.
+    pending: ZoneVec<'w, u32>,
+    /// What the walks found: the block in the high half and the value in the low half, in the order of the values.
     in_pairs: ZoneVec<'w, u64>,
     /// For each frame state, the allocated values that a node uses through it, as a part of `frame_uses`.
     frame_runs: ZoneVec<'w, Run>,
     frame_uses: ZoneVec<'w, NodeId>,
-    /// For each frame state, the block (plus one) whose scan last expanded it.
-    frame_seen_block: ZoneVec<'w, u32>,
-    /// Per-value mark reused across disjoint phases: `last_seed_block` in the forward pass, `live` in the backward walk.
-    node_mark: ZoneVec<'w, u32>,
-    /// Per-value use counts / write cursors for linear-time use-list scattering.
-    use_counts: ZoneVec<'w, u32>,
-    /// Seeds bucketed by value index, avoiding comparison sort on `seeds`.
-    seed_lists: Lists<'w, u32>,
+    /// For each value, the block (plus one) whose backwards walk has it live at the place it is at.
+    live: ZoneVec<'w, u32>,
     /// The clobber counts where the backwards walk first found each live value.
-    live_since: ZoneVec<'w, Clobbers>,
+    live_since: ZoneVec<'w, u32>,
 }
 
 /// Whether a node is a value the register allocator tracks.
@@ -165,14 +135,6 @@ pub(super) fn phi_inputs_from<'g>(
         .map(move |phi| (*phi, graph.node(*phi).inputs[index]))
 }
 
-/// How many calls, and how many nodes that clobber the floating point registers (calls among them), the backwards walk
-/// of the liveness computation passed.
-#[derive(Clone, Copy, Default)]
-struct Clobbers {
-    calls: u32,
-    float_clobbers: u32,
-}
-
 fn pair(high: u32, low: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
@@ -189,7 +151,6 @@ impl<'w> ValueLiveness<'w> {
     /// The liveness of the values of `graph`, which has `size`. A compile fails if the lists of the liveness grow
     /// past their limit (see `check_items()`).
     pub fn compute(graph: &Graph, size: &Size, work: &'w Zone) -> Result<Self, CompileFailure> {
-        let single_block = graph.blocks.len() <= 1;
         let mut liveness = Self {
             state_predecessors: ZoneVec::with_capacity_in(size.blocks, work),
             live_in: Lists::new_in(work),
@@ -198,33 +159,24 @@ impl<'w> ValueLiveness<'w> {
             dying: ZoneVec::with_capacity_in(size.inputs, work),
             flags: ZoneVec::from_elem_in(0, size.nodes, work),
             positions: ZoneVec::from_elem_in(0, size.nodes, work),
-            use_runs: ZoneVec::from_elem_in(Run::default(), size.nodes, work),
-            uses: ZoneVec::with_capacity_in(size.inputs, work),
-            successors: Lists::with_capacity_in(size.blocks, size.edges, work),
+            pressure: ZoneVec::with_capacity_in(size.blocks, work),
+            uses: Lists::with_capacity_in(size.nodes, size.inputs, work),
             blocks: ZoneVec::from_elem_in(0, size.nodes, work),
             use_pairs: ZoneVec::with_capacity_in(size.inputs, work),
-            seeds: if single_block {
-                ZoneVec::new_in(work)
-            } else {
-                ZoneVec::with_capacity_in(size.inputs, work)
-            },
-            in_pairs: if single_block {
-                ZoneVec::new_in(work)
-            } else {
-                ZoneVec::with_capacity_in(size.inputs.max(size.blocks), work)
-            },
+            seeds: ZoneVec::with_capacity_in(size.inputs, work),
+            marks: ZoneVec::from_elem_in(0, size.blocks, work),
+            pending: ZoneVec::with_capacity_in(size.blocks, work),
+            in_pairs: ZoneVec::new_in(work),
             frame_runs: ZoneVec::from_elem_in(NOT_LISTED, size.frame_states, work),
-            frame_uses: ZoneVec::with_capacity_in(size.frame_states.saturating_mul(4), work),
-            frame_seen_block: ZoneVec::from_elem_in(0, size.frame_states, work),
-            node_mark: ZoneVec::from_elem_in(0, size.nodes, work),
-            use_counts: ZoneVec::from_elem_in(0, size.nodes, work),
-            seed_lists: Lists::new_in(work),
-            live_since: ZoneVec::from_elem_in(Clobbers::default(), size.nodes, work),
+            frame_uses: ZoneVec::new_in(work),
+            live: ZoneVec::from_elem_in(0, size.nodes, work),
+            live_since: ZoneVec::from_elem_in(0, size.nodes, work),
         };
         liveness.fill(graph, work)?;
         Ok(liveness)
     }
 
+    #[inline]
     pub fn is_live_in(&self, block: BlockId, value: NodeId) -> bool {
         self.live_in.get(block.index()).binary_search(&value).is_ok()
     }
@@ -234,70 +186,35 @@ impl<'w> ValueLiveness<'w> {
         &self.dying[self.deaths[node.index()].range()]
     }
 
+    /// Whether the output of `node` may take the register of input `index`.
+    pub fn can_overwrite_input(&self, node: NodeId, index: usize) -> bool {
+        self.flags[node.index()] & (REUSE_INPUT << index) != 0
+    }
+
     /// Whether nobody uses `value`.
     pub fn is_dead_output(&self, value: NodeId) -> bool {
         self.flags[value.index()] & DEAD_OUTPUT != 0
     }
 
-    /// Whether `value` must have a stack slot that holds it from its definition on regardless of register class:
-    /// a value live into a merge without a state predecessor, or referenced by a `SiteKind::Call` frame state.
+    /// Whether `value` must have a stack slot that holds it from its definition on: a value that is live across a
+    /// call, or live into a loop header (or a merge without a state predecessor).
     pub fn needs_spill(&self, value: NodeId) -> bool {
         self.flags[value.index()] & NEEDS_SPILL != 0
     }
 
-    /// Whether `value` is live across a `Clobbers::CallerSaved` node.
-    pub fn crosses_call(&self, value: NodeId) -> bool {
-        self.flags[value.index()] & CROSSES_CALL != 0
-    }
-
-    /// Whether `value` is live across a `Clobbers::CallerSaved` node in a non-cold block.
-    pub fn crosses_hot_call(&self, value: NodeId) -> bool {
-        self.flags[value.index()] & CROSSES_HOT_CALL != 0
-    }
-
-    /// Whether `value` (a Float64) is live across a `Clobbers::Floats` (or call) node.
-    pub fn crosses_float_clobber(&self, value: NodeId) -> bool {
-        self.flags[value.index()] & CROSSES_FLOAT_CLOBBER != 0
-    }
-
-    /// Whether `value` (a Float64) is live across a `Clobbers::Floats` (or call) node in a non-cold block.
-    pub fn crosses_hot_float_clobber(&self, value: NodeId) -> bool {
-        self.flags[value.index()] & CROSSES_HOT_FLOAT_CLOBBER != 0
-    }
-
     /// The positions of the nodes that use `value` as an input, in order.
     pub fn use_positions(&self, value: NodeId) -> &[u32] {
-        &self.uses[self.use_runs[value.index()].range()]
+        self.uses.get(value.index())
     }
 
     /// Lists the allocated values of the frame state `frame`, if they are not listed yet.
-    /// When `!has_virtual_objects`, only `frame`'s own values are listed (parents are walked on demand
-    /// and deduplicated per block so shared inlined caller frames are neither copied nor re-scanned).
-    fn list_frame_uses(
-        &mut self,
-        graph: &Graph,
-        frame: FrameStateId,
-        has_virtual_objects: bool,
-        work: &Zone,
-    ) -> Result<(), CompileFailure> {
+    fn list_frame_uses(&mut self, graph: &Graph, frame: FrameStateId, work: &Zone) -> Result<(), CompileFailure> {
         if self.frame_runs[frame.index()] != NOT_LISTED {
             return Ok(());
         }
-        if !has_virtual_objects {
-            let own_values = &graph.frame_state(frame).values;
-            let start = self.frame_uses.len();
-            self.frame_uses.reserve(own_values.len());
-            for &(_, value) in own_values {
-                if self.flags[value.index()] & ALLOCATED_VALUE != 0 {
-                    self.frame_uses.push(value);
-                }
-            }
-            self.frame_runs[frame.index()] = Run::new(start, self.frame_uses.len());
-            return check_items(self.frame_uses.len());
-        }
         let start = self.frame_uses.len();
         for (_, value) in graph.frame_state_values(frame, work) {
-            if self.flags[value.index()] & ALLOCATED_VALUE != 0 {
+            if is_allocated_value(graph, value) {
                 self.frame_uses.push(value);
             }
         }
@@ -306,50 +223,46 @@ impl<'w> ValueLiveness<'w> {
         check_items(self.frame_uses.len())
     }
 
-    /// Notes that `value` is used in `block`, at a node or by a phi on an outgoing edge.
-    /// Fails the compile if the seeds would be past their limit (see `check_items()`).
-    #[inline]
+    fn note_use(&mut self, value: NodeId, position: u32, block: usize) -> Result<(), CompileFailure> {
+        self.uses.count(value.index());
+        self.use_pairs.push(pair(value.0, position));
+        self.add_seed(value, block)
+    }
+
+    /// Start a walk up from a use in this block unless it also defines the value.
     fn add_seed(&mut self, value: NodeId, block: usize) -> Result<(), CompileFailure> {
-        let value_index = value.index();
-        // NB: A use in the block of the definition makes the value live into no block.
-        if self.blocks[value_index] as usize == block {
+        if self.blocks[value.index()] as usize == block {
             return Ok(());
         }
-        let block_mark = block as u32 + 1;
-        if self.node_mark[value_index] == block_mark {
+        // A use as a phi input on the outgoing edge starts the same walk as a use in the block.
+        let seed = block as u32;
+        if self.live[value.index()] == seed + 1 {
             return Ok(());
         }
-        self.node_mark[value_index] = block_mark;
+        self.live[value.index()] = seed + 1;
         // NB: The frame states of the nodes give a block seeds that its inputs do not tell, so the seeds of one
         //     block alone can be past the limit.
         check_items(self.seeds.len() + 1)?;
-        self.seeds.push(pair(value.0, block as u32));
+        self.seeds.push(pair(value.0, seed));
         Ok(())
     }
+
+    /// Returns whether to visit the predecessors of this block.
+    fn mark_live_in(&mut self, block: u32, value: u32, definition: u32) -> bool {
+        let mark = &mut self.marks[block as usize];
+        if block == definition || *mark == value + 1 {
+            return false;
+        }
+        *mark = value + 1;
+        self.live_in.count(block as usize);
+        self.in_pairs.push(pair(block, value));
+        true
+    }
+
     /// Fills the tables, which `compute()` made for `graph`.
     fn fill(&mut self, graph: &Graph, work: &Zone) -> Result<(), CompileFailure> {
         let block_count = graph.blocks.len();
-        let node_count = graph.nodes.len();
-        let mut has_virtual_objects = false;
-        for (node_index, node) in graph.nodes.iter().enumerate() {
-            match &node.op {
-                Op::VirtualObject { .. } => {
-                    has_virtual_objects = true;
-                }
-                Op::Constant(_) => {}
-                _ => {
-                    if let Some(repr) = node.repr {
-                        let mut flag = ALLOCATED_VALUE;
-                        if repr == crate::code::Repr::Float64 {
-                            flag |= IS_FLOAT64;
-                        }
-                        self.flags[node_index] = flag;
-                    }
-                }
-            }
-        }
 
-        self.successors.begin();
         let mut position = 0;
         for (index, block) in graph.blocks.iter().enumerate() {
             for node in block.nodes() {
@@ -357,390 +270,226 @@ impl<'w> ValueLiveness<'w> {
                 self.blocks[node.index()] = index as u32;
                 position += 1;
             }
-            graph
-                .control(BlockId::from_index(index))
-                .op
-                .for_each_successor(|successor| self.successors.push(successor));
-            self.successors.end_list();
         }
 
         // The uses of each value: where it is an input, and the blocks it is used in that are not its own.
-        let single_block = block_count <= 1;
+        self.uses.begin_counts(graph.nodes.len());
         for (index, block) in graph.blocks.iter().enumerate() {
-            let block_mark = index as u32 + 1;
             for node_id in block.body.iter().chain(&block.control) {
                 let node = graph.node(*node_id);
                 let position = self.positions[node_id.index()];
                 for input in &node.inputs {
-                    if self.flags[input.index()] & ALLOCATED_VALUE != 0 {
-                        self.use_pairs.push(pair(input.0, position));
-                        self.use_counts[input.index()] += 1;
-                        if !single_block {
-                            self.add_seed(*input, index)?;
-                        }
+                    if is_allocated_value(graph, *input) {
+                        self.note_use(*input, position, index)?;
                     }
                 }
                 if let Some(frame) = node.frame_state {
-                    if has_virtual_objects {
-                        self.list_frame_uses(graph, frame, true, work)?;
-                        if !single_block && self.frame_seen_block[frame.index()] != block_mark {
-                            self.frame_seen_block[frame.index()] = block_mark;
-                            for use_index in self.frame_runs[frame.index()].range() {
-                                self.add_seed(self.frame_uses[use_index], index)?;
-                            }
-                        }
-                    } else {
-                        let mut current = Some(frame);
-                        while let Some(id) = current {
-                            if self.frame_seen_block[id.index()] == block_mark {
-                                break;
-                            }
-                            self.frame_seen_block[id.index()] = block_mark;
-                            self.list_frame_uses(graph, id, false, work)?;
-                            if !single_block {
-                                for use_index in self.frame_runs[id.index()].range() {
-                                    self.add_seed(self.frame_uses[use_index], index)?;
-                                }
-                            }
-                            current = graph.frame_state(id).parent;
-                        }
+                    self.list_frame_uses(graph, frame, work)?;
+                    for use_index in self.frame_runs[frame.index()].range() {
+                        self.add_seed(self.frame_uses[use_index], index)?;
                     }
                 }
             }
-            if !single_block && !block.phis.is_empty() {
-                // Invert the phi edge scan: iterate each predecessor once in O(1) instead of searching
-                // `predecessors.iter().position(...)` per `(block, successor)` pair.
-                for (pred_index, &predecessor) in block.predecessors.iter().enumerate() {
-                    let pred_idx = predecessor.index();
-                    let end = self.positions[graph.control_id(predecessor).index()];
-                    for &phi in &block.phis {
-                        let input = graph.node(phi).inputs[pred_index];
-                        if self.flags[input.index()] & ALLOCATED_VALUE != 0 {
-                            self.use_pairs.push(pair(input.0, end));
-                            self.use_counts[input.index()] += 1;
-                            self.add_seed(input, pred_idx)?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Linear-time counting scatter: `use_pairs` is appended in ascending position order for regular inputs;
-        // phi uses come from predecessors whose `end` may differ from the successor's block order, so sort each
-        // value's small slice only if out of order (almost never).
-        let mut offset = 0usize;
-        for value in 0..node_count {
-            let count = self.use_counts[value] as usize;
-            if count != 0 {
-                self.use_runs[value] = Run::new(offset, offset + count);
-                self.use_counts[value] = offset as u32;
-                offset += count;
-            }
-        }
-        self.uses.resize(offset, 0);
-        for &use_pair in &self.use_pairs {
-            let value = high(use_pair) as usize;
-            let slot = self.use_counts[value] as usize;
-            self.use_counts[value] = slot as u32 + 1;
-            self.uses[slot] = low(use_pair);
-        }
-        if !single_block {
-            for value in 0..node_count {
-                let range = self.use_runs[value].range();
-                if range.len() > 1 {
-                    let slice = &mut self.uses[range];
-                    if slice.windows(2).any(|w| w[0] > w[1]) {
-                        slice.sort_unstable();
-                    }
-                }
-            }
-        }
-
-        if single_block {
-            self.live_in.begin_counts(block_count);
-            self.live_in.end_counts(NodeId(0));
-            self.live_in.end_fill();
-        } else {
-            // Bucket seeds by value index in linear time, then solve cross-block liveness in 64-value bitwise RPO chunks.
-            self.seed_lists.begin_counts(node_count);
-            for &seed_pair in &self.seeds {
-                self.seed_lists.count(high(seed_pair) as usize);
-            }
-            self.seed_lists.end_counts(0);
-            for &seed_pair in &self.seeds {
-                self.seed_lists.fill(high(seed_pair) as usize, low(seed_pair));
-            }
-            self.seed_lists.end_fill();
-
-            let mut cross_values = ZoneVec::with_capacity_in(node_count.min(self.seeds.len()), work);
-            for value_index in 0..node_count {
-                if !self.seed_lists.get(value_index).is_empty() {
-                    cross_values.push(value_index as u32);
-                }
-            }
-            if !cross_values.is_empty() {
-                let mut has_loops = false;
-                let mut last_loop_block = 0usize;
-                for (b, block) in graph.blocks.iter().enumerate() {
-                    for pred in &block.predecessors {
-                        if pred.index() >= b {
-                            has_loops = true;
-                            last_loop_block = last_loop_block.max(pred.index());
-                        }
-                    }
-                }
-                let mut use_mask = ZoneVec::from_elem_in(0u64, block_count, work);
-                let mut def_mask = ZoneVec::from_elem_in(0u64, block_count, work);
-                let mut live_in_mask = ZoneVec::from_elem_in(0u64, block_count, work);
-
-                let mut chunk_start = 0usize;
-                while chunk_start < cross_values.len() {
-                    let chunk_end = (chunk_start + 64).min(cross_values.len());
-                    let chunk = &cross_values[chunk_start..chunk_end];
-                    if chunk_start != 0 {
-                        use_mask.fill(0);
-                        def_mask.fill(0);
-                        live_in_mask.fill(0);
-                    }
-                    for (bit, &value) in chunk.iter().enumerate() {
-                        let mask = 1u64 << bit;
-                        def_mask[self.blocks[value as usize] as usize] |= mask;
-                        for &block in self.seed_lists.get(value as usize) {
-                            use_mask[block as usize] |= mask;
-                        }
-                    }
-                    for b in (0..block_count).rev() {
-                        let mut out = 0u64;
-                        for &succ in self.successors.get(b) {
-                            out |= live_in_mask[succ.index()];
-                        }
-                        live_in_mask[b] = (use_mask[b] | out) & !def_mask[b];
-                    }
-                    if has_loops {
-                        loop {
-                            let mut changed = false;
-                            for b in (0..=last_loop_block).rev() {
-                                let mut out = 0u64;
-                                for &succ in self.successors.get(b) {
-                                    out |= live_in_mask[succ.index()];
-                                }
-                                let new_in = (use_mask[b] | out) & !def_mask[b];
-                                if new_in != live_in_mask[b] {
-                                    live_in_mask[b] = new_in;
-                                    changed = true;
-                                }
-                            }
-                            if !changed {
-                                break;
-                            }
-                        }
-                    }
-                    for b in 0..block_count {
-                        let mut m = live_in_mask[b];
-                        while m != 0 {
-                            let bit = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            self.in_pairs.push(pair(b as u32, chunk[bit]));
-                        }
-                    }
-                    check_items(self.in_pairs.len())?;
-                    chunk_start = chunk_end;
-                }
-            }
-            // NB: The pairs are emitted in ascending value order across chunks, so each block's list comes out sorted.
-            self.live_in.begin_counts(block_count);
-            for &pair in &self.in_pairs {
-                self.live_in.count(high(pair) as usize);
-            }
-            self.live_in.end_counts(NodeId(0));
-            for &pair in &self.in_pairs {
-                self.live_in.fill(high(pair) as usize, NodeId(low(pair)));
-            }
-            self.live_in.end_fill();
-            // Reset `node_mark` before reusing it as `live` in the backwards walk.
-            self.node_mark.fill(0);
-        }
-
-        // OPTIMIZATION: Rather than marking every value live across each call or float clobbering slow path there,
-        //               which takes time quadratic in the size of code that keeps many values live past many of them
-        //               (like a large array literal of arrays), the walk counts those nodes, notes the counts where
-        //               each value becomes live, and compares them where the value is defined or the block starts.
-        let back_mark_base = block_count as u32;
-        for (index, block) in graph.blocks.iter().enumerate() {
-            let hot_block = !block.is_cold;
-            let mut clobbers = Clobbers::default();
             let block_id = BlockId::from_index(index);
-            let check_spill = |flags: &mut [u8], since: Clobbers, clobbers: Clobbers, value: usize| {
-                let is_float = flags[value] & IS_FLOAT64 != 0;
-                if clobbers.calls != since.calls {
-                    flags[value] |= CROSSES_CALL | if hot_block { CROSSES_HOT_CALL } else { 0 };
+            // The predecessor of a block with phis has only one outgoing edge (see verify_edges()).
+            if let [successor] = *graph.successors(block_id) {
+                let end = self.positions[graph.control_id(block_id).index()];
+                for (_, input) in phi_inputs_from(graph, block_id, successor) {
+                    if is_allocated_value(graph, input) {
+                        self.note_use(input, end, index)?;
+                    }
                 }
-                if is_float && clobbers.float_clobbers != since.float_clobbers {
-                    flags[value] |= CROSSES_FLOAT_CLOBBER | if hot_block { CROSSES_HOT_FLOAT_CLOBBER } else { 0 };
+            }
+        }
+
+        // We collected the uses in linear order, so the positions of each value come out sorted.
+        self.uses.end_counts(0);
+        for &entry in &self.use_pairs {
+            self.uses.fill(high(entry) as usize, low(entry));
+        }
+        self.uses.end_fill();
+        self.live.fill(0);
+
+        // Walk up from the uses of each value, as far as the block of its definition.
+        self.live_in.begin_counts(block_count);
+        self.seeds.sort_unstable();
+        let mut index = 0;
+        while index < self.seeds.len() {
+            let value = high(self.seeds[index]);
+            let definition = self.blocks[value as usize];
+            self.pending.clear();
+            while index < self.seeds.len() && high(self.seeds[index]) == value {
+                let block = low(self.seeds[index]);
+                index += 1;
+                if self.mark_live_in(block, value, definition) {
+                    self.pending.push(block);
+                }
+            }
+            while let Some(mut block) = self.pending.pop() {
+                // Walk straight to the last predecessor. Most blocks have only one, so there's
+                // usually no need to push anything onto the worklist.
+                while let Some((last, others)) = graph.blocks[block as usize].predecessors.split_last() {
+                    for predecessor in others {
+                        if self.mark_live_in(predecessor.0, value, definition) {
+                            self.pending.push(predecessor.0);
+                        }
+                    }
+                    block = last.0;
+                    if !self.mark_live_in(block, value, definition) {
+                        break;
+                    }
+                }
+            }
+            // NB: How many blocks a value is live into is known only when its walk is done.
+            check_items(self.in_pairs.len())?;
+        }
+        // NB: The pairs are in the order of the values, so the list of each block comes out sorted.
+        self.live_in.end_counts(NodeId(0));
+        for &pair in &self.in_pairs {
+            self.live_in.fill(high(pair) as usize, NodeId(low(pair)));
+        }
+        self.live_in.end_fill();
+
+        // OPTIMIZATION: Rather than marking every value live across each call there, which takes time quadratic in
+        //               the size of code that keeps many values live past many of them (like a large array literal
+        //               of arrays), the walk counts the calls, notes the count where each value becomes live, and
+        //               compares it where the value is defined or the block starts.
+        for (index, block) in graph.blocks.iter().enumerate() {
+            let mut calls = 0u32;
+            // How many values of each class are live where the walk is.
+            let mut live_counts = [0u32; 2];
+            let mut pressure = [0u32; 2];
+            let class_of = |value: NodeId| RegisterClass::of(graph.node(value).repr) as usize;
+            let block_id = BlockId::from_index(index);
+            let check_spill = |flags: &mut [u8], since: u32, calls: u32, value: usize| {
+                if calls != since {
+                    flags[value] |= NEEDS_SPILL;
                 }
             };
             // Walk the block backwards from the values live at its end. A mark means
             // the value is live from its definition to the use we saw first. In SSA
             // we can't see another use once we walk past its definition.
             let mark = index as u32 + 1;
-            let parent_back_mark = back_mark_base + mark;
             // A value is live out of this block if it is live into a successor or is used by a phi
             // on the edge to that successor.
             // Marking the same value again is harmless, so we don't need to form the union.
-            for &successor in self.successors.get(index) {
+            let mut mark_live_out = |live: &mut [u32], live_since: &mut [u32], value: NodeId| {
+                live_counts[class_of(value)] += u32::from(live[value.index()] != mark);
+                live[value.index()] = mark;
+                live_since[value.index()] = calls;
+            };
+            for &successor in graph.successors(block_id).iter() {
                 for &value in self.live_in.get(successor.index()) {
-                    self.node_mark[value.index()] = mark;
-                    self.live_since[value.index()] = clobbers;
+                    mark_live_out(&mut self.live, &mut self.live_since, value);
                 }
                 for (_, input) in phi_inputs_from(graph, block_id, successor) {
-                    if self.flags[input.index()] & ALLOCATED_VALUE != 0 {
-                        self.node_mark[input.index()] = mark;
-                        self.live_since[input.index()] = clobbers;
+                    if is_allocated_value(graph, input) {
+                        mark_live_out(&mut self.live, &mut self.live_since, input);
                     }
                 }
             }
-            let mut prev_frame: Option<FrameStateId> = None;
             for node_id in block.body.iter().chain(&block.control).rev() {
                 let node = graph.node(*node_id);
-                let frame_uses = match node.frame_state {
-                    Some(frame) => self.frame_runs[frame.index()].range(),
-                    None => 0..0,
-                };
-
-                let node_was_live = self.node_mark[node_id.index()] == mark;
-                if node_was_live {
+                let output_was_live = self.live[node_id.index()] == mark;
+                if output_was_live {
+                    live_counts[class_of(*node_id)] -= 1;
                     check_spill(
                         &mut self.flags,
                         self.live_since[node_id.index()],
-                        clobbers,
+                        calls,
                         node_id.index(),
                     );
-                } else if self.flags[node_id.index()] & ALLOCATED_VALUE != 0 {
+                } else if is_allocated_value(graph, *node_id) {
                     self.flags[node_id.index()] |= DEAD_OUTPUT;
                 }
-                let (is_call, clobbers_floats) = match lowering_clobbers(node) {
-                    LoweringClobbers::CallerSaved => (true, false),
-                    // NB: Their slow paths clobber the floating point registers.
-                    LoweringClobbers::Floats => (false, true),
-                    LoweringClobbers::Nothing => (false, false),
-                };
-                if is_call || clobbers_floats {
-                    clobbers.float_clobbers += 1;
-                    clobbers.calls += u32::from(is_call);
-                    // Values in `SiteKind::Call` frame states are read from stack slots while the callee runs,
-                    // so they must always have a stack home (`NEEDS_SPILL`). Other call/float-clobber frame states
-                    // read from `RegisterDump` on exit, so callee-saved registers remain valid there.
-                    let requires_stack_home = is_inlined_call_site(&node.op);
-                    let mark_frame_clobber = |flags: &mut [u8], value: NodeId| {
-                        if value == *node_id {
-                            return;
-                        }
-                        let flag = &mut flags[value.index()];
-                        if requires_stack_home {
-                            *flag |= NEEDS_SPILL;
-                        }
-                        if is_call {
-                            *flag |= CROSSES_CALL | if hot_block { CROSSES_HOT_CALL } else { 0 };
-                        }
-                        if *flag & IS_FLOAT64 != 0 {
-                            *flag |= CROSSES_FLOAT_CLOBBER | if hot_block { CROSSES_HOT_FLOAT_CLOBBER } else { 0 };
-                        }
-                    };
-                    for &value in &self.frame_uses[frame_uses.clone()] {
-                        mark_frame_clobber(&mut self.flags, value);
-                    }
-                    if !has_virtual_objects && let Some(frame) = node.frame_state {
-                        let mut parent = graph.frame_state(frame).parent;
-                        while let Some(id) = parent {
-                            if !requires_stack_home && self.frame_seen_block[id.index()] == parent_back_mark {
-                                break;
-                            }
-                            for &value in &self.frame_uses[self.frame_runs[id.index()].range()] {
-                                mark_frame_clobber(&mut self.flags, value);
-                            }
-                            parent = graph.frame_state(id).parent;
-                        }
-                    }
-                }
+                let info = lowering_info(node);
+                let is_call = info.clobbers == LoweringClobbers::CallerSaved;
+                calls += u32::from(is_call);
+
                 // A use makes the value live immediately, so another use at this node (including
                 // in its frame state) cannot record a second death. A frame state can use the
                 // output itself. In that case its last use may already be later in this block.
                 let deaths = self.dying.len();
-                self.node_mark[node_id.index()] = 0;
-                let mut mark_use = |value: NodeId| {
-                    if self.node_mark[value.index()] == mark {
-                        return;
+                self.live[node_id.index()] = 0;
+                let mut use_value = |value: NodeId| {
+                    if self.live[value.index()] == mark {
+                        return false;
                     }
-                    self.node_mark[value.index()] = mark;
-                    if value != *node_id || !node_was_live {
+                    self.live[value.index()] = mark;
+                    live_counts[class_of(value)] += u32::from(value != *node_id);
+                    if value != *node_id || !output_was_live {
                         self.dying.push(value);
-                        self.live_since[value.index()] = clobbers;
+                        self.live_since[value.index()] = calls;
                     }
+                    true
                 };
-                for &input in &node.inputs {
-                    if self.flags[input.index()] & ALLOCATED_VALUE != 0 {
-                        mark_use(input);
-                    }
-                }
-                // Consecutive nodes sharing a ResumeAt frame state already have every value of that frame state
-                // marked live from the immediately following node, and cannot reference their own result.
-                let skip_frame_uses = match node.frame_state {
-                    Some(frame) if prev_frame == Some(frame) => {
-                        !node_was_live
-                            || matches!(
-                                graph.frame_states[frame.index()].mode,
-                                crate::code::ResumeMode::ResumeAt
-                            )
-                    }
-                    _ => false,
-                };
-                if !skip_frame_uses {
-                    for &value in &self.frame_uses[frame_uses] {
-                        mark_use(value);
-                    }
-                    if !has_virtual_objects && let Some(frame) = node.frame_state {
-                        let mut parent = graph.frame_state(frame).parent;
-                        while let Some(id) = parent {
-                            if self.frame_seen_block[id.index()] == parent_back_mark {
-                                break;
-                            }
-                            self.frame_seen_block[id.index()] = parent_back_mark;
-                            for &value in &self.frame_uses[self.frame_runs[id.index()].range()] {
-                                mark_use(value);
-                            }
-                            parent = graph.frame_state(id).parent;
+                // Mark the frame first. An input that becomes live afterwards is needed neither by an exit
+                // nor after the node, so the node can write its result over it.
+                if let Some(frame) = node.frame_state {
+                    for &value in &self.frame_uses[self.frame_runs[frame.index()].range()] {
+                        if value != *node_id && is_call {
+                            self.flags[value.index()] |= NEEDS_SPILL;
                         }
+                        use_value(value);
                     }
                 }
-                prev_frame = node.frame_state;
+                let mut reusable = 0;
+                for (index, &input) in node.inputs.iter().enumerate() {
+                    if !is_allocated_value(graph, input) {
+                        continue;
+                    }
+                    let dies_here = use_value(input);
+                    if dies_here && index < info.in_place.input_count() {
+                        reusable |= REUSE_INPUT << index;
+                    }
+                }
                 self.deaths[node_id.index()] = Run::new(deaths, self.dying.len());
+                let mut needed = live_counts;
+                needed[RegisterClass::General as usize] += u32::from(info.temps);
+                // Constants take a register where the node needs them in one.
+                for index in 0..info.inputs.len() {
+                    let input = node.inputs[index];
+                    if matches!(graph.node(input).op, Op::Constant(_))
+                        && matches!(
+                            info.inputs.get(index),
+                            InputConstraint::Register | InputConstraint::Fixed(_)
+                        )
+                        && !node.inputs[..index].contains(&input)
+                    {
+                        needed[class_of(input)] += 1;
+                    }
+                }
+                // The output takes one too, unless it is computed in that of an input that dies.
+                if reusable != 0 {
+                    self.flags[node_id.index()] |= reusable;
+                } else if is_allocated_value(graph, *node_id) {
+                    needed[class_of(*node_id)] += 1;
+                }
+                for (most, needed) in pressure.iter_mut().zip(needed) {
+                    *most = (*most).max(needed);
+                }
             }
+            self.pressure.push(pressure);
             for phi in &block.phis {
-                if self.node_mark[phi.index()] != mark {
+                if self.live[phi.index()] != mark {
                     self.flags[phi.index()] |= DEAD_OUTPUT;
                 }
             }
-            // NB: Every call clobbers the floating-point registers too.
-            if clobbers.float_clobbers != 0 {
+            if calls != 0 {
                 // The values live at the start of the block are its live-ins and the phis
                 // that have a use in this block or are live out of it.
                 for value in self.live_in.get(index).iter().chain(&block.phis) {
-                    if self.node_mark[value.index()] == mark {
-                        check_spill(&mut self.flags, self.live_since[value.index()], clobbers, value.index());
+                    if self.live[value.index()] == mark {
+                        check_spill(&mut self.flags, self.live_since[value.index()], calls, value.index());
                     }
                 }
             }
             // NB: Most merges start with the register state of one of their
             //     predecessors (see `state_predecessor()`).
             let predecessors = &block.predecessors;
-            let predecessor = if single_block {
-                None
-            } else {
-                state_predecessor(graph, block_id)
-            };
+            let predecessor = state_predecessor(graph, block_id);
             self.state_predecessors.push(predecessor);
-            if !single_block
-                && (predecessors.len() > 1 || predecessors.first().is_some_and(|predecessor| *predecessor >= block_id))
+            if (predecessors.len() > 1 || predecessors.first().is_some_and(|predecessor| *predecessor >= block_id))
                 && predecessor.is_none()
             {
                 for value in self.live_in.get(index) {
@@ -821,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phi_live_out_across_a_call_crosses_call() {
+    fn a_phi_live_out_across_a_call_needs_a_spill() {
         let mut graph = Graph::default();
         for predecessors in [vec![], vec![BlockId(0)], vec![BlockId(1)]] {
             graph.add_block(Block {
@@ -839,6 +588,7 @@ mod tests {
                 opcode: crate::bytecode::OpCode::Call,
                 executable: 0,
                 pc: 0,
+                call: None,
             },
             &[],
             None,
@@ -849,9 +599,8 @@ mod tests {
         let size = Size::of(&graph).unwrap();
         let liveness = ValueLiveness::compute(&graph, &size, crate::test_zone()).unwrap();
         assert!(liveness.is_live_in(BlockId(2), phi));
-        assert!(liveness.crosses_call(phi));
-        assert!(liveness.crosses_hot_call(phi));
-        assert!(!liveness.crosses_call(input));
+        assert!(liveness.needs_spill(phi));
+        assert!(!liveness.needs_spill(input));
     }
 
     #[test]

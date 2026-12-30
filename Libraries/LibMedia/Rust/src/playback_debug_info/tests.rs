@@ -321,7 +321,7 @@ fn fallbacks_with_an_invalid_error_category_are_refused() {
     bytes[4 + "VideoToolbox".len()] = 0xff;
     assert_eq!(
         decode::<DecoderFallback>(&bytes),
-        Err(DecodeError::InvalidValue("IPC: Invalid decoder error category"))
+        Err(DecodeError::InvalidValue("DecoderErrorCategory"))
     );
 }
 
@@ -381,7 +381,7 @@ fn video_tracks_with_an_invalid_track_are_refused() {
     bytes.push(0);
     assert_eq!(
         decode::<VideoTrackDebugInfo>(&bytes).unwrap_err(),
-        DecodeError::InvalidValue("IPC: Invalid track type")
+        DecodeError::InvalidValue("TrackType")
     );
 }
 
@@ -399,7 +399,7 @@ fn audio_tracks_go_as_their_track_decoding_and_decoded_format() {
 fn audio_tracks_with_an_invalid_decoded_format_are_refused() {
     assert_eq!(
         decode::<AudioTrackDebugInfo>(&audio_track_debug_info_bytes(&[1, 99])).unwrap_err(),
-        DecodeError::InvalidValue("Sample specification has an invalid channel")
+        DecodeError::InvalidValue("Channel")
     );
 }
 
@@ -416,7 +416,7 @@ fn demuxers_with_an_invalid_scan_state_are_refused() {
     bytes[4 + "Matroska".len() + 4] = 2;
     assert_eq!(
         decode::<DemuxerDebugInfo>(&bytes).unwrap_err(),
-        DecodeError::InvalidValue("IPC: Invalid buffered ranges policy")
+        DecodeError::InvalidValue("BufferedRangesPolicy")
     );
 }
 

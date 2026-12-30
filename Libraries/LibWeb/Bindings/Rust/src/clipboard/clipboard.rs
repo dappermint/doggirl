@@ -18,7 +18,7 @@ use libjs_rust::api::{
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::conversions::rooted_sequence_to_js;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{
     Interface, Ref, Wrappable, allocate, implementation_if, with_temporary_execution_context,
@@ -40,14 +40,6 @@ struct SystemClipboardRepresentationAbi<'a> {
 }
 
 unsafe extern "C" {
-    /// Hands over the data that the Window's paste is pasting, if it is pasting one.
-    fn web_clipboard_system_clipboard_data_being_pasted(
-        window: *mut c_void,
-        data: *mut c_void,
-        on_item: unsafe extern "C" fn(*mut c_void),
-        on_representation: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>, ak::Span<'_, u8>),
-    ) -> bool;
-
     /// Calls the steps with the request and the system clipboard data, a Vector<SystemClipboardItem>, once the UI
     /// process hands it over, or with null if the Window may not read the system clipboard.
     fn web_clipboard_request_system_clipboard_data(
@@ -110,18 +102,29 @@ unsafe extern "C" fn on_system_clipboard_representation(
         });
 }
 
-fn system_clipboard_data_being_pasted(window: &CppWindow) -> Option<Vec<SystemClipboardItem>> {
+/// # Safety
+///
+/// `system_clipboard_data` must be null or a live Vector<SystemClipboardItem>.
+unsafe fn system_clipboard_items(system_clipboard_data: *const c_void) -> Option<Vec<SystemClipboardItem>> {
+    if system_clipboard_data.is_null() {
+        return None;
+    }
     let mut data = Vec::new();
-    // SAFETY: The Window is live, and the list outlives the call.
-    let is_pasting = unsafe {
-        web_clipboard_system_clipboard_data_being_pasted(
-            window.as_ptr(),
+    // SAFETY: Guaranteed by the caller, and the list outlives the call.
+    unsafe {
+        web_clipboard_for_each_system_clipboard_item(
+            system_clipboard_data,
             (&raw mut data).cast(),
             on_system_clipboard_item,
             on_system_clipboard_representation,
-        )
-    };
-    is_pasting.then_some(data)
+        );
+    }
+    Some(data)
+}
+
+fn system_clipboard_data_being_pasted(window: &CppWindow) -> Option<Vec<SystemClipboardItem>> {
+    // SAFETY: The window holds null or the data that it is pasting, which is live meanwhile.
+    unsafe { system_clipboard_items(window.state().system_clipboard_data_being_pasted()) }
 }
 
 pub(crate) fn string_to_code_points(string: &Utf16String) -> Vec<char> {
@@ -138,10 +141,6 @@ pub(crate) fn clipboard_item_data_blob(value: Value) -> Option<AnyBlob> {
         return Some(AnyBlob::Blob(blob));
     }
     implementation_if::<File>(value.as_object()).map(AnyBlob::File)
-}
-
-fn not_allowed_error(message: &str) -> Exception {
-    Exception::Dom("NotAllowedError", Utf16String::from_utf8(message))
 }
 
 // https://w3c.github.io/clipboard-apis/#os-specific-well-known-format
@@ -235,6 +234,17 @@ fn write_blobs_and_option_to_clipboard(window: &CppWindow, items: &[AnyBlob], pr
         });
     }
 
+    insert_system_clipboard_item(window, &representations, presentation_style);
+
+    // FIXME: 3. Write web custom formats given webCustomFormats.
+}
+
+/// Has the system clipboard hold the representations, as its one item.
+pub(super) fn insert_system_clipboard_item(
+    window: &CppWindow,
+    representations: &[SystemClipboardRepresentation],
+    presentation_style: &str,
+) {
     let representations: Vec<SystemClipboardRepresentationAbi<'_>> = representations
         .iter()
         .map(|representation| SystemClipboardRepresentationAbi {
@@ -250,8 +260,6 @@ fn write_blobs_and_option_to_clipboard(window: &CppWindow, items: &[AnyBlob], pr
             ak::Span::new(presentation_style.as_bytes()),
         );
     }
-
-    // FIXME: 3. Write web custom formats given webCustomFormats.
 }
 
 // AD-HOC: Besides true and false, checking the clipboard read permission can allow reading only data that the reader's
@@ -346,7 +354,7 @@ fn queue_a_permission_denial(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, 
         (promise, message),
         |vm, (promise, message)| {
             with_temporary_execution_context(promise.realm(), || {
-                promise.reject_with_exception(vm, not_allowed_error(message));
+                promise.reject_with_exception(vm, Exception::dom("NotAllowedError", message));
             });
         },
     );
@@ -445,12 +453,6 @@ impl Wrappable for Clipboard {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for Clipboard {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -690,21 +692,12 @@ unsafe fn requested_data_arguments<'a, T: EmbedderValue>(
     request: *mut c_void,
     system_clipboard_data: *const c_void,
 ) -> (&'a Vm, Gc<EmbedderCell<T>>, Option<Vec<SystemClipboardItem>>) {
-    let mut data = Vec::new();
-    // SAFETY: The caller passes live pointers or a null list, and the list outlives the call.
+    // SAFETY: The caller passes live pointers or a null list.
     unsafe {
-        if !system_clipboard_data.is_null() {
-            web_clipboard_for_each_system_clipboard_item(
-                system_clipboard_data,
-                (&raw mut data).cast(),
-                on_system_clipboard_item,
-                on_system_clipboard_representation,
-            );
-        }
         (
             crate::bindings::cpp_cell::vm_of_cell(request),
             Gc::from_non_null(NonNull::new(request.cast()).expect("LibWeb passes the request")),
-            (!system_clipboard_data.is_null()).then_some(data),
+            system_clipboard_items(system_clipboard_data),
         )
     }
 }
@@ -900,10 +893,7 @@ fn read_text_steps_with_data(vm: &Vm, request: Gc<EmbedderCell<ReadTextRequest>>
                 // 2. Reject p with "NotFoundError" DOMException in realm.
                 promise.reject_with_exception(
                     vm,
-                    Exception::Dom(
-                        "NotFoundError",
-                        Utf16String::from_utf8("Did not find a text item in the system clipboard"),
-                    ),
+                    Exception::dom("NotFoundError", "Did not find a text item in the system clipboard"),
                 );
             });
         },
@@ -984,12 +974,12 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
                         let reason = reason.raw().to_utf16_string_without_side_effects();
                         item_list.promise.reject_with_exception(
                             vm,
-                            Exception::Dom(
+                            Exception::dom(
                                 "NotAllowedError",
-                                Utf16String::from_utf8(&format!(
+                                &format!(
                                     "Writing to the clipboard failed: {}",
                                     String::from_utf16_lossy(&reason.to_utf16())
-                                )),
+                                ),
                             ),
                         );
                     });
@@ -1029,12 +1019,12 @@ fn write_task(vm: &Vm, data: Gc<EmbedderCell<WriteData>>) {
             if !ClipboardItem::supports_type(r#type) {
                 promise.reject_with_exception(
                     vm,
-                    Exception::Dom(
+                    Exception::dom(
                         "NotAllowedError",
-                        Utf16String::from_utf8(&format!(
+                        &format!(
                             "Clipboard item type {} is not allowed",
                             String::from_utf16_lossy(&r#type.to_utf16())
-                        )),
+                        ),
                     ),
                 );
                 return;

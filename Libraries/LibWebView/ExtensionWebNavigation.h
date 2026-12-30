@@ -8,6 +8,7 @@
 
 #include <AK/StringView.h>
 #include <LibURL/Forward.h>
+#include <LibWebCommon/Forward.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/Forward.h>
 
@@ -24,7 +25,7 @@ void extension_did_load(Extension const&);
 void extension_did_unload(Extension const&);
 void page_did_close(WebContentPage&);
 // The document stopped being the active one of its navigable, or its navigable went away.
-void document_did_go_away(Web::HTML::CrossProcessId document_id);
+void document_did_go_away(WebContentPage const&, Web::HTML::CrossProcessId document_id);
 
 // Whether the page that activates the new document of the navigable holds its parser start until the Hub releases it,
 // which it does once the onCommitted listeners of extensions that may inject into the document returned.
@@ -57,8 +58,14 @@ enum class Commit : u8 {
     // The History API, or the Navigation API, changed the URL or the state of the entry.
     URLAndHistoryUpdate,
 };
-// NB: The URL is the active document's, unless an update is told of after the fact.
-void navigation_did_commit(CanonicalNavigable const&, URL::URL const& previous_url, Commit, Optional<URL::URL const&> url = {});
+struct CommitDetails {
+    // The URL is the active document's, unless an update is told of after the fact.
+    Optional<URL::URL const&> url {};
+    // The history step that activated the entry, whether or not it changed documents.
+    Optional<Web::Bindings::NavigationType> navigation_type {};
+    NavigationLoader const* loader { nullptr };
+};
+void navigation_did_commit(CanonicalNavigable const&, URL::URL const& previous_url, Commit, CommitDetails = {});
 // The navigable's active document fired DOMContentLoaded.
 void active_document_did_dispatch_dom_content_loaded(CanonicalNavigable const&);
 // The navigable's active document finished loading.
@@ -68,6 +75,6 @@ void initial_about_blank_did_complete(CanonicalNavigable const&);
 
 // Runs webNavigation.getFrame() or webNavigation.getAllFrames() for the document of the extension, with the arguments
 // as a JSON array, and answers the page.
-void handle_frames_request(WebContentPage&, Extension const&, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json);
+void handle_frames_request(Extension const&, ExtensionAPIReply reply, StringView function_name, StringView arguments_json);
 
 }

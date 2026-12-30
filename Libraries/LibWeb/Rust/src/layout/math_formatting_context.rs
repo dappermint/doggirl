@@ -38,6 +38,7 @@ pub(crate) enum MathLayoutKind {
     None,
     Mpadded,
     Mtext,
+    Mtd,
 }
 
 impl MathLayoutKind {
@@ -63,6 +64,7 @@ impl MathLayoutKind {
             17 => Self::None,
             18 => Self::Mpadded,
             19 => Self::Mtext,
+            20 => Self::Mtd,
             _ => Self::NotMathML,
         }
     }
@@ -75,7 +77,7 @@ impl MathLayoutKind {
 
     // https://w3c.github.io/mathml-core/#dfn-grouping-elements
     fn is_grouping_element(self) -> bool {
-        matches!(self, Self::Mrow | Self::Math | Self::Mprescripts)
+        matches!(self, Self::Mrow | Self::Math | Self::Mtd | Self::Mprescripts)
     }
 
     // https://w3c.github.io/mathml-core/#dfn-scripted-elements
@@ -2348,7 +2350,11 @@ impl<'pass> MathFormattingContext<'pass> {
         let centers_math_content = match kind {
             // If the computed display property is equal to block math then that math content box is rendered
             // horizontally centered within the content box.
-            MathLayoutKind::Math => self.facts(root).display().is_block_outside(),
+            // AD-HOC: The spec centers block math even when it's wider than its content box, which puts its start
+            //         beyond the scrollable area: https://github.com/w3c/mathml-core/issues/190
+            MathLayoutKind::Math => {
+                self.facts(root).display().is_block_outside() && content.inline_size <= content_box_inline_size
+            }
             // The math content box is placed within the content box so that their block-start edges are aligned and
             // the middles of these edges are at the same position.
             MathLayoutKind::Mfrac | MathLayoutKind::Munder | MathLayoutKind::Mover | MathLayoutKind::Munderover => true,
@@ -2362,10 +2368,17 @@ impl<'pass> MathFormattingContext<'pass> {
         let is_rtl = root_style.direction() == direction::RTL;
         let mut math_content_line_left = CssPixels::default();
         if content_box_is_known {
-            if centers_math_content {
-                math_content_line_left = (content_box_inline_size - content.inline_size) / 2;
+            let excess = content_box_inline_size - content.inline_size;
+            if kind == MathLayoutKind::Mtd {
+                let align = match line_builder::line_text_align(root_style, true) {
+                    text_align::JUSTIFY => text_align::START,
+                    align => align,
+                };
+                math_content_line_left = line_builder::text_alignment_offset(align, root_style.direction(), excess);
+            } else if centers_math_content {
+                math_content_line_left = excess / 2;
             } else if is_rtl {
-                math_content_line_left = content_box_inline_size - content.inline_size;
+                math_content_line_left = excess;
             }
         }
 
@@ -2386,7 +2399,17 @@ impl<'pass> MathFormattingContext<'pass> {
                 y: margin_box_top + metrics.margin_box_top(collapsed),
             };
             let fragment_arrival = self.take_fragment_arrival_of_child(child.node);
-            let placed_child = self.placed_child(child.node);
+            let insets = abspos_engine::compute_inset_native(
+                run,
+                child.node,
+                &self.root_cells,
+                geometry::LogicalSize {
+                    inline_size: self.root_cells.content_inline_size(),
+                    block_size: self.root_cells.content_block_size(),
+                },
+                run.percentage_block_insets_of_root_children_have_definite_basis(&self.root_cells),
+            );
+            let placed_child = self.placed_child(child.node).with_in_flow_box_insets(insets);
             formatting_context::place_child(run, child.node, placed_child, offset, None, fragment_arrival);
         }
         for fragment_arrival in self.fragment_arrivals_of_children.take() {

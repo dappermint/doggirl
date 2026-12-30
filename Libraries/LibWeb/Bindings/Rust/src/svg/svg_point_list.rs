@@ -11,7 +11,7 @@ use libjs_rust::api::{Trace, Vm};
 use libweb_rust::parse_svg_points;
 use libweb_rust::typed_om::serialize_a_number_with_six_fraction_digits;
 
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::dom::element::CppElement;
 use crate::geometry::dom_point::DOMPoint;
 use crate::svg::svg_list::{SVGList, SVGListInterface, svg_list_members, synchronize_items};
@@ -34,12 +34,13 @@ impl SVGListInterface for SVGPointList {
     fn copy_if_not_detached(this: &Ref<Self>, vm: &Vm, point: Ref<DOMPoint>) -> Ref<DOMPoint> {
         // FIXME: A DOMPoint does not know which list it is an element of, so only a point that is an element of this
         //        list is known not to be detached. Also copy a point that is an element of another list.
-        if !this.list.contains(&point) {
+        // NB: The current translate point object of an svg element is not detached either.
+        if !this.list.contains(&point) && !point.is_current_translate() {
             return point;
         }
 
         // NB: The value of a point in a list is its x and y coordinates.
-        let [x, y, ..] = point.parent().coordinates();
+        let [x, y, ..] = point.coordinates();
         allocate(vm, |_| DOMPoint::new(x, y, 0.0, 1.0))
     }
 
@@ -59,7 +60,7 @@ impl SVGListInterface for SVGPointList {
             if index > 0 {
                 serialization.push(' ');
             }
-            let [x, y, ..] = point.parent().coordinates();
+            let [x, y, ..] = point.coordinates();
             serialize_a_number_with_six_fraction_digits(&mut serialization, x);
             serialization.push(',');
             serialize_a_number_with_six_fraction_digits(&mut serialization, y);

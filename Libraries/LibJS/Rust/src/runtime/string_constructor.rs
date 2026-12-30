@@ -4,75 +4,42 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
 use libjs_abi::Builtin;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{get_prototype_from_constructor, length_of_array_like};
+use crate::runtime::abstract_operations::{
+    checked_js_string_length_sum, get_prototype_from_constructor, length_of_array_like,
+};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::string_object::StringObject;
+use crate::runtime::symbol_prototype::SymbolPrototype;
+use crate::runtime::value::PreferredType;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct StringConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    StringConstructor,
-    initialize: StringConstructor::initialize,
-    call: StringConstructor::call,
-    construct: StringConstructor::construct
-);
+define_constructor!(StringConstructor, String);
 
 impl StringConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<StringConstructor> {
-        realm.create_object(vm, |_| StringConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.String.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 22.1.2.3 String.prototype, https://tc39.es/ecma262/#sec-string.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().string_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().string_prototype(vm));
 
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.raw,
-            raw_native!(StringConstructor::raw),
-            1,
-            attributes,
-            None,
-        );
+        object.define_native_functions(vm, realm, &[(&names.raw, raw_native!(StringConstructor::raw), 1)]);
         object.define_native_function(
             vm,
             realm,
@@ -89,15 +56,10 @@ impl StringConstructor {
             raw_native!(StringConstructor::from_code_point),
             1,
             attributes,
-            None,
+            Some(Builtin::StringFromCodePoint),
         );
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 22.1.1.1 String ( value ), https://tc39.es/ecma262/#sec-string-constructor-string-value
@@ -112,10 +74,7 @@ impl StringConstructor {
         // 2. Else,
         // a. If NewTarget is undefined and value is a Symbol, return SymbolDescriptiveString(value).
         if value.is_symbol() {
-            return Ok(Value::from_string(PrimitiveString::create(
-                vm,
-                value.as_symbol().descriptive_string(),
-            )));
+            return SymbolPrototype::descriptive_string(vm, value.as_symbol());
         }
 
         // b. Let s be ? ToString(value).
@@ -138,6 +97,16 @@ impl StringConstructor {
             value.to_primitive_string(vm)?
         };
 
+        Self::create_string_object(vm, realm, primitive_string, new_target)
+    }
+
+    /// Step 4 of `new String(value)`, for the string `s` and NewTarget, in the realm of the constructor.
+    pub(crate) fn create_string_object(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        primitive_string: Gc<PrimitiveString>,
+        new_target: Gc<FunctionObject>,
+    ) -> ThrowCompletionOr<Gc<Object>> {
         // 4. Return StringCreate(s, ? GetPrototypeFromConstructor(NewTarget, "%String.prototype%")).
         let prototype = get_prototype_from_constructor(vm, new_target, Intrinsics::string_prototype)?;
         Ok(StringObject::create(vm, realm, primitive_string, prototype).upcast())
@@ -162,10 +131,7 @@ impl StringConstructor {
         }
 
         // 3. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 22.1.2.2 String.fromCodePoint ( ...codePoints ), https://tc39.es/ecma262/#sec-string.fromcodepoint
@@ -200,10 +166,7 @@ impl StringConstructor {
         }
 
         // 4. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 22.1.2.4 String.raw ( template, ...substitutions ), https://tc39.es/ecma262/#sec-string.raw
@@ -217,7 +180,7 @@ impl StringConstructor {
         let cooked = template.to_object(vm)?;
 
         // 3. Let literals be ? ToObject(? Get(cooked, "raw")).
-        let literals = cooked.get(vm, &vm.names.raw)?.to_object(vm)?;
+        let literals = cooked.get(vm, &NAMES.raw)?.to_object(vm)?;
 
         // 4. Let literalCount be ? LengthOfArrayLike(literals).
         let literal_count = length_of_array_like(vm, &literals)?;
@@ -230,6 +193,33 @@ impl StringConstructor {
         // 6. Let R be the empty String.
         let mut builder = Utf16StringBuilder::new();
 
+        let mut length = 0;
+        let mut pending_undefined = 0;
+        let mut append = |value: Value| -> ThrowCompletionOr<()> {
+            let primitive = value.to_primitive(vm, PreferredType::String)?;
+            // A sparse array-like object can contribute a whole string's worth of missing properties.
+            if primitive.is_undefined() {
+                length =
+                    checked_js_string_length_sum(vm, length, "undefined".len(), ErrorType::StringSizeMustNotOverflow)?;
+                pending_undefined += 1;
+                return Ok(());
+            }
+
+            let part = primitive.to_primitive_string(vm)?;
+            length = checked_js_string_length_sum(
+                vm,
+                length,
+                part.length_in_utf16_code_units(),
+                ErrorType::StringSizeMustNotOverflow,
+            )?;
+            if pending_undefined != 0 {
+                builder.append_repeated(Utf16View::Ascii(b"undefined"), pending_undefined);
+                pending_undefined = 0;
+            }
+            builder.append(part.utf16_string_view());
+            Ok(())
+        };
+
         // 7. Let nextIndex be 0.
         // 8. Repeat,
         for i in 0..literal_count {
@@ -237,10 +227,8 @@ impl StringConstructor {
             let next_literal_value = literals.get(vm, &PropertyKey::from_number(i))?;
 
             // b. Let nextLiteral be ? ToString(nextLiteralVal).
-            let next_literal = next_literal_value.to_utf16_string(vm)?;
-
             // c. Set R to the string-concatenation of R and nextLiteral.
-            builder.append(Utf16View::of_string(&next_literal));
+            append(next_literal_value)?;
 
             // d. If nextIndex + 1 = literalCount, return R.
             if i + 1 == literal_count {
@@ -253,18 +241,16 @@ impl StringConstructor {
                 let next_substitution_value = vm.argument(i as usize + 1);
 
                 // ii. Let nextSub be ? ToString(nextSubVal).
-                let next_substitution = next_substitution_value.to_utf16_string(vm)?;
-
                 // iii. Set R to the string-concatenation of R and nextSub.
-                builder.append(Utf16View::of_string(&next_substitution));
+                append(next_substitution_value)?;
             }
 
             // f. Set nextIndex to nextIndex + 1.
         }
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        if pending_undefined != 0 {
+            builder.append_repeated(Utf16View::Ascii(b"undefined"), pending_undefined);
+        }
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 }
 

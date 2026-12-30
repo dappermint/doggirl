@@ -41,20 +41,23 @@ macro_rules! define_id {
 }
 
 pub(crate) mod animations;
-mod atoms;
+pub(crate) use libweb_css_parser::css::style::atoms;
 pub(crate) mod boundary;
 pub mod bridge;
 pub mod cascade;
-mod column;
+pub(crate) mod column;
 pub mod compiler;
 pub(crate) mod component_matching;
 mod computed;
+pub mod computed_style_read;
 mod container_queries;
-pub(in crate::css) mod kept_past_release;
+pub(in crate::css) use libweb_css_parser::css::style::kept_past_release;
 pub(crate) mod selector_analysis;
 pub(crate) use container_queries::ContainerUnitBases;
+mod computation_inputs;
 mod custom_property_cascade;
-mod custom_property_environments;
+pub(crate) mod custom_property_environments;
+pub(crate) mod document_style;
 pub mod dom_inputs;
 mod dom_reads;
 mod dom_tree_relations;
@@ -63,6 +66,7 @@ pub(crate) mod effect_descriptions;
 mod element_declarations;
 pub(crate) mod element_facts;
 mod element_host_facts;
+pub(crate) mod element_map;
 pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
@@ -71,18 +75,28 @@ pub(crate) mod engine_sample;
 pub mod exact_matcher;
 pub(crate) mod host_atoms;
 pub(crate) mod style_job;
+pub mod style_update;
 pub(crate) use crate::fast_hash;
 mod engine_handle;
 mod flush;
+mod font_cascade;
+mod font_cascade_memo;
+pub(crate) use font_cascade_memo::ResolvedFor;
+pub mod font_computer;
+pub mod font_face_descriptors;
+pub mod font_face_snapshot;
+pub mod font_face_sources;
 mod font_resolution;
-pub(crate) use font_resolution::resolve_font_taking_reference;
+pub(crate) use font_resolution::FontRequest;
+pub use font_resolution::PublishedFontFaces;
 pub(crate) mod hover_lane;
 pub mod identities;
-pub mod index;
+pub(crate) use libweb_css_parser::css::style::index;
 mod inputs;
 mod installed_records;
-pub(crate) use inputs::LayoutInputsPrefetch;
 pub(crate) use inputs::next_declaration_block_version;
+pub(crate) use inputs::{LayoutInputsPrefetch, LayoutPseudoElements};
+pub mod applied_rules;
 pub(crate) mod arrival_walk;
 pub(crate) mod arrivals;
 pub(crate) mod departure_walk;
@@ -95,42 +109,44 @@ pub mod order;
 mod ordering;
 pub(crate) mod pointer_key;
 pub(crate) mod position_try;
+pub mod presentational_hints;
 mod process_style;
 mod projection_writes;
 mod publication;
-mod random_bases;
+pub(crate) mod random_bases;
 pub mod reaction_application;
+pub(crate) mod records_dump;
+pub(crate) mod redundant_inline_style;
 mod resource_contexts;
 pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
 pub mod scope_sheets;
 pub(crate) mod shared_sheets;
+pub mod sheet_fonts;
 pub mod sheet_input;
 pub(crate) mod sheet_owners;
-mod style_invalidation;
+pub(crate) mod style_computer;
+pub(crate) mod style_invalidation;
 pub(crate) mod style_nodes;
+pub(crate) mod transaction;
 pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
 mod transition_baselines;
 pub(crate) use atoms::{AtomLease, AtomLeases, ProcessAtoms, process_atoms};
 pub(crate) use computed::{
-    ENGINE_INHERITED_GROUP_COUNT, HoverFrameLease, ReleasedAnimationOverlayRecords, StyleRecordLease, StyleRecordView,
-    ViewLonghands, names_an_uninstalled_record,
+    ENGINE_INHERITED_GROUP_COUNT, HoverFrameLease, StyleRecordLease, StyleRecordView, ViewLonghands,
+    names_an_uninstalled_record,
 };
 pub(crate) use process_style::ProcessStyle;
 pub(crate) use publication::RecordDemand;
-pub(crate) use transition_baselines::{InheritedAnimatedValue, TransitionBaselines};
+pub(crate) use transition_baselines::{InheritedAnimatedValue, TransitionBaseline, TransitionBaselines};
 pub mod input_types;
 pub mod selector;
 pub mod selector_evaluation;
 mod size_container_invalidation;
 pub(crate) mod slot_assignment;
 mod specified_value;
-
-/// Whether the host has to note what `value` reads of its element's attributes.
-pub(crate) fn value_reads_attributes(value: &crate::css::style_value::StyleValueData) -> bool {
-    custom_property_cascade::unresolved_reading_attributes(value).is_some()
-}
+mod text_selectors;
 
 pub mod tree;
 mod weak_pool;
@@ -150,8 +166,7 @@ use std::sync::Mutex;
 pub(crate) type SelectorAttributeNames = Arc<HashSet<StyleAtomID>>;
 
 /// The style record each pseudo-element of an element holds.
-type HeldPseudoStyleRecords =
-    crate::cow_map::CowMap<StyleNodeID, smallvec::SmallVec<[(pipeline::PseudoElementTarget, u64); 1]>>;
+type HeldPseudoStyleRecords = element_map::ElementMap<smallvec::SmallVec<[(pipeline::PseudoElementTarget, u64); 1]>>;
 
 /// What an element's arrival has to carry to reach the anchor of a `:has()` argument: a name whose raw identity is
 /// among `names` as its tag, ID, class or attribute name, or a state among `states`. Where an argument can be reached
@@ -249,6 +264,9 @@ pub struct RetainedState {
     /// Latest document-wide scalar computation facts, copied at the transaction boundary. The host
     /// publishes them with every transaction, before it asks for any row.
     document_style_computation_inputs: bridge::FfiDocumentStyleComputationInputs,
+    document_fonts: pipeline::compute::DocumentFonts,
+    /// The number of the last fill applied to a font cascade of the document.
+    last_font_fill: u64,
     /// The base URLs a `url()` resolves against, copied at the transaction boundary with the inputs.
     document_resource_contexts: resource_contexts::DocumentResourceContexts,
     /// The document's media features, copied from each transaction's inputs.
@@ -322,15 +340,17 @@ pub struct RetainedState {
     position_try_rules: crate::fork::ForkShared<position_try::PositionTryRules>,
     /// The animation effects the host holds for each element, described for sampling.
     animation_effect_descriptions: crate::fork::ForkShared<effect_descriptions::AnimationEffectDescriptions>,
-    /// The font metrics of the record the host holds for the document element, which a `rem` the
-    /// host resolves reads, once it holds one.
-    held_root_font_inputs: Option<pipeline::compute::RootFontInputs>,
+    /// The document element, once the host holds a record for it, and the font inputs of that record as the host took
+    /// it. A load that fills a face in moves the font of a held record.
+    held_root_font: Option<(StyleNodeID, pipeline::compute::RootFontInputs)>,
     /// The random base value each random caching key has been given, for the random functions the
     /// document's styles hold.
     random_base_values: random_bases::RandomBaseValues,
     /// What each element that has replaced content gives its natural size, which layout resolves
     /// against the style of the element's box.
     replaced_content_inputs: crate::cow_map::CowMap<StyleNodeID, inputs::ReplacedContentInput>,
+    /// The elements whose entry in `replaced_content_inputs` changed since layout last took them.
+    changed_replaced_content_inputs: crate::cow_map::CowSet<StyleNodeID>,
     /// The before-change style each transition target's transitions are decided against for the
     /// rest of the style stabilization epoch, pinned until the epoch commits.
     transition_baselines: transition_baselines::TransitionBaselines,
@@ -344,7 +364,7 @@ pub struct RetainedState {
 
     /// The places of the children of parents with many of them, which sibling-counting functions
     /// read, kept while the tree's DOM order stands.
-    sibling_positions: crate::fork::ForkReset<std::sync::RwLock<publication::SiblingPositionCache>>,
+    sibling_positions: crate::fork::ForkReset<Mutex<publication::SiblingPositionCache>>,
     /// The elements a style() container query asked as containers with a value counting their place among their
     /// siblings. A fork shares them, as too many only walk more. An element's identity used again stays here too.
     containers_counted_by_style_queries: Arc<Mutex<HashSet<StyleNodeID>>>,
@@ -401,6 +421,9 @@ pub struct RetainedState {
     /// The HTML namespace when this is an HTML document, and none otherwise. Some attribute names
     /// compare their values ASCII case-insensitively on an HTML element in an HTML document.
     html_element_namespace: StyleAtomID,
+    /// The class list of the captured element of each view transition name of the document's active view transition,
+    /// which the selectors of the named view transition pseudo-elements match their classes against.
+    view_transition_classes: HashMap<StyleAtomID, SmallVec<[StyleAtomID; 2]>>,
     /// Whether the document matches id and class selectors ASCII case-insensitively, which a
     /// quirks-mode one does. Selectors are then compiled against the lowercase folding of the name,
     /// and the DOM side publishes the folding too, so `.item` and `ITEM` name one atom.

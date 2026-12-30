@@ -4,89 +4,51 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::object::define_prototype;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::same_value;
 
-/// %FinalizationRegistry.prototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct FinalizationRegistryPrototype {
-    base: Object,
-}
-
-define_object_class!(FinalizationRegistryPrototype, extends: [Object], methods: {
-    initialize: FinalizationRegistryPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(FinalizationRegistryPrototype);
 
 fn typed_this_finalization_registry(vm: &Vm) -> ThrowCompletionOr<Gc<FinalizationRegistry>> {
     typed_this_object::<FinalizationRegistry>(vm, "FinalizationRegistry")
 }
 
 impl FinalizationRegistryPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<FinalizationRegistryPrototype> {
-        realm.create_prototype_object(vm, |_| FinalizationRegistryPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
+        let names = &NAMES;
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.register_,
-            raw_native!(FinalizationRegistryPrototype::register_),
-            2,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.unregister,
-            raw_native!(FinalizationRegistryPrototype::unregister),
-            1,
-            attr,
-            None,
+            &[
+                (
+                    &names.register_,
+                    raw_native!(FinalizationRegistryPrototype::register_),
+                    2,
+                ),
+                (
+                    &names.unregister,
+                    raw_native!(FinalizationRegistryPrototype::unregister),
+                    1,
+                ),
+            ],
         );
 
         // 26.2.3.4 FinalizationRegistry.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-finalization-registry.prototype-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                names.FinalizationRegistry.as_string(),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "FinalizationRegistry");
     }
 
     // 26.2.3.2 FinalizationRegistry.prototype.register ( target, heldValue [ , unregisterToken ] ), https://tc39.es/ecma262/#sec-finalization-registry.prototype.register

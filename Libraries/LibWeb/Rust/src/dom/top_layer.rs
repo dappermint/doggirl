@@ -1,4 +1,11 @@
 /*
+ * Copyright (c) 2018-2025, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2021-2023, Linus Groh <linusg@serenityos.org>
+ * Copyright (c) 2021-2025, Luke Wilde <luke@ladybird.org>
+ * Copyright (c) 2021-2026, Sam Atkins <sam@ladybird.org>
+ * Copyright (c) 2024, Matthew Olsson <mattco@serenityos.org>
+ * Copyright (c) 2025, Jelle Raaijmakers <jelle@ladybird.org>
+ * Copyright (c) 2025, Simon Farre <simon.farre.cx@gmail.com>
  * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -13,9 +20,10 @@
 //! is a member reads no list, and only taking one out of a list searches the list, which holds the few elements that
 //! are open as modal dialogs, popovers or fullscreen elements.
 //!
-//! The style engine's record of the top layer, its invalidation for the rendered in the top layer flag, and the
-//! layout tree updates that a membership change needs are C++'s, which the algorithms here reach through a hook.
+//! The style engine's invalidation for the rendered in the top layer flag is C++'s, which the algorithms here reach
+//! through a hook.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::OnceCell;
 
 use libgc_api::Trace;
@@ -23,31 +31,33 @@ use libgc_api::Trace;
 use super::element_core::ELEMENT_EXTRA_CONTAINED_IN_TOP_LAYER;
 use super::element_core::ELEMENT_EXTRA_IN_TOP_LAYER;
 use super::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
-use super::hooks;
-use super::hooks::TopLayerStep;
-use super::node::NodeCell;
-use super::node_core::NodeMember;
+use super::layout_invalidation::LayoutTreeUpdateReason;
+use super::layout_invalidation::set_needs_layout_tree_update;
 use super::node_ref::NodeRef;
 use super::rare_extras::ensure_rare_extras;
 use super::rare_extras::rare_extras;
+use super::rooted_nodes::with_rooted_nodes;
 use super::slots::NodeListField;
+use crate::css::element_states::{is_being_activated, set_node_and_ancestors_being_activated};
+use crate::css::state_invalidation::invalidate_after_subtree_place_changed;
 use crate::css::style::element_facts;
+use crate::dom::queries::flat_tree_parent;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The top layer and the pending top layer removals of a document.
+/// The top layer, the pending top layer removals and the pending membership changes of a document.
 struct TopLayerLists {
     /// https://drafts.csswg.org/css-position-4/#document-top-layer
     top_layer: NodeListField,
     /// https://drafts.csswg.org/css-position-4/#pending-top-layer-removals
     pending_top_layer_removals: NodeListField,
+    pending_membership_changes: NodeListField,
 }
 
 impl Drop for TopLayerLists {
     fn drop(&mut self) {
         self.top_layer.free();
         self.pending_top_layer_removals.free();
+        self.pending_membership_changes.free();
     }
 }
 
@@ -65,6 +75,7 @@ unsafe impl Trace for TopLayerField {
         };
         lists.top_layer.trace(visitor);
         lists.pending_top_layer_removals.trace(visitor);
+        lists.pending_membership_changes.trace(visitor);
     }
 }
 
@@ -83,6 +94,7 @@ fn ensure_top_layer_lists<'a>(main_thread: &mut MainThread<'_>, document: NodeRe
             Box::new(TopLayerLists {
                 top_layer: NodeListField::new(),
                 pending_top_layer_removals: NodeListField::new(),
+                pending_membership_changes: NodeListField::new(),
             })
         })
 }
@@ -181,7 +193,59 @@ fn set_rendered_in_top_layer(main_thread: &mut MainThread<'_>, element: NodeRef,
     // NB: The top layer is one of the few element facts the tree build reads that moves during the element's lifetime,
     //     so the style mirror is told here rather than where the element arrives.
     element_facts::record_element_facts(main_thread, element, element_facts::ELEMENT_FACTS_ALL);
-    hooks::top_layer_step(main_thread, element, TopLayerStep::RenderedInTopLayerChanged);
+    // NB: Changing the top layer boundary moves ancestor state even when focus and the pointer stay put.
+    invalidate_after_subtree_place_changed(element);
+    // NB: The being activated state reaches the flat tree ancestors up to the next top layer boundary.
+    if is_being_activated(element) {
+        set_node_and_ancestors_being_activated(main_thread, flat_tree_parent(element), !rendered_in_top_layer);
+    }
+}
+
+fn note_membership_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    ensure_top_layer_lists(main_thread, element.document())
+        .pending_membership_changes
+        .push(element);
+}
+
+pub(super) fn has_pending_top_layer_changes(document: NodeRef) -> bool {
+    top_layer_lists(document).is_some_and(|lists| !lists.pending_membership_changes.is_empty())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_has_pending_top_layer_changes(document: EntryNode<'_>) -> bool {
+    let (_, document) = document.enter();
+    has_pending_top_layer_changes(document)
+}
+
+/// A membership change builds the element's box again: the layout tree build plans the child list of the viewport, where
+/// the boxes of the top layer members are, and the list the element's box was in before. Runs after style update so
+/// that the build sees the elements' up-to-date computed display.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_process_pending_top_layer_changes(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
+    if !has_pending_top_layer_changes(document) {
+        return;
+    }
+    let lists = ensure_top_layer_lists(&mut main_thread, document);
+    with_rooted_nodes(&mut main_thread, |main_thread, elements| {
+        for index in 0..lists.pending_membership_changes.len() {
+            elements.push(lists.pending_membership_changes.get(index));
+        }
+        lists.pending_membership_changes.free();
+        for index in 0..elements.len() {
+            let element = elements.get(index);
+            if element.is_connected() {
+                set_needs_layout_tree_update(main_thread, element, LayoutTreeUpdateReason::TopLayerMembershipChange);
+            }
+        }
+    });
+    // NB: The box an element that left the top layer had in the viewport's list may no longer be bound to the element,
+    //     so the viewport's list is planned again whatever the elements' marks find.
+    set_needs_layout_tree_update(
+        &mut main_thread,
+        document,
+        LayoutTreeUpdateReason::TopLayerMembershipChange,
+    );
 }
 
 /// https://drafts.csswg.org/css-position-4/#add-an-element-to-the-top-layer
@@ -211,8 +275,9 @@ pub(crate) fn add_an_element_to_the_top_layer(main_thread: &mut MainThread<'_>, 
 
     // FIXME: 4. At the UA !important cascade origin, add a rule targeting el containing an overlay: auto declaration.
     set_rendered_in_top_layer(main_thread, element, true);
-    hooks::top_layer_step(main_thread, element, TopLayerStep::MembershipChanged);
+    note_membership_change(main_thread, element);
     crate::css::style::arrival_walk::record_top_layer_changed(document);
+    crate::dom::element_visibility::update_relevance_to_the_user_around(main_thread, document, [element]);
 }
 
 /// https://drafts.csswg.org/css-position-4/#request-an-element-to-be-removed-from-the-top-layer
@@ -227,7 +292,7 @@ pub(crate) fn request_an_element_to_be_removed_from_the_top_layer(main_thread: &
 
     // FIXME: 3. Remove the UA !important overlay: auto rule targeting el.
     set_rendered_in_top_layer(main_thread, element, false);
-    hooks::top_layer_step(main_thread, element, TopLayerStep::MembershipChanged);
+    note_membership_change(main_thread, element);
 
     // 4. Append el to doc's pending top layer removals.
     lists.pending_top_layer_removals.push(element);
@@ -254,8 +319,9 @@ pub(crate) fn remove_an_element_from_the_top_layer_immediately(main_thread: &mut
     // FIXME: 3. Remove the UA !important overlay: auto rule targeting el, if it exists.
     set_rendered_in_top_layer(main_thread, element, false);
 
-    hooks::top_layer_step(main_thread, element, TopLayerStep::MembershipChanged);
+    note_membership_change(main_thread, element);
     crate::css::style::arrival_walk::record_top_layer_changed(document);
+    crate::dom::element_visibility::update_relevance_to_the_user_around(main_thread, document, [element]);
 }
 
 /// https://drafts.csswg.org/css-position-4/#process-top-layer-removals
@@ -273,7 +339,7 @@ fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRe
     while index < lists.pending_top_layer_removals.len() {
         let element = lists.pending_top_layer_removals.get(index);
         // FIXME: Implement the overlay property.
-        if hooks::top_layer_step(main_thread, element, TopLayerStep::IsRendered) {
+        if element.cpp_flags().is_rendered() {
             index += 1;
             continue;
         }
@@ -285,41 +351,15 @@ fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRe
     if removed_any {
         top_layer_membership_changed(document, lists);
         crate::css::style::arrival_walk::record_top_layer_changed(document);
+        // NB: This finds the elements that were relevant to the user only for what left the top layer by itself.
+        crate::dom::element_visibility::update_relevance_to_the_user_around(main_thread, document, []);
     }
 }
 
 /// Processes the top layer removals of `document`, for the rendering update.
 /// https://drafts.csswg.org/css-position-4/#process-top-layer-removals
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_process_top_layer_removals(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_dom_process_top_layer_removals(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     process_top_layer_removals(&mut main_thread, document);
-}
-
-/// The top layer of `document`, as `count` GC::Member<Node>s of elements, in order, for C++, which reads them while
-/// the top layer does not change.
-/// https://drafts.csswg.org/css-position-4/#document-top-layer
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_top_layer_elements(document: &NodeCell, count: &mut usize) -> *const NodeMember {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    match top_layer_lists(document) {
-        Some(lists) => {
-            *count = lists.top_layer.len();
-            lists.top_layer.as_ptr()
-        }
-        None => {
-            *count = 0;
-            core::ptr::null()
-        }
-    }
 }

@@ -11,8 +11,10 @@
 #include <AK/Array.h>
 #include <AK/StdLibExtras.h>
 #include <LibUnicode/CharacterTypes.h>
+#include <LibUnicode/Normalize.h>
 #include <LibUnicode/TextMapping.h>
 #include <RustFFI.h>
+#include <harfbuzz/hb-aat.h>
 #include <harfbuzz/hb-ot.h>
 #include <harfbuzz/hb.h>
 
@@ -20,6 +22,7 @@
 extern "C" {
 bool ladybird_gfx_code_point_has_cursive_script_extension(u32);
 bool ladybird_gfx_code_point_is_default_ignorable(u32);
+u32 ladybird_gfx_single_nfc_character(u16 const*, size_t);
 }
 
 // Whether one of the script extensions of the code point is a cursive script:
@@ -39,6 +42,13 @@ extern "C" bool ladybird_gfx_code_point_has_cursive_script_extension(u32 code_po
 extern "C" bool ladybird_gfx_code_point_is_default_ignorable(u32 code_point)
 {
     return Unicode::code_point_has_default_ignorable_code_point_property(code_point);
+}
+
+extern "C" u32 ladybird_gfx_single_nfc_character(u16 const* text, size_t length)
+{
+    auto normalized = Unicode::normalize(Utf16View { reinterpret_cast<char16_t const*>(text), length }, Unicode::NormalizationForm::NFC);
+    auto view = normalized.utf16_view();
+    return view.length_in_code_points() == 1 ? view.code_point_at(0) : 0;
 }
 
 // The text in the case of the mapping, as the locale maps it, which a small caps variant shapes. Defined in the
@@ -130,12 +140,53 @@ static_assert(offsetof(Gfx::FFI::HbOtMathGlyphPart, end_connector_length) == off
 static_assert(offsetof(Gfx::FFI::HbOtMathGlyphPart, full_advance) == offsetof(hb_ot_math_glyph_part_t, full_advance));
 static_assert(offsetof(Gfx::FFI::HbOtMathGlyphPart, flags) == offsetof(hb_ot_math_glyph_part_t, flags));
 
+static_assert(sizeof(Gfx::FFI::HbOtNameEntry) == sizeof(hb_ot_name_entry_t));
+static_assert(alignof(Gfx::FFI::HbOtNameEntry) == alignof(hb_ot_name_entry_t));
+static_assert(IsSame<decltype(Gfx::FFI::HbOtNameEntry::name_id), decltype(hb_ot_name_entry_t::name_id)>);
+static_assert(offsetof(Gfx::FFI::HbOtNameEntry, name_id) == offsetof(hb_ot_name_entry_t, name_id));
+static_assert(offsetof(Gfx::FFI::HbOtNameEntry, language) == offsetof(hb_ot_name_entry_t, language));
+
+static_assert(sizeof(Gfx::FFI::HbOtVarAxisInfo) == sizeof(hb_ot_var_axis_info_t));
+static_assert(alignof(Gfx::FFI::HbOtVarAxisInfo) == alignof(hb_ot_var_axis_info_t));
+static_assert(IsSame<decltype(Gfx::FFI::HbOtVarAxisInfo::axis_index), decltype(hb_ot_var_axis_info_t::axis_index)>);
+static_assert(IsSame<decltype(Gfx::FFI::HbOtVarAxisInfo::tag), decltype(hb_ot_var_axis_info_t::tag)>);
+static_assert(IsSame<decltype(Gfx::FFI::HbOtVarAxisInfo::name_id), decltype(hb_ot_var_axis_info_t::name_id)>);
+static_assert(IsSame<decltype(Gfx::FFI::HbOtVarAxisInfo::min_value), decltype(hb_ot_var_axis_info_t::min_value)>);
+static_assert(IsSame<decltype(Gfx::FFI::HbOtVarAxisInfo::default_value), decltype(hb_ot_var_axis_info_t::default_value)>);
+static_assert(IsSame<decltype(Gfx::FFI::HbOtVarAxisInfo::max_value), decltype(hb_ot_var_axis_info_t::max_value)>);
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, axis_index) == offsetof(hb_ot_var_axis_info_t, axis_index));
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, tag) == offsetof(hb_ot_var_axis_info_t, tag));
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, name_id) == offsetof(hb_ot_var_axis_info_t, name_id));
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, flags) == offsetof(hb_ot_var_axis_info_t, flags));
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, min_value) == offsetof(hb_ot_var_axis_info_t, min_value));
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, default_value) == offsetof(hb_ot_var_axis_info_t, default_value));
+static_assert(offsetof(Gfx::FFI::HbOtVarAxisInfo, max_value) == offsetof(hb_ot_var_axis_info_t, max_value));
+
+static_assert(sizeof(Gfx::FFI::HbVariation) == sizeof(hb_variation_t));
+static_assert(alignof(Gfx::FFI::HbVariation) == alignof(hb_variation_t));
+static_assert(IsSame<decltype(Gfx::FFI::HbVariation::tag), decltype(hb_variation_t::tag)>);
+static_assert(IsSame<decltype(Gfx::FFI::HbVariation::value), decltype(hb_variation_t::value)>);
+static_assert(offsetof(Gfx::FFI::HbVariation, tag) == offsetof(hb_variation_t, tag));
+static_assert(offsetof(Gfx::FFI::HbVariation, value) == offsetof(hb_variation_t, value));
+
+static_assert(sizeof(Gfx::FFI::HbAatLayoutFeatureSelectorInfo) == sizeof(hb_aat_layout_feature_selector_info_t));
+static_assert(alignof(Gfx::FFI::HbAatLayoutFeatureSelectorInfo) == alignof(hb_aat_layout_feature_selector_info_t));
+static_assert(offsetof(Gfx::FFI::HbAatLayoutFeatureSelectorInfo, name_id) == offsetof(hb_aat_layout_feature_selector_info_t, name_id));
+static_assert(offsetof(Gfx::FFI::HbAatLayoutFeatureSelectorInfo, enable) == offsetof(hb_aat_layout_feature_selector_info_t, enable));
+static_assert(offsetof(Gfx::FFI::HbAatLayoutFeatureSelectorInfo, disable) == offsetof(hb_aat_layout_feature_selector_info_t, disable));
+
 // The enumerations are as wide as the u32 that the crate passes and returns them as.
 static_assert(sizeof(hb_direction_t) == sizeof(u32));
 static_assert(sizeof(hb_script_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_math_constant_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_math_glyph_part_flags_t) == sizeof(u32));
+static_assert(sizeof(hb_ot_color_palette_flags_t) == sizeof(u32));
 static_assert(sizeof(hb_ot_metrics_tag_t) == sizeof(u32));
+static_assert(sizeof(hb_memory_mode_t) == sizeof(u32));
+static_assert(sizeof(hb_ot_layout_baseline_tag_t) == sizeof(u32));
+static_assert(sizeof(hb_aat_layout_feature_type_t) == sizeof(u32));
+static_assert(sizeof(hb_aat_layout_feature_selector_t) == sizeof(u32));
+static_assert(sizeof(hb_ot_name_id_t) == sizeof(u32));
 static_assert(sizeof(hb_bool_t) == sizeof(int));
 static_assert(sizeof(hb_position_t) == sizeof(i32));
 static_assert(sizeof(hb_codepoint_t) == sizeof(u32));
@@ -155,9 +206,33 @@ static_assert(Gfx::FFI::SCRIPT_PHAGS_PA == static_cast<u32>(HB_SCRIPT_PHAGS_PA))
 static_assert(Gfx::FFI::SCRIPT_SYRIAC == static_cast<u32>(HB_SCRIPT_SYRIAC));
 static_assert(Gfx::FFI::GLYPH_FLAG_UNSAFE_TO_BREAK == static_cast<u32>(HB_GLYPH_FLAG_UNSAFE_TO_BREAK));
 static_assert(Gfx::FFI::GLYPH_FLAG_DEFINED == static_cast<u32>(HB_GLYPH_FLAG_DEFINED));
+static_assert(Gfx::FFI::COLOR_PALETTE_USABLE_WITH_LIGHT_BACKGROUND == static_cast<u32>(HB_OT_COLOR_PALETTE_FLAG_USABLE_WITH_LIGHT_BACKGROUND));
+static_assert(Gfx::FFI::COLOR_PALETTE_USABLE_WITH_DARK_BACKGROUND == static_cast<u32>(HB_OT_COLOR_PALETTE_FLAG_USABLE_WITH_DARK_BACKGROUND));
 static_assert(Gfx::FFI::FEATURE_GLOBAL_END == HB_FEATURE_GLOBAL_END);
 static_assert(Gfx::FFI::OT_MATH_CONSTANT_SCRIPT_PERCENT_SCALE_DOWN == static_cast<u32>(HB_OT_MATH_CONSTANT_SCRIPT_PERCENT_SCALE_DOWN));
 static_assert(Gfx::FFI::OT_MATH_CONSTANT_SCRIPT_SCRIPT_PERCENT_SCALE_DOWN == static_cast<u32>(HB_OT_MATH_CONSTANT_SCRIPT_SCRIPT_PERCENT_SCALE_DOWN));
 static_assert(Gfx::FFI::OT_MATH_CONSTANT_RADICAL_DEGREE_BOTTOM_RAISE_PERCENT == static_cast<u32>(HB_OT_MATH_CONSTANT_RADICAL_DEGREE_BOTTOM_RAISE_PERCENT));
 static_assert(Gfx::FFI::OT_MATH_GLYPH_PART_FLAG_EXTENDER == static_cast<u32>(HB_OT_MATH_GLYPH_PART_FLAG_EXTENDER));
+static_assert(Gfx::FFI::OT_LAYOUT_BASELINE_TAG_ROMAN == static_cast<u32>(HB_OT_LAYOUT_BASELINE_TAG_ROMAN));
+static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_TYPE_LETTER_CASE == static_cast<u32>(HB_AAT_LAYOUT_FEATURE_TYPE_LETTER_CASE));
+static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_TYPE_LOWER_CASE == static_cast<u32>(HB_AAT_LAYOUT_FEATURE_TYPE_LOWER_CASE));
+static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE == static_cast<u32>(HB_AAT_LAYOUT_FEATURE_TYPE_UPPER_CASE));
+static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_SELECTOR_SMALL_CAPS == static_cast<u32>(HB_AAT_LAYOUT_FEATURE_SELECTOR_SMALL_CAPS));
+static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_SELECTOR_LOWER_CASE_SMALL_CAPS == static_cast<u32>(HB_AAT_LAYOUT_FEATURE_SELECTOR_LOWER_CASE_SMALL_CAPS));
+static_assert(Gfx::FFI::AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS == static_cast<u32>(HB_AAT_LAYOUT_FEATURE_SELECTOR_UPPER_CASE_SMALL_CAPS));
+static_assert(Gfx::FFI::OT_METRICS_TAG_CAP_HEIGHT == static_cast<u32>(HB_OT_METRICS_TAG_CAP_HEIGHT));
+static_assert(Gfx::FFI::MEMORY_MODE_READONLY == static_cast<u32>(HB_MEMORY_MODE_READONLY));
+static_assert(Gfx::FFI::OT_NAME_ID_FONT_FAMILY == static_cast<u32>(HB_OT_NAME_ID_FONT_FAMILY));
+static_assert(Gfx::FFI::OT_NAME_ID_FULL_NAME == static_cast<u32>(HB_OT_NAME_ID_FULL_NAME));
+static_assert(Gfx::FFI::OT_NAME_ID_POSTSCRIPT_NAME == static_cast<u32>(HB_OT_NAME_ID_POSTSCRIPT_NAME));
+static_assert(Gfx::FFI::OT_NAME_ID_TYPOGRAPHIC_FAMILY == static_cast<u32>(HB_OT_NAME_ID_TYPOGRAPHIC_FAMILY));
+static_assert(Gfx::FFI::OT_NAME_ID_WWS_FAMILY == static_cast<u32>(HB_OT_NAME_ID_WWS_FAMILY));
+static_assert(Gfx::FFI::OT_TAG_VAR_AXIS_ITALIC == static_cast<u32>(HB_OT_TAG_VAR_AXIS_ITALIC));
+static_assert(Gfx::FFI::OT_TAG_VAR_AXIS_SLANT == static_cast<u32>(HB_OT_TAG_VAR_AXIS_SLANT));
+static_assert(Gfx::FFI::OT_TAG_VAR_AXIS_WEIGHT == static_cast<u32>(HB_OT_TAG_VAR_AXIS_WEIGHT));
+static_assert(Gfx::FFI::OT_TAG_VAR_AXIS_WIDTH == static_cast<u32>(HB_OT_TAG_VAR_AXIS_WIDTH));
+static_assert(Gfx::FFI::OT_METRICS_TAG_HORIZONTAL_ASCENDER == static_cast<u32>(HB_OT_METRICS_TAG_HORIZONTAL_ASCENDER));
+static_assert(Gfx::FFI::OT_METRICS_TAG_HORIZONTAL_DESCENDER == static_cast<u32>(HB_OT_METRICS_TAG_HORIZONTAL_DESCENDER));
+static_assert(Gfx::FFI::OT_METRICS_TAG_HORIZONTAL_LINE_GAP == static_cast<u32>(HB_OT_METRICS_TAG_HORIZONTAL_LINE_GAP));
+static_assert(Gfx::FFI::OT_METRICS_TAG_X_HEIGHT == static_cast<u32>(HB_OT_METRICS_TAG_X_HEIGHT));
 static_assert(Gfx::FFI::OT_METRICS_TAG_UNDERLINE_SIZE == static_cast<u32>(HB_OT_METRICS_TAG_UNDERLINE_SIZE));

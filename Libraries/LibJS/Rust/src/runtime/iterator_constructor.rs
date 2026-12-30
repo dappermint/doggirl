@@ -14,10 +14,12 @@ use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call_function_object, get_options_object, ordinary_create_from_constructor};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -30,24 +32,13 @@ use crate::runtime::iterator::{
     try_or_close_iterators,
 };
 use crate::runtime::iterator_helper::{IteratorHelper, IteratorHelperClosure};
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::ordinary_has_instance;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct IteratorConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    IteratorConstructor,
-    initialize: IteratorConstructor::initialize,
-    call: IteratorConstructor::call,
-    construct: IteratorConstructor::construct
-);
+define_constructor!(IteratorConstructor, Iterator, requires_new: "Iterator");
 
 fn current_realm(vm: &Vm) -> Gc<Realm> {
     vm.current_realm()
@@ -56,28 +47,11 @@ fn current_realm(vm: &Vm) -> Gc<Realm> {
 
 impl IteratorConstructor {
     // 27.1.3.1 The Iterator Constructor, https://tc39.es/ecma262/#sec-iterator-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<IteratorConstructor> {
-        realm.create_object(vm, |_| IteratorConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Iterator.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 27.1.3.2.3 Iterator.prototype Iterator.prototype, https://tc39.es/ecma262/#sec-iterator.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().iterator_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().iterator_prototype(vm));
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define = |property_key: &PropertyKey, function, length| {
@@ -88,18 +62,7 @@ impl IteratorConstructor {
         define(&names.zip, raw_native!(IteratorConstructor::zip), 1);
         define(&names.zipKeyed, raw_native!(IteratorConstructor::zip_keyed), 1);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 27.1.3.1.1 Iterator ( ), https://tc39.es/ecma262/#sec-iterator
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined or the active function object, throw a TypeError exception.
-        vm.throw_completion(ErrorKind::TypeError, ErrorType::ConstructorWithoutNew, &[&"Iterator"])
+        object.define_function_length(vm, 0);
     }
 
     // 27.1.3.1.1 Iterator ( ), https://tc39.es/ecma262/#sec-iterator
@@ -470,7 +433,7 @@ pub struct ConcatIterator {
     iterables: GcRefCell<Vec<ConcatIterable>>,
     #[gc(untraced)]
     index: Cell<usize>,
-    inner_iterator: Cell<Option<Gc<IteratorRecord>>>,
+    inner_iterator: RecordedCell<Option<Gc<IteratorRecord>>>,
 }
 
 define_cell!(ConcatIterator, Other, finalize: finalize);
@@ -487,7 +450,7 @@ impl ConcatIterator {
             header: CellHeader::for_class(Self::CLASS),
             iterables: GcRefCell::new(Vec::new()),
             index: Cell::new(0),
-            inner_iterator: Cell::new(None),
+            inner_iterator: RecordedCell::new(None),
         })
     }
 
@@ -595,7 +558,7 @@ pub struct ZipIterator {
     open_iterator_count: Cell<usize>,
     keys: GcRefCell<Vec<PropertyKey>>,
     padding: GcRefCell<Vec<Value>>,
-    finish_results: Cell<Option<ZipFinishResults>>,
+    finish_results: RecordedCell<Option<ZipFinishResults>>,
 }
 
 define_cell!(ZipIterator, Other, finalize: finalize);
@@ -618,7 +581,7 @@ impl ZipIterator {
             open_iterator_count: Cell::new(0),
             keys: GcRefCell::new(Vec::new()),
             padding: GcRefCell::new(Vec::new()),
-            finish_results: Cell::new(None),
+            finish_results: RecordedCell::new(None),
         })
     }
 
@@ -865,7 +828,7 @@ fn iterator_zip(vm: &Vm, realm: Gc<Realm>, zip_iterator: Gc<ZipIterator>) -> Gc<
 
 fn get_zip_mode(vm: &Vm, options: Gc<Object>) -> ThrowCompletionOr<ZipMode> {
     // 3. Let mode be ? Get(options, "mode").
-    let mode = options.get(vm, &vm.names.mode)?;
+    let mode = options.get(vm, &NAMES.mode)?;
 
     // 4. If mode is undefined, set mode to "shortest".
     if mode.is_undefined() {
@@ -891,7 +854,7 @@ fn get_zip_mode(vm: &Vm, options: Gc<Object>) -> ThrowCompletionOr<ZipMode> {
     vm.throw_completion(
         ErrorKind::TypeError,
         ErrorType::OptionIsNotValidValue,
-        &[&mode, &vm.names.mode],
+        &[&mode, &NAMES.mode],
     )
 }
 
@@ -902,7 +865,7 @@ fn get_padding_option(vm: &Vm, options: Gc<Object>, mode: ZipMode) -> ThrowCompl
     // 7. If mode is "longest", then
     if mode == ZipMode::Longest {
         // a. Set paddingOption to ? Get(options, "padding").
-        let padding_value = options.get(vm, &vm.names.padding)?;
+        let padding_value = options.get(vm, &NAMES.padding)?;
 
         // b. If paddingOption is not undefined and paddingOption is not an Object, throw a TypeError exception.
         if !padding_value.is_undefined() {
@@ -910,7 +873,7 @@ fn get_padding_option(vm: &Vm, options: Gc<Object>, mode: ZipMode) -> ThrowCompl
                 return vm.throw_completion(
                     ErrorKind::TypeError,
                     ErrorType::OptionIsNotValidValue,
-                    &[&padding_value, &vm.names.padding],
+                    &[&padding_value, &NAMES.padding],
                 );
             }
 

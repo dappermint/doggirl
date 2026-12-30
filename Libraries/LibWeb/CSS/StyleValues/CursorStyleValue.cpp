@@ -6,8 +6,6 @@
 
 #include "CursorStyleValue.h"
 #include <LibGfx/Bitmap.h>
-#include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
-#include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/DecodedImageData.h>
@@ -19,9 +17,10 @@
 
 namespace Web::CSS {
 
-CursorStyleValue::CursorStyleValue(StyleValueFFI::StyleValueData const* data)
-    : StyleValueWithDefaultOperators(Type::Cursor, data)
+CursorStyleValue::CursorStyleValue(RustStyleValueHandle value)
+    : m_value(move(value))
 {
+    VERIFY(m_value->tag == StyleValueFFI::StyleValueData::Tag::Cursor);
 }
 
 Optional<Gfx::ImageCursor> CursorStyleValue::make_image_cursor(Layout::NodeWithStyle const& layout_node, Layout::RustFFI::FfiStyleCursorImage const& image) const
@@ -69,7 +68,7 @@ Optional<Gfx::ImageCursor> CursorStyleValue::make_image_cursor(Layout::NodeWithS
         if (decoded_image_data)
             image_paint = decoded_image_data->image_paint(request);
         else if (image.gradient)
-            image_paint = Painting::ImagePaint { Painting::ImagePaint::Gradient { StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(static_cast<StyleValueFFI::StyleValueData const*>(image.gradient))) } };
+            image_paint = Painting::ImagePaint { Painting::ImagePaint::Gradient { RustStyleValueHandle::retained(static_cast<StyleValueFFI::StyleValueData const*>(image.gradient)) } };
         bool painted = false;
         if (image_paint.has_value()) {
             // The compositor replaces every pixel of the bitmap.
@@ -83,20 +82,9 @@ Optional<Gfx::ImageCursor> CursorStyleValue::make_image_cursor(Layout::NodeWithS
         }
     }
 
-    // "If the values are unspecified, then the natural hotspot defined inside the image resource itself is used.
-    // If both the values are unspecific and the referenced cursor has no defined hotspot, the effect is as if a
-    // value of "0 0" were specified."
-    // FIXME: Make use of embedded hotspots.
-    Gfx::IntPoint hotspot = { 0, 0 };
-    if (x() && y()) {
-        VERIFY(document.window());
-
-        hotspot = { number_from_style_value(*x(), {}), number_from_style_value(*y(), {}) };
-    }
-
     return Gfx::ImageCursor {
         .bitmap = *m_cached_bitmap,
-        .hotspot = hotspot
+        .hotspot = { image.hotspot_x, image.hotspot_y }
     };
 }
 

@@ -151,7 +151,8 @@ pub unsafe fn record_cell_slots(
         start,
         end: start + size,
         is_in_heap_region,
-        slots: Vec::new(),
+        // NB: Room for the slots of nearly all cells that code copies, so that the list rarely grows.
+        slots: Vec::with_capacity(8),
         complete: true,
     };
     // NB: The visitor holds no LibGC visitor, so no trace can hand one to LibGC or to C++ visit code: it gets None
@@ -630,6 +631,164 @@ impl<'c> Visitor<'c> {
     }
 }
 
+/// How the cells that a value in a cell reaches can change, which says whether a minor collection may skip the cell while
+/// its cards are clean.
+///
+/// `#[derive(Trace)]` and trace_fields!() work it out from the types of the fields, so only the types that make the
+/// stores, or that hide what they hold, say it themselves. Saying anything but `UNRECORDED` is a promise that a
+/// collection relies on. The functions that make one from nothing are unsafe, and those that turn the stores into one
+/// value into those into another are for unsafe implementations of Trace, which vouch for the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeStores(Stores);
+
+/// Ordered from the least to the most that a value asks of a collection. A value made of several parts has the maximum of
+/// theirs, except where parts need different cells or slots to record their stores, see and().
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stores {
+    NoEdges,
+    Immutable,
+    Recorded,
+    /// Recorded by the slot of the cell that owns the memory outside the heap that the value is in, and nowhere else.
+    RecordedByOwner,
+    Unrecorded,
+}
+
+impl Stores {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            // NB: The one records nothing outside the heap, the other nothing in a cell.
+            (Self::Recorded, Self::RecordedByOwner) | (Self::RecordedByOwner, Self::Recorded) => Self::Unrecorded,
+            _ => self.max(other),
+        }
+    }
+}
+
+impl EdgeStores {
+    /// Stores may go unrecorded, so every minor collection visits the cell. This is always safe to say.
+    pub const UNRECORDED: Self = Self(Stores::Unrecorded);
+
+    /// The value reaches no cells.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may ever store a cell in the value that has to stay alive because of it.
+    pub const unsafe fn assume_no_edges() -> Self {
+        Self(Stores::NoEdges)
+    }
+
+    /// The cells the value reaches are set when it is made, and never change behind a shared reference.
+    ///
+    /// # Safety
+    ///
+    /// The value must hold all its cells before it is moved into the heap or into a slot that records its stores. This
+    /// is not so for a value that is filled in after its cell is allocated, as a collection at the end of the allocation
+    /// can already leave the cell old.
+    pub const unsafe fn assume_immutable() -> Self {
+        Self(Stores::Immutable)
+    }
+
+    /// Every store of a cell into the value dirties a card of the cell that holds it.
+    ///
+    /// # Safety
+    ///
+    /// Every store must do so, from Rust, C++, the interpreter and JIT code, with no collection between the store and
+    /// its record. If the value is in memory that a cell owns outside the heap, that is a card of the owner.
+    pub const unsafe fn assume_recorded() -> Self {
+        Self(Stores::Recorded)
+    }
+
+    /// The stores into a value that is made of `parts`.
+    pub fn of_parts(parts: impl IntoIterator<Item = Self>) -> Self {
+        Self(parts.into_iter().map(|part| part.0).fold(Stores::NoEdges, Stores::and))
+    }
+
+    /// The stores into the field of a `T` that `field` borrows.
+    pub fn of_field<T, F: Trace>(_field: fn(&T) -> &F) -> Self {
+        F::edge_stores()
+    }
+
+    /// The stores into a value of which a cell holds any number in memory outside the heap: what a part records on its
+    /// own is lost there, since that memory has no cards.
+    pub fn outside_the_heap(self) -> Self {
+        match self.0 {
+            Stores::NoEdges | Stores::Immutable | Stores::RecordedByOwner => self,
+            Stores::Recorded | Stores::Unrecorded => Self::UNRECORDED,
+        }
+    }
+
+    /// The stores into a slot in memory that a cell owns outside the heap, which only the slot of the cell that owns the
+    /// memory can change, and that holds values with these stores.
+    pub fn in_slot_of_owned_state(self) -> Self {
+        match self.0 {
+            Stores::NoEdges => self,
+            Stores::Immutable => Self(Stores::RecordedByOwner),
+            _ => Self::UNRECORDED,
+        }
+    }
+
+    /// The stores into a slot of a cell that owns a value with these stores outside the heap, and that dirties its own
+    /// card whenever it makes the value or changes one of the slots that in_slot_of_owned_state() is about.
+    pub fn in_owned_state(self) -> Self {
+        match self.0 {
+            Stores::NoEdges => self,
+            Stores::Immutable | Stores::RecordedByOwner => Self(Stores::Recorded),
+            Stores::Recorded | Stores::Unrecorded => Self::UNRECORDED,
+        }
+    }
+
+    /// The stores into a slot that dirties its own card whenever it is replaced or borrowed mutably, and that holds
+    /// values with these stores.
+    pub fn in_recording_slot(self) -> Self {
+        match self.0 {
+            Stores::Immutable => Self(Stores::Recorded),
+            // NB: Replacing the value dirties the slot, not the cell that owns the memory that the slot would be in.
+            Stores::RecordedByOwner => Self::UNRECORDED,
+            _ => self,
+        }
+    }
+
+    /// The stores into a slot that anything can replace without a record, and that holds values with these stores.
+    fn in_plain_slot(self) -> Self {
+        match self.0 {
+            Stores::NoEdges => self,
+            _ => Self::UNRECORDED,
+        }
+    }
+
+    /// Whether a minor collection may skip an old cell of such a value while its cards are clean.
+    pub fn are_recorded(self) -> bool {
+        !matches!(self.0, Stores::RecordedByOwner | Stores::Unrecorded)
+    }
+}
+
+/// Implements Trace for a type that cannot derive it, because the module that defines it cannot name libgc_api, by
+/// tracing the fields listed, like the derive does. It takes the edge stores from the same fields, so the two cannot
+/// disagree. The other fields follow as `untraced`, so a new field does not compile until it is in one of the lists.
+/// The implementation is unsafe, as nothing checks that the untraced fields reach no cell.
+///
+/// ```ignore
+/// // SAFETY: The other fields are numbers.
+/// libgc_api::trace_fields!(unsafe Environment { outer, shape; untraced: header, flags });
+/// ```
+#[macro_export]
+macro_rules! trace_fields {
+    (unsafe $type:ty { $($field:ident),+ $(,)? $(; untraced: $($untraced:ident),+ $(,)?)? }) => {
+        unsafe impl $crate::visitor::Trace for $type {
+            #[inline]
+            fn trace<'c>(&'c self, visitor: &mut $crate::visitor::Visitor<'c>) {
+                let Self { $($field,)+ $($($untraced: _,)+)? } = self;
+                $($crate::visitor::Trace::trace($field, visitor);)+
+            }
+
+            fn edge_stores() -> $crate::visitor::EdgeStores {
+                $crate::visitor::EdgeStores::of_parts([
+                    $($crate::visitor::EdgeStores::of_field(|value: &Self| &value.$field)),+
+                ])
+            }
+        }
+    };
+}
+
 /// A value that can reach cells, which it reports to the visitor.
 ///
 /// Derive it with `#[derive(Trace)]`, which traces every field, so that a field whose type cannot reach cells but does
@@ -644,9 +803,19 @@ impl<'c> Visitor<'c> {
 ///
 /// # Safety
 ///
-/// `trace` must visit every cell the value can reach directly; a cell it misses can be collected while still in use.
+/// `trace` must visit every cell the value can reach directly; a cell it misses can be collected while still in use. So
+/// can one that is stored in an old cell without a record, if `edge_stores` promises one.
 pub unsafe trait Trace {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>);
+
+    /// How the cells the value reaches can change. The derive works it out from the fields. An implementation by hand
+    /// that does not say is taken to miss stores, which is always safe.
+    fn edge_stores() -> EdgeStores
+    where
+        Self: Sized,
+    {
+        EdgeStores::UNRECORDED
+    }
 
     /// Traces a slice of values, which some types can report in a single call.
     #[inline(always)]
@@ -671,6 +840,10 @@ macro_rules! impl_trace_for_cell_free_types {
 
                 #[inline(always)]
                 fn trace_slice(_: &[Self], _: &mut Visitor<'_>) {}
+
+                fn edge_stores() -> EdgeStores {
+                    EdgeStores(Stores::NoEdges)
+                }
             }
         )*
     };
@@ -702,6 +875,10 @@ impl_trace_for_cell_free_types!(
 unsafe impl<T: ?Sized> Trace for core::marker::PhantomData<T> {
     #[inline(always)]
     fn trace(&self, _: &mut Visitor<'_>) {}
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores(Stores::NoEdges)
+    }
 }
 
 // SAFETY: Forwards to the boxed value.
@@ -725,12 +902,20 @@ unsafe impl<T: Trace, const N: usize> Trace for [T; N] {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         T::trace_slice(self, visitor);
     }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores()
+    }
 }
 
 // SAFETY: Forwards to every element.
 unsafe impl<T: Trace> Trace for Vec<T> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         T::trace_slice(self, visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores().outside_the_heap()
     }
 }
 
@@ -740,6 +925,23 @@ unsafe impl<T: Trace> Trace for std::collections::VecDeque<T> {
         let (front, back) = self.as_slices();
         T::trace_slice(front, visitor);
         T::trace_slice(back, visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores().outside_the_heap()
+    }
+}
+
+// SAFETY: Forwards to every element. The default RandomState hasher holds no cells.
+unsafe impl<T: Trace> Trace for std::collections::HashSet<T> {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        for value in self {
+            value.trace(visitor);
+        }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores().outside_the_heap()
     }
 }
 
@@ -751,6 +953,10 @@ unsafe impl<K: Trace, V: Trace> Trace for std::collections::HashMap<K, V> {
             value.trace(visitor);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([K::edge_stores(), V::edge_stores()]).outside_the_heap()
+    }
 }
 
 // SAFETY: Forwards to every key and value. A default-constructed hasher holds no cells.
@@ -760,6 +966,24 @@ unsafe impl<K: Trace, V: Trace, H> Trace for std::collections::HashMap<K, V, cor
             key.trace(visitor);
             value.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([K::edge_stores(), V::edge_stores()]).outside_the_heap()
+    }
+}
+
+// SAFETY: Forwards to every key and value.
+unsafe impl<K: Trace, V: Trace> Trace for std::collections::BTreeMap<K, V> {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        for (key, value) in self {
+            key.trace(visitor);
+            value.trace(visitor);
+        }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([K::edge_stores(), V::edge_stores()]).outside_the_heap()
     }
 }
 
@@ -771,6 +995,10 @@ unsafe impl<K: Trace, V: Trace> Trace for indexmap::IndexMap<K, V> {
             value.trace(visitor);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([K::edge_stores(), V::edge_stores()]).outside_the_heap()
+    }
 }
 
 // SAFETY: Forwards to the value once it exists.
@@ -779,6 +1007,10 @@ unsafe impl<T: Trace> Trace for core::cell::OnceCell<T> {
         if let Some(value) = self.get() {
             value.trace(visitor);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores().in_plain_slot()
     }
 }
 
@@ -791,6 +1023,10 @@ macro_rules! impl_trace_for_tuples {
                 fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
                     let ($($name,)+) = self;
                     $($name.trace(visitor);)+
+                }
+
+                fn edge_stores() -> EdgeStores {
+                    EdgeStores::of_parts([$($name::edge_stores()),+])
                 }
             }
         )*
@@ -815,6 +1051,10 @@ unsafe impl<T: Trace> Trace for Option<T> {
             value.trace(visitor);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores()
+    }
 }
 
 // SAFETY: Forwards to the contained value or error.
@@ -825,6 +1065,10 @@ unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
             Err(error) => error.trace(visitor),
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([T::edge_stores(), E::edge_stores()])
+    }
 }
 
 // SAFETY: Forwards to the current value, in place, so that a collection that moves cells can update a slot in it.
@@ -833,5 +1077,96 @@ unsafe impl<T: Copy + Trace> Trace for Cell<T> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: Nothing writes the value while it is traced, since the mutator waits for tracing to end.
         unsafe { &*self.as_ptr() }.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        T::edge_stores().in_plain_slot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reaches a cell that it never changes, like a Gc.
+    #[derive(Clone, Copy)]
+    struct Pointer;
+
+    // SAFETY: Holds nothing.
+    unsafe impl Trace for Pointer {
+        fn trace(&self, _: &mut Visitor<'_>) {}
+
+        fn edge_stores() -> EdgeStores {
+            // SAFETY: Holds nothing.
+            unsafe { EdgeStores::assume_immutable() }
+        }
+    }
+
+    /// Records the stores into it, like a Member.
+    struct Slot;
+
+    // SAFETY: Holds nothing.
+    unsafe impl Trace for Slot {
+        fn trace(&self, _: &mut Visitor<'_>) {}
+
+        fn edge_stores() -> EdgeStores {
+            // SAFETY: Holds nothing.
+            unsafe { EdgeStores::assume_recorded() }
+        }
+    }
+
+    /// Says nothing of its stores.
+    struct Silent;
+
+    // SAFETY: Holds nothing.
+    unsafe impl Trace for Silent {
+        fn trace(&self, _: &mut Visitor<'_>) {}
+    }
+
+    struct Fields<T> {
+        number: Cell<u32>,
+        slot: Slot,
+        nested: Nested<T>,
+    }
+
+    struct Nested<T> {
+        value: T,
+    }
+
+    // SAFETY: Has one field.
+    trace_fields!(unsafe Nested<Pointer> { value });
+    // SAFETY: Has one field.
+    trace_fields!(unsafe Nested<Cell<Pointer>> { value });
+    // SAFETY: The other field is a number.
+    trace_fields!(unsafe Fields<Pointer> { slot, nested; untraced: number });
+    // SAFETY: The other field is a number.
+    trace_fields!(unsafe Fields<Cell<Pointer>> { slot, nested; untraced: number });
+
+    #[test]
+    fn a_type_that_says_nothing_is_visited_every_time() {
+        assert!(!Silent::edge_stores().are_recorded());
+        assert!(!<(Slot, Silent)>::edge_stores().are_recorded());
+    }
+
+    #[test]
+    fn a_plain_cell_records_nothing_unless_it_holds_no_cells() {
+        assert!(Cell::<u32>::edge_stores().are_recorded());
+        assert!(!Cell::<Pointer>::edge_stores().are_recorded());
+        assert!(!core::cell::OnceCell::<Pointer>::edge_stores().are_recorded());
+    }
+
+    #[test]
+    fn slots_record_nothing_outside_the_heap() {
+        assert!(Slot::edge_stores().are_recorded());
+        assert!(Vec::<Pointer>::edge_stores().are_recorded());
+        assert!(!Vec::<Slot>::edge_stores().are_recorded());
+        assert!(!Vec::<Slot>::edge_stores().in_recording_slot().are_recorded());
+        assert!(!Box::<Slot>::edge_stores().are_recorded());
+    }
+
+    #[test]
+    fn listed_fields_record_their_stores_if_all_of_them_do() {
+        assert!(Fields::<Pointer>::edge_stores().are_recorded());
+        assert!(!Fields::<Cell<Pointer>>::edge_stores().are_recorded());
     }
 }

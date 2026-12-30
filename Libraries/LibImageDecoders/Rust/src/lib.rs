@@ -15,14 +15,30 @@ mod rust_panic;
 
 mod ffi;
 
-pub mod bmp;
-pub use bmp::*;
+pub mod avif;
 
-pub mod ico;
-pub use ico::*;
+pub mod bitmap;
 
-pub mod jpeg_xl;
-pub use jpeg_xl::*;
+mod bmp;
 
-pub mod png;
-pub use self::png::*;
+mod exif;
+
+mod gain_map;
+
+pub mod gif;
+
+mod ico;
+
+pub mod image_decoder;
+
+mod jpeg;
+
+mod jpeg_xl;
+
+mod pixel_memory;
+
+mod png;
+
+mod tiff;
+
+pub mod webp;

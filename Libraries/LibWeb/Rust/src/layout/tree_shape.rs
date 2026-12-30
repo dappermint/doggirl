@@ -181,25 +181,18 @@ impl<'a> ShapeWriter<'a> {
         self.writes.note_chunk_written(self.chunk_index);
     }
 
-    pub(crate) fn set_parent(&mut self, parent: NodeSlotId) {
-        self.write(|data| &mut data.parent, parent);
+    /// Disconnect a row in a subtree whose every row is being freed.
+    pub(crate) fn clear_tree_links(&mut self) {
+        self.mark();
+        self.data.parent.set(NodeSlotId::INVALID);
+        self.data.first_child.set(NodeSlotId::INVALID);
+        self.data.last_child.set(NodeSlotId::INVALID);
+        self.data.previous_sibling.set(NodeSlotId::INVALID);
+        self.data.next_sibling.set(NodeSlotId::INVALID);
     }
 
-    /// Clears all five tree-link fields of a detached node in one mark check.
-    pub(crate) fn clear_tree_links(&mut self) {
-        if !self.data.parent.get().is_invalid()
-            || !self.data.first_child.get().is_invalid()
-            || !self.data.last_child.get().is_invalid()
-            || !self.data.previous_sibling.get().is_invalid()
-            || !self.data.next_sibling.get().is_invalid()
-        {
-            self.mark();
-            self.data.parent.set(NodeSlotId::INVALID);
-            self.data.first_child.set(NodeSlotId::INVALID);
-            self.data.last_child.set(NodeSlotId::INVALID);
-            self.data.previous_sibling.set(NodeSlotId::INVALID);
-            self.data.next_sibling.set(NodeSlotId::INVALID);
-        }
+    pub(crate) fn set_parent(&mut self, parent: NodeSlotId) {
+        self.write(|data| &mut data.parent, parent);
     }
 
     pub(crate) fn set_first_child(&mut self, child: NodeSlotId) {
@@ -230,6 +223,17 @@ impl<'a> ShapeWriter<'a> {
         self.write_identity(|data| &mut data.element_facts, facts);
     }
 
+    /// Unlike the facts a row is built with, whether its element skips its contents changes with its style and with
+    /// whether it is relevant to the user.
+    pub(crate) fn set_skips_contents(&mut self, skips_contents: bool) {
+        let facts = self.data.element_facts.get();
+        let bit = super::node_data::ElementFact::SkipsContents as u8;
+        self.write(
+            |data| &mut data.element_facts,
+            if skips_contents { facts | bit } else { facts & !bit },
+        );
+    }
+
     pub(crate) fn set_flags(&mut self, flags: u32) {
         if (self.data.flags.get() ^ flags) & NodeFlag::IDENTITY != 0 {
             self.write_identity(|data| &mut data.flags, flags);
@@ -247,7 +251,10 @@ impl<'a> ShapeWriter<'a> {
     }
 
     pub(crate) fn set_style(&mut self, style: Option<LayoutStyleRef>) {
-        self.write(|data| &mut data.style, style);
+        if self.data.style.get() != style {
+            self.mark();
+            self.data.set_style(style);
+        }
     }
 
     /// Installing a style record also writes the record ID alongside the row.
@@ -255,7 +262,7 @@ impl<'a> ShapeWriter<'a> {
     pub(crate) fn install_style_record(&mut self, style: Option<LayoutStyleRef>) {
         self.mark_row();
         self.writes.note_style();
-        self.data.style.set(style);
+        self.data.set_style(style);
     }
 }
 
@@ -407,7 +414,7 @@ mod tests {
         for _ in 0..rows {
             arena.allocate_unbound();
         }
-        let (clone, bytes) = crate::css::style::pipeline::allocation_count::count_live_bytes(|| arena.clone());
+        let (clone, bytes) = libweb_test_allocations::count_live_bytes(|| arena.clone());
         drop(clone);
         bytes
     }
@@ -466,12 +473,13 @@ mod tests {
 
     #[test]
     fn only_a_write_of_what_a_row_is_counts_as_an_identity_write() {
+        let defaults = crate::css::computed_values::DefaultGroups::default();
         let mut chunk = Box::<Chunk>::default();
         let mut writes = ShapeWrites::default();
         writes.add_chunk(0);
         let mut shape = chunk.write_shape(0, 3, &mut writes);
         shape.set_parent(NodeSlotId::new(1, 1));
-        shape.set_style(Some(LayoutStyleRef::dangling()));
+        shape.set_style(Some(LayoutStyleRef::of_groups(defaults.groups())));
         shape.set_flags(NodeFlag::HasStyle as u32);
         shape.mark();
         assert_eq!((writes.all(), writes.identity()), (4, 0));

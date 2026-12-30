@@ -12,15 +12,14 @@ use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgfx_rust::IntPoint;
-use libjs_rust::api::{GcRefCell, MarkedVec, Must, Object, Trace, Utf16View, Value, Vm};
+use libjs_rust::api::{GcRefCell, MarkedVec, RecordedCell, Trace, Utf16View, Vm};
 
 use super::data_transfer_item::DataTransferItem;
 use super::data_transfer_item_list::DataTransferItemList;
 use super::drag_data_store::{DragDataStore, DragImage, Mode};
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::{CppInterface, ToJs, frozen_array_to_js, sequence_to_js};
+use crate::bindings::conversions::{CppInterface, FrozenArray, WorldArrays};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::setlike::WorldEntries;
 use crate::bindings::world::BrandedCallContext;
 use crate::file_api::file::File;
 use crate::file_api::file_list::FileList;
@@ -33,14 +32,14 @@ pub(crate) struct DataTransfer {
     drop_effect: RefCell<Utf16FlyString>,
     #[gc(untraced)]
     effect_allowed: RefCell<Utf16FlyString>,
-    items: Cell<Option<Ref<DataTransferItemList>>>,
+    items: RecordedCell<Option<Ref<DataTransferItemList>>>,
     item_list: GcRefCell<Vec<Ref<DataTransferItem>>>,
-    files: Cell<Option<Ref<FileList>>>,
+    files: RecordedCell<Option<Ref<FileList>>>,
     /// The file items in the drag data store that `files` holds the files of, with their File objects.
     item_files: GcRefCell<Vec<(Ref<DataTransferItem>, Ref<File>)>>,
     #[gc(untraced)]
     types: RefCell<Vec<Utf16String>>,
-    types_arrays: WorldEntries<Object>,
+    types_arrays: WorldArrays,
     #[gc(untraced)]
     was_constructed: Cell<bool>,
 }
@@ -52,21 +51,21 @@ impl DataTransfer {
         let count = store.len();
         let transfer = allocate(vm, |_| Self {
             store: RefCell::new(Some(store)),
-            drop_effect: RefCell::new(Utf16FlyString::from_utf8("none")),
-            effect_allowed: RefCell::new(Utf16FlyString::from_utf8("none")),
-            items: Cell::default(),
+            drop_effect: RefCell::new(ak::fly_string!("none")),
+            effect_allowed: RefCell::new(ak::fly_string!("none")),
+            items: RecordedCell::default(),
             item_list: GcRefCell::new(Vec::with_capacity(count)),
-            files: Cell::default(),
+            files: RecordedCell::default(),
             item_files: GcRefCell::new(Vec::new()),
             types: RefCell::default(),
-            types_arrays: WorldEntries::default(),
+            types_arrays: WorldArrays::default(),
             was_constructed: Cell::new(false),
         });
 
         for index in 0..count {
             Self::append_item(&transfer, vm, index);
         }
-        transfer.update_types();
+        transfer.update_types(vm);
         transfer
     }
 
@@ -182,10 +181,8 @@ impl DataTransfer {
         // 3. If image is an img element, then set the drag data store bitmap to the element's image (at its natural
         //    size); otherwise, set the drag data store bitmap to an image generated from the given element (the exact
         //    mechanism for doing so is not currently specified).
-        store.set_bitmap(DragImage::generate_from(image));
-
         // 4. Set the drag data store hot spot coordinate to the given x, y coordinate.
-        store.set_hot_spot_coordinate(IntPoint { x, y });
+        store.set_bitmap(DragImage::of_element(image, IntPoint { x, y }));
         Ok(())
     }
 
@@ -199,7 +196,7 @@ impl DataTransfer {
 
     pub(super) fn disassociate_from_store(&self, vm: &Vm) {
         self.store.borrow_mut().take();
-        self.update_types();
+        self.update_types(vm);
         self.refresh_files(vm);
     }
 
@@ -212,14 +209,10 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-types
-    pub(crate) fn types(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
+    pub(crate) fn types(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
         // The types attribute must return this DataTransfer object's types array.
-        let array = self.types_arrays.get_or_create(cx, || {
-            let types = self.types.borrow().clone();
-            let array = sequence_to_js(cx, types, |r#type| r#type.to_js(cx));
-            frozen_array_to_js(cx, array).must().as_object()
-        });
-        Ok(Value::from_object(array))
+        self.types_arrays
+            .get_or_create(cx, || FrozenArray::from_values(cx, self.types.borrow().clone()))
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#dom-datatransfer-getdata
@@ -411,7 +404,7 @@ impl DataTransfer {
     pub(super) fn did_add_item(this: &Ref<Self>, vm: &Vm) -> Ref<DataTransferItem> {
         let index = this.item_list.borrow().len();
         let item = Self::append_item(this, vm, index);
-        this.update_types();
+        this.update_types(vm);
         this.refresh_files(vm);
         item
     }
@@ -423,7 +416,7 @@ impl DataTransfer {
         let index = this.item_list.borrow().len();
         let item = Self::append_item(this, vm, index);
         this.item_files.borrow_mut(vm).push((item, file));
-        this.update_types();
+        this.update_types(vm);
         this.refresh_files(vm);
         item
     }
@@ -437,7 +430,7 @@ impl DataTransfer {
             item.set_index(Some(index));
         }
         drop(items);
-        self.update_types();
+        self.update_types(vm);
         self.refresh_files(vm);
     }
 
@@ -451,7 +444,7 @@ impl DataTransfer {
     }
 
     // https://html.spec.whatwg.org/multipage/dnd.html#concept-datatransfer-types
-    fn update_types(&self) {
+    fn update_types(&self, vm: &Vm) {
         // 1. Let L be an empty sequence.
         let mut types = Vec::new();
 
@@ -480,7 +473,7 @@ impl DataTransfer {
 
         // 3. Set the DataTransfer object's types array to the result of creating a frozen array from L.
         *self.types.borrow_mut() = types;
-        self.types_arrays.clear();
+        self.types_arrays.clear(vm);
     }
 }
 

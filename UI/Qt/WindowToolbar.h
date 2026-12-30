@@ -65,6 +65,8 @@ public:
     virtual ~WindowToolbar() override;
 
     static int toolbar_height(bool window_controls_visible);
+    static QSize window_control_button_size();
+    static int field_overlap_in_sidebar();
 
     void bind(Tab*);
     QAction& zoom_level_action() const { return m_zoom_level_action.action(); }
@@ -114,18 +116,17 @@ public:
     void update_feedback_button();
     void update_home_button();
     void update_extensions_button();
-    void show_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size);
+    void open_extension_popup(RemoteView const& owner_view, u64 view_id, String const& extension_id, QString const& extension_name, Gfx::IntSize page_size);
 
-    void set_update_button_label(Optional<QString> const&);
+    void set_update_button(Optional<QString> const& label, bool is_enabled);
     void show_update_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> link, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept);
-    void show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss);
+    void show_update_check_result_popover(QString const& title, QString const& text, Optional<MessagePopover::Action> dismiss, MessagePopover::Action accept = { "OK", {} });
 
 private:
-    void click_extension_action(String const& extension_id);
+    void click_extension_action(String const& extension_id, bool sidebar = false);
     void show_extension_button_menu(String const& extension_id);
     void show_extensions_menu();
     void update_extensions_menu_rows(Optional<u64> tab_id);
-    void open_extensions_page();
     QToolButton& extension_popup_anchor() const;
 
     void update_update_button_corner();
@@ -152,6 +153,9 @@ private:
     void fit_feedback_popover();
     void move_popover_to_button(Popover&, QWidget& button, Optional<QRect> button_rect = {});
     int room_for_popover_at_button(Popover const&, QWidget const& button) const;
+    int toolbar_left_margin() const;
+    int toolbar_right_margin() const;
+    void update_left_margin();
     void size_navigation_buttons(QSize, int spacing);
     void lay_out_as_row();
     void lay_out_in_sidebar();
@@ -182,6 +186,7 @@ private:
     bool m_window_controls_visible { false };
     bool m_window_controls_on_left { false };
     int m_sidebar_inset { 0 };
+    int m_leading_room { 0 };
     int m_sidebar_footer_leading_room { 0 };
     qreal m_contents_opacity { 1 };
     Optional<QRect> m_field_clip;

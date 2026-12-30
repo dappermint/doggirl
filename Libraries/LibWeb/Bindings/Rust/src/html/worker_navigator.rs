@@ -12,18 +12,16 @@
 //! The members of the mixins that WorkerNavigator includes run the steps of crate::html::navigator_mixins, which
 //! Navigator shares.
 
-use core::cell::OnceCell;
-use core::ffi::c_void;
-
 use ak::Utf16String;
-use libjs_rust::api::Trace;
+use libjs_rust::api::{RecordedOnceCell, Trace, Vm};
 
 use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::FrozenArray;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
-use crate::bindings::global_object::CppWorkerGlobalScope;
-use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::navigator_mixins;
+use crate::html::worker_global_scope::WorkerGlobalScopeRef;
 use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
 use crate::permissions_api::permissions::Permissions;
 use crate::service_worker::service_worker_container::ServiceWorkerContainer;
@@ -33,13 +31,14 @@ use crate::web_locks::lock_manager::LockManager;
 // https://html.spec.whatwg.org/multipage/workers.html#workernavigator
 #[derive(Trace)]
 pub(crate) struct WorkerNavigator {
-    global_scope: CppWorkerGlobalScope,
+    global_scope: WorkerGlobalScopeRef,
+    languages: navigator_mixins::Languages,
 
     // https://w3c.github.io/media-capabilities/#dom-workernavigator-mediacapabilities
-    media_capabilities: OnceCell<Ref<MediaCapabilities>>,
+    media_capabilities: RecordedOnceCell<Ref<MediaCapabilities>>,
 
     // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
-    permissions: OnceCell<Ref<Permissions>>,
+    permissions: RecordedOnceCell<Ref<Permissions>>,
 }
 
 impl Wrappable for WorkerNavigator {}
@@ -116,8 +115,8 @@ impl WorkerNavigator {
         Ok(navigator_mixins::language())
     }
 
-    pub(crate) fn languages(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        Ok(navigator_mixins::languages())
+    pub(crate) fn languages(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.languages.get(cx)
     }
 
     pub(crate) fn on_line(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -145,16 +144,14 @@ impl WorkerNavigator {
     }
 }
 
-/// A new WorkerNavigator of the WorkerGlobalScope.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_worker_navigator_create(global_scope: *mut c_void) -> *mut c_void {
-    // SAFETY: LibWeb passes a live WorkerGlobalScope.
-    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(global_scope) };
-    // SAFETY: LibWeb passes a live WorkerGlobalScope.
-    let global_scope = unsafe { CppWorkerGlobalScope::from_raw(global_scope) };
-    cell_into_abi(allocate(vm, |_| WorkerNavigator {
-        global_scope,
-        media_capabilities: OnceCell::new(),
-        permissions: OnceCell::new(),
-    }))
+impl WorkerNavigator {
+    /// A new WorkerNavigator of the WorkerGlobalScope.
+    pub(crate) fn create(vm: &Vm, global_scope: WorkerGlobalScopeRef) -> Ref<Self> {
+        allocate(vm, |_| WorkerNavigator {
+            global_scope,
+            languages: navigator_mixins::Languages::default(),
+            media_capabilities: RecordedOnceCell::new(),
+            permissions: RecordedOnceCell::new(),
+        })
+    }
 }

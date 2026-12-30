@@ -23,7 +23,6 @@ use crate::demuxer_scan_state::DemuxerScanState;
 use crate::demuxer_scan_thread::DemuxerScanThread;
 use crate::frame_flags::FrameFlags;
 use crate::media_stream::{Availability, MediaStream, MediaStreamCursor, SharedCursor};
-use crate::seek_mode::SeekMode;
 use crate::time_ranges::{BufferedRangesScan, TimeRanges};
 use crate::track::Track;
 use crate::track_type::TrackType;
@@ -37,7 +36,6 @@ const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 
 const MAXIMUM_SEEK_PROBE_COUNT: usize = 16;
-const MAXIMUM_RESYNC_BYTES_PER_SCAN: usize = 4 * MIB;
 // Header packets may contain large cover images.
 const MAXIMUM_LINK_HEADER_BYTE_COUNT: usize = 64 * MIB;
 const MAXIMUM_LINK_STREAM_COUNT: usize = 64;
@@ -531,7 +529,7 @@ impl OggDemuxer {
             tracks,
             tail.duration,
             tail_anchor,
-        )))
+        )?))
     }
 
     fn new(
@@ -540,11 +538,11 @@ impl OggDemuxer {
         tracks: Vec<TrackDescription>,
         duration: Duration,
         tail_anchor: Option<PageAnchor>,
-    ) -> Self {
+    ) -> DecoderErrorOr<Self> {
         let published_scan = Arc::new(Mutex::new(PublishedScan::default()));
-        let buffered_scan_thread = start_buffered_scan_thread(stream, &first_link, &tracks, duration, &published_scan);
+        let buffered_scan_thread = start_buffered_scan_thread(stream, &first_link, &tracks, duration, &published_scan)?;
         let track_count = tracks.len();
-        Self {
+        Ok(Self {
             stream: stream.clone(),
             first_link: Arc::new(first_link),
             tracks,
@@ -553,7 +551,7 @@ impl OggDemuxer {
             published_scan,
             buffered_scan_thread,
             track_statuses: Mutex::new(vec![false; track_count]),
-        }
+        })
     }
 
     fn track_description(&self, track: &Track) -> &TrackDescription {
@@ -669,19 +667,14 @@ impl BufferedScanner {
             let next_page_position = range.next_page_position.unwrap();
             self.walker.set_position(next_page_position);
             if range.needs_resync {
-                let bound = range
-                    .byte_range
-                    .byte_end
-                    .min(next_page_position.wrapping_add(MAXIMUM_RESYNC_BYTES_PER_SCAN));
-                let found = self.walker.resync_forward(bound);
+                let found = self.walker.resync_forward(range.byte_range.byte_end);
                 let Ok(found) = found else {
                     return;
                 };
                 if !found {
                     // Retain enough overlap to retry a page cut off by the buffered range.
-                    if bound == next_page_position.wrapping_add(MAXIMUM_RESYNC_BYTES_PER_SCAN) {
-                        range.next_page_position = Some(bound.wrapping_sub(MAXIMUM_PAGE_SIZE));
-                    }
+                    let retry_position = range.byte_range.byte_end.saturating_sub(MAXIMUM_PAGE_SIZE);
+                    range.next_page_position = Some(next_page_position.max(retry_position));
                     return;
                 }
                 range.next_page_position = Some(self.walker.position());
@@ -957,7 +950,7 @@ fn start_buffered_scan_thread(
     tracks: &[TrackDescription],
     duration: Duration,
     published_scan: &Arc<Mutex<PublishedScan>>,
-) -> Arc<DemuxerScanThread> {
+) -> DecoderErrorOr<Arc<DemuxerScanThread>> {
     let mut streams: HashMap<u32, ScannedStream> = HashMap::new();
     let mut preceding_page: Option<PageHeader> = None;
     for stream in &first_link.streams {
@@ -1060,7 +1053,7 @@ fn queue_packets(status: &mut TrackStatus, header: &PageHeader, mut packets: Vec
         }
     };
     if header.has_granule_position() {
-        let page_end = identification.end_units_of_granule_position(header.granule_position);
+        let page_end = identification.unclamped_end_units_of_granule_position(header.granule_position);
         if header.ends_stream()
             && let Some(running_end_units) = status.running_end_units
             && !packets.is_empty()
@@ -1121,11 +1114,13 @@ fn queue_packets(status: &mut TrackStatus, header: &PageHeader, mut packets: Vec
         // Audio before the start of the stream is decoded but not played. Opus decoders drop the pre-skip themselves,
         // as they do for Matroska, so for Opus it is only left out of the frame's time.
         let mut presentation_time = start_time;
+        let mut presentation_end_time = end_time;
         let mut leading_discard = Duration::zero();
         if identification.r#type == TrackType::Audio && start_time < Duration::zero() {
-            presentation_time = end_time.min(Duration::zero());
+            presentation_time = Duration::zero();
+            presentation_end_time = end_time.max(Duration::zero());
             if identification.codec_id != CodecID::Opus {
-                leading_discard = presentation_time - start_time;
+                leading_discard = end_time.min(Duration::zero()) - start_time;
             }
         }
 
@@ -1133,7 +1128,7 @@ fn queue_packets(status: &mut TrackStatus, header: &PageHeader, mut packets: Vec
             identification.codec_id,
             status.link_start_offset + presentation_time,
             status.link_start_offset + presentation_time,
-            end_time - presentation_time,
+            presentation_end_time - presentation_time,
             flags,
             packet,
             None,
@@ -1449,16 +1444,8 @@ impl Demuxer for OggDemuxer {
         "Ogg Demuxer".into()
     }
 
-    fn select_fast_seek_target_for_track(&self, _track: &Track, target: Duration, _mode: SeekMode) -> Duration {
-        target
-    }
-
     fn total_duration(&self) -> DecoderErrorOr<Duration> {
         Ok(self.duration)
-    }
-
-    fn duration_of_track(&self, _track: &Track) -> DecoderErrorOr<Duration> {
-        self.total_duration()
     }
 
     fn scan_state(&self) -> Arc<DemuxerScanState> {
@@ -1466,14 +1453,7 @@ impl Demuxer for OggDemuxer {
     }
 
     fn set_scan_state_change_handler(&self, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
-        self.buffered_scan_thread.set_change_handler(
-            event_loop,
-            Some(Box::new(move || {
-                if let Some(handler) = &handler {
-                    handler(&TimeRanges::new());
-                }
-            })),
-        );
+        self.buffered_scan_thread.set_change_handler(event_loop, handler);
     }
 }
 
@@ -1575,7 +1555,7 @@ impl DemuxerTrackReader for OggTrackReader {
                 link_end_position,
                 stream_serial_number,
                 &identification,
-                target_units.wrapping_add(1),
+                target_units.saturating_add(1),
                 &anchors,
                 self.tail_anchor,
             )?;

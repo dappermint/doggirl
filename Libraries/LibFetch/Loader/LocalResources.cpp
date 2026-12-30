@@ -7,7 +7,7 @@
 #include <LibCore/Resource.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibFetch/Loader/LocalResources.h>
-#include <LibURL/Parser.h>
+#include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/FileResponseHeaders.h>
 
@@ -23,12 +23,10 @@ static ErrorOr<ByteBuffer, ByteString> copy_bytes(ReadonlyBytes bytes)
 
 ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url)
 {
-    auto serialized_path = URL::percent_decode(url.serialize_path());
-    auto target_file = ByteString::formatted("{}.html", serialized_path);
-
-    auto about_directory = MUST(Core::Resource::load_from_uri("resource://ladybird/about-pages"_string));
-    if (about_directory->children().contains_slow(target_file.view())) {
-        auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}", target_file));
+    // The scripts of a page that ENUMERATE_INTERNAL_URLS does not list would not run for a user who disabled scripting.
+    // That is easy to miss, so such a page does not load at all.
+    if (URL::is_webui_url(url)) {
+        auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}.html", url.serialize_path()));
         if (!resource.is_error()) {
             auto data = TRY(copy_bytes(resource.value()->data()));
             return LocalResource {
@@ -38,7 +36,7 @@ ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const& url)
         }
     }
 
-    return ByteString::formatted("No such about page: {}", serialized_path);
+    return ByteString::formatted("No such about page: {}", URL::percent_decode(url.serialize_path()));
 }
 
 static Optional<ByteString> resource_uri_of(URL::URL const& url)
@@ -69,10 +67,7 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
     auto resource_value = resource.release_value();
 
     if (resource_value->is_directory()) {
-        auto directory_url = URL::Parser::basic_parse(resource_value->file_url());
-        VERIFY(directory_url.has_value());
-
-        auto page = load_file_directory_page(directory_url.release_value());
+        auto page = load_file_directory_page(resource_value->filesystem_path());
         if (page.is_error())
             return ByteString::formatted("{}", page.error());
         auto data = TRY(copy_bytes(page.value().bytes()));
@@ -83,7 +78,7 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
     }
 
     auto data = TRY(copy_bytes(resource_value->data()));
-    auto response_headers = response_headers_for_file(url.file_path(), data.size(), resource_value->modified_time());
+    auto response_headers = response_headers_for_resource(url.file_path(), data.size(), resource_value->modified_time());
     return LocalResource {
         .data = move(data),
         .response_headers = move(response_headers),

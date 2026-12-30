@@ -30,6 +30,8 @@ pub enum PermissionGroupKind {
     Unknown,
 }
 
+pub const USER_SCRIPTS_WARNING: &str = "Lets the extension run scripts that aren\u{2019}t part of it, and that nobody may have reviewed, on the sites it has access to. Allow this only if you trust the extension and its scripts.";
+
 impl PermissionGroupKind {
     pub const ALL: [Self; 4] = [Self::Sites, Self::Sensitive, Self::Other, Self::Unknown];
 
@@ -69,6 +71,7 @@ struct ContentScriptScope {
     exclude_globs: Option<Vec<String>>,
     all_frames: bool,
     match_about_blank: bool,
+    match_origin_as_fallback: bool,
 }
 
 /// A grant, by which the grants of two versions are compared.
@@ -104,6 +107,7 @@ impl Grants {
             exclude_globs: entry.exclude_globs.clone(),
             all_frames: entry.all_frames,
             match_about_blank: entry.match_about_blank,
+            match_origin_as_fallback: entry.match_origin_as_fallback,
         });
         Self {
             permissions: (manifest.permissions.api.iter())
@@ -153,52 +157,62 @@ enum Rank {
 // NB: webRequestBlocking is told with webRequest, as it only matters with it.
 const FEATURES: &[(&str, Rank, &str)] = &[
     (
-        "webRequestBlocking",
-        Rank::Sensitive,
-        "See, block, and change what websites load",
+        "activeTab",
+        Rank::Other,
+        "Read and change the current page when you use it",
     ),
-    ("webRequest", Rank::Sensitive, "See what websites load"),
-    (
-        "declarativeNetRequestWithHostAccess",
-        Rank::Sensitive,
-        "See, block, and change what websites load",
-    ),
+    ("alarms", Rank::Other, "Schedule tasks"),
+    ("bookmarks", Rank::Sensitive, "Read and change your bookmarks"),
+    ("browsingData", Rank::Sensitive, "Clear your browsing data"),
+    ("clipboardRead", Rank::Sensitive, "Read your clipboard"),
+    ("clipboardWrite", Rank::Other, "Write to your clipboard"),
+    ("contextMenus", Rank::Other, "Add menu items"),
+    ("cookies", Rank::Sensitive, "Read and change cookies"),
     ("declarativeNetRequest", Rank::Sensitive, "Block content on websites"),
     (
         "declarativeNetRequestFeedback",
         Rank::Sensitive,
         "See what websites load",
     ),
+    (
+        "declarativeNetRequestWithHostAccess",
+        Rank::Sensitive,
+        "See, block, and change what websites load",
+    ),
     ("dns", Rank::Sensitive, "Look up the addresses of websites"),
-    ("cookies", Rank::Sensitive, "Read and change cookies"),
-    ("scripting", Rank::Sensitive, "Run scripts on websites"),
-    ("tabs", Rank::Sensitive, "See your open tabs"),
-    ("webNavigation", Rank::Sensitive, "See the pages you visit"),
-    ("history", Rank::Sensitive, "Read and change your history"),
-    ("topSites", Rank::Sensitive, "See your most visited sites"),
-    ("sessions", Rank::Sensitive, "See and reopen recently closed tabs"),
-    ("bookmarks", Rank::Sensitive, "Read and change your bookmarks"),
     ("downloads", Rank::Sensitive, "Download files and manage your downloads"),
-    ("clipboardRead", Rank::Sensitive, "Read your clipboard"),
-    ("browsingData", Rank::Sensitive, "Clear your browsing data"),
+    ("history", Rank::Sensitive, "Read and change your history"),
+    ("identity", Rank::Other, "Ask you to sign in to accounts"),
+    ("idle", Rank::Other, "Know when you’re away"),
+    ("management", Rank::Sensitive, "Manage your other extensions"),
+    ("menus", Rank::Other, "Add menu items"),
+    (
+        "menus.overrideContext",
+        Rank::Other,
+        "Customize the menus of its own pages",
+    ),
+    (
+        "nativeMessaging",
+        Rank::Sensitive,
+        "Exchange messages with other programs on your computer",
+    ),
+    ("notifications", Rank::Other, "Show notifications"),
     ("privacy", Rank::Sensitive, "Change your privacy settings"),
     ("proxy", Rank::Sensitive, "Change how Ladybird connects to the internet"),
-    ("management", Rank::Sensitive, "Manage your other extensions"),
-    (
-        "activeTab",
-        Rank::Other,
-        "Read and change the current page when you use it",
-    ),
-    ("clipboardWrite", Rank::Other, "Write to your clipboard"),
-    ("notifications", Rank::Other, "Show notifications"),
-    ("contextMenus", Rank::Other, "Add menu items"),
-    ("menus", Rank::Other, "Add menu items"),
-    ("alarms", Rank::Other, "Schedule tasks"),
+    ("scripting", Rank::Sensitive, "Run scripts on websites"),
     ("search", Rank::Other, "Run web searches"),
-    ("idle", Rank::Other, "Know when you’re away"),
-    ("identity", Rank::Other, "Ask you to sign in to accounts"),
+    ("sessions", Rank::Sensitive, "See and reopen recently closed tabs"),
     ("storage", Rank::Other, "Save its own data"),
+    ("tabs", Rank::Sensitive, "See your open tabs"),
+    ("topSites", Rank::Sensitive, "See your most visited sites"),
     ("unlimitedStorage", Rank::Other, "Save unlimited data"),
+    ("webNavigation", Rank::Sensitive, "See the pages you visit"),
+    ("webRequest", Rank::Sensitive, "See what websites load"),
+    (
+        "webRequestBlocking",
+        Rank::Sensitive,
+        "See, block, and change what websites load",
+    ),
 ];
 
 // The kinds of data that an extension may share with its developer, by the words that tell the user of them, as
@@ -223,7 +237,15 @@ const DATA_COLLECTION: &[(&str, Rank, &str)] = &[
     ("technicalAndInteraction", Rank::Other, "technical and usage data"),
 ];
 
-const OPTIONAL_ONLY_DATA_COLLECTION: &str = "technicalAndInteraction";
+pub(crate) const OPTIONAL_ONLY_DATA_COLLECTION: &str = "technicalAndInteraction";
+
+pub(crate) fn common_data_collection_permissions() -> Vec<&'static str> {
+    DATA_COLLECTION
+        .iter()
+        .map(|&(name, _, _)| name)
+        .filter(|&name| name != OPTIONAL_ONLY_DATA_COLLECTION)
+        .collect()
+}
 
 /// Whether the manifest may name the kind of data as one that the extension shares with its developer, in its optional
 /// list or in its required one.
@@ -232,9 +254,8 @@ pub(crate) fn is_data_collection_permission(kind: &str, is_optional: bool) -> bo
 }
 
 // The permissions that the browser knows of, which let an extension do nothing that needs telling the user of.
-// NB: The browser starts no other program for an extension, so nativeMessaging lets it talk to none.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/permissions
-const SILENT_PERMISSIONS: &[&str] = &["publicSuffix", "nativeMessaging"];
+const SILENT_PERMISSIONS: &[&str] = &["publicSuffix"];
 
 const ALL_WEBSITES_LINE: &str = "Read and change every website you visit, including what you type";
 
@@ -464,14 +485,16 @@ fn split_by_installed(grants: &Grants, installed: &Grants) -> (Grants, Grants) {
             .push(pattern.clone());
     }
     // NB: A host permission grants every page of the hosts that its pattern matches, in any frame, which includes each
-    //     page that a content script with the same patterns runs in.
+    //     page that a content script with the same patterns runs in. It doesn't grant the documents that origin
+    //     fallback reaches through the origin that created them.
     for scope in &grants.content_scripts {
-        let is_new = !installed_keys.contains(&GrantKey::ContentScript(scope))
-            && (scope.matches.is_empty()
-                || !scope
-                    .matches
-                    .iter()
-                    .all(|pattern| installed_host_patterns.contains(pattern.as_str())));
+        let is_covered_by_hosts = !scope.match_origin_as_fallback
+            && !scope.matches.is_empty()
+            && scope
+                .matches
+                .iter()
+                .all(|pattern| installed_host_patterns.contains(pattern.as_str()));
+        let is_new = !installed_keys.contains(&GrantKey::ContentScript(scope)) && !is_covered_by_hosts;
         if is_new { &mut new } else { &mut kept }
             .content_scripts
             .push(scope.clone());
@@ -652,9 +675,7 @@ mod tests {
 
     #[test]
     fn a_permission_that_grants_nothing_to_tell_has_no_line() {
-        let groups = describe_permissions(&manifest(&with_permissions(
-            r#""publicSuffix", "nativeMessaging", "dns""#,
-        )));
+        let groups = describe_permissions(&manifest(&with_permissions(r#""publicSuffix", "dns""#)));
         assert_eq!(
             groups,
             [PermissionGroup {
@@ -681,7 +702,7 @@ mod tests {
         );
         assert_eq!(
             lines_of(&new_groups, PermissionGroupKind::Sensitive),
-            ["See, block, and change what websites load", "See your open tabs"]
+            ["See your open tabs", "See, block, and change what websites load"]
         );
         assert!(lines_of(&new_groups, PermissionGroupKind::Other).is_empty());
         assert_eq!(
@@ -768,6 +789,14 @@ mod tests {
             (format!(r#"{matches}, "include_globs": ["*help*"]"#), matches.to_owned()),
             (matches.to_owned(), format!(r#"{matches}, "all_frames": true"#)),
             (matches.to_owned(), format!(r#"{matches}, "match_about_blank": true"#)),
+            (
+                matches.to_owned(),
+                format!(r#"{matches}, "match_origin_as_fallback": true"#),
+            ),
+            (
+                format!(r#"{matches}, "match_about_blank": true"#),
+                format!(r#"{matches}, "match_origin_as_fallback": true"#),
+            ),
         ] {
             let (new_groups, kept_groups) = update(&with_content_script(&old), &with_content_script(&new));
             assert_eq!(
@@ -779,6 +808,26 @@ mod tests {
         }
         let entry = with_content_script(&format!(r#"{matches}, "exclude_globs": ["*account*"]"#));
         let (new_groups, _) = update(&entry, &entry);
+        assert!(new_groups.is_empty());
+    }
+
+    #[test]
+    fn an_update_that_adds_origin_fallback_is_new_even_with_access_to_its_hosts() {
+        let script = |entry: &str| {
+            format!(
+                r#"{{ "manifest_version": 3, "name": "T", "version": "1",
+                    "content_scripts": [{{ "js": ["a.js"], "matches": ["https://bank.example/*"]{entry} }}] }}"#
+            )
+        };
+        let fallback = script(r#", "match_origin_as_fallback": true"#);
+        let (new_groups, _) = update(&script(""), &fallback);
+        assert_eq!(
+            lines_of(&new_groups, PermissionGroupKind::Sites),
+            ["Read and change bank.example"]
+        );
+        let (new_groups, _) = update(&fallback, &fallback);
+        assert!(new_groups.is_empty());
+        let (new_groups, _) = update(&script(""), &script(r#", "all_frames": true"#));
         assert!(new_groups.is_empty());
     }
 

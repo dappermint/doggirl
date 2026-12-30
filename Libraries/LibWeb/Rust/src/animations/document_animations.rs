@@ -9,12 +9,14 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use super::animation::{AnimationCell, AnimationHandle, WeakAnimationSet};
-use super::compositor_update::ForcedCompositorFrames;
-use super::effect::{AnimationEffectCell, EffectHandle, WeakEffectSet};
+use super::animated_style_updates::AnimatedStyleUpdates;
+use super::animation::{AnimationCell, AnimationHandle, AnimationKind, WaitsForUpdate, WeakAnimationSet};
+use super::compositor_update::{ForcedCompositorFrames, request_observation_sample, set_needs_animated_style_update};
+use super::effect::{AnimationEffectCell, EffectFlag, EffectHandle, WeakEffectSet};
 use super::named_timelines::NamedTimelines;
 use super::pending_animation_events::PendingAnimationEvents;
 use super::provisional_transitions::ProvisionalTransitions;
+use super::throttling::is_held_in_skipped_contents;
 use super::timeline::TimelineHandle;
 
 /// The animations a document knows of, none of which it keeps alive, and the timelines associated with it, which it
@@ -29,6 +31,10 @@ pub struct DocumentAnimations {
     /// The CSS animations of the elements of the document that follow a named timeline, which look it up again as
     /// the timelines the document declares change.
     following_named_timelines: WeakAnimationSet,
+    /// The animations that a rendering update left as they are, since they are in skipped contents.
+    pub(crate) held_in_skipped_contents: WeakAnimationSet,
+    pub(super) style_updates: Rc<AnimatedStyleUpdates>,
+    pub(crate) last_frame_timestamp: Option<f64>,
     /// The effects whose animated style the next animated style update samples.
     needing_animated_style_update: WeakEffectSet,
     /// The effects asked for an observation sample while an animated style update ran, which they are asked for as it
@@ -51,6 +57,28 @@ pub struct DocumentAnimations {
     pub(crate) in_style_stabilization_epoch: bool,
     /// The timelines the elements of the document declare by name, once an animation looked one up.
     pub(crate) named_timelines: Option<Rc<RefCell<NamedTimelines>>>,
+    /// The rendering update that a CSS animation begins with which is associated with the document now.
+    pub(crate) css_animations_begin: CssAnimationsBegin,
+    /// The CSS animations that began beside a rendering update in flight, and wait for the next one.
+    pub(crate) waiting_for_next_update: WeakAnimationSet,
+    /// Whether a style read may shorten the wait of any of them, as it has not since the last one began to wait.
+    pub(crate) style_read_shortens_waits: bool,
+}
+
+/// The rendering update that a CSS animation which a style update of the document creates now begins with.
+#[expect(dead_code, reason = "C++ constructs the variants")]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CssAnimationsBegin {
+    /// The one that runs, or else the next one.
+    #[default]
+    WithTheUpdate,
+    /// The next one, whose update of the timelines finds the animation: script beside an update in flight had its style
+    /// updated.
+    AfterTheUpdateInFlight,
+    /// The next one, whose style update would have created the animation, had the update in flight not taken in what was
+    /// written beside it.
+    InTheNextUpdate,
 }
 
 /// One of the sets of animations a document knows of.
@@ -62,32 +90,7 @@ pub enum DocumentAnimationSetKind {
     FollowingNamedTimelines,
 }
 
-/// One of the sets of effects a document knows of.
-#[expect(dead_code, reason = "C++ constructs the variants")]
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum DocumentEffectSetKind {
-    /// The effects whose animated style the next animated style update samples.
-    NeedingAnimatedStyleUpdate,
-    /// The effects to ask for an observation sample as the current animated style update finishes.
-    NeedingAnimatedStyleUpdateAfterCurrentUpdate,
-    /// The effects dirtied beside the transaction of a style update that flew, which the next style update samples.
-    SetAsideWhileFlownStyleUpdateDrains,
-}
-
 impl DocumentAnimations {
-    pub(crate) fn effect_set_mut(&mut self, kind: DocumentEffectSetKind) -> &mut WeakEffectSet {
-        match kind {
-            DocumentEffectSetKind::NeedingAnimatedStyleUpdate => &mut self.needing_animated_style_update,
-            DocumentEffectSetKind::NeedingAnimatedStyleUpdateAfterCurrentUpdate => {
-                &mut self.needing_animated_style_update_after_current_update
-            }
-            DocumentEffectSetKind::SetAsideWhileFlownStyleUpdateDrains => {
-                &mut self.needing_animated_style_update_beside_flown_style_update
-            }
-        }
-    }
-
     /// Begins the outermost style stabilization epoch, during which the document has created no animations and queued
     /// no events yet.
     pub(crate) fn begin_style_stabilization_epoch(&mut self) {
@@ -126,8 +129,53 @@ impl DocumentAnimations {
     /// `in_style_stabilization_epoch`.
     pub(crate) fn associate(&mut self, animation: &AnimationHandle, in_style_stabilization_epoch: bool) {
         self.associated.insert(animation);
+        if self.css_animations_begin != CssAnimationsBegin::WithTheUpdate
+            && matches!(animation.borrow().kind(), AnimationKind::CssAnimation(_))
+        {
+            animation.borrow_mut().waits_for_update = match self.css_animations_begin {
+                CssAnimationsBegin::InTheNextUpdate => WaitsForUpdate::EndOfNext,
+                _ => WaitsForUpdate::EndOfThis,
+            };
+            self.waiting_for_next_update.insert(animation);
+            self.style_read_shortens_waits = true;
+        }
         if in_style_stabilization_epoch {
             self.created_in_stabilization_epoch.insert(animation);
+        }
+    }
+
+    /// Has the CSS animations that wait for the end of the next rendering update wait only for the end of the one in
+    /// flight, if any, as a style read between the two updates would have created them.
+    pub(crate) fn note_style_read(&mut self) {
+        if !std::mem::take(&mut self.style_read_shortens_waits) {
+            return;
+        }
+        for animation in self.waiting_for_next_update.iter() {
+            let waits_for_update = match animation.borrow().waits_for_update {
+                WaitsForUpdate::EndOfNext => WaitsForUpdate::EndOfThis,
+                WaitsForUpdate::EndOfNextOnly => WaitsForUpdate::No,
+                waits_for_update => waits_for_update,
+            };
+            animation.borrow_mut().waits_for_update = waits_for_update;
+        }
+    }
+
+    /// Has the CSS animations that wait for the end of a rendering update of the document know that one ends.
+    pub(crate) fn note_end_of_rendering_update(&mut self) {
+        self.css_animations_begin = CssAnimationsBegin::WithTheUpdate;
+        if self.waiting_for_next_update.entry_count() == 0 {
+            return;
+        }
+        for animation in std::mem::take(&mut self.waiting_for_next_update).alive() {
+            let waits_for_update = match animation.borrow().waits_for_update {
+                WaitsForUpdate::EndOfNext => WaitsForUpdate::EndOfNextOnly,
+                _ => WaitsForUpdate::No,
+            };
+            animation.borrow_mut().waits_for_update = waits_for_update;
+            if waits_for_update != WaitsForUpdate::No {
+                self.waiting_for_next_update.insert(&animation);
+                self.style_read_shortens_waits = true;
+            }
         }
     }
 
@@ -141,21 +189,37 @@ impl DocumentAnimations {
                 .remove(effect);
         }
         self.associated.remove(animation);
+        self.held_in_skipped_contents.remove(animation);
+    }
+
+    /// Has the animations of contents that are no longer skipped run again from the next rendering update on, which this
+    /// asks for.
+    ///
+    /// # Safety
+    /// `this` must be what a live document knows of animations, which asking for a sample reaches.
+    pub(crate) unsafe fn resume_animations_in_shown_contents(this: *mut Self) {
+        // SAFETY: Guaranteed by the caller, and the borrow ends here.
+        let held = unsafe { &mut *this }.held_in_skipped_contents.alive();
+        for animation in &held {
+            if is_held_in_skipped_contents(animation) {
+                continue;
+            }
+            // SAFETY: As above.
+            unsafe { &mut *this }.held_in_skipped_contents.remove(animation);
+            let effect = animation.borrow().effect().cloned();
+            if let Some(effect) = effect {
+                // NB: The next rendering update sends the events the animation owes, whatever listener is added before.
+                effect
+                    .borrow_mut()
+                    .set_flag(EffectFlag::PerFrameAnimationTickWasSkipped, false);
+                set_needs_animated_style_update(&effect);
+            }
+        }
     }
 
     /// The animations associated with the elements of the document that are alive.
     pub(crate) fn associated_animations(&mut self) -> Vec<AnimationHandle> {
         self.associated.alive()
-    }
-
-    /// Whether the document has neither associated animations nor provisional transitions.
-    pub(crate) fn has_no_animations_or_provisional_transitions(&self) -> bool {
-        self.associated.entry_count() == 0 && self.provisional_transitions.is_empty()
-    }
-
-    /// Whether the document has any provisional transitions in the current stabilization epoch.
-    pub(crate) fn has_any_provisional_transitions(&self) -> bool {
-        !self.provisional_transitions.is_empty()
     }
 
     /// The effects whose animated style the next animated style update samples.
@@ -166,6 +230,28 @@ impl DocumentAnimations {
     /// The effects asked for an observation sample while an animated style update ran.
     pub(crate) fn needing_animated_style_update_after_current_update(&mut self) -> &mut WeakEffectSet {
         &mut self.needing_animated_style_update_after_current_update
+    }
+
+    pub(super) fn forget_effects_needing_animated_style_update(&mut self) {
+        self.needing_animated_style_update.take_each(|_| {});
+        self.needing_animated_style_update_after_current_update
+            .take_each(|_| {});
+    }
+
+    /// Asks for an observation sample of each effect that asked for one while the animated style update that finishes
+    /// ran.
+    ///
+    /// # Safety
+    /// `this` must be what a live document knows of animations, which asking for a sample reaches.
+    pub(super) unsafe fn request_samples_asked_for_during_update(this: *mut Self) {
+        let mut effects = Vec::new();
+        // SAFETY: Guaranteed by the caller, and the borrow ends here.
+        unsafe { &mut *this }
+            .needing_animated_style_update_after_current_update
+            .take_each(|effect| effects.push(effect.clone()));
+        for effect in &effects {
+            request_observation_sample(effect);
+        }
     }
 
     /// Sets aside the effects the next animated style update samples while the transaction of a style update that

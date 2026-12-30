@@ -47,6 +47,7 @@ use crate::layout::primitive_string::PrimitiveString;
 use crate::layout::realm::Realm;
 use crate::layout::shape::{Shape, WatchpointSet};
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::environment_shape::EnvironmentShape;
 use crate::runtime::intrinsics::{RealmIntrinsicObjectId, RealmIntrinsicShapeId};
@@ -576,7 +577,7 @@ impl TemplateExecutableFlags {
             formal_parameter_count: shared.formal_parameter_count(),
             uses_this: shared.uses_this(),
             has_own_new_target: !shared.is_arrow_function(),
-            has_instance_elements: function.has_class_data(),
+            has_instance_elements: function.fields_count() != 0 || function.private_methods_count() != 0,
             keeps_own_environments: executable.keeps_own_environments(),
             function_environment_needed: function.function_environment_needed(),
             mapped_arguments_alias_parameters: !shared.mapped_argument_names().is_empty(),
@@ -590,7 +591,7 @@ impl TemplateExecutableFlags {
             && self.formal_parameter_count == shared.formal_parameter_count()
             && self.uses_this == shared.uses_this()
             && self.has_own_new_target == !shared.is_arrow_function()
-            && self.has_instance_elements == function.has_class_data()
+            && self.has_instance_elements == (function.fields_count() != 0 || function.private_methods_count() != 0)
             && self.keeps_own_environments == executable.keeps_own_environments()
             && self.function_environment_needed == function.function_environment_needed()
             && self.mapped_arguments_alias_parameters == !shared.mapped_argument_names().is_empty()
@@ -657,11 +658,18 @@ enum WatchedSlotExpectedValue {
 #[derive(Clone)]
 enum RelinkWatchpoint {
     ArrayIteratorReturn,
-    IntrinsicObjectPrototypeChainValidity(RealmIntrinsicObjectId),
-    EmbeddedObjectPrototypeChainValidity(u32),
+    IntrinsicObjectPrototypeChainValidity {
+        holder_id: RealmIntrinsicObjectId,
+        chain_fp: u64,
+    },
+    EmbeddedObjectPrototypeChainValidity {
+        obj_idx: u32,
+        chain_fp: u64,
+    },
     EmbeddedShapePrototypeChainValidity {
         shape_cell_idx: u32,
         use_prototype: bool,
+        chain_fp: u64,
     },
     WatchedSlot {
         owner: WatchedSlotOwner,
@@ -859,6 +867,7 @@ enum RelinkDependency {
 
 /// GC-free compiled JIT template shared across realms via `ExecutableData`.
 pub(crate) struct JitTemplate {
+    owner: Weak<()>,
     code: Box<[u8]>,
     data_offset: u32,
     site_index_frame_offset: i32,
@@ -910,7 +919,10 @@ impl JitTemplate {
 
 fn note_relink_miss(target_executable: &Executable, template: &JitTemplate) {
     if !template.had_hit.load(Ordering::Relaxed) {
-        let misses = template.consecutive_misses.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let misses = template
+            .consecutive_misses
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         if misses >= 4 {
             target_executable.code().clear_jit_template();
             target_executable.code().mark_jit_template_skipped();
@@ -1003,7 +1015,10 @@ fn shape_own_fingerprint(vm: &Vm, shape: Gc<Shape>) -> Option<u64> {
             ok = false;
             return ControlFlow::Break(());
         };
-        hash = fnv_mix(next, (u64::from(metadata.offset) << 8) | u64::from(metadata.attributes.bits()));
+        hash = fnv_mix(
+            next,
+            (u64::from(metadata.offset) << 8) | u64::from(metadata.attributes.bits()),
+        );
         ControlFlow::Continue(())
     });
     let result = ok.then_some(hash);
@@ -1116,7 +1131,11 @@ fn capture_shape_recipe(vm: &Vm, shape: Gc<Shape>, realm: Gc<Realm>) -> Option<S
 
 /// Checks whether `shape` is a pure transition chain starting from `base_shape`.
 fn capture_shape_steps_from(vm: &Vm, shape: Gc<Shape>, base_shape: Gc<Shape>) -> Option<Box<[ShapeStep]>> {
-    if shape == base_shape || shape.is_dictionary() || shape.is_prototype_shape() || shape.prototype() != base_shape.prototype() {
+    if shape == base_shape
+        || shape.is_dictionary()
+        || shape.is_prototype_shape()
+        || shape.prototype() != base_shape.prototype()
+    {
         return None;
     }
     let mut reversed_steps = Vec::new();
@@ -1153,7 +1172,11 @@ fn capture_shape_steps_from(vm: &Vm, shape: Gc<Shape>, base_shape: Gc<Shape>) ->
 
 /// Checks whether `shape` is a pure transition chain starting from an empty shape whose prototype is `proto`.
 fn capture_shape_steps_from_empty_proto(vm: &Vm, shape: Gc<Shape>, proto: Gc<Object>) -> Option<Box<[ShapeStep]>> {
-    if shape.is_dictionary() || shape.is_prototype_shape() || shape.has_parameter_map() || shape.prototype() != Some(proto) {
+    if shape.is_dictionary()
+        || shape.is_prototype_shape()
+        || shape.has_parameter_map()
+        || shape.prototype() != Some(proto)
+    {
         return None;
     }
     let mut reversed_steps = Vec::new();
@@ -1214,7 +1237,7 @@ fn replay_shape_steps(vm: &Vm, mut shape: Gc<Shape>, steps: &[ShapeStep]) -> Opt
 fn array_iterator_next_builtin(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<FunctionObject>> {
     let next = realm
         .array_iterator_prototype()
-        .get_without_side_effects(vm, &vm.names.next);
+        .get_without_side_effects(vm, &NAMES.next);
     if !next.is_function() {
         return None;
     }
@@ -1259,29 +1282,35 @@ fn match_prototype_property_entry(
     }
     if val.is_accessor() {
         let acc = val.as_accessor();
-        if acc.getter_if_made().is_some_and(|g| g.upcast::<CellHeader>() == target_cell) {
+        if acc
+            .getter_if_made()
+            .is_some_and(|g| g.upcast::<CellHeader>() == target_cell)
+        {
             return Some(AccessorKind::Getter);
         }
-        if acc.setter_if_made().is_some_and(|s| s.upcast::<CellHeader>() == target_cell) {
+        if acc
+            .setter_if_made()
+            .is_some_and(|s| s.upcast::<CellHeader>() == target_cell)
+        {
             return Some(AccessorKind::Setter);
         }
     }
     None
 }
 
-fn extract_prototype_property_cell(
-    proto: Gc<Object>,
-    offset: u32,
-    kind: AccessorKind,
-) -> Option<Gc<CellHeader>> {
+fn extract_prototype_property_cell(proto: Gc<Object>, offset: u32, kind: AccessorKind) -> Option<Gc<CellHeader>> {
     if proto.shape().is_dictionary() || offset >= proto.shape().property_count() {
         return None;
     }
     let val = proto.get_direct(offset);
     match kind {
         AccessorKind::Data => val.is_cell().then(|| val.as_cell()),
-        AccessorKind::Getter => val.is_accessor().then(|| val.as_accessor().getter_if_made().map(Gc::upcast))?,
-        AccessorKind::Setter => val.is_accessor().then(|| val.as_accessor().setter_if_made().map(Gc::upcast))?,
+        AccessorKind::Getter => val
+            .is_accessor()
+            .then(|| val.as_accessor().getter_if_made().map(Gc::upcast))?,
+        AccessorKind::Setter => val
+            .is_accessor()
+            .then(|| val.as_accessor().setter_if_made().map(Gc::upcast))?,
     }
 }
 
@@ -1308,11 +1337,8 @@ fn find_inlined_callee_source(
             None
         };
         if let Some(caller_func) = caller_func
-            && let Some(coord) = find_captured_binding_coordinate(
-                &snapshot_entries[caller_idx].executable,
-                caller_func,
-                target_cell,
-            )
+            && let Some(coord) =
+                find_captured_binding_coordinate(&snapshot_entries[caller_idx].executable, caller_func, target_cell)
         {
             return Some(InlinedCalleeSource::CapturedBinding {
                 caller_exec_idx: caller_idx as u32,
@@ -1327,7 +1353,7 @@ fn find_inlined_callee_source(
         }
         let caller_exec = snapshot_entries[caller_idx].executable;
         if let Some(feedback) = caller_exec.feedback() {
-            for (slot_idx, call) in feedback.call().iter().enumerate() {
+            for (slot_idx, call) in feedback.call_sites().enumerate() {
                 if call.target() == Some(target_cell) {
                     return Some(InlinedCalleeSource::CallFeedback {
                         caller_exec_idx: caller_idx as u32,
@@ -1345,8 +1371,7 @@ fn find_inlined_callee_source(
             }
         }
         for (cache_idx, cache) in caller_exec.property_lookup_caches().iter().enumerate() {
-            for raw_entry in cache.entries() {
-                let entry = raw_entry.get();
+            for entry in cache.entries() {
                 if let Some(accessor_kind) = match_prototype_property_entry(&entry, target_cell)
                     && let Some(shape_key) = entry.shape
                     && let Some(receiver_chain_fp) = shape_chain_fingerprint(vm, shape_key.shape, source_realm)
@@ -1423,7 +1448,12 @@ fn find_in_intrinsic_holder_slots(
     vm: &Vm,
     source_realm: Gc<Realm>,
     target_cell: Gc<CellHeader>,
-) -> Option<(RealmIntrinsicObjectId, RecipePropertyKey, AccessorKind, ExpectedPropertyValue)> {
+) -> Option<(
+    RealmIntrinsicObjectId,
+    RecipePropertyKey,
+    AccessorKind,
+    ExpectedPropertyValue,
+)> {
     let expected = ExpectedPropertyValue::capture(vm, target_cell, source_realm)?;
     let realm_key = source_realm.as_ptr() as usize;
     let intrinsics = source_realm.intrinsics();
@@ -1553,31 +1583,37 @@ fn classify_watchpoint(
                 return Some(RelinkWatchpoint::EmbeddedShapePrototypeChainValidity {
                     shape_cell_idx: idx as u32,
                     use_prototype: false,
+                    chain_fp: shape_chain_fingerprint(vm, shape, source_realm)?,
                 });
             }
-            if shape
-                .prototype()
-                .and_then(|proto| proto.shape().prototype_chain_validity())
-                == Some(ws)
+            if let Some(proto) = shape.prototype()
+                && proto.shape().prototype_chain_validity() == Some(ws)
             {
                 return Some(RelinkWatchpoint::EmbeddedShapePrototypeChainValidity {
                     shape_cell_idx: idx as u32,
                     use_prototype: true,
+                    chain_fp: shape_chain_fingerprint(vm, proto.shape(), source_realm)?,
                 });
             }
         }
         if let Some(obj) = cell.downcast::<Object>()
             && obj.shape().prototype_chain_validity() == Some(ws)
         {
-            return Some(RelinkWatchpoint::EmbeddedObjectPrototypeChainValidity(idx as u32));
+            return Some(RelinkWatchpoint::EmbeddedObjectPrototypeChainValidity {
+                obj_idx: idx as u32,
+                chain_fp: shape_chain_fingerprint(vm, obj.shape(), source_realm)?,
+            });
         }
     }
     // 2. Prototype chain validity of an already-created intrinsic holder object.
     let intrinsics = source_realm.intrinsics();
-    if let Some(holder_id) = intrinsics.find_in_created_intrinsic_holders(|id, holder| {
-        (holder.shape().prototype_chain_validity() == Some(ws)).then_some(id)
+    if let Some((holder_id, shape)) = intrinsics.find_in_created_intrinsic_holders(|id, holder| {
+        (holder.shape().prototype_chain_validity() == Some(ws)).then_some((id, holder.shape()))
     }) {
-        return Some(RelinkWatchpoint::IntrinsicObjectPrototypeChainValidity(holder_id));
+        return Some(RelinkWatchpoint::IntrinsicObjectPrototypeChainValidity {
+            holder_id,
+            chain_fp: shape_chain_fingerprint(vm, shape, source_realm)?,
+        });
     }
 
     let make_watched_slot = |owner: WatchedSlotOwner, owner_obj: Gc<Object>, offset: u32| -> Option<RelinkWatchpoint> {
@@ -1694,6 +1730,11 @@ pub(crate) fn capture_template(
     let artifact = compiled.artifact();
     let entries = &snapshot_executables.entries;
     let mut used_execs = find_used_snapshot_executables(artifact, entries.len());
+    // Some inlined bytecode and property keys are used directly without a corresponding exit frame.
+    // Require the same ExecutableData for those too before reusing their raw addresses.
+    for &executable in &*compiled.required_executables {
+        *used_execs.get_mut(executable as usize)? = true;
+    }
     for &(_, reference) in &*compiled.executable_addresses {
         if let ExecutableAddress::PropertyCache { executable, .. } = reference {
             *used_execs.get_mut(executable as usize)? = true;
@@ -1921,7 +1962,12 @@ pub(crate) fn capture_template(
                     expected,
                 });
             }
-            Dependency::GlobalBindingUnassigned { .. } => {
+            // These depend on storage or assignment history specific to the source realm. Compile
+            // afresh until a template can validate the corresponding target dependencies.
+            Dependency::GlobalBindingUnassigned { .. }
+            | Dependency::CapturedBindingUnassigned { .. }
+            | Dependency::OnlyClosure(_)
+            | Dependency::TypedArrayStorage { .. } => {
                 inc(&stats.skip_dep_unresolved);
                 return None;
             }
@@ -1963,6 +2009,7 @@ pub(crate) fn capture_template(
     }
 
     Some(Arc::new(JitTemplate {
+        owner: Arc::downgrade(&vm.jit.template_owner),
         code: compiled.code[..].to_vec().into_boxed_slice(),
         data_offset: compiled.data_offset,
         site_index_frame_offset: compiled.site_index_frame_offset,
@@ -2169,8 +2216,7 @@ fn classify_primary_cell(
                 continue;
             }
             for (cache_idx, cache) in entry.executable.property_lookup_caches().iter().enumerate() {
-                for raw_entry in cache.entries() {
-                    let data = raw_entry.get();
+                for data in cache.entries() {
                     if data.entry_type == PropertyLookupCacheEntryType::Empty {
                         continue;
                     }
@@ -2209,8 +2255,7 @@ fn classify_primary_cell(
                 continue;
             }
             for (cache_idx, cache) in entry.executable.property_lookup_caches().iter().enumerate() {
-                for raw_entry in cache.entries() {
-                    let data = raw_entry.get();
+                for data in cache.entries() {
                     if data.prototype == Some(obj)
                         && let Some(shape_key) = data.shape
                         && let Some(receiver_chain_fp) = shape_chain_fingerprint(vm, shape_key.shape, source_realm)
@@ -2236,7 +2281,7 @@ fn classify_primary_cell(
                 continue;
             }
             if let Some(feedback) = entry.executable.feedback() {
-                for (call_slot, call) in feedback.call().iter().enumerate() {
+                for (call_slot, call) in feedback.call_sites().enumerate() {
                     if call.target() == Some(cell) {
                         return Some(RelinkCell::CallFeedbackNative {
                             exec_idx: exec_idx as u32,
@@ -2269,7 +2314,7 @@ fn classify_primary_cell(
                 continue;
             }
             if let Some(feedback) = entry.executable.feedback() {
-                for (call_slot, call) in feedback.call().iter().enumerate() {
+                for (call_slot, call) in feedback.call_sites().enumerate() {
                     if call.target() == Some(cell) {
                         return Some(RelinkCell::CallFeedbackJsFunction {
                             exec_idx: exec_idx as u32,
@@ -2302,7 +2347,7 @@ fn classify_primary_cell(
                 continue;
             }
             if let Some(feedback) = entry.executable.feedback() {
-                for (call_slot, call) in feedback.call().iter().enumerate() {
+                for (call_slot, call) in feedback.call_sites().enumerate() {
                     for (forwarded, candidate) in [(false, call.target()), (true, call.forwarded_target())] {
                         if let Some(c) = candidate
                             && let Some(obj) = c.downcast::<Object>()
@@ -2348,7 +2393,7 @@ fn classify_primary_cell(
             }
             for (cache_idx, cache) in entry.executable.property_lookup_caches().iter().enumerate() {
                 for raw_entry in cache.entries() {
-                    let key_bits = raw_entry.key.get();
+                    let key_bits = raw_entry.key;
                     if key_bits != 0 && Value::from_bits(key_bits).as_cell() == cell {
                         return Some(RelinkCell::PropertyCacheKey {
                             exec_idx: exec_idx as u32,
@@ -2560,9 +2605,15 @@ fn find_property_on_object(
             Some(AccessorKind::Data)
         } else if val.is_accessor() {
             let acc = val.as_accessor();
-            if acc.getter_if_made().is_some_and(|g| g.upcast::<CellHeader>() == target_cell) {
+            if acc
+                .getter_if_made()
+                .is_some_and(|g| g.upcast::<CellHeader>() == target_cell)
+            {
                 Some(AccessorKind::Getter)
-            } else if acc.setter_if_made().is_some_and(|s| s.upcast::<CellHeader>() == target_cell) {
+            } else if acc
+                .setter_if_made()
+                .is_some_and(|s| s.upcast::<CellHeader>() == target_cell)
+            {
                 Some(AccessorKind::Setter)
             } else {
                 None
@@ -2619,7 +2670,12 @@ fn resolve_inlined_callee(
             forwarded,
         } => {
             let caller = (*resolved_execs.get(*caller_exec_idx as usize)?)?;
-            let call = caller.feedback()?.call().get(*call_slot as usize)?;
+            let feedback = caller.feedback()?;
+            let slot = u16::try_from(*call_slot).ok()?;
+            if usize::from(slot) >= feedback.call().len() {
+                return None;
+            }
+            let call = feedback.call_site(slot);
             if *forwarded {
                 call.forwarded_target()?
             } else {
@@ -2637,8 +2693,7 @@ fn resolve_inlined_callee(
             let caller = (*resolved_execs.get(*caller_exec_idx as usize)?)?;
             let cache = caller.property_lookup_caches().get(*cache_idx as usize)?;
             let mut found = None;
-            for raw_entry in cache.entries() {
-                let data = raw_entry.get();
+            for data in cache.entries() {
                 if data.entry_type != *entry_type || data.property_offset != *property_offset {
                     continue;
                 }
@@ -2700,30 +2755,40 @@ fn resolve_watchpoint(
     resolved_cells: &[Option<Gc<CellHeader>>],
 ) -> Option<Gc<WatchpointSet>> {
     let intrinsics = target_realm.intrinsics();
+    // A fresh watchpoint only covers future changes. The chain may already have changed since
+    // capture, for instance by gaining an inherited setter for a property the code adds directly.
+    let chain_validity = |shape: Gc<Shape>, expected: u64| {
+        if shape_chain_fingerprint(vm, shape, target_realm) != Some(expected) {
+            return None;
+        }
+        shape.prototype_chain_validity()
+    };
     let ws = match spec {
         RelinkWatchpoint::ArrayIteratorReturn => target_realm
             .array_iterator_return_watchpoint_set
             .get()
             .filter(|ws| ws.is_valid())?,
-        RelinkWatchpoint::IntrinsicObjectPrototypeChainValidity(holder_id) => {
+        RelinkWatchpoint::IntrinsicObjectPrototypeChainValidity { holder_id, chain_fp } => {
             let holder = intrinsics.resolve_intrinsic_object(vm, *holder_id)?;
             holder.convert_to_prototype_if_needed(vm);
-            holder.shape().prototype_chain_validity()?
+            chain_validity(holder.shape(), *chain_fp)?
         }
-        RelinkWatchpoint::EmbeddedObjectPrototypeChainValidity(obj_idx) => {
+        RelinkWatchpoint::EmbeddedObjectPrototypeChainValidity { obj_idx, chain_fp } => {
             let obj = (*resolved_cells.get(*obj_idx as usize)?)?.downcast::<Object>()?;
-            obj.shape().prototype_chain_validity()?
+            chain_validity(obj.shape(), *chain_fp)?
         }
         RelinkWatchpoint::EmbeddedShapePrototypeChainValidity {
             shape_cell_idx,
             use_prototype,
+            chain_fp,
         } => {
             let shape = (*resolved_cells.get(*shape_cell_idx as usize)?)?.downcast::<Shape>()?;
-            if *use_prototype {
-                shape.prototype()?.shape().prototype_chain_validity()?
+            let holder = if *use_prototype {
+                shape.prototype()?.shape()
             } else {
-                shape.prototype_chain_validity()?
-            }
+                shape
+            };
+            chain_validity(holder, *chain_fp)?
         }
         RelinkWatchpoint::WatchedSlot {
             owner,
@@ -2737,9 +2802,7 @@ fn resolve_watchpoint(
                     obj.convert_to_prototype_if_needed(vm);
                     obj
                 }
-                WatchedSlotOwner::EmbeddedCell(idx) => {
-                    (*resolved_cells.get(*idx as usize)?)?.downcast::<Object>()?
-                }
+                WatchedSlotOwner::EmbeddedCell(idx) => (*resolved_cells.get(*idx as usize)?)?.downcast::<Object>()?,
                 WatchedSlotOwner::ShapeProtoChain {
                     shape_cell_idx,
                     proto_depth,
@@ -2816,8 +2879,8 @@ fn resolve_relink_cell(
             }
             let sfd = exec.shared_function_data(*sfd_idx);
             if *mark_many_closures && sfd.closure_count() != ClosureCount::Many {
-                sfd.note_closure_created();
-                sfd.note_closure_created();
+                sfd.note_closure_created(vm);
+                sfd.note_closure_created(vm);
             }
             Some(sfd.upcast())
         }
@@ -2892,7 +2955,9 @@ fn resolve_relink_cell(
                 ShapeRoot::IntrinsicShape(id) => intrinsics.resolve_intrinsic_shape(vm, id)?,
                 ShapeRoot::EmptyWithIntrinsicPrototype(proto_id) => {
                     let proto = intrinsics.resolve_intrinsic_object(vm, proto_id)?;
-                    intrinsics.empty_object_shape().create_prototype_transition(vm, Some(proto))
+                    intrinsics
+                        .empty_object_shape()
+                        .create_prototype_transition(vm, Some(proto))
                 }
             };
             replay_shape_steps(vm, root, &recipe.steps).map(Gc::upcast)
@@ -2924,8 +2989,7 @@ fn resolve_relink_cell(
         } => {
             let exec = (*resolved_execs.get(*exec_idx as usize)?)?;
             let cache = exec.property_lookup_caches().get(*cache_idx as usize)?;
-            for raw_entry in cache.entries() {
-                let data = raw_entry.get();
+            for data in cache.entries() {
                 if data.entry_type != *entry_type
                     || data.property_offset != *property_offset
                     || data.writes_data_property != *writes_data_property
@@ -2955,8 +3019,7 @@ fn resolve_relink_cell(
         } => {
             let exec = (*resolved_execs.get(*exec_idx as usize)?)?;
             let cache = exec.property_lookup_caches().get(*cache_idx as usize)?;
-            for raw_entry in cache.entries() {
-                let data = raw_entry.get();
+            for data in cache.entries() {
                 if data.entry_type != *entry_type || data.property_offset != *property_offset {
                     continue;
                 }
@@ -2981,8 +3044,17 @@ fn resolve_relink_cell(
             signature,
         } => {
             let exec = (*resolved_execs.get(*exec_idx as usize)?)?;
-            let call = exec.feedback()?.call().get(*call_slot as usize)?;
-            let candidate = if *forwarded { call.forwarded_target()? } else { call.target()? };
+            let feedback = exec.feedback()?;
+            let slot = u16::try_from(*call_slot).ok()?;
+            if usize::from(slot) >= feedback.call().len() {
+                return None;
+            }
+            let call = feedback.call_site(slot);
+            let candidate = if *forwarded {
+                call.forwarded_target()?
+            } else {
+                call.target()?
+            };
             signature.matches(vm, candidate, target_realm).then_some(candidate)
         }
         RelinkCell::CallFeedbackJsFunction {
@@ -2994,8 +3066,17 @@ fn resolve_relink_cell(
         } => {
             let expected_code = expected_code.upgrade()?;
             let exec = (*resolved_execs.get(*exec_idx as usize)?)?;
-            let call = exec.feedback()?.call().get(*call_slot as usize)?;
-            let candidate = if *forwarded { call.forwarded_target()? } else { call.target()? };
+            let feedback = exec.feedback()?;
+            let slot = u16::try_from(*call_slot).ok()?;
+            if usize::from(slot) >= feedback.call().len() {
+                return None;
+            }
+            let call = feedback.call_site(slot);
+            let candidate = if *forwarded {
+                call.forwarded_target()?
+            } else {
+                call.target()?
+            };
             let func = as_ecmascript_function_object(candidate.downcast::<Object>()?)?;
             if func.realm() != Some(target_realm) {
                 return None;
@@ -3015,8 +3096,17 @@ fn resolve_relink_cell(
         } => {
             let expected_code = expected_code.upgrade()?;
             let exec = (*resolved_execs.get(*exec_idx as usize)?)?;
-            let call = exec.feedback()?.call().get(*call_slot as usize)?;
-            let candidate = if *forwarded { call.forwarded_target()? } else { call.target()? };
+            let feedback = exec.feedback()?;
+            let slot = u16::try_from(*call_slot).ok()?;
+            if usize::from(slot) >= feedback.call().len() {
+                return None;
+            }
+            let call = feedback.call_site(slot);
+            let candidate = if *forwarded {
+                call.forwarded_target()?
+            } else {
+                call.target()?
+            };
             let func = as_ecmascript_function_object(candidate.downcast::<Object>()?)?;
             if func.realm() != Some(target_realm) {
                 return None;
@@ -3035,7 +3125,7 @@ fn resolve_relink_cell(
             let exec = (*resolved_execs.get(*exec_idx as usize)?)?;
             let cache = exec.property_lookup_caches().get(*cache_idx as usize)?;
             for raw_entry in cache.entries() {
-                let key_bits = raw_entry.key.get();
+                let key_bits = raw_entry.key;
                 if key_bits == 0 {
                     continue;
                 }
@@ -3059,16 +3149,19 @@ fn resolve_relink_cell(
             expected_code,
         } => {
             let expected_code = expected_code.upgrade()?;
-            let func = as_ecmascript_function_object((*resolved_cells.get(*func_cell_idx as usize)?)?.downcast::<Object>()?)?;
+            let func =
+                as_ecmascript_function_object((*resolved_cells.get(*func_cell_idx as usize)?)?.downcast::<Object>()?)?;
             let exec = func.shared_data().executable()?;
             Arc::ptr_eq(exec.code(), &expected_code).then(|| exec.upcast())
         }
         RelinkCell::JsFunctionSharedData(func_cell_idx) => {
-            let func = as_ecmascript_function_object((*resolved_cells.get(*func_cell_idx as usize)?)?.downcast::<Object>()?)?;
+            let func =
+                as_ecmascript_function_object((*resolved_cells.get(*func_cell_idx as usize)?)?.downcast::<Object>()?)?;
             Some(func.shared_data().upcast())
         }
         RelinkCell::JsFunctionEnvironment(func_cell_idx) => {
-            let func = as_ecmascript_function_object((*resolved_cells.get(*func_cell_idx as usize)?)?.downcast::<Object>()?)?;
+            let func =
+                as_ecmascript_function_object((*resolved_cells.get(*func_cell_idx as usize)?)?.downcast::<Object>()?)?;
             func.environment().map(Gc::upcast)
         }
         RelinkCell::SharedDataExecutable {
@@ -3097,8 +3190,7 @@ fn resolve_relink_cell(
         } => {
             let shape = (*resolved_cells.get(*shape_cell_idx as usize)?)?.downcast::<Shape>()?;
             let proto = shape.prototype()?;
-            (shape_chain_fingerprint(vm, proto.shape(), target_realm) == Some(*proto_shape_fp))
-                .then(|| proto.upcast())
+            (shape_chain_fingerprint(vm, proto.shape(), target_realm) == Some(*proto_shape_fp)).then(|| proto.upcast())
         }
         RelinkCell::ObjectShape {
             object_cell_idx,
@@ -3140,7 +3232,9 @@ fn resolve_relink_cell(
             let cell = extract_prototype_property_cell(holder, *expected_offset, *accessor_kind)?;
             expected.matches(vm, cell, target_realm).then_some(cell)
         }
-        RelinkCell::Watchpoint(ws_spec) => resolve_watchpoint(vm, ws_spec, target_realm, resolved_cells).map(Gc::upcast),
+        RelinkCell::Watchpoint(ws_spec) => {
+            resolve_watchpoint(vm, ws_spec, target_realm, resolved_cells).map(Gc::upcast)
+        }
     }
 }
 
@@ -3155,6 +3249,11 @@ pub(crate) fn try_relink_and_install(
     compile_wait_budget: i32,
 ) -> bool {
     if vm.debugging_enabled() || target_executable.jit_compile_state() != CompileState::None {
+        return false;
+    }
+    // ExecutableData is shareable across VMs. Code embeds pointers to this VM's stubs and
+    // caches, so only its other realms may reuse it, even if a later VM reuses its address.
+    if template.owner.as_ptr() != Arc::as_ptr(&vm.jit.template_owner) {
         return false;
     }
     let stats = &vm.jit.template_stats;
@@ -3353,11 +3452,19 @@ fn try_relink_and_install_inner(
             RelinkDependency::NoHtmlDdaObjects => (Dependency::NoHtmlDdaObjects, false, false),
             RelinkDependency::StableShapeEmbedded(cell_idx) => {
                 let cell = resolved_cells[*cell_idx as usize].expect("all embedded cells resolved");
-                (Dependency::StableShape(CellId::from_address(cell.as_ptr() as u64)), true, false)
+                (
+                    Dependency::StableShape(CellId::from_address(cell.as_ptr() as u64)),
+                    true,
+                    false,
+                )
             }
             RelinkDependency::StableShapeAux(aux_idx) => {
                 let cell = resolved_aux[*aux_idx as usize];
-                (Dependency::StableShape(CellId::from_address(cell.as_ptr() as u64)), true, false)
+                (
+                    Dependency::StableShape(CellId::from_address(cell.as_ptr() as u64)),
+                    true,
+                    false,
+                )
             }
             RelinkDependency::Watchpoint(ws_spec) => {
                 let Some(ws) = resolve_watchpoint(vm, ws_spec, target_realm, &resolved_cells) else {
@@ -3398,10 +3505,7 @@ fn try_relink_and_install_inner(
 
     let target_intrinsics = target_realm.intrinsics();
     for guard in &template.global_property_guards {
-        if target_global_decl_env
-            .has_binding(&guard.key, None)
-            .unwrap_or(true)
-        {
+        if target_global_decl_env.has_binding(&guard.key, None).unwrap_or(true) {
             inc(&stats.relink_miss_dep);
             inc(&stats.miss_dep_global_shadow);
             return false;
@@ -3530,7 +3634,13 @@ fn try_relink_and_install_inner(
     });
     for (spec, resolved) in template.inlined_executables.iter().zip(resolved_inlined) {
         match (spec, resolved) {
-            (RelinkInlinedExecutable::Ecmascript { property_cache_sizes: sizes, .. }, Some(inlined)) => {
+            (
+                RelinkInlinedExecutable::Ecmascript {
+                    property_cache_sizes: sizes,
+                    ..
+                },
+                Some(inlined),
+            ) => {
                 let start = u32::try_from(property_cache_sizes.len()).expect("property cache sizes fit in u32");
                 property_cache_sizes.extend_from_slice(sizes);
                 snapshot_entries.push(SnapshotExecutable {

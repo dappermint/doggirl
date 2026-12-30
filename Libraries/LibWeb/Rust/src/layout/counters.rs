@@ -7,13 +7,15 @@
 //! The CSS counters sets the layout tree build resolves, one per element and pseudo-element that
 //! keeps a box, and the reads that generated content and list markers make of them.
 
-use super::layout_node_arena::LayoutNodeArena;
+use super::generated_content::{content_is_normal, for_each_counter_name_content_uses};
+use super::layout_node_arena::{CounterTables, LayoutNodeArena};
 use super::node_data::{
     GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER, pseudo_kind_of,
 };
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_string::CssString;
 use crate::css::style::RetainedState;
+use crate::css::style::fast_hash::FastMap as HashMap;
 use crate::css::style::tree::StyleNodeID;
 use crate::painting::style_queries;
 use std::sync::Arc;
@@ -147,20 +149,28 @@ impl Counter {
     }
 }
 
-/// Whether the siblings after `creator` do not inherit the counter named `name` it created, as their parent's set has a
-/// counter of that name, and style containment did not scope it, see Counter::scoped.
+/// Whether the siblings after `creator` do not inherit the counter named `name` it created: a `list-item` counter, where
+/// their parent's set has one as well, and style containment did not scope it, see Counter::scoped.
+// INTEROP: The specification has them inherit it like any other counter. Other engines number a list item after a list
+//          that is a child of the item's own list, which pages have, by its own list.
+//          https://github.com/w3c/csswg-drafts/issues/5477
 pub(crate) fn sibling_counter_is_shadowed<'a>(
     mut parent_counters: impl Iterator<Item = (&'a CssString, CounterOwner)>,
     name: &CssString,
     creator: CounterOwner,
     scoped: bool,
 ) -> bool {
-    parent_counters.any(|(parent_name, parent_creator)| parent_name == name && (!scoped || parent_creator == creator))
+    parent_counters.any(|(parent_name, parent_creator)| {
+        parent_name == name && (parent_creator == creator || (!scoped && is_list_item_counter_name(name.units())))
+    })
 }
+
+// A list item often has just the list-item counter.
+type CounterList = smallvec::SmallVec<[Counter; 1]>;
 
 // https://drafts.csswg.org/css-lists-3/#css-counters-set
 // NB: Most elements inherit their parent's set unchanged, so a set is shared until it is written.
-pub(crate) type CountersSet = Arc<Vec<Counter>>;
+pub(crate) type CountersSet = Arc<CounterList>;
 
 /// The counters set of every owner whose set is not the set of its parent element in the flat tree, keyed by its
 /// owner. An owner whose set is absent has its parent's set; the set of a root element that is absent is empty.
@@ -553,41 +563,10 @@ fn preceding_owner_in_tree_order(
     engine: &RetainedState,
     owner: CounterOwner,
 ) -> Option<CounterOwner> {
-    let Some(mut current) = nearest_rendered_preceding_sibling(arena, engine, owner) else {
-        return parent_element(engine, owner).map(CounterOwner::element);
-    };
-    // A pseudo-element has no children of its own.
-    while current.generated_for == 0 {
-        let after = CounterOwner {
-            element: current.element,
-            generated_for: GENERATED_FOR_AFTER,
-        };
-        let last_child = if is_rendered(arena, engine, after) {
-            Some(after)
-        } else {
-            nearest_rendered_preceding_sibling(arena, engine, after)
-        };
-        let Some(last_child) = last_child else {
-            break;
-        };
-        current = last_child;
+    match nearest_rendered_preceding_sibling(arena, engine, owner) {
+        Some(sibling) => Some(last_owner_in_tree_order_within(arena, engine, sibling)),
+        None => parent_element(engine, owner).map(CounterOwner::element),
     }
-    Some(current)
-}
-
-/// The nearest element above `owner` with style containment, which `owner` is in the sub-tree of.
-pub(crate) fn nearest_style_containment_boundary(engine: &RetainedState, owner: CounterOwner) -> Option<StyleNodeID> {
-    let mut current = parent_element(engine, owner);
-    while let Some(element) = current {
-        if engine
-            .published_style_view(element, None)
-            .is_some_and(style_queries::has_style_containment)
-        {
-            return Some(element);
-        }
-        current = parent_element(engine, CounterOwner::element(element));
-    }
-    None
 }
 
 /// Whether `owner` is in the sub-tree of `element`, and is not `element` itself.
@@ -613,9 +592,28 @@ pub(crate) fn style_containment_scopes_out(
     creator: CounterOwner,
     boundary: &mut Option<Option<StyleNodeID>>,
 ) -> bool {
-    boundary
-        .get_or_insert_with(|| nearest_style_containment_boundary(engine, element))
-        .is_some_and(|boundary| !is_in_sub_tree_of(engine, creator, boundary))
+    if let Some(cached) = *boundary {
+        return cached.is_some_and(|boundary| !is_in_sub_tree_of(engine, creator, boundary));
+    }
+
+    let mut current = parent_element(engine, element);
+    while let Some(ancestor) = current {
+        if engine
+            .published_style_view(ancestor, None)
+            .is_some_and(style_queries::has_style_containment)
+        {
+            *boundary = Some(Some(ancestor));
+            return !is_in_sub_tree_of(engine, creator, ancestor);
+        }
+        // Any boundary farther up the tree contains the creator too. Leave the
+        // boundary unknown for counters with a different creator on this owner.
+        if ancestor == creator.element {
+            return false;
+        }
+        current = parent_element(engine, CounterOwner::element(ancestor));
+    }
+    *boundary = Some(None);
+    false
 }
 
 fn last_counter_with_name<'a>(counters: &'a mut [Counter], name: &CssString) -> Option<&'a mut Counter> {
@@ -625,7 +623,7 @@ fn last_counter_with_name<'a>(counters: &'a mut [Counter], name: &CssString) -> 
 // https://drafts.csswg.org/css-lists-3/#instantiate-counter
 fn instantiate_a_counter<'a>(
     engine: &RetainedState,
-    counters: &'a mut Vec<Counter>,
+    counters: &'a mut CounterList,
     name: CssString,
     element: CounterOwner,
     reversed: bool,
@@ -667,7 +665,7 @@ fn instantiate_a_counter<'a>(
 // https://drafts.csswg.org/css-lists-3/#propdef-counter-set
 fn set_a_counter(
     engine: &RetainedState,
-    counters: &mut Vec<Counter>,
+    counters: &mut CounterList,
     name: &CssString,
     element: CounterOwner,
     value: CounterValue,
@@ -687,7 +685,7 @@ fn set_a_counter(
 // https://drafts.csswg.org/css-lists-3/#propdef-counter-increment
 fn increment_a_counter(
     engine: &RetainedState,
-    counters: &mut Vec<Counter>,
+    counters: &mut CounterList,
     name: &CssString,
     element: CounterOwner,
     amount: CounterValue,
@@ -871,20 +869,13 @@ fn inherited_sets_in_tree<'a>(
 // https://drafts.csswg.org/css-lists-3/#inherit-counters
 // NB: The tree is the flat element tree, pseudo-elements included, as in the rest of the algorithm. An element or
 //     pseudo-element that generates no box, and is not a `display: contents` element, is passed over. The caller
-//     returns for the root of its document tree (step 1), and finds the sets steps 2 to 4 read.
+//     returns for the root of its document tree (step 2), and finds the sets steps 3 and 4 read.
 fn inherit_counters(inherited: InheritedSets<impl FnOnce() -> Option<CountersSet>>) -> Option<CountersSet> {
-    // 1. If element is the root of its document tree, the element has an initially-empty CSS counters set.
-    //    Return.
-
-    // 2. Let element counters, representing element’s own CSS counters set, be a copy of the CSS counters
-    //    set of element’s parent element.
+    // 3. Let counter source be the CSS counters set of element’s preceding sibling, if it has one, or else of
+    //    element’s parent if it does not.
+    // NB: The preceding sibling's set holds every counter of the parent's, so those of the parent go first here, and
+    //     the ones the siblings created follow. See sibling_counter_is_shadowed() for those that are left out.
     let mut element_counters = inherited.parent;
-
-    // 3. Let sibling counters be the CSS counters set of element’s preceding sibling (if it has one),
-    //    or an empty CSS counters set otherwise.
-    //    For each counter of sibling counters, if element counters does not already contain a counter with
-    //    the same name, append a copy of counter to element counters.
-    // NB: A counter style containment scoped is inherited anyway, see Counter::scoped.
     if let Some(sibling_counters) = inherited.sibling {
         let element_counters = element_counters.get_or_insert_with(Default::default);
         for counter in sibling_counters.iter() {
@@ -898,8 +889,8 @@ fn inherit_counters(inherited: InheritedSets<impl FnOnce() -> Option<CountersSet
     }
 
     // 4. Let value source be the CSS counters set of the element immediately preceding element in tree order.
-    //    For each source counter of value source, if element counters contains a counter with the same name
-    //    and creator, then set the value of that counter to source counter’s value.
+    // 5. For each (name, originating element, value) of value source: If counter source also contains a counter with
+    //    the same name and originating element, then append a copy of value source’s counter to element counters.
     // NB: If element counters is empty then we can skip this since nothing will match.
     if let Some(element_counters) = element_counters.as_mut()
         && let Some(value_source) = (inherited.value_source)()
@@ -973,25 +964,25 @@ pub(crate) fn retained_inherited_counters(
     engine: &RetainedState,
     sets: &CountersSets,
     owner: CounterOwner,
-) -> (Vec<Counter>, usize, Option<CountersSet>) {
+) -> (Option<CountersSet>, usize, Option<CountersSet>) {
     let Some(parent) = parent_element(engine, owner) else {
-        return (Vec::new(), 0, None);
+        return (None, 0, None);
     };
     let inherited = inherited_sets_in_tree(arena, engine, sets, owner, parent);
     let parent_set = inherited.parent.clone();
     let parent_count = parent_set.as_ref().map_or(0, |set| set.len());
-    let counters = inherit_counters(inherited).map_or_else(Vec::new, |set| (*set).clone());
+    let counters = inherit_counters(inherited);
     (counters, parent_count, parent_set)
 }
 
-/// The owner last in tree order among `element` and the owners below it that take part in counter resolution, as the
+/// The owner last in tree order among `owner` and the owners below it that take part in counter resolution, as the
 /// boxes the builds before made have them.
 pub(crate) fn last_owner_in_tree_order_within(
     arena: &LayoutNodeArena,
     engine: &RetainedState,
-    element: StyleNodeID,
+    owner: CounterOwner,
 ) -> CounterOwner {
-    let mut current = CounterOwner::element(element);
+    let mut current = owner;
     // A pseudo-element has no children of its own.
     while current.generated_for == 0 {
         let after = CounterOwner {
@@ -1009,6 +1000,281 @@ pub(crate) fn last_owner_in_tree_order_within(
         current = last_child;
     }
     current
+}
+
+/// Whether `owner` takes part in counter resolution (see [`is_rendered`]) with a style it still has. While a build is
+/// under way, the box of a pseudo-element that is gone stays until the build plans the list it is in.
+fn resolves_counters(arena: &LayoutNodeArena, engine: &RetainedState, owner: CounterOwner) -> bool {
+    is_rendered(arena, engine, owner) && style_of(arena, engine, owner).is_some()
+}
+
+/// The first owner after `child`, a child of `parent`, among the children of `parent` that take part in counter
+/// resolution (see [`is_rendered`]), or the first of them for none. The children are in the order that
+/// [`for_each_preceding_child`] visits backward.
+fn next_rendered_child(
+    arena: &LayoutNodeArena,
+    engine: &RetainedState,
+    parent: StyleNodeID,
+    child: Option<CounterOwner>,
+) -> Option<CounterOwner> {
+    let pseudo_element = |generated_for| {
+        Some(CounterOwner {
+            element: parent,
+            generated_for,
+        })
+        .filter(|&owner| resolves_counters(arena, engine, owner))
+    };
+    let rendered_element = |node: StyleNodeID| {
+        Some(CounterOwner::element(node))
+            .filter(|&owner| node.element_index().is_some() && resolves_counters(arena, engine, owner))
+    };
+    let child_element = child
+        .filter(|child| child.generated_for == 0)
+        .map(|child| child.element);
+    if child_element.is_none() {
+        let marker = pseudo_element(GENERATED_FOR_MARKER);
+        let before = pseudo_element(GENERATED_FOR_BEFORE);
+        match child.map(|child| child.generated_for) {
+            None if marker.is_some() => return marker,
+            None | Some(GENERATED_FOR_MARKER) if before.is_some() => return before,
+            None | Some(GENERATED_FOR_MARKER | GENERATED_FOR_BEFORE) => {}
+            Some(_) => return None,
+        }
+    }
+    let assigned = if engine.element_is_slot(parent) {
+        engine.assigned_nodes_of(parent)
+    } else {
+        &[]
+    };
+    let next_element = if assigned.is_empty() {
+        let first = match child_element {
+            Some(child) => engine.next_sibling_in_dom_order(child),
+            None => engine.first_dom_child(engine.shadow_root_of(parent).unwrap_or(parent)),
+        };
+        std::iter::successors(first, |&node| engine.next_sibling_in_dom_order(node)).find_map(rendered_element)
+    } else {
+        let start = child_element
+            .and_then(|child| assigned.iter().position(|&candidate| candidate == child))
+            .map_or(0, |position| position + 1);
+        assigned[start..].iter().copied().find_map(rendered_element)
+    };
+    next_element.or_else(|| pseudo_element(GENERATED_FOR_AFTER))
+}
+
+/// The first owner after the sub-tree of `owner` in tree order that takes part in counter resolution.
+fn next_owner_after_sub_tree_of(
+    arena: &LayoutNodeArena,
+    engine: &RetainedState,
+    mut owner: CounterOwner,
+) -> Option<CounterOwner> {
+    loop {
+        let parent = parent_element(engine, owner)?;
+        let next = next_rendered_child(arena, engine, parent, Some(owner));
+        if next.is_some() {
+            return next;
+        }
+        owner = CounterOwner::element(parent);
+    }
+}
+
+/// Whether `element` had another counter than `list-item` when its counters were last resolved.
+pub(crate) fn has_counters_beside_list_items(arena: &LayoutNodeArena, element: StyleNodeID) -> bool {
+    arena.with_style_store(|engine| {
+        arena
+            .counters_sets()
+            .retained_counters_of(engine, CounterOwner::element(element))
+            .iter()
+            .any(|counter| !is_list_item_counter_name(counter.name.units()))
+    })
+}
+
+/// Which `list-item` counters of an owner count as changed where their values are other ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListItemCounters {
+    All,
+    /// Those of the lists the owner is in, which its list marker may show. A list passes its counter on to everything
+    /// after it under the same parent too, where only content that names the counter shows it.
+    // FIXME: The marker of a list item that is in no list shows the counter of a list before it.
+    OfListsAroundOwner,
+    None,
+}
+
+/// The counters set of an owner before the build under way.
+#[derive(Clone)]
+enum PreviousSet {
+    Known(Option<CountersSet>),
+    /// The build resolved it while it planned the list.
+    Replaced,
+}
+
+/// Whether the content of `owner` shows another value with the counters `counters` than it did with `previous`.
+fn shows_another_value(
+    arena: &LayoutNodeArena,
+    engine: &RetainedState,
+    owner: CounterOwner,
+    previous: &[Counter],
+    counters: &[Counter],
+) -> bool {
+    let Some(style) = style_of(arena, engine, owner) else {
+        return false;
+    };
+    let is_list_item_marker = owner.generated_for == GENERATED_FOR_MARKER;
+    // NB: Such a marker shows the innermost list-item counter alone.
+    let has_normal_marker_content = is_list_item_marker && content_is_normal(style.content_value());
+    let mut shows_another = false;
+    for_each_counter_name_content_uses(style, is_list_item_marker, |name| {
+        let values = |set: &[Counter]| -> smallvec::SmallVec<[CounterValue; 4]> {
+            set.iter()
+                .filter(|counter| counter.name.units() == name)
+                .map(Counter::value)
+                .collect()
+        };
+        let (previous, counters) = (values(previous), values(counters));
+        shows_another |= if has_normal_marker_content {
+            previous.last() != counters.last()
+        } else {
+            previous != counters
+        };
+    });
+    shows_another
+}
+
+/// Resolves counters again that `root`, an element whose child list a build planned again, may have moved for the owners
+/// after the list, and for `kept_after_changes`, the first owners the list kept after each place where it changed. Answers
+/// whether that changed a counter value that the content of an owner shows, which its box then shows no more.
+// NB: An owner only sees what the list changed through the owner immediately preceding it in tree order. So where the
+//     counters of an owner stay as they were, so do those of the owners after it, up to the next place that changed.
+pub(crate) fn resolve_counters_after_changed_child_list(
+    arena: &mut LayoutNodeArena,
+    root: StyleNodeID,
+    kept_after_changes: &[CounterOwner],
+) -> bool {
+    arena.with_counter_tables_lent(|arena, tables| {
+        // NB: What a counter that counts down starts from follows from all it counts, so it changes where it began.
+        let reversed_counters_begin_at: smallvec::SmallVec<[CounterOwner; 1]> = arena.with_style_store(|engine| {
+            tables
+                .counters_sets
+                .retained_counters_of(engine, CounterOwner::element(root))
+                .iter()
+                .filter(|counter| counter.reversed)
+                .map(|counter| counter.originating_element)
+                .collect()
+        });
+        let after_list =
+            arena.with_style_store(|engine| next_owner_after_sub_tree_of(arena, engine, CounterOwner::element(root)));
+        // NB: A list leaves the `list-item` counters of the boxes it keeps stale where no list marker shows one, and the
+        //     document is told.
+        let (in_list, elsewhere) = if tables.generated_content.any_content_named_list_item_counter() {
+            (ListItemCounters::All, ListItemCounters::All)
+        } else {
+            (ListItemCounters::None, ListItemCounters::OfListsAroundOwner)
+        };
+        let mut shows_another_value = false;
+        for &owner in &reversed_counters_begin_at {
+            shows_another_value |= resolve_counters_from(arena, tables, owner, HashMap::default(), elsewhere);
+        }
+        for &owner in kept_after_changes {
+            // NB: The plan of the list resolved the counters of the `display: contents` elements between the two.
+            let previous_sets = arena.with_style_store(|engine| {
+                std::iter::successors(parent_element(engine, owner), |&parent| {
+                    parent_element(engine, CounterOwner::element(parent))
+                })
+                .take_while(|&parent| parent != root)
+                .map(|parent| (parent, PreviousSet::Replaced))
+                .collect()
+            });
+            shows_another_value |= resolve_counters_from(arena, tables, owner, previous_sets, in_list);
+        }
+        if let Some(owner) = after_list {
+            shows_another_value |= resolve_counters_from(arena, tables, owner, HashMap::default(), elsewhere);
+        }
+        shows_another_value
+    })
+}
+
+/// Resolves the counters of `start` and the owners after it again, until those of an owner stay as they were. Answers
+/// whether the content of one shows another counter value then. `previous_sets` holds the sets that the elements whose
+/// counters were resolved again had before.
+fn resolve_counters_from(
+    arena: &LayoutNodeArena,
+    tables: &mut CounterTables,
+    start: CounterOwner,
+    mut previous_sets: HashMap<StyleNodeID, PreviousSet>,
+    list_item_counters: ListItemCounters,
+) -> bool {
+    let CounterTables {
+        counters_sets: sets,
+        generated_content,
+        ..
+    } = tables;
+    let mut shows_another = false;
+    let mut current =
+        Some(start).filter(|&start| arena.with_style_store(|engine| resolves_counters(arena, engine, start)));
+    while let Some(owner) = current {
+        let holds_set = sets.holds_set_of(owner);
+        let (held, previous) = arena.with_style_store(|engine| {
+            let held = sets.set_of(engine, owner).cloned();
+            // NB: An owner without a set of its own had that of its parent element. The plan of a list resolves the
+            //     counters of the `display: contents` elements in it.
+            let previous = if holds_set {
+                let is_replaced = owner.generated_for == 0 && arena.bound_row(owner.element).is_invalid();
+                if is_replaced {
+                    PreviousSet::Replaced
+                } else {
+                    PreviousSet::Known(held.clone())
+                }
+            } else {
+                parent_element(engine, owner)
+                    .and_then(|parent| previous_sets.get(&parent).cloned())
+                    .unwrap_or_else(|| PreviousSet::Known(held.clone()))
+            };
+            (held, previous)
+        });
+        resolve_counters_into(arena, sets, owner);
+        let next = arena.with_style_store(|engine| {
+            // NB: The content of the owner instantiated the counters it uses that it did not have.
+            for counter in held.iter().flat_map(|set| set.iter()) {
+                let is_used_only = counter.originating_element == owner
+                    && sets
+                        .set_of(engine, owner)
+                        .is_none_or(|set| set.iter().all(|resolved| resolved.name != counter.name));
+                if is_used_only {
+                    sets.instantiate_unused_counter(engine, owner, &CounterName::Units(counter.name.units()));
+                }
+            }
+            let counters = sets.retained_counters_of(engine, owner);
+            let shows_value = generated_content.shows_counter_value(owner);
+            if let PreviousSet::Known(previous) = &previous {
+                let previous = previous.as_ref().map_or(&[][..], |set| set.as_slice());
+                let counts = |counter: &&Counter| {
+                    !is_list_item_counter_name(counter.name.units())
+                        || match list_item_counters {
+                            ListItemCounters::All => true,
+                            ListItemCounters::OfListsAroundOwner => {
+                                let creator = counter.originating_element.element;
+                                creator == owner.element || is_in_sub_tree_of(engine, owner, creator)
+                            }
+                            ListItemCounters::None => false,
+                        }
+                };
+                if previous == counters || previous.iter().filter(counts).eq(counters.iter().filter(counts)) {
+                    return None;
+                }
+                shows_another |= shows_value && shows_another_value(arena, engine, owner, previous, counters);
+            } else {
+                shows_another |= shows_value;
+            }
+            (owner.generated_for == 0)
+                .then(|| next_rendered_child(arena, engine, owner.element, None))
+                .flatten()
+                .or_else(|| next_owner_after_sub_tree_of(arena, engine, owner))
+        });
+        if owner.generated_for == 0 {
+            previous_sets.insert(owner.element, previous);
+        }
+        current = next;
+    }
+    shows_another
 }
 
 // https://drafts.csswg.org/css-lists-3/#auto-numbering
@@ -1058,7 +1324,7 @@ fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, eleme
             // 1. The 'counter-increment' and 'counter-set' properties must be scoped to the element’s sub-tree and create a
             //    new counter.
             let mut containment_boundary = None;
-            let mut scope_to_style_containment = |counters: &mut Vec<Counter>, name: &CssString| {
+            let mut scope_to_style_containment = |counters: &mut CounterList, name: &CssString| {
                 let Some(innermost_counter) = counters.iter().rev().find(|counter| counter.name == *name) else {
                     return;
                 };

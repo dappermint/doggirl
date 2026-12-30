@@ -9,8 +9,7 @@ use crate::layout::node_data::NodeSlotId;
 use crate::painting::ffi::FfiChromeMetrics;
 use crate::painting::force_dark::ForceDarkSettings;
 use crate::painting::host::{FfiFlexOverlayInput, FfiGridOverlayInput, RootBackgroundSource};
-use libgfx_rust::font::FontHandle;
-use libgfx_rust::image_frame::ImageFrameHandle;
+use crate::painting::space::PageRect;
 use libgfx_rust::{Color, IntRect, IntSize};
 
 /// The inputs read by content that is recorded outside per-box captures: scroll metadata,
@@ -20,8 +19,6 @@ use libgfx_rust::{Color, IntRect, IntSize};
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct UncapturedContentInputs {
     pub root_background_source: RootBackgroundSource,
-    // Scroll commands use a scrollport at the origin. Its position is compositor state.
-    pub device_viewport_size: IntSize,
     pub has_blocking_wheel_event_region_covering_viewport: bool,
     // The compositor hands a wheel over a nested context to it only where no box painted later covers it, which it can
     // tell only from the wheel hit test targets of every box.
@@ -44,16 +41,10 @@ impl UnframedRecordingInputs {
         self,
         tree_inputs: crate::painting::host::FfiVisualContextTreeInputs,
         root_background_source: RootBackgroundSource,
-        viewport_keeps_horizontal_scrolls: bool,
-        viewport_keeps_vertical_scrolls: bool,
     ) -> RecordingInputs {
         let Self(mut inputs) = self;
         inputs.device_pixels_per_css_pixel = tree_inputs.device_pixels_per_css_pixel;
         inputs.uncaptured.root_background_source = root_background_source;
-        if let Some(metadata) = &mut inputs.async_scrolling_metadata {
-            metadata.viewport_keeps_horizontal_scrolls = viewport_keeps_horizontal_scrolls;
-            metadata.viewport_keeps_vertical_scrolls = viewport_keeps_vertical_scrolls;
-        }
         inputs
     }
 }
@@ -67,6 +58,9 @@ pub(crate) struct RecordingInputs {
     // Carried on the recording so the compositor can tell which listener state it saw; no
     // recorded content reads it.
     pub wheel_event_listener_state_generation: u64,
+    // Not among the inputs that decide what a recording reuses. A resize can reuse
+    // runs that still cover the window and whose inputs are unchanged.
+    pub device_viewport_rect: IntRect,
     pub css_viewport_rect: CssPixelRect,
     pub should_show_line_box_borders: bool,
     pub force_dark_enabled: bool,
@@ -86,14 +80,12 @@ pub(crate) struct RecordingInputs {
     pub notes_record_origins: bool,
     pub canvas_fill_rect: Option<IntRect>,
     pub opaque_canvas: bool,
-    pub bitmap_rect: IntRect,
     pub publishes_recording: bool,
     /// What the compositor clears the surface with below the recording, for a top-level traversable.
     pub surface_clear_color: Option<Color>,
-    /// What the recording's display list is stamped with for async scrolling, but for the keyboard scroll state.
-    pub async_scrolling_metadata: Option<libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata>,
+    /// The unique ID of the document, which the recording's display list is stamped with for async scrolling.
+    pub document_id: i64,
     pub window_is_focused: bool,
-    pub outline_auto_color: Color,
     pub selection_background_from_palette: Color,
     pub selection_background_light: Color,
     pub selection_background_dark: Color,
@@ -114,11 +106,10 @@ pub(crate) struct RecordingInputs {
     pub tooltip_color: Color,
     pub tooltip_text_color: Color,
     pub tooltip_border_color: Color,
-    pub grid_overlays: Option<GridOverlays>,
+    pub grid_overlays: Box<[FfiGridOverlayInput]>,
     // These array elements are already plain values without pointers or optional-value tags.
     pub flex_overlays: Box<[FfiFlexOverlayInput]>,
     pub caret_debug_rect: Option<CssPixelRect>,
-    pub drag_image: Option<DragImageOverlay>,
     pub caret: Option<CaretPaint>,
     pub focused_text_control: Option<FocusedTextControlSelection>,
     pub focused_area_outline: Option<FocusedAreaOutline>,
@@ -126,8 +117,21 @@ pub(crate) struct RecordingInputs {
     pub dims_page_for_find_in_page: bool,
     pub find_in_page_dim_opacity: f32,
     pub find_in_page_current_match_scale: f32,
-    pub mark_color: Color,
-    pub mark_text_color: Color,
+}
+
+impl RecordingInputs {
+    pub(crate) fn device_viewport_size(&self) -> IntSize {
+        IntSize {
+            width: self.device_viewport_rect.width,
+            height: self.device_viewport_rect.height,
+        }
+    }
+
+    /// The rect of the bitmap the recording is drawn into, which shows the device viewport.
+    pub(crate) fn bitmap_rect(&self) -> IntRect {
+        let size = self.device_viewport_size();
+        IntRect::new(0, 0, size.width, size.height)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +146,7 @@ pub(crate) enum CaretTarget {
 #[derive(Clone, Copy)]
 pub(crate) struct CaretPaint {
     pub target: CaretTarget,
-    pub rect: CssPixelRect,
+    pub rect: PageRect,
     pub color: Color,
     pub blink_cycle_start_time_ns: i64,
     pub should_blink: bool,
@@ -163,26 +167,7 @@ pub(crate) struct FocusedAreaOutline {
 }
 
 #[derive(Clone)]
-pub(crate) struct OverlayLabelFonts {
-    pub css_font: FontHandle,
-    pub device_font: FontHandle,
-}
-
-#[derive(Clone)]
 pub(crate) struct InspectorHighlight {
     pub paintable: NodeSlotId,
     pub label: String,
-    pub fonts: OverlayLabelFonts,
-}
-
-#[derive(Clone)]
-pub(crate) struct DragImageOverlay {
-    pub frame: ImageFrameHandle,
-    pub rect: CssPixelRect,
-}
-
-#[derive(Clone)]
-pub(crate) struct GridOverlays {
-    pub inputs: Box<[FfiGridOverlayInput]>,
-    pub fonts: OverlayLabelFonts,
 }

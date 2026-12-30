@@ -13,11 +13,11 @@
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
-#include <LibCompositing/DisplayList/DisplayListCommand.h>
-#include <LibCompositing/DisplayList/DisplayListResources.h>
+#include <LibCompositing/PainterTypesRustFFI.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
-#include <LibGfx/Font/Font.h>
+#include <LibGfx/DecodedImageFrame.h>
+#include <LibGfx/RustFFI.h>
 #include <LibGfx/YUVData.h>
 
 #include <core/SkFont.h>
@@ -141,12 +141,13 @@ void DisplayListRasterCache::forget_image_frames(ReadonlySpan<u64> image_frame_i
         m_image_frame_images.remove(id);
 }
 
-void DisplayListRasterCache::forget_images_of_image_frames()
+void DisplayListRasterCache::forget_images()
 {
     // Filters retain the images of the image frames that they were made with.
     if (!m_image_frame_images.is_empty())
         m_layer_image_filter_cache = nullptr;
     m_image_frame_images.clear();
+    m_video_sink_images.clear();
 }
 
 DisplayListRasterCache::LayerImageFilterCache& DisplayListRasterCache::ensure_layer_image_filter_cache()
@@ -237,9 +238,9 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_image_frame(Gfx::DecodedImageFr
     return cached->image;
 }
 
-void DisplayListRasterCache::forget_video_sink(Media::VideoSinkHandle handle)
+void DisplayListRasterCache::keep_only_video_sinks(ReadonlySpan<u64> drawn_video_sink_handles)
 {
-    m_video_sink_images.remove(handle.value());
+    m_video_sink_images.remove_all_matching([&](auto handle, auto const&) { return !drawn_video_sink_handles.contains_slow(handle); });
 }
 
 sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHandle handle, RetainedVideoFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntSize& visible_size)
@@ -283,36 +284,19 @@ static u64 text_blob_glyph_hash(ReadonlySpan<DisplayListGlyph> glyphs)
     return hash;
 }
 
-static sk_sp<SkTextBlob> make_text_blob(Gfx::Font const& font, float scale, ReadonlySpan<DisplayListGlyph> glyphs, [[maybe_unused]] u8 font_smoothing, bool uses_lcd_text)
+static sk_sp<SkTextBlob> make_text_blob(Gfx::FFI::FontFacts const& font, float scale, ReadonlySpan<DisplayListGlyph> glyphs, FontSmoothing font_smoothing, bool uses_lcd_text)
 {
-    if (font.is_invisible())
+    if (font.request.is_invisible)
         return nullptr;
     auto maybe_sk_font = skia_font(font, scale, uses_lcd_text);
     if (!maybe_sk_font.has_value())
         return nullptr;
     auto& sk_font = *maybe_sk_font;
-#ifdef AK_OS_MACOS
-    // INTEROP: Blink disables CoreGraphics outline dilation for antialiased text.
-    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/fonts/mac/font_platform_data_mac.mm
-    switch (static_cast<FontSmoothing>(font_smoothing)) {
-    case FontSmoothing::Antialiased:
-        sk_font.setEdging(SkFont::Edging::kAntiAlias);
-        sk_font.setHinting(SkFontHinting::kNone);
-        break;
-    case FontSmoothing::None:
-        sk_font.setEdging(SkFont::Edging::kAlias);
-        break;
-    case FontSmoothing::SubpixelAntialiased:
-        sk_font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
-        break;
-    default:
-        break;
-    }
-#endif
+    apply_font_smoothing(sk_font, font_smoothing);
     SkTextBlobBuilder builder;
     auto const& run = builder.allocRunPos(sk_font, glyphs.size());
 
-    auto font_ascent = font.pixel_metrics().ascent;
+    auto font_ascent = font.metrics.ascent;
     for (size_t i = 0; i < glyphs.size(); ++i) {
         run.glyphs[i] = glyphs[i].glyph_id;
         run.pos[i * 2] = glyphs[i].position.x() * scale;
@@ -321,7 +305,7 @@ static sk_sp<SkTextBlob> make_text_blob(Gfx::Font const& font, float scale, Read
     return builder.make();
 }
 
-sk_sp<SkTextBlob> DisplayListRasterCache::text_blob(Gfx::Font const& font, FontResourceId font_id, float scale, ReadonlySpan<DisplayListGlyph> glyphs, u8 font_smoothing, bool uses_lcd_text)
+sk_sp<SkTextBlob> DisplayListRasterCache::text_blob(Gfx::FFI::FontFacts const& font, FontResourceId font_id, float scale, ReadonlySpan<DisplayListGlyph> glyphs, FontSmoothing font_smoothing, bool uses_lcd_text)
 {
     constexpr size_t max_text_blob_cache_bytes = 4 * MiB;
     constexpr auto text_blob_idle_duration = AK::Duration::from_milliseconds(250);

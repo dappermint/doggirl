@@ -16,8 +16,8 @@ use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, ThrowCompletionOr, Trace, Value, Vm};
 
 use crate::bindings::conversions::ToJs;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, wrap};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable, wrap};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::html::text_track::TextTrack;
@@ -53,12 +53,6 @@ pub(crate) struct TextTrackCue {
 impl Wrappable for TextTrackCue {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for TextTrackCue {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -225,7 +219,7 @@ impl Deref for AnyTextTrackCue {
             Self::TextTrackCue(cue) => cue,
             Self::VTTCue(cue) => {
                 let cue: &VTTCue = cue;
-                cue.parent()
+                cue
             }
         }
     }

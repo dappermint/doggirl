@@ -33,12 +33,14 @@ use libjs_jit::bytecode::feedback_slots_at;
 use libjs_jit::code::ExitKind;
 
 use super::code::CompileState;
+use super::snapshot::{entry_accessor_function, small_callee_without_feedback};
 use crate::bytecode::executable::{Executable, PropertyLookupCache, PropertyLookupCacheTier};
 use crate::bytecode::feedback::{ExecutableFeedback, call_feedback_flags, keyed_feedback_bits, tier_up_costs};
 use crate::interpreter::vm::Vm;
 use crate::jit::InterpreterTier;
 use crate::jit_hints::{self, JitHint, MAX_MEGAMORPHIC_CACHES, RefusalReason, function_key};
-use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
+use crate::layout::cell::Gc;
+use crate::layout::function_object::EcmascriptFunctionObject;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 
 /// What the hints did in a VM, for the "hint-stats" option.
@@ -196,20 +198,12 @@ pub(crate) fn attach(vm: &Vm, executable: &Executable, shared_data: &SharedFunct
     }
 }
 
-/// Has the running executable, which is done warming up and starts collecting feedback, find the hint of its function.
-pub(crate) fn note_warmed_up(vm: &Vm, executable: &Executable) {
-    if !vm.jit.options.uses_hints() {
-        return;
+/// Has `executable`, of `function`, which is done warming up and starts collecting feedback, find the hint of its
+/// function.
+pub(super) fn note_warmed_up(vm: &Vm, executable: &Executable, function: Gc<EcmascriptFunctionObject>) {
+    if vm.jit.options.uses_hints() {
+        start(vm, executable, &function.shared_data());
     }
-    let Some(function) = vm
-        .running_execution_context_ref()
-        .function
-        .get()
-        .and_then(as_ecmascript_function_object)
-    else {
-        return;
-    };
-    start(vm, executable, &function.shared_data());
 }
 
 /// Gives `executable`, of the function of `shared_data`, its `ExecutableHint` if its script has a hint key, and has it
@@ -268,7 +262,7 @@ fn start(vm: &Vm, executable: &Executable, shared_data: &SharedFunctionInstanceD
 ///     - A compile at another time compiles the same function.
 ///     - Feedback bits seeded at a site only widen what the instruction there saw (see `seen_slot()`, which takes only
 ///       the feedback slot that the instruction has for the kind).
-///     - Caches moved to the megamorphic tier keep their entries.
+///     - Moving a cache to the megamorphic tier only changes which entries it keeps.
 fn fits(executable: &Executable, stored: &JitHint) -> bool {
     let bytecode = executable.bytecode();
     stored.fits(
@@ -343,21 +337,21 @@ fn feedback_fingerprint(executable: &Executable) -> u16 {
     for cache in executable.property_lookup_caches() {
         add(cache.tier() as u32);
         for entry in cache.entries() {
-            add(entry.entry_type.get() as u32 | entry.property_offset.get() << 4);
+            add(entry.entry_type as u32 | entry.property_offset << 4);
         }
     }
-    for call in feedback.call() {
-        add(u32::from(call.target.get().is_some())
+    for call in feedback.call_sites() {
+        add(u32::from(call.target().is_some())
             | (u32::from(call.flags.get()) << 1)
             | (u32::from(call.value.get()) << 16));
-        if call.forwarded_target.get().is_some() {
+        if call.forwarded_target().is_some() {
             add(u32::from(call.forwarding.get()) | (u32::from(call.forwarded_argument_count.get()) << 8));
         }
     }
     for entry in feedback.arith() {
         add(u32::from(entry.get()));
     }
-    for entry in feedback.keyed() {
+    for entry in feedback.keyed_sites() {
         add(entry.bits.get());
     }
     for entry in feedback.cache_value().iter().chain(feedback.value()) {
@@ -366,9 +360,32 @@ fn feedback_fingerprint(executable: &Executable) -> u16 {
     (hash >> (u32::BITS - jit_hints::FEEDBACK_BITS)) as u16
 }
 
+/// Has the interpreter collect feedback for the small getters and setters that `executable` calls and that still warm
+/// up. Returns whether there were any.
+fn end_warmup_of_accessors(vm: &Vm, executable: &Executable) -> bool {
+    let mut ended_any = false;
+    for entry in executable
+        .property_lookup_caches()
+        .iter()
+        .flat_map(PropertyLookupCache::entries)
+    {
+        if let Some(function) = entry_accessor_function(&entry)
+            && let Some(function) = small_callee_without_feedback(vm, function.upcast())
+        {
+            super::tier_up::start_profiling(vm, &function.inline_call_executable(), Some(function));
+            ended_any = true;
+        }
+    }
+    ended_any
+}
+
 /// Try the first compile once the feedback resembles the last successful compile, or when the regular
 /// budget runs out. Check only at tier-up, so recording feedback costs nothing extra.
-pub(crate) fn keep_profiling(executable: &Executable) -> bool {
+///
+/// NB: Code calls small functions without feedback out of line for as long as it lives, which is slow for getters and
+///     setters. An early compile can come before they are warm, so it has them collect feedback at once, and waits a
+///     few calls for it.
+pub(crate) fn keep_profiling(vm: &Vm, executable: &Executable) -> bool {
     let Some(hint) = hint_of(executable) else {
         return false;
     };
@@ -391,7 +408,12 @@ pub(crate) fn keep_profiling(executable: &Executable) -> bool {
         regular,
         tier_up_costs::FUNCTION_ENTRY,
     ) else {
-        return false;
+        let left = regular.saturating_sub(spent);
+        if left <= 0 || !end_warmup_of_accessors(vm, executable) {
+            return false;
+        }
+        replace_profiling_budget(executable, left.min(4 * tier_up_costs::FUNCTION_ENTRY));
+        return true;
     };
     if spent.saturating_add(next) < regular {
         hint.expected_feedback.set(Some(expected));
@@ -461,15 +483,17 @@ pub(crate) fn note_installed(vm: &Vm, executable: &Executable) {
 }
 
 /// The exit kind as the hints keep it, if it says something about the code: an invalidation says that something the
-/// code depended on stopped holding, which a recompile sees anyway, and an interrupt speculated nothing.
+/// code depended on stopped holding, which a recompile sees anyway, and an interrupt speculated nothing. A block that
+/// had not run when the code was compiled may not have run either when the next run compiles the function, whose code
+/// would then run it without feedback for good, instead of exiting there and compiling again with feedback.
 fn portable_exit_kind(kind: ExitKind) -> Option<u8> {
     // NB: Every kind is listed, so that a new one gets decided on here.
     match kind {
-        ExitKind::Invalidated | ExitKind::Interrupted => None,
-        ExitKind::NoFeedback
-        | ExitKind::NotObject
+        ExitKind::Invalidated | ExitKind::Interrupted | ExitKind::NoFeedback => None,
+        ExitKind::NotObject
         | ExitKind::BadShape
         | ExitKind::BadCallTarget
+        | ExitKind::BadClosure
         | ExitKind::UnexpectedValue
         | ExitKind::SlowPath
         | ExitKind::ArgumentsIndex
@@ -480,7 +504,8 @@ fn portable_exit_kind(kind: ExitKind) -> Option<u8> {
         | ExitKind::BadType
         | ExitKind::Uninitialized
         | ExitKind::Hoisted
-        | ExitKind::LegacyArgumentsRead => Some(kind as u8),
+        | ExitKind::LegacyArgumentsRead
+        | ExitKind::UnstableShape => Some(kind as u8),
     }
 }
 
@@ -643,7 +668,7 @@ fn seen_slot<'f>(feedback: &'f ExecutableFeedback, bytecode: &[u8], pc: u32, kin
                 .get(usize::from(slot))
                 .map(|keyed| SeenSlot::Keyed(&keyed.bits))
         }
-        ExitKind::BadCallTarget => {
+        ExitKind::BadCallTarget | ExitKind::BadClosure => {
             let slot = feedback_slots_at(bytecode, pc)?.call?;
             feedback
                 .call()
@@ -660,7 +685,8 @@ fn seen_slot<'f>(feedback: &'f ExecutableFeedback, bytecode: &[u8], pc: u32, kin
         | ExitKind::Hoisted
         | ExitKind::Invalidated
         | ExitKind::Interrupted
-        | ExitKind::LegacyArgumentsRead => None,
+        | ExitKind::LegacyArgumentsRead
+        | ExitKind::UnstableShape => None,
     }
 }
 
@@ -687,9 +713,6 @@ fn start_megamorphic_caches(executable: &Executable, hint: &ExecutableHint, stor
         if caches.get(index).is_some_and(PropertyLookupCache::start_megamorphic) {
             started |= 1 << index;
         }
-    }
-    if started != 0 {
-        executable.mark_property_lookup_caches_dirty();
     }
     hint.started_megamorphic_caches.set(started);
 }

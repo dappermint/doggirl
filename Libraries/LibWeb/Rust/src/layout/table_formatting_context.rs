@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::css::style::bridge::element_adjustment_fact;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub(crate) const LINE_STYLE_NONE: u8 = 0;
@@ -135,6 +136,7 @@ pub(crate) struct OwnedCollapsedTableBorders {
 enum TableParticipantPreparation {
     CellsOfEveryParticipant,
     CellsOfTableCellsOnly,
+    ReuseTableCells,
 }
 
 fn grid_line_offsets(sizes: impl ExactSizeIterator<Item = CssPixels>) -> Vec<CssPixels> {
@@ -148,6 +150,7 @@ fn grid_line_offsets(sizes: impl ExactSizeIterator<Item = CssPixels>) -> Vec<Css
     offsets
 }
 
+#[derive(Clone)]
 pub(crate) struct CollapsedBorderGrid {
     horizontal_lines: Vec<Vec<CollapsedBorderEdge>>,
     vertical_lines: Vec<Vec<CollapsedBorderEdge>>,
@@ -607,7 +610,7 @@ pub(crate) fn distribute_inline_size(columns: &mut [Column], available: CssPixel
 }
 
 /// What a table keeps of a cell while it lays the cell out.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CellLayoutState {
     /// The input cells of the cell's box as this table sizes it, from the box's starting cells through the borders
     /// and padding of the table's border model and the sizes of its columns and rows to what the cell's run hands back.
@@ -820,6 +823,9 @@ fn finish_row_group(
 #[derive(Clone)]
 pub(crate) struct TableInlineLayout {
     table_box: Node,
+    frame: geometry::Frame,
+    cell_layouts: Vec<CellLayoutState>,
+    collapsed_border_grid: Option<CollapsedBorderGrid>,
     table_constraints: ContainingBlockConstraints,
     cells: Vec<TableCell>,
     columns: Vec<Column>,
@@ -956,8 +962,8 @@ pub(crate) fn calculate_table_grid<T: TableTree>(tree: &T, table: Node, missing_
             let column_span = tree.table_column_span(cell_box);
             let mut row_span = tree.table_row_span(cell_box);
             if row_span == 0 {
-                // Downward-growing cells remain deliberately unimplemented.
-                row_span = 1;
+                // The cell grows downward, until finish_row_group() ends it.
+                row_span = usize::MAX - current_row;
             }
             *column_count = (*column_count).max(current_column + column_span);
             occupancy.cover_cell(current_column..current_column + column_span, current_row, row_span);
@@ -1089,6 +1095,7 @@ pub(super) struct TableFormattingContext<'pass> {
     /// The cells in which this table sizes its own box.
     table_box_cells: Cell<used_values::RootInputCells>,
     auto_table_inline_size: AutoTableInlineSize,
+    fixed_layout: bool,
     table_constraints: ContainingBlockConstraints,
     participant_constraints: ContainingBlockConstraints,
     available_space: AvailableSpace,
@@ -1178,6 +1185,12 @@ impl TableFormattingContext<'_> {
             .count()
     }
 
+    fn visible_spanned_rows(&self, cell: TableCell) -> usize {
+        (cell.row_index..cell.row_index + cell.row_span)
+            .filter(|&index| !self.rows[index].is_collapsed)
+            .count()
+    }
+
     fn visible_column_count(&self) -> usize {
         self.columns.iter().filter(|column| !column.is_collapsed).count()
     }
@@ -1256,6 +1269,7 @@ impl<'pass> TableFormattingContext<'pass> {
             run: run.clone(),
             table_box_cells: Cell::new(table_box_cells),
             auto_table_inline_size,
+            fixed_layout: Self::uses_fixed_layout(StyleValues::for_node(&run.pass, run.box_)),
             table_constraints: ContainingBlockConstraints::default(),
             participant_constraints: ContainingBlockConstraints::default(),
             available_space: AvailableSpace::default(),
@@ -1285,6 +1299,9 @@ impl<'pass> TableFormattingContext<'pass> {
     pub(super) fn take_inline_layout(&mut self) -> TableInlineLayout {
         TableInlineLayout {
             table_box: self.run.box_,
+            frame: self.run.pass.frame,
+            cell_layouts: std::mem::take(&mut self.cell_layouts),
+            collapsed_border_grid: self.collapsed_border_grid.take(),
             table_constraints: self.table_constraints,
             cells: std::mem::take(&mut self.cells),
             columns: std::mem::take(&mut self.columns),
@@ -1320,8 +1337,18 @@ impl<'pass> TableFormattingContext<'pass> {
 
         self.column_track_ranges = self.collect_column_track_ranges();
         self.needs_row_measurement = false;
-        self.prepare_table_participants(TableParticipantPreparation::CellsOfEveryParticipant);
-        self.border_conflict_resolution();
+        if self.run.pass.frame == layout.frame {
+            // The cells already have their resolved borders. Only the table box is new.
+            self.cell_layouts = layout.cell_layouts;
+            self.prepare_table_participants(TableParticipantPreparation::ReuseTableCells);
+            if let Some(grid) = layout.collapsed_border_grid {
+                self.apply_collapsed_table_borders(&grid);
+                self.collapsed_border_grid = Some(grid);
+            }
+        } else {
+            self.prepare_table_participants(TableParticipantPreparation::CellsOfEveryParticipant);
+            self.border_conflict_resolution();
+        }
         self.compute_table_inline_size();
         true
     }
@@ -1477,7 +1504,7 @@ impl<'pass> TableFormattingContext<'pass> {
         formatting_context::place_child(
             &self.run,
             node,
-            formatting_context::PlacedChild::laid_out_here(participant_box.cells.get(), None, &self.run)
+            formatting_context::PlacedChild::laid_out_here(participant_box.cells.get(), Default::default(), &self.run)
                 .with_fragment_facts(fragment_facts),
             content_offset,
             None,
@@ -1634,6 +1661,30 @@ impl<'pass> TableFormattingContext<'pass> {
         let table_borders = self.element_borders(self.run.box_);
         grid.apply_borders(table_borders, 0, row_count, 0, column_count, take_source_order());
 
+        self.apply_collapsed_table_borders(&grid);
+        for cell_index in 0..self.cells.len() {
+            let cell = self.cells[cell_index];
+            self.cell_layouts[cell_index].box_cells.uses_collapsing_borders_model = true;
+            // A missing cell (https://www.w3.org/TR/css-tables-3/#missing-cells-fixup) is an anonymous box without an
+            // element, so no border belongs to it: the borders at its edges are those of its neighbours, and it takes
+            // no share of them. That keeps a row made of missing cells at its specified block size, with the borders
+            // of the rows around it overlapping on the same grid line.
+            if node_facts::has_flag(self.node_data(cell.box_), NodeFlag::IsMissingTableCell) {
+                continue;
+            }
+            let row_end = cell.row_index + cell.row_span;
+            let columns = self.physical_columns(cell.column_index..cell.column_index + cell.column_span);
+            let widths = grid.resolve_used_widths_for_cell(cell.row_index, row_end, columns.start, columns.end);
+            let cell_box = &mut self.cell_layouts[cell_index].box_cells;
+            cell_box.border_top = widths.top;
+            cell_box.border_right = widths.right;
+            cell_box.border_bottom = widths.bottom;
+            cell_box.border_left = widths.left;
+        }
+        self.collapsed_border_grid = Some(grid);
+    }
+
+    fn apply_collapsed_table_borders(&mut self, grid: &CollapsedBorderGrid) {
         let outer = grid.outer_edge_widths();
         let table_used = &self.table_box_cells;
         let old_border_box_top = table_used.border_box_top(false);
@@ -1657,27 +1708,6 @@ impl<'pass> TableFormattingContext<'pass> {
         if let AvailableSize::Definite(available) = self.available_space.inline_size {
             self.available_space.inline_size = AvailableSize::definite(available + freed_inline);
         }
-
-        for cell_index in 0..self.cells.len() {
-            let cell = self.cells[cell_index];
-            self.cell_layouts[cell_index].box_cells.uses_collapsing_borders_model = true;
-            // A missing cell (https://www.w3.org/TR/css-tables-3/#missing-cells-fixup) is an anonymous box without an
-            // element, so no border belongs to it: the borders at its edges are those of its neighbours, and it takes
-            // no share of them. That keeps a row made of missing cells at its specified block size, with the borders
-            // of the rows around it overlapping on the same grid line.
-            if node_facts::has_flag(self.node_data(cell.box_), NodeFlag::IsMissingTableCell) {
-                continue;
-            }
-            let row_end = cell.row_index + cell.row_span;
-            let columns = self.physical_columns(cell.column_index..cell.column_index + cell.column_span);
-            let widths = grid.resolve_used_widths_for_cell(cell.row_index, row_end, columns.start, columns.end);
-            let cell_box = &mut self.cell_layouts[cell_index].box_cells;
-            cell_box.border_top = widths.top;
-            cell_box.border_right = widths.right;
-            cell_box.border_bottom = widths.bottom;
-            cell_box.border_left = widths.left;
-        }
-        self.collapsed_border_grid = Some(grid);
     }
 
     fn materialize_collapsed_table_borders(&mut self) {
@@ -1716,7 +1746,7 @@ impl<'pass> TableFormattingContext<'pass> {
         // cells of their columns (CSS 2.2 §17.5.1), so they get boxes, positioned by position_column_boxes().
         let column_boxes = self.column_boxes();
         let prepares_cells_of_rows_row_groups_and_columns =
-            preparation == TableParticipantPreparation::CellsOfEveryParticipant;
+            preparation != TableParticipantPreparation::CellsOfTableCellsOnly;
         let sizing = self.sizing();
         let note_percentage_block_size_dependency_of = |participant| {
             if sizing.own_style_depends_on_percentage_block_size(participant) {
@@ -1757,6 +1787,13 @@ impl<'pass> TableFormattingContext<'pass> {
         self.row_group_boxes = row_group_boxes;
         self.column_group_and_column_boxes = column_group_and_column_boxes;
         self.row_boxes = row_boxes;
+        if preparation == TableParticipantPreparation::ReuseTableCells {
+            // The dependency belongs to the current run even when the cells came from the wrapper.
+            for cell in &self.cells {
+                note_percentage_block_size_dependency_of(cell.box_);
+            }
+            return;
+        }
         let cell_layouts = self
             .cells
             .iter()
@@ -1827,12 +1864,11 @@ impl<'pass> TableFormattingContext<'pass> {
                     && self.table_constraints.quirks_mode_percentage_basis_block_size.is_some()))
     }
 
-    fn use_fixed_mode_layout(&self) -> bool {
+    fn uses_fixed_layout(style: StyleValues<'_>) -> bool {
         // Implements https://www.w3.org/TR/css-tables-3/#in-fixed-mode.
         // A table-root is said to be laid out in fixed mode whenever the computed value of the table-layout property is equal to fixed, and the
         // specified width of the table root is either a <length-percentage>, min-content or fit-content. When the specified width is not one of
         // those values, or if the computed value of the table-layout property is auto, then the table-root is said to be laid out in auto mode.
-        let style = self.style(self.run.box_);
         let width = style.width();
         // NB: A calc-size() width counts as well, whatever its basis.
         //     https://drafts.csswg.org/css-values-5/#calc-size
@@ -1849,12 +1885,11 @@ impl<'pass> TableFormattingContext<'pass> {
     /// "For the purpose of measuring a column when laid out in fixed mode, only cells which originate in the first row
     /// of the table (after reordering the header and footer) will be considered, if any."
     fn cell_is_measured(&self, cell: TableCell, axis: TrackAxis) -> bool {
-        axis == TrackAxis::Row || cell.row_index == 0 || !self.use_fixed_mode_layout()
+        axis == TrackAxis::Row || cell.row_index == 0 || !self.fixed_layout
     }
 
     fn compute_constrainedness(&mut self) {
         // Definition of constrainedness: https://www.w3.org/TR/css-tables-3/#constrainedness
-        let fixed = self.use_fixed_mode_layout();
         // NB: The definition uses https://www.w3.org/TR/CSS21/visudet.html#propdef-width for width, which doesn't include
         //     keyword values. The remaining checks can be simplified to checking whether the size is a length.
         for &range in &self.column_track_ranges {
@@ -1879,7 +1914,7 @@ impl<'pass> TableFormattingContext<'pass> {
             // INTEROP: In fixed mode, a cell of the first row with a length inline size constrains every column it
             //          spans, which share that inline size, as in other engines: "the width of the cell is divided
             //          over the columns" (CSS 2.1 §17.5.2.1).
-            if fixed && cell.row_index == 0 && cell.column_span > 1 && style.width().is_length() {
+            if self.fixed_layout && cell.row_index == 0 && cell.column_span > 1 && style.width().is_length() {
                 for index in cell.column_index..cell.column_index + cell.column_span {
                     self.columns[index].is_constrained = true;
                 }
@@ -1887,14 +1922,36 @@ impl<'pass> TableFormattingContext<'pass> {
         }
     }
 
+    /// The cells of `caption` as its style alone sizes it, since the table's width is computed ahead of its layout.
+    fn cells_of_caption_before_sizing(&self, caption: Node) -> used_values::RootInputCells {
+        let mut cells = used_values::cells_before_sizing(&self.run.pass, caption, self.participant_constraints);
+        let style = self.style(caption);
+        let basis = self.participant_constraints.inline_basis();
+        cells.padding_top = style.padding_top().to_px(basis);
+        cells.padding_bottom = style.padding_bottom().to_px(basis);
+        cells.padding_left = style.padding_left().to_px(basis);
+        cells.padding_right = style.padding_right().to_px(basis);
+        cells.border_top = style.border_top_width();
+        cells.border_bottom = style.border_bottom_width();
+        cells.border_left = style.border_left_width();
+        cells.border_right = style.border_right_width();
+        cells
+    }
+
     fn calculate_min_content_inline_size_of_caption(&self, caption: Node) -> CssPixels {
-        self.sizing()
-            .calculate_min_content_inline_size(sizing_context::SizedBox::unheld(caption), self.participant_constraints)
+        let cells = self.cells_of_caption_before_sizing(caption);
+        self.sizing().calculate_min_content_inline_size(
+            sizing_context::SizedBox::new(caption, &cells),
+            self.participant_constraints,
+        )
     }
 
     fn calculate_max_content_inline_size_of_caption(&self, caption: Node) -> CssPixels {
-        self.sizing()
-            .calculate_max_content_inline_size(sizing_context::SizedBox::unheld(caption), self.participant_constraints)
+        let cells = self.cells_of_caption_before_sizing(caption);
+        self.sizing().calculate_max_content_inline_size(
+            sizing_context::SizedBox::new(caption, &cells),
+            self.participant_constraints,
+        )
     }
 
     /// The box of the cell at `cell_index`, sized in the cells this table keeps of it.
@@ -1933,16 +1990,57 @@ impl<'pass> TableFormattingContext<'pass> {
         cell_box
     }
 
+    /// The indices of the cells whose layout or measurement other threads should do, if there is enough of it.
+    /// `answers_from_cache` probes whether a clean cell is answered from what an earlier layout kept.
+    // OPTIMIZATION: Cells of a column are mostly laid out and measured alike, so only the first clean cell of each
+    //               column is probed, and stands for the others. A cell this gets wrong is still laid out right, but
+    //               on this thread. So one changed cell in a big table does not cost a probe of every other cell.
+    fn cells_to_fork(&self, mut answers_from_cache: impl FnMut(usize) -> bool) -> Vec<usize> {
+        let pass = &self.run.pass;
+        if !parallel_layout::can_fork_runs(pass) {
+            return Vec::new();
+        }
+        let mut column_answers_from_cache: Vec<Option<bool>> = vec![None; self.columns.len()];
+        let cells = (0..self.cells.len()).filter(|&index| {
+            let cell = self.cells[index];
+            let data = pass.node_data(cell.box_);
+            node_facts::has_flag(data, NodeFlag::NeedsLayoutUpdate)
+                || !node_facts::has_flag(data, NodeFlag::HasCommittedFragmentLink)
+                || !*column_answers_from_cache[cell.column_index].get_or_insert_with(|| answers_from_cache(index))
+        });
+        parallel_layout::fork_candidates(pass, cells, |index| self.cells[index].box_)
+    }
+
+    fn measure_content_inline_sizes_of_cells_ahead(&self) {
+        // NB: Fixed table layout reads no content sizes.
+        if self.fixed_layout {
+            return;
+        }
+        let sizing = self.sizing();
+        let measurement_of = |index| {
+            sizing.content_inline_size_measurement_ahead(self.sized_cell(index), self.participant_constraints, None)
+        };
+        let measurements = self
+            .cells_to_fork(|index| measurement_of(index).is_none())
+            .into_iter()
+            .filter_map(measurement_of)
+            .collect();
+        sizing.measure_content_inline_sizes_ahead(measurements);
+    }
+
+    /// Measure cells and collect the column contributions needed before processing spanning cells.
     fn compute_cell_measures(&mut self) {
         // Implements https://www.w3.org/TR/css-tables-3/#computing-cell-measures.
         let inline_basis = self.table_constraints.inline_basis();
         self.compute_constrainedness();
-        let fixed = self.use_fixed_mode_layout();
+        self.initialize_track_percentages(TrackAxis::Column);
         let collapsed = self.style(self.run.box_).border_collapse() != BORDER_COLLAPSE_SEPARATE;
+        self.measure_content_inline_sizes_of_cells_ahead();
 
         for cell_index in 0..self.cells.len() {
             let cell = self.cells[cell_index];
             let style = self.style(cell.box_);
+            self.columns[cell.column_index].has_originating_cells = true;
             let cell_box = self.cell_box_with_resolved_sides(cell_index, collapsed, CssPixels::default());
             let inline_offsets = cell_box.border_box_left(collapsed) + cell_box.border_box_right(collapsed);
             let width = style.width();
@@ -1974,7 +2072,7 @@ impl<'pass> TableFormattingContext<'pass> {
                 max_inline = (max_inline - inline_offsets).max(CssPixels::default());
             }
 
-            if fixed && !width.is_length() {
+            if self.fixed_layout && !width.is_length() {
                 // https://www.w3.org/TR/css-tables-3/#width-distribution-in-fixed-mode
                 // "The min-content width of percent-columns and auto-columns is considered to be zero": a cell without a
                 // length width contributes nothing to its column in fixed mode, not even its padding and borders, so
@@ -1983,7 +2081,7 @@ impl<'pass> TableFormattingContext<'pass> {
                 // AD-HOC: The same section says percentage cells ignore their border and padding, but Blink and Gecko
                 //         add the cell intrinsic offsets of a content-box percentage cell to its resolved percentage
                 //         (CSS 2.1's fixed-table-layout-025..031 expect that). The offsets are kept as the outer sizes
-                //         of such a cell and become the column's percentage_offsets in initialize_intrinsic_percentages.
+                //         of such a cell and become the column's percentage_offsets in include_cell_percentage.
                 let outer = if width.percentage_fraction().is_some() && style.box_sizing() != box_sizing::BORDER_BOX {
                     inline_offsets
                 } else {
@@ -1991,6 +2089,7 @@ impl<'pass> TableFormattingContext<'pass> {
                 };
                 self.cells[cell_index].outer_min_inline_size = outer;
                 self.cells[cell_index].outer_max_inline_size = outer;
+                self.include_cell_in_column_measures(cell_index, width, max_width);
                 continue;
             }
 
@@ -1998,7 +2097,7 @@ impl<'pass> TableFormattingContext<'pass> {
             // For the purpose of measuring a column when laid out in fixed mode [...] the min-content and max-content width
             // of cells is considered zero unless they are directly specified as a length-percentage, in which case they are
             // resolved based on the table width (if it is definite, otherwise use 0).
-            let (min_content_inline, max_content_inline) = if fixed {
+            let (min_content_inline, max_content_inline) = if self.fixed_layout {
                 (inline_size, inline_size)
             } else {
                 let content_sizes = self
@@ -2013,7 +2112,7 @@ impl<'pass> TableFormattingContext<'pass> {
             //         to cut that content off. So cap the min-content width at the max-width; min-width still wins over both.
             let capped_min_content_inline = min_content_inline.min(max_inline);
             self.cells[cell_index].outer_min_inline_size = min_inline.max(capped_min_content_inline) + inline_offsets;
-            self.cells[cell_index].max_content_inline_size = (!fixed).then_some(max_content_inline);
+            self.cells[cell_index].max_content_inline_size = (!self.fixed_layout).then_some(max_content_inline);
 
             // See the explanation for block_size and max_block_size above.
             self.cells[cell_index].outer_max_inline_size = if self.columns[cell.column_index].is_constrained {
@@ -2031,7 +2130,23 @@ impl<'pass> TableFormattingContext<'pass> {
                 min_inline.max(inline_size.max(capped_min_content_inline.max(max_inline.min(max_content_inline))))
                     + inline_offsets
             };
+            self.include_cell_in_column_measures(cell_index, width, max_width);
         }
+    }
+
+    fn include_cell_in_column_measures(&mut self, cell_index: usize, width: &ComputedSize, max_width: &ComputedSize) {
+        let cell = self.cells[cell_index];
+        if !self.cell_is_measured(cell, TrackAxis::Column) {
+            return;
+        }
+        if cell.column_span == 1 {
+            // https://www.w3.org/TR/css-tables-3/#min-content-width-of-a-column-based-on-cells-of-span-up-to-1
+            // https://www.w3.org/TR/css-tables-3/#max-content-width-of-a-column-based-on-cells-of-span-up-to-1
+            let column = &mut self.columns[cell.column_index];
+            column.min_size = column.min_size.max(cell.outer_min_inline_size);
+            column.max_size = column.max_size.max(cell.outer_max_inline_size);
+        }
+        self.include_cell_percentage(cell, TrackAxis::Column, width, max_width);
     }
 
     fn initialize_row_content_sizes(&mut self) {
@@ -2067,7 +2182,6 @@ impl<'pass> TableFormattingContext<'pass> {
 
     fn compute_outer_content_sizes(&mut self) {
         let basis = self.table_constraints.inline_basis();
-        let fixed = self.use_fixed_mode_layout();
         // Only lengths take part in the outer sizes of a column. A percentage width is the column's percentage
         // contribution (https://www.w3.org/TR/css-tables-3/#percentage-contribution) and is resolved against the
         // assignable table inline size during distribution, not against the containing block.
@@ -2084,7 +2198,11 @@ impl<'pass> TableFormattingContext<'pass> {
             // The outer min-content width of a table-column or table-column-group is max('min-width', 'width').
             // AD-HOC: Like other engines, take only 'min-width' as the minimum in automatic table layout: a column's
             //         'width' is what it prefers, as a cell's is, and a table narrower than its columns shrinks them.
-            let min_content_size = if fixed { min_size.max(size) } else { min_size };
+            let min_content_size = if self.fixed_layout {
+                min_size.max(size)
+            } else {
+                min_size
+            };
             // The outer max-content width of a table-column or table-column-group is
             // max('min-width', min('max-width', 'width')).
             // AD-HOC: Like most other engines, ignore a length 'max-width' on a table-column or table-column-group.
@@ -2192,6 +2310,10 @@ impl<'pass> TableFormattingContext<'pass> {
             TrackAxis::Row => (style.height(), style.max_height()),
             TrackAxis::Column => (style.width(), style.max_width()),
         };
+        Self::percentage_contribution(size, max_size)
+    }
+
+    fn percentage_contribution(size: &ComputedSize, max_size: &ComputedSize) -> f64 {
         // NB: A calculation that simplified to a percentage, like calc(10% + 15%), is that percentage.
         let maximum = max_size
             .percentage_fraction()
@@ -2200,7 +2322,7 @@ impl<'pass> TableFormattingContext<'pass> {
         preferred.min(maximum)
     }
 
-    fn initialize_intrinsic_percentages(&mut self, axis: TrackAxis) {
+    fn initialize_track_percentages(&mut self, axis: TrackAxis) {
         if axis == TrackAxis::Row {
             for index in 0..self.rows.len() {
                 let style = self.style(self.rows[index].box_);
@@ -2210,7 +2332,6 @@ impl<'pass> TableFormattingContext<'pass> {
                 self.rows[index].intrinsic_percentage = Self::cell_percentage(style, axis);
             }
         } else {
-            let fixed = self.use_fixed_mode_layout();
             for &range in &self.column_track_ranges {
                 let style = self.style(self.column_sizing_box(range));
                 let intrinsic_percentage = Self::cell_percentage(style, axis);
@@ -2218,7 +2339,7 @@ impl<'pass> TableFormattingContext<'pass> {
                 // percent-column: a column whose any constraint is defined to use a percentage only (with a value
                 // different from 0%)
                 // AD-HOC: Like most other engines, let a 'width' of 0% still size a column in fixed table layout.
-                let has_intrinsic_percentage = if fixed {
+                let has_intrinsic_percentage = if self.fixed_layout {
                     style.width().percentage_fraction().is_some()
                 } else {
                     intrinsic_percentage > 0.0
@@ -2229,54 +2350,46 @@ impl<'pass> TableFormattingContext<'pass> {
                 }
             }
         }
+    }
 
-        let fixed = self.use_fixed_mode_layout();
-        for cell_index in 0..self.cells.len() {
-            let cell = self.cells[cell_index];
-            if !self.cell_is_measured(cell, axis) {
-                continue;
-            }
-            let style = self.style(cell.box_);
-            let size = match axis {
-                TrackAxis::Row => style.height(),
-                TrackAxis::Column => style.width(),
-            };
-            if size.percentage_fraction().is_none() {
-                continue;
-            }
-            let start = Self::cell_index(cell, axis);
-            let span = Self::cell_span(cell, axis);
-            for index in start..start + span {
-                self.set_track_has_percentage(axis, index, true);
-            }
-            if span == 1 {
-                let percentage = Self::cell_percentage(style, axis);
-                if percentage >= self.track_percentage(axis, start) {
-                    self.set_track_percentage(axis, start, percentage);
-                    if axis == TrackAxis::Column && fixed {
-                        // The outer sizes of a percentage cell in fixed mode are its offsets (see compute_cell_measures).
-                        self.columns[start].percentage_offsets = cell.outer_min_inline_size;
-                    }
+    fn include_cell_percentage(
+        &mut self,
+        cell: TableCell,
+        axis: TrackAxis,
+        size: &ComputedSize,
+        max_size: &ComputedSize,
+    ) {
+        if size.percentage_fraction().is_none() {
+            return;
+        }
+        let start = Self::cell_index(cell, axis);
+        let span = Self::cell_span(cell, axis);
+        for index in start..start + span {
+            self.set_track_has_percentage(axis, index, true);
+        }
+        if span == 1 {
+            let percentage = Self::percentage_contribution(size, max_size);
+            if percentage >= self.track_percentage(axis, start) {
+                self.set_track_percentage(axis, start, percentage);
+                if axis == TrackAxis::Column && self.fixed_layout {
+                    // The outer sizes of a percentage cell in fixed mode are its offsets (see compute_cell_measures).
+                    self.columns[start].percentage_offsets = cell.outer_min_inline_size;
                 }
             }
         }
     }
 
-    fn compute_intrinsic_percentage(&mut self, axis: TrackAxis, max_span: usize) {
+    fn compute_intrinsic_percentage(&mut self, axis: TrackAxis, cells_by_span: &BTreeMap<usize, Vec<usize>>) {
         // https://www.w3.org/TR/css-tables-3/#intrinsic-percentage-width-of-a-column-based-on-cells-of-span-up-to-1
-        self.initialize_intrinsic_percentages(axis);
         let count = self.track_count(axis);
         // Stores intermediate values for intrinsic percentage based on cells of span up to N for the iterative algorithm, to store them back at the end of the step.
         let mut contributions = (0..count)
             .map(|index| self.track_percentage(axis, index))
             .collect::<Vec<_>>();
-        for current_span in 2..=max_span {
+        for (&current_span, cell_indices) in cells_by_span {
             // https://www.w3.org/TR/css-tables-3/#intrinsic-percentage-width-of-a-column-based-on-cells-of-span-up-to-n-n--1
-            for cell_index in 0..self.cells.len() {
+            for &cell_index in cell_indices {
                 let cell = self.cells[cell_index];
-                if Self::cell_span(cell, axis) != current_span || !self.cell_is_measured(cell, axis) {
-                    continue;
-                }
                 let style = self.style(cell.box_);
                 let start = Self::cell_index(cell, axis);
                 let end = start + current_span;
@@ -2329,7 +2442,7 @@ impl<'pass> TableFormattingContext<'pass> {
         // If, when percentages are resolved based on the assignable table width, the sum of columns widths based on this
         // resolution would exceed the assignable table width, they are instead to be resolved relative to their
         // percentage value such that the sum of columns width meets the assignable table width exactly.
-        if axis == TrackAxis::Column && self.use_fixed_mode_layout() {
+        if axis == TrackAxis::Column && self.fixed_layout {
             let sum: f64 = (0..count).map(|index| self.track_percentage(axis, index)).sum();
             if sum > 100.0 {
                 for index in 0..count {
@@ -2348,51 +2461,42 @@ impl<'pass> TableFormattingContext<'pass> {
         }
     }
 
-    fn initialize_table_measures(&mut self, axis: TrackAxis) {
-        if axis == TrackAxis::Row {
-            for cell_index in 0..self.cells.len() {
-                let cell = self.cells[cell_index];
-                if cell.row_span == 1 {
-                    // https://www.w3.org/TR/css-tables-3/#row-layout makes specified cell height part of the initialization formula for row table measures:
-                    // This is done by running the same algorithm as the column measurement, with the span=1 value being initialized (for min-content) with
-                    // the largest of the resulting height of the previous row layout, the height specified on the corresponding table-row (if any), and
-                    // the largest height specified on cells that span this row only (the algorithm starts by considering cells of span 2 on top of that assignment).
-                    // The row measures are outer sizes, so the specified height counts with the cell's padding and
-                    // borders (the cell's outer minimum has it, see compute_table_block_size).
-                    let row = &mut self.rows[cell.row_index];
-                    row.min_size = row.min_size.max(cell.outer_min_block_size);
-                    row.max_size = row.max_size.max(cell.outer_max_block_size);
-                }
-            }
-        } else {
-            // Implement the following parts of the specification, accounting for fixed layout mode:
-            // https://www.w3.org/TR/css-tables-3/#min-content-width-of-a-column-based-on-cells-of-span-up-to-1
-            // https://www.w3.org/TR/css-tables-3/#max-content-width-of-a-column-based-on-cells-of-span-up-to-1
-            for &cell in &self.cells {
-                if cell.column_span == 1 && self.cell_is_measured(cell, axis) {
-                    let column = &mut self.columns[cell.column_index];
-                    column.min_size = column.min_size.max(cell.outer_min_inline_size);
-                    column.max_size = column.max_size.max(cell.outer_max_inline_size);
-                }
+    /// Initialize row sizes and percentages.
+    fn initialize_row_measures(&mut self) {
+        self.initialize_track_percentages(TrackAxis::Row);
+        for cell_index in 0..self.cells.len() {
+            let cell = self.cells[cell_index];
+            let style = self.style(cell.box_);
+            self.include_cell_percentage(cell, TrackAxis::Row, style.height(), style.max_height());
+            if cell.row_span == 1 {
+                // https://www.w3.org/TR/css-tables-3/#row-layout makes specified cell height part of the initialization formula for row table measures:
+                // This is done by running the same algorithm as the column measurement, with the span=1 value being initialized (for min-content) with
+                // the largest of the resulting height of the previous row layout, the height specified on the corresponding table-row (if any), and
+                // the largest height specified on cells that span this row only (the algorithm starts by considering cells of span 2 on top of that assignment).
+                // The row measures are outer sizes, so the specified height counts with the cell's padding and
+                // borders (the cell's outer minimum has it, see compute_table_block_size).
+                let row = &mut self.rows[cell.row_index];
+                row.min_size = row.min_size.max(cell.outer_min_block_size);
+                row.max_size = row.max_size.max(cell.outer_max_block_size);
             }
         }
     }
 
     fn compute_table_measures(&mut self, axis: TrackAxis) {
-        self.initialize_table_measures(axis);
-        let max_span = self
-            .cells
-            .iter()
-            .copied()
-            .map(|cell| Self::cell_span(cell, axis))
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        // A span with no contributing cells leaves the measures from the previous span unchanged.
+        let mut cells_by_span = BTreeMap::<usize, Vec<usize>>::new();
+        for (index, &cell) in self.cells.iter().enumerate() {
+            let span = Self::cell_span(cell, axis);
+            if span > 1 && self.cell_is_measured(cell, axis) {
+                cells_by_span.entry(span).or_default().push(index);
+            }
+        }
+
         // Since the intrinsic percentage specification uses non-spanning max-content size for the iterative algorithm,
         // run it before we compute the spanning max-content size with its own iterative algorithm for span up to N.
-        self.compute_intrinsic_percentage(axis, max_span);
+        self.compute_intrinsic_percentage(axis, &cells_by_span);
         let track_count = self.track_count(axis);
-        for current_span in 2..=max_span {
+        for (current_span, cell_indices) in cells_by_span {
             // https://www.w3.org/TR/css-tables-3/#min-content-width-of-a-column-based-on-cells-of-span-up-to-n-n--1
             let mut min_contributions = (0..track_count)
                 .map(|index| self.track_min(axis, index))
@@ -2405,10 +2509,8 @@ impl<'pass> TableFormattingContext<'pass> {
                 TrackAxis::Row => self.border_spacing_block(),
                 TrackAxis::Column => self.border_spacing_inline(),
             };
-            for &cell in &self.cells {
-                if Self::cell_span(cell, axis) != current_span || !self.cell_is_measured(cell, axis) {
-                    continue;
-                }
+            for cell_index in cell_indices {
+                let cell = self.cells[cell_index];
                 let start = Self::cell_index(cell, axis);
                 let end = start + current_span;
                 // Define the baseline max-content size as the sum of the max-content sizes based on cells of span up to N-1 of all columns that the cell spans.
@@ -2692,7 +2794,7 @@ impl<'pass> TableFormattingContext<'pass> {
         // INTEROP: A table laid out in fixed mode with a percentage width fills whatever inline size its container
         //          offers, so it has an infinite max-content inline size, capped at a large value.
         const TABLE_MAX_INLINE_SIZE: i64 = 1_000_000;
-        let max_content_inline_size = if self.use_fixed_mode_layout()
+        let max_content_inline_size = if self.fixed_layout
             && table_style.width().is_length_percentage()
             && table_style.width().contains_percentage()
         {
@@ -2962,9 +3064,6 @@ impl<'pass> TableFormattingContext<'pass> {
         self.cells = table_grid.cells;
         self.rows = table_grid.rows;
         self.columns = vec![Column::default(); table_grid.column_count];
-        for cell in &self.cells {
-            self.columns[cell.column_index].has_originating_cells = true;
-        }
         self.column_track_ranges = self.collect_column_track_ranges();
         for &range in &self.column_track_ranges {
             if self.column_is_collapsed(range.box_) {
@@ -3008,9 +3107,19 @@ impl<'pass> TableFormattingContext<'pass> {
         //               later row distribution. Simple tables get their actual row block sizes from cell layout.
         self.needs_row_measurement = !skip_row_measurement && !self.can_skip_row_intrinsic_measurement();
         // Compute the minimum width of each column.
-        self.compute_cell_measures();
         self.compute_outer_content_sizes();
+        self.compute_cell_measures();
         self.compute_table_measures(TrackAxis::Column);
+    }
+
+    /// The input the contents of the cell at `cell_index` are laid out with, with `sizing`.
+    fn cell_layout_input(&self, cell_index: usize, sizing: RootSizingDirectives) -> LayoutInput {
+        LayoutInput {
+            available_space: self.cell_layouts[cell_index].inside_layout_input,
+            containing_block_constraints: ContainingBlockConstraints::default(),
+            sizing,
+            participation: ParticipationInParentFormattingContext::Item,
+        }
     }
 
     /// Lays out the contents of the cell at `cell_index` with `sizing`, in the cells and with the input this table
@@ -3021,26 +3130,90 @@ impl<'pass> TableFormattingContext<'pass> {
         cell_index: usize,
         sizing: RootSizingDirectives,
     ) {
-        let cell = self.cells[cell_index];
-        let layout = &self.cell_layouts[cell_index];
         let laid_out = formatting_context::layout_inside_child_with_input_cells(
             run,
             None,
             None,
-            cell.box_,
-            LayoutInput {
-                available_space: layout.inside_layout_input,
-                containing_block_constraints: ContainingBlockConstraints::default(),
-                sizing,
-                participation: ParticipationInParentFormattingContext::Item,
-            },
-            layout.box_cells,
+            self.cells[cell_index].box_,
+            self.cell_layout_input(cell_index, sizing),
+            self.cell_layouts[cell_index].box_cells,
             None,
             false,
             // NB: A table cell is a containing block of its own to the percentage block insets of its descendants.
             run.percentage_block_insets_of_root_children_have_definite_basis(&self.table_box_cells),
         );
-        laid_out.report_percentage_block_size_dependency_of(run, cell.box_);
+        self.take_in_cell_layout(run, cell_index, laid_out);
+    }
+
+    /// Lays out the contents of every cell with `sizing`, as layout_inside_cell() does, on more than one thread where
+    /// there is enough to lay out, and hands each cell to `laid_out_cell` once its layout is kept, in order.
+    fn layout_inside_every_cell(
+        &mut self,
+        run: &FormattingContextRun<'pass>,
+        sizing: RootSizingDirectives,
+        mut laid_out_cell: impl FnMut(&mut Self, usize),
+    ) {
+        let mut laid_out_ahead = self.lay_out_cells_ahead(run, sizing);
+        for cell_index in 0..self.cells.len() {
+            match laid_out_ahead.take(run, cell_index) {
+                Some(laid_out) => self.take_in_cell_layout(run, cell_index, laid_out),
+                None => self.layout_inside_cell(run, cell_index, sizing),
+            }
+            laid_out_cell(self, cell_index);
+        }
+    }
+
+    fn lay_out_cells_ahead(
+        &self,
+        run: &FormattingContextRun<'pass>,
+        sizing: RootSizingDirectives,
+    ) -> formatting_context::ChildRunsLaidOutAhead {
+        let percentage_block_insets_have_definite_basis =
+            run.percentage_block_insets_of_root_children_have_definite_basis(&self.table_box_cells);
+        let plan = |index: usize| {
+            formatting_context::plan_child_run(
+                run,
+                self.cells[index].box_,
+                self.cell_layout_input(index, sizing),
+                self.cell_layouts[index].box_cells,
+                percentage_block_insets_have_definite_basis,
+            )
+        };
+        let mut cells = self
+            .cells_to_fork(
+                |index| matches!(plan(index), formatting_context::PlannedChildRun::Job(job) if job.reuses_stored_run()),
+            )
+            .into_iter();
+        let first_miss = cells.find_map(|index| match plan(index) {
+            formatting_context::PlannedChildRun::Job(job) if !job.reuses_stored_run() => Some((index, job)),
+            _ => None,
+        });
+        let Some(first_miss) = first_miss else {
+            return formatting_context::ChildRunsLaidOutAhead::default();
+        };
+        formatting_context::ChildRunsLaidOutAhead::lay_out_from_first_miss(
+            run,
+            first_miss,
+            cells.map(|index| {
+                (
+                    index,
+                    self.cells[index].box_,
+                    self.cell_layouts[index].box_cells,
+                    self.cell_layout_input(index, sizing),
+                )
+            }),
+            percentage_block_insets_have_definite_basis,
+        )
+    }
+
+    /// Keeps what the layout of the contents of the cell at `cell_index` handed back.
+    fn take_in_cell_layout(
+        &mut self,
+        run: &FormattingContextRun<'pass>,
+        cell_index: usize,
+        laid_out: formatting_context::ChildLayout,
+    ) {
+        laid_out.report_percentage_block_size_dependency_of(run, self.cells[cell_index].box_);
         let layout = &mut self.cell_layouts[cell_index];
         layout.box_cells = laid_out.cells();
         layout.content_baselines = laid_out.baselines();
@@ -3113,11 +3286,12 @@ impl<'pass> TableFormattingContext<'pass> {
             }
         }
         let cell_padding_basis = self.cell_padding_percentage_basis();
-        let fixed = self.use_fixed_mode_layout();
         let participant_block_basis = self.participant_constraints.block_basis();
         let collapsed = self.style(self.run.box_).border_collapse() != BORDER_COLLAPSE_SEPARATE;
         let inline_spacing = self.border_spacing_inline();
         // First pass of cells layout:
+        // NB: Every cell is sized before the first is laid out, as the cells are laid out on more than one thread.
+        let mut specified_outer_block_sizes = Vec::with_capacity(self.cells.len());
         for cell_index in 0..self.cells.len() {
             let cell = self.cells[cell_index];
             let style = self.style(cell.box_);
@@ -3173,7 +3347,7 @@ impl<'pass> TableFormattingContext<'pass> {
             // cell stays within its columns. In auto mode, only percentage paddings, which resolve against zero while
             // the columns are measured, can be wider than the columns: the end padding shrinks to fit, and the start
             // padding keeps its used value.
-            Self::shrink_cell_offsets_to_fit(&mut cell_box, collapsed, cell_inline_size, fixed);
+            Self::shrink_cell_offsets_to_fit(&mut cell_box, collapsed, cell_inline_size, self.fixed_layout);
             cell_box.set_content_inline_size(
                 cell_inline_size - cell_box.border_box_left(collapsed) - cell_box.border_box_right(collapsed),
             );
@@ -3183,25 +3357,25 @@ impl<'pass> TableFormattingContext<'pass> {
             layout.inside_layout_input = inner;
             layout.pre_layout_content_block_size = cell_box.content_block_size;
             layout.box_cells = cell_box;
-            self.layout_inside_cell(
-                run,
-                cell_index,
-                RootSizingDirectives {
-                    content_block_size_after_run: geometry::ContentBlockSizeAfterRun::Automatic,
-                    ..RootSizingDirectives::default()
-                },
-            );
-            let cell_box = self.cell_layouts[cell_index].box_cells;
-            if self.needs_row_measurement {
+            specified_outer_block_sizes.push(specified_outer_block_size);
+        }
+        let sizing = RootSizingDirectives {
+            content_block_size_after_run: geometry::ContentBlockSizeAfterRun::Automatic,
+            ..RootSizingDirectives::default()
+        };
+        self.layout_inside_every_cell(run, sizing, |this, cell_index| {
+            let cell = this.cells[cell_index];
+            let cell_box = this.cell_layouts[cell_index].box_cells;
+            if this.needs_row_measurement {
                 // The outer min-content block size of a cell is the larger of its laid-out block size and its
                 // specified one.
                 let measured = cell_box
                     .border_box_block_size(collapsed)
-                    .max(specified_outer_block_size.unwrap_or_default());
-                self.cells[cell_index].outer_min_block_size = measured;
-                self.cells[cell_index].outer_max_block_size = measured;
+                    .max(specified_outer_block_sizes[cell_index].unwrap_or_default());
+                this.cells[cell_index].outer_min_block_size = measured;
+                this.cells[cell_index].outer_max_block_size = measured;
             }
-            self.cells[cell_index].baseline = self.cell_baseline(cell_index);
+            this.cells[cell_index].baseline = this.cell_baseline(cell_index);
             // Implements https://www.w3.org/TR/css-tables-3/#computing-the-table-height
 
             // The minimum block size of a row is the maximum of:
@@ -3209,23 +3383,25 @@ impl<'pass> TableFormattingContext<'pass> {
             // - the computed block size of each cell spanning the current row exclusively (if definite, percentages being treated as 0px), and
             // - the minimum block size (ROWMIN) required by the cells spanning the row.
             // Note that we've already applied the first rule at the top of the method.
-            if !self.rows[cell.row_index].is_collapsed {
+            if !this.rows[cell.row_index].is_collapsed {
                 if cell.row_span == 1 {
                     let size = cell_box.border_box_block_size(collapsed);
-                    self.rows[cell.row_index].base_block_size = self.rows[cell.row_index].base_block_size.max(size);
+                    this.rows[cell.row_index].base_block_size = this.rows[cell.row_index].base_block_size.max(size);
                 }
-                if !self.needs_row_measurement {
-                    self.rows[cell.row_index].base_block_size = self.rows[cell.row_index]
+                if !this.needs_row_measurement {
+                    this.rows[cell.row_index].base_block_size = this.rows[cell.row_index]
                         .base_block_size
-                        .max(self.rows[cell.row_index].min_size);
+                        .max(this.rows[cell.row_index].min_size);
                 }
-                self.note_cell_in_row_baseline(cell_index, &style);
+                let style = this.style(cell.box_);
+                this.note_cell_in_row_baseline(cell_index, &style);
             }
-        }
+        });
         self.grow_rows_to_aligned_cells(|row| &mut row.base_block_size);
 
         if self.needs_row_measurement {
             self.initialize_row_content_sizes();
+            self.initialize_row_measures();
             self.compute_table_measures(TrackAxis::Row);
             for row in &mut self.rows {
                 if !row.is_collapsed {
@@ -3670,22 +3846,24 @@ impl<'pass> TableFormattingContext<'pass> {
         let mut row_ranges_of_row_groups = self.row_ranges_of_row_groups().into_iter().peekable();
         for (group, group_box) in &self.row_group_boxes {
             let group = *group;
-            let mut block_start = group_block_offset;
-            let mut block_end = group_block_offset;
-            let mut inline_size = CssPixels::default();
-            let mut has_rows = false;
             let rows_of_group = row_ranges_of_row_groups
                 .next_if(|(group_of_rows, _)| *group_of_rows == group)
                 .map_or(0..0, |(_, rows)| rows);
-            for row_box in &self.row_boxes[rows_of_group] {
+            let block_start = self.row_boxes[rows_of_group.clone()]
+                .first()
+                .map_or(group_block_offset, |row| row.content_offset.get().y);
+            let mut block_end = block_start;
+            let mut inline_size = CssPixels::default();
+            group_block_offset = block_start;
+            for row_index in rows_of_group {
+                let row_box = &self.row_boxes[row_index];
                 let used = &row_box.cells;
-                let row_block_offset = row_box.content_offset.get().y;
-                if !has_rows {
-                    block_start = row_block_offset;
-                    has_rows = true;
-                }
-                block_end = row_block_offset + used.border_box_block_size(false);
                 inline_size = inline_size.max(used.border_box_inline_size(false));
+                if self.rows[row_index].is_collapsed {
+                    continue;
+                }
+                block_end = row_box.content_offset.get().y + used.border_box_block_size(false);
+                group_block_offset = block_end + block_spacing;
             }
             let used = &group_box.cells;
             used.set_content_block_size(block_end - block_start);
@@ -3697,7 +3875,6 @@ impl<'pass> TableFormattingContext<'pass> {
                 inline_offset,
                 block_start,
             );
-            group_block_offset = block_end + if has_rows { block_spacing } else { CssPixels::default() };
         }
         debug_assert!(
             row_ranges_of_row_groups.next().is_none(),
@@ -3851,8 +4028,7 @@ impl<'pass> TableFormattingContext<'pass> {
         // The logical size is the sum of:
         // - the inline/block sizes of all spanned visible columns/rows
         // - the inline/block border spacing times the amount of spanned visible columns/rows minus one
-        // FIXME: Account for visibility.
-        span + self.border_spacing_block() * (cell.row_span - 1)
+        span + self.border_spacing_block() * self.visible_spanned_rows(cell).saturating_sub(1)
     }
 
     fn anonymous_cell_wraps_flex_or_grid(&self, cell: TableCell) -> bool {
@@ -4069,6 +4245,7 @@ impl<'pass> TableFormattingContext<'pass> {
             last_mirror_shift: visible_rows.last().map_or_else(CssPixels::default, |&row_index| {
                 self.rows[row_index].baseline_mirror_shift
             }),
+            inline_alignment_mirror_shift: CssPixels::default(),
         });
     }
 
@@ -4105,9 +4282,8 @@ impl<'pass> TableFormattingContext<'pass> {
         };
         // The assignable table inline size is its used inline size minus the inline-axis border spacing.
         let assignable = self.table_box_cells.content_inline_size() - total_spacing;
-        let fixed = self.use_fixed_mode_layout();
         // Distribute the inline size of the table among columns.
-        distribute_inline_size(&mut self.columns, assignable, fixed);
+        distribute_inline_size(&mut self.columns, assignable, self.fixed_layout);
         self.remove_collapsed_columns();
         let inline_spacing = self.border_spacing_inline();
         // The offsets of the columns are physical ones, from the left, as those of the collapsed borders are.

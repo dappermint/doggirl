@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<script src="../../include.js"></script>
+<script src="frame-in-flight.js"></script>
+<style>
+    span, input, textarea { user-select: none; }
+    #before, #after { width: max-content; }
+</style>
+<div id="before">text before</div>
+<div>
+    <div contenteditable>editor <span>not selectable</span></div>
+    <input id="input"><textarea id="textarea"></textarea><input id="checkbox" type="checkbox">
+    <fieldset disabled><legend><input><input type="checkbox"></legend></fieldset>
+    <div id="editor" contenteditable>outer <span id="inner" contenteditable>inner</span></div>
+    <div id="container"></div>
+</div>
+<div id="after">text after</div>
+<div contenteditable><template shadowrootmode="open"><slot name="a"></slot> <slot name="c"></slot> <slot name="b"></slot></template><b id="a" slot="a">first</b><b id="b" slot="b">second</b><b slot="c">third</b></div>
+<script>
+    const center = id => {
+        const rect = document.getElementById(id).getBoundingClientRect();
+        return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.height / 2)];
+    };
+
+    asyncTest(async done => {
+        const results = [];
+        const drag = async (name, from, to, afterPress = () => {}) => {
+            getSelection().removeAllRanges();
+            internals.mouseDown(...center(from));
+            afterPress();
+            await twoFramesLanded();
+            const shown = await whileLaneHovers(frameTime => {
+                internals.injectHoverPointer(...center(to), frameTime + 16, 0, 1);
+                return internals.presentedSelection();
+            });
+            internals.mouseMove(...center(to), 0, 1);
+            await twoFramesLanded();
+            const painted = internals.paintedSelection();
+            internals.mouseUp(...center(to));
+            await twoFramesLanded();
+            let outcome = shown === painted ? "same" : `DIFFERENT, shown ${JSON.stringify(shown)}`;
+            if (shown === "")
+                outcome = "left to the host";
+            results.push(`${name}: ${outcome}: ${JSON.stringify(painted)}`);
+        };
+
+        await drag("forward", "before", "after");
+        await drag("backward", "after", "before");
+        for (const id of ["input", "textarea", "checkbox"]) {
+            const control = document.getElementById(id);
+            control.readOnly = true;
+            await drag(`${id} is read-only`, "before", "after");
+            control.readOnly = false;
+            control.disabled = true;
+            await drag(`${id} is disabled`, "before", "after");
+            control.disabled = false;
+        }
+        document.getElementById("input").readOnly = true;
+        document.getElementById("input").type = "checkbox";
+        await drag("read-only input becomes a checkbox", "before", "after");
+
+        const legend = document.createElement("legend");
+        document.querySelector("fieldset").prepend(legend);
+        await drag("controls are no longer in the first legend", "before", "after");
+        legend.remove();
+        await drag("controls are in the first legend again", "before", "after");
+
+        const inner = document.getElementById("inner");
+        document.getElementById("container").moveBefore(inner, null);
+        await drag("inner editor moves out of the outer one", "before", "after");
+        document.getElementById("editor").moveBefore(inner, null);
+        await drag("inner editor moves back", "before", "after");
+
+        const collapseIntoEditor = () => getSelection().collapse(document.getElementById("a").firstChild, 0);
+        await drag("script moves the selection into an editor", "before", "b", collapseIntoEditor);
+        results.forEach(result => println(result));
+        done();
+    });
+</script>

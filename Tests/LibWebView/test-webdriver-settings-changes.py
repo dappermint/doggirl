@@ -67,6 +67,8 @@ def run_test(webdriver_binary):
                     },
                 )
 
+            command("url", {"url": "data:text/html,Site"})
+            system_dark = script("return matchMedia('(prefers-color-scheme: dark)').matches")
             command("url", {"url": "about:settings#advanced"})
             command(
                 "execute/async",
@@ -190,6 +192,52 @@ def run_test(webdriver_binary):
             assert any(item["lastUpdatedAt"] is not None for item in final_changes["contentBlockerLists"])
             assert script("return draftInput === document.getElementById(draftInput.id) && draftInput.value === '999';")
 
+            # Sticky elements move with elastic overscroll. Keep the sidebar fixed to the viewport,
+            # with its own scroll range when the sections do not all fit.
+            command("window/rect", {"width": 1000, "height": 300})
+            assert script("""
+                const sidebar = document.querySelector('.settings-sidebar');
+                window.scrollTo(0, 100);
+                sidebar.scrollTop = sidebar.scrollHeight;
+                const rect = sidebar.getBoundingClientRect();
+                return getComputedStyle(sidebar).position === 'fixed'
+                    && rect.top === 0 && rect.bottom === innerHeight
+                    && scrollY === 100 && sidebar.scrollTop > 0;
+            """), "The settings sidebar should scroll independently of the form"
+
+            # The compact picker and the sidebar share a selection, even across a search of other sections.
+            command("window/rect", {"width": 380, "height": 720})
+            assert script("""
+                const picker = document.querySelector('#section-picker');
+                if (!picker.offsetWidth || picker.value !== 'advanced') return false;
+                picker.value = 'memory';
+                picker.dispatchEvent(new Event('change'));
+                const search = document.querySelector('#settings-search');
+                search.value = 'accent color';
+                search.dispatchEvent(new Event('input'));
+                if (!document.querySelector('#color-theme-title').offsetWidth || document.querySelector('#discard-hidden-tabs-after').offsetWidth)
+                    return false;
+                search.value = '';
+                search.dispatchEvent(new Event('input'));
+                return document.querySelector('#discard-hidden-tabs-after').offsetWidth > 0
+                    && !document.querySelector('#color-theme-title').offsetWidth
+                    && document.documentElement.scrollWidth <= innerWidth;
+            """), "Clearing a search should return to Memory"
+
+            # Extensions is a separate page accessible even when the sidebar is collapsed.
+            link = script("""return document.querySelector('.settings-sidebar a[href="about:extensions"]');""")
+            command(f"element/{next(iter(link.values()))}/click", {})
+            assert script("return location.href") == "about:extensions"
+            command("back", {})
+            assert script("return location.href") == "about:settings#memory"
+
+            # A website following the system keeps its preference when the browser takes the opposite theme.
+            change(
+                "setAppearance", {"interfaceTheme": "light" if system_dark else "dark", "websiteColorScheme": "system"}
+            )
+            command("url", {"url": "data:text/html,Site"})
+            assert script("return matchMedia('(prefers-color-scheme: dark)').matches") == system_dark
+
             command("url", {"url": "about:welcome"})
             command(
                 "execute/async",
@@ -208,6 +256,20 @@ def run_test(webdriver_binary):
                     "args": [],
                 },
             )
+            assert script("return matchMedia('(prefers-color-scheme: dark)').matches") != system_dark
+            assert (
+                script("return document.querySelector('.tab-options').classList.contains('dark-sample')") == system_dark
+            )
+            assert script("""
+                // Headless Ladybird hides the layout choices.
+                document.querySelector('#tab-layout-section').classList.remove('hidden');
+                const side = document.querySelector('input[value="vertical"] + .tab-preview');
+                const toolbar = side.querySelector('.preview-toolbar');
+                const sidebar = document.querySelector('input[value="sidebar"] + .tab-preview');
+                return side.clientWidth > 0 && toolbar.offsetWidth === side.clientWidth
+                    && sidebar.querySelector('.preview-sidebar').offsetHeight === sidebar.clientHeight
+                    && sidebar.querySelector('.preview-main').offsetHeight === sidebar.clientHeight;
+            """), "Only Tabs on the side should reserve space for a full-width toolbar"
             changes = change("setSearchEngineSettings", {"engine": "Google", "suggestions": True})
             assert set(changes) == {"searchEngine"}, changes
             assert script("""
@@ -217,6 +279,19 @@ def run_test(webdriver_binary):
             changes = change("setContentBlockerEnabled", False)
             assert set(changes) == {"contentBlockers"}, changes
             assert script("return !document.querySelector('#enable-content-blocking').checked;")
+
+            # The same setting appears in both forms. Its description on Welcome can make the row taller.
+            group_style = """
+                const label = document.querySelector('label[for="enable-content-blocking"]');
+                const title = label.querySelector('#ad-blocking-title') ?? label;
+                const card = getComputedStyle(label.closest('.card'));
+                const body = getComputedStyle(label.closest('.card-body'));
+                return [card.backgroundColor, card.borderRadius, body.paddingLeft, getComputedStyle(title).fontWeight];
+            """
+            welcome_group = script(group_style)
+            command("url", {"url": "about:settings#blocking"})
+            settings_group = script(group_style)
+            assert welcome_group == settings_group, (welcome_group, settings_group)
             print("PASS: settings changes contain only changed fields, preserve edits, and track downloads")
         finally:
             release_download.set()

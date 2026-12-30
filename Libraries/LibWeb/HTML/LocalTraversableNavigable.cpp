@@ -10,12 +10,9 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CheckUnloadingCanceledState.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/History.h>
-#include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
@@ -46,14 +43,14 @@ LocalTraversableNavigable::LocalTraversableNavigable(GC::Ref<Page> page)
 LocalTraversableNavigable::~LocalTraversableNavigable() = default;
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_level_traversable(GC::Ref<Page> page, GC::Ptr<HTML::BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry_from_owner, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
+GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_level_traversable(GC::Ref<Page> page, GC::Ptr<HTML::BrowsingContext> opener, Optional<SessionHistoryEntryDescriptor> initial_history_entry_from_owner, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id, SandboxingFlagSet popup_sandboxing_flags)
 {
     page->ensure_compositor_host();
 
     // NB: A traversable with no owning process, such as an SVG image's, mints its own entry
     auto initial_entry = initial_history_entry_from_owner.has_value()
         ? initial_history_entry_from_owner.release_value()
-        : create_initial_session_history_entry_descriptor(page->client().allocate_cross_process_id(),
+        : create_initial_session_history_entry_descriptor(page->client().allocate_cross_process_id(), page->client().allocate_cross_process_id(),
               opener ? Optional<URL::URL> { opener->active_document()->base_url() } : Optional<URL::URL> {}, {});
 
     // 1. Let document be null.
@@ -62,18 +59,18 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     // 2. If opener is null, then set document to the second return value of creating a new top-level browsing context and document.
     // NB: The UI process holds the group a top-level browsing context is created in.
     if (!opener) {
-        document = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, {}, initial_entry.document_state.origin, document_id, move(environment_id)).document;
+        document = BrowsingContext::create_a_new_browsing_context_and_document(page, nullptr, nullptr, {}, initial_entry.document_state.origin, document_id, move(environment_id), popup_sandboxing_flags).document;
     }
 
     // 3. Otherwise, set document to the second return value of creating a new auxiliary browsing context and document given opener.
     else {
-        document = BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(page, *opener, document_id, move(environment_id)).document;
+        document = BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(page, *opener, initial_entry.document_state.origin, document_id, move(environment_id), popup_sandboxing_flags).document;
     }
 
     // 4. Let documentState be a new document state, with
     auto document_state = DocumentState::create(initial_entry.document_state.id);
 
-    // document: document (now owned by LocalNavigable::m_active_document, not DocumentState)
+    // document: document (now owned by the LocalNavigable, not DocumentState)
 
     // initiator origin: null if opener is null; otherwise, document's origin
     document_state->set_initiator_origin(opener ? document->origin() : Optional<URL::Origin> {});
@@ -91,7 +88,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     auto traversable = GC::Heap::the().allocate<LocalTraversableNavigable>(page);
 
     // 6. Initialize the navigable traversable given documentState.
-    traversable->initialize_navigable(document_state, nullptr, *document, page->system_visibility_state());
+    traversable->initialize_navigable(document_state, initial_entry.directive_state_id, nullptr, *document, page->system_visibility_state());
 
     // 7. Let initialHistoryEntry be traversable's active session history entry.
     auto initial_history_entry = traversable->active_session_history_entry();
@@ -119,9 +116,9 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
 
 // Creates a new top-level traversable in the page that the UI process created for it, adopting the identity the UI
 // process assigned to it.
-GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_for_new_web_view(PageClient::NewWebViewResult&& new_web_view, GC::Ptr<BrowsingContext> opener)
+GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_for_new_web_view(PageClient::NewWebViewResult&& new_web_view, GC::Ptr<BrowsingContext> opener, SandboxingFlagSet popup_sandboxing_flags)
 {
-    auto traversable = create_a_new_top_level_traversable(*new_web_view.page, opener, new_web_view.initial_history_entry.release_value(), new_web_view.initial_document_id.release_value(), new_web_view.initial_environment_id.release_value());
+    auto traversable = create_a_new_top_level_traversable(*new_web_view.page, opener, new_web_view.initial_history_entry.release_value(), new_web_view.initial_document_id.release_value(), new_web_view.initial_environment_id.release_value(), popup_sandboxing_flags);
     traversable->active_browsing_context()->set_browsing_context_group_id(new_web_view.browsing_context_group_id);
     new_web_view.page->set_top_level_traversable(traversable);
     traversable->set_window_handle(Utf16String::from_ascii_without_validation(new_web_view.window_handle.bytes()));
@@ -203,7 +200,6 @@ void LocalTraversableNavigable::reset_session_history_for_testing()
 
     active_entry->set_step(0);
     set_active_session_history_entry(active_entry);
-    set_current_session_history_entry(active_entry);
     m_session_history_entry_count = 1;
 
     auto document = active_document();
@@ -267,37 +263,18 @@ void LocalTraversableNavigable::definitely_close_top_level_traversable(PromptToU
 {
     VERIFY(is_top_level_traversable());
 
-    auto append_close_steps = GC::create_function(heap(), GC::captures(*this), [](auto& self) {
-        if (self.m_close_steps_have_been_appended)
-            return;
-        self.m_close_steps_have_been_appended = true;
-
-        // 3. Append the following session history traversal steps to traversable:
-        // NB: The UI process runs the traversal steps' unload recursion and delivers the final unload-and-destroy task
-        //     through run_ui_traversable_close_unload_task.
-        self.page().history_executor().request_history_operation(CloseTopLevelTraversableHistoryOperationParameters {});
-    });
-
-    if (prompt_to_unload == PromptToUnload::No) {
-        append_close_steps->function()();
+    if (m_close_without_prompting_requested)
         return;
-    }
 
-    // 1. Let toUnload be traversable's active document's inclusive descendant navigables.
-    // 2. If the result of checking if unloading is canceled for toUnload is not "continue", then return.
-    // NB: The documents of toUnload are hosted by this page and by others. The UI process runs the check in each
-    //     page hosting one, this one included, with the prompt shown at most once, and reports the result.
-    page().client().page_did_request_unload_check(id(), GC::create_function(heap(), GC::captures(*this, append_close_steps), [](auto& self, auto& append_close_steps, CheckIfUnloadingIsCanceledResult result) {
-        if (result != CheckIfUnloadingIsCanceledResult::Continue) {
-            // AD-HOC: Allow a later close attempt if this one was canceled.
-            if (!self.m_close_steps_have_been_appended)
-                self.set_closing(false);
-            return;
-        }
+    m_close_without_prompting_requested = prompt_to_unload == PromptToUnload::No;
+    page().client().page_did_request_traversable_close(prompt_to_unload == PromptToUnload::Yes);
+}
 
-        // 3. Append the following session history traversal steps to traversable:
-        append_close_steps->function()();
-    }));
+void LocalTraversableNavigable::did_cancel_close()
+{
+    // A forced close can overtake the reply to a prompted close.
+    if (!m_close_without_prompting_requested)
+        set_closing(false);
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
@@ -352,7 +329,6 @@ void LocalTraversableNavigable::destroy_top_level_traversable()
 void LocalTraversableNavigable::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_active_beforeunload_check);
 }
 
 }

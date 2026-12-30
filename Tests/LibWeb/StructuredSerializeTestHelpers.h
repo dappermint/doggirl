@@ -24,14 +24,11 @@
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Message.h>
 #include <LibTest/TestCase.h>
-#include <LibWeb/Bindings/CryptoKey.h>
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PredefinedColorSpace.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Crypto/CryptoKey.h>
 #include <LibWeb/Crypto/CryptoKeySerializationTags.h>
 #include <LibWeb/DOM/Document.h>
@@ -46,6 +43,8 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Platform/FontPlugin.h>
+#include <LibWebCommon/Bindings/CryptoKey.h>
+#include <LibWebCommon/Bindings/PredefinedColorSpace.h>
 
 #include "StructuredSerializeEntryPoints.h"
 
@@ -402,20 +401,25 @@ inline TestWindow& principal_test_window()
     static TestWindow* principal_test_window;
     if (!principal_test_window) {
         (void)test_window();
-        principal_test_window = new TestWindow { create_test_window() };
+
+        // A FileSystemHandle is only deserialized in an environment of the origin that it was serialized in.
+        auto origin = URL::Origin { "https"_string, URL::Host { "example.com"_string }, {} };
+
+        // The realm is a secure context because its top-level origin is potentially trustworthy: its top-level
+        // creation URL is about:blank, so that origin decides. The window is created with it, as the interfaces that
+        // are [SecureContext] are exposed on the global object only if the realm is a secure context then.
+        principal_test_window = new TestWindow { create_test_window(origin) };
 
         // The Content Security Policy requires a document.
-        static Web::Platform::FontPlugin font_plugin { false };
-        Web::Platform::FontPlugin::install(font_plugin);
+        Web::Platform::FontPlugin::install(false);
 
         auto& window = *principal_test_window->window;
         auto& settings = window.relevant_settings_object();
-        auto document = Web::DOM::Document::create(settings.page(), window, settings.creation_url);
+        auto document = Web::DOM::Document::create(settings.page(), window, settings.creation_url());
         window.set_associated_document(document);
         document->set_window(window);
 
-        // A FileSystemHandle is only deserialized in an environment of the origin that it was serialized in.
-        document->set_origin(URL::Origin { "https"_string, URL::Host { "example.com"_string }, {} });
+        document->set_origin(move(origin));
     }
     return *principal_test_window;
 }
@@ -642,6 +646,15 @@ inline Vector<u8> handle_single_buffer(u8 tag, ReadonlyBytes octets)
     return bytes;
 }
 
+inline Vector<u8> handle_double_buffer(u8 tag, ReadonlyBytes seed, ReadonlyBytes public_key)
+{
+    Vector<u8> bytes;
+    bytes.append(tag);
+    append_storage_bytes(bytes, seed);
+    append_storage_bytes(bytes, public_key);
+    return bytes;
+}
+
 inline Vector<u8> handle_triple_buffer(u8 tag, ReadonlyBytes seed, ReadonlyBytes public_key, ReadonlyBytes private_key)
 {
     Vector<u8> bytes;
@@ -770,6 +783,31 @@ inline ModuleLatticeKey mlkem_512_key()
     return module_lattice_key_from_seed("ML-KEM-512", seed);
 }
 
+struct HybridKEMKey {
+    ByteBuffer seed;
+    ByteBuffer public_key;
+};
+
+inline HybridKEMKey mlkem768_x25519_key()
+{
+    auto seed = MUST(ByteBuffer::create_zeroed(32));
+    Array<u8, 96> expanded_seed;
+    auto* digest_context = EVP_MD_CTX_new();
+    VERIFY(digest_context);
+    VERIFY(EVP_DigestInit_ex(digest_context, EVP_shake256(), nullptr) == 1);
+    VERIFY(EVP_DigestUpdate(digest_context, seed.data(), seed.size()) == 1);
+    VERIFY(EVP_DigestFinalXOF(digest_context, expanded_seed.data(), expanded_seed.size()) == 1);
+    EVP_MD_CTX_free(digest_context);
+
+    auto public_key = module_lattice_key_from_seed("ML-KEM-768", expanded_seed.span().slice(0, 64)).public_key;
+    auto* x25519_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, expanded_seed.data() + 64, 32);
+    VERIFY(x25519_key);
+    auto x25519_public_key = octet_string_param_of(x25519_key, OSSL_PKEY_PARAM_PUB_KEY);
+    public_key.append(x25519_public_key);
+    EVP_PKEY_free(x25519_key);
+    return { move(seed), move(public_key) };
+}
+
 // The key pair of RFC 8032's first Ed25519 test vector.
 inline Vector<u8> ed25519_public_key()
 {
@@ -795,6 +833,7 @@ inline Vector<CryptoHandleGolden> crypto_handle_goldens()
     auto mlkem = mlkem_512_key();
     auto okp_public_key = ed25519_public_key();
     auto okp_private_key = ed25519_private_key();
+    auto hybrid_kem = mlkem768_x25519_key();
     Array<ReadonlyBytes, 8> rsa_components { modulus, exponent, exponent, modulus, modulus, exponent, exponent, modulus };
 
     Vector<CryptoHandleGolden> goldens;
@@ -811,6 +850,8 @@ inline Vector<CryptoHandleGolden> crypto_handle_goldens()
     goldens.append({ HandleTag::MLKEMPrivateKey, "private"sv, "decapsulateKey"sv, alg_key_algorithm("ML-KEM-512"sv), handle_triple_buffer(8, mlkem.seed, mlkem.public_key, mlkem.expanded_key) });
     goldens.append({ HandleTag::OKPPublicKey, "public"sv, "verify"sv, alg_key_algorithm("Ed25519"sv), handle_single_buffer(9, okp_public_key) });
     goldens.append({ HandleTag::OKPPrivateKey, "private"sv, "sign"sv, alg_key_algorithm("Ed25519"sv), handle_single_buffer(10, okp_private_key) });
+    goldens.append({ HandleTag::HybridKEMPublicKey, "public"sv, "encapsulateKey"sv, alg_key_algorithm("MLKEM768-X25519"sv), handle_single_buffer(11, hybrid_kem.public_key) });
+    goldens.append({ HandleTag::HybridKEMPrivateKey, "private"sv, "decapsulateKey"sv, alg_key_algorithm("MLKEM768-X25519"sv), handle_double_buffer(12, hybrid_kem.seed, hybrid_kem.public_key) });
     return goldens;
 }
 
@@ -852,3 +893,5 @@ template<>
 constexpr StringView interface_name_for_testing<Web::Geometry::DOMRectReadOnly>() { return "DOMRectReadOnly"sv; }
 template<>
 constexpr StringView interface_name_for_testing<Web::HTML::ImageBitmap>() { return "ImageBitmap"sv; }
+template<>
+constexpr StringView interface_name_for_testing<Web::WebIDL::DOMException>() { return "DOMException"sv; }

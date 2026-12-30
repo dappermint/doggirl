@@ -14,6 +14,7 @@
 #include <LibMediaCodecs/DecoderFFI.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegForward.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegShimRustFFI.h>
 
 namespace Media::FFmpeg {
 
@@ -26,25 +27,6 @@ class SystemFFmpeg;
 // Libraries/LibMediaCodecs/Rust/src/ffmpeg/ffmpeg_decoder_shim.rs declares the same structures and functions.
 
 extern "C" {
-
-enum class LadybirdMediaFFmpegStatus : u8 {
-    Success,
-    // AVERROR(EAGAIN).
-    TryAgain,
-    // AVERROR_EOF.
-    EndOfFile,
-    // AVERROR(EINVAL).
-    InvalidArgument,
-    // AVERROR(ENOMEM).
-    OutOfMemory,
-    // Any other FFmpeg error.
-    OtherError,
-    DecoderNotFound,
-    CodecContextAllocationFailed,
-    CodecOpenFailed,
-    // A step of the shim failed, for the reason given by its category and message.
-    Failed,
-};
 
 struct LadybirdMediaFFmpegResult {
     LadybirdMediaFFmpegStatus status;
@@ -76,36 +58,6 @@ struct LadybirdMediaFFmpegPacket {
     LadybirdMediaBytes new_extradata;
 };
 
-enum class LadybirdMediaFFmpegPixelFormat : u8 {
-    Unsupported,
-    YUV420P,
-    YUV422P,
-    YUV444P,
-    YUVJ420P,
-    YUVJ422P,
-    YUVJ444P,
-    GBRP,
-    GRAY8,
-    YUVA420P,
-    YUVA422P,
-    YUVA444P,
-    YUV420P10,
-    YUV422P10,
-    YUV444P10,
-    GBRP10,
-    GRAY10,
-    YUVA420P10,
-    YUVA422P10,
-    YUVA444P10,
-    YUV420P12,
-    YUV422P12,
-    YUV444P12,
-    GBRP12,
-    GRAY12,
-    YUVA422P12,
-    YUVA444P12,
-};
-
 // The frame last received, which stays valid until the next call that receives, flushes or releases a frame.
 struct LadybirdMediaFFmpegVideoFrame {
     u8 const* plane_data[4];
@@ -121,16 +73,6 @@ struct LadybirdMediaFFmpegVideoFrame {
     Media::TransferCharacteristics transfer_characteristics;
     Media::MatrixCoefficients matrix_coefficients;
     Media::VideoFullRangeFlag video_full_range_flag;
-};
-
-enum class LadybirdMediaFFmpegSampleFormat : u8 {
-    Unsupported,
-    U8,
-    S16,
-    S32,
-    Float,
-    Double,
-    S64,
 };
 
 // The frame last received, which stays valid until the next call that receives, flushes or releases a frame.
@@ -153,6 +95,7 @@ MEDIACODECS_API bool ladybird_media_ffmpeg_library_is_bundled(Media::FFmpeg::FFm
 // The version of libavcodec, with its major in the bits above the lowest 16.
 MEDIACODECS_API u32 ladybird_media_ffmpeg_library_version(Media::FFmpeg::FFmpegFunctions const*);
 MEDIACODECS_API bool ladybird_media_ffmpeg_library_has_decoder(Media::FFmpeg::FFmpegFunctions const*, Media::CodecID);
+MEDIACODECS_API bool ladybird_media_ffmpeg_library_uses_openh264(Media::FFmpeg::FFmpegFunctions const*);
 MEDIACODECS_API bool ladybird_media_ffmpeg_decodes_h265_alpha_layers();
 
 MEDIACODECS_API LadybirdMediaFFmpegResult ladybird_media_ffmpeg_decoder_create(Media::FFmpeg::FFmpegFunctions const*, Media::CodecID, LadybirdMediaBytes extradata, LadybirdMediaFFmpegDecoderOptions const*, Media::FFmpeg::FFmpegDecoderSession**);
@@ -164,10 +107,11 @@ MEDIACODECS_API void ladybird_media_ffmpeg_decoder_video_frame(Media::FFmpeg::FF
 MEDIACODECS_API void ladybird_media_ffmpeg_decoder_audio_frame(Media::FFmpeg::FFmpegDecoderSession const*, LadybirdMediaFFmpegAudioFrame*);
 // Gives the sample rate even when the channel layout has no channel map.
 MEDIACODECS_API LadybirdMediaFFmpegResult ladybird_media_ffmpeg_decoder_audio_frame_specification(Media::FFmpeg::FFmpegDecoderSession const*, i64* sample_rate, Audio::ChannelMap*);
+MEDIACODECS_API u32 ladybird_media_ffmpeg_decoder_audio_frame_plane_count_up_to(Media::FFmpeg::FFmpegDecoderSession const*, u32 maximum_plane_count);
 MEDIACODECS_API void ladybird_media_ffmpeg_decoder_flush(Media::FFmpeg::FFmpegDecoderSession*);
 MEDIACODECS_API void ladybird_media_ffmpeg_decoder_release_frame(Media::FFmpeg::FFmpegDecoderSession*);
 
-#ifdef AK_OS_LINUX
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
 // For tests, which run against libraries that the process does not load on its own.
 MEDIACODECS_API void ladybird_media_ffmpeg_load_system_library();
 MEDIACODECS_API LadybirdMediaFFmpegResult ladybird_media_ffmpeg_library_load_from_path(LadybirdMediaBytes path, Media::FFmpeg::SystemFFmpeg**);

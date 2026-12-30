@@ -4,76 +4,34 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{
-    MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ShouldThrowExceptions, define_object_class,
-};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::object::{ShouldThrowExceptions, define_prototype};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_value;
 use crate::runtime::realm::Realm;
-use crate::runtime::regexp_prototype::{advance_string_index, regexp_exec};
+use crate::runtime::regexp_prototype::{RegExpPrototype, advance_string_index, regexp_exec};
 use crate::runtime::regexp_string_iterator::RegExpStringIterator;
 use crate::utf16::Utf16View;
 
-/// %RegExpStringIteratorPrototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct RegExpStringIteratorPrototype {
-    base: Object,
-}
+/// %RegExpStringIteratorPrototype%.next, which the JIT knows.
+pub(crate) static NEXT_FUNCTION: RawNativeFunctionPointer = raw_native!(RegExpStringIteratorPrototype::next);
 
-define_object_class!(RegExpStringIteratorPrototype, extends: [Object], methods: {
-    initialize: RegExpStringIteratorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(RegExpStringIteratorPrototype, prototype: |vm, realm| realm.intrinsics().iterator_prototype(vm));
 
 impl RegExpStringIteratorPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<RegExpStringIteratorPrototype> {
-        realm.create_prototype_object(vm, |_| RegExpStringIteratorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.intrinsics().iterator_prototype(vm)),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.next,
-            raw_native!(RegExpStringIteratorPrototype::next),
-            0,
-            attributes,
-            None,
-        );
+        object.define_native_functions(vm, realm, &[(&NAMES.next, NEXT_FUNCTION, 0)]);
 
         // 22.2.9.2.2 %RegExpStringIteratorPrototype% [ @@toStringTag ], https://tc39.es/ecma262/#sec-%regexpstringiteratorprototype%-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("RegExp String Iterator"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "RegExp String Iterator");
     }
 
     // 22.2.9.2.1 %RegExpStringIteratorPrototype%.next ( ), https://tc39.es/ecma262/#sec-%regexpstringiteratorprototype%.next
@@ -85,15 +43,27 @@ impl RegExpStringIteratorPrototype {
         // 3. If O does not have all of the internal slots of a RegExp String Iterator Object Instance (see 22.2.9.3), throw a TypeError exception.
         let iterator = typed_this_value::<RegExpStringIterator>(vm, "RegExpStringIterator")?;
 
+        Ok(Self::step(vm, realm, iterator, false)?.expect("the steps that may run code always finish"))
+    }
+
+    /// The steps of %RegExpStringIteratorPrototype%.next() for `iterator` from step 4 on, or with `running_no_code`,
+    /// None where RegExpExec would run code (see `RegExpPrototype::exec_running_no_code()`). Its match is then an array
+    /// of RegExpBuiltinExec, and lastIndex a number that it wrote, so the steps after it run no code either.
+    pub(crate) fn step(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        iterator: Gc<RegExpStringIterator>,
+        running_no_code: bool,
+    ) -> ThrowCompletionOr<Option<Value>> {
         // 4. If O.[[Done]] is true, then
         if iterator.done() {
             // a. Return CreateIteratorResultObject(undefined, true).
-            return Ok(Value::from_object(create_iterator_result_object(
+            return Ok(Some(Value::from_object(create_iterator_result_object(
                 vm,
                 realm,
                 Value::UNDEFINED,
                 true,
-            )));
+            ))));
         }
 
         // 5. Let R be O.[[IteratingRegExp]].
@@ -109,7 +79,14 @@ impl RegExpStringIteratorPrototype {
         let full_unicode = iterator.unicode();
 
         // 9. Let match be ? RegExpExec(R, S).
-        let match_ = regexp_exec(vm, &regexp, string)?;
+        let match_ = if running_no_code {
+            let Some(match_) = RegExpPrototype::exec_running_no_code(vm, realm, regexp, string) else {
+                return Ok(None);
+            };
+            match_
+        } else {
+            regexp_exec(vm, &regexp, string)?
+        };
 
         // 10. If match is null, then
         if match_.is_null() {
@@ -117,12 +94,12 @@ impl RegExpStringIteratorPrototype {
             iterator.set_done();
 
             // b. Return CreateIteratorResultObject(undefined, true).
-            return Ok(Value::from_object(create_iterator_result_object(
+            return Ok(Some(Value::from_object(create_iterator_result_object(
                 vm,
                 realm,
                 Value::UNDEFINED,
                 true,
-            )));
+            ))));
         }
 
         // 11. If global is false, then
@@ -131,9 +108,9 @@ impl RegExpStringIteratorPrototype {
             iterator.set_done();
 
             // b. Return CreateIteratorResultObject(match, false).
-            return Ok(Value::from_object(create_iterator_result_object(
+            return Ok(Some(Value::from_object(create_iterator_result_object(
                 vm, realm, match_, false,
-            )));
+            ))));
         }
 
         // 12. Let matchStr be ? ToString(? Get(match, "0")).
@@ -142,7 +119,7 @@ impl RegExpStringIteratorPrototype {
         // 13. If matchStr is the empty String, then
         if Utf16View::of_string(&match_string).is_empty() {
             // a. Let thisIndex be ℝ(? ToLength(? Get(R, "lastIndex"))).
-            let this_index = regexp.get(vm, &vm.names.lastIndex)?.to_length(vm)?;
+            let this_index = regexp.get(vm, &NAMES.lastIndex)?.to_length(vm)?;
 
             // b. Let nextIndex be AdvanceStringIndex(S, thisIndex, fullUnicode).
             let string_data = string.utf16_string();
@@ -151,15 +128,15 @@ impl RegExpStringIteratorPrototype {
             // c. Perform ? Set(R, "lastIndex", 𝔽(nextIndex), true).
             regexp.set(
                 vm,
-                &vm.names.lastIndex,
+                &NAMES.lastIndex,
                 Value::from_f64(next_index as f64),
                 ShouldThrowExceptions::Yes,
             )?;
         }
 
         // 14. Return CreateIteratorResultObject(match, false).
-        Ok(Value::from_object(create_iterator_result_object(
+        Ok(Some(Value::from_object(create_iterator_result_object(
             vm, realm, match_, false,
-        )))
+        ))))
     }
 }

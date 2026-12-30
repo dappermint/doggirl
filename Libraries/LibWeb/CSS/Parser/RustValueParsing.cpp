@@ -10,7 +10,6 @@
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/RustSyntaxHandle.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
-#include <LibWeb/CSS/StyleComputeFFI.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -38,15 +37,11 @@ Parser::ParseContextStorage::ParseContextStorage(Parser& parser, ParseContextMod
         context.value_contexts = value_contexts.span();
     }
 
-    ReadonlyBytes document_url_bytes {};
-    ReadonlyBytes document_base_url_bytes {};
     if (parser.m_document) {
-        document_url_bytes = parser.m_document->serialized_url().bytes();
-        document_base_url_bytes = parser.m_document->serialized_base_url().bytes();
+        document_url = parser.m_document->serialized_url();
         if (mode == ParseContextMode::Syntax) {
-            length_resolution_context = to_ffi_length_resolution_context_with_container_bases(
-                Length::ResolutionContext::for_document(*parser.m_document), all_container_relative_length_units_mask);
-            length_resolution_context->resolved_viewport_relative_length = nullptr;
+            auto viewport_rect = parser.m_document->viewport_rect();
+            viewport_size = { .width = viewport_rect.width().to_double(), .height = viewport_rect.height().to_double() };
         }
     }
 
@@ -55,12 +50,13 @@ Parser::ParseContextStorage::ParseContextStorage(Parser& parser, ParseContextMod
         .is_svg_presentation_attribute = parser.is_parsing_svg_presentation_attribute(),
         .is_substituted_value = false,
         .contains_attr_tainted_values = false,
-        .is_ua_style_sheet = mode == ParseContextMode::Syntax && parser.m_is_ua_style_sheet == IsUAStyleSheet::Yes,
+        // NB: The user agent style sheets are parsed as LibWeb is built, and never here.
+        .is_ua_style_sheet = false,
+        .is_content_blocker = parser.m_parsing_mode == ParsingMode::ContentBlocker,
         .value_contexts = context.value_contexts,
         .declared_namespaces = mode == ParseContextMode::Syntax ? parser.m_declared_namespaces.handle() : nullptr,
-        .document_url = document_url_bytes,
-        .document_base_url = document_base_url_bytes,
-        .length_resolution_context = length_resolution_context.has_value() ? &*length_resolution_context : nullptr,
+        .document_url = document_url.bytes(),
+        .viewport_size = viewport_size.has_value() ? &*viewport_size : nullptr,
         .random_function_index = &parser.m_random_function_index,
     };
 }
@@ -78,13 +74,13 @@ Optional<RustSyntaxHandle> parse_as_syntax(Utf16View source, LimitSingleComponen
     return RustSyntaxHandle { syntax };
 }
 
-NonnullRefPtr<StyleValue const> parse_with_a_syntax(ParsingParams const& parsing_params, Utf16View input, RustSyntaxHandle const& syntax)
+RustStyleValueHandle parse_with_a_syntax(ParsingParams const& parsing_params, Utf16View input, RustSyntaxHandle const& syntax)
 {
     return Parser { parsing_params }.parse_with_a_syntax(input, syntax);
 }
 
 // https://drafts.csswg.org/css-values-5/#parse-with-a-syntax
-NonnullRefPtr<StyleValue const> Parser::parse_with_a_syntax(Utf16View source, RustSyntaxHandle const& syntax)
+RustStyleValueHandle Parser::parse_with_a_syntax(Utf16View source, RustSyntaxHandle const& syntax)
 {
     auto context = make_parse_context(ParseContextMode::RegisteredSyntax);
     ValueParserFFI::FfiParseStatus status { ValueParserFFI::FfiParseStatus::Invalid };
@@ -92,12 +88,12 @@ NonnullRefPtr<StyleValue const> Parser::parse_with_a_syntax(Utf16View source, Ru
         &context.context,
         ffi_utf16_view(source), syntax.data(), &status);
     if (status != ValueParserFFI::FfiParseStatus::Parsed)
-        return StyleValue::create_guaranteed_invalid();
+        return RustStyleValueHandle { StyleValueFFI::rust_style_value_create_guaranteed_invalid() };
     VERIFY(parsed);
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
+    return RustStyleValueHandle { static_cast<StyleValueFFI::StyleValueData const*>(parsed) };
 }
 
-Parser::ParseErrorOr<NonnullRefPtr<StyleValue const>> Parser::parse_css_value_from_source(PropertyID property_id, Utf16View source)
+RustStyleValueHandle Parser::parse_as_css_value(Utf16View source, PropertyID property_id)
 {
     ScopeGuard reset_random_index = [&] {
         if (!m_value_context.is_empty() && !m_value_context.find_first_index_if([](auto const& context) { return context.template has<PropertyID>(); }).has_value())
@@ -111,21 +107,11 @@ Parser::ParseErrorOr<NonnullRefPtr<StyleValue const>> Parser::parse_css_value_fr
     if (status != ValueParserFFI::FfiParseStatus::Parsed) {
         if (status == ValueParserFFI::FfiParseStatus::NotHandled)
             warnln("Rust CSS value parser did not handle property {}", string_from_property_id(property_id));
-        return ParseError::SyntaxError;
+        return {};
     }
 
     VERIFY(parsed_value);
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed_value));
-}
-
-RefPtr<StyleValue const> Parser::parse_primitive_value_from_source(ValueType value_type, Utf16View source, NumericRange const& accepted_range)
-{
-    auto context = make_parse_context(ParseContextMode::Value);
-    auto const* parsed = ValueParserFFI::rust_parse_entire_css_primitive_from_source(
-        &context.context, to_underlying(value_type), ffi_utf16_view(source), accepted_range.min, accepted_range.max);
-    if (!parsed)
-        return nullptr;
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
+    return RustStyleValueHandle { static_cast<StyleValueFFI::StyleValueData const*>(parsed_value) };
 }
 
 }

@@ -22,6 +22,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// The most device pixels that a snapshot has on a side.
+pub const MAXIMUM_SNAPSHOT_LENGTH: i32 = 8192;
+
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 pub struct RasterInsideContext {
     pub context: ContextRef,
@@ -70,6 +73,7 @@ fn raster_root(context: ContextRef, raster_scale: f32) -> RasterRoot {
     RasterRoot {
         anchor: context.spatial,
         raster_scale,
+        room_before_origin: 0.0,
     }
 }
 
@@ -268,7 +272,8 @@ mod tests {
             selection.raster_root,
             Some(RasterRoot {
                 anchor: context.spatial,
-                raster_scale: 2.0
+                raster_scale: 2.0,
+                room_before_origin: 0.0,
             })
         );
     }

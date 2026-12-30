@@ -16,8 +16,8 @@
 #include <LibGfx/YUVData.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Limits.h>
-#include <LibMediaCodecs/VideoFrame.h>
 #include <LibMediaCodecs/VideoFrameMetadata.h>
+#include <LibMediaCodecs/VideoFramePixels.h>
 #include <LibMediaCodecs/VideoSurface.h>
 
 namespace Media {
@@ -51,7 +51,7 @@ public:
     static constexpr u32 MAX_SLOT_COUNT = 8;
     static constexpr size_t DEFAULT_BYTE_BUDGET = 256 * MiB;
 
-    static ErrorOr<NonnullRefPtr<VideoFramePool>> create(size_t byte_budget = DEFAULT_BYTE_BUDGET);
+    static ErrorOr<NonnullRefPtr<VideoFramePool>> create(size_t byte_budget = DEFAULT_BYTE_BUDGET, u32 max_slot_count = MAX_SLOT_COUNT);
     ~VideoFramePool();
 
     // The callback runs on whichever thread frees a slot, without the pool's lock held, and may run concurrently
@@ -69,6 +69,7 @@ public:
     // next acquire.
     void shed_storage();
 
+    u32 held_slot_count() const;
     size_t allocated_byte_count() const;
 
 private:
@@ -77,7 +78,7 @@ private:
         bool is_held { false };
     };
 
-    explicit VideoFramePool(size_t byte_budget);
+    VideoFramePool(size_t byte_budget, u32 max_slot_count);
 
     void release_slot(u32 slot_index);
     u32 held_slot_count_while_locked() const;
@@ -91,6 +92,7 @@ private:
     bool m_shed_storage_on_release { false };
 
     size_t const m_byte_budget { 0 };
+    u32 const m_max_slot_count { MAX_SLOT_COUNT };
     size_t m_allocated_bytes { 0 };
 };
 
@@ -115,16 +117,7 @@ private:
     Function<void()> m_storage_freed_callback;
 };
 
-// Views the planes laid out within a frame's buffer, failing if they do not fit its capacity.
-MEDIACODECS_API ErrorOr<Gfx::YUVData> yuv_data_in_buffer(Core::AnonymousBuffer const&, Gfx::IntSize, u8 bit_depth, Subsampling, CodingIndependentCodePoints const&, Optional<Gfx::AlphaType> = {});
-
 // Views the planes laid out within a pool slot's bytes, for a decoder to fill.
 MEDIACODECS_API ErrorOr<Gfx::YUVData> yuv_data_in_slot(Bytes, Gfx::IntSize, u8 bit_depth, Subsampling, CodingIndependentCodePoints const&, Optional<Gfx::AlphaType> = {});
-
-// Refuses storage whose first plane could not hold the luma of a picture of the size and depth given.
-MEDIACODECS_API ErrorOr<void> validate_attached_video_frame_alpha(VideoFrameStorage const&, Gfx::IntSize, u8 bit_depth);
-
-// Refuses a frame the pixels could not hold, releasing them. The release callback covers the attached alpha too.
-MEDIACODECS_API ErrorOr<NonnullRefPtr<VideoFrame>> create_received_video_frame(VideoFrameMetadata const&, VideoFramePixels, Optional<VideoFramePixels> attached_alpha_pixels, u64 sender_id, Function<void()> on_release);
 
 }

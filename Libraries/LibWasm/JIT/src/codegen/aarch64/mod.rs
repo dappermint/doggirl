@@ -266,7 +266,13 @@ impl<'a> CodeGenerator<'a> {
         self.asm.cmp(Width::W64, ADDRESS, SCRATCH);
         let overflow = self.trap_label(libwasm_module::abi::TRAP_STACK_EXHAUSTED);
         self.asm.b_cond(Cond::Lo, overflow);
-        self.asm.mov_sp(SP, ADDRESS);
+        // NB: The header is in place already, at the stack pointer.
+        let below = self.frame_size as i32 - 16 - header as i32;
+        if crate::asm::stack_probes::needs_stack_probes(below) {
+            self.asm.move_stack_pointer_down_to(ADDRESS, Some(below));
+        } else {
+            self.asm.mov_sp(SP, ADDRESS);
+        }
         // Values arriving in registers that have slots.
         let data = func.blocks[0];
         for value in data.start..data.end {
@@ -417,10 +423,10 @@ impl<'a> CodeGenerator<'a> {
     pub(crate) fn load_vector_constant(&mut self, bits: u128, register: Fpr, vector: bool) {
         let (low, high) = (bits as u64, (bits >> 64) as u64);
         if low == 0 {
-            self.asm.fmov_from_gpr(register, XZR);
+            self.asm.gpr_to_float(FloatSize::Double, register, XZR);
         } else {
             self.asm.mov_imm(Width::W64, SCRATCH, low);
-            self.asm.fmov_from_gpr(register, SCRATCH);
+            self.asm.gpr_to_float(FloatSize::Double, register, SCRATCH);
         }
         if vector && high != 0 {
             let source = if high == low {
@@ -504,8 +510,8 @@ impl<'a> CodeGenerator<'a> {
                 match (convention::is_fpr(from), convention::is_fpr(to)) {
                     (true, true) => self.move_vector(fpr(to), fpr(from)),
                     (false, false) => self.asm.mov(Width::W64, gpr(to), gpr(from)),
-                    (true, false) => self.asm.fmov_to_gpr(gpr(to), fpr(from)),
-                    (false, true) => self.asm.fmov_from_gpr(fpr(to), gpr(from)),
+                    (true, false) => self.asm.float_to_gpr(FloatSize::Double, gpr(to), fpr(from)),
+                    (false, true) => self.asm.gpr_to_float(FloatSize::Double, fpr(to), gpr(from)),
                 }
             }
             (Location::Constant(value), Location::Register(to)) => self.materialize(value, to),

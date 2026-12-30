@@ -262,17 +262,25 @@ public:
         auto* style = widget ? widget->style() : QApplication::style();
         if (selected && index.column() != Name)
             adjusted_option.palette.setBrush(QPalette::Text, QColor(255, 255, 255, 199));
-        style->drawControl(QStyle::CE_ItemViewItem, &adjusted_option, painter, widget);
 
         auto note = index.data(NoteRole).toString();
-        if (note.isEmpty())
+        if (note.isEmpty()) {
+            style->drawControl(QStyle::CE_ItemViewItem, &adjusted_option, painter, widget);
             return;
+        }
         auto text_rect = style->subElementRect(QStyle::SE_ItemViewItemText, &adjusted_option, widget);
-        auto name_width = QFontMetrics(adjusted_option.font).horizontalAdvance(adjusted_option.text);
         auto note_font = adjusted_option.font;
         note_font.setWeight(QFont::Normal);
         note_font.setPixelSize(12);
-        auto note_rect = text_rect.adjusted(name_width + 8, 0, 0, 0);
+        // NB: A long name makes room for the note, which tells an extension apart from a site.
+        static constexpr int note_spacing = 8;
+        QFontMetrics name_metrics(adjusted_option.font);
+        auto note_width = min(QFontMetrics(note_font).horizontalAdvance(note) + 1, text_rect.width() * 2 / 3);
+        adjusted_option.text = name_metrics.elidedText(adjusted_option.text, Qt::ElideRight, max(0, text_rect.width() - note_width - note_spacing));
+        style->drawControl(QStyle::CE_ItemViewItem, &adjusted_option, painter, widget);
+
+        auto name_width = name_metrics.horizontalAdvance(adjusted_option.text);
+        auto note_rect = text_rect.adjusted(name_width + note_spacing, 0, 0, 0);
         if (note_rect.width() <= 0)
             return;
         painter->save();
@@ -321,6 +329,7 @@ static CanUnloadState can_unload_state(WebView::ProcessTabSnapshot const& tab)
         Description { DiscardBlockers::NotRestorable, QT_TRANSLATE_NOOP("QObject", "Its window doesn't keep its history") },
         Description { DiscardBlockers::Visible, QT_TRANSLATE_NOOP("QObject", "It's visible") },
         Description { DiscardBlockers::Pinned, QT_TRANSLATE_NOOP("QObject", "It's pinned") },
+        Description { DiscardBlockers::KeptByExtension, QT_TRANSLATE_NOOP("QObject", "An extension asked to keep it loaded") },
         Description { DiscardBlockers::CurrentTabOfWindow, QT_TRANSLATE_NOOP("QObject", "It's the current tab of its window") },
         Description { DiscardBlockers::Loading, QT_TRANSLATE_NOOP("QObject", "It's loading") },
         Description { DiscardBlockers::Crashed, QT_TRANSLATE_NOOP("QObject", "It crashed") },
@@ -328,6 +337,7 @@ static CanUnloadState can_unload_state(WebView::ProcessTabSnapshot const& tab)
         Description { DiscardBlockers::RecentlyPlayedAudio, QT_TRANSLATE_NOOP("QObject", "It played sound in the last minute") },
         Description { DiscardBlockers::CapturingAudio, QT_TRANSLATE_NOOP("QObject", "It's using the microphone") },
         Description { DiscardBlockers::CapturingVideo, QT_TRANSLATE_NOOP("QObject", "It's using the camera") },
+        Description { DiscardBlockers::SharingDisplay, QT_TRANSLATE_NOOP("QObject", "It's sharing your screen or a window") },
         Description { DiscardBlockers::UsingLocation, QT_TRANSLATE_NOOP("QObject", "It's using your location") },
         Description { DiscardBlockers::OwnsAView, QT_TRANSLATE_NOOP("QObject", "It has a Picture-in-Picture window") },
         Description { DiscardBlockers::DevToolsConnected, QT_TRANSLATE_NOOP("QObject", "DevTools are open for it") },
@@ -382,6 +392,17 @@ static void set_can_unload(QTreeWidgetItem& item, Vector<WebView::ProcessTabSnap
         item.setData(CanUnload, Qt::UserRole, 2);
     }
     item.setToolTip(CanUnload, explanations.join(QStringLiteral("\n\n")));
+}
+
+static QIcon icon_of_extension(WebView::ProcessExtensionSnapshot const& extension)
+{
+    auto is_dark = qGray(Theme::panel().page.rgb()) < 128;
+    auto const& bitmap = is_dark && extension.dark_icon.has_value() ? extension.dark_icon : extension.icon;
+    if (bitmap.has_value() && bitmap->is_valid()) {
+        if (auto image = image_from_bitmap(*bitmap->bitmap()); !image.isNull())
+            return QIcon(QPixmap::fromImage(image));
+    }
+    return create_chrome_icon(ChromeIcon::Extensions, Theme::panel().body);
 }
 
 // A frame's URL without what follows its path, which on the frames this names most often is a long tracking query.
@@ -635,32 +656,12 @@ QLabel#LadybirdTaskManagerTitle {{
     color: {3};
     font-weight: 600;
 }}
-QLineEdit#LadybirdTaskManagerFilter {{
-    color: {3};
-    background: {4};
-    border: none;
-    border-radius: 7px;
-    padding: 0 8px;
-}}
 QWidget#LadybirdTaskManagerFooter {{
     background: {0};
     border-top: 1px solid {2};
 }}
 QLabel#LadybirdTaskManagerSummary {{
-    color: {5};
-}}
-QPushButton#LadybirdTaskManagerEndButton {{
-    color: {3};
-    background: {4};
-    border: none;
-    border-radius: 7px;
-    padding: 0 14px;
-}}
-QPushButton#LadybirdTaskManagerEndButton:pressed {{
-    background: {6};
-}}
-QPushButton#LadybirdTaskManagerEndButton:disabled {{
-    color: {5};
+    color: {4};
 }}
 QTreeWidget {{
     background: {0};
@@ -672,8 +673,9 @@ QTreeWidget::item {{
     padding: 0px 4px;
 }}
 )",
-                               color(panel.page), color(Theme::chrome().toolbar), color(panel.separator), color(panel.text), color(panel.control),
-                               color(panel.muted), color(panel.pressed))
+                               color(panel.page), color(Theme::chrome().toolbar), color(panel.separator), color(panel.text), color(panel.muted))
+        + ChromeStyle::panel_button_style_sheet("QPushButton#LadybirdTaskManagerEndButton")
+        + ChromeStyle::panel_field_style_sheet("QLineEdit#LadybirdTaskManagerFilter")
         + ChromeStyle::panel_text_selection_style_sheet({ "QLineEdit#LadybirdTaskManagerFilter" }, panel.text));
 
     // NB: The tree draws the selected row's fill itself, so the style's highlight under the branch area is left clear.
@@ -781,6 +783,7 @@ void ProcessManagerWindow::refresh()
         size_t tab_count { 0 };
         size_t frame_count { 0 };
         WebView::ProcessPageSnapshot const* page { nullptr };
+        WebView::ProcessExtensionSnapshot const* extension { nullptr };
         double cpu { 0 };
         u64 memory { 0 };
     };
@@ -804,12 +807,15 @@ void ProcessManagerWindow::refresh()
             continue;
         }
         auto is_private = process.is_private == WebView::IsPrivate::Yes;
-        auto site_key = (is_private ? QStringLiteral("private:") : QStringLiteral("regular:")) + site_name;
+        auto site_key = (is_private ? QStringLiteral("private:") : QStringLiteral("regular:")) + (section.extension.has_value() ? QStringLiteral("extension:") : QString {}) + site_name;
         auto site = sites.find_if([&](auto const& site) { return site.key == site_key; });
         if (site == sites.end()) {
             Site new_site;
             new_site.key = site_key;
-            new_site.name = is_private ? tr("%1 (Private)").arg(site_name) : site_name;
+            // NB: An extension's site is its UUID, which still tells it apart from another extension of the same name.
+            new_site.extension = section.extension.has_value() ? &*section.extension : nullptr;
+            auto name = new_site.extension ? qstring_from_ak_string(new_site.extension->name) : site_name;
+            new_site.name = is_private ? tr("%1 (Private)").arg(name) : name;
             sites.append(AK::move(new_site));
             site = sites.end() - 1;
         }
@@ -895,7 +901,7 @@ void ProcessManagerWindow::refresh()
             tab_item->setData(Name, KindRole, static_cast<int>(RowKind::Tab));
             tab_item->setFlags(Qt::ItemIsEnabled);
             tab_item->setToolTip(Name, title);
-            tab_item->setIcon(Name, favicon_for(tab.page));
+            tab_item->setIcon(Name, process.extension.has_value() ? icon_of_extension(*process.extension) : favicon_for(tab.page));
             set_can_unload(*tab_item, { &tab });
             process_tabs.append(&tab);
         }
@@ -980,9 +986,14 @@ void ProcessManagerWindow::refresh()
             auto font = item->font(Name);
             font.setWeight(QFont::DemiBold);
             item->setFont(Name, font);
-            if (site.page)
+            if (site.extension)
+                item->setIcon(Name, icon_of_extension(*site.extension));
+            else if (site.page)
                 item->setIcon(Name, favicon_for(*site.page));
             QStringList note;
+            // NB: An extension chooses its own name, which could be that of a site.
+            if (site.extension)
+                note.append(tr("Extension"));
             if (site.tab_count > 0)
                 note.append(site.tab_count == 1 ? tr("1 tab") : tr("%1 tabs").arg(site.tab_count));
             if (site.frame_count > 0)
@@ -1123,22 +1134,31 @@ void ProcessManagerWindow::end_selection()
         return;
 
     // Ending a site ends the processes that show it.
-    Vector<QTreeWidgetItem*> items;
+    struct Process {
+        pid_t pid { 0 };
+        u64 child_id { 0 };
+    };
+    Vector<Process> processes;
+    auto append_process = [&](QTreeWidgetItem const* item) {
+        processes.append({ static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong()), item->data(PID, ChildIDRole).toULongLong() });
+    };
     auto* selected = m_processes->currentItem();
     if (row_kind(selected) == RowKind::Site) {
         for (int i = 0; i < selected->childCount(); ++i) {
             if (row_kind(selected->child(i)) == RowKind::Process)
-                items.append(selected->child(i));
+                append_process(selected->child(i));
         }
     } else {
-        items.append(selected);
+        append_process(selected);
     }
 
-    for (auto* item : items) {
-        auto pid = static_cast<pid_t>(item->data(PID, Qt::UserRole).toLongLong());
-        auto child_id = item->data(PID, ChildIDRole).toULongLong();
-        if (!m_source.end_process(child_id))
-            QMessageBox::warning(this, tr("Unable to end process"), qformatted("Could not end process {}", pid));
+    // NB: The message runs an event loop of its own, in which refresh() replaces every item.
+    for (auto const& [pid, child_id] : processes) {
+        if (!m_source.end_process(child_id)) {
+            QMessageBox dialog(QMessageBox::Warning, tr("Unable to end process"), qformatted("Could not end process {}", pid), QMessageBox::Ok, this);
+            dialog.setStyleSheet(ChromeStyle::panel_button_style_sheet("QPushButton", ":default"));
+            dialog.exec();
+        }
     }
     m_processes->clearSelection();
     refresh();

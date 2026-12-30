@@ -20,11 +20,13 @@ use crate::css::style::fast_hash::FastMap as HashMap;
 use crate::css::style_value::{BackgroundSizePayload, StyleValueData};
 use crate::dom::bindings::main_thread_and_node;
 use crate::dom::box_description::dom_node_of_row;
-use crate::dom::cssom_view::{forced_read, host_of, layout_node};
+use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts, viewport_rect};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
+use crate::html::image_provider::image_data_shown_by_box;
+use crate::html::navigable_container::node_navigable;
 use crate::painting::host::FfiLayerImageList;
 use crate::painting::layer_image_paint_facts::LayerImagePaintFacts;
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
@@ -372,32 +374,17 @@ fn resolve_contentful(
     document: NodeRef,
     candidate: &Candidate,
 ) -> bool {
-    let element = |main_thread: &mut MainThread<'_>| {
-        let rows = host.fresh_rows(read);
-        dom_node_of_row(main_thread, document, &rows, candidate.row)
-            .filter(|node| node.node_type() == NodeType::ELEMENT_NODE)
-    };
     match candidate.contentful {
         Contentful::No => false,
         Contentful::Yes => true,
         Contentful::Text => text_is_non_empty(main_thread, host, read, document, candidate.row),
-        Contentful::InputValue => element(main_thread)
+        Contentful::InputValue => dom_node_of_row(main_thread, document, &host.fresh_rows(read), candidate.row)
             .filter(|input| input.class_id() == NodeClassId::HTMLInputElement)
             .is_some_and(|input| {
                 let value = crate::html::input_state::value(main_thread, input);
                 is_non_empty(value.to_utf16().iter().copied())
             }),
-        Contentful::ShownImage => {
-            if let Some(image_data) = host
-                .host_tables()
-                .with_owned_image(candidate.row, |image| image.image_data())
-            {
-                return image_data.is_some();
-            }
-            element(main_thread)
-                .and_then(crate::html::image_provider::shown_image_data)
-                .is_some_and(|(image_data, _)| image_data.is_some())
-        }
+        Contentful::ShownImage => image_data_shown_by_box(main_thread, document, host, read, candidate.row).is_some(),
     }
 }
 
@@ -466,7 +453,7 @@ fn answer_paint_timing_rows(
             || snapshot.any_row_may_be_contentful());
     let found = viewport.and_then(|viewport| {
         host.read_rows(read, true, |rows| {
-            let scrolling_area = crate::painting::paintable_geometry::scrollable_overflow_rect(rows, viewport)?;
+            let scrolling_area = crate::painting::paintable_geometry::page_scrollable_overflow_rect(rows, viewport)?;
             let is_visible = |row: NodeSlotId, kind: NodeKind| {
                 style_deciding_visibility(rows, row, kind)
                     .is_some_and(|style| style.visibility() == visibility::VISIBLE)
@@ -515,7 +502,7 @@ fn answer_paint_timing_rows(
         let mut check = PaintableCheck {
             host,
             read,
-            scrolling_area,
+            scrolling_area: scrolling_area.on_page(),
             scroll_offset,
             device_pixels_per_css_pixel,
             mapping: None,
@@ -684,7 +671,7 @@ pub fn paint_timing_frame(
                 return false;
             }
             // NB: Generated text has no DOM node. It belongs to the element whose box contains it, like any other text.
-            let text = dom_node_of_row(&mut main_thread, document, snapshot, row)
+            let text = dom_node_of_row(&main_thread, document, snapshot, row)
                 .filter(|node| matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE));
             if text.is_some_and(|text| !text.is_connected() || text.document() != document) {
                 return false;
@@ -712,22 +699,15 @@ pub fn paint_timing_frame(
         });
     });
 
-    let facts = crate::dom::hooks::prepare_geometry_read(
-        &mut main_thread,
-        document,
-        crate::dom::hooks::GeometryRead::DocumentState,
-    );
-    let scroll_offset = CssPixelPoint {
-        x: CssPixels::from_raw(facts.viewport_x),
-        y: CssPixels::from_raw(facts.viewport_y),
-    };
+    let viewport = viewport_rect(document);
+    let scroll_offset = CssPixelPoint::new(viewport.x, viewport.y);
     answer_paint_timing_rows(
         &mut main_thread,
         host,
         read,
         document,
         scroll_offset,
-        facts.device_pixels_per_css_pixel as f32,
+        viewport_and_page_facts(document).device_pixels_per_css_pixel as f32,
         &mut rows,
         &mut frame.painted_content,
     );
@@ -792,20 +772,17 @@ pub fn paint_timing_frame(
 /// The bounding client rect of the element `element`, as of layout that is up to date, and the content box of its box
 /// within it, or the bounding client rect where its box was not laid out.
 pub fn bounding_client_rect_and_content_box(cx: impl OnMainThread, element: &NodeCell) -> (CssPixelRect, CssPixelRect) {
-    let (mut main_thread, element) = main_thread_and_node(cx, element);
-    let facts = crate::dom::hooks::prepare_geometry_read(
-        &mut main_thread,
-        element.document(),
-        crate::dom::hooks::GeometryRead::DocumentState,
-    );
-    let Some(host) = host_of(&main_thread, element).filter(|_| facts.has_navigable) else {
+    let (main_thread, element) = main_thread_and_node(cx, element);
+    let document = element.document();
+    let Some(host) = host_of(&main_thread, element).filter(|_| node_navigable(document).is_some()) else {
         return Default::default();
     };
     let Some(slot) = layout_node(&main_thread, host, element) else {
         return Default::default();
     };
     let read = host.begun_read_of_script_call(forced_read());
-    let mapping = resolved_viewport_mapping(&main_thread, host, read, facts.device_pixels_per_css_pixel as f32);
+    let device_pixels_per_css_pixel = viewport_and_page_facts(document).device_pixels_per_css_pixel;
+    let mapping = resolved_viewport_mapping(&main_thread, host, read, device_pixels_per_css_pixel as f32);
     host.read_rows(read, false, |rows| {
         let principal_box = crate::dom::cssom_view::principal_box(rows, slot);
         let border_box = crate::painting::client_rects::bounding_client_rect(rows, principal_box, &mapping.mapping());
@@ -827,36 +804,13 @@ pub fn bounding_client_rect_and_content_box(cx: impl OnMainThread, element: &Nod
 
 /// The size of the viewport of the navigable of `document`, or none where it has no navigable.
 pub fn viewport_size(cx: impl OnMainThread, document: &NodeCell) -> Option<(CssPixels, CssPixels)> {
-    let (mut main_thread, document) = main_thread_and_node(cx, document);
-    let facts = crate::dom::hooks::prepare_geometry_read(
-        &mut main_thread,
-        document,
-        crate::dom::hooks::GeometryRead::DocumentState,
-    );
-    facts.has_navigable.then(|| {
-        (
-            CssPixels::from_raw(facts.viewport_width),
-            CssPixels::from_raw(facts.viewport_height),
-        )
-    })
+    let (main_thread, document) = main_thread_and_node(cx, document);
+    viewport_size_of_document(&main_thread, document)
 }
 
-/// The natural width and height of the decoded image data `image_data`, where it has both.
-///
-/// # Safety
-///
-/// `image_data` must be live decoded image data, and the call must be made on the main thread.
-pub unsafe fn natural_dimensions_of_image_data(
-    image_data: core::ptr::NonNull<core::ffi::c_void>,
-) -> Option<(f64, f64)> {
-    // SAFETY: Guaranteed by the caller.
-    let natural_size = unsafe { crate::html::image_provider::natural_size_of_image_data_at(image_data, 0.0) };
-    (natural_size.width.has_value && natural_size.height.has_value).then(|| {
-        (
-            natural_size.width.value.to_double(),
-            natural_size.height.value.to_double(),
-        )
-    })
+pub(crate) fn viewport_size_of_document(_: &MainThread<'_>, document: NodeRef) -> Option<(CssPixels, CssPixels)> {
+    let viewport = viewport_rect(document);
+    node_navigable(document).map(|_| (viewport.width, viewport.height))
 }
 
 /// The ID of the element `element`, or the empty string where it has none.

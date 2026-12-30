@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The classes of elements, whose objects Rust defines. Rust allocates every element from LibGC's heap with an
-//! allocator of its class's own, and lays it out as the object of its layout class, the nearest of DOM::Element,
-//! HTML::HTMLElement and MathML::MathMLElement it is: an ElementObject, HTMLElementObject or MathMLElementObject, which
-//! Rust makes, traces, finalizes and destroys.
+//! The classes of elements, whose objects Rust defines. Rust allocates every element from LibGC's heap. Compatible
+//! shells of the same layout class share an allocator. The layout class is the nearest of DOM::Element,
+//! HTML::HTMLElement, MathML::MathMLElement and SVG::SVGElement. Rust makes, traces, finalizes and destroys its
+//! ElementObject, HTMLElementObject, MathMLElementObject or SVGElementObject.
 //!
 //! A class that adds no member to its layout class, which DOM/ElementObjects.cpp checks, has no more than that object,
 //! and C++ keeps the class as a shell over it, as for the nodes of node_objects.rs. Any other class has a payload after
@@ -20,7 +20,7 @@
 //! A class of HTML elements can instead keep its state in a payload that Rust defines, see RustPayload, for which its
 //! C++ class is a shell all the same. Rust lays such an element out as an HTMLElementObjectWithPayload, whose type info
 //! traces, finalizes and destroys the payload with the rest, so C++ has no member, no visit_edges() and no constructor
-//! for the class.
+//! for the class. So does every SVG element, whose state is an SvgElementState.
 //!
 //! The members C++ keeps in the opaque slots of an element's prefixes, its rare data among them, start out empty, and
 //! C++ only reaches into them for an element that has needed them. Rust compares the slots with what they start out as,
@@ -36,17 +36,15 @@ use core::ptr::NonNull;
 
 use libgc_api::capi::{self, CellTypeInfo, GCVisitor};
 use libgc_api::cell::{self, Allocator, RustCell};
+use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
 
 use super::attributes;
-use super::attributes::HTML_NAMESPACE;
-use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_core::ElementCore;
 use super::element_steps;
 use super::element_steps::CreationStep;
 use super::node::NodeCell;
 use super::node_class::NODE_OBJECT_HAS_PAYLOAD;
-use super::node_class::NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE;
 use super::node_class::NODE_OBJECT_PAYLOAD_HAS_EDGES;
 use super::node_class::NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY;
 use super::node_class::NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE;
@@ -55,10 +53,9 @@ use super::node_class::RUST_OWNED_ELEMENT_CLASS_INDICES;
 use super::node_class::RUST_OWNED_ELEMENT_CLASSES;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
-use super::node_objects::CachedAllocator;
+use super::node_objects::ParserAllocations;
 use super::node_objects::allocate;
 use super::node_ref::NodeRef;
-use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
 use super::prefix::CxxWords;
 use super::prefix::ElementPrefix;
 use super::prefix::HTMLElementPrefix;
@@ -66,9 +63,9 @@ use super::prefix::MathMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ParentNodePrefix;
 use super::qualified_name::QualifiedNameImpl;
-use super::strings::units_contain_ascii;
-use super::strings::units_equal_ascii;
+use super::trace::configure_write_barriers;
 use crate::stage::MainThread;
+use crate::svg::svg_element::SvgElementState;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -118,45 +115,29 @@ pub struct ElementObjectHooks {
     pub destroy: unsafe extern "C" fn(element: &NodeCell),
 }
 
-const SHELL_HTML_ELEMENT: u8 = 0;
-const SHELL_MATHML_ELEMENT: u8 = 1;
-const SHELL_ELEMENT: u8 = 2;
-const SHELL_ALLOCATOR_COUNT: usize = 3;
-
-enum ElementAllocator {
-    Shell(u8),
-    Dedicated(CachedAllocator),
-}
-
-/// A class of elements whose objects Rust defines: its vtable pointers, its allocator, the payload Rust defines for it,
-/// if any, and its creation steps, if any.
+/// The layout, initial words, allocator and steps for making an element of this class.
 struct ElementClass {
-    vtables: ElementClassVtables,
-    allocator: ElementAllocator,
+    class_id: NodeClassId,
+    layout: NodeClassId,
+    cell_size: u32,
+    words: CxxWords,
+    allocator_index: usize,
     payload: Option<&'static PayloadClass>,
     creation_steps: Option<CreationStep>,
 }
 
-pub(super) fn clear_local_free_lists() {
-    // SAFETY: Called only on the main thread when tearing down the cached `GC::Heap`.
-    let Some(objects) = (unsafe { (*ELEMENT_OBJECTS.0.get()).as_ref() }) else {
-        return;
-    };
-    for allocator in &objects.shell_allocators {
-        allocator.clear_local_free_list();
-    }
-    for class in &objects.classes {
-        if let ElementAllocator::Dedicated(allocator) = &class.allocator {
-            allocator.clear_local_free_list();
-        }
+impl ElementClass {
+    #[inline(always)]
+    fn allocator(&self) -> &'static Allocator {
+        &element_objects().allocators[self.allocator_index]
     }
 }
 
-/// The hooks C++ registers, the shared shell allocators, and the classes, which live for the rest of the process.
+/// The hooks C++ registers, and the classes, which live for the rest of the process.
 struct ElementObjects {
     hooks: &'static ElementObjectHooks,
     null_weak_impl: u64,
-    shell_allocators: [CachedAllocator; SHELL_ALLOCATOR_COUNT],
+    allocators: Vec<Allocator>,
     classes: [ElementClass; CLASS_COUNT],
 }
 
@@ -208,6 +189,10 @@ macro_rules! element_object {
             fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
                 self.$field.trace(visitor);
                 trace_cxx_members(self, visitor);
+            }
+
+            fn edge_stores() -> EdgeStores {
+                EdgeStores::of_field(|object: &Self| &object.$field)
             }
         }
 
@@ -262,6 +247,56 @@ element_object!(MathMLElementObject, "MathMLElement", mathml_element);
 // SAFETY: The object starts with its ElementPrefix, and ElementObjects.cpp asserts its size and alignment.
 unsafe impl ElementLayoutObject for MathMLElementObject {}
 
+/// A whole element of a class whose layout class is SVG::SVGElement, whose C++ class is a shell over DOM::Element.
+/// https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
+#[repr(C)]
+pub(crate) struct SVGElementObject {
+    element: ElementPrefix,
+    state: SvgElementState,
+}
+
+// SAFETY: Traces every field, and has C++ visit the members of the opaque slots where they hold cells.
+unsafe impl Trace for SVGElementObject {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.element.trace(visitor);
+        self.state.trace(visitor);
+        trace_cxx_members(self, visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([ElementPrefix::edge_stores(), SvgElementState::edge_stores()])
+    }
+}
+
+// SAFETY: The object is #[repr(C)], and starts with the header of its cell, which its WrappablePrefix lays out.
+unsafe impl RustCell for SVGElementObject {
+    const NAME: &'static str = "SVGElement";
+}
+
+impl Drop for SVGElementObject {
+    fn drop(&mut self) {
+        // SAFETY: LibGC destroys the object once, on the main thread, and nothing reads it after this.
+        unsafe { destroy(self) }
+    }
+}
+
+// SAFETY: The object starts with its ElementPrefix, and has the alignment of DOM::Element.
+unsafe impl ElementLayoutObject for SVGElementObject {}
+
+impl SVGElementObject {
+    /// The state of the element at `cell`.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be the start of a live SVG element, which lives for `'a`.
+    #[inline(always)]
+    pub(super) unsafe fn state_at<'a>(cell: *const c_void) -> &'a SvgElementState {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { &(*cell.cast::<Self>()).state }
+    }
+}
+
 /// The state that the elements of a class of HTML elements keep in Rust, after the prefix of HTML::HTMLElement, which the
 /// class lists as its payload in its steps, see element_steps.rs. Rust makes, traces and destroys it with the element.
 pub(crate) trait RustPayload: Trace + Sized + 'static {
@@ -295,6 +330,10 @@ unsafe impl<P: RustPayload> Trace for HTMLElementObjectWithPayload<P> {
         self.html_element.trace(visitor);
         self.payload.trace(visitor);
         trace_cxx_members(self, visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([HTMLElementPrefix::edge_stores(), P::edge_stores()])
     }
 }
 
@@ -331,8 +370,9 @@ impl<P: RustPayload> HTMLElementObjectWithPayload<P> {
 /// A class of HTML elements whose payload Rust defines: the type info of its elements, and how to allocate one.
 pub(crate) struct PayloadClass {
     type_info: CellTypeInfo,
-    destroy_dead_cells: capi::GCDestroyDeadCells,
-    allocate: fn(&mut MainThread<'_>, NodeRef, &CachedAllocator, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
+    edge_stores: fn() -> EdgeStores,
+    allocate:
+        fn(&mut MainThread<'_>, NodeRef, &ElementConstructor<'_>, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
 }
 
 /// The class of the HTML elements whose payload is `P`.
@@ -343,7 +383,7 @@ pub(crate) const fn payload_class<P: RustPayload>() -> PayloadClass {
     );
     PayloadClass {
         type_info: type_info_of::<HTMLElementObjectWithPayload<P>>(),
-        destroy_dead_cells: cell::destroy_dead_cells::<HTMLElementObjectWithPayload<P>>,
+        edge_stores: <HTMLElementObjectWithPayload<P> as Trace>::edge_stores,
         allocate: allocate_with_payload::<P>,
     }
 }
@@ -353,10 +393,10 @@ pub(crate) const fn payload_class<P: RustPayload>() -> PayloadClass {
 fn allocate_with_payload<P: RustPayload>(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    allocator: &CachedAllocator,
+    constructor: &ElementConstructor<'_>,
     html_element: &dyn Fn(NodePointer) -> HTMLElementPrefix,
 ) -> NodeRef {
-    allocate(main_thread, document, allocator, |node| HTMLElementObjectWithPayload {
+    constructor.allocate_html_element(main_thread, document, |node| HTMLElementObjectWithPayload {
         html_element: html_element(node),
         payload: P::new(),
     })
@@ -378,6 +418,14 @@ fn trace_cxx_members<'c, T: ElementLayoutObject>(object: &'c T, visitor: &mut Vi
         }
         element_objects().hooks.visit_slot_edges
     };
+    // SAFETY: The element is live, and traced on the thread that owns its heap as it has animations.
+    unsafe {
+        // NB: The lists of its animations are outside the heap, and change without dirtying the element, so an element
+        //     that has them stays remembered. ensure_animations() dirties it for the first time.
+        if object.element().has_animations() {
+            libgc_api::member::remember(object);
+        }
+    }
     let Some(raw) = visitor.as_raw() else {
         return;
     };
@@ -399,10 +447,6 @@ unsafe fn destroy<T: ElementLayoutObject>(object: &T) {
     let element = object.element();
     // SAFETY: Guaranteed by the caller. The destructor of DOM::Element takes the core as release() leaves it.
     unsafe {
-        let slot = element.parent_node.node.node_directory_slot.replace(0);
-        if slot != 0 {
-            super::node_directory::free_slot_index(&mut main_thread, slot);
-        }
         let has_payload = class_flags(core::ptr::from_ref(object).cast()) & NODE_OBJECT_HAS_PAYLOAD != 0;
         element.core.release(&mut main_thread);
         let objects = element_objects();
@@ -417,11 +461,6 @@ unsafe fn destroy<T: ElementLayoutObject>(object: &T) {
             .event_target
             .wrappable
             .release_main_world_wrapper(objects.null_weak_impl);
-        if has_payload
-            && NodeClassId::of_cell(core::ptr::from_ref(object).cast::<c_void>()) == NodeClassId::HTMLLinkElement
-        {
-            crate::html::link::release(&main_thread, object.node());
-        }
         if has_payload || element.needs_cxx_destroy() {
             (objects.hooks.destroy)(object.node());
         }
@@ -440,9 +479,10 @@ unsafe fn element_at<'a>(cell: *const c_void) -> &'a ElementPrefix {
 }
 
 /// Whether LibGC must trace the element at `cell` on the thread that owns its heap: where C++ has cells to visit or
-/// memory to measure in its opaque slots, which only that thread may do. Any thread may trace the rest, as tracing
-/// them only reads Rust's fields (including inline declarations read-only during STW marking). LibGC traces every
-/// element of a class whose payload C++ visits or measures on that thread without asking, see allocator_of_class().
+/// memory to measure in its opaque slots, or the declarations of its style attribute to measure, which only that thread
+/// may do. Any thread may trace the rest, as tracing them
+/// only reads Rust's fields. LibGC traces every element of a class whose payload C++ visits or measures on that thread
+/// without asking, see allocator_of_class().
 ///
 /// # Safety
 ///
@@ -461,17 +501,31 @@ unsafe extern "C" fn traced_on_owner_thread(cell: *const c_void) -> bool {
 unsafe extern "C" fn finalize(cell: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     unsafe {
-        if class_flags(cell) & (NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE | NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE) != 0
-            || element_at(cell).needs_cxx_finalize()
-        {
+        if class_flags(cell) & NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE != 0 || element_at(cell).needs_cxx_finalize() {
             (element_objects().hooks.finalize)(&*cell.cast::<NodeCell>());
         }
     }
 }
 
-/// The size of the memory outside the heap that the element at `cell` holds: that of its attributes and inline
-/// declarations, which Rust measures, unless C++ holds memory in its opaque slots or in its payload, which C++
-/// measures with the rest.
+/// Finalizes an element of a class with a finalizer in Rust, which runs after finalize().
+///
+/// # Safety
+///
+/// Only LibGC calls it, with a dead element of a class whose objects Rust defines, on the main thread.
+unsafe extern "C" fn finalize_with_finalizer(cell: *mut c_void) {
+    // SAFETY: Guaranteed by the caller. The element stays intact until the collector destroys it.
+    let element = unsafe {
+        finalize(cell);
+        NodeRef::from_cell_unchecked(NonNull::new_unchecked(cell.cast()))
+    };
+    if let Some(finalizer) = element_steps::finalizer(element.class_id()) {
+        finalizer(element);
+    }
+}
+
+/// The size of the memory outside the heap that the element at `cell` holds: that of its attributes, which Rust
+/// measures, unless C++ holds memory in its opaque slots or in its payload, or the element has declarations in its
+/// style attribute, which C++ measures with the rest.
 ///
 /// # Safety
 ///
@@ -515,18 +569,22 @@ const fn type_info_of<T: ElementLayoutObject>() -> CellTypeInfo {
 }
 
 /// The type info of the elements of the class `class_id`, whose layout class is `layout`: that of the objects of its
-/// layout class, with cells of the size C++ gives the class, or that of the objects with its payload, for a class whose
-/// payload Rust defines.
+/// layout class, with cells of the size C++ gives the class, or that of the objects with its state, for a class whose
+/// state Rust defines.
 fn type_info_of_class(class_id: NodeClassId, layout: NodeClassId) -> CellTypeInfo {
-    if let Some(payload) = element_steps::payload_class(class_id) {
+    let type_info_with_state = match (element_steps::payload_class(class_id), layout) {
+        (Some(payload), NodeClassId::HTMLElement) => Some(payload.type_info),
+        (Some(_), _) => panic!("only a class of HTML elements has a payload that Rust defines"),
+        (None, NodeClassId::SVGElement) => Some(type_info_of::<SVGElementObject>()),
+        (None, _) => None,
+    };
+    if let Some(type_info) = type_info_with_state {
         let facts = class_id.facts();
         assert!(
-            layout == NodeClassId::HTMLElement
-                && facts.flags & NODE_OBJECT_HAS_PAYLOAD == 0
-                && facts.cell_size as usize == size_of::<HTMLElementObject>(),
-            "the C++ class of a class whose payload Rust defines is a shell over HTML::HTMLElement"
+            facts.flags & NODE_OBJECT_HAS_PAYLOAD == 0 && facts.cell_size as usize == size_of::<ElementObject>(),
+            "the C++ class of a class whose state Rust defines is a shell"
         );
-        return payload.type_info;
+        return with_finalizer_of_class(type_info, class_id);
     }
     let type_info = match layout {
         NodeClassId::HTMLElement => type_info_of::<HTMLElementObject>(),
@@ -541,21 +599,47 @@ fn type_info_of_class(class_id: NodeClassId, layout: NodeClassId) -> CellTypeInf
         cell_size >= type_info.cell_size && cell_size.is_multiple_of(type_info.alignment),
         "an element of a class is at least an object of its layout class"
     );
-    CellTypeInfo { cell_size, ..type_info }
+    CellTypeInfo {
+        cell_size,
+        ..with_finalizer_of_class(type_info, class_id)
+    }
+}
+
+/// How the stores into the elements of the class `class_id`, whose layout class is `layout`, are recorded. Those into the
+/// members of a C++ payload are not, nor are changes to the memory it holds outside the heap.
+fn edge_stores_of_class(class_id: NodeClassId, layout: NodeClassId) -> EdgeStores {
+    let flags = class_id.facts().flags;
+    if flags & (NODE_OBJECT_PAYLOAD_HAS_EDGES | NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY) != 0 {
+        return EdgeStores::UNRECORDED;
+    }
+    match (element_steps::payload_class(class_id), layout) {
+        (Some(payload), _) => (payload.edge_stores)(),
+        (None, NodeClassId::HTMLElement) => HTMLElementObject::edge_stores(),
+        (None, NodeClassId::MathMLElement) => MathMLElementObject::edge_stores(),
+        (None, NodeClassId::SVGElement) => SVGElementObject::edge_stores(),
+        (None, _) => ElementObject::edge_stores(),
+    }
+}
+
+/// `type_info`, with the finalizer that Rust has for the class `class_id`, if any.
+fn with_finalizer_of_class(type_info: CellTypeInfo, class_id: NodeClassId) -> CellTypeInfo {
+    match element_steps::finalizer(class_id) {
+        Some(_) => CellTypeInfo {
+            finalize: Some(finalize_with_finalizer),
+            ..type_info
+        },
+        None => type_info,
+    }
 }
 
 /// The type info of each class, by its index in RUST_OWNED_ELEMENT_CLASSES, which rust_dom_register_element_objects()
 /// writes before any node exists, and which never changes after that. Each class has a type info of its own, whose
-/// address keeps the blocks of the class apart from those of the others.
+/// address identifies its allocator. Compatible shells use the type info of the first class with the same layout.
 #[repr(transparent)]
 struct ElementTypeInfos(UnsafeCell<MaybeUninit<[CellTypeInfo; CLASS_COUNT]>>);
 
 // SAFETY: The type infos are written once, before any node exists, and only read after that.
 unsafe impl Sync for ElementTypeInfos {}
-
-static SHELL_HTML_ELEMENT_TYPE_INFO: CellTypeInfo = type_info_of::<HTMLElementObject>();
-static SHELL_MATHML_ELEMENT_TYPE_INFO: CellTypeInfo = type_info_of::<MathMLElementObject>();
-static SHELL_ELEMENT_TYPE_INFO: CellTypeInfo = type_info_of::<ElementObject>();
 
 static ELEMENT_TYPE_INFOS: ElementTypeInfos = ElementTypeInfos(UnsafeCell::new(MaybeUninit::uninit()));
 
@@ -583,30 +667,8 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
             type_info_of_class(class_id, layout)
         }))
     };
-    // SAFETY: Each shell type info lives for the rest of the process, at an address distinct from every dedicated
-    //         class type info. Guaranteed called once on the main thread before any node exists.
-    let shell_allocators = unsafe {
-        [
-            CachedAllocator::new(allocator_of_class(
-                &SHELL_HTML_ELEMENT_TYPE_INFO,
-                "HTML::HTMLElement (shell)",
-                0,
-                Some(cell::destroy_dead_cells::<HTMLElementObject>),
-            )),
-            CachedAllocator::new(allocator_of_class(
-                &SHELL_MATHML_ELEMENT_TYPE_INFO,
-                "MathML::MathMLElement (shell)",
-                0,
-                Some(cell::destroy_dead_cells::<MathMLElementObject>),
-            )),
-            CachedAllocator::new(allocator_of_class(
-                &SHELL_ELEMENT_TYPE_INFO,
-                "DOM::Element (shell)",
-                0,
-                Some(cell::destroy_dead_cells::<ElementObject>),
-            )),
-        ]
-    };
+    let mut allocators = Vec::new();
+    let mut shared = [None; RUST_OWNED_ELEMENT_CLASS_INDICES.len()];
     let classes = core::array::from_fn(|index| {
         let vtables = vtables[index];
         let (class_id, layout, name) = RUST_OWNED_ELEMENT_CLASSES[index];
@@ -614,7 +676,7 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
         if flags & NODE_OBJECT_HAS_PAYLOAD == 0 {
             // SAFETY: Guaranteed by the caller.
             assert!(
-                unsafe { probe_holds_new_slots(&vtables, layout) },
+                unsafe { probe_holds_new_slots(&vtables) },
                 "Rust makes an element of class {name} as C++ constructs one"
             );
             // SAFETY: The probe is a live element of the class.
@@ -626,48 +688,37 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
             );
         }
         let payload = element_steps::payload_class(class_id);
-        let (shell_index, layout_size) = match layout {
-            NodeClassId::HTMLElement => (SHELL_HTML_ELEMENT, size_of::<HTMLElementObject>()),
-            NodeClassId::MathMLElement => (SHELL_MATHML_ELEMENT, size_of::<MathMLElementObject>()),
-            _ => {
-                debug_assert!(layout == NodeClassId::Element);
-                (SHELL_ELEMENT, size_of::<ElementObject>())
-            }
+        let mut make_allocator = || {
+            // SAFETY: The type info lives for the rest of the process, at an address unique to the allocator.
+            let allocator = unsafe { allocator_of_class(&type_infos[index], name, flags) };
+            // SAFETY: No node exists yet. The fields dirty it as the memory they hold outside the heap changes.
+            unsafe { configure_write_barriers(&allocator, edge_stores_of_class(class_id, layout)) };
+            let slot = allocators.len();
+            allocators.push(allocator);
+            slot
         };
-        let allocator = if flags
-            & (NODE_OBJECT_HAS_PAYLOAD
-                | NODE_OBJECT_PAYLOAD_HAS_EDGES
-                | NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY
-                | NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE
-                | NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE)
-            == 0
-            && payload.is_none()
-            && (class_id.facts().cell_size as usize) == layout_size
-        {
-            ElementAllocator::Shell(shell_index)
-        } else {
-            let destroy_dead_cells = if let Some(payload) = payload {
-                Some(payload.destroy_dead_cells)
-            } else if flags & NODE_OBJECT_HAS_PAYLOAD == 0 {
-                Some(match layout {
-                    NodeClassId::HTMLElement => cell::destroy_dead_cells::<HTMLElementObject> as capi::GCDestroyDeadCells,
-                    NodeClassId::MathMLElement => cell::destroy_dead_cells::<MathMLElementObject>,
-                    _ => {
-                        debug_assert!(layout == NodeClassId::Element);
-                        cell::destroy_dead_cells::<ElementObject>
-                    }
-                })
+        // The layout determines tracing, barriers and destruction for these shells. The vtable and class id
+        // still belong to each cell. Keep classes with their own finalizers on their own type info.
+        let allocator_index = if flags == 0 && payload.is_none() && element_steps::finalizer(class_id).is_none() {
+            let slot = &mut shared[layout.index()];
+            let (size, allocator) = *slot.get_or_insert_with(|| (type_infos[index].cell_size, make_allocator()));
+            if size == type_infos[index].cell_size {
+                allocator
             } else {
-                None
-            };
-            // SAFETY: The type info lives for the rest of the process, at an address unique to the class.
-            ElementAllocator::Dedicated(CachedAllocator::new(unsafe {
-                allocator_of_class(&type_infos[index], name, flags, destroy_dead_cells)
-            }))
+                make_allocator()
+            }
+        } else {
+            make_allocator()
         };
         ElementClass {
-            vtables,
-            allocator,
+            class_id,
+            layout,
+            cell_size: type_infos[index].cell_size,
+            words: CxxWords {
+                vtable: vtables.vtable.addr() as u64,
+                null_weak_impl,
+            },
+            allocator_index,
             payload,
             creation_steps: element_steps::creation_steps(class_id),
         }
@@ -677,7 +728,7 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
         *ELEMENT_OBJECTS.0.get() = Some(ElementObjects {
             hooks,
             null_weak_impl,
-            shell_allocators,
+            allocators,
             classes,
         });
     }
@@ -691,12 +742,7 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
 /// # Safety
 ///
 /// `type_info` must live for the rest of the process, at an address unique to the class.
-unsafe fn allocator_of_class(
-    type_info: &'static CellTypeInfo,
-    name: &'static str,
-    flags: u32,
-    destroy_dead_cells: Option<capi::GCDestroyDeadCells>,
-) -> Allocator {
+unsafe fn allocator_of_class(type_info: &'static CellTypeInfo, name: &'static str, flags: u32) -> Allocator {
     // SAFETY: The allocator lives for the rest of the process, as the heaps it allocates from may, and the address of the
     //         type info, which lives as long, is unique to the class. Guaranteed by the caller.
     let allocator = unsafe { Allocator::new(type_info, name, core::ptr::from_ref(type_info).cast()) };
@@ -704,59 +750,88 @@ unsafe fn allocator_of_class(
         // SAFETY: The allocator is live, and no heap allocated from it yet.
         unsafe { capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw()) };
     }
-    if flags & NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE == 0 {
-        // SAFETY: Classes without a C++ payload finalizer only finalize when C++ or node directory slots opt in.
-        unsafe { capi::gc_allocator_set_conditional_finalize(allocator.as_raw()) };
-    }
-    if let Some(destroy_dead_cells) = destroy_dead_cells {
-        // SAFETY: Shell classes without C++ or Rust payloads never allocate GC cells during destruction.
-        unsafe { capi::gc_allocator_set_destroy_dead_cells(allocator.as_raw(), destroy_dead_cells) };
-    }
     allocator
 }
 
 /// Whether the probe of `vtables` holds in the slots of its classes, and in its core but for the name, what Rust writes
-/// into a new element of the class, whose layout class is `layout`.
+/// into a new element of the class.
 ///
 /// # Safety
 ///
 /// The probe must be a live element of the class, which C++ constructed and does not change.
-unsafe fn probe_holds_new_slots(vtables: &ElementClassVtables, layout: NodeClassId) -> bool {
+unsafe fn probe_holds_new_slots(vtables: &ElementClassVtables) -> bool {
     // SAFETY: Guaranteed by the caller. The probe starts with the prefix of its layout class.
     unsafe {
         let element = element_at(vtables.probe.cast());
-        element.core.holds_new_fields_but_name()
-            && element.holds_new_slots()
-            && (layout != NodeClassId::HTMLElement || (*vtables.probe.cast::<HTMLElementPrefix>()).holds_new_slots())
+        element.core.holds_new_fields_but_name() && element.holds_new_slots()
     }
 }
 
-/// A new element of the class at `index` in RUST_OWNED_ELEMENT_CLASSES, with the node document `document`, named
+/// Resolve the class once per tag when the parser prepares its constructors.
+/// The class and its allocator live for the process, the local list for the parse.
+#[derive(Clone, Copy)]
+pub(crate) struct ElementConstructor<'a> {
+    class: &'static ElementClass,
+    local: Option<(&'a ParserAllocations<'a>, NonNull<c_void>)>,
+}
+
+impl From<NodeClassId> for ElementConstructor<'_> {
+    fn from(class_id: NodeClassId) -> Self {
+        let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
+        assert!(index != u8::MAX, "Rust defines the objects of every class of elements");
+        Self {
+            class: &element_objects().classes[usize::from(index)],
+            local: None,
+        }
+    }
+}
+
+impl<'a> ElementConstructor<'a> {
+    pub(crate) fn for_parser(class_id: NodeClassId, allocations: &'a ParserAllocations<'a>) -> Self {
+        let mut constructor = Self::from(class_id);
+        constructor.local = allocations
+            .local_free_list(constructor.class.allocator())
+            .map(|local| (allocations, local));
+        constructor
+    }
+
+    fn allocate_html_element<T: ElementLayoutObject>(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        document: NodeRef,
+        make: impl FnOnce(NodePointer) -> T,
+    ) -> NodeRef {
+        let allocator = self.class.allocator();
+        let Some((allocations, local)) = self.local else {
+            return allocate(main_thread, document, allocator, make);
+        };
+        debug_assert!(self.class.cell_size as usize >= size_of::<T>());
+        // SAFETY: The list and cell size come from the same registered class. The cell includes
+        //         the payload whether Rust builds it here or C++ constructs it after the prefix.
+        unsafe { allocations.allocate(main_thread, allocator, local, self.class.cell_size as usize, make) }
+    }
+}
+
+/// A new element of the class of `constructor`, with the node document `document`, named
 /// `name`, whose reference passes to it, with the ELEMENT_* flags `flags` and the custom element state
 /// `custom_element_state`, and otherwise as the constructors of the class make it, once the creation steps of the class
 /// ran, if it has any. For a class with a C++ payload, that is only the prefix, over which C++ then constructs the
-/// payload, as it does in DOM::allocate_element(), with the custom element state the prefix has.
+/// payload, see create_element_of_class(), with the custom element state the prefix has.
 pub(super) fn create_element(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    index: usize,
+    constructor: ElementConstructor<'_>,
     name: NonNull<QualifiedNameImpl>,
     flags: u8,
     custom_element_state: u8,
 ) -> NodeRef {
-    let objects = element_objects();
-    let class = &objects.classes[index];
-    let vtables = &class.vtables;
-    let (class_id, layout, _) = RUST_OWNED_ELEMENT_CLASSES[index];
-    let words = CxxWords {
-        vtable: vtables.vtable.addr() as u64,
-        null_weak_impl: objects.null_weak_impl,
-    };
+    let class = constructor.class;
+    let class_id = class.class_id;
     let document_pointer = document.core().document();
     let element = move |node| {
         let element = ElementPrefix::new(
             ParentNodePrefix::new(NodePrefix::new(
-                words,
+                class.words,
                 class_id,
                 NodeType::ELEMENT_NODE,
                 node,
@@ -764,27 +839,29 @@ pub(super) fn create_element(
             )),
             ElementCore::new(name, flags),
         );
-        element.custom_element_state.set(custom_element_state);
+        element.core.set_custom_element_state(custom_element_state);
         element
     };
     let html_element = |node| HTMLElementPrefix::new(element(node));
-    let allocator = match &class.allocator {
-        ElementAllocator::Shell(shell_index) => &objects.shell_allocators[usize::from(*shell_index)],
-        ElementAllocator::Dedicated(allocator) => allocator,
-    };
-    let new_element = match (layout, class.payload) {
-        (_, Some(payload)) => (payload.allocate)(main_thread, document, allocator, &html_element),
+    let new_element = match (class.layout, class.payload) {
+        (_, Some(payload)) => (payload.allocate)(main_thread, document, &constructor, &html_element),
         (NodeClassId::HTMLElement, None) => {
-            allocate(main_thread, document, allocator, |node| HTMLElementObject {
+            constructor.allocate_html_element(main_thread, document, |node| HTMLElementObject {
                 html_element: html_element(node),
             })
         }
         (NodeClassId::MathMLElement, None) => {
-            allocate(main_thread, document, allocator, |node| MathMLElementObject {
+            allocate(main_thread, document, class.allocator(), |node| MathMLElementObject {
                 mathml_element: MathMLElementPrefix::new(element(node)),
             })
         }
-        _ => allocate(main_thread, document, allocator, |node| ElementObject {
+        (NodeClassId::SVGElement, None) => {
+            allocate(main_thread, document, class.allocator(), |node| SVGElementObject {
+                element: element(node),
+                state: SvgElementState::default(),
+            })
+        }
+        _ => allocate(main_thread, document, class.allocator(), |node| ElementObject {
             element: element(node),
         }),
     };
@@ -794,178 +871,30 @@ pub(super) fn create_element(
     new_element
 }
 
-/// The copy that "clone a single node" makes of the element `node` into `document`, but for its attributes, where Rust
-/// can make it without C++: where the class of `node` is one whose objects Rust defines, and the element holds nothing
-/// in the slots C++ keeps that cloning reads or that the cloning steps of other specifications copy. Otherwise none, and
-/// C++ makes the copy. `uses_fallback_registry` says whether the clone has a fallback registry, which is non-null.
-/// https://dom.spec.whatwg.org/#clone-a-single-node
-pub(super) fn clone_element(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    node: NodeRef,
-    uses_fallback_registry: bool,
-) -> Option<NodeRef> {
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[node.class_id().index()];
-    // NB: C++ constructs the payload of an element, and copies it in the cloning steps of its class.
-    if index == u8::MAX || node.class_id().facts().flags & NODE_OBJECT_HAS_PAYLOAD != 0 {
-        return None;
-    }
-    // SAFETY: The node is a live element of a class whose objects Rust defines, which C++ does not change meanwhile.
-    let element = unsafe { element_at(core::ptr::from_ref(node.cell()).cast()) };
-    // NB: The is value of an element, its custom element registry where that is no global one, and its nonce, which
-    //     the cloning steps of HTML copy, live in its rare data. Without declarations in the style attribute of the
-    //     element, the copy takes none from it as it runs its cloning steps.
-    // SAFETY: As above.
-    if element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
-        || unsafe { element.has_rare_data() || element.has_inline_style() }
-    {
-        return None;
-    }
-    let name = element.core.qualified_name();
-    // NB: Creating an element in the HTML namespace whose local name is a valid custom element name looks a definition
-    //     up, and gives the element another state. Such a name contains a hyphen.
-    let is_html = name
-        .namespace()
-        .is_some_and(|namespace| units_equal_ascii(namespace.units(), HTML_NAMESPACE));
-    if is_html && units_contain_ascii(name.local_name().units(), b'-') {
-        return None;
-    }
-
-    // 1. Let registry be node's custom element registry.
-    // 2. If registry is null and node's keep custom element registry null is false, then set registry to
-    //    fallbackRegistry.
-    // 3. If registry is a global custom element registry, then set registry to document's effective global custom
-    //    element registry.
-    // NB: The registry of an element without rare data is null, or its node document's registry, which is then global,
-    //     and its keep custom element registry null is false. Its copy's registry is then the document's registry where
-    //     that is global, and null otherwise, unless the fallback registry stands in for a null one.
-    let uses_document_global_registry =
-        element.core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0;
-    if !uses_document_global_registry && uses_fallback_registry {
-        return None;
-    }
-    let flags = if uses_document_global_registry && document.document_core().custom_element_registry_is_global() {
-        ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY
-    } else {
-        0
-    };
-
-    // 4. Set copy to the result of creating an element, given document, node's local name, node's namespace, node's
-    //    namespace prefix, node's is value, false, and registry.
-    // NB: Without a definition, which only a name with a hyphen or an is value looks up, creating the element gives it
-    //     the interface that the class of node is, and the state "uncustomized".
-    // 5. Set copy's keep custom element registry null to node's keep custom element registry null.
-    // NB: It is false for both.
-    let name = attributes::hold_qualified_name(name.parts());
-    Some(create_element(
-        main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        CUSTOM_ELEMENT_STATE_UNCUSTOMIZED,
-    ))
-}
-
 unsafe extern "C" {
-    /// Constructs the payload of `element`, a new element of the class `class_id` whose prefix Rust made with the custom
-    /// element state `custom_element_state`, over that prefix, and initializes the element. Runs no script.
-    fn web_dom_construct_element_payload(element: NonNull<NodeCell>, class_id: NodeClassId, custom_element_state: u8);
+    /// Constructs the payload of `element`, a new element of the class `class_id` whose prefix Rust made, over that
+    /// prefix, and initializes the element. Runs no script.
+    fn web_dom_construct_element_payload(element: NonNull<NodeCell>, class_id: NodeClassId);
 }
 
-/// A new element of the class `class_id` with the node document `document`, named `name`, with the ELEMENT_* flags
+/// A new element of the class of `constructor` with the node document `document`, named `name`, with the ELEMENT_* flags
 /// `flags` and the custom element state `custom_element_state`, and otherwise as the constructors of the class make it.
 pub(super) fn create_element_of_class(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    class_id: NodeClassId,
+    constructor: ElementConstructor<'_>,
     name: &QualifiedNameImpl,
     flags: u8,
     custom_element_state: u8,
 ) -> NodeRef {
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
-    assert!(index != u8::MAX, "Rust defines the objects of every class of elements");
+    let class_id = constructor.class.class_id;
     let name = attributes::hold_qualified_name(name);
-    let element = create_element(
-        main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        custom_element_state,
-    );
+    let element = create_element(main_thread, document, constructor, name, flags, custom_element_state);
     if class_id.facts().flags & NODE_OBJECT_HAS_PAYLOAD != 0 {
         // SAFETY: The element is new, and only its prefix is made.
-        unsafe { web_dom_construct_element_payload(NonNull::from(element.cell()), class_id, custom_element_state) };
+        unsafe { web_dom_construct_element_payload(NonNull::from(element.cell()), class_id) };
     }
     element
-}
-
-/// A new element of the class `class_id`, whose objects Rust defines, with the node document `document`, named `name`,
-/// with the ELEMENT_* flags `flags` and the custom element state `custom_element_state`, and otherwise as the
-/// constructors of the class make it, for DOM::allocate_element(), which constructs the payload of an element of a
-/// class with one.
-///
-/// # Safety
-///
-/// `document` must be a live document, `name` live parts of a qualified name, `custom_element_state` a value of
-/// DOM::CustomElementState, which C++ passes to the constructor of the payload of an element of a class with one, and the
-/// call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_element(
-    document: &NodeCell,
-    class_id: NodeClassId,
-    name: &QualifiedNameImpl,
-    flags: u8,
-    custom_element_state: u8,
-) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
-    debug_assert!(index != u8::MAX, "Rust defines the objects of the class");
-    let name = attributes::hold_qualified_name(name);
-    let element = create_element(
-        &mut main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        custom_element_state,
-    );
-    NonNull::from(element.cell())
-}
-
-/// Makes an element of `class_id` in `document` with qualified name `name`, initial ELEMENT_* `flags`, and
-/// `custom_element_state` (for classes whose objects Rust makes whole), for detached fragment parsing.
-///
-/// # Safety
-///
-/// `document` must be a live document, `name` live parts of a qualified name, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_create_element_with_state(
-    document: &NodeCell,
-    class_id: NodeClassId,
-    name: &QualifiedNameImpl,
-    flags: u8,
-    custom_element_state: u8,
-) -> NonNull<NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
-    debug_assert!(index != u8::MAX, "Rust defines the objects of the class");
-    let name = attributes::hold_qualified_name(name);
-    let element = create_element(
-        &mut main_thread,
-        document,
-        usize::from(index),
-        name,
-        flags,
-        custom_element_state,
-    );
-    NonNull::from(element.cell())
 }
 
 // NB: The C++ layout classes assert that they have the sizes and alignments of these.

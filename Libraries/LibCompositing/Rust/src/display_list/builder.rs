@@ -6,15 +6,14 @@
 
 use super::chunks::{Chunk, ChunkId, DisplayListChunk, chunk_id, chunks_of};
 use super::commands::*;
-use crate::display_list::ffi_bytes::FfiBytes;
 use crate::display_list::placement::enclosing_int_rect_within_extent_limit;
 use libgfx_rust::path::Path;
 use libgfx_rust::{AffineTransform, CornerRadii, FloatRect, IntRect, WindingRule, enclosing_int_rect};
 use std::rc::Rc;
+use zerocopy::{IntoBytes, TryFromBytes};
 
 pub const COMMAND_ALIGNMENT: usize = 8;
 pub const HEADER_SIZE: usize = std::mem::size_of::<DisplayListCommandHeader>();
-const PATH_DATA_ALIGNMENT: usize = std::mem::align_of::<u32>();
 
 #[derive(Clone)]
 pub struct PendingInlineClip {
@@ -159,8 +158,25 @@ pub struct RecordedDisplayList {
 
 impl RecordedDisplayList {
     /// The tape that holds `chunks` one after another, cut into them.
-    pub fn of_chunks<'a>(chunks: impl IntoIterator<Item = &'a Chunk>) -> Self {
-        let mut list = Self::default();
+    pub fn of_chunks<'a, I>(chunks: I) -> Self
+    where
+        I: IntoIterator<Item = &'a Chunk>,
+        I::IntoIter: Clone,
+    {
+        let chunks = chunks.into_iter();
+        // NB: The tape lives as long as its recording does, so it is allocated at its exact size rather than grown by
+        //     doubling, which would leave up to as much slack again in it.
+        let (byte_count, run_count, chunk_count) = chunks
+            .clone()
+            .filter(|chunk| !chunk.records.is_empty())
+            .fold((0, 0, 0), |(bytes, runs, count), chunk| {
+                (bytes + chunk.records.len(), runs + chunk.runs.len(), count + 1)
+            });
+        let mut list = Self {
+            bytes: Vec::with_capacity(byte_count),
+            command_runs: Vec::with_capacity(run_count),
+            chunks: Vec::with_capacity(chunk_count),
+        };
         for chunk in chunks {
             if chunk.records.is_empty() {
                 continue;
@@ -269,7 +285,12 @@ impl DisplayListBuilder {
             self.chunks.is_empty(),
             "a builder cuts its tape into chunks or takes them out, not both"
         );
-        Chunk::named(std::mem::take(&mut self.bytes), std::mem::take(&mut self.runs))
+        // NB: The chunk outlives the builder's tape, which would carry the slack of growing by doubling into it. So the
+        //     chunk gets an exact copy, and the tape keeps its capacity for the next chunk instead of growing anew.
+        let chunk = Chunk::named(self.bytes.as_slice().to_vec(), self.runs.as_slice().to_vec());
+        self.bytes.clear();
+        self.runs.clear();
+        chunk
     }
 
     /// Ends a chunk with what was appended since the last one ended, if anything was. What is appended next starts
@@ -352,9 +373,9 @@ impl DisplayListBuilder {
         let bounds = record_bounds(command, inline_clips, inline_transform);
         let start = self.bytes.len();
         self.bytes.resize(start + padded_record_size, 0);
-        header.write_ffi_bytes(&mut self.bytes[start..start + HEADER_SIZE]);
+        self.bytes[start..start + HEADER_SIZE].copy_from_slice(header.as_bytes());
         let payload_start = start + HEADER_SIZE;
-        command.write_ffi_bytes(&mut self.bytes[payload_start..payload_start + std::mem::size_of::<C>()]);
+        self.bytes[payload_start..payload_start + std::mem::size_of::<C>()].copy_from_slice(command.as_bytes());
         let inline_start = payload_start + std::mem::size_of::<C>();
         self.bytes[inline_start..inline_start + inline_data.len()].copy_from_slice(inline_data);
         self.write_tail_entries(
@@ -482,8 +503,8 @@ impl DisplayListBuilder {
         let header = Self::header_for::<C>(&inline_clips, inline_transform, payload_size);
         let bounds = record_bounds(command, &inline_clips, inline_transform);
         self.bytes.resize(group.record_start + padded_record_size, 0);
-        header.write_ffi_bytes(&mut self.bytes[group.record_start..group.record_start + HEADER_SIZE]);
-        command.write_ffi_bytes(&mut self.bytes[payload_start..payload_start + std::mem::size_of::<C>()]);
+        self.bytes[group.record_start..group.record_start + HEADER_SIZE].copy_from_slice(header.as_bytes());
+        self.bytes[payload_start..payload_start + std::mem::size_of::<C>()].copy_from_slice(command.as_bytes());
         self.write_tail_entries(
             &inline_clips,
             inline_transform,
@@ -521,7 +542,7 @@ impl DisplayListBuilder {
             let Some(path_bytes) = &clip.serialized_path_bytes else {
                 continue;
             };
-            let path_offset = unpadded_payload_size.next_multiple_of(PATH_DATA_ALIGNMENT);
+            let path_offset = unpadded_payload_size.next_multiple_of(COMMAND_ALIGNMENT);
             path_spans[index] = DisplayListDataSpan {
                 offset: u32::try_from(path_offset).expect("display list payload exceeds u32"),
                 size: u32::try_from(path_bytes.len()).expect("display list payload exceeds u32"),
@@ -550,6 +571,7 @@ impl DisplayListBuilder {
             command_type: C::COMMAND_TYPE,
             inline_clip_count: u8::try_from(inline_clips.len()).expect("too many inline clips on one command"),
             has_inline_transform: inline_transform.is_some(),
+            padding: 0,
             payload_size: u32::try_from(payload_size).expect("display list payload exceeds u32"),
         }
     }
@@ -566,11 +588,11 @@ impl DisplayListBuilder {
         let mut entries_offset = entries_offset;
         if let Some(transform) = inline_transform {
             let entry_start = payload_start + entries_offset;
-            DisplayListInlineTransform {
+            let entry = DisplayListInlineTransform {
                 transform,
                 padding: [0; 2],
-            }
-            .write_ffi_bytes(&mut self.bytes[entry_start..entry_start + INLINE_TRANSFORM_ENTRY_SIZE]);
+            };
+            self.bytes[entry_start..entry_start + INLINE_TRANSFORM_ENTRY_SIZE].copy_from_slice(entry.as_bytes());
             entries_offset += INLINE_TRANSFORM_ENTRY_SIZE;
         }
         for (index, clip) in inline_clips.iter().enumerate() {
@@ -586,9 +608,10 @@ impl DisplayListBuilder {
                 path_winding_rule: clip.path_winding_rule,
                 kind: clip.kind,
                 mode: clip.mode,
+                padding: [0; 2],
             };
             let entry_start = payload_start + entries_offset + index * INLINE_CLIP_ENTRY_SIZE;
-            entry.write_ffi_bytes(&mut self.bytes[entry_start..entry_start + INLINE_CLIP_ENTRY_SIZE]);
+            self.bytes[entry_start..entry_start + INLINE_CLIP_ENTRY_SIZE].copy_from_slice(entry.as_bytes());
         }
     }
 }
@@ -602,9 +625,9 @@ pub fn append_record<C: DisplayListCommand>(bytes: &mut Vec<u8>, command: &C, in
     let header = DisplayListBuilder::header_for::<C>(&[], None, padded_record_size - HEADER_SIZE);
     let start = bytes.len();
     bytes.resize(start + padded_record_size, 0);
-    header.write_ffi_bytes(&mut bytes[start..start + HEADER_SIZE]);
+    bytes[start..start + HEADER_SIZE].copy_from_slice(header.as_bytes());
     let payload_start = start + HEADER_SIZE;
-    command.write_ffi_bytes(&mut bytes[payload_start..payload_start + std::mem::size_of::<C>()]);
+    bytes[payload_start..payload_start + std::mem::size_of::<C>()].copy_from_slice(command.as_bytes());
     let inline_start = payload_start + std::mem::size_of::<C>();
     bytes[inline_start..inline_start + inline_data.len()].copy_from_slice(inline_data);
 }
@@ -626,8 +649,8 @@ pub fn append_record_with_inline_data<C: DisplayListCommand>(
     let padded_record_size = (bytes.len() - start).next_multiple_of(COMMAND_ALIGNMENT);
     bytes.resize(start + padded_record_size, 0);
     let header = DisplayListBuilder::header_for::<C>(&[], None, padded_record_size - HEADER_SIZE);
-    header.write_ffi_bytes(&mut bytes[start..payload_start]);
-    command.write_ffi_bytes(&mut bytes[payload_start..inline_start]);
+    bytes[start..payload_start].copy_from_slice(header.as_bytes());
+    bytes[payload_start..inline_start].copy_from_slice(command.as_bytes());
 }
 
 pub(crate) fn note_command(
@@ -721,33 +744,10 @@ pub fn inline_clips_of<'a>(
 }
 
 pub fn read_header(bytes: &[u8]) -> DisplayListCommandHeader {
-    assert!(bytes.len() >= HEADER_SIZE);
-    let cursor = HeaderReader { bytes };
-    DisplayListCommandHeader {
-        command_type: DisplayListCommandType::from_u8(
-            cursor.u8_at(std::mem::offset_of!(DisplayListCommandHeader, command_type)),
-        )
-        .expect("invalid display list command type"),
-        inline_clip_count: cursor.u8_at(std::mem::offset_of!(DisplayListCommandHeader, inline_clip_count)),
-        has_inline_transform: cursor.bool_at(std::mem::offset_of!(DisplayListCommandHeader, has_inline_transform)),
-        payload_size: cursor.u32_at(std::mem::offset_of!(DisplayListCommandHeader, payload_size)),
-    }
-}
-
-struct HeaderReader<'a> {
-    bytes: &'a [u8],
-}
-
-impl HeaderReader<'_> {
-    fn u8_at(&self, offset: usize) -> u8 {
-        self.bytes[offset]
-    }
-    fn bool_at(&self, offset: usize) -> bool {
-        self.bytes[offset] != 0
-    }
-    fn u32_at(&self, offset: usize) -> u32 {
-        u32::from_ne_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
-    }
+    let Ok((header, _)) = DisplayListCommandHeader::try_read_from_prefix(bytes) else {
+        panic!("invalid display list command header");
+    };
+    header
 }
 
 #[cfg(test)]

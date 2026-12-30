@@ -5,10 +5,20 @@
  */
 
 use crate::css::css_pixels::{CssPixelSize, CssPixels};
+use crate::dom::node_ref::NodeRef;
+use crate::html::decoded_image::{DecodedImageDataRef, DecodedImageKind};
+use crate::html::image_hooks;
+use crate::html::image_provider::image_data_shown_by_box;
 use crate::layout::node_data::NodeSlotId;
 use crate::painting::display_list::commands::DisplayListResourceId;
-use crate::painting::host::{FfiLayerImageList, FfiVectorImageRenderRequest};
+use crate::painting::host::FfiLayerImageList;
+use crate::painting::record::publish::VectorImagesAtNewSizes;
+use crate::painting::vector_image_cache::{FfiVectorImageKey, VectorImage, VectorImageKey};
+use crate::painting::vector_image_records::VectorImageRecords;
+use crate::render_state::{BegunRead, DocumentHost};
+use crate::stage::MainThread;
 use libgfx_rust::{AffineTransform, FloatRect, FloatSize, IntSize};
+use std::sync::Arc;
 
 pub(crate) const VECTOR_IMAGE_PLACEHOLDER_TAG: u64 = 1 << 63;
 
@@ -41,18 +51,17 @@ impl VectorImageSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VectorImageRenderRequest {
     pub source: VectorImageSource,
     css_width_raw: i32,
     css_height_raw: i32,
     raster_scale_bits: u32,
-    /// What the SVG image shows, which the host renders it from: a request with the same identity, size, scale and
+    /// What the SVG image shows, which the host renders it from: a request with the same image, size, scale and
     /// color scheme renders the same display list.
-    content_identity: u64,
+    image: Arc<VectorImage>,
     /// The color scheme the host renders the SVG image in.
     color_scheme: u8,
-    classifies_for_force_dark: bool,
 }
 
 impl VectorImageRenderRequest {
@@ -61,56 +70,84 @@ impl VectorImageRenderRequest {
         css_width: CssPixels,
         css_height: CssPixels,
         raster_scale: f32,
-        content_identity: u64,
+        image: Arc<VectorImage>,
         color_scheme: u8,
-        classifies_for_force_dark: bool,
     ) -> Self {
         Self {
             source,
             css_width_raw: css_width.raw_value(),
             css_height_raw: css_height.raw_value(),
             raster_scale_bits: raster_scale.to_bits(),
-            content_identity,
+            image,
             color_scheme,
-            classifies_for_force_dark,
         }
+    }
+
+    /// The records the image is rendered as for the request, if that takes no host.
+    pub(crate) fn rendering_beside_host(
+        &self,
+        at_new_sizes: VectorImagesAtNewSizes,
+    ) -> Option<Arc<VectorImageRecords>> {
+        self.image.rendering_beside_host(&self.key(), at_new_sizes)
     }
 
     pub(crate) fn raster_scale(&self) -> f32 {
         f32::from_bits(self.raster_scale_bits)
     }
 
-    /// The request as the host reads it, which finds the image data of a layer's image among the style images of
-    /// `host_tables`.
-    pub(crate) fn to_ffi(self, host_tables: Option<&crate::layout::HostTables>) -> FfiVectorImageRenderRequest {
-        let (owner, is_replaced_content, layer_image_data) = match self.source {
-            VectorImageSource::Layer {
-                owner,
-                list,
-                computed_index,
-            } => {
-                let image_data = host_tables
-                    .and_then(|tables| {
-                        let style_images = tables.style_images.borrow();
-                        style_images
-                            .get(&owner)
-                            .map(|images| images.layer_image_data(list, computed_index))
-                    })
-                    .unwrap_or(core::ptr::null_mut());
-                (owner, false, image_data)
-            }
-            VectorImageSource::ReplacedContent { owner } => (owner, true, core::ptr::null_mut()),
-        };
-        FfiVectorImageRenderRequest {
-            owner,
-            is_replaced_content,
-            layer_image_data,
+    fn key(&self) -> FfiVectorImageKey {
+        FfiVectorImageKey {
             css_width: CssPixels::from_raw(self.css_width_raw),
             css_height: CssPixels::from_raw(self.css_height_raw),
             raster_scale: self.raster_scale(),
             color_scheme: self.color_scheme,
-            classifies_for_force_dark: self.classifies_for_force_dark,
         }
+    }
+
+    /// The C++ HTML::DecodedImageData of the image in `document`, whose host is `host`, or none where the element of the
+    /// box that draws it was removed since the recording.
+    fn image_data(
+        &self,
+        main_thread: &MainThread<'_>,
+        document: NodeRef,
+        host: &DocumentHost,
+        read: &BegunRead,
+    ) -> Option<DecodedImageDataRef> {
+        match self.source {
+            VectorImageSource::Layer {
+                owner,
+                list,
+                computed_index,
+            } => host
+                .host_tables()
+                .style_images
+                .borrow()
+                .get(&owner)?
+                .layer_image_data(list, computed_index),
+            VectorImageSource::ReplacedContent { owner } => {
+                image_data_shown_by_box(main_thread, document, host, read, owner)
+            }
+        }
+    }
+
+    /// Has the image's document render the image for the request, and answers its records, which that document keeps, or
+    /// none where the image has nothing to show.
+    pub(crate) fn render(
+        &self,
+        main_thread: &mut MainThread<'_>,
+        document: NodeRef,
+        host: &DocumentHost,
+        read: &BegunRead,
+    ) -> Option<Arc<VectorImageRecords>> {
+        let image_data = self.image_data(main_thread, document, host, read)?;
+        if image_data.facts().kind != DecodedImageKind::Vector {
+            return None;
+        }
+        let key = self.key();
+        let image_host = (image_hooks::hooks(main_thread).render_vector_image)(image_data, &key);
+        // SAFETY: The host is that of the image's document, which outlives the recording that draws the image, or null.
+        let image_host = unsafe { image_host.cast::<DocumentHost>().as_ref() }?;
+        image_host.vector_image(&VectorImageKey::of(&key))
     }
 }
 

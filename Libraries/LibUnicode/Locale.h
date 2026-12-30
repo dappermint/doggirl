@@ -61,22 +61,6 @@ struct LocaleID {
     String to_string() const;
     Utf16String to_utf16_string() const;
 
-    template<typename ExtensionType>
-    Vector<Extension> remove_extension_type()
-    {
-        Vector<Extension> removed_extensions {};
-        auto tmp_extensions = move(extensions);
-
-        for (auto& extension : tmp_extensions) {
-            if (extension.has<ExtensionType>())
-                removed_extensions.append(move(extension));
-            else
-                extensions.append(move(extension));
-        }
-
-        return removed_extensions;
-    }
-
     template<typename ExtensionType, typename Callback>
     void for_each_extension_of_type(Callback&& callback)
     {
@@ -186,6 +170,7 @@ Optional<Utf16String> canonicalize_unicode_locale_id(Utf16View);
 Utf16String canonicalize_unicode_extension_values(StringView key, Utf16View value);
 
 Utf16View default_locale();
+void set_default_locale_from_preferred_languages(ReadonlySpan<String>);
 bool is_locale_available(StringView locale);
 
 Optional<Utf16String> add_likely_subtags(Utf16View);

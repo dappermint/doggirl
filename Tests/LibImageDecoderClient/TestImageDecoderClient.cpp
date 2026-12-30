@@ -13,49 +13,41 @@
 
 // The decoder parses untrusted data, so a reply that does not add up must fail its request, not the client.
 
-static Gfx::BitmapSequence bitmaps(size_t count)
-{
-    Gfx::BitmapSequence sequence;
-    for (size_t i = 0; i < count; ++i)
-        sequence.bitmaps.append(MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, { 1, 1 })));
-    return sequence;
-}
+enum class HasFrame : u8 {
+    No,
+    Yes,
+};
 
-static bool reply_is_accepted(Gfx::BitmapSequence sequence, Vector<u32> durations, i64 session_id)
+static bool reply_is_accepted(HasFrame has_frame, Vector<u32> frame_durations)
 {
     Core::EventLoop event_loop;
     auto paired = MUST(IPC::Transport::create_paired());
     auto client = adopt_ref(*new ImageDecoderClient::Client(move(paired.local)));
-    // The first request has token 0.
-    Array<u8, 1> encoded_data { 0 };
-    auto promise = client->decode_image(encoded_data, {}, {});
-
-    (void)MUST(client->handle(make<Messages::ImageDecoderClient::DidDecodeImage>(0, session_id != 0, 0, move(sequence), move(durations), Gfx::FloatPoint { 1, 1 }, Gfx::ColorSpace {}, session_id, Optional<Gfx::GainMap> {}, Gfx::IntSize { 1, 1 }, false)));
-
-    VERIFY(promise->is_resolved() || promise->is_rejected());
+    auto server = MUST(paired.remote_handle.create_transport());
+    auto promise = client->decode_image(ImageDecoderClient::share_encoded_data("x"sv.bytes()), {}, {});
+    ImageDecoder::ImageData image { {}, move(frame_durations), 0, { 1, 1 }, false };
+    if (has_frame == HasFrame::Yes)
+        image.first_frame = MUST(Gfx::DecodedImageFrame::create(MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, { 1, 1 }))));
+    auto buffer = MUST(Messages::ImageDecoderServer::DecodeImageResponse::static_encode(image));
+    buffer.set_request_id(1);
+    MUST(buffer.transfer_message(*server));
+    event_loop.spin_until([&] { return promise->is_resolved() || promise->is_rejected(); });
+    client->shutdown();
     return promise->is_resolved();
 }
 
 TEST_CASE(well_formed_replies_are_accepted)
 {
-    EXPECT(reply_is_accepted(bitmaps(1), { 0 }, 0));
-    EXPECT(reply_is_accepted(bitmaps(2), { 10, 20 }, 0));
+    EXPECT(reply_is_accepted(HasFrame::Yes, { 0 }));
 
-    // A streaming decode sends every frame's duration but only the first batch of bitmaps.
-    EXPECT(reply_is_accepted(bitmaps(2), { 10, 20, 30 }, 1));
+    // An animated image comes with every frame's duration but only the first frame.
+    EXPECT(reply_is_accepted(HasFrame::Yes, { 10, 20, 30 }));
 }
 
-TEST_CASE(a_reply_without_bitmaps_is_refused)
+TEST_CASE(a_reply_without_a_frame_or_a_frame_duration_is_refused)
 {
-    EXPECT(!reply_is_accepted(bitmaps(0), {}, 0));
-    EXPECT(!reply_is_accepted(bitmaps(0), { 10 }, 1));
-}
-
-TEST_CASE(a_reply_without_a_duration_for_every_bitmap_is_refused)
-{
-    EXPECT(!reply_is_accepted(bitmaps(2), { 10 }, 0));
-    EXPECT(!reply_is_accepted(bitmaps(1), { 10, 20 }, 0));
-    EXPECT(!reply_is_accepted(bitmaps(3), { 10, 20 }, 1));
+    EXPECT(!reply_is_accepted(HasFrame::No, { 0 }));
+    EXPECT(!reply_is_accepted(HasFrame::Yes, {}));
 }
 
 TEST_CASE(a_dying_client_is_let_go_of_before_its_decodes_are_rejected)
@@ -69,7 +61,7 @@ TEST_CASE(a_dying_client_is_let_go_of_before_its_decodes_are_rejected)
 
     Array<u8, 4> encoded_data {};
     (void)client->decode_image(
-        encoded_data.span(),
+        ImageDecoderClient::share_encoded_data(encoded_data.span()),
         [](ImageDecoderClient::DecodedImage&) -> ErrorOr<void> { return {}; },
         [&](Error&) {
             EXPECT(!client);

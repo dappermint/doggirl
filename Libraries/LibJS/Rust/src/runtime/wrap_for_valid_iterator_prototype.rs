@@ -4,69 +4,33 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, call_function_object};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::iterator::{Iterator, create_iterator_result_object};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::object::define_prototype;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 
-/// %WrapForValidIteratorPrototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct WrapForValidIteratorPrototype {
-    base: Object,
-}
-
-define_object_class!(WrapForValidIteratorPrototype, extends: [Object], methods: {
-    initialize: WrapForValidIteratorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(WrapForValidIteratorPrototype, prototype: |vm, realm| realm.intrinsics().iterator_prototype(vm));
 
 const DISPLAY_NAME: &str = "Iterator";
 
 impl WrapForValidIteratorPrototype {
     // 27.1.3.2.1.1 The %WrapForValidIteratorPrototype% Object, https://tc39.es/ecma262/#sec-%wrapforvaliditeratorprototype%-object
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<WrapForValidIteratorPrototype> {
-        realm.create_prototype_object(vm, |_| WrapForValidIteratorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.intrinsics().iterator_prototype(vm)),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.next,
-            raw_native!(WrapForValidIteratorPrototype::next),
-            0,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.return_,
-            raw_native!(WrapForValidIteratorPrototype::return_),
-            0,
-            attr,
-            None,
+            &[
+                (&NAMES.next, raw_native!(WrapForValidIteratorPrototype::next), 0),
+                (&NAMES.return_, raw_native!(WrapForValidIteratorPrototype::return_), 0),
+            ],
         );
     }
 
@@ -99,7 +63,7 @@ impl WrapForValidIteratorPrototype {
         let iterator = Value::from_object(object.iterated().iterator());
 
         // 5. Let returnMethod be ? GetMethod(iterator, "return").
-        let return_method = iterator.get_method(vm, &vm.names.return_)?;
+        let return_method = iterator.get_method(vm, &NAMES.return_)?;
 
         // 6. If returnMethod is undefined, then
         let Some(return_method) = return_method else {

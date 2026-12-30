@@ -15,15 +15,14 @@
 )]
 
 use core::ffi::c_void;
-use core::ops::Deref;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
 
 use crate::embedding::hooks::lend_property_key_to_abi;
 use crate::embedding::host::class_table::{
-    bool_completion_from_hook, copy_host_class_flags_into_object, lend_object_to_hook, lookup_phase_into_abi,
-    set_cache_metadata_into_abi,
+    add_host_class_flags_to_object, bool_completion_from_hook, lend_object_to_hook, lookup_phase_into_abi,
+    object_flags_of_host_class, set_cache_metadata_into_abi, set_result_completion_from_hook,
 };
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::gc::class::{Class, cast_ref, define_cell};
@@ -35,7 +34,7 @@ use crate::layout::value::Value;
 use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array};
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::object::{
-    CacheableSetPropertyMetadata, Object, ObjectMethods, PropertyLookupPhase, allocate_object_in,
+    CacheableSetPropertyMetadata, Object, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object_in,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -54,29 +53,28 @@ pub struct HostArray {
 // The class that the class of every host class table of this kind extends. No array has it as its class.
 define_cell!(HostArray, Object, extends: [Array, Object], methods: ARRAY_OBJECT_METHODS);
 
-impl Deref for HostArray {
-    type Target = Array;
-
-    fn deref(&self) -> &Array {
-        &self.base
-    }
-}
-
 /// The internal methods of an Array exotic object, with overrides from the host class table.
 fn host_array_methods(table: &'static JSHostClass) -> &'static ObjectMethods {
     let hooks = table.host_array_hooks();
-    if hooks.define_own_property.is_none() && hooks.set.is_none() && hooks.delete_property.is_none() {
+    if hooks.define_own_property.is_none()
+        && hooks.set.is_none()
+        && hooks.delete_property.is_none()
+        && hooks.prevent_extensions.is_none()
+    {
         return &ARRAY_OBJECT_METHODS;
     }
     let mut methods = ObjectMethods { ..ARRAY_OBJECT_METHODS };
     if hooks.define_own_property.is_some() {
-        methods.internal_define_own_property = define_own_property_through_hook;
+        methods.internal_define_own_property = Some(define_own_property_through_hook);
     }
     if hooks.set.is_some() {
-        methods.internal_set = set_through_hook;
+        methods.internal_set = Some(set_through_hook);
     }
     if hooks.delete_property.is_some() {
-        methods.internal_delete = delete_through_hook;
+        methods.internal_delete = Some(delete_through_hook);
+    }
+    if hooks.prevent_extensions.is_some() {
+        methods.internal_prevent_extensions = Some(prevent_extensions_through_hook);
     }
     Box::leak(Box::new(methods))
 }
@@ -119,11 +117,11 @@ fn set_through_hook(
     receiver: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
     phase: PropertyLookupPhase,
-) -> ThrowCompletionOr<bool> {
+) -> ThrowCompletionOr<SetResult> {
     let hook = hooks_of(object).set.expect("the class has a [[Set]] hook");
     // SAFETY: The hook takes an array of its class, a key, and the caller's cache metadata and phase, which it passes
     //         on untouched, if at all, to the engine operation it delegates to.
-    bool_completion_from_hook(unsafe {
+    set_result_completion_from_hook(unsafe {
         hook(
             lend_object_to_hook(object),
             lend_property_key_to_abi(key),
@@ -143,6 +141,14 @@ fn delete_through_hook(object: &Object, _vm: &Vm, key: &PropertyKey) -> ThrowCom
     bool_completion_from_hook(unsafe { hook(lend_object_to_hook(object), lend_property_key_to_abi(key)) })
 }
 
+fn prevent_extensions_through_hook(object: &Object, _vm: &Vm) -> ThrowCompletionOr<bool> {
+    let hook = hooks_of(object)
+        .prevent_extensions
+        .expect("the class has a [[PreventExtensions]] hook");
+    // SAFETY: The hook takes an array of its class.
+    bool_completion_from_hook(unsafe { hook(lend_object_to_hook(object)) })
+}
+
 impl HostArray {
     /// HostArray::create(): an empty array of the class `table` describes. The prototype defaults to
     /// %Array.prototype%.
@@ -160,7 +166,7 @@ impl HostArray {
         let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_ARRAY);
         let prototype = prototype.unwrap_or_else(|| realm.intrinsics().array_prototype(vm));
         let base = Array::new_with_class(vm, class, realm, prototype);
-        copy_host_class_flags_into_object(vm, table, &base);
+        add_host_class_flags_to_object(vm, object_flags_of_host_class(table), &base);
         let array = HostArray {
             base,
             host_class: table,
@@ -181,7 +187,7 @@ impl HostArray {
         descriptor: &mut PropertyDescriptor,
         precomputed_get_own_property: Option<&Option<PropertyDescriptor>>,
     ) -> ThrowCompletionOr<bool> {
-        (ARRAY_OBJECT_METHODS.internal_define_own_property)(self, vm, key, descriptor, precomputed_get_own_property)
+        Array::internal_define_own_property(self, vm, key, descriptor, precomputed_get_own_property)
     }
 
     /// The [[Set]] of an Array exotic object, for hooks that add to it rather than replace it.
@@ -193,12 +199,12 @@ impl HostArray {
         receiver: Value,
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
-        (ARRAY_OBJECT_METHODS.internal_set)(self, vm, key, value, receiver, cacheable_metadata, phase)
+    ) -> ThrowCompletionOr<SetResult> {
+        Array::internal_set(self, vm, key, value, receiver, cacheable_metadata, phase)
     }
 
     /// The [[Delete]] of an Array exotic object, for hooks that add to it rather than replace it.
     pub fn array_delete(&self, vm: &Vm, key: &PropertyKey) -> ThrowCompletionOr<bool> {
-        (ARRAY_OBJECT_METHODS.internal_delete)(self, vm, key)
+        Array::internal_delete(self, vm, key)
     }
 }

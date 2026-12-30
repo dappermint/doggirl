@@ -5,7 +5,10 @@
  */
 
 use core::cell::Cell;
+use core::mem::offset_of;
 use core::ptr::NonNull;
+
+use libjs_abi::SuspendKind;
 
 use super::cell::Gc;
 use super::environment::{Environment, PrivateEnvironment};
@@ -13,6 +16,7 @@ use super::executable::ExecutableHead;
 use super::function_object::FunctionObject;
 use super::realm::Realm;
 use super::value::Value;
+use crate::layout_forward::gc_member::remember;
 use crate::layout_forward::{Module, Script};
 
 /// [[ScriptOrModule]]: null, a Script Record or a Module Record.
@@ -59,6 +63,8 @@ impl ScriptOrModuleSlot {
     }
 
     pub fn set(&self, value: ScriptOrModule) {
+        // SAFETY: A slot in the heap is in a live cell of the heap of this thread, as the cell is borrowed.
+        unsafe { remember(&raw const self.0) };
         self.0.set(Self::encode(value));
     }
 
@@ -92,13 +98,15 @@ pub struct ExecutionContext {
     /// Tells frames apart for the debugger and the JIT. Frames have none (0) until something asks (see
     /// Vm::frame_id_of()).
     pub frame_id: Cell<u64>,
+    // OPTIMIZATION: New frames start with a zero word here: the program counter, the two flags, and the suspend kind with
+    //               the padding after it, which mean nothing yet.
     pub program_counter: Cell<u32>,
-    /// The yield fields are only valid in frames of code that can yield or await, which the runtime makes.
-    pub yield_continuation: Cell<u32>,
-    pub yield_is_await: Cell<bool>,
-    pub yield_value_is_iterator_result: Cell<bool>,
     pub caller_is_construct: Cell<bool>,
     pub frame_initialized: Cell<bool>,
+    /// Only valid while `is_suspended()` is true.
+    pub suspend_kind: Cell<SuspendKind>,
+    /// Only valid in frames of code that can yield or await.
+    pub yield_continuation: Cell<u32>,
     /// The empty value means the frame has no this value.
     pub this_value: Cell<Value>,
     pub executable: Cell<Option<Gc<ExecutableHead>>>,
@@ -121,6 +129,11 @@ pub struct ExecutionContext {
     /// gone. Such a frame has `caller_is_construct` set too, which keeps a single test on the return path of other
     /// frames.
     pub caller_is_derived_construct: Cell<bool>,
+    /// Non-standard: Set on an inline frame of an async function until the function returns, throws or awaits for
+    /// the first time, which returns the function's promise to the frame's caller (see
+    /// `Vm::return_promise_from_running_frame()`). Such a frame has `caller_is_construct` set too, which keeps a
+    /// single test on the return path of other frames.
+    pub returns_promise_to_caller: Cell<bool>,
     /// The [[NewTarget]] of the call, or undefined. Frames of functions whose environment has no this binding read
     /// new.target and the new target of super() from here rather than from a function environment.
     pub new_target: Cell<Value>,
@@ -136,3 +149,7 @@ impl ExecutionContext {
 }
 
 const _: () = assert!(align_of::<ExecutionContext>() == size_of::<Value>());
+const _: () = assert!(
+    offset_of!(ExecutionContext, program_counter).is_multiple_of(8)
+        && offset_of!(ExecutionContext, suspend_kind) + 2 == offset_of!(ExecutionContext, yield_continuation)
+);

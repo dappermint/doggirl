@@ -5,26 +5,23 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
-use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionDefault, OptionType, get_option, ordinary_create_from_constructor_of};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intl::abstract_operations::{
     canonicalize_unicode_locale_id, coerce_options_to_object, insert_unicode_extension_and_canonicalize,
-    is_well_formed_language_tag, throw_invalid_language_tag, throw_option_is_not_valid_value, to_ascii_lowercase,
+    is_well_formed_language_tag, throw_invalid_language_tag, throw_option_is_not_valid_value,
 };
 use crate::runtime::intl::locale::{Locale, as_locale, get_locale_variants, weekday_to_u_value};
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::unicode::intl::{self as unicode, Keyword, LocaleID};
@@ -95,7 +92,7 @@ fn update_language_id(vm: &Vm, tag: Utf16View<'_>, options: &Object) -> ThrowCom
     let language = get_string_option(
         vm,
         options,
-        &vm.names.language,
+        &NAMES.language,
         Some(unicode::is_unicode_language_subtag),
         &[],
         Some(
@@ -112,7 +109,7 @@ fn update_language_id(vm: &Vm, tag: Utf16View<'_>, options: &Object) -> ThrowCom
     let script = get_string_option(
         vm,
         options,
-        &vm.names.script,
+        &NAMES.script,
         Some(unicode::is_unicode_script_subtag),
         &[],
         base_name.script.clone(),
@@ -124,27 +121,19 @@ fn update_language_id(vm: &Vm, tag: Utf16View<'_>, options: &Object) -> ThrowCom
     let region = get_string_option(
         vm,
         options,
-        &vm.names.region,
+        &NAMES.region,
         Some(unicode::is_unicode_region_subtag),
         &[],
         base_name.region.clone(),
     )?;
 
     // 8. Let variants be ? GetOption(options, "variants", STRING, EMPTY, GetLocaleVariants(baseName)).
-    let variants = get_string_option(
-        vm,
-        options,
-        &vm.names.variants,
-        None,
-        &[],
-        get_locale_variants(&locale_id),
-    )?;
+    let variants = get_string_option(vm, options, &NAMES.variants, None, &[], get_locale_variants(&locale_id))?;
     let mut variant_subtags: Vec<Utf16String> = Vec::new();
 
     // 9. If variants is not undefined, then
     if let Some(variants) = &variants {
-        let invalid_variants =
-            || throw_option_is_not_valid_value(vm, Utf16View::of_string(variants), &vm.names.variants);
+        let invalid_variants = || throw_option_is_not_valid_value(vm, Utf16View::of_string(variants), &NAMES.variants);
 
         // a. If variants is the empty String, throw a RangeError exception.
         if variants.is_empty() {
@@ -152,7 +141,7 @@ fn update_language_id(vm: &Vm, tag: Utf16View<'_>, options: &Object) -> ThrowCom
         }
 
         // b. Let lowerVariants be the ASCII-lowercase of variants.
-        let lower_variants = to_ascii_lowercase(Utf16View::of_string(variants));
+        let lower_variants = variants.to_ascii_lowercase();
         let lower_variants_view = Utf16View::of_string(&lower_variants);
 
         // c. Let variantSubtags be StringSplitToList(lowerVariants, "-").
@@ -350,63 +339,23 @@ fn make_locale_record(
     Ok(result)
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct LocaleConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    LocaleConstructor,
-    initialize: LocaleConstructor::initialize,
-    call: LocaleConstructor::call,
-    construct: LocaleConstructor::construct
-);
+define_constructor!(LocaleConstructor, Locale, requires_new: "Intl.Locale");
 
 impl LocaleConstructor {
     // 15.1 The Intl.Locale Constructor, https://tc39.es/ecma402/#sec-intl-locale-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<LocaleConstructor> {
-        realm.create_object(vm, |_| LocaleConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(vm.names.Locale.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 14.2.1 Intl.Locale.prototype, https://tc39.es/ecma402/#sec-Intl.Locale.prototype
-        object.define_direct_property(
-            vm,
-            &vm.names.prototype,
-            Value::from_object(realm.intrinsics().intl_locale_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
-        object.define_direct_property(
-            vm,
-            &vm.names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-    }
-
-    // 15.1.1 Intl.Locale ( tag [ , options ] ), https://tc39.es/ecma402/#sec-Intl.Locale
-    fn call(_: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. If NewTarget is undefined, throw a TypeError exception.
-        vm.throw_completion(
-            ErrorKind::TypeError,
-            ErrorType::ConstructorWithoutNew,
-            &[&"Intl.Locale"],
-        )
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_locale_prototype(vm));
+        object.define_function_length(vm, 1);
     }
 
     // 15.1.1 Intl.Locale ( tag [ , options ] ), https://tc39.es/ecma402/#sec-Intl.Locale
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+        // 1. If NewTarget is undefined, throw a TypeError exception.
+        // NB: The call() of define_constructor! does this.
+
         let realm = vm.current_realm().expect("a constructor runs in a realm");
-        let names = &vm.names;
+        let names = &NAMES;
 
         let tag_value = vm.argument(0);
         let options_value = vm.argument(1);

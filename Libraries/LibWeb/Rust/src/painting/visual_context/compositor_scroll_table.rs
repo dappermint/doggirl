@@ -6,11 +6,12 @@
 
 use crate::css::css_pixels::CssPixelPoint;
 use crate::layout::node_data::{DomPaintFact, NodeKind, NodeSlotId};
-use crate::painting::chrome_geometry::{PhysicalAxes, maximum_scroll_offset, minimum_scroll_offset};
+use crate::painting::chrome_geometry::{PhysicalAxes, scroll_offset_bounds};
 use crate::painting::display_list::commands::UniqueNodeId;
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::paint_passes::CompositorScrollRefreshOutcome;
 use crate::painting::paint_read::PaintRead;
+use crate::painting::space::Space;
 use crate::painting::{paintable_geometry, scroll_snap};
 use libcompositing_rust::visual_context::{
     CompositorScrollNodeKind, CompositorScrollNodeRecord, CompositorSnapAreaRecord, CompositorSnapContainerRecord,
@@ -42,8 +43,7 @@ fn compute_scroll_node_metrics(source: &impl PaintRead, paintable: NodeSlotId) -
     }
     let is_viewport = source.node_kind_if_live(paintable) == Some(NodeKind::Viewport);
     let wheel_scrollable_axes = crate::painting::chrome_geometry::wheel_scrollable_axes(source, paintable);
-    let min_scroll_offset = minimum_scroll_offset(source, paintable);
-    let max_scroll_offset = maximum_scroll_offset(source, paintable);
+    let (min_scroll_offset, max_scroll_offset) = scroll_offset_bounds(source, paintable).unwrap_or_default();
     if !(wheel_scrollable_axes.horizontal
         || wheel_scrollable_axes.vertical
         || min_scroll_offset != max_scroll_offset
@@ -55,7 +55,7 @@ fn compute_scroll_node_metrics(source: &impl PaintRead, paintable: NodeSlotId) -
         CompositorScrollNodeKind::Viewport
     } else if source.node_generated_for(paintable) != 0 {
         CompositorScrollNodeKind::PseudoElement
-    } else if source.node_is_element_backed(paintable) {
+    } else if source.node_is_element_backed(source.scroll_owner(paintable)) {
         CompositorScrollNodeKind::Element
     } else {
         return None;
@@ -116,11 +116,12 @@ fn compositor_scroll_node_record_from_metrics(
             None => VISUAL_VIEWPORT_NODE_INDEX,
         };
     let is_viewport = metrics.kind == CompositorScrollNodeKind::Viewport;
+    let scrollport =
+        paintable_geometry::page_padding_box_rect(source, paintable).in_space(Space::inside(source, paintable));
     let scrollport_rect = if is_viewport {
         IntRect::new(0, 0, device_viewport_size.width, device_viewport_size.height)
     } else {
-        DevicePixelConverter::new(device_pixels_per_css_pixel)
-            .rounded_device_rect(paintable_geometry::absolute_padding_box_rect(source, paintable))
+        DevicePixelConverter::new(device_pixels_per_css_pixel).rounded_device_rect(scrollport)
     };
     let scale = device_pixels_per_css_pixel;
     let scroll_boundary_behavior = crate::painting::chrome_geometry::scroll_boundary_behavior(source, paintable);
@@ -129,6 +130,7 @@ fn compositor_scroll_node_record_from_metrics(
         scroll_node_index: source.paintable_data(paintable).own_scroll_node_index,
         parent_scroll_node_index,
         scrollport_rect,
+        page_step: css_point_to_device_point(scroll_snap::page_scroll_step(source, paintable, scrollport), scale),
         min_scroll_offset: css_point_to_device_point(metrics.min_scroll_offset, scale),
         max_scroll_offset: css_point_to_device_point(metrics.max_scroll_offset, scale),
         scroll_node_kind: metrics.kind,
@@ -197,7 +199,7 @@ pub(crate) fn refresh_compositor_scroll_table(
     let previous = tree.compositor_scroll_table();
     let inputs_changed = state.last_compositor_scroll_inputs != Some(inputs);
     let snap_records_as_of = state.compositor_snap_records_as_of;
-    let memo = arena.take_reusable_absolute_rect_memo();
+    let memo = arena.take_reusable_page_rect_memo();
     let (
         nodes_with_owners,
         containers,
@@ -293,7 +295,7 @@ pub(crate) fn refresh_compositor_scroll_table(
             }
         }
         let compositor_scroll_owners = nodes_with_owners.iter().map(|(_, owner)| *owner).collect();
-        let memo = source.into_absolute_rects();
+        let memo = source.into_page_rects();
         (
             nodes_with_owners,
             containers,
@@ -304,7 +306,7 @@ pub(crate) fn refresh_compositor_scroll_table(
             memo,
         )
     };
-    arena.restore_reusable_absolute_rect_memo(memo);
+    arena.restore_reusable_page_rect_memo(memo);
     let previous_had_snap_containers = !previous.snap_containers.is_empty();
     let has_snap_containers = !containers.is_empty();
     state.compositor_scroll_owners = compositor_scroll_owners;

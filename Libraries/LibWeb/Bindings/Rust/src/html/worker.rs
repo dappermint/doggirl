@@ -17,11 +17,11 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace};
 use liburl_rust::RustUrl;
 
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::dom_exception;
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::fetch::request::RequestCredentials;
@@ -85,13 +85,12 @@ impl Wrappable for Worker {
     }
 }
 
-impl GetTheParent for Worker {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl Worker {
+    /// The WorkerAgentParent that runs the worker, until the worker is terminated.
+    pub(crate) fn agent(&self) -> Option<CppCell> {
+        self.agent.borrow().clone()
+    }
+
     // https://html.spec.whatwg.org/multipage/workers.html#dom-worker
     pub(crate) fn construct(
         cx: &BrandedCallContext<'_>,
@@ -120,7 +119,7 @@ impl Worker {
         //    outsideSettings.
         // 4. If workerURL is failure, then throw a "SyntaxError" DOMException.
         let Some(worker_url) = outside_settings.encoding_parse_url(&compliant_script_url) else {
-            return Err(dom_exception("SyntaxError", "url is not valid"));
+            return Err(Exception::dom("SyntaxError", "url is not valid"));
         };
 
         // 5. Let outsidePort be a new MessagePort in outsideSettings's realm.
@@ -217,8 +216,6 @@ impl Worker {
 pub extern "C" fn web_rust_worker_agent(worker: &InterfaceCell) -> *mut c_void {
     worker
         .implementation::<Worker>()
-        .agent
-        .borrow()
-        .as_ref()
-        .map_or(core::ptr::null_mut(), CppCell::as_ptr)
+        .agent()
+        .map_or(core::ptr::null_mut(), |agent| agent.as_ptr())
 }

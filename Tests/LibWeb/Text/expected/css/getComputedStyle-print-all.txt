@@ -82,9 +82,13 @@ tab-size: 8
 text-align: start
 text-align-last: auto
 text-anchor: start
+text-autospace: no-autospace
 text-box-edge: auto
+text-combine-upright: none
 text-decoration-skip-ink: auto
+text-emphasis-color: rgb(0, 0, 0)
 text-emphasis-position: over
+text-emphasis-style: none
 text-indent: 0px
 text-justify: auto
 text-orientation: mixed
@@ -289,10 +293,10 @@ max-height: none
 max-inline-size: none
 max-lines: none
 max-width: none
-min-block-size: auto
-min-height: auto
-min-inline-size: auto
-min-width: auto
+min-block-size: 0px
+min-height: 0px
+min-inline-size: 0px
+min-width: 0px
 mix-blend-mode: normal
 object-fit: fill
 object-position: 50% 50%

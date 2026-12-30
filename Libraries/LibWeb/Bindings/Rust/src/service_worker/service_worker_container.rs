@@ -13,9 +13,10 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
+use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{
-    Array, CellRoot, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, IntegrityLevel, MarkedVec,
-    Must, Object, Realm, Trace, Value, Vm,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, Realm,
+    Trace, Value, Vm,
 };
 use liburl_rust::FfiOrigin;
 use liburl_rust::origin::Origin;
@@ -23,7 +24,7 @@ use liburl_rust::url::{BasicParseOptions, ExcludeFragment, Url, basic_parse};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent, set_event_handler_attribute};
+use crate::bindings::event_target::{CppEventTarget, set_event_handler_attribute};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
     Interface, Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
@@ -34,7 +35,8 @@ use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
-use crate::domurl::url_input;
+use crate::dom::event::Event;
+use crate::dom::event::EventInterface;
 use crate::html::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::cpp::OwnedSerializedTransferRecord;
@@ -72,7 +74,7 @@ unsafe extern "C" {
     /// web_rust_service_worker_job_settled() says.
     fn web_service_worker_schedule_job(
         settings_object: *mut c_void,
-        request_id: u64,
+        callback: NonNull<c_void>,
         job_type: u8,
         scope_url: ak::Span<'_, u8>,
         script_url: ak::Span<'_, u8>,
@@ -84,13 +86,13 @@ unsafe extern "C" {
 
     /// Has the Hub resolve the ready promise of the realm's settings object, which
     /// web_rust_service_worker_ready() reports.
-    fn web_service_worker_request_ready(settings_object: *mut c_void, request_id: u64);
+    fn web_service_worker_request_ready(settings_object: *mut c_void, callback: NonNull<c_void>);
 
     /// Has the Hub look up the registration that matches the client URL, or every registration if the URL is
     /// empty, for the realm's settings object, which web_rust_service_worker_registration_lookup_finished() reports.
     fn web_service_worker_request_registrations(
         settings_object: *mut c_void,
-        request_id: u64,
+        callback: NonNull<c_void>,
         client_url: ak::Span<'_, u8>,
     );
 }
@@ -123,12 +125,6 @@ impl Wrappable for ServiceWorkerContainer {
     }
 }
 
-impl GetTheParent for ServiceWorkerContainer {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// What the methods of a container read of its service worker client.
 pub(crate) struct ServiceWorkerClient {
     pub(crate) api_base_url: Url,
@@ -158,7 +154,7 @@ pub(crate) fn service_worker_client(realm: Gc<Realm>) -> ServiceWorkerClient {
 
 // https://url.spec.whatwg.org/#concept-url-parser
 pub(crate) fn parse_with_base(input: &UsvString, base: &Url) -> Option<Url> {
-    basic_parse(url_input(input.units()), BasicParseOptions::new().base_url(base))
+    basic_parse(input.units(), BasicParseOptions::new().base_url(base))
 }
 
 fn has_scheme_http_or_https(url: &Url) -> bool {
@@ -184,6 +180,7 @@ pub(crate) enum ServiceWorkerRequestKind {
     ClientsMatchAll,
     ClientsClaim,
     ClientNavigate,
+    SkipWaiting,
     CacheMatchAll,
     CacheKeys,
     CachePut,
@@ -198,6 +195,11 @@ pub(crate) enum ServiceWorkerRequestKind {
 // SAFETY: A kind of request holds no cells.
 unsafe impl Trace for ServiceWorkerRequestKind {
     fn trace<'c>(&'c self, _: &mut libjs_rust::api::Visitor<'c>) {}
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The value holds no cells.
+        unsafe { EdgeStores::assume_no_edges() }
+    }
 }
 
 #[derive(Trace)]
@@ -219,24 +221,12 @@ impl EmbedderValue for PendingRequest {
 }
 
 pub(crate) type PendingRequestRef = Gc<EmbedderCell<PendingRequest>>;
-pub(crate) type PendingRequestRoot = CellRoot<EmbedderCell<PendingRequest>>;
-type PendingRequestWeak = GcWeak<EmbedderCell<PendingRequest>>;
 
-thread_local! {
-    static NEXT_REQUEST_ID: Cell<u64> = const { Cell::new(0) };
-    // Only the realm of a request's promise keeps the request alive, as an answer may never come.
-    static PENDING_REQUESTS: RefCell<Vec<(u64, PendingRequestWeak)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn forget_pending_requests_of_agent() {
-    PENDING_REQUESTS.with_borrow_mut(Vec::clear);
-}
-
-pub(crate) fn add_pending_request(vm: &Vm, promise: StoredPromise, kind: ServiceWorkerRequestKind) -> u64 {
-    let request_id = NEXT_REQUEST_ID.with(|next| {
-        next.set(next.get() + 1);
-        next.get()
-    });
+pub(crate) fn add_pending_request(
+    vm: &Vm,
+    promise: StoredPromise,
+    kind: ServiceWorkerRequestKind,
+) -> PendingRequestRef {
     let request = PENDING_REQUEST_CLASS.allocate(vm, |_| PendingRequest { promise, kind });
 
     realm_data(vm, promise.realm())
@@ -244,11 +234,7 @@ pub(crate) fn add_pending_request(vm: &Vm, promise: StoredPromise, kind: Service
         .borrow_mut(vm)
         .push(request);
 
-    PENDING_REQUESTS.with_borrow_mut(|requests| {
-        requests.retain(|(_, request)| request.get().is_some());
-        requests.push((request_id, GcWeak::new(vm.heap(), request)));
-    });
-    request_id
+    request
 }
 
 /// Has the realm of an answered request's promise let go of the request. The realm would otherwise keep the promise,
@@ -262,37 +248,14 @@ fn release_request(vm: &Vm, request: PendingRequestRef) {
         .retain(|candidate| candidate.as_ptr() != request.as_ptr());
 }
 
-/// The request's promise, and a root that keeps it alive while its caller holds it.
-pub(crate) fn take_pending_request(
-    vm: &Vm,
-    request_id: u64,
-    kind: ServiceWorkerRequestKind,
-) -> Option<(PendingRequestRef, PendingRequestRoot)> {
-    let request = PENDING_REQUESTS.with_borrow_mut(|requests| {
-        let index = requests
-            .iter()
-            .position(|(id, request)| *id == request_id && request.get().is_some_and(|request| request.kind == kind))?;
-        requests.remove(index).1.get()
-    })?;
-    let root = CellRoot::new(request);
+/// # Safety
+///
+/// C++ lends the live cell that add_pending_request() returned.
+pub(crate) unsafe fn answered_request(vm: &Vm, callback: NonNull<c_void>) -> PendingRequestRef {
+    // SAFETY: The caller lends the request.
+    let request = unsafe { PendingRequestRef::from_non_null(callback.cast()) };
     release_request(vm, request);
-    Some((request, root))
-}
-
-pub(crate) fn take_pending_request_of_kinds(
-    vm: &Vm,
-    request_id: u64,
-    kinds: &[ServiceWorkerRequestKind],
-) -> Option<(PendingRequestRef, PendingRequestRoot)> {
-    let request = PENDING_REQUESTS.with_borrow_mut(|requests| {
-        let index = requests.iter().position(|(id, request)| {
-            *id == request_id && request.get().is_some_and(|request| kinds.contains(&request.kind))
-        })?;
-        requests.remove(index).1.get()
-    })?;
-    let root = CellRoot::new(request);
-    release_request(vm, request);
-    Some((request, root))
+    request
 }
 
 pub(crate) enum ServiceWorkerJobResult {
@@ -406,10 +369,10 @@ impl ServiceWorkerContainer {
 
         // 3. If readyPromise is pending, run the following substeps in parallel:
         // NB: The Hub runs the substeps once for each new promise, and answers when it can resolve the promise.
-        let request_id = add_pending_request(vm, ready_promise, ServiceWorkerRequestKind::Ready);
+        let callback = add_pending_request(vm, ready_promise, ServiceWorkerRequestKind::Ready);
         let settings_object = settings_object_of_realm(vm, self.realm);
         // SAFETY: The settings object is live.
-        unsafe { web_service_worker_request_ready(settings_object.as_ptr(), request_id) };
+        unsafe { web_service_worker_request_ready(settings_object.as_ptr(), callback.as_non_null().cast()) };
 
         // 4. Return readyPromise.
         // NOTE: The returned ready promise will never reject. If it does not resolve in this algorithm, it will
@@ -512,9 +475,9 @@ impl ServiceWorkerContainer {
         // 6. If clientURL's origin is not same origin with client's origin, then return a promise rejected with a
         //    "SecurityError" DOMException.
         if !client_url.origin().is_same_origin(&client.origin) {
-            return reject(Exception::Dom(
+            return reject(Exception::dom(
                 "SecurityError",
-                Utf16String::from_utf8("clientURL is not the same origin as the client's origin"),
+                "clientURL is not the same origin as the client's origin",
             ));
         }
 
@@ -528,13 +491,13 @@ impl ServiceWorkerContainer {
         //       task source, to run the following steps:
         // NB: The Hub matches the registration, and service_worker_registration_lookup_finished() queues the
         //     task.
-        let request_id = add_pending_request(vm, promise, ServiceWorkerRequestKind::GetRegistration);
+        let callback = add_pending_request(vm, promise, ServiceWorkerRequestKind::GetRegistration);
         let client_url = client_url.serialize(ExcludeFragment::No);
         // SAFETY: The realm is live, and the URL is lent for the call.
         unsafe {
             web_service_worker_request_registrations(
                 settings_object_of_realm(Vm::of_this_thread(), self.realm).as_ptr(),
-                request_id,
+                callback.as_non_null().cast(),
                 ak::Span::new(client_url.as_bytes()),
             );
         }
@@ -557,12 +520,12 @@ impl ServiceWorkerContainer {
         // 4. Run the following steps in parallel:
         // NB: The Hub lists the registrations, and service_worker_registration_lookup_finished() queues the task
         //     of step 4.3.
-        let request_id = add_pending_request(vm, promise, ServiceWorkerRequestKind::GetRegistrations);
+        let callback = add_pending_request(vm, promise, ServiceWorkerRequestKind::GetRegistrations);
         // SAFETY: The realm is live.
         unsafe {
             web_service_worker_request_registrations(
                 settings_object_of_realm(Vm::of_this_thread(), self.realm).as_ptr(),
-                request_id,
+                callback.as_non_null().cast(),
                 ak::Span::default(),
             );
         };
@@ -701,20 +664,20 @@ pub(crate) fn schedule_job(
     {
         promise.reject_with_exception(
             vm,
-            Exception::Dom(
+            Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_utf8("The service worker client's document is not fully active"),
+                "The service worker client's document is not fully active",
             ),
         );
         return;
     }
 
-    let request_id = add_pending_request(vm, promise, ServiceWorkerRequestKind::Job);
+    let callback = add_pending_request(vm, promise, ServiceWorkerRequestKind::Job);
     // SAFETY: The realm is live, and the URLs are lent for the call.
     unsafe {
         web_service_worker_schedule_job(
             settings_object_of_realm(Vm::of_this_thread(), realm).as_ptr(),
-            request_id,
+            callback.as_non_null().cast(),
             job_type as u8,
             ak::Span::new(scope_url.as_bytes()),
             ak::Span::new(script_url.unwrap_or_default().as_bytes()),
@@ -728,10 +691,7 @@ pub(crate) fn schedule_job(
 
 // https://w3c.github.io/ServiceWorker/#resolve-job-promise-algorithm
 // https://w3c.github.io/ServiceWorker/#reject-job-promise-algorithm
-pub(crate) fn service_worker_job_settled(vm: &Vm, request_id: u64, result: ServiceWorkerJobResult) {
-    let Some((request, _root)) = take_pending_request(vm, request_id, ServiceWorkerRequestKind::Job) else {
-        return;
-    };
+pub(crate) fn service_worker_job_settled(vm: &Vm, request: PendingRequestRef, result: ServiceWorkerJobResult) {
     let promise = request.promise;
     let settlement = JOB_SETTLEMENT_CLASS.allocate(vm, |_| JobSettlement { promise, result });
 
@@ -766,10 +726,7 @@ pub(crate) fn service_worker_job_settled(vm: &Vm, request_id: u64, result: Servi
                 .reject_with_exception(vm, Exception::type_error("Service worker registration failed")),
             ServiceWorkerJobResult::SecurityError => settlement.promise.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("Service worker registration is not allowed"),
-                ),
+                Exception::dom("SecurityError", "Service worker registration is not allowed"),
             ),
         });
     });
@@ -777,14 +734,9 @@ pub(crate) fn service_worker_job_settled(vm: &Vm, request_id: u64, result: Servi
 
 pub(crate) fn service_worker_registration_lookup_finished(
     vm: &Vm,
-    request_id: u64,
+    request: PendingRequestRef,
     registrations: Vec<ServiceWorkerRegistrationSnapshot>,
 ) {
-    let request = take_pending_request(vm, request_id, ServiceWorkerRequestKind::GetRegistration)
-        .or_else(|| take_pending_request(vm, request_id, ServiceWorkerRequestKind::GetRegistrations));
-    let Some((request, _root)) = request else {
-        return;
-    };
     let (promise, kind) = (request.promise, request.kind);
     let lookup = REGISTRATION_LOOKUP_CLASS.allocate(vm, |_| RegistrationLookup {
         promise,
@@ -845,10 +797,11 @@ fn resolve_registration_lookup(vm: &Vm, realm: Gc<Realm>, lookup: &RegistrationL
 }
 
 // https://w3c.github.io/ServiceWorker/#activation-algorithm
-pub(crate) fn service_worker_ready(vm: &Vm, request_id: u64, registration: ServiceWorkerRegistrationSnapshot) {
-    let Some((request, _root)) = take_pending_request(vm, request_id, ServiceWorkerRequestKind::Ready) else {
-        return;
-    };
+pub(crate) fn service_worker_ready(
+    vm: &Vm,
+    request: PendingRequestRef,
+    registration: ServiceWorkerRegistrationSnapshot,
+) {
     let promise = request.promise;
     let lookup = REGISTRATION_LOOKUP_CLASS.allocate(vm, |_| RegistrationLookup {
         promise,
@@ -977,9 +930,9 @@ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
         event_init.origin = UsvString::from_utf8(&message.origin);
         event_init.source = Some(MessageEventSource::ServiceWorker(source));
         let Ok(deserialize_record) = deserialize_record else {
-            let event = MessageEvent::create(vm, realm, &Utf16String::from_utf8("messageerror"), event_init, None);
-            event.event().set_is_trusted(true);
-            destination.event_target.dispatch_event(event.event());
+            let event = MessageEvent::create(vm, &Utf16String::from_utf8("messageerror"), event_init, None);
+            event.event().core().set_is_trusted(true);
+            destination.event_target.dispatch_event(event);
             return;
         };
 
@@ -998,9 +951,9 @@ fn dispatch_client_message(vm: &Vm, realm: Gc<Realm>, message: ClientMessage) {
         //        the ports attribute initialized to newPorts.
         event_init.data = deserialize_record.deserialized.into();
         event_init.ports = new_ports;
-        let event = MessageEvent::create(vm, realm, &Utf16String::from_utf8("message"), event_init, None);
-        event.event().set_is_trusted(true);
-        destination.event_target.dispatch_event(event.event());
+        let event = MessageEvent::create(vm, &Utf16String::from_utf8("message"), event_init, None);
+        event.event().core().set_is_trusted(true);
+        destination.event_target.dispatch_event(event);
     });
 }
 
@@ -1017,9 +970,9 @@ pub(crate) fn notify_controller_change(vm: &Vm, realm: Gc<Realm>) {
         realm,
         |vm, realm| {
             let container = ServiceWorkerContainer::of_service_worker_client(vm, realm);
-            let event = CppEvent::create(realm, "controllerchange", false, false, false);
-            event.set_is_trusted(true);
-            container.event_target.dispatch_event(&event);
+            let event = Event::create("controllerchange", false, false, false);
+            event.core().set_is_trusted(true);
+            container.event_target.dispatch_event(event);
         },
     );
 }

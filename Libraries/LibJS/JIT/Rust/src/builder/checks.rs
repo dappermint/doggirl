@@ -26,7 +26,7 @@ use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
-use crate::ir::FrameField;
+use crate::ir::ElementsKind;
 use crate::ir::FrameStateId;
 use crate::ir::NodeId;
 use crate::ir::Op;
@@ -44,12 +44,9 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::GetBinding { dst, cache, .. } => {
                 self.build_get_binding(dst, cache, super::environments::BindingRead::Checked)
             }
-            Instruction::SetLexicalBinding { src, cache } => self.build_store_binding(
-                FrameField::LexicalEnvironment,
-                src,
-                cache,
-                InitializationCheck::Required,
-            ),
+            Instruction::SetLexicalBinding { src, cache } => {
+                self.build_store_binding(src, cache, InitializationCheck::Required)
+            }
             Instruction::ThrowIfTDZ { src } => {
                 let value = self.read(src)?;
                 let initialized = self.check_initialized(value)?;
@@ -78,23 +75,32 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.build_conversion(BranchCondition::Object, false, dst, value)
             }
             Instruction::ResolveThisBinding => self.build_resolve_this_binding(),
-            Instruction::GetIterator { iterable, mode, .. } => match self.try_build_get_iterator(iterable, mode)? {
-                Some(flow) => Ok(flow),
-                None => self.build_generic(instruction, info),
-            },
+            Instruction::GetIterator { iterable, mode, .. } => {
+                match self.try_build_get_iterator(instruction, iterable, mode)? {
+                    Some(flow) => Ok(flow),
+                    None => self.build_generic(instruction, info),
+                }
+            }
             Instruction::IteratorStep {
                 iterator_object,
                 iterator_next,
                 iterator_done,
-            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |[_, iterator, done]| {
-                [iterator, done]
-            }),
+                ..
+            } => self.build_iterator_step(
+                instruction,
+                iterator_object,
+                iterator_next,
+                iterator_done,
+                |[_, iterator, done]| [iterator, done],
+            ),
             Instruction::IteratorNextUnpack {
                 iterator_object,
                 iterator_next,
                 iterator_done,
                 ..
-            } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |outputs| outputs),
+            } => self.build_iterator_step(instruction, iterator_object, iterator_next, iterator_done, |outputs| {
+                outputs
+            }),
             Instruction::GetObjectPropertyIterator { object, .. } => self.build_get_object_property_iterator(object),
             Instruction::ObjectPropertyIteratorNext {
                 dst_value,
@@ -109,14 +115,13 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::ConcatString { dst, src } => self.build_concat_string(instruction, info, dst, src),
             Instruction::GetById { .. } => self.build_get_by_id(instruction),
             Instruction::PutById { .. } => self.build_put_by_id(instruction),
+            Instruction::DefineField { .. } => self.build_define_field(instruction),
             Instruction::IteratorClose { .. } => self.build_iterator_close(instruction),
-            Instruction::GetCompletionFields {
-                type_dst,
-                value_dst,
-                completion,
-            } => self.build_get_completion_fields(type_dst, value_dst, completion),
             Instruction::GetGlobal { .. } => self.build_get_global(instruction),
             Instruction::SetGlobal { .. } => self.build_set_global(instruction),
+            Instruction::ExpRhsInt32 { dst, lhs, rhs, .. } => {
+                self.build_exp_rhs_int32(instruction, info, dst, lhs, rhs)
+            }
             _ => match super::speculation::Operation::of(instruction) {
                 Some(operation) => self.build_operation(instruction, info, operation),
                 None => unreachable!("{} is not built expanded", instruction.opcode().name()),
@@ -276,6 +281,7 @@ impl<'a> GraphBuilder<'a, '_> {
                 executable: self.function.index,
                 pc: self.function.pc,
                 saves_registers: true,
+                call: self.generic_call_of(self.opcode()),
             },
             inputs,
             repr,
@@ -344,6 +350,45 @@ impl<'a> GraphBuilder<'a, '_> {
         slow_paths.cold.push(cold);
         self.block = hot;
         self.refine(condition, continue_when, inputs)
+    }
+
+    /// `branch_to_slow_path()` unless `object` is an object with elements of
+    /// `kind`.
+    pub(super) fn branch_unless_elements_kind(
+        &mut self,
+        slow_paths: &mut SlowPaths<'a>,
+        object: NodeId,
+        kind: ElementsKind,
+    ) -> NodeId {
+        let address = self.cell_address(object);
+        let condition = BranchCondition::ElementsKind(kind);
+        self.branch_to_slow_path(slow_paths, condition, &[object, address], true)
+    }
+
+    /// Ends the current block with a branch on the truthiness of `value`,
+    /// like a `JumpIf` of it, which continues in a new block where it is
+    /// truthy, and takes cold edges of `slow_paths` to the instruction's slow
+    /// path where it is falsy.
+    pub(super) fn branch_to_slow_path_unless_truthy(&mut self, slow_paths: &mut SlowPaths<'a>, value: NodeId) {
+        let source = self.block;
+        let truthy = self.add_block_after(source);
+        let falsy = self.add_cold_block(source);
+        let fallback = self.add_block_after(source);
+        self.assume_no_htmldda_objects();
+        self.set_control(
+            Op::BranchTruthy {
+                if_true: truthy,
+                if_false: falsy,
+                fallback,
+            },
+            &[value],
+        );
+        slow_paths.cold.push(falsy);
+        self.block = fallback;
+        let boolean = self.emit(Op::ToBoolean, &[value], Some(Repr::Bool));
+        let (fallback_truthy, fallback_falsy) = self.branch_with_cold_side(BranchCondition::Bool, &[boolean], true);
+        slow_paths.cold.push(fallback_falsy);
+        self.join_blocks(&[truthy, fallback_truthy]);
     }
 
     /// Like `branch_to_slow_path()`, where the values for which `condition`
@@ -457,7 +502,8 @@ impl<'a> GraphBuilder<'a, '_> {
     /// what applies where each holds with `build` (with the index of the
     /// condition, and the value refined by it) in a block of its own. Values
     /// for which none holds continue in the current block if `others`, and
-    /// take a slow path otherwise.
+    /// take a slow path otherwise. Conditions on the kind of elements also
+    /// take the address of `value`.
     pub(super) fn branch_on_cases(
         &mut self,
         slow_paths: &mut SlowPaths<'a>,
@@ -467,14 +513,18 @@ impl<'a> GraphBuilder<'a, '_> {
         mut build: impl FnMut(&mut Self, &mut SlowPaths<'a>, usize, NodeId),
     ) {
         for (index, condition) in conditions.iter().enumerate() {
+            let inputs: &[NodeId] = match condition {
+                BranchCondition::ElementsKind(_) => &[value, self.cell_address(value)],
+                _ => &[value],
+            };
             if index + 1 == conditions.len() && !others {
-                let refined = self.branch_to_slow_path(slow_paths, *condition, &[value], true);
+                let refined = self.branch_to_slow_path(slow_paths, *condition, inputs, true);
                 build(self, slow_paths, index, refined);
                 return;
             }
-            let (matched, other) = self.branch_both_ways(*condition, &[value]);
+            let (matched, other) = self.branch_both_ways(*condition, inputs);
             self.block = matched;
-            let refined = self.refine(*condition, true, &[value]);
+            let refined = self.refine(*condition, true, inputs);
             build(self, slow_paths, index, refined);
             self.block = other;
         }
@@ -527,13 +577,26 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// Ends the current block, the blocks of `end_hot_path()` and the cold
     /// blocks of `slow_paths` with jumps to a new block, in which building
-    /// continues. Returns the
-    /// instruction's value there: the phi of `value`, its value in the
-    /// current block, and the slow paths' values.
+    /// continues. Returns the instruction's value there: the phi of `value`,
+    /// its value in the current block, and the slow paths' values.
     pub(super) fn join_slow_paths(&mut self, slow_paths: SlowPaths<'a>, value: Option<NodeId>) -> Option<NodeId> {
         self.join_paths(slow_paths, value.as_slice(), |_, _| {})
             .first()
             .copied()
+    }
+
+    /// Joins the paths of an instruction like `join_slow_paths()` and writes its value to `dst`, which completes it.
+    pub(super) fn finish(
+        &mut self,
+        slow_paths: SlowPaths<'a>,
+        value: NodeId,
+        dst: Operand,
+    ) -> Result<Flow, CompileFailure> {
+        let value = self
+            .join_slow_paths(slow_paths, Some(value))
+            .expect("a value on the hot path has a phi");
+        self.write(dst, value)?;
+        Ok(Flow::Continue)
     }
 
     /// Like `join_slow_paths()`, for an instruction that writes several
@@ -623,7 +686,13 @@ impl<'a> GraphBuilder<'a, '_> {
             }
         };
         self.block = slow;
-        let call = self.emit_call_slow_path(&slow_paths.inputs, slow_paths.frame_state, slow_paths.repr);
+        // NB: Reading the operands again cannot fail where reading them for the slow path did.
+        let native_call = match slow_paths.output_count {
+            1 => self.try_native_call_in_slow_path().ok().flatten(),
+            _ => None,
+        };
+        let call = native_call
+            .unwrap_or_else(|| self.emit_call_slow_path(&slow_paths.inputs, slow_paths.frame_state, slow_paths.repr));
         let mut outputs = ZoneVec::with_capacity_in(slow_paths.output_count.max(1), self.work);
         outputs.push(call);
         for index in 1..slow_paths.output_count {

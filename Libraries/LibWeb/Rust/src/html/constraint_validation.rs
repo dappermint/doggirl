@@ -8,17 +8,19 @@
 //! https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constraints
 //!
 //! An element keeps its custom validity error message, and a form-associated custom element its validity flags, its
-//! validation message and its validation anchor, in its rarer extras. Input elements work out whether they suffer from
-//! a pattern mismatch in C++, which the steps here reach through hooks::constraint_flags().
+//! validation message and its validation anchor, in its rarer extras.
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::bindings;
 use crate::dom::dispatch::{EVENT_INIT_CANCELABLE, INVALID, fire_an_event};
+use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
 use libgc_api::WeakImpl;
 use libwebcommon_rust::infra::strings::normalize_newlines;
 
+use crate::dom::element::Element;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
@@ -32,7 +34,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_SUBMITTABLE;
 use crate::dom::element_kind_facts::ladybird_html_element_categories;
 use crate::dom::hooks;
-use crate::dom::hooks::FormStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -41,7 +42,9 @@ use crate::dom::rare_extras::rare_extras;
 use crate::dom::strings::push_units;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
+use crate::html::form_controls::non_negative_attribute;
 use crate::html::form_owner::is_form_associated_custom_element;
+use crate::html::html_text_area_element;
 use crate::html::input;
 use crate::html::input_state;
 use crate::html::microsyntaxes::code_units;
@@ -49,12 +52,12 @@ use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
-use crate::html::text_area;
+use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
+use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
+use crate::html::text_control::TextControlCore;
 use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
 pub const VALIDITY_VALUE_MISSING: u16 = 1 << 0;
@@ -193,6 +196,50 @@ pub fn set_face_validation_anchor(cx: impl OnMainThread, this: &NodeCell, anchor
     );
 }
 
+/// `flags`, with whether a text control with the attributes of `element` and an API value of that length is suffering
+/// from being too long or too short, as far as `wanted` asks.
+pub(crate) fn with_length_validity_flags(
+    element: Element<'_>,
+    core: &TextControlCore,
+    wanted: u16,
+    mut flags: u16,
+    api_value_length: usize,
+) -> u16 {
+    if wanted & (VALIDITY_TOO_LONG | VALIDITY_TOO_SHORT) == 0
+        || (wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0)
+        || !core.has(TEXT_CONTROL_DIRTY_VALUE)
+        || !core.has(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT)
+    {
+        return flags;
+    }
+    let length = i64::try_from(api_value_length).unwrap_or(i64::MAX);
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#limiting-user-input-length:-the-maxlength-attribute
+    // Constraint validation: If an element has a maximum allowed value length, its dirty value flag is true, its value
+    // was last changed by a user edit (as opposed to a change made by a script), and the length of the element's API
+    // value is greater than the element's maximum allowed value length, then the element is suffering from being too
+    // long.
+    if wanted & VALIDITY_TOO_LONG != 0 {
+        let maximum_length = non_negative_attribute(element, ak::fly_string_raw!("maxlength"));
+        if maximum_length >= 0 && length > maximum_length {
+            flags |= VALIDITY_TOO_LONG;
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#setting-minimum-input-length-requirements:-the-minlength-attribute
+    // Constraint validation: If an element has a minimum allowed value length, its dirty value flag is true, its value
+    // was last changed by a user edit (as opposed to a change made by a script), its value is not the empty string, and
+    // the length of the element's API value is less than the element's minimum allowed value length, then the element
+    // is suffering from being too short.
+    if wanted & VALIDITY_TOO_SHORT != 0 && !(wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0) {
+        let minimum_length = non_negative_attribute(element, ak::fly_string_raw!("minlength"));
+        if minimum_length >= 0 && length != 0 && length < minimum_length {
+            flags |= VALIDITY_TOO_SHORT;
+        }
+    }
+    flags
+}
+
 /// Which of the VALIDITY_* bits in `wanted` `element`, a submittable element, is suffering from. Only what is wanted
 /// is worked out, and with VALIDITY_STOP_AT_FIRST in `wanted` only up to the first constraint the element does not
 /// satisfy.
@@ -219,8 +266,11 @@ pub(crate) fn validity_flags(main_thread: &mut MainThread<'_>, element: NodeRef,
             {
                 flags |= VALIDITY_TYPE_MISMATCH;
             }
-            if !(stop_at_first && flags != 0) && wanted & VALIDITY_PATTERN_MISMATCH != 0 {
-                flags |= hooks::constraint_flags(main_thread, element, VALIDITY_PATTERN_MISMATCH);
+            if !(stop_at_first && flags != 0)
+                && wanted & VALIDITY_PATTERN_MISMATCH != 0
+                && input::suffering_from_a_pattern_mismatch(main_thread, element)
+            {
+                flags |= VALIDITY_PATTERN_MISMATCH;
             }
             if !(stop_at_first && flags != 0) && wanted & RANGE_AND_STEP_FLAGS != 0 {
                 flags |= input::range_and_step_validity_flags(main_thread, element, wanted);
@@ -233,7 +283,7 @@ pub(crate) fn validity_flags(main_thread: &mut MainThread<'_>, element: NodeRef,
             }
             flags
         }
-        NodeClassId::HTMLTextAreaElement => text_area::validity_flags(main_thread, element, wanted),
+        NodeClassId::HTMLTextAreaElement => html_text_area_element::validity_flags(main_thread, element, wanted),
         NodeClassId::HTMLSelectElement => {
             if wanted & VALIDITY_VALUE_MISSING != 0 && select::suffering_from_being_missing(main_thread, element) {
                 VALIDITY_VALUE_MISSING
@@ -309,7 +359,7 @@ pub(crate) fn is_candidate_for_constraint_validation(main_thread: &MainThread<'_
             // https://html.spec.whatwg.org/multipage/input.html#the-readonly-attribute%3Abarred-from-constraint-validation
             // If the readonly attribute is specified on an input element, the element is barred from constraint
             // validation. This is the case even if the attribute does not apply to the element.
-            if has_attribute(read, "readonly") {
+            if has_attribute(read, ak::fly_string_raw!("readonly")) {
                 return false;
             }
         }
@@ -319,14 +369,14 @@ pub(crate) fn is_candidate_for_constraint_validation(main_thread: &MainThread<'_
         // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element%3Abarred-from-constraint-validation
         // If the readonly attribute is specified on a textarea element, the element is barred from constraint
         // validation.
-        NodeClassId::HTMLTextAreaElement if has_attribute(read, "readonly") => return false,
+        NodeClassId::HTMLTextAreaElement if has_attribute(read, ak::fly_string_raw!("readonly")) => return false,
         _ => {}
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-elements-core-concepts:barred-from-constraint-validation-2
     // If the readonly attribute is specified on a form-associated custom element, the element is barred from constraint
     // validation.
-    if is_form_associated_custom_element(element) && has_attribute(read, "readonly") {
+    if is_form_associated_custom_element(element) && has_attribute(read, ak::fly_string_raw!("readonly")) {
         return false;
     }
 
@@ -380,7 +430,7 @@ pub(crate) fn validation_message(main_thread: &mut MainThread<'_>, element: Node
     let read = as_element(main_thread, element);
     if flags & VALIDITY_TYPE_MISMATCH != 0 {
         return ak::Utf16String::from_ascii(match input_type {
-            Some(INPUT_TYPE_STATE_EMAIL) if has_attribute(read, "multiple") => {
+            Some(INPUT_TYPE_STATE_EMAIL) if has_attribute(read, ak::fly_string_raw!("multiple")) => {
                 b"Enter valid email addresses separated by commas."
             }
             Some(INPUT_TYPE_STATE_EMAIL) => b"Enter a valid email address.",
@@ -390,7 +440,9 @@ pub(crate) fn validation_message(main_thread: &mut MainThread<'_>, element: Node
 
     if flags & VALIDITY_PATTERN_MISMATCH != 0 {
         let mut message: Vec<u16> = "Use the requested format.".encode_utf16().collect();
-        if let Some(title) = attribute_in_no_namespace(read, "title").filter(|title| !title.is_empty()) {
+        if let Some(title) =
+            attribute_in_no_namespace(read, ak::fly_string_raw!("title")).filter(|title| !title.is_empty())
+        {
             message.push(u16::from(b'\n'));
             push_units(&mut message, title.units());
         }
@@ -399,14 +451,14 @@ pub(crate) fn validation_message(main_thread: &mut MainThread<'_>, element: Node
 
     if flags & (VALIDITY_TOO_LONG | VALIDITY_TOO_SHORT) != 0 {
         let (bound, name) = if flags & VALIDITY_TOO_LONG != 0 {
-            ("at most", "maxlength")
+            ("at most", ak::fly_string_raw!("maxlength"))
         } else {
-            ("at least", "minlength")
+            ("at least", ak::fly_string_raw!("minlength"))
         };
-        let limit = input_state::non_negative_attribute(read, name);
+        let limit = non_negative_attribute(read, name);
         let unit = if limit == 1 { "character" } else { "characters" };
         let length = if element.class_id() == NodeClassId::HTMLTextAreaElement {
-            text_area::api_value_length(element)
+            html_text_area_element::api_value_length(element)
         } else {
             text_control_core(&element).value().length_in_code_units()
         };
@@ -422,7 +474,14 @@ pub(crate) fn validation_message(main_thread: &mut MainThread<'_>, element: Node
     if let Some(limit) = limit {
         let mut limit = input::display_value(main_thread, element, limit);
         if limit.is_empty()
-            && let Some(bound) = attribute(as_element(main_thread, element), if underflow { "min" } else { "max" })
+            && let Some(bound) = attribute(
+                as_element(main_thread, element),
+                if underflow {
+                    ak::fly_string_raw!("min")
+                } else {
+                    ak::fly_string_raw!("max")
+                },
+            )
         {
             limit = String::from_utf16_lossy(&code_units(bound.units()));
         }
@@ -437,8 +496,7 @@ pub(crate) fn validation_message(main_thread: &mut MainThread<'_>, element: Node
     }
 
     if input_type.is_some() && flags & VALIDITY_STEP_MISMATCH != 0 {
-        let [lower, upper] = input::nearest_step_values(main_thread, element)
-            .map(|value| value.map(|value| input::display_value(main_thread, element, value)));
+        let [lower, upper] = input::nearest_step_values(main_thread, element);
         let suggestion = match (lower, upper) {
             (Some(a), Some(b)) if a != b => Some(format!("{a} or {b}")),
             (Some(value), _) | (_, Some(value)) => Some(value),
@@ -482,7 +540,7 @@ pub(crate) fn report_validity_steps(main_thread: &mut MainThread<'_>, element: N
         //    element to the user's attention. User agents may report more than one constraint violation, if element
         //    suffers from multiple problems at once.
         if report {
-            hooks::form_step(main_thread, element, FormStep::ShowValidationMessage, None);
+            hooks::show_validation_message(main_thread, element);
         }
 
         // 3. Return false.
@@ -504,30 +562,21 @@ pub(crate) fn set_custom_validity(main_thread: &mut MainThread<'_>, element: Nod
     set_custom_validity_error_message(main_thread, element, error);
 
     // AD-HOC: Setting a custom validity error changes which validity pseudo-classes match.
-    hooks::invalidate_style_after_validity_change(main_thread, element);
+    invalidate_after_validity_change(main_thread, element);
 }
 
 /// The validation message that C++ shows the user for `element`, which passes to the caller as a raw reference.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_validation_message_to_show(element: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_validation_message_to_show(element: EntryNode<'_>) -> usize {
+    let (mut main_thread, element) = element.enter();
     if is_form_associated_custom_element(element) {
         return face_validation_message(element).into_raw();
     }
     validation_message(&mut main_thread, element).into_raw()
 }
 
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_face_validation_anchor(element: &NodeCell) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let (_, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn rust_html_face_validation_anchor(element: EntryNode<'_>) -> *const NodeCell {
+    let (_, element) = element.enter();
     face_validation_anchor(element).map_or(core::ptr::null(), |anchor| anchor.cell() as *const NodeCell)
 }

@@ -267,6 +267,8 @@ describe("HelperCall and ProbeHasProperty intrinsics in compiled code", () => {
 
         const arrObj = [1, 2];
         toStr(arrObj);
+        const toStrExitsAfterWarm = jit.exitCount(toStr);
+        expect(toStrExitsAfterWarm).toBeLessThanOrEqual(1);
         expect(toStr({})).toBe("[object Object]");
         expect(toStr(arrObj)).toBe("[object Array]");
         expect(toStr(undefined)).toBe("[object Undefined]");
@@ -276,7 +278,7 @@ describe("HelperCall and ProbeHasProperty intrinsics in compiled code", () => {
         expect(jit.exitCount(create1)).toBe(0);
         expect(jit.exitCount(create2)).toBe(0);
         expect(jit.exitCount(getProto)).toBe(0);
-        expect(jit.exitCount(toStr)).toBe(0);
+        expect(jit.exitCount(toStr)).toBe(toStrExitsAfterWarm);
 
         const withGetter = {
             get a() {

@@ -1,7 +1,16 @@
 getAll(), self: Management test extension, Management, Lists the extensions, 1.2, extension, development, true, false, <origin>/options.html, https://example.com/management, ["management"]
+options URL in manifest: true
+icons: 16 <origin>/small.png, 24 <origin>/icon#1.png, 32 <origin>/icon?2.png, 48 <origin>/large.png, 64 <origin>/file%23a%3Fb.png
+icon URLs in manifest: true
+action icons: true, true
+page action icon: true
+update URL: https://example.com/updates
 getSelf() is get(): true
 getAll(), other extension: Basic test extension, true, development
 get(), other extension: Basic test extension
 get(), missing: rejected No such addon missing@example.com
 get(), not a string: rejected The ID is not a string
+get(), boxed ID: rejected The ID is not a string
+get(), extra argument: rejected Incorrect argument types for management.get.
+getAll(), extra argument: rejected Incorrect argument types for management.getAll.
 setEnabled(): rejected management.setEnabled() is not supported

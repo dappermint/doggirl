@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+import "./layout-previews.js";
+
 const form = document.querySelector("#welcome-form");
 const setupOptions = document.querySelector("#setup-options");
 const startBrowsing = document.querySelector("#start-browsing");
@@ -125,7 +127,7 @@ function updateDefaultBrowser() {
 function updateUpdateChecks() {
     const networkFeatures = settings.backgroundNetworking.features;
     if (Object.hasOwn(networkFeatures, "updateChecks")) enableUpdateChecks.checked = networkFeatures.updateChecks;
-    else enableUpdateChecks.closest(".switch-row").remove();
+    else enableUpdateChecks.closest(".card-group").remove();
 }
 
 function initialize() {
@@ -249,8 +251,6 @@ document.addEventListener("WebUIMessage", event => {
         makeDefaultBrowser.disabled = false;
         defaultBrowserFailure = data;
         updateDefaultBrowser();
-    } else if (name === "firstRunCompleted") {
-        location.replace(data);
     } else if (name === "firstRunError") {
         saveStatus.textContent = data;
         setupOptions.disabled = false;

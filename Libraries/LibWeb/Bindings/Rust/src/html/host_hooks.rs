@@ -16,10 +16,8 @@ use libjs_rust::api::{
 
 use crate::bindings::conversions::window_proxy_from_object;
 use crate::bindings::interface::implementation_if_wrapper;
-use crate::bindings::location::is_location_wrapper;
-use crate::content_security_policy::blocking_algorithms::{
-    ensure_csp_does_not_block_string_compilation, policies_of_global_govern_compilation_in,
-};
+use crate::content_security_policy::blocking_algorithms::ensure_csp_does_not_block_string_compilation;
+use crate::html::location::Location;
 use crate::trusted_types::trusted_script::TrustedScript;
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#the-hostensurecanaddprivateelement-implementation
@@ -27,7 +25,7 @@ pub(crate) fn host_ensure_can_add_private_element(vm: &Vm, object: &Object) -> T
     let object = Gc::from_ref(object);
 
     // 1. If O is a WindowProxy object, or implements Location, then return ThrowCompletion(a new TypeError).
-    if window_proxy_from_object(object).is_some() || is_location_wrapper(object) {
+    if window_proxy_from_object(object).is_some() || implementation_if_wrapper::<Location>(object).is_some() {
         return vm.throw_completion_with_message(
             ErrorKind::TypeError,
             "Cannot add private elements to window or location object".to_string(),
@@ -50,11 +48,6 @@ pub(crate) fn host_ensure_can_compile_strings(
     parameter_args: &[Value],
     body_arg: Value,
 ) -> ThrowCompletionOr<()> {
-    // NB: See policies_of_global_govern_compilation_in().
-    if !policies_of_global_govern_compilation_in(vm, realm) {
-        return Ok(());
-    }
-
     // 1. Perform ? EnsureCSPDoesNotBlockStringCompilation(realm, parameterStrings, bodyString, codeString,
     //    compilationType, parameterArgs, bodyArg). [CSP]
     ensure_csp_does_not_block_string_compilation(

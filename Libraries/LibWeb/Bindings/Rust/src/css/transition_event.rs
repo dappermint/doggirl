@@ -6,21 +6,18 @@
 
 //! TransitionEvent, https://drafts.csswg.org/css-transitions-2/#interface-transitionevent-idl
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use super::animation_event::EventAnimation;
 use super::css_transition::CSSTransition;
 use crate::animations::animation::AnyAnimation;
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::Inherits;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::event::EventInit;
+use crate::dom::event::inherits_event;
+use crate::dom::event::{Event, EventInit};
 
 /// The dictionary TransitionEventInit of CSS/TransitionEvent.idl.
 pub(crate) struct TransitionEventInit {
@@ -33,8 +30,9 @@ pub(crate) struct TransitionEventInit {
 
 // https://drafts.csswg.org/css-transitions-2/#interface-transitionevent-idl
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct TransitionEvent {
-    event: CppEvent,
+    event: Event,
     #[gc(untraced)]
     property_name: Utf16String,
     elapsed_time: f64,
@@ -43,12 +41,10 @@ pub(crate) struct TransitionEvent {
     animation: Option<EventAnimation>,
 }
 
+inherits_event!(TransitionEvent, Event, event);
+
 impl Wrappable for TransitionEvent {
     const TRACED_ON_OWNER_THREAD_ONLY: bool = true;
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-
     const FINALIZES: bool = true;
 
     fn finalize(object: Ref<Self>) {
@@ -59,43 +55,30 @@ impl Wrappable for TransitionEvent {
 }
 
 impl TransitionEvent {
-    pub(crate) fn create(
-        vm: &Vm,
-        realm: Gc<Realm>,
-        event_name: &Utf16String,
-        event_init: TransitionEventInit,
-    ) -> Ref<TransitionEvent> {
+    pub(crate) fn create(vm: &Vm, event_name: &Utf16String, event_init: TransitionEventInit) -> Ref<TransitionEvent> {
         let animation = event_init
             .animation
             .as_ref()
-            .map(|animation| EventAnimation::of_object(animation.parent()));
-        Self::create_for_animation(vm, realm, event_name, event_init, animation)
+            .map(|animation| EventAnimation::of_object(animation));
+        Self::create_for_animation(vm, unsafe_shared_current_time(), event_name, event_init, animation)
     }
 
     /// A new event that names `animation` in place of the animation of `event_init`.
     pub(crate) fn create_for_animation(
         vm: &Vm,
-        realm: Gc<Realm>,
+        unsafe_creation_time: f64,
         event_name: &Utf16String,
         event_init: TransitionEventInit,
         animation: Option<EventAnimation>,
     ) -> Ref<TransitionEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
-            event_name,
-            event_init.parent.bubbles,
-            event_init.parent.cancelable,
-            event_init.parent.composed,
-        );
-        let object = allocate(vm, |_| TransitionEvent {
+        let event = Event::new_at::<TransitionEvent>(unsafe_creation_time, event_name, &event_init.parent);
+        allocate(vm, |_| TransitionEvent {
             event,
             property_name: event_init.property_name,
             elapsed_time: event_init.elapsed_time,
             pseudo_element: event_init.pseudo_element,
             animation,
-        });
-        object.event.set_owner(object);
-        object
+        })
     }
 
     pub(crate) fn construct(
@@ -103,11 +86,7 @@ impl TransitionEvent {
         r#type: Utf16String,
         transition_event_init_dict: TransitionEventInit,
     ) -> WebIdlResult<Ref<TransitionEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, transition_event_init_dict))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+        Ok(Self::create(cx.vm(), &r#type, transition_event_init_dict))
     }
 
     pub(crate) fn property_name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {

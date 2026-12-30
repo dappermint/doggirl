@@ -9,7 +9,7 @@
 use crate::intrinsic::{MemoryOperation, MemoryWidth};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ParameterMode {
+pub enum ParameterMode {
     In,
     Out,
     InOut,
@@ -186,6 +186,8 @@ impl From<&str> for RegisterReference {
     }
 }
 
+// NB: HeapSlots are the values of an object or environment, which are in a heap cell. Storing into one makes the write
+//     barrier, see StatementKind::IndexAssign in hir.
 define_named_types! {
     shared {
         I8 => "i8", Some(1), false;
@@ -212,11 +214,9 @@ define_named_types! {
         PrivateEnvironment => "PrivateEnvironment", Some(8), true;
         DeclarativeEnvironment => "DeclarativeEnvironment", Some(8), true;
         GlobalVariableCache => "GlobalVariableCache", Some(8), true;
-        ObjectShapeCache => "ObjectShapeCache", Some(8), true;
         CallCache => "CallCache", Some(8), true;
         PropertyLookupCache => "PropertyLookupCache", Some(8), true;
         KeyedPropertyLookupCacheEntry => "KeyedPropertyLookupCacheEntry", Some(8), true;
-        ExecutableFeedback => "ExecutableFeedback", Some(8), true;
         CallFeedback => "CallFeedback", Some(8), true;
         KeyedFeedback => "KeyedFeedback", Some(8), true;
         ObjectPropertyIteratorCacheData => "ObjectPropertyIteratorCacheData", Some(8), true;
@@ -229,7 +229,7 @@ define_named_types! {
         DirectGetterFunction => "DirectGetterFunction", Some(8), true;
         DirectGetter => "DirectGetter", Some(8), true;
         SharedFunctionInstanceData => "SharedFunctionInstanceData", Some(8), true;
-        PropertyStorage => "PropertyStorage", Some(8), true;
+        HeapSlots => "HeapSlots", Some(8), true;
     }
     source {
         F64 => "f64", Some(8), false;
@@ -356,7 +356,7 @@ impl Type {
             return Self::from_layout_type_name(element).map(|element| Self::Sequence(Box::new(element)));
         }
         Some(match name {
-            "IndexedElements" | "BindingValues" => Self::Sequence(Box::new(Self::Value)),
+            "PropertyStorage" | "IndexedElements" | "BindingValues" => Self::HeapSlots,
             "GlobalVariableCaches" => Self::Sequence(Box::new(Self::GlobalVariableCache)),
             "PropertyLookupCaches" => Self::Sequence(Box::new(Self::PropertyLookupCache)),
             _ => Self::from_layout_name(name)?,

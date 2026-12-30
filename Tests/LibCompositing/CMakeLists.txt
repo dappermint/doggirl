@@ -4,9 +4,7 @@ set(TEST_SOURCES
     TestOverlayGeometry.cpp
     TestPausedDebuggerOverlay.cpp
     TestPictureInPictureControls.cpp
-    TestScrollRequest.cpp
     TestUIOverlays.cpp
-    TestVideoFrameHold.cpp
 )
 
 target_sources(TestLibCompositing PRIVATE ${TEST_SOURCES})

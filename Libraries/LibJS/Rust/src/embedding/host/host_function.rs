@@ -15,7 +15,6 @@
 )]
 
 use core::ffi::c_void;
-use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
@@ -23,7 +22,7 @@ use libgc_api::Trace;
 
 use crate::embedding::abi_types::{completion_from_abi, object_into_abi, vm_into_abi};
 use crate::embedding::host::class_table::{
-    copy_host_class_flags_into_object, lend_object_to_hook, object_completion_from_hook,
+    add_host_class_flags_to_object, lend_object_to_hook, object_completion_from_hook, object_flags_of_host_class,
 };
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::gc::class::{Class, Finalize, cast_ref, define_cell};
@@ -32,6 +31,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{JS_HOST_CLASS_FUNCTION, JS_HOST_CLASS_HAS_CONSTRUCTOR, JSHostClass};
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_function::{
@@ -67,12 +67,12 @@ static HOST_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
 };
 
 // The class that the class of every host class table of this kind extends. No function has it as its class.
-// Finalization is attached per derived host function class only when its hooks provide one.
 define_cell!(
     HostFunction,
     Object,
     extends: [NativeFunction, FunctionObject, Object],
-    methods: HOST_FUNCTION_METHODS
+    methods: HOST_FUNCTION_METHODS,
+    finalize: finalize
 );
 
 impl Finalize for HostFunction {
@@ -84,22 +84,9 @@ impl Finalize for HostFunction {
     }
 }
 
-impl Deref for HostFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 /// The class of the functions of `table`, which extends `parent`.
 pub fn derive_host_function_class(table: &'static JSHostClass, parent: &'static Class) -> &'static Class {
-    let finalize_fn = if table.host_function_hooks().finalize.is_some() {
-        Some(crate::gc::class::finalize::<HostFunction> as unsafe extern "C" fn(*mut c_void))
-    } else {
-        parent.type_info.finalize
-    };
-    Class::derive_runtime_with_finalize(parent, table.class_name(), &HOST_FUNCTION_METHODS, finalize_fn)
+    Class::derive_runtime(parent, table.class_name(), &HOST_FUNCTION_METHODS)
 }
 
 /// The host function an internal method of a host function class was called on.
@@ -163,9 +150,9 @@ impl HostFunction {
         // SAFETY: The caller's guarantees are those of this function.
         let function = unsafe { Self::create_without_own_properties(vm, realm, table, name, prototype, host_data) };
         let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
-        function.define_direct_property(vm, &vm.names.length.clone(), Value::from_i32(length), configurable);
+        function.define_direct_property(vm, &NAMES.length.clone(), Value::from_i32(length), configurable);
         let name = Value::from_string(PrimitiveString::create_from_fly_string(vm, &function.name()));
-        function.define_direct_property(vm, &vm.names.name.clone(), name, configurable);
+        function.define_direct_property(vm, &NAMES.name.clone(), name, configurable);
         function
     }
 
@@ -187,7 +174,7 @@ impl HostFunction {
         let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_FUNCTION);
         let prototype = prototype.unwrap_or_else(|| realm.function_prototype());
         let base = NativeFunction::new_with_prototype(vm, class, realm, prototype, Some(name));
-        copy_host_class_flags_into_object(vm, table, &base);
+        add_host_class_flags_to_object(vm, object_flags_of_host_class(table), &base);
         let function = HostFunction {
             base,
             host_class: table,

@@ -8,17 +8,6 @@
 
 namespace Threading {
 
-ErrorOr<void> Thread::set_priority(int priority)
-{
-    // MacOS has an extra __opaque field, so list initialization will not compile on MacOS Lagom.
-    sched_param scheduling_parameters {};
-    scheduling_parameters.sched_priority = priority;
-    int result = pthread_setschedparam(m_tid, 0, &scheduling_parameters);
-    if (result != 0)
-        return Error::from_errno(result);
-    return {};
-}
-
 ErrorOr<void> Thread::try_start()
 {
     VERIFY(!is_started());
@@ -61,6 +50,11 @@ ErrorOr<void> Thread::try_start()
                 pthread_setname_np(pthread_self(), thread_name.characters());
 #endif
             }
+
+#if !defined(AK_OS_MACOS)
+            // NB: A thread that cannot have the class it asked for still works.
+            (void)Core::Platform::set_current_thread_qos(self->m_qos);
+#endif
 
             auto exit_code = self->m_action();
             self->did_exit();

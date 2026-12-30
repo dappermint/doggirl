@@ -70,17 +70,24 @@
 
         // A second call for a tab whose pages are asked waits for the same answer.
         const joined = await openGuarded("joined");
-        const first = remove(joined);
-        const second = remove(joined);
-        // NB: Two calls that wait for the same prompt both hear of it.
-        const prompts = await Promise.all([
-            internals.waitForBeforeUnloadPrompt(joined.url.origin),
-            internals.waitForBeforeUnloadPrompt(joined.url.origin),
-        ]);
-        println(`joined, prompts: ${prompts}`);
-        await internals.answerBeforeUnloadPrompt(joined.url.origin, true);
-        println(`joined, first: ${await first}, second: ${await second}`);
-        println(`joined, prompts after: ${await internals.holdBeforeUnloadPrompts(joined.url.origin)}`);
+        // The per-page quota is part of a shared limit. Only one test at a time should fill all 64 slots.
+        await server.withLock("extension-close-quota", async () => {
+            const first = remove(joined);
+            const second = remove(joined);
+            // NB: Two calls that wait for the same prompt both hear of it.
+            const prompts = await Promise.all([
+                internals.waitForBeforeUnloadPrompt(joined.url.origin),
+                internals.waitForBeforeUnloadPrompt(joined.url.origin),
+            ]);
+            println(`joined, prompts: ${prompts}`);
+            // Fill the page's remaining slots while the close decision is still pending.
+            const more = Array.from({ length: 62 }, () => remove(joined));
+            println(`joined, at limit: ${await remove(joined)}`);
+            await internals.answerBeforeUnloadPrompt(joined.url.origin, true);
+            println(`joined, first: ${await first}, second: ${await second}`);
+            println(`joined, also removed: ${(await Promise.all(more)).filter(result => result === "removed").length}`);
+            println(`joined, prompts after: ${await internals.holdBeforeUnloadPrompts(joined.url.origin)}`);
+        });
 
         // A tab whose page says no stays open.
         const refused = await openGuarded("refused");
@@ -103,11 +110,11 @@
         remover.postMessage({ key: "fresh", fresh: freshURL.href }, "*");
         println(`fresh: ${await report("fresh")}`);
 
-        // A tab that shows a dialog stays open.
+        // The alert can open either before the close check or while the browser waits for the page to answer.
         const dialog = await openGuarded("dialog");
         dialog.tab.postMessage("alert", "*");
         await report("dialog alerting");
-        println(`dialog: ${await remove(dialog)}`);
+        println(`dialog: ${await remove(dialog)}, closed ${dialog.tab.closed}`);
 
         // The pages of a tab with a frame in another process ask once for all of them.
         const frameURL = await pageURL("frame", guard("frame"));
@@ -118,6 +125,18 @@
         await internals.answerBeforeUnloadPrompt(framed.url.origin, true);
         println(`framed: ${await framedCall}`);
         println(`framed, prompts: ${await internals.holdBeforeUnloadPrompts(framed.url.origin)}`);
+
+        // A frame created in beforeunload didn't take part in the check.
+        const changed = await openGuarded(
+            "changed",
+            `<body><script>
+                addEventListener("beforeunload", () => document.body.append(document.createElement("iframe")), { once: true });
+            <\/script>`
+        );
+        const changedCall = remove(changed);
+        await internals.waitForBeforeUnloadPrompt(changed.url.origin);
+        await internals.answerBeforeUnloadPrompt(changed.url.origin, true);
+        println(`changed: ${await changedCall}, closed ${changed.tab.closed}`);
 
         // A popup that still shows its initial about:blank, with a handler that its opener set, is asked too.
         const popupTitle = `popup-${token}`;
@@ -141,7 +160,7 @@
         println(`popup: ${await popupCall}`);
         popupOpener.close();
 
-        for (const { url } of [refused, busy]) {
+        for (const { url } of [refused, busy, changed]) {
             const call = remove({ url });
             await internals.waitForBeforeUnloadPrompt(url.origin);
             await internals.answerBeforeUnloadPrompt(url.origin, true);

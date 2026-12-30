@@ -23,7 +23,7 @@ const SVG_ANGLETYPE_DEG: u16 = 2;
 const SVG_ANGLETYPE_RAD: u16 = 3;
 const SVG_ANGLETYPE_GRAD: u16 = 4;
 
-/// The units of an <angle>, in the order of CSS::AngleUnit.
+/// The units of an <angle>, in the order returned by `parse_svg_angle`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AngleUnit {
     Deg,
@@ -39,7 +39,7 @@ impl AngleUnit {
             1 => Self::Grad,
             2 => Self::Rad,
             3 => Self::Turn,
-            _ => unreachable!("CSS::AngleUnit has four units"),
+            _ => unreachable!("CSS has four angle units"),
         }
     }
 
@@ -61,7 +61,6 @@ impl AngleUnit {
         }
     }
 
-    /// The ratio of a degree to this unit, as CSS::ratio_between_units(AngleUnit::Deg, unit) has it.
     fn ratio_from_degrees(self) -> f64 {
         if self == Self::Deg {
             return 1.0;
@@ -77,11 +76,11 @@ struct AngleValue {
     unit: Option<AngleUnit>,
 }
 
-/// Parses a value using the CSS syntax [ <number> | <angle> ].
+/// Parses an SVG angle or a unitless number of degrees.
 fn parse(input: &Utf16String) -> Option<AngleValue> {
     let (factor, unit) = parse_svg_angle(input.as_units())?;
     Some(AngleValue {
-        factor,
+        factor: factor as f32,
         unit: unit.map(AngleUnit::from_index),
     })
 }
@@ -166,9 +165,9 @@ impl SVGAngle {
 
     fn ensure_not_read_only(&self) -> WebIdlResult<()> {
         if self.read_only {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NoModificationAllowedError",
-                Utf16String::from_ascii(b"Cannot modify a read-only SVGAngle"),
+                "Cannot modify a read-only SVGAngle",
             ));
         }
         Ok(())
@@ -263,9 +262,10 @@ impl SVGAngle {
 
         // 4. If parsing failed, then throw a SyntaxError.
         let Some(parsed_value) = parsed_value else {
-            return Err(Exception::syntax_error(Utf16String::from_ascii(
-                b"Failed to parse value as a <number> or <angle>",
-            )));
+            return Err(Exception::dom(
+                "SyntaxError",
+                "Failed to parse value as a <number> or <angle>",
+            ));
         };
 
         // 5. Otherwise, parsing succeeded. Set SVGAngle's value to the parsed value.
@@ -345,10 +345,7 @@ impl SVGAngle {
 }
 
 fn not_supported_error() -> Exception {
-    Exception::Dom(
-        "NotSupportedError",
-        Utf16String::from_ascii(b"Unsupported angle unit type"),
-    )
+    Exception::dom("NotSupportedError", "Unsupported angle unit type")
 }
 
 /// An SVGAngle that reflects the attribute with the name of the element.

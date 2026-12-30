@@ -10,7 +10,6 @@
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibURL/InternalURLs.h>
 #include <LibUnicode/DisplayNames.h>
-#include <LibWebView/ErrorHTML.h>
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
@@ -34,7 +33,7 @@ namespace Ladybird {
 static HashMap<u64, RemoteView*> s_views;
 
 RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::InitialState initial_state)
-    : BookmarkStoreObserver(Application::bookmark_store())
+    : WebView::BookmarkStoreObserver(Application::bookmark_store())
     , m_widget(widget)
     , m_is_private(initial_state.is_private)
     , m_device_pixel_ratio(initial_state.device_pixel_ratio)
@@ -88,6 +87,8 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .page_host_id = initial_state.page_host_id,
         .websites_prefer_dark = initial_state.websites_prefer_dark,
         .is_tab = initial_state.is_tab,
+        .restore_extension_values_from = initial_state.restore_extension_values_from,
+        .duplicate = initial_state.duplicate,
     });
     m_view_id = view.view_id();
     m_state = view.take_state();
@@ -101,13 +102,18 @@ void RemoteView::retry_opening_view()
         return;
     m_initial_state_to_open_view_with.clear();
     s_views.set(m_view_id, this);
-    did_open_view();
+    if (m_allow_scripts_to_close)
+        HubConnection::the().async_view_allow_scripts_to_close(view_id());
     if (m_pinned)
         HubConnection::the().async_view_set_pinned(view_id(), true);
-    if (m_session_tab_id.has_value())
-        HubConnection::the().async_view_set_reports_session_history(view_id(), true);
+    if (m_current_tab_of_window)
+        HubConnection::the().async_view_set_current_tab_of_window(view_id(), true);
+    // did_open_view() lets the window report this view, which can fire tabs.onCreated.
     if (auto discarded_tab_state_id = exchange(m_discarded_tab_state_id_once_opened, {}); discarded_tab_state_id.has_value())
         restore_state_of_discarded_tab(*discarded_tab_state_id);
+    did_open_view();
+    if (m_session_tab_id.has_value())
+        HubConnection::the().async_view_set_reports_session_history(view_id(), true);
     if (auto snapshot = exchange(m_session_history_snapshot_once_opened, {}); snapshot.has_value()) {
         if (auto result = restore_session_history_from_snapshot(snapshot.release_value()); result.is_error())
             dbgln("Unable to restore the session history of a tab: {}", result.error());
@@ -118,13 +124,13 @@ void RemoteView::retry_opening_view()
             [this](Web::HTML::PreparedNavigationDescriptor& navigation) { load(move(navigation)); });
 }
 
-// NB: A navigation that never reaches the Hub lets go of the source the Hub holds for it.
+// NB: The Hub holds the navigation until a view loads it, or it is released.
 void RemoteView::release_navigation_once_opened()
 {
     if (!m_navigation_once_opened.has_value())
         return;
     if (auto const* navigation = m_navigation_once_opened->get_pointer<Web::HTML::PreparedNavigationDescriptor>())
-        release_held_source_of_navigation(navigation->navigation_id);
+        release_held_navigation(navigation->navigation_id);
     m_navigation_once_opened.clear();
 }
 
@@ -145,11 +151,24 @@ void RemoteView::load(Web::HTML::PreparedNavigationDescriptor navigation)
         m_navigation_once_opened = move(navigation);
         return;
     }
-    HubConnection::the().async_view_load_navigation(view_id(), move(navigation));
+    HubConnection::the().async_view_load_held_navigation(view_id(), navigation.navigation_id);
+}
+
+void RemoteView::traverse_the_history_to_step(i32 step)
+{
+    cancel_external_url_from_address_bar();
+    HubConnection::the().async_view_traverse_the_history_to_step(view_id(), step);
+}
+
+void RemoteView::traverse_the_history_by_delta(i32 delta)
+{
+    cancel_external_url_from_address_bar();
+    HubConnection::the().async_view_traverse_the_history_by_delta(view_id(), delta);
 }
 
 void RemoteView::reload(WebView::BypassCache bypass_cache)
 {
+    cancel_external_url_from_address_bar();
     if (m_view_id == 0) {
         retry_opening_view();
         return;
@@ -160,24 +179,15 @@ void RemoteView::reload(WebView::BypassCache bypass_cache)
 RemoteView::~RemoteView()
 {
     release_navigation_once_opened();
+    if (m_discarded_tab_state_id_once_opened.has_value())
+        forget_state_of_discarded_tab(*m_discarded_tab_state_id_once_opened);
     if (m_view_id != 0) {
         s_views.remove(m_view_id);
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_destroy_view(m_view_id);
     }
 
-    // NB: The Hub answers nothing for a view that is gone, so whoever still waits on this one is answered here, once
-    //     this view is fully gone. A gone view stands in the way of no close.
-    if (m_pending_close_preflights.is_empty() && m_pending_selected_text.is_empty() && m_pending_page_dumps.is_empty())
-        return;
-    Core::deferred_invoke([close_preflights = move(m_pending_close_preflights), selected_text = move(m_pending_selected_text), page_dumps = move(m_pending_page_dumps)]() mutable {
-        for (auto& it : close_preflights)
-            it.value(true);
-        for (auto& it : selected_text)
-            it.value->reject(Error::from_errno(ECANCELED));
-        for (auto& it : page_dumps)
-            it.value->reject(Error::from_errno(ECANCELED));
-    });
+    m_replies.cancel_all();
 }
 
 void RemoteView::update_bookmark_action()
@@ -297,15 +307,12 @@ void RemoteView::did_present_frame_in_remote_layer(Gfx::IntSize size, double dev
 
 void RemoteView::take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)> callback)
 {
-    auto request_id = m_next_request_id++;
-    m_pending_frame_snapshots.set(request_id, move(callback));
-    HubConnection::the().async_view_take_frame_snapshot(view_id(), request_id);
-}
-
-void RemoteView::did_take_frame_snapshot(u64 request_id, Optional<Gfx::ShareableBitmap> snapshot)
-{
-    if (auto callback = m_pending_frame_snapshots.take(request_id); callback.has_value())
-        (*callback)(move(snapshot));
+    HubConnection::the().async_view_take_frame_snapshot(view_id(), m_replies.track([callback = move(callback)](IPC::ReplyOr<Optional<Gfx::ShareableBitmap>> reply) mutable {
+        if (reply.is_error() && reply.error() == IPC::ReplyError::Cancelled)
+            Core::deferred_invoke([callback = move(callback)] { callback({}); });
+        else
+            callback(reply.is_error() ? Optional<Gfx::ShareableBitmap> {} : reply.release_value());
+    }));
 }
 
 void RemoteView::did_refresh_display(MonotonicTime refresh_time, AK::Duration refresh_interval)
@@ -320,11 +327,25 @@ void RemoteView::release_backing_store_to_page(u64 page_id, i32 bitmap_id)
         hub->async_release_backing_store(page_id, bitmap_id);
 }
 
+void RemoteView::allow_scripts_to_close()
+{
+    m_allow_scripts_to_close = true;
+    if (m_view_id != 0)
+        HubConnection::the().async_view_allow_scripts_to_close(view_id());
+}
+
 void RemoteView::set_pinned(bool pinned)
 {
     m_pinned = pinned;
     if (m_view_id != 0)
         HubConnection::the().async_view_set_pinned(view_id(), pinned);
+}
+
+void RemoteView::set_current_tab_of_window(bool current_tab_of_window)
+{
+    m_current_tab_of_window = current_tab_of_window;
+    if (m_view_id != 0)
+        HubConnection::the().async_view_set_current_tab_of_window(view_id(), current_tab_of_window);
 }
 
 void RemoteView::enqueue_input_event(Web::InputEvent event)
@@ -408,21 +429,15 @@ NonnullRefPtr<Core::Promise<ByteString>> RemoteView::selected_text()
         promise->reject(Error::from_errno(ECANCELED));
         return promise;
     }
-    auto request_id = m_next_request_id++;
-    m_pending_selected_text.set(request_id, promise);
-    HubConnection::the().async_view_request_selected_text(view_id(), request_id);
+    HubConnection::the().async_view_request_selected_text(view_id(), m_replies.track([promise](IPC::ReplyOr<ByteString> reply) {
+        if (!reply.is_error())
+            promise->resolve(reply.release_value());
+        else if (reply.error() == IPC::ReplyError::Cancelled)
+            Core::deferred_invoke([promise] { promise->reject(Error::from_errno(ECANCELED)); });
+        else
+            promise->reject(Error::from_errno(ECANCELED));
+    }));
     return promise;
-}
-
-void RemoteView::did_get_selected_text(u64 request_id, Optional<ByteString> text)
-{
-    auto promise = m_pending_selected_text.take(request_id);
-    if (!promise.has_value())
-        return;
-    if (text.has_value())
-        (*promise)->resolve(text.release_value());
-    else
-        (*promise)->reject(Error::from_errno(ECANCELED));
 }
 
 void RemoteView::request_close_preflight(Function<void(bool)> on_complete)
@@ -431,15 +446,13 @@ void RemoteView::request_close_preflight(Function<void(bool)> on_complete)
         on_complete(true);
         return;
     }
-    auto request_id = m_next_request_id++;
-    m_pending_close_preflights.set(request_id, move(on_complete));
-    HubConnection::the().async_view_request_close_preflight(view_id(), request_id);
-}
-
-void RemoteView::did_finish_close_preflight(u64 request_id, bool may_close)
-{
-    if (auto on_complete = m_pending_close_preflights.take(request_id); on_complete.has_value())
-        (*on_complete)(may_close);
+    HubConnection::the().async_view_request_close_preflight(view_id(), m_replies.track([on_complete = move(on_complete)](IPC::ReplyOr<bool> reply) mutable {
+        // A gone view does not block a close. Let its destructor finish first.
+        if (reply.is_error() && reply.error() == IPC::ReplyError::Cancelled)
+            Core::deferred_invoke([on_complete = move(on_complete)] { on_complete(true); });
+        else
+            on_complete(reply.is_error() || reply.value());
+    }));
 }
 
 NonnullRefPtr<Core::Promise<String>> RemoteView::request_page_dumps()
@@ -449,21 +462,15 @@ NonnullRefPtr<Core::Promise<String>> RemoteView::request_page_dumps()
         promise->reject(Error::from_errno(ECANCELED));
         return promise;
     }
-    auto request_id = m_next_request_id++;
-    m_pending_page_dumps.set(request_id, promise);
-    HubConnection::the().async_view_request_page_dumps(view_id(), request_id);
+    HubConnection::the().async_view_request_page_dumps(view_id(), m_replies.track([promise](IPC::ReplyOr<String> reply) {
+        if (!reply.is_error())
+            promise->resolve(reply.release_value());
+        else if (reply.error() == IPC::ReplyError::Cancelled)
+            Core::deferred_invoke([promise] { promise->reject(Error::from_errno(ECANCELED)); });
+        else
+            promise->reject(Error::from_errno(ECANCELED));
+    }));
     return promise;
-}
-
-void RemoteView::did_get_page_dumps(u64 request_id, Optional<String> dumps)
-{
-    auto promise = m_pending_page_dumps.take(request_id);
-    if (!promise.has_value())
-        return;
-    if (dumps.has_value())
-        (*promise)->resolve(dumps.release_value());
-    else
-        (*promise)->reject(Error::from_errno(ECANCELED));
 }
 
 static u64 s_next_close_id { 1 };
@@ -509,16 +516,25 @@ bool RemoteView::needs_beforeunload_check() const
     return HubConnection::the().view_needs_beforeunload_check(view_id());
 }
 
-Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> RemoteView::session_history_traversal_items(int direction) const
+bool RemoteView::confirm_extension_close()
 {
-    return HubConnection::the().view_session_history_traversal_items(view_id(), direction);
+    return HubConnection::the().view_confirm_extension_close(view_id());
 }
 
-WebView::SessionHistorySnapshot RemoteView::session_history_snapshot() const
+Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> RemoteView::session_history_traversal_items(int direction) const
+{
+    auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewSessionHistoryTraversalItems>(view_id(), direction);
+    return response ? response->take_items() : Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> {};
+}
+
+Optional<WebView::SessionHistorySnapshot> RemoteView::session_history_snapshot() const
 {
     if (m_view_id == 0)
         return m_session_history_snapshot_once_opened.value_or({});
-    return HubConnection::the().view_session_history_snapshot(view_id()).value_or({});
+    auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewSessionHistorySnapshot>(view_id());
+    if (!response)
+        return {};
+    return response->take_snapshot();
 }
 
 ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::SessionHistorySnapshot snapshot)
@@ -533,9 +549,9 @@ ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::Session
     return {};
 }
 
-Optional<u64> RemoteView::keep_state_for_discarding()
+Optional<u64> RemoteView::keep_state_for_discarding(u64 generation)
 {
-    return HubConnection::the().view_keep_state_for_discarding(view_id());
+    return HubConnection::the().view_keep_state_for_discarding(view_id(), generation);
 }
 
 Optional<Vector<u64>> RemoteView::other_tabs_to_unload_with()
@@ -624,17 +640,15 @@ void RemoteView::did_visit_page(URL::URL const& url, Optional<String> const& tit
 {
     if (is_private() == WebView::IsPrivate::Yes)
         return;
-    auto& history = Application::history_store();
-    history.record_visit(url, title, UnixDateTime::now(), transition);
-    // NB: Extensions hear only of the visits that the history kept.
-    if (auto entry = history.entry_for_url(url); entry.has_value())
-        HubConnection::the().async_history_page_visited({ .url = entry->url, .title = entry->title, .visit_count = entry->visit_count, .last_visit_time = entry->last_visited_time });
+    HubConnection::the().record_history_visit({ url, title, UnixDateTime::now().milliseconds_since_epoch(), transition });
 }
 
 void RemoteView::did_change_visited_page_title(URL::URL const& url, String const& title)
 {
-    if (is_private() == WebView::IsPrivate::No)
-        Application::history_store().update_title(url, title);
+    if (is_private() == WebView::IsPrivate::Yes)
+        return;
+    if (auto changed_url = Application::history_store().update_title(url, title); changed_url.has_value())
+        HubConnection::the().async_history_title_changed(*changed_url, title);
 }
 
 void RemoteView::did_finish_loading(URL::URL const& url)
@@ -689,6 +703,29 @@ void RemoteView::create_translation_actions()
         url.set_fragment("editLanguages"sv);
         Application::the().activate_or_open_tab_with_url(url);
     });
+}
+
+// A monitor shows whatever is on it, the windows that the tab also shares included.
+static StringView what_is_shared(Vector<ScreenCapture::SourceDescription> const& sources)
+{
+    if (sources.is_empty() || any_of(sources, [](auto const& source) { return source.kind == ScreenCapture::SurfaceKind::Monitor; }))
+        return "your screen"sv;
+    return sources.size() == 1 ? "a window"sv : "windows"sv;
+}
+
+QString RemoteView::display_sharing_text() const
+{
+    return qformatted("Sharing {}", what_is_shared(shared_display_sources()));
+}
+
+QString RemoteView::display_sharing_tool_tip() const
+{
+    QStringList lines { qformatted("This page is sharing {}", what_is_shared(shared_display_sources())) };
+    for (auto const& source : shared_display_sources()) {
+        if (!source.label.is_empty())
+            lines.append(qstring_from_ak_string(source.label));
+    }
+    return lines.join('\n');
 }
 
 void RemoteView::populate_translation_menu(QMenu& menu) const
@@ -812,6 +849,10 @@ void RemoteView::update_view_actions()
 void RemoteView::set_state(Hub::ViewState state)
 {
     auto previous_state = exchange(m_state, move(state));
+    // A tab awaiting its first load has no session history to report yet. Remember its intended URL
+    // so reopening the tab or restoring the session won't load the initial empty document.
+    if (m_session_tab_id.has_value() && m_state.deferred_first_load.has_value() && !previous_state.deferred_first_load.has_value())
+        Application::session_store(m_is_private).update_tab_state({ .tab_id = *m_session_tab_id, .history = {}, .url = *m_state.deferred_first_load });
     if (m_translate_action && m_state.is_translated != previous_state.is_translated)
         update_translation_icon();
     update_view_actions();
@@ -837,45 +878,6 @@ void RemoteView::load_from_user_input(URL::URL const& url)
     load(url);
 }
 
-void RemoteView::load_from_user_input(StringView input)
-{
-    load_from_user_input(input, WebView::sanitize_url(input, Application::settings().search_engine_settings().engine));
-}
-
-void RemoteView::load_from_user_input(StringView input, Optional<URL::URL> fallback_url)
-{
-    if (on_load_from_user_input)
-        on_load_from_user_input();
-
-    auto classified_input = WebView::classify_user_input(input);
-
-    if (classified_input.classification != WebView::UserInputClassification::ExternalURL) {
-        if (fallback_url.has_value())
-            load(*fallback_url);
-        else
-            load_navigation_error_page(input);
-        return;
-    }
-
-    VERIFY(classified_input.url.has_value());
-    auto external_url = classified_input.url.release_value();
-
-    if (fallback_url.has_value() && *fallback_url == external_url) {
-        open_external_url_from_user_input(external_url);
-        return;
-    }
-
-    open_external_url_from_user_input(external_url, [weak_this = make_weak_ptr<RemoteView>(), input = MUST(String::from_utf8(input)), fallback_url = move(fallback_url)] {
-        auto* view = weak_this.ptr();
-        if (!view)
-            return;
-        if (fallback_url.has_value())
-            view->load(*fallback_url);
-        else
-            view->load_navigation_error_page(input);
-    });
-}
-
 void RemoteView::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
 {
     if (!WebView::is_url_handled_internally(url)) {
@@ -894,28 +896,32 @@ void RemoteView::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate 
     HubConnection::the().async_view_open_url_in_new_window(view_id(), url, is_private);
 }
 
-void RemoteView::load_navigation_error_page(StringView input)
+void RemoteView::open_external_url_from_user_input(URL::URL const& url)
 {
-    auto message = MUST(String::formatted("Failed to load \"{}\"", input));
-
-    StringBuilder builder;
-    builder.appendff(WebView::ERROR_HTML_HEADER, ""sv, WebView::ERROR_SVG, message);
-    builder.append("<p>If you were trying to enter a search query, please enable search in <a href=\"about:settings#search\">settings</a>.</p>"sv);
-    builder.append(WebView::ERROR_HTML_FOOTER);
-    load_html(builder.string_view());
+    m_pending_external_urls.enqueue({ url, this->url().origin() });
+    open_next_external_url();
 }
 
-void RemoteView::open_external_url_from_user_input(URL::URL const& url, Function<void()> on_handler_unavailable)
+void RemoteView::open_external_url_from_address_bar(URL::URL const& url, Function<void()> on_handler_unavailable)
 {
-    m_pending_external_urls.enqueue({ url, this->url().origin(), move(on_handler_unavailable) });
+    cancel_external_url_from_address_bar();
+    m_first_input_id_after_address_bar_request = m_next_input_id;
+    m_pending_external_urls.enqueue({ url, this->url().origin(), move(on_handler_unavailable), m_address_bar_request_id });
     open_next_external_url();
+}
+
+void RemoteView::did_traverse_history_from_input(u64 input_id)
+{
+    // The page can take a while to answer an input, and the user may have entered an address since.
+    if (input_id >= m_first_input_id_after_address_bar_request)
+        cancel_external_url_from_address_bar();
 }
 
 void RemoteView::open_next_external_url()
 {
     while (!m_external_url_pending && !m_pending_external_urls.is_empty()) {
         auto request = m_pending_external_urls.dequeue();
-        if (WebView::ExternalURLRequestPolicy::is_denied_scheme(request.url.scheme()))
+        if (is_canceled(request) || WebView::ExternalURLRequestPolicy::is_denied_scheme(request.url.scheme()))
             continue;
 
         m_external_url_pending = true;
@@ -929,6 +935,11 @@ void RemoteView::open_next_external_url()
 
 void RemoteView::open_external_url_with_handler(PendingExternalURL request, RefPtr<WebView::ExternalURLHandler> handler)
 {
+    if (is_canceled(request)) {
+        finish_external_url();
+        return;
+    }
+
     auto launch = [weak_this = make_weak_ptr<RemoteView>()](WebView::ExternalURLHandler const& handler, URL::URL const& url) {
         handler.launch(url, [weak_this](bool success) {
             if (!success && weak_this)

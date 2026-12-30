@@ -22,6 +22,8 @@ StringView policy_controlled_feature_token(PolicyControlledFeature feature)
         return "camera"sv;
     case PolicyControlledFeature::CrossOriginIsolated:
         return "cross-origin-isolated"sv;
+    case PolicyControlledFeature::DisplayCapture:
+        return "display-capture"sv;
     case PolicyControlledFeature::EncryptedMedia:
         return "encrypted-media"sv;
     case PolicyControlledFeature::FocusWithoutUserActivation:
@@ -65,6 +67,8 @@ DefaultAllowlist default_allowlist(PolicyControlledFeature feature)
     case PolicyControlledFeature::Camera:
     // https://html.spec.whatwg.org/multipage/infrastructure.html#cross-origin-isolated-feature
     case PolicyControlledFeature::CrossOriginIsolated:
+    // https://w3c.github.io/mediacapture-screen-share/#permissions-policy-integration
+    case PolicyControlledFeature::DisplayCapture:
     // https://w3c.github.io/encrypted-media/#permissions-policy-integration
     case PolicyControlledFeature::EncryptedMedia:
     // https://fullscreen.spec.whatwg.org/#permissions-policy-integration
@@ -491,27 +495,6 @@ ErrorOr<PolicyDirective> decode_policy_directive(IPC::Decoder& decoder)
 }
 
 namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::PermissionsPolicy::Allowlist const& allowlist)
-{
-    TRY(encoder.encode(allowlist.is_the_special_value_star));
-    TRY(encoder.encode(allowlist.expressions));
-    TRY(encoder.encode(allowlist.self_origin));
-    TRY(encoder.encode(allowlist.src_origin));
-    return {};
-}
-
-template<>
-ErrorOr<Web::PermissionsPolicy::Allowlist> decode(Decoder& decoder)
-{
-    return Web::PermissionsPolicy::Allowlist {
-        .is_the_special_value_star = TRY(decoder.decode<bool>()),
-        .expressions = TRY(decoder.decode<Vector<String>>()),
-        .self_origin = TRY(decoder.decode<Optional<URL::Origin>>()),
-        .src_origin = TRY(decoder.decode<Optional<URL::Origin>>()),
-    };
-}
 
 template<>
 ErrorOr<void> encode(Encoder& encoder, Web::PermissionsPolicy::PermissionsPolicy const& policy)

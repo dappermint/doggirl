@@ -7,12 +7,14 @@
 use ak::Utf16String;
 use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
+use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
+use crate::runtime::abstract_operations::{SYMBOL_SPECIES_GETTER, checked_js_string_length_sum, max_js_string_length};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -75,9 +77,6 @@ pub fn is_raw_native_function_running(
     }
 }
 
-/// The getter of RegExp[@@species], which has_intrinsic_symbol_species_getter() looks for.
-static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(RegExpConstructor::symbol_species_getter);
-
 #[repr(C)]
 #[derive(Trace)]
 pub struct RegExpConstructor {
@@ -100,48 +99,22 @@ impl RegExpConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.RegExp.as_string().clone()),
+                Some(NAMES.RegExp.as_string().clone()),
             ),
             legacy_static_properties: RegExpLegacyStaticProperties::default(),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 22.2.5.2 RegExp.prototype, https://tc39.es/ecma262/#sec-regexp.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().regexp_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().regexp_prototype(vm));
 
-        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.escape,
-            raw_native!(RegExpConstructor::escape),
-            1,
-            attributes,
-            None,
-        );
-        object.define_native_accessor(
-            vm,
-            realm,
-            &PropertyKey::from(vm.well_known_symbols().species),
-            SYMBOL_SPECIES_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_native_functions(vm, realm, &[(&names.escape, raw_native!(RegExpConstructor::escape), 1)]);
+        object.define_species_getter(vm, realm);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 2);
 
         // Additional properties of the RegExp constructor, https://github.com/tc39/proposal-regexp-legacy-features#additional-properties-of-the-regexp-constructor
         let configurable = PropertyAttributes::new(Attribute::CONFIGURABLE);
@@ -231,7 +204,7 @@ impl RegExpConstructor {
         // b. If patternIsRegExp is true and flags is undefined, then
         if pattern_is_regexp && flags.is_undefined() {
             // i. Let patternConstructor be ? Get(pattern, "constructor").
-            let pattern_constructor = pattern.as_object().get(vm, &vm.names.constructor)?;
+            let pattern_constructor = pattern.as_object().get(vm, &NAMES.constructor)?;
 
             // ii. If SameValue(newTarget, patternConstructor) is true, return pattern.
             if same_value(Value::from_object(new_target), pattern_constructor) {
@@ -277,11 +250,11 @@ impl RegExpConstructor {
             .flatten()
         {
             // a. Let P be pattern.[[OriginalSource]].
-            pattern_value = Value::from_string(PrimitiveString::create(vm, regexp_pattern.pattern()));
+            pattern_value = Value::from_utf16_string(vm, regexp_pattern.pattern());
 
             // b. If flags is undefined, let F be pattern.[[OriginalFlags]].
             if flags.is_undefined() {
-                flags_value = Value::from_string(PrimitiveString::create(vm, regexp_pattern.flags()));
+                flags_value = Value::from_utf16_string(vm, regexp_pattern.flags());
             }
             // c. Else, let F be flags.
             else {
@@ -291,12 +264,12 @@ impl RegExpConstructor {
         // 5. Else if patternIsRegExp is true, then
         else if pattern_is_regexp {
             // a. Let P be ? Get(pattern, "source").
-            pattern_value = pattern.as_object().get(vm, &vm.names.source)?;
+            pattern_value = pattern.as_object().get(vm, &NAMES.source)?;
 
             // b. If flags is undefined, then
             if flags.is_undefined() {
                 // i. Let F be ? Get(pattern, "flags").
-                flags_value = pattern.as_object().get(vm, &vm.names.flags)?;
+                flags_value = pattern.as_object().get(vm, &NAMES.flags)?;
             }
             // c. Else, let F be flags.
             else {
@@ -333,7 +306,22 @@ impl RegExpConstructor {
         // 2. Let escaped be the empty String.
         let code_point_list = string.as_string().utf16_string();
         let code_point_list = Utf16View::of_string(&code_point_list);
-        let mut escaped = Utf16StringBuilder::with_capacity(code_point_list.length_in_code_units());
+        let mut capacity = code_point_list.length_in_code_units();
+        if capacity > max_js_string_length() / 6 {
+            let mut position = 0;
+            capacity = 0;
+            while position < code_point_list.length_in_code_units() {
+                let point = code_point_at(code_point_list, position);
+                let size = if position == 0 && is_ascii_alphanumeric(point.code_point) {
+                    4
+                } else {
+                    Utf16View::of_string(&encode_for_regexp_escape(point.code_point)).length_in_code_units()
+                };
+                capacity = checked_js_string_length_sum(vm, capacity, size, ErrorType::StringSizeMustNotOverflow)?;
+                position += point.code_unit_count;
+            }
+        }
+        let mut escaped = Utf16StringBuilder::with_capacity(capacity);
 
         // 3. Let cpList be StringToCodePoints(S).
 
@@ -365,17 +353,7 @@ impl RegExpConstructor {
         }
 
         // 5. Return escaped.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            escaped.to_utf16_string(),
-        )))
-    }
-
-    // 22.2.5.3 get RegExp [ %Symbol.species% ], https://tc39.es/ecma262/#sec-get-regexp-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, escaped)))
     }
 
     // Whether @@species still resolves to the intrinsic getter, which hands back its this value — so a
@@ -542,7 +520,7 @@ fn encode_for_regexp_escape(code_point: u32) -> Utf16String {
         let mut builder = Utf16StringBuilder::new();
         builder.append_ascii("\\");
         builder.append_code_point(code_point);
-        return builder.to_utf16_string();
+        return builder.into_utf16_string();
     }
 
     // 2. Else if c is the code point listed in some cell of the “Code Point” column of Table 63, then
@@ -586,5 +564,5 @@ fn encode_for_regexp_escape(code_point: u32) -> Utf16String {
     // 6. Return UTF16EncodeCodePoint(c).
     let mut builder = Utf16StringBuilder::new();
     builder.append_code_point(code_point);
-    builder.to_utf16_string()
+    builder.into_utf16_string()
 }

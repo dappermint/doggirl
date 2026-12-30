@@ -15,7 +15,7 @@ use crate::surfaces::painting_surface::PaintingSurface;
 use libgfx_rust::IntSize;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// What a presentable surface is to the window server, as the C++ side makes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +25,8 @@ pub enum WindowServerSurfaceKind {
     None,
     /// An IOSurface, on macOS.
     IOSurface,
-    /// A Direct3D 12 texture shared by an NT handle, on Windows, which the window server reads as it is where it can,
-    /// and which is copied into a swap chain to be shown otherwise.
+    /// A Direct3D 11 texture shared with the Direct3D 12 device that paints it, on Windows, which the window server
+    /// reads as it is where it can, and which is copied into a swap chain to be shown otherwise.
     D3DSharedTexture,
     /// Memory on the GPU that the window server cannot read, on Windows, which is copied into a swap chain to be shown.
     CopiedIntoSwapChain,
@@ -36,8 +36,8 @@ pub enum WindowServerSurfaceKind {
 #[repr(C)]
 pub struct FfiWindowServerSurface {
     pub kind: WindowServerSurfaceKind,
-    /// The IOSurface, or the NT handle of the texture, which lives for as long as the owner does, or as the painting
-    /// surface does where there is no owner.
+    /// The IOSurface, which lives for as long as the owner does, or as the painting surface does where there is no owner,
+    /// or the `ID3D11Texture2D`, which the surface takes a reference of its own to.
     pub handle: *mut c_void,
     /// What keeps the handle alive where the surface owns that, or null.
     pub owner: FfiCppObject,
@@ -72,8 +72,8 @@ impl WindowServerSurface {
         #[cfg(windows)]
         match kind {
             WindowServerSurfaceKind::D3DSharedTexture => {
-                // SAFETY: The caller passes the NT handle of the texture that the owner owns.
-                let texture = unsafe { crate::window_server::SharedTexture::new(handle, owner?) };
+                // SAFETY: The caller passes a live texture.
+                let texture = unsafe { crate::window_server::SharedTexture::new(handle, owner?) }?;
                 return Some(WindowServerSurface::SharedTexture(texture));
             }
             WindowServerSurfaceKind::CopiedIntoSwapChain => return Some(WindowServerSurface::CopiedIntoSwapChain),
@@ -103,6 +103,7 @@ pub struct PresentableSurface {
     window_server_surface: Option<WindowServerSurface>,
     was_handed_to_window_server: Cell<bool>,
     lease_count: Cell<usize>,
+    system_may_purge: Cell<bool>,
 }
 
 impl PresentableSurface {
@@ -130,6 +131,7 @@ impl PresentableSurface {
             window_server_surface: None,
             was_handed_to_window_server: Cell::new(false),
             lease_count: Cell::new(0),
+            system_may_purge: Cell::new(false),
         })
     }
 
@@ -195,6 +197,32 @@ impl PresentableSurface {
                 .window_server_surface
                 .as_ref()
                 .is_some_and(WindowServerSurface::may_be_read_by_window_server)
+    }
+
+    /// Lets the system take the memory of the surface when it runs short, and answers whether it may. It may not while
+    /// the window server or the GPU may still use the surface, nor take that of a surface it cannot purge.
+    pub fn let_system_purge_unless_in_use(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(WindowServerSurface::IOSurface { surface, .. }) = &self.window_server_surface
+            && !self.system_may_purge.get()
+            && self.lease_count.get() == 0
+            && !surface.is_in_use()
+        {
+            self.system_may_purge.set(surface.let_system_purge());
+        }
+        self.system_may_purge.get()
+    }
+
+    /// Keeps the system from purging the surface from now on, and answers whether it still holds what it held.
+    pub fn keep_system_from_purging(&self) -> bool {
+        if !self.system_may_purge.replace(false) {
+            return true;
+        }
+        match &self.window_server_surface {
+            #[cfg(target_os = "macos")]
+            Some(WindowServerSurface::IOSurface { surface, .. }) => surface.keep_system_from_purging(),
+            _ => true,
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -330,20 +358,21 @@ pub unsafe extern "C" fn compositor_presentable_surface_create(
         window_server_surface,
         was_handed_to_window_server: Cell::new(false),
         lease_count: Cell::new(0),
+        system_may_purge: Cell::new(false),
     }))
 }
 
-/// Whether the window server can show the surfaces it is given shared with it as they are, as textures shared between
-/// the Skia context on the adapter, an `IDXGIAdapter1`, and itself.
+/// The `ID3D11Device` to make the textures on that the window server shows as they are, which are then shared with the
+/// Skia context on the adapter, an `IDXGIAdapter1`, or null where it cannot show any. The caller only borrows the device.
 ///
 /// # Safety
 ///
 /// `adapter` must be a live `IDXGIAdapter1`.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_window_server_can_show_surfaces_shared_with_it(adapter: *mut c_void) -> bool {
+pub unsafe extern "C" fn compositor_window_server_d3d11_device(adapter: *mut c_void) -> *mut c_void {
     // SAFETY: The caller passes a live adapter.
-    unsafe { crate::window_server::can_show_surfaces_shared_with_it(adapter) }
+    unsafe { crate::window_server::d3d11_device(adapter) }
 }
 
 /// # Safety
@@ -376,81 +405,6 @@ pub extern "C" fn compositor_presentable_surface_painting_surface(
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_presentable_surface_is_busy(surface: &PresentableSurface) -> bool {
     surface.is_busy()
-}
-
-pub struct WeakPresentableSurface(Weak<PresentableSurface>);
-
-/// A weak reference to the surface, which `compositor_weak_presentable_surface_destroy()` gives up.
-///
-/// # Safety
-///
-/// `surface` must be a live surface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_presentable_surface_downgrade(
-    surface: *const PresentableSurface,
-) -> *mut WeakPresentableSurface {
-    // SAFETY: The caller passes the PresentableSurface of a live Rc, which this borrows only to downgrade it.
-    let surface = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(surface) });
-    Box::into_raw(Box::new(WeakPresentableSurface(Rc::downgrade(&surface))))
-}
-
-/// A reference to the surface that the caller owns, or null once the surface is gone.
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_weak_presentable_surface_upgrade(
-    weak: &WeakPresentableSurface,
-) -> *const PresentableSurface {
-    weak.0.upgrade().map_or(std::ptr::null(), Rc::into_raw)
-}
-
-/// # Safety
-///
-/// `weak` must be null or a weak reference from `compositor_presentable_surface_downgrade()` that nothing uses
-/// afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_weak_presentable_surface_destroy(weak: *mut WeakPresentableSurface) {
-    if !weak.is_null() {
-        // SAFETY: The caller hands over the weak reference.
-        drop(unsafe { Box::from_raw(weak) });
-    }
-}
-
-/// A pool of surfaces for C++ that presents content from one, which `compositor_presentable_surface_pool_destroy()`
-/// destroys.
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_presentable_surface_pool_create() -> *mut PresentableSurfacePool {
-    Box::into_raw(Box::default())
-}
-
-/// # Safety
-///
-/// `pool` must be null or a pool from `compositor_presentable_surface_pool_create()` that nothing uses afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_presentable_surface_pool_destroy(pool: *mut PresentableSurfacePool) {
-    if !pool.is_null() {
-        // SAFETY: The caller hands over the pool.
-        drop(unsafe { Box::from_raw(pool) });
-    }
-}
-
-/// A surface of the pool for the next content, with one reference that the caller takes over, or null when the content
-/// has to wait. A new surface comes from `create`, which hands over one reference to it or answers null.
-///
-/// # Safety
-///
-/// `create` must answer as described while the call runs, and must not use the pool.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compositor_presentable_surface_pool_surface_for_next_content(
-    pool: &mut PresentableSurfacePool,
-    size: IntSize,
-    gpu_backend_context: *const c_void,
-    create: unsafe extern "C" fn(*mut c_void) -> *const PresentableSurface,
-    create_context: *mut c_void,
-) -> *const PresentableSurface {
-    pool.surface_for_next_content(size, gpu_backend_context, || {
-        // SAFETY: The caller's `create` hands over a new surface or answers null.
-        unsafe { PresentableSurface::adopted_from_ffi(create(create_context)) }
-    })
-    .map_or(std::ptr::null(), Rc::into_raw)
 }
 
 #[cfg(test)]

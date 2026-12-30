@@ -5,34 +5,22 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
+use core::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use libgc_api::Trace;
 
-use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
-use crate::runtime::value_traits::{ValueTraitsKey, fast_hash_value_key};
-
-#[inline(always)]
-fn fold_hash32(hash64: u64) -> u32 {
-    (hash64 ^ (hash64 >> 32)) as u32
-}
-
-/// Deterministically expands a stored 32-bit key hash back to a 64-bit hashbrown table hash so
-/// bucket selection and H2 control tags use all 32 bits without touching `entries` during rehash.
-#[inline(always)]
-fn expand_hash32(hash32: u32) -> u64 {
-    (u64::from(hash32) << 32) | u64::from(hash32.rotate_right(7))
-}
+use crate::runtime::value_traits::ValueTraitsKey;
 
 /// What a keyed collection keeps with each of its keys: a Map keeps a value, and a Set keeps nothing.
 pub(crate) trait StoredValue: Copy {
@@ -83,98 +71,76 @@ impl<V: StoredValue> StoredEntry<V> {
 /// memory than the entries themselves.
 const MAX_ENTRY_COUNT_WITHOUT_INDICES: usize = 8;
 
-/// The positions of the live entries of a collection, paired with a 32-bit key hash so probes reject mismatches
-/// and table rehashes avoid dereferencing `entries` or re-hashing keys. The keys themselves live only in `entries`,
-/// where a moving GC rewrites them.
-#[derive(Default)]
-struct Indices {
-    positions: HashTable<(u32, u32)>,
+/// Where a live entry of a collection is, and a part of the hash of its key.
+///
+/// OPTIMIZATION: A table that grows takes the hashes from here. It would otherwise read each key again to hash it, and the
+///               contents of each string key.
+#[derive(Clone, Copy)]
+struct IndexedPosition {
+    hash: u32,
+    position: u32,
 }
 
-impl Indices {
-    #[inline]
-    fn hash_pair(key: Value) -> (u32, u64) {
-        let hash64 = fast_hash_value_key(key);
-        let hash32 = fold_hash32(hash64);
-        (hash32, expand_hash32(hash32))
-    }
-
-    #[inline]
-    fn find<V: StoredValue>(&self, entries: &[StoredEntry<V>], key: Value) -> Option<usize> {
-        let (hash32, hash) = Self::hash_pair(key);
-        let key_bits = key.0;
-        let is_identity_key = !(key.is_string() || key.is_bigint());
-        let traits_key = ValueTraitsKey(key);
-        self.positions
-            .find(hash, |&(index, entry_hash32)| {
-                if entry_hash32 != hash32 {
-                    return false;
-                }
-                // SAFETY: Every index stored in `positions` points to a live slot in `entries`.
-                let entry_key = unsafe { entries.get_unchecked(index as usize) }.key;
-                entry_key.0 == key_bits || (!is_identity_key && ValueTraitsKey(entry_key) == traits_key)
-            })
-            .map(|&(index, _)| index as usize)
-    }
-
-    #[inline]
-    fn find_or_insert<V: StoredValue>(
-        &mut self,
-        entries: &[StoredEntry<V>],
-        key: Value,
-        new_index: usize,
-    ) -> Option<usize> {
-        let (hash32, hash) = Self::hash_pair(key);
-        let key_bits = key.0;
-        let is_identity_key = !(key.is_string() || key.is_bigint());
-        let traits_key = ValueTraitsKey(key);
-        match self.positions.entry(
-            hash,
-            |&(index, entry_hash32)| {
-                if entry_hash32 != hash32 {
-                    return false;
-                }
-                // SAFETY: Every index stored in `positions` points to a live slot in `entries`.
-                let entry_key = unsafe { entries.get_unchecked(index as usize) }.key;
-                entry_key.0 == key_bits || (!is_identity_key && ValueTraitsKey(entry_key) == traits_key)
-            },
-            |&(_, entry_hash32)| expand_hash32(entry_hash32),
-        ) {
-            hashbrown::hash_table::Entry::Occupied(occupied) => Some(occupied.get().0 as usize),
-            hashbrown::hash_table::Entry::Vacant(vacant) => {
-                let new_index = u32::try_from(new_index).expect("collection entry count fits in u32");
-                vacant.insert((new_index, hash32));
-                None
-            }
+impl IndexedPosition {
+    fn new(hash: u64, position: usize) -> Self {
+        Self {
+            hash: hash as u32,
+            position: u32::try_from(position).expect("a collection has fewer than 2^32 entries"),
         }
     }
 
-    fn insert(&mut self, key: Value, index: usize) {
-        let (hash32, hash) = Self::hash_pair(key);
-        let index = u32::try_from(index).expect("collection entry count fits in u32");
+    fn position(self) -> usize {
+        self.position as usize
+    }
+
+    fn hash(self) -> u64 {
+        Self::spread(self.hash)
+    }
+
+    /// The hash the table knows a key by. The table picks a bucket by the low bits, and tells the keys in it apart by
+    /// the top bits first, so both come from the part that is kept.
+    fn spread(hash: u32) -> u64 {
+        u64::from(hash) << 32 | u64::from(hash)
+    }
+}
+
+/// The positions of the live entries of a collection, found by the hashes of their keys. The keys themselves are only in
+/// the entries, where a collection that moves cells rewrites them.
+#[derive(Default)]
+struct Indices {
+    positions: HashTable<IndexedPosition>,
+    hasher: foldhash::fast::RandomState,
+}
+
+impl Indices {
+    fn hash(&self, key: Value) -> u64 {
+        IndexedPosition::spread(self.hasher.hash_one(ValueTraitsKey(key)) as u32)
+    }
+
+    /// On a miss, return the hash so the caller can insert the key without hashing it again.
+    fn find<V: StoredValue>(&self, entries: &[StoredEntry<V>], key: Value) -> Result<usize, u64> {
+        let hash = self.hash(key);
+        let key = ValueTraitsKey(key);
         self.positions
-            .insert_unique(hash, (index, hash32), |&(_, entry_hash32)| {
-                expand_hash32(entry_hash32)
-            });
+            .find(hash, |indexed| ValueTraitsKey(entries[indexed.position()].key) == key)
+            .map(|indexed| indexed.position())
+            .ok_or(hash)
+    }
+
+    fn insert(&mut self, hash: u64, position: usize) {
+        self.positions
+            .insert_unique(hash, IndexedPosition::new(hash, position), |indexed| indexed.hash());
     }
 
     fn remove<V: StoredValue>(&mut self, entries: &[StoredEntry<V>], key: Value) -> Option<usize> {
-        let (hash32, hash) = Self::hash_pair(key);
-        let key_bits = key.0;
-        let is_identity_key = !(key.is_string() || key.is_bigint());
-        let traits_key = ValueTraitsKey(key);
+        let key = ValueTraitsKey(key);
         let entry = self
             .positions
-            .find_entry(hash, |&(index, entry_hash32)| {
-                if entry_hash32 != hash32 {
-                    return false;
-                }
-                // SAFETY: Every index stored in `positions` points to a live slot in `entries`.
-                let entry_key = unsafe { entries.get_unchecked(index as usize) }.key;
-                entry_key.0 == key_bits || (!is_identity_key && ValueTraitsKey(entry_key) == traits_key)
+            .find_entry(self.hash(key.0), |indexed| {
+                ValueTraitsKey(entries[indexed.position()].key) == key
             })
             .ok()?;
-        Some(entry.remove().0.0 as usize)
+        Some(entry.remove().0.position())
     }
 }
 
@@ -204,6 +170,11 @@ unsafe impl<V: StoredValue> Trace for Storage<V> {
             }
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The entries only change through a GcRefCell that is borrowed mutably, and which dirties the cell.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 impl<V: StoredValue> Storage<V> {
@@ -217,35 +188,28 @@ impl<V: StoredValue> Storage<V> {
         }
     }
 
+    /// Frees the entries of a collection that is finalized.
+    pub(crate) fn release(storage: &GcRefCell<Self>) {
+        drop(storage.replace(Self {
+            entries: Vec::new(),
+            indices: None,
+            removed_entry_count: 0,
+            next_insertion_id: 0,
+            generation: 0,
+        }));
+    }
+
     /// Changes the storage of a collection, and tells the heap how much the memory of the storage changed.
-    #[inline]
     pub(crate) fn modify<R>(storage: &GcRefCell<Self>, vm: &Vm, modify: impl FnOnce(&mut Self) -> R) -> R {
+        // SAFETY: The storage is part of the Map or Set. Both its references and its external memory
+        //         can change here, before the next collection.
+        unsafe { libgc_api::member::remember(storage) };
         let mut storage = storage.borrow_mut(vm);
-        let old_entries_cap = storage.entries.capacity();
-        let old_indices_alloc = storage
-            .indices
-            .as_ref()
-            .map_or(usize::MAX, |indices| indices.positions.allocation_size());
+        let old_size = storage.external_memory_size();
         let result = modify(&mut storage);
-        let new_entries_cap = storage.entries.capacity();
-        let new_indices_alloc = storage
-            .indices
-            .as_ref()
-            .map_or(usize::MAX, |indices| indices.positions.allocation_size());
-        if new_entries_cap == old_entries_cap && new_indices_alloc == old_indices_alloc {
-            return result;
-        }
-        let old_indices_size = if old_indices_alloc == usize::MAX {
-            0
-        } else {
-            size_of::<Indices>().saturating_add(old_indices_alloc)
-        };
-        let old_size = (old_entries_cap * size_of::<StoredEntry<V>>()).saturating_add(old_indices_size);
         let new_size = storage.external_memory_size();
         drop(storage);
-        if new_size != old_size {
-            vm.heap().account_external_memory_change(old_size, new_size);
-        }
+        vm.heap().account_external_memory_change(old_size, new_size);
         result
     }
 
@@ -322,9 +286,12 @@ impl<V: StoredValue> Storage<V> {
 
     pub(crate) fn set(&mut self, key: Value, value: V) {
         if let Some(indices) = &mut self.indices {
-            if let Some(index) = indices.find_or_insert(&self.entries, key, self.entries.len()) {
-                self.entries[index].value = value;
-                return;
+            match indices.find(&self.entries, key) {
+                Ok(index) => {
+                    self.entries[index].value = value;
+                    return;
+                }
+                Err(hash) => indices.insert(hash, self.entries.len()),
             }
         } else {
             if let Some(index) = self.index_of(key) {
@@ -336,11 +303,8 @@ impl<V: StoredValue> Storage<V> {
                     self.compact_entries();
                 } else {
                     self.build_indices();
-                    let new_index = self.entries.len();
-                    self.indices
-                        .as_mut()
-                        .expect("the indices were just built")
-                        .insert(key, new_index);
+                    let indices = self.indices.as_mut().expect("the indices were just built");
+                    indices.insert(indices.hash(key), self.entries.len());
                 }
             }
         }
@@ -357,19 +321,22 @@ impl<V: StoredValue> Storage<V> {
     fn index_of(&self, key: Value) -> Option<usize> {
         let key = ValueTraitsKey(key);
         match &self.indices {
-            Some(indices) => indices.find(&self.entries, key.0),
+            Some(indices) => indices.find(&self.entries, key.0).ok(),
             None => {
                 // NB: The key of a removed entry is the empty value, so an empty key would find a removed entry.
                 assert!(!key.0.is_empty());
 
                 // Most keys are found by identity. Only strings and BigInts can be the same value with different
                 // bits: every NaN is the canonical NaN.
+                if let Some(index) = self.entries.iter().position(|entry| entry.key.0 == key.0.0) {
+                    return Some(index);
+                }
                 if !(key.0.is_string() || key.0.is_bigint()) {
-                    return self.entries.iter().position(|entry| entry.key.0 == key.0.0);
+                    return None;
                 }
                 self.entries
                     .iter()
-                    .position(|entry| entry.key.0 == key.0.0 || (!entry.is_removed() && ValueTraitsKey(entry.key) == key))
+                    .position(|entry| !entry.is_removed() && ValueTraitsKey(entry.key) == key)
             }
         }
     }
@@ -390,7 +357,7 @@ impl<V: StoredValue> Storage<V> {
             .reserve(self.entries.len() + 1, |_| unreachable!("the table is empty"));
         for (index, entry) in self.entries.iter().enumerate() {
             if !entry.is_removed() {
-                indices.insert(entry.key, index);
+                indices.insert(indices.hash(entry.key), index);
             }
         }
         self.indices = Some(indices);
@@ -411,19 +378,19 @@ impl<V: StoredValue> Storage<V> {
         }
 
         if let Some(indices) = &mut self.indices {
-            let mut new_indices = vec![0usize; self.entries.len()];
-            let mut new_entry_count = 0;
+            let mut new_indices = vec![0u32; self.entries.len()];
+            let mut new_entry_count = 0usize;
             for (i, new_index) in new_indices.iter_mut().enumerate() {
                 if self.entries[i].is_removed() {
                     continue;
                 }
-                *new_index = new_entry_count;
+                *new_index = new_entry_count as u32;
                 self.entries.swap(new_entry_count, i);
                 new_entry_count += 1;
             }
             self.entries.truncate(new_entry_count);
-            for (index, _) in &mut indices.positions {
-                *index = new_indices[*index as usize] as u32;
+            for indexed in &mut indices.positions {
+                indexed.position = new_indices[indexed.position()];
             }
         } else {
             self.entries.retain(|entry| !entry.is_removed());
@@ -534,6 +501,7 @@ define_cell!(
     Map,
     Object,
     extends: [Object],
+    finalize: finalize,
     external_memory_size: external_memory_size
 );
 
@@ -543,11 +511,9 @@ impl ExternalMemorySize for Map {
     }
 }
 
-impl Deref for Map {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
+impl Finalize for Map {
+    fn finalize(&self) {
+        Storage::release(&self.storage);
     }
 }
 
@@ -583,14 +549,12 @@ impl Map {
 
     // 24.1.3.6 Map.prototype.get ( key ), https://tc39.es/ecma262/#sec-map.prototype.get
     pub fn map_get(&self, key: Value) -> Option<Value> {
-        // SAFETY: `Storage::get` cannot allocate, run JS, or mutably borrow `self.storage`.
-        unsafe { self.storage.with_unguarded_read(|storage| storage.get(key)) }
+        self.storage.borrow().get(key)
     }
 
     // 24.1.3.7 Map.prototype.has ( key ), https://tc39.es/ecma262/#sec-map.prototype.has
     pub fn map_has(&self, key: Value) -> bool {
-        // SAFETY: `Storage::contains` cannot allocate, run JS, or mutably borrow `self.storage`.
-        unsafe { self.storage.with_unguarded_read(|storage| storage.contains(key)) }
+        self.storage.borrow().contains(key)
     }
 
     // 24.1.3.9 Map.prototype.set ( key, value ), https://tc39.es/ecma262/#sec-map.prototype.set
@@ -599,8 +563,7 @@ impl Map {
     }
 
     pub fn map_size(&self) -> usize {
-        // SAFETY: `Storage::len` cannot allocate, run JS, or mutably borrow `self.storage`.
-        unsafe { self.storage.with_unguarded_read(Storage::len) }
+        self.storage.borrow().len()
     }
 
     /// Calls the callback with the key and value of every entry, in insertion order.

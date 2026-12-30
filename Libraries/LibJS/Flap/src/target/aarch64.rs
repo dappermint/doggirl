@@ -28,7 +28,9 @@ use crate::runtime_interface::{BREAKPOINT_CHECK, FALLBACK_HANDLER};
 use crate::{Architecture, CompileOptions, ObjectFormat};
 use std::fmt::Write;
 
+pub(crate) mod branch_range;
 pub(crate) mod finalize;
+pub(crate) mod peephole;
 mod wasm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,6 +43,14 @@ pub(crate) enum AddSubtractOperation {
 pub(crate) enum FlagUpdate {
     Preserve,
     Set,
+}
+
+/// What an instruction does with the condition flags. One that reads and then overwrites them reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlagEffect {
+    None,
+    Reads,
+    Overwrites,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,6 +125,7 @@ pub(crate) enum MemoryAddressing {
     Base,
     UnsignedImmediate,
     UnscaledImmediate,
+    PreIndexed,
     Register,
     ShiftedRegister(AddressIndexShift),
 }
@@ -128,6 +139,21 @@ pub(crate) enum Slot {
     Immediate,
     HexImmediate,
     Literal(&'static str),
+}
+
+/// What an instruction that is only known by its mnemonic does with the condition flags.
+///
+/// These are all instructions of the architecture that use them, so that it covers any that are not emitted yet.
+fn generic_flag_effect(mnemonic: &str) -> FlagEffect {
+    match mnemonic {
+        "adc" | "adcs" | "sbc" | "sbcs" | "ngc" | "ngcs" | "ccmp" | "ccmn" | "fccmp" | "fccmpe" | "cinc" | "cinv"
+        | "cneg" | "csel" | "cset" | "csetm" | "csinc" | "csinv" | "csneg" | "fcsel" | "cfinv" | "axflag"
+        | "xaflag" | "rmif" | "mrs" => FlagEffect::Reads,
+        _ if mnemonic.starts_with("b.") || mnemonic.starts_with("bc.") => FlagEffect::Reads,
+        "adds" | "subs" | "negs" | "ands" | "bics" | "cmp" | "cmn" | "tst" | "fcmp" | "fcmpe" | "setf8" | "setf16"
+        | "msr" | "bl" | "blr" => FlagEffect::Overwrites,
+        _ => FlagEffect::None,
+    }
 }
 
 fn generic_instruction(mnemonic: &'static str, slots: [Option<Slot>; 4]) -> SimpleInstruction {
@@ -298,9 +324,10 @@ define_machine_opcodes! {
         )
     } printing simple!("bl"; SimpleOperand::Relocation(0));
     [BranchLinkRegister] => Self::BranchLinkRegister => [[R]] printing simple!("blr"; native(0));
-    [BranchBitSetToExit(u8)] => Self::BranchBitSetToExit(bit) => [[R]] encoding {
+    [BranchBitClearToSlowPathTransfer(u8)] => Self::BranchBitClearToSlowPathTransfer(bit) => [[R]] encoding {
         bit < 64
-    };
+    } printing simple!("tbz"; native(0), SimpleOperand::HashValue(i64::from(bit)), SimpleOperand::Literal(".Lslow_path_transfer"));
+    [BranchConditionToSlowPathTransfer(Condition)] => Self::BranchConditionToSlowPathTransfer(condition) => [[]] printing simple!(condition.aarch64_mnemonic(); SimpleOperand::Literal(".Lslow_path_transfer"));
     [Subtract32Register] => Self::Subtract32Register => [[R, R, R]] printing simple!("sub"; word(0), word(1), word(2));
     [SetInstructionPointer] => Self::SetInstructionPointer => [[R]] printing simple!("add"; SimpleOperand::Literal("x21"), SimpleOperand::Literal("x26"), word(0), SimpleOperand::Literal("uxtw"));
     [AdvanceInstructionPointer] => Self::AdvanceInstructionPointer => [[R]] printing simple!("add"; SimpleOperand::Literal("x21"), SimpleOperand::Literal("x21"), word(0), SimpleOperand::Literal("uxtw"));
@@ -362,6 +389,8 @@ define_machine_opcodes! {
     [Multiply64] => Self::Multiply64 => [[R, R, R]] printing simple!("mul"; native(0), native(1), native(2));
     [SignedMultiplyLong32] => Self::SignedMultiplyLong32 => [[R, R, R]] printing simple!("smull"; native(0), word(1), word(2));
     [CompareRegister(IntegerWidth)] => Self::CompareRegister(width) => [[R, R]] printing simple!("cmp"; integer(0, width), integer(1, width));
+    [CompareSignExtended32] => Self::CompareSignExtended32 => [[R, R]] printing simple!("cmp"; native(0), word(1), SimpleOperand::Literal("sxtw"));
+    [CompareTag] => Self::CompareTag => [[R, R]] printing simple!("cmp"; native(0), native(1), SimpleOperand::Literal("lsr #48"));
     [CompareImmediate(IntegerWidth)] => Self::CompareImmediate(width) => [[R, I]] encoding {
         immediate(1).is_some_and(|value| (0..=4095).contains(&value))
     } printing simple!("cmp"; integer(0, width), SimpleOperand::HashImmediate(1, false));
@@ -375,6 +404,12 @@ define_machine_opcodes! {
     [Test64Immediate] => Self::Test64Immediate => [[R, I]] encoding {
         immediate(1).is_some_and(|value| is_logical_immediate(IntegerWidth::U64, value as u64))
     } printing simple!("tst"; native(0), SimpleOperand::HashImmediate(1, true));
+    [TestMissingBits(IntegerWidth)] => Self::TestMissingBits(width) => [[R, R]] encoding {
+        matches!(width, IntegerWidth::U32 | IntegerWidth::U64)
+    } printing simple!("bics"; SimpleOperand::Literal(match width {
+        IntegerWidth::U64 => "xzr",
+        _ => "wzr",
+    }), integer(0, width), integer(1, width));
     [Test64Register] => Self::Test64Register => [[R, R]] printing simple!("tst"; native(0), native(1));
     [CompareAndBranchZero { width: IntegerWidth, condition: ZeroCondition }] => Self::CompareAndBranchZero { width, condition } => [[R, L]] printing simple!(condition.select("cbz", "cbnz"); integer(0, width), SimpleOperand::Label(1));
     [TestBitAndBranch { width: IntegerWidth, condition: TestCondition }] => Self::TestBitAndBranch { width, condition } => [[R, I, L]] encoding {
@@ -425,6 +460,11 @@ define_machine_opcodes! {
     [And64Immediate] => Self::And64Immediate => [[R, R, I]] encoding {
         immediate(2).is_some_and(|value| is_logical_immediate(IntegerWidth::U64, value as u64))
     } printing simple!("and"; native(0), native(1), SimpleOperand::HashImmediate(2, true));
+    [UnsignedBitfieldExtract64] => Self::UnsignedBitfieldExtract64 => [[R, R, I, I]] encoding {
+        immediate(2).is_some_and(|lowest_bit| {
+            (0..64).contains(&lowest_bit) && immediate(3).is_some_and(|width| (1..=64 - lowest_bit).contains(&width))
+        })
+    } printing simple!("ubfx"; native(0), native(1), SimpleOperand::HashImmediate(2, false), SimpleOperand::HashImmediate(3, false));
     [MoveRegister(IntegerWidth)] => Self::MoveRegister(width) => [[R, R]] printing simple!("mov"; integer(0, width), integer(1, width));
     [MoveImmediateDecimal(IntegerWidth)] => Self::MoveImmediateDecimal(width) => [[R, I]] printing simple!("mov"; integer(0, width), SimpleOperand::HashImmediate(1, false));
     [MoveImmediateHex(IntegerWidth)] => Self::MoveImmediateHex(width) => [[R, I]] printing simple!("mov"; integer(0, width), SimpleOperand::HashImmediate(1, true));
@@ -558,7 +598,7 @@ fn memory_address_is_encodable(
                     .displacement
                     .is_some_and(|offset| unsigned_memory_offset_fits(width, offset))
         }
-        MemoryAddressing::UnscaledImmediate => {
+        MemoryAddressing::UnscaledImmediate | MemoryAddressing::PreIndexed => {
             address.index.is_none()
                 && address.scale.is_none()
                 && address
@@ -750,6 +790,101 @@ impl Opcode {
         }
     }
 
+    /// Whether control never goes on to the next instruction.
+    pub(crate) fn ends_control_flow(self) -> bool {
+        matches!(
+            self,
+            Self::Branch | Self::BranchRegister | Self::BranchToExit | Self::Break | Self::Generic("br", _)
+        )
+    }
+
+    /// NB: This names every opcode, so that a new one cannot go without a decision.
+    pub(crate) fn flag_effect(self) -> FlagEffect {
+        match self {
+            Self::BranchCondition(_)
+            | Self::BranchConditionToSlowPathTransfer(_)
+            | Self::BranchOverflow
+            | Self::BranchNotEqual
+            | Self::SelectNotEqualElseZero
+            | Self::ConditionalCompareRegister { .. }
+            | Self::ConditionalCompareImmediate { .. }
+            | Self::ConditionalCompareZeroEqual => FlagEffect::Reads,
+            Self::AddSubtractImmediate { flags, .. }
+            | Self::AddSubtractRegister { flags, .. }
+            | Self::AddSubtractLargeImmediate { flags, .. } => match flags {
+                FlagUpdate::Preserve => FlagEffect::None,
+                FlagUpdate::Set => FlagEffect::Overwrites,
+            },
+            Self::AddSubtract32ImmediateWithFlags(_)
+            | Self::AddSubtract32RegisterWithFlags(_)
+            | Self::CompareRegister(_)
+            | Self::CompareSignExtended32
+            | Self::CompareTag
+            | Self::CompareImmediate(_)
+            | Self::CompareNegativeImmediate(_)
+            | Self::Test64Immediate
+            | Self::TestMissingBits(_)
+            | Self::Test64Register
+            | Self::CompareDouble
+            | Self::Negate32WithFlags => FlagEffect::Overwrites,
+            // Calls do not preserve the flags.
+            Self::BranchLink | Self::BranchLinkRegister => FlagEffect::Overwrites,
+            Self::Pseudo
+            | Self::Label
+            | Self::Branch
+            | Self::BranchRegister
+            | Self::BranchToExit
+            | Self::BranchOnBit31(..)
+            | Self::BranchBitClearToSlowPathTransfer(..)
+            | Self::Subtract32Register
+            | Self::SetInstructionPointer
+            | Self::AdvanceInstructionPointer
+            | Self::Load { .. }
+            | Self::Store { .. }
+            | Self::Increment32Register
+            | Self::LoadPair(..)
+            | Self::StorePair(..)
+            | Self::AddSubtractZero(..)
+            | Self::DecompressCellPointer
+            | Self::AddShiftedRegister { .. }
+            | Self::MultiplyAdd64
+            | Self::LogicalImmediate { .. }
+            | Self::LogicalRegister { .. }
+            | Self::Multiply64
+            | Self::SignedMultiplyLong32
+            | Self::CompareAndBranchZero { .. }
+            | Self::TestBitAndBranch { .. }
+            | Self::Break
+            | Self::MoveFloatBits64
+            | Self::MoveVector
+            | Self::FloatArithmetic(..)
+            | Self::FloatUnary(..)
+            | Self::FloatConversion(..)
+            | Self::SignExtend32To64
+            | Self::ShiftImmediate { .. }
+            | Self::ShiftRegister { .. }
+            | Self::And64Immediate
+            | Self::UnsignedBitfieldExtract64
+            | Self::MoveRegister(..)
+            | Self::MoveImmediateDecimal(..)
+            | Self::MoveImmediateHex(..)
+            | Self::MoveWideZero(..)
+            | Self::MoveWideZeroShifted(..)
+            | Self::MoveWideNot(..)
+            | Self::MoveWideKeep(..)
+            | Self::MoveWideKeepShifted(..)
+            | Self::Negate64
+            | Self::BitwiseNot(..)
+            | Self::ExclusiveOr64Immediate
+            | Self::BitClear64Immediate
+            | Self::SignedDivide64
+            | Self::MultiplySubtract64
+            | Self::SignedDivide32
+            | Self::MultiplySubtract32 => FlagEffect::None,
+            Self::Generic(mnemonic, _) => generic_flag_effect(mnemonic),
+        }
+    }
+
     pub(crate) fn is_pseudo(self) -> bool {
         matches!(
             self,
@@ -887,7 +1022,10 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
                 |_| {},
             )
         },
-        |out| generate_exit_point(out, object_format),
+        |out| {
+            generate_slow_path_transfer(out, program);
+            generate_exit_point(out, object_format);
+        },
     )
 }
 
@@ -1016,8 +1154,8 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Save callee-saved registers and link register.
     // Pinned: x19(dispatch), x20(vm), x21(ip), x26(pb), x27(values), x28(exec_ctx)
     // x21 = ip (instruction pointer = pb + pc), the primary dispatch register.
-    // x25 is only used when DSL code writes to pc directly (rare).
-    // x22 = INT32_TAG, x23 = BOOLEAN_TAG, x24 = heap region base.
+    // x17 is only used when DSL code writes to pc directly (rare), which it does right before it dispatches.
+    // x22 = INT32_TAG, x25 = OBJECT_TAG, x23 = primitive storage cage mask, x24 = heap region base.
     // d8 is pinned to hold CANON_NAN_BITS (callee-saved FP register).
     let frame_size = frame_size_for_format(fmt);
     w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
@@ -1077,13 +1215,13 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Used by canonicalize_nan to avoid materializing the constant each time.
     emit_mov_imm(out, registers::X9, canon_nan);
     w!(out, "    fmov d8, x9              // d8 = CANON_NAN_BITS");
-    // Pin frequently-compared tag constants in callee-saved registers.
-    let int32_tag = runtime[KnownLayoutConstant::Int32Tag];
-    let boolean_tag = runtime[KnownLayoutConstant::BooleanTag];
-    emit_mov_imm(out, registers::X22, int32_tag);
+    emit_mov_imm(out, registers::X22, runtime[KnownLayoutConstant::Int32Tag]);
     w!(out, "    // x22 = INT32_TAG");
-    emit_mov_imm(out, registers::X23, boolean_tag);
-    w!(out, "    // x23 = BOOLEAN_TAG");
+    emit_mov_imm(out, registers::X25, runtime[KnownLayoutConstant::ObjectTag]);
+    w!(out, "    // x25 = OBJECT_TAG");
+    // The mask is fixed before interpreter entry. Keep it across calls for typed array and feedback accesses.
+    emit_symbol_addr(out, "x23", "asm_cage_offset_mask", fmt);
+    w!(out, "    ldr x23, [x23]");
     w!(out, "    // x24 = heap region base");
 
     // Dispatch to first instruction (x21 = pb + entry_point)
@@ -1121,19 +1259,35 @@ fn generate_fallback_handler(out: &mut String, program: &Program, object_format:
     emit_sync_pc_to_execution_context(out, program);
     w!(out, "    mov x2, x21");
     w!(out, "    bl CSYM({FALLBACK_HANDLER})");
-    // Check for exit (return < 0)
-    emit_branch_bit_set_to_exit(out, registers::X0, 63);
-    // Reload exec_ctx, pb, and values
-    emit_state_reload(out, program);
-    // w0 = new pc (32-bit), x26 = new pb; compute x21 = pb + pc
-    w!(out, "    add x21, x26, w0, uxtw");
-    emit_dispatch_from_ip(out);
+    w!(out, "    b .Lslow_path_transfer");
     w!(out, "asm_handler_fallback_hot_end:");
     w!(out, "asm_handler_fallback_cold:");
     w!(out, "asm_handler_fallback_cold_end:");
     w!(out);
 
     // Shared exit path is emitted at the end of the proc.
+    w!(out);
+}
+
+/// Emit what slow paths share for a control word in x0 other than one to continue in the same frame: leave the interpreter
+/// if it is negative, and continue at the program counter it holds in the running execution context otherwise.
+fn generate_slow_path_transfer(out: &mut String, program: &Program) {
+    w!(out, ".Lslow_path_transfer:");
+    w!(out, "    tbnz x0, #63, .Lexit");
+    emit_state_reload(out, program);
+    if program.profiling {
+        // Every executable names the VM's dispatch table its frames run with. The state reload left it in x9.
+        let runtime = runtime(program);
+        let dispatch_table_index = runtime[KnownLayoutConstant::ExecutableDispatchTableIndex];
+        let dispatch_table_index_mask = runtime[KnownLayoutConstant::DispatchTableIndexMask];
+        w!(out, "    ldrb w10, [x9, #{dispatch_table_index}]");
+        w!(out, "    and w10, w10, #{dispatch_table_index_mask}");
+        emit_add_imm(out, "x9", "x20", runtime[KnownLayoutConstant::VmDispatchTables]);
+        w!(out, "    ldr x19, [x9, x10, lsl #3]");
+    }
+    // w0 = new pc (32-bit), x26 = new pb; compute x21 = pb + pc
+    w!(out, "    add x21, x26, w0, uxtw");
+    emit_dispatch_from_ip(out);
     w!(out);
 }
 
@@ -1176,11 +1330,16 @@ fn format_machine_memory_address(address: &MachineMemoryAddress, addressing: Mem
             };
             format!("[{}]", address.base)
         }
-        MemoryAddressing::UnsignedImmediate | MemoryAddressing::UnscaledImmediate => {
+        MemoryAddressing::UnsignedImmediate | MemoryAddressing::UnscaledImmediate | MemoryAddressing::PreIndexed => {
             let (None, None, Some(offset)) = (address.index, address.scale, address.displacement) else {
                 unreachable!("finalized AArch64 immediate address has invalid components")
             };
-            format!("[{}, #{offset}]", address.base)
+            let writeback = if addressing == MemoryAddressing::PreIndexed {
+                "!"
+            } else {
+                ""
+            };
+            format!("[{}, #{offset}]{writeback}", address.base)
         }
         MemoryAddressing::Register => {
             let (Some(index), None, None) = (address.index, address.scale, address.displacement) else {
@@ -1375,46 +1534,6 @@ fn shift_mnemonic(operation: ShiftOperation) -> &'static str {
 fn emit_instruction(out: &mut String, insn: &MachineInstruction, handler: &Handler) {
     let opcode = insn.opcode.aarch64();
     debug_assert!(!opcode.is_pseudo());
-    // Cold blocks follow all hot handlers and may exceed the test-bit branch's
-    // +/-32 KiB reach. Use a local inverted test followed by a full-range branch.
-    let bit_branch = match opcode {
-        Opcode::TestBitAndBranch { width, condition } => Some((width, condition, insn.immediate(1), 2)),
-        Opcode::BranchOnBit31(condition) => Some((
-            IntegerWidth::U32,
-            condition.select(TestCondition::Set, TestCondition::Clear),
-            31,
-            1,
-        )),
-        _ => None,
-    };
-    if let Some((width, condition, bit, target_index)) = bit_branch {
-        let target = &insn.operands[target_index];
-        if handler.assertion_traps.iter().any(|instruction| {
-            instruction.opcode.aarch64() == Opcode::Label && instruction.operands.first() == Some(target)
-        }) {
-            // NB: A flags-based branch reaches the trap region while keeping successful
-            //     assertions on the fallthrough path.
-            let register = insn.physical_register(0).integer_name(width);
-            w!(out, "    tst {register}, #0x{:x}", 1u64 << bit);
-            w!(
-                out,
-                "    {} {}",
-                condition.select("b.ne", "b.eq"),
-                super::emitter::resolve_label(target, handler)
-            );
-            return;
-        }
-        if handler.cold_instructions.iter().any(|instruction| {
-            instruction.opcode.aarch64() == Opcode::Label && instruction.operands.first() == Some(target)
-        }) {
-            let register = insn.physical_register(0).integer_name(width);
-            let inverse = condition.select("tbz", "tbnz");
-            w!(out, "    {inverse} {register}, #{bit}, 1f");
-            w!(out, "    b {}", super::emitter::resolve_label(target, handler));
-            w!(out, "1:");
-            return;
-        }
-    }
     if emit_simple_instruction(out, insn, opcode.simple_instruction(), |operand| match operand {
         Operand::Label(_) => super::emitter::resolve_label(operand, handler),
         Operand::Address(address) => match opcode {
@@ -1429,18 +1548,9 @@ fn emit_instruction(out: &mut String, insn: &MachineInstruction, handler: &Handl
         return;
     }
     match opcode {
-        Opcode::BranchBitSetToExit(bit) => {
-            emit_branch_bit_set_to_exit(out, insn.physical_register(0), bit);
-        }
         Opcode::Label => emit_label(out, insn, handler),
         _ => unreachable!("target pseudo reached the AArch64 machine printer"),
     }
-}
-
-fn emit_branch_bit_set_to_exit(out: &mut String, register: PhysicalRegister, bit: u8) {
-    w!(out, "    tbz {register}, #{bit}, 1f");
-    w!(out, "    b .Lexit");
-    w!(out, "1:");
 }
 
 #[cfg(test)]
@@ -1493,6 +1603,7 @@ mod tests {
                     ("VM_HEAP_REGION_BASE".into(), 24),
                     ("CANON_NAN_BITS".into(), 0x7ff8_0000_0000_0000u64 as i64),
                     ("INT32_TAG".into(), 0xfffau64 as i64),
+                    ("OBJECT_TAG".into(), 0xfff9),
                     ("BOOLEAN_TAG".into(), 0xfffbu64 as i64),
                     ("NAN_BASE_TAG".into(), 0xfff8u64 as i64),
                     ("EXECUTION_CONTEXT_EXECUTABLE".into(), 16),
@@ -1570,25 +1681,25 @@ mod tests {
     }
 
     #[test]
-    fn bit_test_exit_branch_uses_a_full_range_branch() {
+    fn bit_test_transfer_branch_names_the_transfer() {
         let program = machine_coff_program(Vec::new());
         let handler = &program.functions[0];
         let instruction = MachineInstruction {
-            opcode: super::super::ir::MachineOpcode::Aarch64(Opcode::BranchBitSetToExit(63)),
+            opcode: super::super::ir::MachineOpcode::Aarch64(Opcode::BranchBitClearToSlowPathTransfer(32)),
             operands: vec![Operand::PhysicalRegister(crate::target::registers::aarch64::X0)],
         };
         let mut out = String::new();
 
         emit_instruction(&mut out, &instruction, handler);
 
-        assert_eq!(out, "    tbz x0, #63, 1f\n    b .Lexit\n1:\n");
+        assert_eq!(out, "    tbz x0, #32, .Lslow_path_transfer\n");
     }
 
     #[test]
     fn exit_branches_do_not_depend_on_a_shared_veneer() {
         let output = generate(&coff_program(Vec::new()));
 
-        assert!(output.contains("    tbz x0, #63, 1f\n    b .Lexit\n1:\n"));
+        assert!(output.contains("    b .Lslow_path_transfer\n"));
     }
 
     #[test]
@@ -1606,6 +1717,24 @@ mod tests {
     }
 
     #[test]
+    fn advances_the_instruction_pointer_in_the_opcode_load_when_the_size_fits() {
+        let dispatch = |size| {
+            let mut program = coff_program(vec![SourceInstruction {
+                opcode: opcode(Operation::Control(
+                    crate::target::description::ControlOperation::DispatchNext,
+                )),
+                operands: vec![],
+            }]);
+            program.handlers[0].size = Some(size);
+            generate(&program)
+        };
+        assert!(dispatch(255).contains("    ldrb w9, [x21, #255]!"));
+        let large = dispatch(256);
+        assert!(large.contains("    add x21, x21, #256"));
+        assert!(!large.contains("    ldrb w9, [x21, #256]!"));
+    }
+
+    #[test]
     fn reading_the_program_counter_subtracts_the_bytecode_base() {
         let output = generate(&coff_program(vec![SourceInstruction {
             opcode: opcode(Operation::Move(IntegerWidth::U64)),
@@ -1616,7 +1745,7 @@ mod tests {
         }]));
 
         assert!(output.contains("    sub w0, w21, w26"));
-        assert!(!output.contains("    mov x0, x25"));
+        assert!(!output.contains("    mov x0, x17"));
     }
 
     #[test]
@@ -1638,8 +1767,39 @@ mod tests {
             },
         ]));
 
-        assert!(output.contains("    mov w25, w0"));
-        assert!(output.contains("    add x21, x26, w25, uxtw"));
+        assert!(output.contains("    mov w17, w0"));
+        assert!(output.contains("    add x21, x26, w17, uxtw"));
+    }
+
+    #[test]
+    fn rejects_calls_between_assigning_the_program_counter_and_dispatching_on_it() {
+        let program_counter = SourceOperand::InterpreterRegister(crate::types::InterpreterRegister::ProgramCounter);
+        let register = |register| SourceOperand::PhysicalRegister(register);
+        let program = coff_program(vec![
+            SourceInstruction {
+                opcode: opcode(Operation::Move(IntegerWidth::U32)),
+                operands: vec![program_counter.clone(), register(crate::target::registers::aarch64::X0)],
+            },
+            SourceInstruction {
+                opcode: opcode(Operation::Call(CallKind::RawNative)),
+                operands: vec![
+                    register(crate::target::registers::aarch64::X8),
+                    register(crate::target::registers::aarch64::X0),
+                    register(crate::target::registers::aarch64::X1),
+                ],
+            },
+            SourceInstruction {
+                opcode: opcode(Operation::Control(
+                    crate::target::description::ControlOperation::GotoHandler,
+                )),
+                operands: vec![program_counter],
+            },
+        ]);
+
+        let Err(error) = select_program(program, Architecture::Aarch64) else {
+            panic!("the call would destroy the assigned program counter");
+        };
+        assert!(error.message.contains("would lose 'pc'"));
     }
 
     #[test]
@@ -1724,6 +1884,22 @@ mod tests {
         assert!(output.contains("    movn w9, #1"));
         assert!(output.contains("    cmp w0, w9"));
         assert!(!output.contains("    cmp w0, x9"));
+    }
+
+    #[test]
+    fn flips_all_bits_with_one_instruction() {
+        let output = generate(&coff_program(vec![SourceInstruction {
+            opcode: opcode(Operation::IntegerBinary {
+                operation: IntegerBinaryOperation::Binary(BinaryOperation::Xor),
+                width: IntegerWidth::U64,
+            }),
+            operands: vec![
+                SourceOperand::PhysicalRegister(crate::target::registers::aarch64::X0),
+                SourceOperand::Immediate(-1),
+            ],
+        }]));
+
+        assert!(output.contains("    mvn x0, x0"));
     }
 
     #[test]

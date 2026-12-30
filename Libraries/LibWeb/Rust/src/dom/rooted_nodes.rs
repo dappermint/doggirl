@@ -143,8 +143,14 @@ impl<'a> RootedNodes<'a> {
 
     #[inline(never)]
     fn push_slow(&mut self, node: NodeRef) {
+        // OPTIMIZATION: A list is short-lived, so its first buffer has room for more nodes than that of a vector, which
+        //               saves most lists from moving to a larger one.
+        const FIRST_CAPACITY: usize = 16;
         // SAFETY: The core keeps the buffer the vector grows into, and the old one is not read again.
         let mut vector = unsafe { self.core.vector() };
+        if vector.capacity() == 0 {
+            vector.reserve_exact(FIRST_CAPACITY);
+        }
         vector.push(node);
         self.core.set_vector(vector);
     }
@@ -167,6 +173,24 @@ impl<'a> RootedNodes<'a> {
         assert!(a < self.len() && b < self.len(), "the indices are less than the length");
         // SAFETY: The buffer holds as many nodes as the length.
         unsafe { core::ptr::swap(self.core.nodes.get().add(a), self.core.nodes.get().add(b)) };
+    }
+
+    /// Keeps the nodes that `keep` answers true for, in their order. `keep` must not push to the list.
+    pub(crate) fn retain(&mut self, keep: impl Fn(NodeRef) -> bool) {
+        let mut kept = 0;
+        for index in 0..self.len() {
+            if keep(self.get(index)) {
+                self.swap(kept, index);
+                kept += 1;
+            }
+        }
+        self.truncate(kept);
+    }
+
+    /// Sorts the nodes by `compare`, which must not push to the list.
+    pub(crate) fn sort_unstable_by(&mut self, compare: impl FnMut(&NodeRef, &NodeRef) -> core::cmp::Ordering) {
+        // SAFETY: The core keeps the buffer of the vector, whose nodes only change places.
+        unsafe { self.core.vector() }.sort_unstable_by(compare);
     }
 
     /// How many nodes the list has room for.

@@ -4,85 +4,38 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, CompletionType, ThrowCompletionOr};
 use crate::runtime::generator_object::GeneratorState;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::iterator_helper::{ITERATOR_HELPER_BRAND, IteratorHelper};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::object::define_prototype;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 
-/// %IteratorHelperPrototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct IteratorHelperPrototype {
-    base: Object,
-}
-
-define_object_class!(IteratorHelperPrototype, extends: [Object], methods: {
-    initialize: IteratorHelperPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(IteratorHelperPrototype, prototype: |vm, realm| realm.intrinsics().iterator_prototype(vm));
 
 const DISPLAY_NAME: &str = "IteratorHelper";
 
 impl IteratorHelperPrototype {
     // 27.1.2.1 The %IteratorHelperPrototype% Object, https://tc39.es/ecma262/#sec-%iteratorhelperprototype%-object
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<IteratorHelperPrototype> {
-        realm.create_prototype_object(vm, |_| IteratorHelperPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.intrinsics().iterator_prototype(vm)),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &vm.names.next,
-            raw_native!(IteratorHelperPrototype::next),
-            0,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &vm.names.return_,
-            raw_native!(IteratorHelperPrototype::return_),
-            0,
-            attr,
-            None,
+            &[
+                (&NAMES.next, raw_native!(IteratorHelperPrototype::next), 0),
+                (&NAMES.return_, raw_native!(IteratorHelperPrototype::return_), 0),
+            ],
         );
 
         // 27.1.2.1.3 %IteratorHelperPrototype% [ %Symbol.toStringTag% ], https://tc39.es/ecma262/#sec-%iteratorhelperprototype%-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("Iterator Helper"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Iterator Helper");
     }
 
     // 27.1.2.1.1 %IteratorHelperPrototype%.next ( ), https://tc39.es/ecma262/#sec-%iteratorhelperprototype%.next

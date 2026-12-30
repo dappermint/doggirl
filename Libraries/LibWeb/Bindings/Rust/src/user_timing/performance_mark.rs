@@ -14,7 +14,7 @@ use libjs_rust::api::{Gc, Object, Realm, Trace, Value, utf16_formatted};
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
@@ -34,6 +34,7 @@ pub(crate) struct PerformanceMarkOptions {
 
 /// https://w3c.github.io/user-timing/#dom-performancemark
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct PerformanceMark {
     entry: PerformanceEntry,
     /// https://w3c.github.io/user-timing/#dom-performancemark-detail
@@ -42,11 +43,7 @@ pub(crate) struct PerformanceMark {
 
 impl Wrappable for PerformanceMark {}
 
-impl Inherits<PerformanceEntry> for PerformanceMark {
-    fn parent(&self) -> &PerformanceEntry {
-        &self.entry
-    }
-}
+inherits!(PerformanceMark, PerformanceEntry, entry);
 
 impl PerformanceMark {
     pub(crate) fn construct(
@@ -80,10 +77,13 @@ pub(crate) fn run_the_performance_mark_constructor(
 
     // 1. If the current global object is a Window object and markName uses the same name as a read only attribute in the PerformanceTiming interface, throw a SyntaxError.
     if window_from_global_object(current_global_object).is_some() && is_performance_timing_attribute(&mark_name) {
-        return Err(Exception::syntax_error(utf16_formatted(
-            "'{}' markName cannot be used in a Window context because it is part of the PerformanceTiming interface",
-            &[&mark_name],
-        )));
+        return Err(Exception::Dom(
+            "SyntaxError",
+            utf16_formatted(
+                "'{}' markName cannot be used in a Window context because it is part of the PerformanceTiming interface",
+                &[&mark_name],
+            ),
+        ));
     }
 
     // NOTE: Step 2 (creating the entry) is done after determining values, as we set the values once during creation and never change them after.

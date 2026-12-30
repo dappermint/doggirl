@@ -104,9 +104,20 @@
         frameId: events[0].details.frameId,
     });
     const all = await browser.webNavigation.getAllFrames({ tabId: events[0].details.tabId });
+    const parentDocument = all.find(frame => frame.frameId === found.parentFrameId);
+    const { sender } = await browser.runtime.sendMessage({ kind: "echo" });
+    const firstLoad = events.slice();
+    const { documentId, frameId, tabId } = found;
+    const getFrame = options =>
+        browser.webNavigation.getFrame({ documentId, ...options }).catch(error => error.message);
+    const byDocument = await getFrame();
+    const byBoth = await getFrame({ tabId, frameId });
+    const wrongTab = await getFrame({ tabId: 1e9 });
+    const wrongFrame = await getFrame({ frameId: 0 });
 
     frame.contentWindow.postMessage(second, "*");
     await until(() => count("onCompleted") === 2);
+    const afterNavigation = await getFrame();
     frame.contentWindow.postMessage("back", "*");
     await until(() => count("onCommitted") === 3);
     // NB: The events of the load of the document that the frame comes back to come at no set time after it commits.
@@ -124,16 +135,56 @@
         );
     }
     report(`frame of a frame: ${first.frameId > 0 && first.parentFrameId >= 0}`);
+    const describe = ({ frameType, documentLifecycle }) => `${frameType} ${documentLifecycle}`;
+    report(`subframe events: ${[...new Set(events.map(event => describe(event.details)))]}`);
     report(`unmatched listener: ${unmatched}`);
     report(`javascript: URLs: ${javascriptURLs}`);
 
     report(`getFrame(): ${path(found.url)}, parent ${found.parentFrameId === first.parentFrameId}`);
     report(`getAllFrames(): ${all.some(each => each.frameId === first.frameId && path(each.url) === "pushed#hash")}`);
+    report(`tab IDs: ${found.tabId === first.tabId && all.every(frame => frame.tabId === first.tabId)}`);
+    report(
+        `parent document: ${found.parentDocumentId === sender.documentId && parentDocument.documentId === sender.documentId}`
+    );
+    report(`top has no parent document: ${all.find(frame => frame.frameId === 0).parentDocumentId === undefined}`);
+    report(`getAllFrames() top: ${describe(all.find(frame => frame.frameId === 0))}`);
+    report(`getFrame() child: ${describe(found)}, by document: ${describe(byDocument)}`);
+    report(`document before commit: ${typeof first.documentId}`);
+    report(
+        `same document through history updates: ${typeof found.documentId === "string" && firstLoad.slice(1).every(({ details }) => details.documentId === found.documentId)}`
+    );
+    report(
+        `same parent through navigations: ${events.every(({ details }) => details.parentDocumentId === sender.documentId)}`
+    );
+    const commits = events.filter(event => event.name === "onCommitted");
+    report(`new document on navigation: ${commits[1].details.documentId !== found.documentId}`);
+    report(
+        `by document: ${byDocument?.tabId === tabId && byDocument.frameId === frameId && byDocument.url === found.url}`
+    );
+    report(`by frame and document: ${byBoth?.documentId === documentId}`);
+    report(`wrong tab: ${wrongTab}, wrong frame: ${wrongFrame}, replaced document: ${afterNavigation}`);
+    report(`invalid document: ${await getFrame({ documentId: "invalid" })}`);
     report(`missing frame: ${await browser.webNavigation.getFrame({ tabId: first.tabId, frameId: 1e9 })}`);
     try {
         await browser.webNavigation.getAllFrames({ tabId: 1e9 });
     } catch (error) {
         report(`missing tab: ${error.message}`);
+    }
+
+    for (const [label, name, ...args] of [
+        ["misspelled document", "getFrame", { tabId, frameId: 0, documentID: "other" }],
+        ["invalid process", "getFrame", { tabId, frameId: 0, processId: "other" }],
+        ["extra frame argument", "getFrame", { tabId, frameId: 0 }, {}],
+        ["frame in all frames", "getAllFrames", { tabId, frameId: 0 }],
+        ["boxed tab ID", "getAllFrames", { tabId: new Number(tabId) }],
+        ["extra tab argument", "getAllFrames", { tabId }, 1],
+    ]) {
+        try {
+            await browser.webNavigation[name](...args);
+            report(`${label}: resolved`);
+        } catch (error) {
+            report(`${label}: ${error.message}`);
+        }
     }
 
     // A frame whose navigation fails sees it end with an error, and then shows that it failed.
@@ -157,6 +208,7 @@
     await until(() => count("onCreatedNavigationTarget") === 1);
     await until(() => earlyUpdates.some(update => update.name === "onHistoryStateUpdated"));
     const created = events.find(event => event.name === "onCreatedNavigationTarget").details;
+    report(`new target: ${describe(created)}, top update: ${describe(earlyUpdates[0].details)}`);
     report(
         `onCreatedNavigationTarget: ${path(created.url)}, source tab ${created.sourceTabId === first.tabId}, source frame ${
             created.sourceFrameId === first.parentFrameId

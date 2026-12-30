@@ -8,13 +8,10 @@
 
 //! https://html.spec.whatwg.org/multipage/dom.html#domstringmap
 
-use core::ffi::c_void;
+use ak::{Utf16FlyString, Utf16String, Utf16StringBuilder};
+use libjs_rust::api::{Trace, Utf16View, Vm};
 
-use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{Trace, Utf16StringBuilder, Utf16View};
-
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::bindings::interface::{Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::{CppElement, is_valid_attribute_local_name};
@@ -28,6 +25,22 @@ pub(crate) struct DOMStringMap {
 impl Wrappable for DOMStringMap {}
 
 impl DOMStringMap {
+    pub(crate) fn create(vm: &Vm, associated_element: CppElement) -> Ref<Self> {
+        allocate(vm, |_| Self { associated_element })
+    }
+
+    pub(crate) fn is_supported_property_name(&self, _: &BrandedCallContext<'_>, name: &Utf16String) -> bool {
+        let mut found = false;
+        self.associated_element.for_each_attribute(|attribute, _| {
+            found = found
+                || data_attribute_name_matches_property_name(
+                    Utf16View::of_fly_string(attribute),
+                    Utf16View::of_string(name),
+                );
+        });
+        found
+    }
+
     // https://html.spec.whatwg.org/multipage/dom.html#concept-domstringmap-pairs
     pub(crate) fn supported_property_names(&self, _: &BrandedCallContext<'_>) -> Vec<Utf16String> {
         // The supported property names on a DOMStringMap object at any instant are the names of each pair returned from
@@ -108,9 +121,10 @@ impl DOMStringMap {
             if current_character == u16::from(b'-') && character_index + 1 < name.length_in_code_units() {
                 let next_character = name.code_unit_at(character_index + 1);
                 if is_ascii_lower_alpha(next_character) {
-                    return Err(Exception::syntax_error(Utf16String::from_utf8(
+                    return Err(Exception::dom(
+                        "SyntaxError",
                         "Name cannot contain a '-' followed by a lowercase character.",
-                    )));
+                    ));
                 }
             }
 
@@ -126,11 +140,11 @@ impl DOMStringMap {
         }
 
         // 4. If name is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
-        let data_name = builder.to_utf16_string();
+        let data_name = builder.into_utf16_string();
         if !is_valid_attribute_local_name(&data_name) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidCharacterError",
-                Utf16String::from_utf8("Name is not a valid attribute local name."),
+                "Name is not a valid attribute local name.",
             ));
         }
 
@@ -166,7 +180,7 @@ impl DOMStringMap {
         }
 
         // 3. Remove an attribute by name given name and the DOMStringMap's associated element.
-        let data_name = Utf16FlyString::from_utf16_string(&builder.to_utf16_string());
+        let data_name = Utf16FlyString::from(builder.as_view());
         self.associated_element.remove_attribute(&data_name);
 
         Ok(())
@@ -240,7 +254,7 @@ fn property_name_from_data_attribute_name(name: Utf16View<'_>) -> Option<Utf16St
         character_index += 1;
     }
 
-    Some(builder.to_utf16_string())
+    Some(builder.into_utf16_string())
 }
 
 fn data_attribute_name_matches_property_name(attribute_name: Utf16View<'_>, property_name: Utf16View<'_>) -> bool {
@@ -278,11 +292,4 @@ fn data_attribute_name_matches_property_name(attribute_name: Utf16View<'_>, prop
     }
 
     property_name_index == property_name.length_in_code_units()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_string_map_create(element: &LentCppCell<cpp_class::Element>) -> *mut c_void {
-    let vm = element.vm();
-    let associated_element = CppElement::from_lent(element);
-    cell_into_abi(allocate(vm, |_| DOMStringMap { associated_element }))
 }

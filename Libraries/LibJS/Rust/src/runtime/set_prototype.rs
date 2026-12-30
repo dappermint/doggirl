@@ -4,18 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{call, call_function_object};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Completion, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -26,7 +26,6 @@ use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -34,19 +33,26 @@ use crate::runtime::realm::Realm;
 use crate::runtime::set::{Set, get_set_record, set_data_has};
 use crate::runtime::set_iterator::SetIterator;
 
-/// %Set.prototype.add%, which the Set constructor and JIT helper call directly.
+/// %Set.prototype.add%, which the Set constructor calls directly when it finds it as the adder, and JIT code calls
+/// through a runtime helper.
 pub(crate) static ADD_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::add);
-/// %Set.prototype.has%, which JIT code calls through a runtime helper.
-pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::has);
 /// %Set.prototype.delete%, which JIT code calls through a runtime helper.
 pub(crate) static DELETE_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::delete_);
+/// %Set.prototype.has%, which JIT code calls through a runtime helper.
+pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::has);
+/// The getter of %Set.prototype.size%, which JIT code calls through a runtime helper.
+pub(crate) static SIZE_GETTER: RawNativeFunctionPointer = raw_native!(SetPrototype::size_getter);
+/// %Set.prototype.values%, which is also %Set.prototype.keys% and %Set.prototype%[@@iterator], and
+/// %Set.prototype.entries%, which JIT code calls through runtime helpers.
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::values);
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::entries);
 
 /// %Set.prototype%.
 #[repr(C)]
 #[derive(Trace)]
 pub struct SetPrototype {
     base: Object,
-    values_function: Cell<Option<Gc<FunctionObject>>>,
+    values_function: RecordedCell<Option<Gc<FunctionObject>>>,
 }
 
 define_object_class!(SetPrototype, extends: [Object], methods: {
@@ -74,7 +80,7 @@ impl SetPrototype {
                 Some(realm.object_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            values_function: Cell::new(None),
+            values_function: RecordedCell::new(None),
         })
     }
 
@@ -87,7 +93,7 @@ impl SetPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
         let define_native_function = |name: &PropertyKey, function, length| {
             object.define_native_function(vm, realm, name, function, length, attr, None);
@@ -97,28 +103,21 @@ impl SetPrototype {
         define_native_function(&names.clear, raw_native!(SetPrototype::clear), 0);
         define_native_function(&names.delete_, DELETE_FUNCTION, 1);
         define_native_function(&names.difference, raw_native!(SetPrototype::difference), 1);
-        define_native_function(&names.entries, raw_native!(SetPrototype::entries), 0);
+        define_native_function(&names.entries, ENTRIES_FUNCTION, 0);
         define_native_function(&names.forEach, raw_native!(SetPrototype::for_each), 1);
         define_native_function(&names.has, HAS_FUNCTION, 1);
         define_native_function(&names.intersection, raw_native!(SetPrototype::intersection), 1);
         define_native_function(&names.isDisjointFrom, raw_native!(SetPrototype::is_disjoint_from), 1);
         define_native_function(&names.isSubsetOf, raw_native!(SetPrototype::is_subset_of), 1);
         define_native_function(&names.isSupersetOf, raw_native!(SetPrototype::is_superset_of), 1);
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.size,
-            raw_native!(SetPrototype::size_getter),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_native_getters(vm, realm, &[(&names.size, SIZE_GETTER)]);
         define_native_function(
             &names.symmetricDifference,
             raw_native!(SetPrototype::symmetric_difference),
             1,
         );
         define_native_function(&names.union_, raw_native!(SetPrototype::union_), 1);
-        define_native_function(&names.values, raw_native!(SetPrototype::values), 0);
+        define_native_function(&names.values, VALUES_FUNCTION, 0);
         let values_function = object.get_without_side_effects(vm, &names.values).as_function();
         object
             .as_gc()
@@ -138,12 +137,7 @@ impl SetPrototype {
         );
 
         // 24.2.3.19 Set.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-set.prototype-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.Set.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Set");
     }
 
     // 24.2.3.1 Set.prototype.add ( value ), https://tc39.es/ecma262/#sec-set.prototype.add

@@ -26,7 +26,9 @@ use crate::painting::record::change_ticks::RowChanges;
 use crate::painting::record::paint::background_resolution::{
     root_clip_path_clips_root_background, root_paint_covers_canvas,
 };
+use crate::painting::record::paint::table_backgrounds;
 use crate::painting::record::svg_resources::MaskLayerSet;
+use crate::painting::space::Space;
 use crate::painting::{node_painting, paintable_geometry};
 use libgfx_rust::Color;
 use smallvec::SmallVec;
@@ -99,7 +101,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // embedded document’s used color scheme instead of a transparent canvas.
             if inputs.opaque_canvas {
                 this.recorder.fill_rect(
-                    inputs.bitmap_rect,
+                    inputs.bitmap_rect(),
                     inputs.uncaptured.canvas_color,
                     ForceDarkRole::Background,
                 );
@@ -114,7 +116,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // would otherwise be applied twice.
             if inputs.uncaptured.background_color.alpha() == 255 || !root_paint_covers_canvas(this.source, root) {
                 this.recorder.fill_rect(
-                    inputs.bitmap_rect,
+                    inputs.bitmap_rect(),
                     inputs.uncaptured.background_color,
                     ForceDarkRole::Background,
                 );
@@ -132,7 +134,13 @@ impl<O: Observer> PaintRecorder<'_, O> {
     fn record_scope_preamble(&mut self, owner: NodeSlotId) {
         let context = self.own_context(owner);
         self.recorder.set_accumulated_visual_context(context);
-        if let Some(svg_filter_bounds) = self.source.committed_side_data(owner).svg_filter_bounds {
+        if let Some(svg_filter_bounds) = self
+            .source
+            .committed_side_data(owner)
+            .svg_filter_bounds
+            .as_deref()
+            .copied()
+        {
             let device_rect = self
                 .converter
                 .enclosing_device_rect(CssPixelRect::from(svg_filter_bounds));
@@ -171,6 +179,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
 
     fn producer_is_skipped(&mut self, owner: NodeSlotId, kind: ProducerKind) -> bool {
         draw_phase(kind).is_some_and(|phase| self.base_paint_facts(owner).paint_phase_mask & phase.bit() == 0)
+            || (kind == ProducerKind::ScrollMetadata && !self.may_record_async_scrolling_metadata(owner))
             || (kind != ProducerKind::Svg
                 && !self.is_recording_svg_resource_content()
                 && self.inputs.isolated_subtree.is_some()
@@ -273,6 +282,12 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             ProducerKind::ScopePreamble => self.record_scope_preamble(owner),
             ProducerKind::ScrollMetadata => self.record_scroll_metadata(owner),
             ProducerKind::Svg => self.record_svg_box_foreground(owner),
+            ProducerKind::FirstLineBackground => {
+                let context = self.context_for_phase(owner, PaintPhase::Foreground);
+                self.recorder.set_accumulated_visual_context(context);
+                super::paint::background::paint_first_line_background(self, owner);
+                self.recorder.set_accumulated_visual_context(ContextRef::default());
+            }
             ProducerKind::InlinePiece(index) | ProducerKind::TextFragment(index) => {
                 let root = if crate::painting::node_painting::has_lines(self.source, owner) {
                     owner
@@ -317,7 +332,6 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         let chunk = self.recorder.take_chunk();
         let record_notes = self.recorder.take_record_notes();
         let draws_vector_image_placeholders = std::mem::take(&mut self.run_draws_vector_image_placeholders);
-        let image_draws = std::mem::take(&mut self.run_image_draws);
         if chunk.records.is_empty() {
             return None;
         }
@@ -328,12 +342,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 ),
             "a page reads the backdrop of another layer through an effect node"
         );
-        let chunk = RecordedChunk::new(
-            chunk,
-            draws_vector_image_placeholders,
-            crate::painting::record::image_draw_scales::largest_draw_of_each_image_in_each_space(image_draws)
-                .into_boxed_slice(),
-        );
+        let chunk = RecordedChunk::new(chunk, draws_vector_image_placeholders);
         if let Some(record_notes) = record_notes {
             self.record_notes_of_chunks.push((Arc::clone(&chunk), record_notes));
         }
@@ -344,9 +353,17 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         let Some(published) = &self.source_recording else {
             return RowChanges::NONE;
         };
-        self.source
-            .paint_change_stamps(row)
-            .changes_since(published.recorded_as_of)
+        let changes_of = |row| {
+            self.source
+                .paint_change_stamps(row)
+                .changes_since(published.recorded_as_of)
+        };
+        let mut changes = changes_of(row);
+        // What a column paints depends on how the table places its cells.
+        if let Some(table) = table_backgrounds::table_of_column(self.source, row) {
+            changes.inputs |= changes_of(table).order;
+        }
+        changes
     }
 
     fn placement_of_row(&mut self, row: NodeSlotId) -> RowPlacement {
@@ -359,6 +376,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         } else {
             row
         };
+        let space = self.space_inside(placed_with);
         let mut later_fragments = 0;
         if self
             .source
@@ -366,10 +384,11 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             .has_flag(PaintableFlag::HasLaterBoxFragments)
         {
             let mut digest = crate::fast_hash::fast_hasher();
-            for fragment in paintable_geometry::absolute_border_box_rects_of_fragments(self.source, placed_with)
+            for fragment in paintable_geometry::page_border_box_rects_of_fragments(self.source, placed_with)
                 .iter()
                 .skip(1)
             {
+                let fragment = fragment.in_space(space);
                 for coordinate in [fragment.x, fragment.y, fragment.width, fragment.height] {
                     digest.write_i32(coordinate.raw_value());
                 }
@@ -377,13 +396,14 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             later_fragments = digest.finish();
         }
         RowPlacement {
-            origin: paintable_geometry::absolute_rect(self.source, placed_with).location(),
+            origin: self.content_box_rect(placed_with).location(),
             later_fragments,
         }
     }
 
     fn cut_at(&mut self, scope: PaintScope, item: PaintOrderItem) -> ItemCut {
         let rows = self.source;
+        let space = Space::of_descendants(rows, scope.owner);
         let grid_row_height = CssPixels::from_integer(if self.inputs.records_in_finest_runs {
             1
         } else {
@@ -409,7 +429,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 if crate::painting::style_queries::is_scroll_container(rows, child.owner) {
                     return ItemCut::Walked;
                 }
-                match rows.absolute_ink_overflow_rect(child.owner) {
+                match rows.page_ink_overflow_rect(child.owner).map(|ink| ink.in_space(space)) {
                     Some(ink) if ink.height <= grid_row_height => ItemCut::InRun {
                         grid_row: grid_row_at(ink.y),
                     },
@@ -420,7 +440,11 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 let side = rows.committed_side_data(line_root());
                 let fragment = &side.fragments()[index as usize];
                 ItemCut::InRun {
-                    grid_row: grid_row_at(crate::painting::text_fragment::absolute_rect(rows, fragment).y),
+                    grid_row: grid_row_at(
+                        crate::painting::text_fragment::page_rect(rows, fragment)
+                            .in_space(space)
+                            .y,
+                    ),
                 }
             }
             PaintOrderItem::Producer(PaintProducer::InlinePiece(index)) => {
@@ -428,7 +452,9 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 let positions = self.line_root_positions(root);
                 let side = rows.committed_side_data(root);
                 let piece = &side.inline_box_pieces()[index as usize];
-                let line = positions.of_line(side.lines(), piece.line_index as usize);
+                let line = positions
+                    .of_line(side.lines(), piece.line_index as usize)
+                    .in_space(space);
                 ItemCut::InRun {
                     grid_row: grid_row_at(piece.border_box_rect.y + line.y),
                 }
@@ -450,7 +476,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 rows.paintable_data(scope.owner).containing_block
             }
         };
-        let (rect, space) = match item {
+        let (rect, spatial) = match item {
             PaintOrderItem::Scope(child) => {
                 let ScopeInkBound::Rect(bound) = scope_ink_bound(self.source, child) else {
                     return None;
@@ -464,10 +490,14 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
                 {
                     return None;
                 }
-                (bound, self.own_context(child.owner).spatial)
+                (
+                    bound.in_space(self.space_inside(child.owner)),
+                    self.own_context(child.owner).spatial,
+                )
             }
             PaintOrderItem::Producer(PaintProducer::TextFragment(index)) => {
-                let rect = text_fragment_ink_rect(self.source, self.paint_state, line_root(self.source), index);
+                let root = line_root(self.source);
+                let rect = text_fragment_ink_rect(self.source, self.paint_state, root, index, self.space_inside(root));
                 if rect.is_empty() {
                     return None;
                 }
@@ -479,7 +509,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             PaintOrderItem::Producer(PaintProducer::InlinePiece(index)) => {
                 let root = line_root(self.source);
                 let positions = self.line_root_positions(root);
-                let ink = inline_piece_ink(self.source, root, &positions, index);
+                let ink = inline_piece_ink(self.source, root, &positions, index, self.space_inside(root));
                 if ink.unbounded {
                     return None;
                 }
@@ -491,14 +521,13 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             }
             PaintOrderItem::Producer(producer) => {
                 let paints_nothing = crate::painting::record::assemble::producer_kinds(producer)
-                    .into_iter()
                     .all(|kind| self.producer_is_skipped(scope.owner, kind));
                 return paints_nothing.then(InkBound::nothing);
             }
         };
         let slack = super::ink_bounds::COMPARISON_SLACK_IN_DEVICE_PIXELS;
         Some(InkBound::in_space(
-            space,
+            spatial,
             self.converter
                 .enclosing_device_rect(rect)
                 .inflated_edges(slack, slack, slack, slack)
@@ -525,6 +554,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         self.source
             .node_style_if_live(owner)
             .is_some_and(|style| style.overflow_x() != overflow::VISIBLE || style.overflow_y() != overflow::VISIBLE)
+            || crate::painting::style_queries::is_svg_document_element(self.source, owner)
     }
 
     // SVG content is recorded by its root.
@@ -532,7 +562,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         match kind {
             ProducerKind::Svg => true,
             ProducerKind::ScopePreamble => self.paints_svg_mask_or_clip_resource_subtree(owner),
-            ProducerKind::InlinePiece(_) | ProducerKind::TextFragment(_) => true,
+            ProducerKind::FirstLineBackground | ProducerKind::InlinePiece(_) | ProducerKind::TextFragment(_) => true,
             _ => false,
         }
     }

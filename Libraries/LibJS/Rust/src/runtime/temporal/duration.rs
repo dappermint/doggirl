@@ -22,6 +22,7 @@ use crate::runtime::abstract_operations::{RoundingMode, ordinary_create_from_con
 use crate::runtime::big_fraction::BigFraction;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{HOURS_PER_DAY, get_utc_epoch_nanoseconds};
 use crate::runtime::error::ErrorKind;
@@ -65,14 +66,6 @@ pub struct Duration {
 }
 
 define_cell!(Duration, Object, extends: [Object]);
-
-impl core::ops::Deref for Duration {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 /// The ten fields of a duration, in the order Temporal lists them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -964,7 +957,7 @@ pub fn to_temporal_partial_duration_record(
                 &[property, &value],
             )?))
         };
-    let names = &vm.names;
+    let names = &NAMES;
 
     // 4. Let days be ? Get(temporalDurationLike, "days").
     // 5. If days is not undefined, set result.[[Days]] to ? ToIntegerIfIntegral(days).

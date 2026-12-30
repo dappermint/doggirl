@@ -12,9 +12,12 @@
 #include <AK/StringView.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
+#include <LibIPC/Reply.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/HistoryVisitTransition.h>
 
 namespace WebView {
 
@@ -23,66 +26,93 @@ struct ExtensionHistoryPage {
     String url;
     Optional<String> title;
     i64 visit_count { 0 };
-    UnixDateTime last_visit_time;
+    i64 typed_count { 0 };
+    i64 last_visit_time_in_milliseconds;
+    Optional<String> favicon {};
 };
 
-// What the Hub asks the UI to find in the history for history.search(): at most max_results pages whose URL or title
-// contain each word of the text, last visited in the range, both ends included, the most recently visited first. The UI answers with history_search_done().
+struct ExtensionHistoryVisit {
+    URL::URL url;
+    Optional<String> title;
+    i64 time_in_milliseconds;
+    HistoryVisitTransition transition;
+};
+
+// Both history.search() and topSites.get() run on the UI's history worker. Only history.search()
+// takes a text query and a time range. Only topSites.get() can request icons.
 struct ExtensionHistorySearch {
-    u64 id { 0 };
-    String text;
-    UnixDateTime visited_since;
-    UnixDateTime visited_until;
+    enum class Order : u8 {
+        LastVisit,
+        MostVisits,
+        MostVisitsPerDomain,
+    };
+
+    String text {};
+    i64 visited_since_in_milliseconds { 0 };
+    i64 visited_until_in_milliseconds { 0 };
     u32 max_results { 0 };
+    Order order { Order::LastVisit };
+    bool with_favicons { false };
+
+    WEBVIEW_API ErrorOr<Vector<HistoryEntry>> find_in(HistoryStore&) const;
+    WEBVIEW_API Optional<Vector<ExtensionHistoryPage>> pages_from(ErrorOr<Vector<HistoryEntry>>) const;
 };
 
 }
 
-// The Hub's side of the history and bookmarks APIs of extensions, which read what the UI keeps. The UI keeps the history
+// The Hub's side of the history and bookmarks APIs of extensions, which the UI keeps. The UI keeps the history
 // of the session that is not private, and records no visit of a private session, so extensions see nothing of private
 // sessions here.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/topSites
 namespace WebView::ExtensionPlaces {
 
-void handle_request(WebContentPage&, Extension const&, Web::HTML::CrossProcessId document_id, u64 request_id, StringView namespace_name, StringView function_name, StringView arguments_json);
+void handle_request(Extension const&, CanonicalNavigable const& sender, ExtensionAPIReply reply, StringView namespace_name, StringView function_name, StringView arguments_json);
 
-// Sends the searches of extensions to the UI, which connected, or with no function, disconnected, which rejects the
-// searches that it did not answer. With no UI, extensions find nothing, and their calls reject.
-WEBVIEW_API void set_ui_history_search_handler(Function<void(ExtensionHistorySearch const&)>);
-// The UI found the pages for the search with the ID.
-WEBVIEW_API void history_search_done(u64 search_id, Vector<ExtensionHistoryPage> const&);
+struct UI {
+    Function<void(ExtensionHistorySearch const&, Function<void(IPC::ReplyOr<Optional<Vector<ExtensionHistoryPage>>>)>)> search_history;
+    Function<void(ExtensionHistoryVisit const&, Function<void(IPC::ReplyOr<bool>)>)> add_history_visit;
+    Function<void(URL::URL const&, Function<void(IPC::ReplyOr<bool>)>)> remove_history_entry;
+    Function<void(Function<void(IPC::ReplyOr<String>)>)> read_bookmarks;
+    Function<void(String const&, Function<void(IPC::ReplyOr<String>)>)> edit_bookmarks;
+    Function<void(Function<void(IPC::ReplyOr<String>)>)> read_closed_tabs;
+    Function<void(Optional<u64> window_key, u64 closed_tab_id, Function<void(IPC::ReplyOr<bool>)>)> forget_closed_tab;
+    Function<void(Optional<u64> closed_tab_id, Function<void(Optional<String> error, u64 tab_id)>)> restore_closed_tab;
+};
 
-// Sends the requests of extensions for the bookmarks to the UI, as for set_ui_history_search_handler(). The UI answers
-// with bookmarks_read().
-WEBVIEW_API void set_ui_bookmarks_handler(Function<void(u64 request_id)>);
-// The UI gave its bookmarks for the request with the ID, as the JSON of its items, see Rust/src/web_extensions/bookmarks.rs.
-WEBVIEW_API void bookmarks_read(u64 request_id, String const& items_json);
+WEBVIEW_API void set_ui(UI);
 
-// Sends the calls of extensions of the sessions API to the UI, as for set_ui_history_search_handler(): to read the tabs
-// that were closed outside private windows, which the UI answers with closed_tabs_read(), or to reopen the one with the
-// ID, or else the most recently closed tab, which the UI answers with closed_tab_restored().
-WEBVIEW_API void set_ui_sessions_handler(Function<void(u64 request_id, bool restore, Optional<u64> closed_tab_id)>);
-// The most closed tabs that the UI tells of, most recently closed first, as a JSON array of {id, url, closedAt}.
-WEBVIEW_API void closed_tabs_read(u64 request_id, String const& closed_tabs_json);
-// The UI reopened the closed tab in the tab with the ID, or failed to.
-WEBVIEW_API void closed_tab_restored(u64 request_id, Optional<String> const& error, u64 tab_id);
+// Include the stored favicon only when requested by topSites.get().
+WEBVIEW_API ExtensionHistoryPage history_page(HistoryEntry const&, bool with_favicon = false);
+
 // The tabs that were closed outside private windows changed, which fires sessions.onChanged.
 WEBVIEW_API void closed_tabs_changed();
 
+// Make one checked edit to the current tree. Return the item or an error as JSON.
+WEBVIEW_API String edit_bookmarks(BookmarkStore&, String const& edit_json);
+
+// The item and position to report to extensions, without favicons or children.
+WEBVIEW_API String bookmark_change_json(BookmarkChange const&);
+
+// An edit to one bookmark or folder, with its position in the UI for additions, removals and moves.
+WEBVIEW_API void bookmark_changed(String const& change_json);
+// Keep a closed tab or window's extension values until it is reopened or forgotten.
+WEBVIEW_API void keep_session_values(u64 source, bool is_window);
+WEBVIEW_API void release_session_values(u64 source, bool is_window, Optional<u64> destination);
+
 // The UI recorded a visit of the page, which fires history.onVisited.
-WEBVIEW_API void history_page_visited(ExtensionHistoryPage const&);
+WEBVIEW_API void history_page_visited(ExtensionHistoryPage const&, bool title_changed);
+WEBVIEW_API void history_title_changed(StringView url, StringView title);
 // The most URLs of removed pages that the UI tells of at once. For more, it tells that all history was removed, which
 // tells extensions to forget more than was removed, never less.
 static constexpr size_t max_removed_history_urls = 100'000;
 // The UI removed the pages with the URLs from the history, or all of it, which fires history.onVisitRemoved.
 WEBVIEW_API void history_pages_removed(bool all_history, Vector<String> const& urls);
 
-// Plays the part of the UI for tests, which have none, with a history of its own that only tests reach. With
-// "history-visit", it records a visit of the page of the JSON {url, title, time}, as the UI records the visits of
-// pages; with "history-remove", it removes the page with the URL of the JSON {url}; with "bookmarks-set", the
-// bookmarks become the items of the JSON; with "sessions-close", it records a closed tab of the JSON {extension, url,
-// time} for the extension with that ID, which it cannot reopen. It answers with an empty string, or an error.
+void extension_did_unload(Extension const&);
+
+// Plays the part of the UI for tests. See changeHistoryForTesting in Internals.idl.
 String play_ui_for_testing(StringView action, StringView json);
 
 }

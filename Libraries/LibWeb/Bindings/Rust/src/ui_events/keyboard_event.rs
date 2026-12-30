@@ -6,38 +6,31 @@
  */
 
 //! KeyboardEvent, https://w3c.github.io/uievents/#interface-keyboardevent
-//!
-//! A KeyboardEvent owns the UIEvent of the C++ code that it is, a Bindings::RustUIEvent, which C++ creates for the key
-//! events of the platform and dispatches. C++ reads and writes the keyCode and isComposing of those through the free
-//! functions of UIEvents/KeyboardEvent.h, which call into this module.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::offset_of;
-use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
 use libjs_rust::api::{Trace, Vm};
-use libweb_rust::dom::bindings::{InputType, PlatformKeyboardEvent, UserInputEventType, produces_keypress};
+use libweb_rust::dom::bindings::{
+    EventCell, InputType, PlatformKeyboardEvent, UserInputEventType, event_target_of_node, produces_keypress,
+};
 use libweb_rust::dom::direct_getters::{Field, FieldKind};
+use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node::NodeCell;
 
 use super::event_modifier::EventModifierInit;
-use super::ui_event::UIEventInit;
+use super::ui_event::{UIEvent, UIEventData, UIEventInit};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class, vm_of_cell};
-use crate::bindings::event_target::{CppEvent, UIEventKind};
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::event::EventInit;
-
-unsafe extern "C" {
-    /// The KeyboardEvent that owns the event, if it is the UIEvent of one.
-    fn web_ui_events_keyboard_event_of_event(event: *mut c_void) -> *mut c_void;
-}
+use crate::dom::event::inherits_event;
+use crate::dom::event::{AnyEvent, EventInit, EventInterface};
+use crate::dom::event_target::run_activation_notification_steps_before_dispatching;
+use libweb_rust::dom::bindings::EventRef;
 
 /// The KeyModifier flags of a key event from the platform, see LibWebCommon/UIEvents/KeyCode.h.
 const MOD_ALT: u32 = 1 << 0;
@@ -91,10 +84,6 @@ fn is_ascii_lower_alpha(code_point: u32) -> bool {
     (u32::from(b'a')..=u32::from(b'z')).contains(&code_point)
 }
 
-fn is_ascii_upper_alpha(code_point: u32) -> bool {
-    (u32::from(b'A')..=u32::from(b'Z')).contains(&code_point)
-}
-
 fn key_in_range(key: KeyCode, first: KeyCode, last: KeyCode) -> bool {
     (first as u8..=last as u8).contains(&(key as u8))
 }
@@ -117,8 +106,36 @@ fn optionally_fixed_key_code(key: KeyCode) -> Option<u32> {
     }
 }
 
+/// The virtual key code of a key that the numeric keypad has a code of its own for.
+fn numpad_key_code(key: KeyCode) -> Option<u32> {
+    if key_in_range(key, KeyCode::Key_0, KeyCode::Key_9) {
+        return Some(96 + u32::from(key as u8 - KeyCode::Key_0 as u8));
+    }
+    match key {
+        KeyCode::Key_Asterisk => Some(106),
+        KeyCode::Key_Plus => Some(107),
+        KeyCode::Key_Comma => Some(108),
+        KeyCode::Key_Minus => Some(109),
+        KeyCode::Key_Period => Some(110),
+        KeyCode::Key_Slash => Some(111),
+        _ => None,
+    }
+}
+
 // https://www.w3.org/TR/uievents/#determine-keydown-keyup-keyCode
-fn determine_key_code(platform_key: KeyCode, physical_key: KeyCode, unmodified_key: KeyCode, code_point: u32) -> u32 {
+fn determine_key_code(
+    platform_key: KeyCode,
+    physical_key: KeyCode,
+    unmodified_key: KeyCode,
+    code_point: u32,
+    modifiers: u32,
+) -> u32 {
+    if modifiers & MOD_KEYPAD != 0
+        && let Some(key_code) = numpad_key_code(platform_key)
+    {
+        return key_code;
+    }
+
     // If input key when pressed without modifiers would insert a numerical character (0-9), return the ASCII code of that numerical character.
     if is_ascii_digit(code_point) {
         return code_point;
@@ -185,13 +202,30 @@ fn determine_key_code(platform_key: KeyCode, physical_key: KeyCode, unmodified_k
         return key_code;
     }
 
-    // NB: No operating system has a virtual key code for the clipboard keys.
-    if matches!(platform_key, KeyCode::Key_Copy | KeyCode::Key_Cut | KeyCode::Key_Paste) {
-        return 0;
-    }
-
     // Return the virtual key code from the operating system.
-    u32::from(platform_key as u8)
+    // NB: The values of KeyCode are our own, so none is handed to a page. A key without a virtual key code reports 0.
+    match platform_key {
+        KeyCode::Key_PauseBreak => 19,
+        KeyCode::Key_PrintScreen | KeyCode::Key_SysRq => 44,
+        KeyCode::Key_Insert => 45,
+        KeyCode::Key_Delete => 46,
+        KeyCode::Key_LeftSuper => 91,
+        KeyCode::Key_RightSuper if cfg!(target_os = "macos") => 93,
+        KeyCode::Key_RightSuper => 92,
+        KeyCode::Key_Menu => 93,
+        KeyCode::Key_NumLock => 144,
+        KeyCode::Key_ScrollLock => 145,
+        KeyCode::Key_AltGr => 225,
+        key if key_in_range(key, KeyCode::Key_0, KeyCode::Key_9) => u32::from(key as u8),
+        key if key_in_range(key, KeyCode::Key_A, KeyCode::Key_Z) => u32::from(key as u8),
+        key if key_in_range(key, KeyCode::Key_F1, KeyCode::Key_F12) => {
+            112 + u32::from(key as u8 - KeyCode::Key_F1 as u8)
+        }
+        key if key_in_range(key, KeyCode::Key_F13, KeyCode::Key_F19) => {
+            124 + u32::from(key as u8 - KeyCode::Key_F13 as u8)
+        }
+        _ => 0,
+    }
 }
 
 // https://www.w3.org/TR/uievents/#dom-keyboardevent-charcode
@@ -251,10 +285,10 @@ fn get_event_named_key(platform_key: KeyCode) -> Option<&'static str> {
         KeyCode::Key_Menu => "ContextMenu",
         KeyCode::Key_Escape => "Escape",
         // FIXME: Help
-        // FIXME: Pause
+        KeyCode::Key_PauseBreak => "Pause",
 
         // 3.7. Device Keys, https://www.w3.org/TR/uievents-key/#keys-device
-        KeyCode::Key_PrintScreen => "PrintScreen",
+        KeyCode::Key_PrintScreen | KeyCode::Key_SysRq => "PrintScreen",
 
         // 3.9. General-Purpose Function Keys, https://www.w3.org/TR/uievents-key/#keys-function
         KeyCode::Key_F1 => "F1",
@@ -269,7 +303,56 @@ fn get_event_named_key(platform_key: KeyCode) -> Option<&'static str> {
         KeyCode::Key_F10 => "F10",
         KeyCode::Key_F11 => "F11",
         KeyCode::Key_F12 => "F12",
+        KeyCode::Key_F13 => "F13",
+        KeyCode::Key_F14 => "F14",
+        KeyCode::Key_F15 => "F15",
+        KeyCode::Key_F16 => "F16",
+        KeyCode::Key_F17 => "F17",
+        KeyCode::Key_F18 => "F18",
+        KeyCode::Key_F19 => "F19",
 
+        _ => return None,
+    })
+}
+
+/// The character that the key types, as a lower case letter if it is one.
+fn character_of_key(key: KeyCode) -> Option<char> {
+    if key_in_range(key, KeyCode::Key_0, KeyCode::Key_9) || key_in_range(key, KeyCode::Key_A, KeyCode::Key_Z) {
+        return Some(char::from(key as u8).to_ascii_lowercase());
+    }
+    Some(match key {
+        KeyCode::Key_ExclamationPoint => '!',
+        KeyCode::Key_DoubleQuote => '"',
+        KeyCode::Key_Hashtag => '#',
+        KeyCode::Key_Dollar => '$',
+        KeyCode::Key_Percent => '%',
+        KeyCode::Key_Ampersand => '&',
+        KeyCode::Key_Apostrophe => '\'',
+        KeyCode::Key_LeftParen => '(',
+        KeyCode::Key_RightParen => ')',
+        KeyCode::Key_Asterisk => '*',
+        KeyCode::Key_Plus => '+',
+        KeyCode::Key_Comma => ',',
+        KeyCode::Key_Minus => '-',
+        KeyCode::Key_Period => '.',
+        KeyCode::Key_Slash => '/',
+        KeyCode::Key_Colon => ':',
+        KeyCode::Key_Semicolon => ';',
+        KeyCode::Key_LessThan => '<',
+        KeyCode::Key_Equal => '=',
+        KeyCode::Key_GreaterThan => '>',
+        KeyCode::Key_QuestionMark => '?',
+        KeyCode::Key_AtSign => '@',
+        KeyCode::Key_LeftBracket => '[',
+        KeyCode::Key_Backslash => '\\',
+        KeyCode::Key_RightBracket => ']',
+        KeyCode::Key_Circumflex => '^',
+        KeyCode::Key_Underscore => '_',
+        KeyCode::Key_Backtick => '`',
+        KeyCode::Key_LeftBrace => '{',
+        KeyCode::Key_Pipe => '|',
+        KeyCode::Key_RightBrace => '}',
+        KeyCode::Key_Tilde => '~',
         _ => return None,
     })
 }
@@ -323,17 +406,16 @@ fn get_event_key(platform_key: KeyCode, code_point: u32, modifiers: u32) -> Utf1
     }
 
     // 4. Else, if the key event has any modifier keys other than glyph modifier keys, then
-    if !is_glyph_modifier_key(platform_key) {
+    if !is_glyph_modifier_key(platform_key)
+        && let Some(mut character) = character_of_key(platform_key)
+    {
         // 1. Set key to the key string that would have been generated by this event if it had been typed with all
         //    modifier keys removed except for glyph modifier keys.
-        let mut code_point = u32::from(platform_key as u8);
-        let modifiers = remove_non_glyph_modifier_keys(modifiers);
-
-        if is_ascii_upper_alpha(code_point) && modifiers & MOD_SHIFT == 0 {
-            code_point += 0x20;
+        if remove_non_glyph_modifier_keys(modifiers) & MOD_SHIFT != 0 {
+            character.make_ascii_uppercase();
         }
 
-        if let Some(key_string) = get_event_key_string(code_point) {
+        if let Some(key_string) = get_event_key_string(character.into()) {
             return key_string;
         }
     }
@@ -427,8 +509,7 @@ fn get_event_code(platform_key: KeyCode, modifiers: u32) -> &'static str {
 
         // 3.1.2. Functional Keys, https://www.w3.org/TR/uievents-code/#key-alphanumeric-functional
         KeyCode::Key_LeftAlt => "AltLeft",
-        KeyCode::Key_RightAlt => "AltRight",
-        KeyCode::Key_AltGr => "AltGraph",
+        KeyCode::Key_RightAlt | KeyCode::Key_AltGr => "AltRight",
         KeyCode::Key_Backspace => "Backspace",
         KeyCode::Key_CapsLock => "CapsLock",
         KeyCode::Key_Menu => "ContextMenu",
@@ -474,6 +555,13 @@ fn get_event_code(platform_key: KeyCode, modifiers: u32) -> &'static str {
         KeyCode::Key_F10 => "F10",
         KeyCode::Key_F11 => "F11",
         KeyCode::Key_F12 => "F12",
+        KeyCode::Key_F13 => "F13",
+        KeyCode::Key_F14 => "F14",
+        KeyCode::Key_F15 => "F15",
+        KeyCode::Key_F16 => "F16",
+        KeyCode::Key_F17 => "F17",
+        KeyCode::Key_F18 => "F18",
+        KeyCode::Key_F19 => "F19",
         KeyCode::Key_PrintScreen | KeyCode::Key_SysRq => "PrintScreen",
         KeyCode::Key_ScrollLock => "ScrollLock",
         KeyCode::Key_PauseBreak => "Pause",
@@ -533,24 +621,60 @@ fn get_event_location(platform_key: KeyCode, modifiers: u32) -> u32 {
 
 /// The modifier keys of a KeyboardEvent other than ctrlKey, shiftKey, altKey and metaKey, which getModifierState()
 /// answers for, https://w3c.github.io/uievents/#dictdef-eventmodifierinit
-#[derive(Default)]
-struct OtherModifiers {
-    alt_graph: bool,
-    caps_lock: bool,
-    fn_key: bool,
-    fn_lock: bool,
-    hyper: bool,
-    num_lock: bool,
-    scroll_lock: bool,
-    super_key: bool,
-    symbol: bool,
-    symbol_lock: bool,
+///
+/// NB: One bit each, as a KeyboardEvent keeps them all and few are ever set.
+#[derive(Clone, Copy, Default)]
+struct OtherModifiers(u16);
+
+impl OtherModifiers {
+    const ALT_GRAPH: u16 = 1 << 0;
+    const CAPS_LOCK: u16 = 1 << 1;
+    const FN_KEY: u16 = 1 << 2;
+    const FN_LOCK: u16 = 1 << 3;
+    const HYPER: u16 = 1 << 4;
+    const NUM_LOCK: u16 = 1 << 5;
+    const SCROLL_LOCK: u16 = 1 << 6;
+    const SUPER_KEY: u16 = 1 << 7;
+    const SYMBOL: u16 = 1 << 8;
+    const SYMBOL_LOCK: u16 = 1 << 9;
+
+    #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+    fn new(
+        alt_graph: bool,
+        caps_lock: bool,
+        fn_key: bool,
+        fn_lock: bool,
+        hyper: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+        super_key: bool,
+        symbol: bool,
+        symbol_lock: bool,
+    ) -> Self {
+        Self(
+            (u16::from(alt_graph) * Self::ALT_GRAPH)
+                | (u16::from(caps_lock) * Self::CAPS_LOCK)
+                | (u16::from(fn_key) * Self::FN_KEY)
+                | (u16::from(fn_lock) * Self::FN_LOCK)
+                | (u16::from(hyper) * Self::HYPER)
+                | (u16::from(num_lock) * Self::NUM_LOCK)
+                | (u16::from(scroll_lock) * Self::SCROLL_LOCK)
+                | (u16::from(super_key) * Self::SUPER_KEY)
+                | (u16::from(symbol) * Self::SYMBOL)
+                | (u16::from(symbol_lock) * Self::SYMBOL_LOCK),
+        )
+    }
+
+    fn has(self, modifier: u16) -> bool {
+        self.0 & modifier != 0
+    }
 }
 
 // https://w3c.github.io/uievents/#interface-keyboardevent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct KeyboardEvent {
-    event: CppEvent,
+    ui_event: UIEvent,
     #[gc(untraced)]
     key: RefCell<Utf16String>,
     #[gc(untraced)]
@@ -577,16 +701,9 @@ pub(crate) struct KeyboardEvent {
     char_code: u32,
 }
 
-impl Wrappable for KeyboardEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
-    }
-}
+inherits_event!(KeyboardEvent, UIEvent, ui_event);
 
-/// https://w3c.github.io/uievents/#dom-uievent-which
-unsafe extern "C" fn keyboard_event_which(owner: &InterfaceCell) -> u32 {
-    owner.implementation::<KeyboardEvent>().key_code.get()
-}
+impl Wrappable for KeyboardEvent {}
 
 impl KeyboardEvent {
     pub(crate) const LOCATION_GETTER: Field = Field::new(offset_of!(Self, location), FieldKind::Uint32);
@@ -599,12 +716,12 @@ impl KeyboardEvent {
     pub(crate) const CHAR_CODE_GETTER: Field = Field::new(offset_of!(Self, char_code), FieldKind::Uint32);
     pub(crate) const KEY_CODE_GETTER: Field = Field::new(offset_of!(Self, key_code), FieldKind::Uint32);
 
-    /// Makes the object of `event`, a RustUIEvent, the KeyboardEvent that `init` describes, with `code` as its code
-    /// in place of the one of `init`.
-    fn create(vm: &Vm, event: CppEvent, init: KeyboardEventInit, code: Utf16FlyString) -> Ref<Self> {
+    fn create(vm: &Vm, ui_event: UIEvent, init: KeyboardEventInit, code: Utf16FlyString) -> Ref<Self> {
         let modifiers = &init.parent;
-        let object = allocate(vm, |_| Self {
-            event,
+        // https://w3c.github.io/uievents/#dom-uievent-which
+        ui_event.set_which(init.key_code);
+        allocate(vm, |_| Self {
+            ui_event,
             key: RefCell::new(init.key),
             code,
             location: Cell::new(init.location),
@@ -612,26 +729,23 @@ impl KeyboardEvent {
             shift_key: Cell::new(modifiers.shift_key),
             alt_key: Cell::new(modifiers.alt_key),
             meta_key: Cell::new(modifiers.meta_key),
-            other_modifiers: OtherModifiers {
-                alt_graph: modifiers.modifier_alt_graph,
-                caps_lock: modifiers.modifier_caps_lock,
-                fn_key: modifiers.modifier_fn,
-                fn_lock: modifiers.modifier_fn_lock,
-                hyper: modifiers.modifier_hyper,
-                num_lock: modifiers.modifier_num_lock,
-                scroll_lock: modifiers.modifier_scroll_lock,
-                super_key: modifiers.modifier_super,
-                symbol: modifiers.modifier_symbol,
-                symbol_lock: modifiers.modifier_symbol_lock,
-            },
+            other_modifiers: OtherModifiers::new(
+                modifiers.modifier_alt_graph,
+                modifiers.modifier_caps_lock,
+                modifiers.modifier_fn,
+                modifiers.modifier_fn_lock,
+                modifiers.modifier_hyper,
+                modifiers.modifier_num_lock,
+                modifiers.modifier_scroll_lock,
+                modifiers.modifier_super,
+                modifiers.modifier_symbol,
+                modifiers.modifier_symbol_lock,
+            ),
             repeat: init.repeat,
             is_composing: Cell::new(init.is_composing),
             key_code: Cell::new(init.key_code),
             char_code: init.char_code,
-        });
-        // SAFETY: The event is the RustUIEvent of the object, whose which attribute is answered by the function.
-        unsafe { object.event.set_ui_event_owner(object, Some(keyboard_event_which)) };
-        object
+        })
     }
 
     pub(crate) fn construct(
@@ -639,34 +753,9 @@ impl KeyboardEvent {
         r#type: Utf16String,
         event_init_dict: KeyboardEventInit,
     ) -> WebIdlResult<Ref<Self>> {
-        let ui = &event_init_dict.parent.parent;
-        let event = CppEvent::create_ui_event_for_owner(
-            cx.realm(),
-            &r#type,
-            ui.parent.bubbles,
-            ui.parent.cancelable,
-            ui.parent.composed,
-            ui.view,
-            ui.detail,
-            UIEventKind::UIEvent,
-        );
+        let ui_event = UIEvent::new::<Self>(&r#type, &event_init_dict.parent.parent);
         let code = Utf16FlyString::from_utf16_string(&event_init_dict.code);
-        Ok(Self::create(cx.vm(), event, event_init_dict, code))
-    }
-
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
-    }
-
-    /// The KeyboardEvent that owns the event, if it is the UIEvent of one.
-    pub(crate) fn of_event(event: &CppEvent) -> Option<Ref<Self>> {
-        // SAFETY: The event is live.
-        let owner = unsafe { web_ui_events_keyboard_event_of_event(event.as_ptr()) };
-        if owner.is_null() {
-            return None;
-        }
-        // SAFETY: LibWeb returns the live KeyboardEvent that owns the event.
-        Some(unsafe { InterfaceCell::from_raw(owner) }.object::<Self>())
+        Ok(Self::create(cx.vm(), ui_event, event_init_dict, code))
     }
 
     /// https://w3c.github.io/uievents/#dom-keyboardevent-iscomposing
@@ -736,7 +825,7 @@ impl KeyboardEvent {
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-getmodifierstate
     pub(crate) fn get_modifier_state(&self, _: &BrandedCallContext<'_>, key_arg: Utf16String) -> WebIdlResult<bool> {
-        let modifiers = &self.other_modifiers;
+        let modifiers = self.other_modifiers;
         Ok(if key_arg == "Control" {
             self.ctrl_key.get()
         } else if key_arg == "Shift" {
@@ -746,25 +835,25 @@ impl KeyboardEvent {
         } else if key_arg == "Meta" {
             self.meta_key.get()
         } else if key_arg == "AltGraph" {
-            modifiers.alt_graph
+            modifiers.has(OtherModifiers::ALT_GRAPH)
         } else if key_arg == "CapsLock" {
-            modifiers.caps_lock
+            modifiers.has(OtherModifiers::CAPS_LOCK)
         } else if key_arg == "Fn" {
-            modifiers.fn_key
+            modifiers.has(OtherModifiers::FN_KEY)
         } else if key_arg == "FnLock" {
-            modifiers.fn_lock
+            modifiers.has(OtherModifiers::FN_LOCK)
         } else if key_arg == "Hyper" {
-            modifiers.hyper
+            modifiers.has(OtherModifiers::HYPER)
         } else if key_arg == "NumLock" {
-            modifiers.num_lock
+            modifiers.has(OtherModifiers::NUM_LOCK)
         } else if key_arg == "ScrollLock" {
-            modifiers.scroll_lock
+            modifiers.has(OtherModifiers::SCROLL_LOCK)
         } else if key_arg == "Super" {
-            modifiers.super_key
+            modifiers.has(OtherModifiers::SUPER_KEY)
         } else if key_arg == "Symbol" {
-            modifiers.symbol
+            modifiers.has(OtherModifiers::SYMBOL)
         } else if key_arg == "SymbolLock" {
-            modifiers.symbol_lock
+            modifiers.has(OtherModifiers::SYMBOL_LOCK)
         } else {
             false
         })
@@ -790,16 +879,15 @@ impl KeyboardEvent {
         // The value of detail remains undefined.
 
         // 1. If this’s dispatch flag is set, then return.
-        if self.event.dispatched() {
+        if self.event().core().dispatch() {
             return Ok(());
         }
 
         // 2. Initialize this with type, bubbles, and cancelable.
-        self.event.initialize_event(&type_arg, bubbles_arg, cancelable_arg);
+        self.event().initialize(&type_arg, bubbles_arg, cancelable_arg);
 
         // Implementation Defined: Initialise other values.
-        // SAFETY: The event of a KeyboardEvent is a RustUIEvent.
-        unsafe { self.event.set_ui_event_view(view_arg) };
+        self.ui_event.set_view(view_arg);
         *self.key.borrow_mut() = key_arg;
         self.location.set(location_arg);
         self.ctrl_key.set(ctrl_key);
@@ -839,23 +927,25 @@ fn plain_event_modifier_init(bubbles: bool, cancelable: bool, composed: bool) ->
     }
 }
 
-/// Makes the RustUIEvent the KeyboardEvent of a key event from the platform: the key and the physical key that were
-/// pressed, the KeyModifier flags, the code point it types, and whether it repeats.
+/// # Safety
+///
+/// The type and the view of `event` must be live.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event_from_platform_event(
-    event: &LentCppCell<cpp_class::Event>,
-    event_name: LentUtf16FlyString<'_>,
+pub(crate) unsafe extern "C" fn web_ui_events_create_keyboard_event_from_platform_event(
+    event: &UIEventData,
     platform_key: KeyCode,
     modifiers: u32,
     code_point: u32,
     repeat: bool,
     physical_key: KeyCode,
     unmodified_key: KeyCode,
-) {
-    let is_keypress = Utf16String::from(event_name.to_utf16_fly_string()) == "keypress";
-    initialize_keyboard_event_from_platform_event(
-        event.vm(),
-        CppEvent::from_lent(event),
+) -> *mut c_void {
+    // SAFETY: Guaranteed by the caller.
+    let ui_event = unsafe { UIEvent::from_data::<KeyboardEvent>(EventKind::Other, event) };
+    let is_keypress = Utf16String::from(ui_event.event().core().r#type()) == "keypress";
+    cell_into_abi(create_keyboard_event_from_platform_event(
+        Vm::of_this_thread(),
+        ui_event,
         is_keypress,
         platform_key,
         modifiers,
@@ -863,16 +953,12 @@ pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event_from_platform_e
         repeat,
         physical_key,
         unmodified_key,
-    );
+    ))
 }
 
 /// Creates the trusted KeyboardEvent of user input `platform_event` that is to be fired at `target`, which the dispatch
 /// in libweb_rust calls through its event hooks.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_dom_create_keyboard_event(
-    target: &NodeCell,
-    platform_event: &PlatformKeyboardEvent,
-) -> NonNull<c_void> {
+pub(crate) fn create_keyboard_event(target: &NodeCell, platform_event: &PlatformKeyboardEvent) -> EventRef {
     // SAFETY: libweb_rust passes the keys that C++ handed it as UIEvents::KeyCode values.
     let (platform_key, physical_key, unmodified_key) = unsafe {
         (
@@ -882,31 +968,16 @@ pub(crate) extern "C" fn web_dom_create_keyboard_event(
         )
     };
 
-    // https://html.spec.whatwg.org/multipage/interaction.html#activation-triggering-input-event
-    // An activation triggering input event is any event whose isTrusted attribute is true and whose type is one of:
-    // - keydown, provided the key is neither the Esc key nor a shortcut key reserved by the user agent.
-    // NB: As the keyCode of the event says it, which is that of an input method's keydown where it has one.
-    let is_activation_triggering_input_event = platform_event.event_type == UserInputEventType::Keydown && {
-        let key_code = if platform_event.has_input_method_key_code {
-            platform_event.input_method_key_code
-        } else {
-            determine_key_code(platform_key, physical_key, unmodified_key, platform_event.code_point)
-        };
-        key_code != KeyCode::Key_Escape as u32
-    };
-
-    let (event, _, _) = CppEvent::create_user_input_event(
+    let vm = Vm::of_this_thread();
+    let (ui_event, _) = UIEvent::new_for_user_input_at::<KeyboardEvent>(
         target,
         platform_event.event_type,
         InputType::InsertText,
-        is_activation_triggering_input_event,
+        platform_event.unsafe_creation_time,
     );
-    let cell = NonNull::new(event.as_ptr()).expect("LibWeb returns an event");
-    // SAFETY: The event is live, as the CppEvent keeps it.
-    let vm = unsafe { vm_of_cell(cell.as_ptr()) };
-    let object = initialize_keyboard_event_from_platform_event(
+    let object = create_keyboard_event_from_platform_event(
         vm,
-        event,
+        ui_event,
         platform_event.event_type == UserInputEventType::Keypress,
         platform_key,
         platform_event.modifiers,
@@ -920,17 +991,21 @@ pub(crate) extern "C" fn web_dom_create_keyboard_event(
     //     it alone. https://w3c.github.io/uievents/#determine-keydown-keyup-keyCode
     if platform_event.has_input_method_key_code {
         object.key_code.set(platform_event.input_method_key_code);
+        object.ui_event.set_which(platform_event.input_method_key_code);
         if platform_event.input_method_key_code == 229 {
             object.is_composing.set(true);
         }
     }
-    cell
+
+    let event = AnyEvent::from(object);
+    run_activation_notification_steps_before_dispatching(vm, event_target_of_node(target), event);
+    event.event_ref()
 }
 
 #[allow(clippy::too_many_arguments, reason = "the members of a key event from the platform")]
-fn initialize_keyboard_event_from_platform_event(
+fn create_keyboard_event_from_platform_event(
     vm: &Vm,
-    event: CppEvent,
+    ui_event: UIEvent,
     is_keypress: bool,
     platform_key: KeyCode,
     modifiers: u32,
@@ -948,7 +1023,7 @@ fn initialize_keyboard_event_from_platform_event(
         },
         modifiers,
     );
-    let mut key_code = determine_key_code(platform_key, physical_key, unmodified_key, code_point);
+    let mut key_code = determine_key_code(platform_key, physical_key, unmodified_key, code_point, modifiers);
     let char_code = determine_char_code(is_keypress, code_point);
 
     // For character-producing keypress events, browsers report the character code
@@ -973,11 +1048,10 @@ fn initialize_keyboard_event_from_platform_event(
         char_code,
         key_code,
     };
-    KeyboardEvent::create(vm, event, init, Utf16FlyString::from_utf8(code))
+    KeyboardEvent::create(vm, ui_event, init, Utf16FlyString::from_utf8(code))
 }
 
-/// Makes the RustUIEvent a KeyboardEvent whose members have their initial values, for createEvent().
-pub(crate) fn initialize_keyboard_event_for_create_event(vm: &Vm, event: CppEvent) {
+pub(crate) fn create_keyboard_event_for_create_event(vm: &Vm) -> Ref<KeyboardEvent> {
     let init = KeyboardEventInit {
         parent: plain_event_modifier_init(false, false, false),
         key: Utf16String::from_utf8(""),
@@ -988,11 +1062,16 @@ pub(crate) fn initialize_keyboard_event_for_create_event(vm: &Vm, event: CppEven
         char_code: 0,
         key_code: 0,
     };
-    KeyboardEvent::create(vm, event, init, Utf16FlyString::from_utf8(""));
+    let ui_event = UIEvent::new_for_create_event::<KeyboardEvent>(EventKind::Other);
+    KeyboardEvent::create(vm, ui_event, init, ak::fly_string!(""))
 }
 
-/// The keyCode of the KeyboardEvent.
+/// Returns false if the event is not a KeyboardEvent.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_keyboard_event_key_code(event: &InterfaceCell) -> u32 {
-    event.implementation::<KeyboardEvent>().key_code.get()
+pub(crate) extern "C" fn web_ui_events_keyboard_event_key_code(event: &EventCell, key_code: &mut u32) -> bool {
+    let Some(event) = AnyEvent::of_cell(event).downcast::<KeyboardEvent>() else {
+        return false;
+    };
+    *key_code = event.key_code.get();
+    true
 }

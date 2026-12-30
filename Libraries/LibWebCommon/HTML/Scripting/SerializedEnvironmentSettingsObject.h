@@ -27,6 +27,7 @@ enum class CanUseCrossOriginIsolatedAPIs : u8 {
 
 struct SerializedDocument {
     URL::URL url;
+    URL::URL fallback_base_url;
     URL::Origin site_for_cookies { URL::Origin::create_opaque() };
     bool relevant_settings_object_is_secure_context { false };
     SerializedPolicyContainer relevant_settings_object_policy_container;
@@ -72,6 +73,25 @@ struct SerializedEnvironmentSettingsObject {
     SerializedGlobal global;
 };
 
+// What the process hosting an environment tells the Hub of it, which is only what the Hub keeps no record of.
+struct HostedEnvironmentSettings {
+    EnvironmentId id;
+    URL::URL api_base_url;
+    SerializedPolicyContainer policy_container;
+    CanUseCrossOriginIsolatedAPIs cross_origin_isolated_capability { CanUseCrossOriginIsolatedAPIs::No };
+    Optional<u64> agent_cluster_id;
+    double time_origin { 0 };
+
+    struct Window {
+        URL::URL document_url;
+    };
+    struct Worker {
+        CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode { CrossOriginIsolationMode::None };
+        bool is_supported_animation_frame_provider { false };
+    };
+    Variant<Window, Worker> global;
+};
+
 }
 
 namespace IPC {
@@ -83,12 +103,6 @@ template<>
 WEBCOMMON_API ErrorOr<Web::HTML::SerializedWindow> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SerializedWorkerGlobalScope const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SerializedWorkerGlobalScope> decode(Decoder&);
-
-template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SerializedEnvironmentSettingsObject const&);
 
 template<>
@@ -97,3 +111,5 @@ WEBCOMMON_API ErrorOr<Web::HTML::SerializedEnvironmentSettingsObject> decode(Dec
 }
 
 GC_UNTRACED_CAPTURE(Web::HTML::SerializedEnvironmentSettingsObject);
+
+#include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObjectCodecs.h>

@@ -8,26 +8,24 @@
 //! map their coordinate systems.
 //! https://svgwg.org/svg2-draft/types.html#InterfaceSVGGraphicsElement
 
+use crate::dom::entry_node::EntryNode;
 use crate::stage::OnMainThread;
 use libgfx_rust::{AffineTransform, FloatRect, multiply_affine, scale_matrix};
 
-use crate::dom::cssom_view::{forced_read, host_of, layout_node};
-use crate::dom::hooks::{self, GeometryRead};
+use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts};
+use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::node_data::NodeKind;
-use crate::layout::svg_formatting_context::FfiAffineTransform;
 pub use crate::layout::svg_formatting_context::FfiSvgTextCharacterCell;
 use crate::painting::paint_read::GeometryRead as _;
+use crate::painting::paintable_data::PaintableFlag;
 use crate::painting::paintable_geometry::{
-    absolute_rect_or_default, committed_svg_geometry, committed_svg_text_character_cells,
-    committed_svg_viewport_transform,
+    committed_svg_geometry, committed_svg_text_character_cells, committed_svg_viewport_transform, page_rect_or_default,
 };
 use crate::painting::viewport_mapping::{ViewportSpace, resolved_viewport_mapping};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The element of the parent of `node`, or the host of the shadow root that is its parent.
 fn parent_or_shadow_host_element(node: NodeRef) -> Option<NodeRef> {
@@ -70,6 +68,18 @@ pub(crate) fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
     .find(|element| element.class_id().is_a(NodeClassId::SVGSVGElement))
 }
 
+/// The nearest ancestor svg element of the SVG element `element`, see owner_svg_element(), for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_svg_owner_svg_element(element: EntryNode<'_>) -> Option<&NodeCell> {
+    let (_, element) = element.enter();
+    // SAFETY: The ancestor is live as long as the element is.
+    owner_svg_element(element).map(|owner| unsafe { &*core::ptr::from_ref(owner.cell()) })
+}
+
 /// https://svgwg.org/svg2-draft/struct.html#TermOutermostSVGElement
 pub(crate) fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
     // The furthest ‘svg’ ancestor element that remains in the current SVG document fragment.
@@ -80,7 +90,7 @@ pub(crate) fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement
-fn viewport_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn viewport_element(element: NodeRef) -> Option<NodeRef> {
     core::iter::successors(element.parent(), |&node| node.parent_or_shadow_host()).find(|node| {
         // https://svgwg.org/svg2-draft/coords.html#EstablishingANewSVGViewport
         // The following elements establish new SVG viewports:
@@ -107,7 +117,7 @@ fn bounding_box(main_thread: &mut MainThread<'_>, element: NodeRef) -> BoundingB
     //        SVG coordinate space (before any viewbox or other transformations), so it should be possible to
     //        calculate this from SVG geometry without a full layout tree (at least for simple cases).
     //        See: https://svgwg.org/svg2-draft/coords.html#BoundingBoxes
-    hooks::prepare_geometry_read(main_thread, element, GeometryRead::SVGGraphicsElementGetBBox);
+    update_layout_if_needed_for_node(main_thread, element, UpdateLayoutReason::SVGGraphicsElementGetBBox);
     let Some(host) = host_of(main_thread, element) else {
         return zero;
     };
@@ -147,7 +157,7 @@ fn bounding_box(main_thread: &mut MainThread<'_>, element: NodeRef) -> BoundingB
         }
         let bounding_box = geometry.map_or_else(
             || {
-                let rect = absolute_rect_or_default(rows, slot);
+                let rect = page_rect_or_default(rows, slot).on_page();
                 FloatRect::new(
                     rect.x.to_float(),
                     rect.y.to_float(),
@@ -174,7 +184,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
         return None;
     }
 
-    let facts = hooks::prepare_geometry_read(main_thread, element, GeometryRead::SVGGraphicsElementGetScreenCTM);
+    update_layout_if_needed_for_node(main_thread, element, UpdateLayoutReason::SVGGraphicsElementGetScreenCTM);
 
     // 2. If the current element is a non-rendered element, and the UA is not able to resolve the style of the element,
     //    then return null.
@@ -183,7 +193,10 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
     //     matrix. This also excludes geometry in resource-only subtrees such as masks, clip paths, and patterns.
     let host = host_of(main_thread, element)?;
     let slot = layout_node(main_thread, host, element)?;
-    if !host.read_rows(forced_read(), false, |rows| rows.paintable_row_is_populated(slot)) || !facts.is_rendered {
+    let document = element.document();
+    if !host.read_rows(forced_read(), false, |rows| rows.paintable_row_is_populated(slot))
+        || !document.cpp_flags().is_rendered()
+    {
         return None;
     }
 
@@ -193,7 +206,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
     // NB: An SVG viewport's current user coordinate system is the space produced by its viewBox transform, which is the
     //     coordinate system recorded for its descendants. Other graphics elements use their own accumulated context so
     //     their transform property is included exactly once.
-    let device_scale = facts.device_pixels_per_css_pixel as f32;
+    let device_scale = viewport_and_page_facts(document).device_pixels_per_css_pixel as f32;
     let read = host.begun_read_of_script_call(forced_read());
     let viewport_mapping = resolved_viewport_mapping(main_thread, host, read, device_scale);
     let spatial = host.read_rows(forced_read(), false, |rows| {
@@ -201,7 +214,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
             return None;
         }
         let data = rows.paintable_data(slot);
-        if !data.has_accumulated_visual_context {
+        if !data.has_flag(PaintableFlag::HasAccumulatedVisualContext) {
             return None;
         }
         let visual_context = if committed_svg_viewport_transform(rows, slot).is_some() {
@@ -226,13 +239,13 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM
-fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
+pub(crate) fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
     // 1. If the current element is not in the document, then return null.
     if !element.is_connected() {
         return None;
     }
 
-    hooks::prepare_geometry_read(main_thread, element, GeometryRead::SVGGraphicsElementGetCTM);
+    update_layout_if_needed_for_node(main_thread, element, UpdateLayoutReason::SVGGraphicsElementGetCTM);
 
     // 2. If the current element is a non-rendered element, and the UA is not able to resolve the style of the element,
     //    then return null.
@@ -282,7 +295,7 @@ fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTrans
                     .map_or_else(AffineTransform::identity, |geometry| geometry.local_transform.into());
                 match viewport_transform {
                     Some(viewport_transform) => {
-                        let location = absolute_rect_or_default(rows, current);
+                        let location = page_rect_or_default(rows, current).location().on_page();
                         multiply_affine(
                             element_transform.translated(location.x.to_float(), location.y.to_float()),
                             viewport_transform,
@@ -329,7 +342,11 @@ pub fn svg_text_content_element_character_cells(
     element: &NodeCell,
 ) -> Vec<FfiSvgTextCharacterCell> {
     let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
-    hooks::prepare_geometry_read(&mut main_thread, element, GeometryRead::SVGTextContentElementTextQuery);
+    update_layout_if_needed_for_node(
+        &mut main_thread,
+        element,
+        UpdateLayoutReason::SVGTextContentElementTextQuery,
+    );
     let Some(host) = host_of(&main_thread, element) else {
         return Vec::new();
     };
@@ -342,21 +359,4 @@ pub fn svg_text_content_element_character_cells(
             .flatten()
             .map_or_else(Vec::new, |cells| cells.to_vec())
     })
-}
-
-/// Writes the matrix that getCTM() answers for `element` to `out`, for C++, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_graphics_element_get_ctm(element: &NodeCell, out: &mut FfiAffineTransform) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let Some(ctm) =
-        (unsafe { svg_graphics_element_get_ctm(crate::dom::bindings::OnMainThreadByContract::new(), element) })
-    else {
-        return false;
-    };
-    *out = ctm.into();
-    true
 }

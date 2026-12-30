@@ -19,7 +19,7 @@ if (APPLE AND NOT CMAKE_OSX_SYSROOT)
 endif()
 
 project(ladybird
-    VERSION 0.5.1
+    VERSION 0.5.2
     LANGUAGES C CXX
     DESCRIPTION "Doggirl Web Browser"
     HOMEPAGE_URL "https://github.com/dappermint/doggirl"
@@ -126,6 +126,9 @@ endif()
 # No utilities or tests in these configs
 if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS))
     add_subdirectory(Utilities)
+    if (UNIX)
+        add_subdirectory(Meta/AllocationReplay EXCLUDE_FROM_ALL)
+    endif()
 
     include(CTest)
     if (BUILD_TESTING)

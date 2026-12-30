@@ -1,101 +1,89 @@
 /*
  * Copyright (c) 2022, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Node.h>
+#include <LibWeb/HTML/EventNames.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/UIEvents/EventNames.h>
+#include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/UIEvents/UIEvent.h>
 
 namespace Web::UIEvents {
 
-GC_DEFINE_ALLOCATOR(UIEvent);
-
-GC::Ref<UIEvent> UIEvent::create(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return GC::Heap::the().allocate<UIEvent>(event_name, time_stamp);
-}
-
-GC::Ref<UIEvent> UIEvent::create(Utf16FlyString const& event_name, UIEventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return GC::Heap::the().allocate<UIEvent>(event_name, event_init, time_stamp);
-}
-
-GC::Ref<UIEvent> UIEvent::create(Utf16String const& event_name, UIEventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return GC::Heap::the().allocate<UIEvent>(Utf16FlyString::from_utf16(event_name.utf16_view()), event_init, time_stamp);
-}
-
-UIEvent::UIEvent(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : Event(event_name, time_stamp)
-{
-}
-
-UIEvent::UIEvent(Utf16FlyString const& event_name, UIEventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : Event(event_name, event_init, time_stamp)
-    , m_view(event_init.view)
-    , m_detail(event_init.detail)
-{
-    // NB: The Rust bindings of UIEvent read the detail at this offset into the cell.
-    static_assert(offsetof(UIEvent, m_detail) == DOM::RustFFI::UI_EVENT_DETAIL_OFFSET);
-}
-
-UIEvent::~UIEvent() = default;
-
-void UIEvent::visit_edges(GC::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_view);
-}
-
-extern "C" {
+// Laid out as UserInputEventData in Bindings/Rust/src/ui_events/ui_event.rs.
+struct UserInputEventData {
+    UIEventData ui_event;
+    FlatPtr input_type_name;
+};
 
 // Called by Bindings/Rust/src/ui_events/ui_event.rs.
-WEB_API HTML::WindowProxy* web_ui_events_ui_event_view(UIEvent*);
-WEB_API u32 web_ui_events_ui_event_which(UIEvent*);
-WEB_API void web_ui_events_ui_event_init(UIEvent*, FlatPtr type, bool bubbles, bool cancelable, HTML::WindowProxy* view, i32 detail);
+extern "C" void web_ui_events_prepare_user_input_event(DOM::Node* target, DOM::RustFFI::UserInputEventType, DOM::RustFFI::InputType, UserInputEventData*);
 
-HTML::WindowProxy* web_ui_events_ui_event_view(UIEvent* event)
+UIEventData ui_event_data(Utf16FlyString const& type, UIEventInit const& event_init)
 {
-    return event->view().ptr();
+    return {
+        .type = type.raw_identity(),
+        .view = event_init.view,
+        .detail = event_init.detail,
+        .bubbles = event_init.bubbles,
+        .cancelable = event_init.cancelable,
+        .composed = event_init.composed,
+    };
 }
 
-u32 web_ui_events_ui_event_which(UIEvent* event)
+static Utf16FlyString const& user_input_event_type(DOM::RustFFI::UserInputEventType type)
 {
-    return event->which();
+    using Type = DOM::RustFFI::UserInputEventType;
+    switch (type) {
+    case Type::Keydown:
+        return EventNames::keydown;
+    case Type::Keypress:
+        return EventNames::keypress;
+    case Type::Keyup:
+        return EventNames::keyup;
+    case Type::TextInput:
+        return EventNames::textInput;
+    case Type::BeforeInput:
+        return EventNames::beforeinput;
+    case Type::Input:
+        return HTML::EventNames::input;
+    case Type::CompositionStart:
+        return EventNames::compositionstart;
+    case Type::CompositionUpdate:
+        return EventNames::compositionupdate;
+    case Type::CompositionEnd:
+        return EventNames::compositionend;
+    }
+    VERIFY_NOT_REACHED();
 }
 
-void web_ui_events_ui_event_init(UIEvent* event, FlatPtr type, bool bubbles, bool cancelable, HTML::WindowProxy* view, i32 detail)
+void web_ui_events_prepare_user_input_event(DOM::Node* target, DOM::RustFFI::UserInputEventType type, DOM::RustFFI::InputType input_type, UserInputEventData* data)
 {
-    event->initialize_ui_event(Utf16FlyString { Utf16String::from_raw(type) }, bubbles, cancelable, view, detail);
-}
-}
-
-}
-
-namespace Web::UIEvents {
-
-extern "C" {
-
-// Called by the Rust bindings of UIEvent, see Bindings/Rust/src/ui_events/ui_event.rs, which lend the type.
-WEB_API UIEvent* web_ui_events_ui_event_create_for_constructor(FlatPtr type, bool bubbles, bool cancelable, bool composed, HTML::WindowProxy* view, i32 detail, HighResolutionTime::DOMHighResTimeStamp time_stamp);
-
-UIEvent* web_ui_events_ui_event_create_for_constructor(FlatPtr type, bool bubbles, bool cancelable, bool composed, HTML::WindowProxy* view, i32 detail, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    auto type_string = Utf16String::from_raw(type);
+    using Type = DOM::RustFFI::UserInputEventType;
     UIEventInit event_init;
-    event_init.bubbles = bubbles;
-    event_init.cancelable = cancelable;
-    event_init.composed = composed;
-    event_init.detail = detail;
-    event_init.view = view;
-    auto event = UIEvent::create(Utf16FlyString::from_utf16(type_string.utf16_view()), event_init, time_stamp);
-    // https://dom.spec.whatwg.org/#dom-event-istrusted
-    // When an event is created the attribute must be initialized to false.
-    event->set_is_trusted(false);
-    return event.ptr();
-}
+    event_init.bubbles = true;
+    // https://w3c.github.io/uievents/#event-type-compositionstart
+    //   Bubbles: Yes, Cancelable: Yes
+    // https://w3c.github.io/uievents/#event-type-compositionupdate
+    //   Bubbles: Yes, Cancelable: No
+    // https://w3c.github.io/uievents/#event-type-compositionend
+    //   Bubbles: Yes, Cancelable: No
+    event_init.cancelable = type != Type::Input && type != Type::CompositionUpdate && type != Type::CompositionEnd;
+    // INTEROP: Other browsers also mark composition events as composed. So, they cross shadow boundaries, like the
+    //          keyboard events they accompany.
+    event_init.composed = true;
+    if (type == Type::TextInput || type == Type::CompositionStart || type == Type::CompositionUpdate || type == Type::CompositionEnd)
+        event_init.view = target->document().navigable()->active_window_proxy();
+    *data = {
+        .ui_event = ui_event_data(user_input_event_type(type), event_init),
+        .input_type_name = type == DOM::RustFFI::UserInputEventType::BeforeInput ? InputTypes::input_type_name(input_type) : 0,
+    };
 }
 
 }

@@ -8,11 +8,12 @@
 
 use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
 
+use super::object_memory::ObjectKind;
 use super::state::ContextState;
 use super::web_gl_object::WebGLObject;
 use super::web_gl_renderbuffer::WebGLRenderbuffer;
 use super::web_gl_texture::WebGLTexture;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 
 #[derive(Clone, Copy, Trace)]
 pub(crate) struct Attachment {
@@ -27,6 +28,7 @@ pub(crate) struct Attachment {
 }
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WebGLFramebuffer {
     object: WebGLObject,
     attachments: GcRefCell<Vec<Attachment>>,
@@ -36,13 +38,15 @@ impl Wrappable for WebGLFramebuffer {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
     }
-}
 
-impl Inherits<WebGLObject> for WebGLFramebuffer {
-    fn parent(&self) -> &WebGLObject {
-        &self.object
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.object.finalize(ObjectKind::Framebuffer);
     }
 }
+
+inherits!(WebGLFramebuffer, WebGLObject, object);
 
 impl WebGLFramebuffer {
     pub(crate) fn create(vm: &Vm, context: &ContextState, handle: u32) -> Ref<Self> {

@@ -6,40 +6,37 @@
 
 //! %Temporal.PlainDateTime.prototype%.
 
-use ak::Utf16String;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     RoundingMode, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
 use crate::runtime::big_int::BigInt;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::date_time_format::{FormattableDateTime, format_date_time};
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionRequired, create_date_time_format};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::{
     ArithmeticOperation, DateType, DurationOperation, SecondsPrecision, ShowCalendar, Unit, UnitDefault, UnitGroup,
-    UnitValue, get_temporal_disambiguation_option, get_temporal_fractional_second_digits_option,
-    get_temporal_overflow_option, get_temporal_show_calendar_name_option, get_temporal_unit_valued_option,
-    is_partial_temporal_object, iso_date_to_fields, maximum_temporal_duration_rounding_increment,
-    temporal_unit_to_string, to_seconds_string_precision_record, validate_temporal_rounding_increment,
-    validate_temporal_unit_value,
+    UnitValue, get_options_or_string_option, get_temporal_disambiguation_option,
+    get_temporal_fractional_second_digits_option, get_temporal_overflow_option, get_temporal_show_calendar_name_option,
+    get_temporal_unit_valued_option, is_partial_temporal_object, iso_date_to_fields,
+    maximum_temporal_duration_rounding_increment, temporal_unit_to_string, to_seconds_string_precision_record,
+    validate_temporal_rounding_increment, validate_temporal_unit_value,
 };
 use crate::runtime::temporal::calendar::{
-    CalendarDate, CalendarField, CalendarFieldListOrPartial, calendar_equals, calendar_iso_to_date,
+    CalendarDate, CalendarFieldListOrPartial, DATE_FIELDS, TIME_FIELDS, calendar_equals, calendar_iso_to_date,
     calendar_merge_fields, prepare_calendar_fields, to_temporal_calendar_identifier,
 };
 use crate::runtime::temporal::plain_date::create_temporal_date;
@@ -53,24 +50,20 @@ use crate::runtime::temporal::time_zone::{get_epoch_nanoseconds_for, to_temporal
 use crate::runtime::temporal::zoned_date_time::create_temporal_zoned_date_time;
 use crate::utf16::Utf16View;
 
-// 5.3 Properties of the Temporal.PlainDateTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-plaindatetime-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct PlainDateTimePrototype {
-    base: Object,
-}
+pub(crate) static HOUR_GETTER: RawNativeFunctionPointer = raw_native!(PlainDateTimePrototype::hour_getter);
+pub(crate) static MINUTE_GETTER: RawNativeFunctionPointer = raw_native!(PlainDateTimePrototype::minute_getter);
+pub(crate) static SECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainDateTimePrototype::second_getter);
+pub(crate) static MILLISECOND_GETTER: RawNativeFunctionPointer =
+    raw_native!(PlainDateTimePrototype::millisecond_getter);
+pub(crate) static MICROSECOND_GETTER: RawNativeFunctionPointer =
+    raw_native!(PlainDateTimePrototype::microsecond_getter);
+pub(crate) static NANOSECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainDateTimePrototype::nanosecond_getter);
 
-define_object_class!(PlainDateTimePrototype, extends: [Object], methods: {
-    initialize: PlainDateTimePrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 5.3 Properties of the Temporal.PlainDateTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-plaindatetime-prototype-object
+define_prototype!(PlainDateTimePrototype);
 
 fn typed_this_plain_date_time(vm: &Vm) -> ThrowCompletionOr<Gc<PlainDateTime>> {
     typed_this_object::<PlainDateTime>(vm, "Temporal.PlainDateTime")
-}
-
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
 }
 
 /// CalendarISOToDate(plainDateTime.[[Calendar]], plainDateTime.[[ISODateTime]].[[ISODate]]).
@@ -83,28 +76,11 @@ fn calendar_date_of(plain_date_time: &PlainDateTime) -> CalendarDate {
 }
 
 impl PlainDateTimePrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainDateTimePrototype> {
-        realm.create_prototype_object(vm, |_| PlainDateTimePrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 5.3.2 Temporal.PlainDateTime.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.PlainDateTime")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.PlainDateTime");
 
         let define_getter = |name: &PropertyKey, getter| {
             object.define_native_accessor(
@@ -126,21 +102,12 @@ impl PlainDateTimePrototype {
         define_getter(&names.month, raw_native!(PlainDateTimePrototype::month_getter));
         define_getter(&names.monthCode, raw_native!(PlainDateTimePrototype::month_code_getter));
         define_getter(&names.day, raw_native!(PlainDateTimePrototype::day_getter));
-        define_getter(&names.hour, raw_native!(PlainDateTimePrototype::hour_getter));
-        define_getter(&names.minute, raw_native!(PlainDateTimePrototype::minute_getter));
-        define_getter(&names.second, raw_native!(PlainDateTimePrototype::second_getter));
-        define_getter(
-            &names.millisecond,
-            raw_native!(PlainDateTimePrototype::millisecond_getter),
-        );
-        define_getter(
-            &names.microsecond,
-            raw_native!(PlainDateTimePrototype::microsecond_getter),
-        );
-        define_getter(
-            &names.nanosecond,
-            raw_native!(PlainDateTimePrototype::nanosecond_getter),
-        );
+        define_getter(&names.hour, HOUR_GETTER);
+        define_getter(&names.minute, MINUTE_GETTER);
+        define_getter(&names.second, SECOND_GETTER);
+        define_getter(&names.millisecond, MILLISECOND_GETTER);
+        define_getter(&names.microsecond, MICROSECOND_GETTER);
+        define_getter(&names.nanosecond, NANOSECOND_GETTER);
         define_getter(
             &names.dayOfWeek,
             raw_native!(PlainDateTimePrototype::day_of_week_getter),
@@ -231,10 +198,7 @@ impl PlainDateTimePrototype {
         let plain_date_time = typed_this_plain_date_time(vm)?;
 
         // 3. Return plainDateTime.[[Calendar]].
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            plain_date_time.calendar(),
-        )))
+        Ok(Value::from_utf16_string(vm, plain_date_time.calendar()))
     }
 
     // 5.3.4 get Temporal.PlainDateTime.prototype.era, https://tc39.es/proposal-temporal/#sec-get-temporal.plaindatetime.prototype.era
@@ -250,7 +214,7 @@ impl PlainDateTimePrototype {
             return Ok(Value::UNDEFINED);
         };
 
-        Ok(Value::from_string(PrimitiveString::create(vm, result)))
+        Ok(Value::from_utf16_string(vm, result))
     }
 
     // 5.3.5 get Temporal.PlainDateTime.prototype.eraYear, https://tc39.es/proposal-temporal/#sec-get-temporal.plaindatetime.prototype.erayear
@@ -298,10 +262,10 @@ impl PlainDateTimePrototype {
         let plain_date_time = typed_this_plain_date_time(vm)?;
 
         // 3. Return CalendarISOToDate(plainDateTime.[[Calendar]], plainDateTime.[[ISODateTime]].[[ISODate]]).[[MonthCode]].
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_utf16_string(
             vm,
             calendar_date_of(&plain_date_time).month_code,
-        )))
+        ))
     }
 
     // 5.3.9 get Temporal.PlainDateTime.prototype.day, https://tc39.es/proposal-temporal/#sec-get-temporal.plaindatetime.prototype.monthcode
@@ -542,26 +506,12 @@ impl PlainDateTimePrototype {
         fields.nanosecond = Some(f64::from(iso_date_time.time.nanosecond));
 
         // 12. Let partialDateTime be ? PrepareCalendarFields(calendar, temporalDateTimeLike, « YEAR, MONTH, MONTH-CODE, DAY », « HOUR, MINUTE, SECOND, MILLISECOND, MICROSECOND, NANOSECOND », PARTIAL).
-        const CALENDAR_FIELD_NAMES: [CalendarField; 4] = [
-            CalendarField::Year,
-            CalendarField::Month,
-            CalendarField::MonthCode,
-            CalendarField::Day,
-        ];
-        const NON_CALENDAR_FIELD_NAMES: [CalendarField; 6] = [
-            CalendarField::Hour,
-            CalendarField::Minute,
-            CalendarField::Second,
-            CalendarField::Millisecond,
-            CalendarField::Microsecond,
-            CalendarField::Nanosecond,
-        ];
         let partial_date_time = prepare_calendar_fields(
             vm,
             Utf16View::of_string(&calendar),
             &temporal_date_time_like.as_object(),
-            &CALENDAR_FIELD_NAMES,
-            &NON_CALENDAR_FIELD_NAMES,
+            &DATE_FIELDS,
+            &TIME_FIELDS,
             CalendarFieldListOrPartial::Partial,
         )?;
 
@@ -704,8 +654,6 @@ impl PlainDateTimePrototype {
 
     // 5.3.32 Temporal.PlainDateTime.prototype.round ( roundTo ), https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime.prototype.round
     fn round(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-
         let round_to_value = vm.argument(0);
 
         // 1. Let plainDateTime be the this value.
@@ -718,24 +666,12 @@ impl PlainDateTimePrototype {
         }
 
         // 4. If roundTo is a String, then
-        let round_to = if round_to_value.is_string() {
-            // a. Let paramString be roundTo.
-            let param_string = round_to_value;
-
-            // b. Set roundTo to OrdinaryObjectCreate(null).
-            let round_to = Object::create(vm, realm, None);
-
-            // c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
-            round_to
-                .create_data_property_or_throw(vm, &vm.names.smallestUnit, param_string)
-                .must();
-            round_to
-        }
+        //     a. Let paramString be roundTo.
+        //     b. Set roundTo to OrdinaryObjectCreate(null).
+        //     c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
         // 5. Else,
-        else {
-            // a. Set roundTo to ? GetOptionsObject(roundTo).
-            get_options_object(vm, round_to_value)?
-        };
+        //     a. Set roundTo to ? GetOptionsObject(roundTo).
+        let round_to = get_options_or_string_option(vm, round_to_value, &NAMES.smallestUnit)?;
 
         // 6. NOTE: The following steps read options and perform independent validation in alphabetical order
         //    (GetRoundingIncrementOption reads "roundingIncrement" and GetRoundingModeOption reads "roundingMode").
@@ -747,13 +683,12 @@ impl PlainDateTimePrototype {
         let rounding_mode = get_rounding_mode_option(vm, &round_to, RoundingMode::HalfExpand)?;
 
         // 9. Let smallestUnit be ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED).
-        let smallest_unit =
-            get_temporal_unit_valued_option(vm, &round_to, &vm.names.smallestUnit, UnitDefault::Required)?;
+        let smallest_unit = get_temporal_unit_valued_option(vm, &round_to, &NAMES.smallestUnit, UnitDefault::Required)?;
 
         // 10. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME, « DAY »).
         validate_temporal_unit_value(
             vm,
-            &vm.names.smallestUnit,
+            &NAMES.smallestUnit,
             smallest_unit,
             UnitGroup::Time,
             &[UnitValue::Unit(Unit::Day)],
@@ -853,17 +788,17 @@ impl PlainDateTimePrototype {
 
         // 8. Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", UNSET).
         let smallest_unit =
-            get_temporal_unit_valued_option(vm, &resolved_options, &vm.names.smallestUnit, UnitDefault::Unset)?;
+            get_temporal_unit_valued_option(vm, &resolved_options, &NAMES.smallestUnit, UnitDefault::Unset)?;
 
         // 9. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
 
         // 10. If smallestUnit is HOUR, throw a RangeError exception.
         if smallest_unit == UnitValue::Unit(Unit::Hour) {
             return vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::OptionIsNotValidValue,
-                &[&temporal_unit_to_string(Unit::Hour), &vm.names.smallestUnit],
+                &[&temporal_unit_to_string(Unit::Hour), &NAMES.smallestUnit],
             );
         }
 
@@ -884,7 +819,7 @@ impl PlainDateTimePrototype {
         }
 
         // 14. Return ISODateTimeToString(result, plainDateTime.[[Calendar]], precision.[[Precision]], showCalendar).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &iso_date_time_to_string(
                 &result,
@@ -920,7 +855,7 @@ impl PlainDateTimePrototype {
 
         // 4. Return ? FormatDateTime(dateFormat, plainDateTime).
         let formatted = format_date_time(vm, &date_format, &FormattableDateTime::PlainDateTime(plain_date_time))?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 5.3.36 Temporal.PlainDateTime.prototype.toJSON ( ), https://tc39.es/proposal-temporal/#sec-temporal.plaindatetime.prototype.tojson
@@ -930,7 +865,7 @@ impl PlainDateTimePrototype {
         let plain_date_time = typed_this_plain_date_time(vm)?;
 
         // 3. Return ISODateTimeToString(plainDateTime.[[ISODateTime]], plainDateTime.[[Calendar]], AUTO, AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &iso_date_time_to_string(
                 &plain_date_time.iso_date_time(),

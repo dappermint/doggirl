@@ -1,0 +1,84 @@
+<!doctype html>
+<script src="../include.js"></script>
+<style>
+    @font-face { font-family: Ahem; src: url("../../../Ref/data/fonts/Ahem.ttf"); }
+    #words { font: 10px/16px Ahem; width: 50px; }
+</style>
+<div id="words">ab cd ef gh ij</div>
+<script>
+    promiseTest(async () => {
+        await document.fonts.load("10px Ahem");
+        const box = document.getElementById("words");
+        const text = box.firstChild;
+        const range = document.createRange();
+        function positions() {
+            const origin = box.getBoundingClientRect();
+            const words = [];
+            for (const match of text.data.matchAll(/\S+/g)) {
+                range.setStart(text, match.index);
+                range.setEnd(text, match.index + match[0].length);
+                const rect = range.getBoundingClientRect();
+                const line = Math.round((rect.top - origin.top) / 16);
+                words.push(`${line}:${rect.left - origin.left}`);
+            }
+            println(words.join(" "));
+        }
+
+        // Two words and the space between them fit exactly.
+        positions();
+        // Only the space inside the first line contributes to its width.
+        for (const offset of [2, 5]) {
+            range.setStart(text, offset);
+            range.setEnd(text, offset + 1);
+            println(`space at ${offset}: ${range.getBoundingClientRect().width}`);
+        }
+
+        box.style.width = "49px";
+        text.data = "ab cd ef gh ij kl";
+        positions();
+        text.data = "ab cd ef gh ij";
+        box.style.width = "50px";
+        box.style.textIndent = "20px hanging";
+        positions();
+        box.style.textIndent = "";
+        text.data = "ab cd ef gh";
+        positions();
+        box.style.textAlign = "right";
+        text.data = "ab cd ef";
+        positions();
+
+        // A word wider than the line overflows unless it can break internally.
+        box.style.textAlign = "";
+        text.data = "abcdef gh";
+        range.setStart(text, 0);
+        range.setEnd(text, 6);
+        println(`unbroken: ${range.getBoundingClientRect().width}`);
+
+        // There is room for the first letter of the next word, but the whole word fits on a fresh line.
+        box.style.width = "49px";
+        text.data = "ab cd ef";
+        for (const wrap of ["anywhere", "break-word"]) {
+            box.style.overflowWrap = wrap;
+            positions();
+        }
+
+        // Only the overflowing word's own soft wraps can keep a prefix on the line.
+        box.style.overflowWrap = "";
+        box.style.wordBreak = "break-all";
+        box.style.width = "40px";
+        text.data = "abc d ef";
+        positions();
+        text.data = "ab cd";
+        range.setStart(text, 3);
+        range.setEnd(text, text.length);
+        println(`break-all: ${Array.from(range.getClientRects(), rect => rect.width).join(" ")}`);
+
+        box.style.wordBreak = "";
+        box.style.width = "50px";
+        box.style.overflowWrap = "anywhere";
+        text.data = "ab cd efghij";
+        range.setStart(text, 6);
+        range.setEnd(text, text.length);
+        println(`long word: ${Array.from(range.getClientRects(), rect => rect.width).join(" ")}`);
+    });
+</script>

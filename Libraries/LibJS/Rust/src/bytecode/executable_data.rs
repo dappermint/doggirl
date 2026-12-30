@@ -6,22 +6,27 @@
 
 //! Compiled bytecode together with everything needed to run it, as owned Rust values.
 
+#[cfg(not(test))]
+use core::sync::atomic::Ordering;
 #[cfg(all(not(test), feature = "jit"))]
-use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 #[cfg(all(not(test), feature = "jit"))]
 use std::sync::{Mutex, PoisonError};
 
 use ak::Utf16String;
 use libjs_abi::ClassElementKind;
+use num_bigint::BigInt;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
-use super::operand::IdentifierTableIndex;
+use super::operand::{IdentifierTableIndex, StringTableIndex};
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
+#[cfg(not(test))]
+use crate::interpreter::vm::Vm;
 use crate::layout::buffer::BlockSlice;
 use crate::slice_block::SliceBlock;
 
@@ -49,8 +54,8 @@ pub enum ConstantValue {
     Undefined,
     Empty,
     String(Utf16String),
-    /// The text of the literal, boxed once more so that a constant takes 16 bytes: a BigInt literal is rare.
-    BigInt(Box<Box<str>>),
+    /// Boxed to keep constants at 16 bytes, as BigInts are rare.
+    BigInt(Box<BigInt>),
     /// A VM-specific well-known symbol resolved when the Executable is materialized.
     WellKnownSymbol(WellKnownSymbolKind),
     /// A NativeJavaScriptBackedFunction intrinsic resolved when the Executable is materialized.
@@ -77,9 +82,33 @@ pub struct EnvironmentLayout {
     pub names: indexmap::IndexSet<ak::Utf16FlyString, foldhash::quality::RandomState>,
     pub flags: smallvec::SmallVec<[u8; 8]>,
     pub is_catch_environment: bool,
+    /// One bit per binding: whether environments with this layout can have it assigned after it got its first value
+    /// that is not undefined. The code that creates such an environment sets it for the bindings it may store to more
+    /// than once. Every other store sets it before it first runs: linking code sets it for the bindings of the code
+    /// around it that it stores to, and the runtime where it stores to a binding itself. Bindings without a bit may be
+    /// assigned.
+    assigned_bindings: smallvec::SmallVec<[AtomicU64; 1]>,
+    /// Whether JIT code may depend on a binding staying unassigned.
+    #[cfg_attr(test, allow(dead_code))]
+    has_dependent_code: AtomicBool,
+    /// The address of the VM that the assignments are tracked for, or 0 before there is one. A compiled program can run
+    /// in several VMs, but an assignment only invalidates the JIT code of the VM it happens in, so in any other VM all
+    /// bindings may be assigned.
+    #[cfg_attr(test, allow(dead_code))]
+    tracking_vm: AtomicUsize,
 }
 
+/// A binding that code stores to, but that an environment of the code around it has.
+pub type OuterBindingStore = (Arc<EnvironmentLayout>, u32);
+
 impl EnvironmentLayout {
+    /// Starts to keep track of the assignments of all bindings, given which ones may be assigned already.
+    pub(crate) fn track_assignments(&mut self, assigned_bindings: &[u64]) {
+        self.assigned_bindings = (0..self.names.len().div_ceil(64))
+            .map(|word| AtomicU64::new(assigned_bindings.get(word).copied().unwrap_or(0)))
+            .collect();
+    }
+
     pub(crate) fn add_binding(&mut self, name: ak::Utf16FlyString, flags: u8) -> usize {
         let (index, inserted) = self.names.insert_full(name);
         assert!(inserted);
@@ -94,7 +123,65 @@ impl EnvironmentLayout {
         let capacity = self.names.capacity();
         let entries = capacity * size_of::<(ak::Utf16FlyString, usize)>();
         let indices = capacity * (size_of::<usize>() + size_of::<u8>());
-        size_of::<Self>() + entries + indices + if self.flags.spilled() { self.flags.capacity() } else { 0 }
+        let assigned_bindings = if self.assigned_bindings.spilled() {
+            self.assigned_bindings.capacity() * size_of::<AtomicU64>()
+        } else {
+            0
+        };
+        let flags = if self.flags.spilled() { self.flags.capacity() } else { 0 };
+        size_of::<Self>() + entries + indices + assigned_bindings + flags
+    }
+}
+
+#[cfg(not(test))]
+impl EnvironmentLayout {
+    /// Whether the assignments are tracked for `vm`, which they are from now on if there was no VM before.
+    fn tracks_assignments_for(&self, vm: &Vm) -> bool {
+        let vm = core::ptr::from_ref(vm).addr();
+        match self
+            .tracking_vm
+            .compare_exchange(0, vm, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => true,
+            Err(tracking_vm) => tracking_vm == vm,
+        }
+    }
+
+    pub fn binding_may_be_assigned(&self, vm: &Vm, index: usize) -> bool {
+        self.assigned_bindings
+            .get(index / 64)
+            .is_none_or(|word| word.load(Ordering::Relaxed) & (1 << (index % 64)) != 0)
+            || !self.tracks_assignments_for(vm)
+    }
+
+    /// Notes that binding `index` may be assigned from now on, and returns whether JIT code may depend on the opposite.
+    pub fn note_binding_assignment(&self, vm: &Vm, index: usize) -> bool {
+        let Some(word) = self.assigned_bindings.get(index / 64) else {
+            return false;
+        };
+        let bit = 1 << (index % 64);
+        if word.load(Ordering::Relaxed) & bit != 0 || !self.tracks_assignments_for(vm) {
+            return false;
+        }
+        word.fetch_or(bit, Ordering::Relaxed);
+        self.has_dependent_code.load(Ordering::Relaxed)
+    }
+
+    /// Notes that every binding may be assigned from now on, and returns whether JIT code may depend on the opposite for
+    /// one that could not be before.
+    pub fn note_all_binding_assignments(&self, vm: &Vm) -> bool {
+        if !self.tracks_assignments_for(vm) {
+            return false;
+        }
+        let mut has_new_ones = false;
+        for word in &self.assigned_bindings {
+            has_new_ones |= word.swap(u64::MAX, Ordering::Relaxed) != u64::MAX;
+        }
+        has_new_ones && self.has_dependent_code.load(Ordering::Relaxed)
+    }
+
+    pub fn set_has_dependent_code(&self) {
+        self.has_dependent_code.store(true, Ordering::Relaxed);
     }
 }
 
@@ -139,11 +226,62 @@ impl PrecompiledFunction {
 }
 
 /// The value of a field whose initializer is a literal.
+#[derive(Clone)]
 pub enum PendingLiteralValue {
     Number(f64),
     Boolean(bool),
     Null,
     String(Utf16String),
+}
+
+impl PendingLiteralValue {
+    fn external_memory_size(&self) -> usize {
+        match self {
+            Self::String(string) => utf16_string_memory_size(string),
+            _ => 0,
+        }
+    }
+}
+
+/// The value that an instance field of a class starts with.
+pub enum InstanceFieldValue {
+    Undefined,
+    Literal(PendingLiteralValue),
+    /// The initializer, a function of its own, returns the value.
+    ResultOfInitializer,
+}
+
+/// An instance field of a class, in the order of [[Fields]] of the constructor.
+pub struct InstanceField {
+    /// Whether the field has the same name for every evaluation of the class, unlike computed and private names.
+    pub has_fixed_name: bool,
+    pub value: InstanceFieldValue,
+}
+
+/// What the code of a class constructor adds to `this`.
+#[derive(Default)]
+pub struct InstanceElements {
+    pub has_private_methods: bool,
+    pub fields: Vec<InstanceField>,
+}
+
+impl InstanceElements {
+    pub fn is_empty(&self) -> bool {
+        !self.has_private_methods && self.fields.is_empty()
+    }
+
+    pub fn memory_size(&self) -> usize {
+        size_of::<Self>()
+            + self.fields.capacity() * size_of::<InstanceField>()
+            + self
+                .fields
+                .iter()
+                .map(|field| match &field.value {
+                    InstanceFieldValue::Literal(value) => value.external_memory_size(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
 }
 
 pub struct PendingClassElement {
@@ -175,10 +313,10 @@ impl PendingClassBlueprint {
                 .elements
                 .iter()
                 .map(|element| {
-                    let literal_size = match &element.literal_value {
-                        Some(PendingLiteralValue::String(string)) => utf16_string_memory_size(string),
-                        _ => 0,
-                    };
+                    let literal_size = element
+                        .literal_value
+                        .as_ref()
+                        .map_or(0, PendingLiteralValue::external_memory_size);
                     string_size(&element.identifier) + literal_size
                 })
                 .sum::<usize>()
@@ -439,13 +577,13 @@ pub struct ExecutableData {
     pub is_strict: bool,
     /// Shared JIT metadata flags across realms sharing this `ExecutableData` (bit 0: compiled at least once;
     /// bit 1: `captured_binding_loads` is known empty).
+    #[cfg(all(not(test), feature = "jit"))]
     pub(super) jit_flags: AtomicU8,
-    /// Cached bytecode instruction count shared across realms: bit 15 marks an exact count, bits 0..15 hold the
-    /// count saturated to `0x7fff` (0 means uncached).
-    pub(super) cached_instruction_count: AtomicU16,
     /// Whether the code only reads its rest parameter to spread it into calls (CallWithRestArguments), which pass on
     /// the arguments of the frame, so that CreateRestParams creates no array.
     pub rest_parameter_is_only_forwarded: bool,
+    /// Whether a derived constructor always returns the object it got from super() on normal completion.
+    pub returns_object_from_super: bool,
     pub cache_counts: ExecutableCacheCounts,
     pub identifier_table: BlockSlice<ak::Utf16FlyString>,
     /// The names of the local variables, then the names of the arguments.
@@ -457,7 +595,7 @@ pub struct ExecutableData {
     #[cfg(all(not(test), feature = "jit"))]
     pub(super) shared_jit_learning: AtomicPtr<Mutex<SharedJitLearning>>,
     /// What linking reads, and nothing after it (see [`ExecutableData::release_link_inputs()`]).
-    pub property_key_table: BlockSlice<crate::runtime::property_key::NonSymbolPropertyKey>,
+    pub property_key_table: BlockSlice<ak::Utf16FlyString>,
     pub constants: BlockSlice<ConstantValue>,
     pub shared_function_data: BlockSlice<PendingSharedFunctionData>,
     pub class_blueprints: BlockSlice<PendingClassBlueprint>,
@@ -489,6 +627,14 @@ impl Drop for ExecutableData {
     }
 }
 
+/// One string of a tagged template. It has no cooked value if it has an invalid escape.
+pub struct TemplateString {
+    pub cooked: Option<StringTableIndex>,
+    pub raw: StringTableIndex,
+}
+
+pub type TemplateStrings = Box<[TemplateString]>;
+
 /// The parts of code that few codes have.
 #[derive(Default)]
 pub(super) struct RareExecutableData {
@@ -498,28 +644,34 @@ pub(super) struct RareExecutableData {
     pub(super) strict_ranges: Box<[StrictRange]>,
     pub(super) string_table: Box<[ak::Utf16FlyString]>,
     pub(super) binding_names: Box<[IdentifierTableIndex]>,
-    pub(super) template_object_cache_count: u32,
+    pub(super) template_strings: BlockSlice<TemplateStrings>,
     pub(super) object_property_iterator_cache_count: u32,
     pub(super) environment_layouts: BlockSlice<Option<Arc<EnvironmentLayout>>>,
+    /// Without duplicates. Only linking reads them.
+    pub(super) outer_binding_stores: Box<[OuterBindingStore]>,
 }
 
 impl RareExecutableData {
     pub(super) fn boxed_if_any(self) -> Option<Box<Self>> {
-        let is_empty = self.exception_handlers.is_empty()
+        (!self.is_empty()).then(|| Box::new(self))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exception_handlers.is_empty()
             && self.strict_ranges.is_empty()
             && self.string_table.is_empty()
             && self.binding_names.is_empty()
-            && self.template_object_cache_count == 0
+            && self.template_strings.is_empty()
             && self.object_property_iterator_cache_count == 0
-            && self.environment_layouts.is_empty();
-        (!is_empty).then(|| Box::new(self))
+            && self.environment_layouts.is_empty()
+            && self.outer_binding_stores.is_empty()
     }
 }
 
 fn constant_memory_size(constant: &ConstantValue) -> usize {
     match constant {
         ConstantValue::String(string) => utf16_string_memory_size(string),
-        ConstantValue::BigInt(literal) => size_of::<Box<str>>() + literal.len(),
+        ConstantValue::BigInt(bigint) => size_of::<BigInt>() + bigint.bits().div_ceil(8) as usize,
         _ => 0,
     }
 }
@@ -534,10 +686,11 @@ unsafe impl crate::gc::lint_markers::HoldsNoCells for ExecutableData {}
 unsafe impl crate::gc::lint_markers::HoldsNoCells for RareExecutableData {}
 
 impl ExecutableData {
-    pub fn template_object_cache_count(&self) -> u32 {
+    /// The strings of each tagged template in the code.
+    pub fn template_strings(&self) -> &[TemplateStrings] {
         self.rare_data
             .as_deref()
-            .map_or(0, |rare_data| rare_data.template_object_cache_count)
+            .map_or(&[], |rare_data| &rare_data.template_strings)
     }
 
     pub fn object_property_iterator_cache_count(&self) -> u32 {
@@ -545,15 +698,15 @@ impl ExecutableData {
             .as_deref()
             .map_or(0, |rare_data| rare_data.object_property_iterator_cache_count)
     }
+}
 
+#[cfg(all(not(test), feature = "jit"))]
+impl ExecutableData {
     const JIT_FLAG_WAS_COMPILED: u8 = 1 << 0;
     const JIT_FLAG_CAPTURED_BINDINGS_EMPTY: u8 = 1 << 1;
     const JIT_FLAG_HAS_TEMPLATE: u8 = 1 << 2;
     const JIT_FLAG_TEMPLATE_REQUIRES_PROFILING: u8 = 1 << 3;
     const JIT_FLAG_TEMPLATE_SKIPPED: u8 = 1 << 4;
-    const INSTRUCTION_COUNT_EXACT_BIT: u16 = 1 << 15;
-    const INSTRUCTION_COUNT_MASK: u16 = !Self::INSTRUCTION_COUNT_EXACT_BIT;
-
     pub fn was_jit_compiled(&self) -> bool {
         self.jit_flags.load(Ordering::Relaxed) & Self::JIT_FLAG_WAS_COMPILED != 0
     }
@@ -575,7 +728,6 @@ impl ExecutableData {
         }
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn shared_jit_learning(&self) -> Option<&Mutex<SharedJitLearning>> {
         let ptr = self.shared_jit_learning.load(Ordering::Acquire);
         if ptr.is_null() {
@@ -586,7 +738,6 @@ impl ExecutableData {
         }
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn ensure_shared_jit_learning(&self) -> &Mutex<SharedJitLearning> {
         if let Some(learning) = self.shared_jit_learning() {
             return learning;
@@ -610,7 +761,6 @@ impl ExecutableData {
         }
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn bytecode_fingerprint(&self) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for &byte in &*self.bytecode {
@@ -621,7 +771,6 @@ impl ExecutableData {
         hash.wrapping_mul(0x0000_0100_0000_01b3)
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn record_shared_jit_exit_site(
         &self,
         pc: u32,
@@ -635,7 +784,6 @@ impl ExecutableData {
         learning.record_exit_site(pc, kind, bad_shape_size);
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn record_shared_builtin_exit_site(
         &self,
         builtin_fingerprint: u64,
@@ -649,7 +797,6 @@ impl ExecutableData {
         learning.record_builtin_exit_site(builtin_fingerprint, pc, kind);
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn shared_builtin_exit_sites_for(
         &self,
         builtin_fingerprint: u64,
@@ -665,7 +812,6 @@ impl ExecutableData {
             .collect()
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn merge_shared_jit_feedback(
         &self,
         feedback: Option<&crate::bytecode::feedback::ExecutableFeedback>,
@@ -692,28 +838,23 @@ impl ExecutableData {
         learning.merge_feedback(feedback, caches_to_merge);
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn has_jit_template(&self) -> bool {
         self.jit_flags.load(Ordering::Acquire) & Self::JIT_FLAG_HAS_TEMPLATE != 0
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn jit_template_requires_profiling(&self) -> bool {
         self.jit_flags.load(Ordering::Acquire) & Self::JIT_FLAG_TEMPLATE_REQUIRES_PROFILING != 0
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn jit_template_skipped(&self) -> bool {
         self.jit_flags.load(Ordering::Relaxed) & Self::JIT_FLAG_TEMPLATE_SKIPPED != 0
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn mark_jit_template_skipped(&self) {
         self.jit_flags
             .fetch_or(Self::JIT_FLAG_TEMPLATE_SKIPPED, Ordering::Relaxed);
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn jit_template(&self) -> Option<Arc<crate::jit::template::JitTemplate>> {
         if !self.has_jit_template() {
             return None;
@@ -723,7 +864,6 @@ impl ExecutableData {
         learning.jit_template.clone()
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn set_jit_template(&self, template: Arc<crate::jit::template::JitTemplate>) {
         let requires_profiling = template.requires_profiling_calls();
         {
@@ -749,7 +889,6 @@ impl ExecutableData {
         }
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn clear_jit_template(&self) {
         if !self.has_jit_template() {
             return;
@@ -764,7 +903,6 @@ impl ExecutableData {
         }
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn cached_captured_binding_loads(
         &self,
     ) -> Option<Arc<[(libjs_jit::bytecode::EnvironmentCoordinate, u32)]>> {
@@ -773,7 +911,6 @@ impl ExecutableData {
         learning.captured_binding_loads.clone()
     }
 
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn set_cached_captured_binding_loads(
         &self,
         loads: Arc<[(libjs_jit::bytecode::EnvironmentCoordinate, u32)]>,
@@ -784,44 +921,9 @@ impl ExecutableData {
             .unwrap_or_else(PoisonError::into_inner);
         Arc::clone(learning.captured_binding_loads.get_or_insert(loads))
     }
+}
 
-    /// Cached `(count, is_exact)` bytecode instruction count shared across realms.
-    pub fn cached_instruction_count(&self) -> (u32, bool) {
-        let raw = self.cached_instruction_count.load(Ordering::Relaxed);
-        (
-            u32::from(raw & Self::INSTRUCTION_COUNT_MASK),
-            raw & Self::INSTRUCTION_COUNT_EXACT_BIT != 0,
-        )
-    }
-
-    /// Updates the shared bytecode instruction count cache if `exact` or `count` exceeds what was cached.
-    pub fn update_cached_instruction_count(&self, count: u32, exact: bool) {
-        let clamped = count.min(u32::from(Self::INSTRUCTION_COUNT_MASK)) as u16;
-        let encoded = if exact && count <= u32::from(Self::INSTRUCTION_COUNT_MASK) {
-            clamped | Self::INSTRUCTION_COUNT_EXACT_BIT
-        } else {
-            clamped
-        };
-        let mut current = self.cached_instruction_count.load(Ordering::Relaxed);
-        loop {
-            let current_exact = current & Self::INSTRUCTION_COUNT_EXACT_BIT != 0;
-            let current_count = current & Self::INSTRUCTION_COUNT_MASK;
-            let new_exact = encoded & Self::INSTRUCTION_COUNT_EXACT_BIT != 0;
-            if current_exact || (!new_exact && clamped <= current_count) {
-                return;
-            }
-            match self.cached_instruction_count.compare_exchange_weak(
-                current,
-                encoded,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
+impl ExecutableData {
     /// Sorted by start offset, and not overlapping.
     pub fn exception_handlers(&self) -> &[ExceptionHandler] {
         self.rare_data
@@ -840,14 +942,18 @@ impl ExecutableData {
         self.rare_data.as_deref().map_or(&[], |data| &data.environment_layouts)
     }
 
+    /// The bindings of the environments around the code that it stores to.
+    pub fn outer_binding_stores(&self) -> &[OuterBindingStore] {
+        self.rare_data.as_deref().map_or(&[], |data| &data.outer_binding_stores)
+    }
+
     pub fn string_table(&self) -> &[ak::Utf16FlyString] {
         self.rare_data
             .as_deref()
             .map_or(&[], |rare_data| &rare_data.string_table)
     }
 
-    /// The names of the bindings that instructions have the coordinates of, in the order of those instructions, if
-    /// bytecode gets dumped.
+    /// For bytecode dumps, the names of the bindings addressed by coordinate or import index, in instruction order.
     pub fn binding_names(&self) -> &[IdentifierTableIndex] {
         self.rare_data
             .as_deref()
@@ -866,7 +972,7 @@ impl ExecutableData {
                     column: 0,
                 };
             }
-            let position = self.position_source.lines.position(entry.source_offset.0);
+            let position = self.position_source.position(entry.source_offset.0);
             SourceMapEntry {
                 bytecode_offset: entry.bytecode_offset,
                 line: position.line,
@@ -886,7 +992,14 @@ impl ExecutableData {
                     + size_of_val(&*rare_data.strict_ranges)
                     + size_of_val(&*rare_data.string_table)
                     + size_of_val(&*rare_data.binding_names)
+                    + size_of_val(&*rare_data.template_strings)
+                    + rare_data
+                        .template_strings
+                        .iter()
+                        .map(|strings| size_of_val(&**strings))
+                        .sum::<usize>()
                     + size_of_val(&*rare_data.environment_layouts)
+                    + size_of_val(&*rare_data.outer_binding_stores)
                     + rare_data
                         .environment_layouts
                         .iter()
@@ -934,6 +1047,10 @@ impl ExecutableData {
         self.class_blueprints = BlockSlice::empty();
         if let Some(data) = self.rare_data.as_mut() {
             data.environment_layouts = BlockSlice::empty();
+            data.outer_binding_stores = Box::default();
+            if data.is_empty() {
+                self.rare_data = None;
+            }
         }
         self.link_tables = SliceBlock::empty();
     }

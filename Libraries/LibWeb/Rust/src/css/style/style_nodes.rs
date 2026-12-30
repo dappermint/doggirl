@@ -11,13 +11,15 @@
 //! Tree scopes are numbered per document, with zero naming the document's own scope. A scope is never numbered twice, so
 //! a sheet detached with an identity that has been retired detaches nothing rather than something else.
 
+use crate::dom::entry_node::EntryHost;
+use crate::fast_hash::FastSet;
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 
 use libgc_api::Visitor;
 use libgc_api::capi::GCVisitor;
 
+use super::sheet_input::host_of;
 use super::tree::{StyleNodeID, TreeScopeID};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -25,8 +27,6 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::{NodeRef, RawNullableNodeRef};
 use crate::editing::document_editing::WeakNode;
 use crate::render_state::DocumentHost;
-
-crate::stage::main_thread_ffi_entries!();
 
 unsafe extern "C" {
     /// Publishes what the attributes of `element`, an SVG or MathML element, say beyond its style, which its
@@ -47,7 +47,7 @@ pub(crate) struct StyleNodes {
     /// Indexed by the text index of a text node's identity.
     texts: RefCell<Vec<NodeMember>>,
     /// The element identities that left their nodes since a rendering update last took in what the lanes reported.
-    retired_beside_lanes: RefCell<HashSet<u32>>,
+    retired_beside_lanes: RefCell<FastSet<u32>>,
     /// The root each scope numbers, in the order of the scopes, which only grow. The entries of roots that died or moved
     /// to another document are dropped as more scopes are numbered, so that the table stays about as big as the set of
     /// numbered roots alive in it.
@@ -56,11 +56,17 @@ pub(crate) struct StyleNodes {
     tree_scopes_after_last_prune: Cell<usize>,
 }
 
-fn ensure_slot(nodes: &mut Vec<NodeMember>, index: usize) -> &NodeMember {
-    if index >= nodes.len() {
+fn register_node(nodes: &mut Vec<NodeMember>, index: usize, node: NodeRef) {
+    // Fresh identities normally arrive in order. Only fill a gap if a later
+    // identity arrives first, as a shadow root can before an element.
+    if index == nodes.len() {
+        nodes.push(NodeMember::new(node.pointer()));
+        return;
+    }
+    if index > nodes.len() {
         nodes.resize_with(index + 1, NodeMember::null);
     }
-    &nodes[index]
+    nodes[index].set(Some(node.pointer()));
 }
 
 /// Whether the root a scope numbered no longer holds it in `document`. An adopted root gives its scope up, and the
@@ -77,14 +83,13 @@ fn tree_scope_is_retired(document: NodeRef, tree_scope: TreeScopeID, shadow_root
 impl StyleNodes {
     /// Makes `node` the node `style_node` names.
     pub(crate) fn register(&self, style_node: StyleNodeID, node: NodeRef) {
-        let slot_node = Some(node.pointer());
-        match style_node.text_index() {
-            Some(index) => ensure_slot(&mut self.texts.borrow_mut(), index as usize).set(slot_node),
-            None => ensure_slot(&mut self.elements.borrow_mut(), style_node.element_slot()).set(slot_node),
+        if let Some(index) = style_node.text_index() {
+            register_node(&mut self.texts.borrow_mut(), index as usize, node);
+            return;
         }
+        register_node(&mut self.elements.borrow_mut(), style_node.element_slot(), node);
         // NB: An HTML element is neither of the kinds that publish facts here, which most elements are spared asking.
-        if style_node.text_index().is_some()
-            || node.class_id().is_a(NodeClassId::HTMLElement)
+        if node.class_id().is_a(NodeClassId::HTMLElement)
             || !(node.class_id().is_a(NodeClassId::SVGElement) || node.class_id().is_a(NodeClassId::MathMLElement))
         {
             return;
@@ -113,6 +118,12 @@ impl StyleNodes {
         }
     }
 
+    /// The number of element identities the document has a slot for, which every identity of an element, a shadow root
+    /// or the document is less than.
+    pub(super) fn element_slot_count(&self) -> u32 {
+        self.elements.borrow().len() as u32
+    }
+
     pub(crate) fn node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
         let nodes = match style_node.text_index() {
             Some(_) => self.texts.borrow(),
@@ -128,7 +139,7 @@ impl StyleNodes {
     /// The node an identity the render clock's lanes report names, or none where the identity left its node since the
     /// rendering update the lanes follow took them in last: the identity may name another node by now, which the
     /// lanes, on a fork of the render state from before, never saw.
-    fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
+    pub(super) fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
         if self.retired_beside_lanes.borrow().contains(&style_node.raw()) {
             return None;
         }
@@ -179,16 +190,6 @@ impl StyleNodes {
         TreeScopeID(tree_scope)
     }
 
-    /// The shadow root `tree_scope` numbers, while it lives and still belongs to `document`.
-    fn shadow_root_for_tree_scope(&self, document: NodeRef, tree_scope: TreeScopeID) -> Option<NodeRef> {
-        let tree_scopes = self.tree_scopes.borrow();
-        let index = tree_scopes
-            .binary_search_by_key(&tree_scope.0, |entry| entry.tree_scope.0)
-            .ok()?;
-        let shadow_root = tree_scopes[index].shadow_root.get();
-        (!tree_scope_is_retired(document, tree_scope, shadow_root)).then_some(shadow_root?)
-    }
-
     /// The first shadow root numbered after `*tree_scope` and no later than `last`, while it lives and still belongs to
     /// `document`, whose scope it leaves in `*tree_scope`.
     fn next_shadow_root(&self, document: NodeRef, tree_scope: &mut u32, last: u32) -> Option<NodeRef> {
@@ -204,7 +205,7 @@ impl StyleNodes {
             })
     }
 
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+    pub(super) fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: The collector traces while the main thread is stopped, and the main thread never stops while it
         //         changes the tables, as nothing it calls with them borrowed allocates.
         let (elements, texts) = unsafe { (&*self.elements.as_ptr(), &*self.texts.as_ptr()) };
@@ -220,16 +221,10 @@ pub(crate) fn node_for_style_node(document: NodeRef, style_node: u32) -> Option<
     host.engine_memo().style_nodes.node(StyleNodeID::from_raw(style_node)?)
 }
 
-/// Forgets the node `style_node` names in the document of `host`, as it leaves its node.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_unregister_style_node(host: &DocumentHost, style_node: u32) {
-    if let Some(style_node) = StyleNodeID::from_raw(style_node) {
-        host.engine_memo().style_nodes.unregister(host, style_node);
-    }
+/// Forgets the node `style_node` names in `document`, as it leaves its node.
+pub(crate) fn unregister(document: NodeRef, style_node: StyleNodeID) {
+    let host = host_of(document);
+    host.engine_memo().style_nodes.unregister(host, style_node);
 }
 
 /// The node `style_node` names in the document of `host`, or null.
@@ -261,56 +256,10 @@ pub unsafe extern "C" fn style_engine_node_for_lane_style_node(
         .into()
 }
 
-/// The number of element identities the document of `host` has a slot for, which every identity of an element, a shadow
-/// root or the document is less than.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_style_node_slot_count(host: &DocumentHost) -> u32 {
-    host.engine_memo().style_nodes.elements.borrow().len() as u32
-}
-
 /// Forgets the identities that left their nodes, once a rendering update took in what the lanes reported.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_forget_style_nodes_retired_beside_lanes(host: &DocumentHost) {
     host.engine_memo().style_nodes.retired_beside_lanes.borrow_mut().clear();
-}
-
-/// The scope the tree whose root is `document_or_shadow_root` stands in, numbered in the document of `host`, which is
-/// the root's node document, as it first needs one.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `document_or_shadow_root` a live node of its
-/// document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_tree_scope_of(host: &DocumentHost, document_or_shadow_root: &NodeCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: Guaranteed by the caller.
-    let node = unsafe { NodeRef::from_cell(document_or_shadow_root, &main_thread) };
-    host.engine_memo().style_nodes.tree_scope_of(node).0
-}
-
-/// The shadow root `tree_scope` numbers in `document`, the document of `host`, while it lives and still belongs to it,
-/// or null.
-///
-/// # Safety
-///
-/// As for [`style_engine_tree_scope_of`], and the caller roots the shadow root before it next calls into anything that
-/// may collect.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_shadow_root_for_tree_scope(
-    host: &DocumentHost,
-    document: &NodeCell,
-    tree_scope: u32,
-) -> RawNullableNodeRef {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    host.engine_memo()
-        .style_nodes
-        .shadow_root_for_tree_scope(document, TreeScopeID(tree_scope))
-        .into()
 }
 
 /// The last tree scope numbered in the document of `host`, or zero.
@@ -322,27 +271,23 @@ pub extern "C" fn style_engine_last_tree_scope(host: &DocumentHost) -> u32 {
 /// The first shadow root numbered in `document`, the document of `host`, after `*tree_scope` and no later than `last`,
 /// while it lives and still belongs to it, whose scope it leaves in `*tree_scope`, or null once there is none.
 ///
-/// # Safety
-///
-/// As for [`style_engine_shadow_root_for_tree_scope`].
+/// The caller roots the shadow root before it next calls into anything that may collect.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_next_numbered_shadow_root(
-    host: &DocumentHost,
+pub extern "C" fn style_engine_next_numbered_shadow_root(
+    host: EntryHost<'_>,
     document: &NodeCell,
     tree_scope: &mut u32,
     last: u32,
 ) -> RawNullableNodeRef {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (main_thread, host) = host.enter();
+    let document = NodeRef::from_cell(document, &main_thread);
     host.engine_memo()
         .style_nodes
         .next_shadow_root(document, tree_scope, last)
         .into()
 }
 
-/// Visits each node the document of `host` names by a style node identity.
+/// Visits each node the document of `host` names by a style node identity, and the timer of its style engine.
 ///
 /// # Safety
 ///
@@ -352,6 +297,30 @@ pub unsafe extern "C" fn style_engine_next_numbered_shadow_root(
 pub unsafe extern "C" fn style_engine_visit_style_nodes(host: &DocumentHost, visitor: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     host.engine_memo()
-        .style_nodes
         .trace(&mut unsafe { Visitor::from_raw(visitor.cast::<GCVisitor>()) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::node_core::NodeType;
+    use crate::dom::test_tree::node;
+    use crate::stage::MainThread;
+
+    #[test]
+    fn registration_can_leave_a_gap_and_fill_it_later() {
+        let main_thread = MainThread::for_test();
+        let mut nodes = Vec::new();
+        let first = NodeRef::from(node(&main_thread, NodeType::ELEMENT_NODE));
+        let next = NodeRef::from(node(&main_thread, NodeType::ELEMENT_NODE));
+        let later = NodeRef::from(node(&main_thread, NodeType::ELEMENT_NODE));
+        register_node(&mut nodes, 0, first);
+        register_node(&mut nodes, 2, later);
+        assert!(nodes[1].get().is_none());
+        register_node(&mut nodes, 1, next);
+        assert_eq!(nodes.len(), 3);
+        for (slot, expected) in nodes.iter().zip([first, next, later]) {
+            assert!(slot.get() == Some(expected.pointer()));
+        }
+    }
 }

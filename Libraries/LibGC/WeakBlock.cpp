@@ -82,10 +82,11 @@ void WeakBlock::deallocate(WeakImpl* impl)
     m_freelist = impl;
 }
 
-void WeakBlock::sweep()
+bool WeakBlock::sweep()
 {
     if (m_allocated_count == 0)
-        return;
+        return false;
+    bool has_impls_in_use = false;
     for (size_t word = 0; word < BITMAP_WORDS; ++word) {
         u64 bits = m_allocated_bitmap[word];
         if (bits == 0)
@@ -107,12 +108,14 @@ void WeakBlock::sweep()
             }
             if (auto* cell = static_cast<Cell*>(impl.ptr()); cell && !GC::is_marked(cell))
                 impl.set_ptr({}, nullptr);
+            has_impls_in_use = true;
         }
         if (freed_mask != 0) {
             m_allocated_bitmap[word] &= ~freed_mask;
             m_allocated_count -= freed_count;
         }
     }
+    return has_impls_in_use;
 }
 
 }

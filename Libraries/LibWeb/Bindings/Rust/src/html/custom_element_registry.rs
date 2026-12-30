@@ -15,9 +15,9 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, GcRefCell, MarkedVec, Object, PropertyKey,
     Realm, Trace, Value, Vm,
@@ -28,17 +28,20 @@ use crate::bindings::conversions::{CppInterface, sequence_from_js, to_dom_string
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::realm_data::{is_of_another_world, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::{CppDocument, WeakCppDocument};
-use libweb_rust::dom::bindings as dom_bindings;
-use libweb_rust::dom::node_class::NodeClassId;
-use libweb_rust::html::custom_element_registry::{
-    DefinitionFlag, DefinitionName, LifecycleCallback, RawCustomElementDefinition, RawCustomElementRegistry,
+use crate::html::custom_element_algorithms::{
+    construct_autonomous_custom_element_and_report, upgrade_an_element_and_report,
 };
+use crate::html::custom_element_reactions::invoke_callback_reaction;
+use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::strings::BorrowedString;
+use libweb_rust::html::custom_element_registry::{self as engine, LifecycleCallback};
 
 unsafe extern "C" {
     /// The realm of the relevant global object of the global custom element registry of the Document, or null.
@@ -51,17 +54,17 @@ unsafe extern "C" {
 const LIFECYCLE_CALLBACK_COUNT: usize = 9;
 
 /// The property key of the name of the lifecycle callback.
-fn lifecycle_callback_name(vm: &Vm, callback: LifecycleCallback) -> &PropertyKey {
+fn lifecycle_callback_name(callback: LifecycleCallback) -> &'static PropertyKey {
     match callback {
-        LifecycleCallback::ConnectedCallback => &vm.names.connectedCallback,
-        LifecycleCallback::DisconnectedCallback => &vm.names.disconnectedCallback,
-        LifecycleCallback::ConnectedMoveCallback => &vm.names.connectedMoveCallback,
-        LifecycleCallback::AdoptedCallback => &vm.names.adoptedCallback,
-        LifecycleCallback::AttributeChangedCallback => &vm.names.attributeChangedCallback,
-        LifecycleCallback::FormAssociatedCallback => &vm.names.formAssociatedCallback,
-        LifecycleCallback::FormResetCallback => &vm.names.formResetCallback,
-        LifecycleCallback::FormDisabledCallback => &vm.names.formDisabledCallback,
-        LifecycleCallback::FormStateRestoreCallback => &vm.names.formStateRestoreCallback,
+        LifecycleCallback::ConnectedCallback => &NAMES.connectedCallback,
+        LifecycleCallback::DisconnectedCallback => &NAMES.disconnectedCallback,
+        LifecycleCallback::ConnectedMoveCallback => &NAMES.connectedMoveCallback,
+        LifecycleCallback::AdoptedCallback => &NAMES.adoptedCallback,
+        LifecycleCallback::AttributeChangedCallback => &NAMES.attributeChangedCallback,
+        LifecycleCallback::FormAssociatedCallback => &NAMES.formAssociatedCallback,
+        LifecycleCallback::FormResetCallback => &NAMES.formResetCallback,
+        LifecycleCallback::FormDisabledCallback => &NAMES.formDisabledCallback,
+        LifecycleCallback::FormStateRestoreCallback => &NAMES.formStateRestoreCallback,
     }
 }
 
@@ -276,7 +279,7 @@ pub(crate) struct ElementDefinitionOptions {
 }
 
 impl CustomElementRegistry {
-    fn create(vm: &Vm, global_document: Option<CppDocument>, is_scoped: bool) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm, global_document: Option<CppDocument>, is_scoped: bool) -> Ref<Self> {
         allocate(vm, |_| Self {
             global_document,
             is_scoped,
@@ -327,9 +330,9 @@ impl CustomElementRegistry {
         //         their callbacks, and whose script gets their constructors. Script of another world cannot define one,
         //         which would hand the main world a constructor of that world.
         if !wrapper_world_of(vm, cx.realm()).is_main_world() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_utf8("Cannot define a custom element in a world other than the main one"),
+                "Cannot define a custom element in a world other than the main one",
             ));
         }
 
@@ -363,9 +366,9 @@ impl CustomElementRegistry {
         // 4. If this's custom element definition set contains an item with constructor constructor, then throw a
         //    "NotSupportedError" DOMException.
         if this.definition_with_constructor(constructor_object).is_some() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_utf8("The given constructor is already in use by another custom element"),
+                "The given constructor is already in use by another custom element",
             ));
         }
 
@@ -378,9 +381,9 @@ impl CustomElementRegistry {
             let extends = Utf16FlyString::from_utf16_string(&extends);
             // 1. If this's is scoped is true, then throw a "NotSupportedError" DOMException.
             if this.is_scoped {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Cannot define a custom element that extends another in a scoped registry"),
+                    "Cannot define a custom element that extends another in a scoped registry",
                 ));
             }
 
@@ -413,9 +416,9 @@ impl CustomElementRegistry {
 
         // 8. If this's element definition is running is true, then throw a "NotSupportedError" DOMException.
         if this.element_definition_is_running.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_utf8("Cannot recursively define custom elements"),
+                "Cannot recursively define custom elements",
             ));
         }
 
@@ -454,21 +457,18 @@ impl CustomElementRegistry {
         // 16. Append definition to this's custom element definition set.
         this.custom_element_definitions.borrow_mut(vm).push(definition);
 
-        let registry = RawCustomElementRegistry::from_raw(cell_into_abi(*this));
+        let registry = handle_of_registry(*this);
         let upgrade_particular_elements = |document: &CppDocument, name: Option<&Utf16FlyString>| {
-            // SAFETY: The registry, the document and the definition are live.
-            unsafe {
-                dom_bindings::upgrade_particular_elements_within_a_document(
-                    cx,
-                    registry,
-                    DomNode::from_ptr(document.as_ptr())
-                        .expect("a document is a node")
-                        .cell(),
-                    RawCustomElementDefinition::from_raw(definition.as_ptr().cast()),
-                    &local_name,
-                    name,
-                );
-            }
+            // SAFETY: The document is live.
+            let document = unsafe { DomNode::from_ptr(document.as_ptr()) }.expect("a document is a node");
+            dom_bindings::upgrade_particular_elements_within_a_document(
+                cx,
+                registry,
+                document.cell(),
+                handle_of_definition(definition),
+                &local_name,
+                name,
+            );
         };
 
         // 17. If this's is scoped is true, then for each document of this's scoped document set: upgrade particular
@@ -605,14 +605,7 @@ impl CustomElementRegistry {
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-upgrade
     pub(crate) fn upgrade(this: &Ref<Self>, cx: &BrandedCallContext<'_>, root: CppInterface) -> WebIdlResult<()> {
         // 1. For each shadow-including inclusive descendant candidate of root, in shadow-including tree order:
-        // SAFETY: The registry is live.
-        unsafe {
-            dom_bindings::custom_element_registry_upgrade(
-                cx,
-                RawCustomElementRegistry::from_raw(cell_into_abi(*this)),
-                node(&root).cell(),
-            );
-        }
+        dom_bindings::custom_element_registry_upgrade(cx, handle_of_registry(*this), node(&root).cell());
         Ok(())
     }
 
@@ -620,20 +613,12 @@ impl CustomElementRegistry {
     pub(crate) fn initialize(this: &Ref<Self>, cx: &BrandedCallContext<'_>, root: CppInterface) -> WebIdlResult<()> {
         // 1. If this's is scoped is false and either root is a Document node or root's node document's custom element
         //    registry is not this, then throw a "NotSupportedError" DOMException.
-        // SAFETY: The registry is live.
-        let initialized = unsafe {
-            dom_bindings::custom_element_registry_initialize(
-                cx,
-                RawCustomElementRegistry::from_raw(cell_into_abi(*this)),
-                node(&root).cell(),
-            )
-        };
+        let initialized =
+            dom_bindings::custom_element_registry_initialize(cx, handle_of_registry(*this), node(&root).cell());
         if initialized.is_err() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_utf8(
-                    "CustomElementRegistry must either be scoped or the document's custom element registry.",
-                ),
+                "CustomElementRegistry must either be scoped or the document's custom element registry.",
             ));
         }
         Ok(())
@@ -663,7 +648,7 @@ fn definition_attributes_from_constructor(
     };
 
     // 1. Let prototype be ? Get(constructor, "prototype").
-    let prototype_value = constructor.get(vm, &vm.names.prototype)?;
+    let prototype_value = constructor.get(vm, &NAMES.prototype)?;
 
     // 2. If prototype is not an Object, then throw a TypeError exception.
     if !prototype_value.is_object() {
@@ -682,7 +667,7 @@ fn definition_attributes_from_constructor(
         LifecycleCallback::AttributeChangedCallback,
     ] {
         // 1. Let callbackValue be ? Get(prototype, callbackName).
-        let callback_value = prototype.get(vm, lifecycle_callback_name(vm, callback_name))?;
+        let callback_value = prototype.get(vm, lifecycle_callback_name(callback_name))?;
 
         // 2. If callbackValue is not undefined, then set lifecycleCallbacks[callbackName] to the result of converting
         //    callbackValue to the Web IDL Function callback type.
@@ -695,7 +680,7 @@ fn definition_attributes_from_constructor(
     // 5. If lifecycleCallbacks["attributeChangedCallback"] is not null:
     if attributes.lifecycle_callbacks[LifecycleCallback::AttributeChangedCallback as usize].is_some() {
         // 1. Let observedAttributesIterable be ? Get(constructor, "observedAttributes").
-        let observed_attributes_iterable = constructor.get(vm, &vm.names.observedAttributes)?;
+        let observed_attributes_iterable = constructor.get(vm, &NAMES.observedAttributes)?;
 
         // 2. If observedAttributesIterable is not undefined, then set observedAttributes to the result of converting
         //    observedAttributesIterable to a sequence<DOMString>. Rethrow any exceptions from the conversion.
@@ -711,7 +696,7 @@ fn definition_attributes_from_constructor(
 
     // 6. Let disabledFeatures be an empty sequence<DOMString>.
     // 7. Let disabledFeaturesIterable be ? Get(constructor, "disabledFeatures").
-    let disabled_features_iterable = constructor.get(vm, &vm.names.disabledFeatures)?;
+    let disabled_features_iterable = constructor.get(vm, &NAMES.disabledFeatures)?;
 
     // 8. If disabledFeaturesIterable is not undefined, then set disabledFeatures to the result of converting
     //    disabledFeaturesIterable to a sequence<DOMString>. Rethrow any exceptions from the conversion.
@@ -734,7 +719,7 @@ fn definition_attributes_from_constructor(
         .any(|feature| *feature == Utf16String::from_ascii(b"shadow"));
 
     // 11. Let formAssociatedValue be ? Get( constructor, "formAssociated").
-    let form_associated_value = constructor.get(vm, &vm.names.formAssociated)?;
+    let form_associated_value = constructor.get(vm, &NAMES.formAssociated)?;
 
     // 12. Set formAssociated to the result of converting formAssociatedValue to a boolean.
     attributes.form_associated = form_associated_value.to_boolean();
@@ -749,7 +734,7 @@ fn definition_attributes_from_constructor(
             LifecycleCallback::FormStateRestoreCallback,
         ] {
             // 1. Let callbackValue be ? Get(prototype, callbackName).
-            let callback_value = prototype.get(vm, lifecycle_callback_name(vm, callback_name))?;
+            let callback_value = prototype.get(vm, lifecycle_callback_name(callback_name))?;
 
             // 2. If callbackValue is not undefined, then set lifecycleCallbacks[callbackName] to the result of
             //    converting callbackValue to the Web IDL Function callback type.
@@ -763,16 +748,100 @@ fn definition_attributes_from_constructor(
     Ok(attributes)
 }
 
-/// The definition whose cell C++ lends.
-///
-/// # Safety
-///
-/// `definition` must be the live cell of a custom element definition.
-pub(crate) unsafe fn definition_from_abi<'a>(definition: *mut c_void) -> &'a CustomElementDefinition {
-    let definition =
-        NonNull::new(definition.cast::<EmbedderCell<CustomElementDefinition>>()).expect("C++ passes a definition");
-    // SAFETY: Guaranteed by the caller.
-    unsafe { definition.as_ref() }
+/// The definition that libweb_rust holds.
+pub(crate) fn definition_of(definition: engine::CustomElementDefinition) -> DefinitionRef {
+    // SAFETY: The handle is that of a live definition, which libweb_rust has from handle_of_definition().
+    unsafe { DefinitionRef::from_non_null(definition.cell().cast()) }
+}
+
+/// The definition, as libweb_rust holds it.
+pub(crate) fn handle_of_definition(definition: DefinitionRef) -> engine::CustomElementDefinition {
+    // SAFETY: The definition is live.
+    unsafe { engine::CustomElementDefinition::from_cell(definition.as_non_null().cast()) }
+}
+
+/// The registry, as libweb_rust holds it.
+pub(crate) fn handle_of_registry(registry: Ref<CustomElementRegistry>) -> engine::CustomElementRegistry {
+    // SAFETY: The registry is live.
+    unsafe { engine::CustomElementRegistry::from_cell(registry.as_non_null().cast()) }
+}
+
+/// The registry that libweb_rust holds.
+pub(crate) fn registry_of(registry: engine::CustomElementRegistry) -> Ref<CustomElementRegistry> {
+    // SAFETY: The handle is that of a live registry.
+    unsafe { cell_from_abi(registry.cell().as_ptr()) }
+}
+
+/// What libweb_rust has the bindings do for custom elements.
+pub(crate) const HOOKS: engine::CustomElementHooks = engine::CustomElementHooks {
+    registry_is_scoped: |registry| registry_of(registry).is_scoped,
+    append_scoped_document,
+    definition_with_name_and_local_name,
+    definition_name_equals_local_name: |definition| {
+        let definition = definition_of(definition);
+        definition.name == definition.local_name
+    },
+    definition_is_form_associated: |definition| definition_of(definition).form_associated,
+    definition_disables_shadow: |definition| definition_of(definition).disable_shadow,
+    definition_lifecycle_callback: |definition, callback_name| {
+        definition_of(definition).lifecycle_callbacks[callback_name as usize]
+            .as_ref()
+            .map(CallbackFunction::handle)
+    },
+    definition_observes_attribute,
+    upgrade_an_element_and_report,
+    construct_autonomous_custom_element_and_report,
+    invoke_callback_reaction,
+};
+
+/// See [`engine::CustomElementHooks::append_scoped_document`].
+fn append_scoped_document(registry: engine::CustomElementRegistry, document: &NodeCell) {
+    let vm = Vm::of_this_thread();
+    let registry = registry_of(registry);
+    let document = DomNode::from(document);
+    // NB: The set is weak, so the documents that are gone leave it here.
+    let mut documents = registry.scoped_documents.borrow_mut();
+    let mut contains = false;
+    documents.retain(|existing| match existing.get() {
+        Some(existing) => {
+            contains |= existing.as_ptr() == document.as_ptr();
+            true
+        }
+        None => false,
+    });
+    if !contains {
+        // SAFETY: The node is a live Document.
+        documents.push(unsafe { CppDocument::from_raw(document.as_ptr()) }.downgrade(vm));
+    }
+}
+
+/// See [`engine::CustomElementHooks::definition_with_name_and_local_name`].
+fn definition_with_name_and_local_name(
+    registry: engine::CustomElementRegistry,
+    name: BorrowedString<'_>,
+    local_name: BorrowedString<'_>,
+) -> Option<engine::CustomElementDefinition> {
+    // NB: Equal interned strings have the same raw word.
+    registry_of(registry)
+        .custom_element_definitions
+        .borrow()
+        .iter()
+        .find(|definition| {
+            definition.name.raw_identity() == name.raw() && definition.local_name.raw_identity() == local_name.raw()
+        })
+        .map(|definition| handle_of_definition(*definition))
+}
+
+/// See [`engine::CustomElementHooks::definition_observes_attribute`].
+fn definition_observes_attribute(
+    definition: engine::CustomElementDefinition,
+    attribute_name: BorrowedString<'_>,
+) -> bool {
+    // NB: Equal interned strings have the same raw word.
+    definition_of(definition)
+        .observed_attributes
+        .iter()
+        .any(|observed| observed.raw_identity() == attribute_name.raw())
 }
 
 /// A new global custom element registry of the Document.
@@ -787,125 +856,4 @@ pub unsafe extern "C" fn web_rust_custom_element_registry_create_global(document
     // SAFETY: The caller passes a live Document.
     let document = unsafe { CppDocument::from_raw(document) };
     cell_into_abi(CustomElementRegistry::create(vm, Some(document), false))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_custom_element_registry_is_scoped(registry: &InterfaceCell) -> bool {
-    registry.implementation::<CustomElementRegistry>().is_scoped
-}
-
-/// Appends the Document to the scoped document set of the registry.
-///
-/// # Safety
-///
-/// `document` must be a live Document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_registry_append_scoped_document(
-    registry: &InterfaceCell,
-    document: *mut c_void,
-) {
-    let vm = registry.vm();
-    let registry = registry.implementation::<CustomElementRegistry>();
-    // NB: The set is weak, so the documents that are gone leave it here.
-    let mut documents = registry.scoped_documents.borrow_mut();
-    let mut contains = false;
-    documents.retain(|existing| match existing.get() {
-        Some(existing) => {
-            contains |= existing.as_ptr() == document;
-            true
-        }
-        None => false,
-    });
-    if !contains {
-        // SAFETY: The caller passes a live Document.
-        documents.push(unsafe { CppDocument::from_raw(document) }.downgrade(vm));
-    }
-}
-
-/// The definition in the custom element definition set of the registry with the name and the local name, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_custom_element_registry_definition_with_name_and_local_name(
-    registry: &InterfaceCell,
-    name: LentUtf16FlyString<'_>,
-    local_name: LentUtf16FlyString<'_>,
-) -> *mut c_void {
-    let name = name.raw_identity();
-    let local_name = local_name.raw_identity();
-    registry
-        .implementation::<CustomElementRegistry>()
-        .custom_element_definitions
-        .borrow()
-        .iter()
-        .find(|definition| definition.name.raw_identity() == name && definition.local_name.raw_identity() == local_name)
-        .map_or(core::ptr::null_mut(), |definition| definition.as_ptr().cast())
-}
-
-/// The name or the local name of the definition, as a raw AK::Utf16FlyString that it lends.
-///
-/// # Safety
-///
-/// `definition` must be the live cell of a custom element definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_definition_name(
-    definition: *mut c_void,
-    which: DefinitionName,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let definition = unsafe { definition_from_abi(definition) };
-    match which {
-        DefinitionName::Name => definition.name.raw_identity(),
-        DefinitionName::LocalName => definition.local_name.raw_identity(),
-    }
-}
-
-/// The WebIDL::CallbackType of the lifecycle callback of the definition, or null.
-///
-/// # Safety
-///
-/// `definition` must be the live cell of a custom element definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_definition_lifecycle_callback(
-    definition: *mut c_void,
-    callback: LifecycleCallback,
-) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let definition = unsafe { definition_from_abi(definition) };
-    definition.lifecycle_callbacks[callback as usize]
-        .as_ref()
-        .map_or(core::ptr::null_mut(), CallbackFunction::as_ptr)
-}
-
-/// # Safety
-///
-/// `definition` must be the live cell of a custom element definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_definition_flag(
-    definition: *mut c_void,
-    which: DefinitionFlag,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let definition = unsafe { definition_from_abi(definition) };
-    match which {
-        DefinitionFlag::FormAssociated => definition.form_associated,
-        DefinitionFlag::DisableShadow => definition.disable_shadow,
-    }
-}
-
-/// Whether the observed attributes of the definition contain the attribute name.
-///
-/// # Safety
-///
-/// `definition` must be the live cell of a custom element definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_definition_observes_attribute(
-    definition: *mut c_void,
-    attribute_name: LentUtf16FlyString<'_>,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let definition = unsafe { definition_from_abi(definition) };
-    let attribute_name = attribute_name.raw_identity();
-    definition
-        .observed_attributes
-        .iter()
-        .any(|observed| observed.raw_identity() == attribute_name)
 }

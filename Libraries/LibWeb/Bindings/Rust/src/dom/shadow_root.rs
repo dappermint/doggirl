@@ -20,16 +20,15 @@ use crate::animations::document_or_shadow_root;
 use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::world::BrandedCallContext;
-use crate::dom::element::{GetHTMLOptions, relevant_global_object_of_node_document};
+use crate::dom::element::GetHTMLOptions;
 use crate::html::html_insertion::{
     FragmentParserMode, InsertionOptions, filter_and_pre_insert_html, filter_and_set_html,
     fragment_serializing_algorithm_steps, get_trusted_type_compliant_input_for_legacy_sink,
-    html_fragment_serialization,
+    get_trusted_type_compliant_input_for_unsafe_sink, html_fragment_serialization,
 };
 use crate::html::sanitizer::SetHTMLOptions;
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
 use crate::trusted_types::trusted_html_parser_options::SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions;
-use crate::trusted_types::trusted_type_policy::{DocumentType, get_trusted_type_compliant_input};
 
 /// https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations
 pub(crate) fn get_animations<'vm>(
@@ -98,8 +97,7 @@ pub(crate) fn clonable(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResu
 /// https://dom.spec.whatwg.org/#dom-shadowroot-host
 #[inline(always)]
 pub(crate) fn host(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<DomNode> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    Ok(node_of(unsafe { dom_bindings::shadow_root_host(cx, this.cell()) }))
+    Ok(node_of(dom_bindings::shadow_root_host(cx, this.cell())))
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-sethtml
@@ -166,15 +164,8 @@ pub(crate) fn set_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot setHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "ShadowRoot setHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "ShadowRoot setHTMLUnsafe")?;
 
     // 2. Filter and set HTML given this, compliantHTML, compliantOptions, and Unsafe.
     filter_and_set_html(
@@ -195,15 +186,8 @@ pub(crate) fn append_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot appendHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "ShadowRoot appendHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "ShadowRoot appendHTMLUnsafe")?;
 
     // 2. Filter and pre-insert HTML given this, null, compliantHTML, compliantOptions, and Unsafe.
     filter_and_pre_insert_html(
@@ -225,15 +209,8 @@ pub(crate) fn prepend_html_unsafe(
 ) -> WebIdlResult<()> {
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot prependHTMLUnsafe".
-    let (compliant_html, compliant_options) = get_trusted_type_compliant_input(
-        cx.vm(),
-        relevant_global_object_of_node_document(this),
-        html,
-        options,
-        "ShadowRoot prependHTMLUnsafe",
-        DocumentType::Html,
-        true,
-    )?;
+    let (compliant_html, compliant_options) =
+        get_trusted_type_compliant_input_for_unsafe_sink(cx.vm(), this, html, options, "ShadowRoot prependHTMLUnsafe")?;
 
     // 2. Filter and pre-insert HTML given this, this's first child, compliantHTML, compliantOptions, and Unsafe.
     filter_and_pre_insert_html(

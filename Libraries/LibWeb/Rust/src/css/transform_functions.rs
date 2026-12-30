@@ -8,7 +8,7 @@ use crate::css::computed_value_types::{ComputedResolvedTransform, ComputedStyleV
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use libgfx_rust::{FloatMatrix4x4, translation_matrix};
 
-include!(concat!(env!("OUT_DIR"), "/transform_functions_generated.rs"));
+pub use libweb_css_parser::css::transform_functions::*;
 
 fn resolved_translate_axis_px(px: f32, percentage: &ComputedStyleValueHandle, reference: CssPixels) -> f32 {
     let Some(length_percentage) = percentage.length_percentage() else {
@@ -24,7 +24,7 @@ fn resolved_translate_axis_px(px: f32, percentage: &ComputedStyleValueHandle, re
     CssPixels::nearest_value_for(reference.to_double() * length_percentage.as_fraction()).to_float()
 }
 
-fn resolved_transform_to_matrix(
+pub(crate) fn resolved_transform_to_matrix(
     entry: &ComputedResolvedTransform,
     reference_width: CssPixels,
     reference_height: CssPixels,
@@ -43,7 +43,7 @@ fn resolved_transform_to_matrix(
     FloatMatrix4x4 { elements }
 }
 
-pub(crate) fn multiply_transform_functions(
+pub fn multiply_transform_functions(
     mut matrix: FloatMatrix4x4,
     entries: &[ComputedResolvedTransform],
     reference_box: CssPixelRect,

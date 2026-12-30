@@ -5,8 +5,9 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::ControlFlow;
-use std::collections::HashSet;
+use core::num::NonZeroU32;
+use core::ops::{ControlFlow, Range};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -20,87 +21,185 @@ use crate::gc::visitor::Visitor;
 use crate::gc::weak::GcWeak;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::object::Object;
+use crate::layout::object::{IndexedStorageKind, Object};
+use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, call_function_object, length_of_array_like};
 use crate::runtime::array::Array;
 use crate::runtime::big_int_object::BigIntObject;
 use crate::runtime::boolean_object::BooleanObject;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::json_text_parser::parse_json_text;
+use crate::runtime::json_text_parser::{PREDICTED_OBJECT_SLOTS, create_json_string, parse_json_text};
 use crate::runtime::native_function::raw_native;
 use crate::runtime::number_object::NumberObject;
-use crate::runtime::object::{
-    IntegrityLevel, MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
-};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
+use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
+use crate::runtime::primitive_string::{InlineString, PrimitiveString};
+use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::raw_json_object::RawJSONObject;
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
-use crate::runtime::string_conversions::parse_first_number_f64;
 use crate::runtime::string_object::StringObject;
 use crate::runtime::value::{DecimalDigits, append_number_to_string, same_value};
-use crate::simdjson;
-use crate::utf16::{MAX_STRING_LENGTH, Utf16StringBuilder, Utf16View};
+use crate::utf16::{
+    MAX_STRING_LENGTH, Utf16StringBuilder, Utf16View, try_append_json_key, try_append_quoted_escaped_for_json,
+};
+
+type JSONPropertyIndex = HashMap<NonSymbolPropertyKey, u32, foldhash::fast::RandomState>;
+
+enum JSONPropertyRecords {
+    // NB: Objects with a matching prediction can share the names. The positions
+    //     of the matching values follow from the records of their subtrees.
+    Names(Box<[NonSymbolPropertyKey]>),
+    Indexed(JSONPropertyIndex),
+}
 
 /// A JSON Parse Record is a Record value used to describe the initial state of a value parsed from JSON text.
 /// https://tc39.es/ecma262/#sec-json-parse-record
-struct JSONParseRecord {
-    // [[Key]]: the property name with which [[Value]] is associated.
-    key: Utf16String,
-    // NB: In place of the spec's [[ParseNode]] field, we capture the source text
-    //     matched by the parse node up front. It is present only when [[Value]] is
-    //     a primitive, since the reviver context only exposes "source" for those.
-    source: Option<Utf16String>,
-    // [[Elements]]: if [[Value]] is an Array, the records for its elements; else empty.
-    elements: Vec<usize>,
-    // [[Entries]]: if [[Value]] is a non-Array Object, the records for its entries; else empty.
-    entries: Vec<usize>,
+enum JSONParseRecord {
+    // NB: Only primitive values expose their source text to a reviver.
+    Primitive(Range<u32>),
+    // NB: The records of a container's children immediately follow its record. The next
+    //     record after the whole subtree lets us step over it in constant time.
+    Container { next: u32, entries: Option<NonZeroU32> },
 }
 
-/// The JSON Parse Records of one text, by index, the root record first. Their [[Value]]s are kept in a marked list,
-/// which keeps them alive while the reviver may detach them from the object graph.
+/// The JSON Parse Records of one text, in source order. Keep the original values rooted
+/// even if a reviver detaches them from the object graph.
 pub struct JSONParseRecords<'vm> {
     // [[Value]]: the value produced by evaluation of [[ParseNode]].
     values: MarkedVec<'vm, Value>,
     records: Vec<JSONParseRecord>,
+    // [[Entries]]: only non-empty objects need a mapping from property keys to records.
+    properties: Vec<JSONPropertyRecords>,
+    predicted_keys: [Option<NonZeroU32>; PREDICTED_OBJECT_SLOTS],
+}
+
+struct ReviverState<'a, 'vm> {
+    reviver: Gc<FunctionObject>,
+    records: &'a JSONParseRecords<'vm>,
+    text: Utf16View<'a>,
+    empty_shape: Gc<Shape>,
+    source_shape: Gc<Shape>,
 }
 
 impl<'vm> JSONParseRecords<'vm> {
-    pub const ROOT: usize = 0;
+    const ROOT: usize = 0;
 
-    pub fn new(vm: &'vm Vm) -> Self {
-        let mut records = Self {
+    fn new(vm: &'vm Vm) -> Self {
+        Self {
             values: MarkedVec::new(vm),
             records: Vec::new(),
-        };
-        records.create();
-        records
+            properties: Vec::new(),
+            predicted_keys: [None; PREDICTED_OBJECT_SLOTS],
+        }
     }
 
-    fn create(&mut self) -> usize {
+    pub(super) fn start_container(&mut self) -> usize {
+        let index = self.records.len();
         self.values.push(Value::UNDEFINED);
-        self.records.push(JSONParseRecord {
-            key: Utf16String::default(),
-            source: None,
-            elements: Vec::new(),
-            entries: Vec::new(),
-        });
-        self.records.len() - 1
+        self.records.push(JSONParseRecord::Container { next: 0, entries: None });
+        index
     }
 
-    fn value(&self, record: usize) -> Value {
-        self.values.get(record).expect("the record exists")
+    pub(super) fn finish(&mut self, record: usize, value: Value, source: Range<usize>) {
+        // NB: Each record consumes at least one code unit and the whole string fits in u32.
+        if !value.is_object() {
+            self.values.push(value);
+            let start = u32::try_from(source.start).expect("the source offset fits in u32");
+            let end = u32::try_from(source.end).expect("the source offset fits in u32");
+            self.records.push(JSONParseRecord::Primitive(start..end));
+        } else {
+            self.values.set(record, value);
+            let end = self.records.len();
+            let JSONParseRecord::Container { next, .. } = &mut self.records[record] else {
+                unreachable!("only containers have a record before their value");
+            };
+            *next = u32::try_from(end).expect("the record index fits in u32");
+        }
     }
 
-    fn set_value(&mut self, record: usize, value: Value) {
-        self.values.set(record, value);
+    fn take_child(&self, children: &mut Range<usize>) -> Option<usize> {
+        if children.start == children.end {
+            return None;
+        }
+        let child = children.start;
+        children.start = self.next_record(child);
+        Some(child)
+    }
+
+    fn next_record(&self, record: usize) -> usize {
+        match self.records[record] {
+            JSONParseRecord::Primitive(_) => record + 1,
+            JSONParseRecord::Container { next, .. } => next as usize,
+        }
+    }
+
+    pub(super) fn use_predicted_keys(&mut self, record: usize, slot: usize) {
+        let JSONParseRecord::Container { entries, .. } = &mut self.records[record] else {
+            unreachable!("only objects have property keys");
+        };
+        // OPTIMIZATION: The same exact prefix matches that let the parser skip the
+        //               keys let us share their names. The values and their positions
+        //               belong to this object and can have quite different subtrees.
+        *entries = self.predicted_keys[slot];
+        debug_assert!(entries.is_some());
+    }
+
+    pub(super) fn set_keys(&mut self, record: usize, keys: &[NonSymbolPropertyKey], prediction: Option<usize>) {
+        // NB: A prediction covers at most this many names. Larger objects use
+        //     a table to keep changes to their enumeration order linear in size.
+        let entries = if keys.len() <= MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY as usize {
+            JSONPropertyRecords::Names(keys.into())
+        } else {
+            let mut entries = JSONPropertyIndex::default();
+            let mut child = record + 1;
+            for key in keys {
+                entries.insert(key.clone(), u32::try_from(child).expect("the record index fits in u32"));
+                child = self.next_record(child);
+            }
+            debug_assert_eq!(child, self.records.len());
+            JSONPropertyRecords::Indexed(entries)
+        };
+        let JSONParseRecord::Container { entries: index, .. } = &mut self.records[record] else {
+            unreachable!("only objects have property keys");
+        };
+        self.properties.push(entries);
+        // NB: Use one-based indices so an absent property map takes no extra space.
+        *index = NonZeroU32::new(u32::try_from(self.properties.len()).expect("the entry index fits in u32"));
+        if let Some(slot) = prediction {
+            self.predicted_keys[slot] = *index;
+        }
+    }
+
+    fn entry_record(&self, entries: &JSONPropertyRecords, first: usize, key: &PropertyKey) -> Option<usize> {
+        match entries {
+            JSONPropertyRecords::Names(names) => {
+                let mut child = first;
+                let mut result = None;
+                // NB: Only the last occurrence of a duplicate name contributes a source.
+                for name in names {
+                    if &**name == key {
+                        result = Some(child);
+                    }
+                    child = self.next_record(child);
+                }
+                result
+            }
+            JSONPropertyRecords::Indexed(entries) => entries.get(key).map(|&record| record as usize),
+        }
+    }
+
+    fn matches_value(&self, record: usize, value: Value) -> bool {
+        // OPTIMIZATION: The original value is usually still in the slot. Equal
+        //               representations imply SameValue, including for signed zero.
+        let original = self.values.get(record).expect("the record exists");
+        original == value || same_value(original, value)
     }
 }
 
@@ -315,6 +414,7 @@ impl StringifyBuilder {
         }
     }
 
+    #[inline]
     fn append_ascii(&mut self, text: &str) {
         if self.can_append(text.len()) {
             self.text.append_ascii(text);
@@ -328,54 +428,74 @@ impl StringifyBuilder {
         }
     }
 
-    fn append_quoted_escaped_for_json(&mut self, view: Utf16View<'_>) {
+    #[inline]
+    fn append_json_named_key(&mut self, key: &PropertyKey, first: bool) {
         if !self.overflowed {
-            self.overflowed = self
-                .text
-                .try_append_quoted_escaped_for_json(view, MAX_STRING_LENGTH)
-                .is_none();
+            self.overflowed = try_append_json_key(
+                &mut self.text,
+                Utf16View::of_fly_string(key.as_string()),
+                first,
+                MAX_STRING_LENGTH,
+            )
+            .is_none();
         }
     }
 
-    fn finish(&self) -> Option<Utf16String> {
-        (!self.overflowed).then(|| self.text.to_utf16_string())
+    fn append_quoted_escaped_for_json(&mut self, view: Utf16View<'_>) {
+        if !self.overflowed {
+            self.overflowed = try_append_quoted_escaped_for_json(&mut self.text, view, MAX_STRING_LENGTH).is_none();
+        }
+    }
+
+    fn finish(self) -> Option<Utf16String> {
+        (!self.overflowed).then(|| self.text.into_utf16_string())
     }
 }
 
 struct StringifyCachedProperty {
     property: NonSymbolPropertyKey,
     offset: u32,
-    /// A comma, the key as a JSON string, and a colon.
-    separator_and_serialized_key: Option<Utf16String>,
+    /// The range in StringifyShapeInfo::keys of a comma, the key as a JSON string, and a colon.
+    key_start: u16,
+    /// Zero if the key did not fit in the cache.
+    key_length: u16,
 }
 
 impl StringifyCachedProperty {
-    /// What comes before the value of the property in the JSON text of an object without a gap: the key as a JSON
-    /// string and a colon, after a comma unless the property is the first one.
-    #[inline]
-    fn append_serialized_key(&self, builder: &mut StringifyBuilder, first: bool) {
-        let Some(key) = &self.separator_and_serialized_key else {
-            builder.overflowed = true;
+    #[inline(always)]
+    fn append_serialized_key(&self, builder: &mut StringifyBuilder, keys: ak::Utf16View<'_>, first: bool) {
+        if self.key_length == 0 {
+            self.append_uncached_key(builder, first);
             return;
-        };
-        let view = Utf16View::of_string(key);
-        builder.append(if first {
-            view.substring_view(1, view.length_in_code_units() - 1)
-        } else {
-            view
-        });
+        }
+        let skip = usize::from(first);
+        let start = usize::from(self.key_start) + skip;
+        let length = usize::from(self.key_length) - skip;
+        if builder.can_append(length) {
+            builder.text.append(keys.slice(start..start + length));
+        }
+    }
+
+    #[inline(never)]
+    fn append_uncached_key(&self, builder: &mut StringifyBuilder, first: bool) {
+        builder.append_json_named_key(&self.property, first);
     }
 }
 
-/// What JSON.stringify knows of the objects of a shape that have no other properties than those of the shape.
+/// What JSON.stringify knows of the named properties of objects that have the same shape.
 struct StringifyShapeInfo {
     /// The properties it serializes: their keys as JSON strings followed by a colon, and where their values are.
     properties: Vec<StringifyCachedProperty>,
+    /// All quoted keys share a single allocation.
+    keys: Utf16StringBuilder,
 }
 
 impl StringifyShapeInfo {
     fn new(shape: Gc<Shape>) -> Self {
         let mut properties = Vec::with_capacity(shape.property_count() as usize);
+        // OPTIMIZATION: Leave room for eight characters and the comma, quotes and colon per key.
+        let mut keys =
+            Utf16StringBuilder::with_capacity(properties.capacity().saturating_mul(12).min(u16::MAX as usize));
         shape.for_each_property_in_insertion_order(|property_key, metadata| {
             let Some(property) = NonSymbolPropertyKey::new(property_key.clone()) else {
                 return ControlFlow::Continue(());
@@ -385,19 +505,27 @@ impl StringifyShapeInfo {
             }
             assert!(property_key.is_string());
 
-            let mut key_builder = StringifyBuilder::default();
-            key_builder.append_ascii(",");
-            key_builder.append_quoted_escaped_for_json(Utf16View::of_fly_string(property_key.as_string()));
-            key_builder.append_ascii(":");
-
+            // OPTIMIZATION: Bound the space retained by the cache. Larger keys are quoted on demand.
+            let start = keys.len();
+            if try_append_json_key(
+                &mut keys,
+                Utf16View::of_fly_string(property_key.as_string()),
+                false,
+                u16::MAX as usize,
+            )
+            .is_none()
+            {
+                keys.truncate(start);
+            }
             properties.push(StringifyCachedProperty {
                 property,
                 offset: metadata.offset,
-                separator_and_serialized_key: key_builder.finish(),
+                key_start: start as u16,
+                key_length: (keys.len() - start) as u16,
             });
             ControlFlow::Continue(())
         });
-        Self { properties }
+        Self { properties, keys }
     }
 }
 
@@ -406,11 +534,13 @@ struct StringifyShapeCacheEntry {
     info: Rc<StringifyShapeInfo>,
 }
 
+type StringifyShapeCacheSet = [Option<StringifyShapeCacheEntry>; JsonStringifyCache::WAYS];
+
 /// What JSON.stringify keeps between the values it serializes: the properties of the shapes of the objects it
 /// serialized last, in a small table indexed by a hash of the shape. The shapes are weak, so that the table never keeps
 /// a realm alive.
 pub struct JsonStringifyCache {
-    entries: RefCell<Box<[Option<StringifyShapeCacheEntry>; JsonStringifyCache::ENTRY_COUNT]>>,
+    entries: RefCell<Box<[StringifyShapeCacheSet; JsonStringifyCache::SET_COUNT]>>,
     /// The objects that are being serialized, which the VM keeps alive.
     objects: RefCell<Vec<Gc<Object>>>,
     /// The length of the last JSON text, which the next one likely has too.
@@ -426,7 +556,7 @@ impl JsonStringifyCache {
     )]
     pub(crate) fn new() -> Self {
         Self {
-            entries: RefCell::new(Box::new([const { None }; JsonStringifyCache::ENTRY_COUNT])),
+            entries: RefCell::new(Box::new([const { [const { None }; Self::WAYS] }; Self::SET_COUNT])),
             objects: RefCell::new(Vec::new()),
             last_text_length: Cell::new(0),
             last_was_utf16: Cell::new(false),
@@ -443,28 +573,50 @@ unsafe impl Trace for JsonStringifyCache {
 }
 
 impl JsonStringifyCache {
-    const ENTRY_COUNT: usize = 64;
+    const SET_COUNT: usize = 16;
+    const WAYS: usize = 4;
     /// The most that the builder of a JSON text starts out with room for.
     const MAXIMUM_INITIAL_TEXT_CAPACITY: usize = 64 * 1024;
 
     fn slot(shape: Gc<Shape>) -> usize {
         let address = address_of(shape) as u64;
-        (address ^ (address >> 6) ^ (address >> 12)) as usize % Self::ENTRY_COUNT
+        ((address >> 6) ^ (address >> 12)) as usize % Self::SET_COUNT
+    }
+
+    /// Once the shape dies, its cached keys and their quoted spellings can never be used again.
+    pub(crate) fn remove_dead_entries(&self) {
+        for entry in self.entries.borrow_mut().iter_mut().flatten() {
+            if entry.as_ref().is_some_and(|entry| entry.shape.get().is_none()) {
+                *entry = None;
+            }
+        }
     }
 
     /// What JSON.stringify knows of the objects of `shape`.
     fn info(&self, vm: &Vm, shape: Gc<Shape>) -> Rc<StringifyShapeInfo> {
         let slot = Self::slot(shape);
-        if let Some(entry) = &self.entries.borrow()[slot]
-            && entry.shape.get() == Some(shape)
-        {
-            return entry.info.clone();
+        // OPTIMIZATION: Alternating between two common shapes that hash to the same slot must not
+        //               evict the other shape and re-quote all of its keys for each object.
+        for entry in &self.entries.borrow()[slot] {
+            if let Some(entry) = entry
+                && entry.shape.get() == Some(shape)
+            {
+                return entry.info.clone();
+            }
         }
+        self.make_info(vm, shape, slot)
+    }
+
+    #[inline(never)]
+    fn make_info(&self, vm: &Vm, shape: Gc<Shape>, slot: usize) -> Rc<StringifyShapeInfo> {
         let info = Rc::new(StringifyShapeInfo::new(shape));
-        self.entries.borrow_mut()[slot] = Some(StringifyShapeCacheEntry {
+        let entry = StringifyShapeCacheEntry {
             shape: GcWeak::new(vm.heap(), shape),
             info: info.clone(),
-        });
+        };
+        let set = &mut self.entries.borrow_mut()[slot];
+        set.rotate_right(1);
+        set[0] = Some(entry);
         info
     }
 }
@@ -482,7 +634,7 @@ struct StringifyState<'vm> {
 }
 
 impl StringifyState<'_> {
-    #[inline]
+    #[inline(always)]
     fn shape_info(&mut self, vm: &Vm, shape: Gc<Shape>) -> Rc<StringifyShapeInfo> {
         if let Some((last_shape, info)) = &self.last_shape_info
             && *last_shape == shape
@@ -495,7 +647,7 @@ impl StringifyState<'_> {
     }
 }
 
-/// Whether `object` is an ordinary object whose JSON text is that of the properties of its shape, with no toJSON
+/// Whether `object` is an ordinary object whose JSON text is that of its indexed and named properties, with no toJSON
 /// method to call first.
 #[inline]
 fn is_fast_plain_json_object(object: Gc<Object>) -> bool {
@@ -504,13 +656,13 @@ fn is_fast_plain_json_object(object: Gc<Object>) -> bool {
         && !object.has_intrinsic_accessors()
         && !object.has_parameter_map()
         && !object.shape().is_dictionary()
-        && object.indexed_real_size() == 0
+        && !object.may_interfere_with_indexed_property_access()
         && special_property_cache::known(&object, SpecialPropertyKey::ToJson)
             .is_some_and(|to_json| to_json.is_undefined())
 }
 
 /// Whether `object` is an array whose JSON text is that of its elements, with no toJSON method to call first.
-#[inline]
+#[inline(always)]
 fn is_fast_json_array(object: Gc<Object>) -> bool {
     object
         .downcast::<Array>()
@@ -519,7 +671,7 @@ fn is_fast_json_array(object: Gc<Object>) -> bool {
             .is_some_and(|to_json| to_json.is_undefined())
 }
 
-fn can_use_direct_property_access(object: &Object) -> bool {
+fn can_use_direct_property_access(object: Gc<Object>) -> bool {
     // OPTIMIZATION: Ordinary non-dictionary objects can snapshot their shape and read data
     //               properties directly by offset while that shape remains unchanged.
     object.eligible_for_own_property_enumeration_fast_path()
@@ -527,21 +679,56 @@ fn can_use_direct_property_access(object: &Object) -> bool {
         && !object.has_parameter_map()
         && !object.is_platform_object()
         && !object.shape().is_dictionary()
-        && object.indexed_real_size() == 0
+        && (object.indexed_storage_kind() == IndexedStorageKind::None
+            || (core::ptr::eq(class_of(object), Object::CLASS) && !object.may_interfere_with_indexed_property_access()))
 }
 
-fn append_json_number(builder: &mut StringifyBuilder, value: Value) {
+fn can_serialize_json_dictionary(object: Gc<Object>) -> bool {
+    core::ptr::eq(class_of(object), Object::CLASS)
+        && object.shape().is_dictionary()
+        && object.eligible_for_own_property_enumeration_fast_path()
+        && !object.has_intrinsic_accessors()
+        && !object.has_parameter_map()
+        && !object.has_unimplemented_properties()
+        && !object.may_interfere_with_indexed_property_access()
+}
+
+#[inline(always)]
+fn append_json_integer<const PREFIX: u8>(builder: &mut StringifyBuilder, number: i32) {
     if builder.overflowed {
         return;
     }
-    if value.is_int32() {
-        builder
-            .text
-            .append_ascii_bytes(DecimalDigits::new_signed(i64::from(value.as_i32())).as_bytes());
+    if PREFIX != 0 && (0..10).contains(&number) {
+        builder.text.append_ascii_bytes(&[PREFIX, b'0' + number as u8]);
     } else {
-        append_number_to_string(&mut builder.text, value.as_f64());
+        let mut digits = DecimalDigits::new_signed(i64::from(number));
+        if PREFIX != 0 {
+            digits.prepend(PREFIX);
+        }
+        builder.text.append_ascii_bytes(digits.as_bytes());
     }
     builder.overflowed = builder.text.len() > MAX_STRING_LENGTH;
+}
+
+#[inline(always)]
+fn append_json_number(builder: &mut StringifyBuilder, value: Value) {
+    if value.is_int32() {
+        append_json_integer::<0>(builder, value.as_i32());
+    } else if !builder.overflowed {
+        // OPTIMIZATION: zmij writes a shortest decimal straight into a byte buffer. It uses fixed-point notation
+        //               in [1e-5, 1e16) and appends ".0" to integers. ECMAScript uses [1e-6, 1e21). Fall back
+        //               to Number::toString where they differ and for negative zero.
+        let number = value.as_f64();
+        let magnitude = number.abs();
+        if magnitude == 0.0 || (1e-6..1e-5).contains(&magnitude) || (1e16..1e21).contains(&magnitude) {
+            append_number_to_string(&mut builder.text, number);
+        } else {
+            let mut buffer = zmij::Buffer::new();
+            let text = buffer.format_finite(number);
+            builder.text.append_ascii(text.strip_suffix(".0").unwrap_or(text));
+        }
+        builder.overflowed = builder.text.len() > MAX_STRING_LENGTH;
+    }
 }
 
 /// Appends the JSON text of `value` if serializing it runs no code: a string, a number, a boolean, null, or undefined,
@@ -563,6 +750,32 @@ fn append_json_primitive(builder: &mut StringifyBuilder, value: Value) -> bool {
     true
 }
 
+/// Writes an index as a quoted property key together with its separator and colon.
+#[inline(always)]
+fn append_json_index(builder: &mut StringifyBuilder, index: u32, first: bool) {
+    if index < 10 {
+        let key = [b',', b'"', b'0' + index as u8, b'"', b':'];
+        let key = &key[usize::from(first)..];
+        if builder.can_append(key.len()) {
+            builder.text.append_ascii_bytes(key);
+        }
+    } else {
+        append_json_large_index(builder, index, first);
+    }
+}
+
+fn append_json_large_index(builder: &mut StringifyBuilder, index: u32, first: bool) {
+    let mut digits = DecimalDigits::new(u64::from(index));
+    digits.prepend(b'"');
+    if !first {
+        digits.prepend(b',');
+    }
+    if builder.can_append(digits.as_bytes().len() + 2) {
+        builder.text.append_ascii_bytes(digits.as_bytes());
+        builder.text.append_ascii("\":");
+    }
+}
+
 /// Appends what comes before the value of `property` in the JSON text of an object: a comma unless the property is
 /// the first one, a line break and the indentation if there is a gap, the key as a JSON string, and a colon, which a
 /// space follows if there is a gap.
@@ -570,19 +783,21 @@ fn append_json_primitive(builder: &mut StringifyBuilder, value: Value) -> bool {
 fn append_json_property_prefix<const HAS_GAP: bool>(
     state: &mut StringifyState<'_>,
     property: &StringifyCachedProperty,
+    keys: ak::Utf16View<'_>,
     first: bool,
 ) {
     if !HAS_GAP {
-        property.append_serialized_key(&mut state.builder, first);
+        property.append_serialized_key(&mut state.builder, keys, first);
         return;
     }
-    append_json_property_prefix_with_gap(state, property, first);
+    append_json_property_prefix_with_gap(state, property, keys, first);
 }
 
 #[inline(never)]
 fn append_json_property_prefix_with_gap(
     state: &mut StringifyState<'_>,
     property: &StringifyCachedProperty,
+    keys: ak::Utf16View<'_>,
     first: bool,
 ) {
     if !first {
@@ -590,29 +805,189 @@ fn append_json_property_prefix_with_gap(
     }
     state.builder.append_ascii("\n");
     write_indent(&mut state.builder, &state.gap, state.indent_depth);
-    property.append_serialized_key(&mut state.builder, true);
+    property.append_serialized_key(&mut state.builder, keys, true);
     state.builder.append_ascii(" ");
 }
 
-/// Appends the JSON texts of the elements of an array up to the first one whose serialization may run code, with the
-/// separator before each of them, also before that one. Returns how many elements it appended and that element.
+/// Appends primitives that can be serialized without running code. For compact output, also try
+/// one level of short nested arrays.
 #[inline(always)]
-fn append_json_array_primitives(
+fn append_json_array_element(
+    builder: &mut StringifyBuilder,
+    value: Value,
+    stack: Option<&StringifyObjectStack<'_>>,
+) -> bool {
+    if !value.is_object() {
+        return append_json_primitive(builder, value);
+    }
+    let Some(stack) = stack else {
+        return false;
+    };
+    let object = value.as_object();
+    if !is_fast_json_array(object) {
+        // OPTIMIZATION: A Raw JSON object is frozen, has a null prototype
+        //               and cannot have a toJSON method.
+        if let Some(raw) = object.downcast::<RawJSONObject>() {
+            builder.append(raw.raw_json().utf16_string_view());
+            return true;
+        }
+        return false;
+    }
+
+    // NB: An array of primitives cannot be its own ancestor unless a callback changed it.
+    if stack.code_may_have_run && stack.contains(object) {
+        return false;
+    }
+
+    append_json_nested_array(builder, &object)
+}
+
+/// Try short nested arrays of primitives, such as coordinates, with no recursive calls
+/// to the full serializer. An object or any other unsupported value cancels the attempt.
+#[inline(never)]
+fn append_json_nested_array(builder: &mut StringifyBuilder, object: &Object) -> bool {
+    let mut elements = [Value::EMPTY; 16];
+    let length = object.indexed_packed_elements_span_size() as usize;
+    if length > elements.len() {
+        return false;
+    }
+    object.copy_indexed_packed_elements(&mut elements[..length]);
+    let elements = &elements[..length];
+    let mark = builder.len();
+    let (remaining, is_first) = match elements.split_first() {
+        Some((first, _)) if first.is_object() => return false,
+        Some((first, rest)) if first.is_int32() => {
+            // OPTIMIZATION: Include the opening bracket in the first integer's digits.
+            append_json_integer::<b'['>(builder, first.as_i32());
+            (rest, false)
+        }
+        _ => {
+            builder.append_ascii("[");
+            (elements, true)
+        }
+    };
+    let (_, next_value) = append_json_array_elements(builder, remaining, is_first, None, None);
+    if next_value.is_some() {
+        builder.truncate(mark);
+        return false;
+    }
+    builder.append_ascii("]");
+    true
+}
+
+const JSON_ARRAY_CHUNK_SIZE: usize = 128;
+
+/// Write consecutive integers with their commas in one buffer for a compact array.
+#[inline(never)]
+fn append_json_integer_run(builder: &mut StringifyBuilder, elements: &[Value], is_first: bool) -> usize {
+    // NB: Each i32 needs at most a comma, a minus sign, and ten digits. Start with commas
+    //     and skip one byte between numbers instead of writing each separator separately.
+    let mut buffer = [b','; JSON_ARRAY_CHUNK_SIZE * 12];
+    let mut position = 0;
+    let mut count = 0;
+    for &value in elements {
+        if !value.is_int32() {
+            break;
+        }
+        let number = value.as_i32();
+        if (0..10).contains(&number) {
+            buffer[position + 1] = b'0' + number as u8;
+            position += 2;
+        } else {
+            let digits = DecimalDigits::new_signed(i64::from(number));
+            let digits = digits.as_bytes();
+            position += 1;
+            buffer[position..position + digits.len()].copy_from_slice(digits);
+            position += digits.len();
+        }
+        count += 1;
+    }
+    // NB: The caller checked the first element is an integer.
+    let text = &buffer[usize::from(is_first)..position];
+    if builder.can_append(text.len()) {
+        builder.text.append_ascii_bytes(text);
+    }
+    count
+}
+
+/// Copy a run of packed elements in bounded chunks to amortize the bounds checks.
+/// Stop at the first element that needs the full serializer. Anything copied after it is
+/// discarded before calling code that might change the array or run the garbage collector.
+#[inline(never)]
+fn append_json_array_run(
+    builder: &mut StringifyBuilder,
+    array: &Object,
+    start: u32,
+    end: u32,
+    gap: Option<(&Utf16String, usize)>,
+    stack: &StringifyObjectStack<'_>,
+) -> (usize, Option<Value>) {
+    let mut index = start;
+    let mut chunk = [Value::EMPTY; JSON_ARRAY_CHUNK_SIZE];
+    while index < end {
+        let count = ((end - index) as usize).min(chunk.len());
+        array.copy_indexed_packed_elements_from(index, &mut chunk[..count]);
+        let mut elements = &chunk[..count];
+        // OPTIMIZATION: Collect a run of integers when it can amortize the temporary buffer.
+        if count >= 8 && gap.is_none() && chunk[0].is_int32() {
+            let written = append_json_integer_run(builder, &chunk[..count], index == 0);
+            index += written as u32;
+            if written == count {
+                continue;
+            }
+            elements = &chunk[written..count];
+        }
+        let (visited, next) = if let Some(gap) = gap {
+            append_json_array_elements(builder, elements, index == 0, Some(gap), None)
+        } else {
+            append_json_array_elements(builder, elements, index == 0, None, Some(stack))
+        };
+        index += visited as u32;
+        if next.is_some() {
+            return ((index - start) as usize, next);
+        }
+    }
+    ((index - start) as usize, None)
+}
+
+/// Appends elements up to the first one that needs the full serializer, including the separator before
+/// that element. Returns the number of elements appended and the next element, if any.
+#[inline(always)]
+fn append_json_array_elements(
     builder: &mut StringifyBuilder,
     elements: &[Value],
-    mut is_first: bool,
+    is_first: bool,
     gap_and_indent_depth: Option<(&Utf16String, usize)>,
+    stack: Option<&StringifyObjectStack<'_>>,
 ) -> (usize, Option<Value>) {
-    for (offset, &value) in elements.iter().enumerate() {
-        if !is_first {
-            builder.append_ascii(",");
-        }
-        is_first = false;
+    let mut elements_with_indices = elements.iter().copied().enumerate();
+    if is_first && let Some((_, first)) = elements_with_indices.next() {
         if let Some((gap, indent_depth)) = gap_and_indent_depth {
             builder.append_ascii("\n");
             write_indent(builder, gap, indent_depth);
         }
-        if value.is_object() || !append_json_primitive(builder, value) {
+        if !append_json_array_element(builder, first, stack) {
+            return (0, Some(first));
+        }
+    }
+    // OPTIMIZATION: The remaining elements all have a comma, which we can write with the value.
+    for (offset, value) in elements_with_indices {
+        if let Some((gap, indent_depth)) = gap_and_indent_depth {
+            builder.append_ascii(",\n");
+            write_indent(builder, gap, indent_depth);
+        } else if value.is_int32() {
+            append_json_integer::<b','>(builder, value.as_i32());
+            continue;
+        } else if value.is_boolean() {
+            builder.append_ascii(if value.as_bool() { ",true" } else { ",false" });
+            continue;
+        } else if value.is_nullish() {
+            builder.append_ascii(",null");
+            continue;
+        } else {
+            builder.append_ascii(",");
+        }
+        if !append_json_array_element(builder, value, stack) {
             return (offset, Some(value));
         }
     }
@@ -630,697 +1005,6 @@ fn json_malformed<T>(vm: &Vm) -> ThrowCompletionOr<T> {
     vm.throw_completion(ErrorKind::SyntaxError, ErrorType::JsonMalformed, &[])
 }
 
-/// Unescape a JSON string, properly handling \uXXXX escape sequences including lone surrogates.
-/// simdjson validates UTF-8 strictly and rejects lone surrogates, but JSON allows them.
-/// Returns None on malformed escape sequences.
-fn unescape_json_string(raw: &[u8]) -> Option<Utf16String> {
-    let mut builder: Vec<u16> = Vec::with_capacity(raw.len());
-
-    let mut position = 0;
-    let remaining = |position: usize| raw.len() - position;
-
-    let consume_hex4 = |position: &mut usize| -> Option<u16> {
-        if remaining(*position) < 4 {
-            return None;
-        }
-        let mut value: u16 = 0;
-        for _ in 0..4 {
-            let character = raw[*position];
-            *position += 1;
-            value <<= 4;
-            value |= u16::from(char::from(character).to_digit(16)? as u8);
-        }
-        Some(value)
-    };
-
-    while position < raw.len() {
-        if raw[position] == b'\\' {
-            position += 1;
-            if position == raw.len() {
-                return None;
-            }
-            let escaped = raw[position];
-            position += 1;
-            match escaped {
-                b'"' => builder.push(u16::from(b'"')),
-                b'\\' => builder.push(u16::from(b'\\')),
-                b'/' => builder.push(u16::from(b'/')),
-                b'b' => builder.push(0x08),
-                b'f' => builder.push(0x0C),
-                b'n' => builder.push(u16::from(b'\n')),
-                b'r' => builder.push(u16::from(b'\r')),
-                b't' => builder.push(u16::from(b'\t')),
-                b'u' => builder.push(consume_hex4(&mut position)?),
-                _ => return None,
-            }
-        } else {
-            // Non-escaped character - copy UTF-8 code point to UTF-16
-            let character = u32::from(raw[position]);
-            position += 1;
-            if character & 0x80 == 0 {
-                // ASCII
-                builder.push(character as u16);
-            } else if character & 0xE0 == 0xC0 {
-                // 2-byte UTF-8
-                if position == raw.len() {
-                    return None;
-                }
-                let character2 = u32::from(raw[position]);
-                position += 1;
-                let code_point = ((character & 0x1F) << 6) | (character2 & 0x3F);
-                builder.push(code_point as u16);
-            } else if character & 0xF0 == 0xE0 {
-                // 3-byte UTF-8
-                if remaining(position) < 2 {
-                    return None;
-                }
-                let character2 = u32::from(raw[position]);
-                let character3 = u32::from(raw[position + 1]);
-                position += 2;
-                let code_point = ((character & 0x0F) << 12) | ((character2 & 0x3F) << 6) | (character3 & 0x3F);
-                builder.push(code_point as u16);
-            } else if character & 0xF8 == 0xF0 {
-                // 4-byte UTF-8 (needs surrogate pair)
-                if remaining(position) < 3 {
-                    return None;
-                }
-                let character2 = u32::from(raw[position]);
-                let character3 = u32::from(raw[position + 1]);
-                let character4 = u32::from(raw[position + 2]);
-                position += 3;
-                let code_point = ((character & 0x07) << 18)
-                    | ((character2 & 0x3F) << 12)
-                    | ((character3 & 0x3F) << 6)
-                    | (character4 & 0x3F);
-                let code_point = char::from_u32(code_point)?;
-                let mut buffer = [0u16; 2];
-                builder.extend_from_slice(code_point.encode_utf16(&mut buffer));
-            } else {
-                return None;
-            }
-        }
-    }
-
-    Some(Utf16String::from_utf16(&builder))
-}
-
-struct JSONTextBytes<'a> {
-    text: Utf16View<'a>,
-    /// The text as UTF-8 with each lone surrogate written as a \uXXXX escape, then SIMDJSON_PADDING zero bytes.
-    utf8: Vec<u8>,
-    length: usize,
-    byte_to_code_unit_offsets: Vec<usize>,
-}
-
-impl JSONTextBytes<'_> {
-    fn bytes(&self) -> &[u8] {
-        &self.utf8[..self.length]
-    }
-
-    /// The text of a string or key without escapes, which `bytes` holds between two quotes, as UTF-8 that is not
-    /// validated again.
-    fn unescaped_text<'a>(&self, bytes: &'a [u8]) -> &'a str {
-        assert!(self.bytes().as_ptr_range().contains(&bytes.as_ptr()) || bytes.is_empty());
-        debug_assert!(core::str::from_utf8(bytes).is_ok());
-        // SAFETY: The text is UTF-8 by construction, and `bytes` runs between two of its ASCII quotes.
-        unsafe { core::str::from_utf8_unchecked(bytes) }
-    }
-
-    fn byte_offset_to_code_unit_offset(&self, byte_offset: usize) -> usize {
-        if self.text.has_ascii_storage() {
-            return byte_offset;
-        }
-        assert!(byte_offset < self.byte_to_code_unit_offsets.len());
-        self.byte_to_code_unit_offsets[byte_offset]
-    }
-
-    /// The offset of a token simdjson returned, which is a part of these bytes.
-    fn offset_of(&self, token: &[u8]) -> usize {
-        let offset = token.as_ptr().addr() - self.utf8.as_ptr().addr();
-        assert!(offset + token.len() <= self.utf8.len());
-        offset
-    }
-}
-
-/// An entry of the cache of the property keys of a text, by their raw bytes.
-struct JSONPropertyKeyCacheEntry {
-    raw_key: Vec<u8>,
-    key: Option<NonSymbolPropertyKey>,
-}
-
-struct JSONPropertyKeyCache {
-    entries: Vec<JSONPropertyKeyCacheEntry>,
-}
-
-/// AK's pair_int_hash().
-fn pair_int_hash(key1: u32, key2: u32) -> u32 {
-    let mut key = (u64::from(key1) << 32) | u64::from(key2);
-    key ^= key >> 33;
-    key = key.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    key ^= key >> 33;
-    key = key.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    key ^= key >> 33;
-    key as u32
-}
-
-impl JSONPropertyKeyCache {
-    const ENTRY_COUNT: usize = 128;
-
-    fn new() -> Self {
-        Self {
-            entries: (0..Self::ENTRY_COUNT)
-                .map(|_| JSONPropertyKeyCacheEntry {
-                    raw_key: Vec::new(),
-                    key: None,
-                })
-                .collect(),
-        }
-    }
-
-    fn entry_for(&mut self, raw_key: &[u8]) -> &mut JSONPropertyKeyCacheEntry {
-        let mut ends = 0;
-        if let (Some(first), Some(last)) = (raw_key.first(), raw_key.last()) {
-            ends = (u32::from(*first) << 8) | u32::from(*last);
-        }
-        &mut self.entries[pair_int_hash(raw_key.len() as u32, ends) as usize % Self::ENTRY_COUNT]
-    }
-}
-
-struct JSONParseState<'text, 'records, 'vm> {
-    text: &'text JSONTextBytes<'text>,
-    property_keys: JSONPropertyKeyCache,
-    records: Option<&'records mut JSONParseRecords<'vm>>,
-}
-
-impl<'vm> JSONParseState<'_, '_, 'vm> {
-    fn records(&mut self) -> &mut JSONParseRecords<'vm> {
-        self.records
-            .as_deref_mut()
-            .expect("there are records when a value has one")
-    }
-}
-
-fn append_code_unit_offsets(
-    offsets: &mut Vec<usize>,
-    byte_count: usize,
-    code_unit_count: usize,
-    code_unit_offset: &mut usize,
-) {
-    for _ in 1..byte_count {
-        offsets.push(*code_unit_offset);
-    }
-    offsets.push(*code_unit_offset + code_unit_count);
-    *code_unit_offset += code_unit_count;
-}
-
-fn append_code_unit_offsets_of_utf8(offsets: &mut Vec<usize>, utf8: &[u8], code_unit_offset: &mut usize) {
-    let mut index = 0;
-    while index < utf8.len() {
-        let byte_count = match utf8[index] {
-            0xF0.. => 4,
-            0xE0.. => 3,
-            0xC0.. => 2,
-            _ => 1,
-        };
-        append_code_unit_offsets(
-            offsets,
-            byte_count,
-            if byte_count == 4 { 2 } else { 1 },
-            code_unit_offset,
-        );
-        index += byte_count;
-    }
-}
-
-fn json_text_bytes(text: Utf16View<'_>) -> Option<JSONTextBytes<'_>> {
-    let maximum_length = if text.has_ascii_storage() {
-        text.length_in_code_units()
-    } else {
-        3 * text.length_in_code_units()
-    };
-    let mut utf8 = Vec::with_capacity(maximum_length + simdjson::SIMDJSON_PADDING);
-    let mut offsets = Vec::new();
-
-    match text {
-        Utf16View::Ascii(bytes) => utf8.extend_from_slice(bytes),
-        Utf16View::Latin1(bytes) => {
-            let mut code_unit_offset = 0;
-            offsets.push(0);
-            for &byte in bytes {
-                let mut buffer = [0; 4];
-                utf8.extend_from_slice(char::from(byte).encode_utf8(&mut buffer).as_bytes());
-            }
-            append_code_unit_offsets_of_utf8(&mut offsets, &utf8, &mut code_unit_offset);
-        }
-        Utf16View::Utf16(code_units) => {
-            let mut code_unit_offset = 0;
-            offsets.push(0);
-
-            let mut remaining = code_units;
-            loop {
-                let length_before = utf8.len();
-                let valid_code_units = ak::append_utf16_as_utf8_up_to_unpaired_surrogate(&mut utf8, remaining);
-                append_code_unit_offsets_of_utf8(&mut offsets, &utf8[length_before..], &mut code_unit_offset);
-                if valid_code_units == remaining.len() {
-                    break;
-                }
-
-                let preceding_backslashes = utf8.iter().rev().take_while(|byte| **byte == b'\\').count();
-                if preceding_backslashes % 2 != 0 {
-                    return None;
-                }
-                let length_before = utf8.len();
-                utf8.extend_from_slice(format!("\\u{:04X}", remaining[valid_code_units]).as_bytes());
-                append_code_unit_offsets(&mut offsets, utf8.len() - length_before, 1, &mut code_unit_offset);
-                remaining = &remaining[valid_code_units + 1..];
-            }
-        }
-    }
-
-    let length = utf8.len();
-    utf8.resize(length + simdjson::SIMDJSON_PADDING, 0);
-    Some(JSONTextBytes {
-        text,
-        utf8,
-        length,
-        byte_to_code_unit_offsets: offsets,
-    })
-}
-
-// The source text matched by a primitive parse node, used by JSON.parse revivers.
-fn json_token_source(json_text: &JSONTextBytes<'_>, raw: &[u8]) -> Utf16String {
-    let is_ascii_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r');
-    let mut start = 0;
-    let mut end = raw.len();
-    while start < end && is_ascii_space(raw[start]) {
-        start += 1;
-    }
-    while end > start && is_ascii_space(raw[end - 1]) {
-        end -= 1;
-    }
-
-    let token_offset = json_text.offset_of(raw);
-    let token_start = token_offset + start;
-    let token_end = token_offset + end;
-    assert!(token_end <= json_text.bytes().len());
-
-    let code_unit_start = json_text.byte_offset_to_code_unit_offset(token_start);
-    let code_unit_end = json_text.byte_offset_to_code_unit_offset(token_end);
-    json_text
-        .text
-        .substring_view(code_unit_start, code_unit_end - code_unit_start)
-        .to_utf16_string()
-}
-
-/// The simdjson values the parser handles alike: a document, or a value inside one.
-trait SimdjsonValueOrDocument<'a> {
-    fn get_double(&self) -> simdjson::SimdjsonResult<f64>;
-    fn get_raw_json_string(&self) -> simdjson::SimdjsonResult<simdjson::RawJsonString>;
-    fn get_array(&self) -> simdjson::SimdjsonResult<simdjson::Array<'_, 'a>>;
-    fn get_object(&self) -> simdjson::SimdjsonResult<simdjson::Object<'_, 'a>>;
-    fn is_document(&self) -> bool;
-    fn at_end(&self) -> bool;
-}
-
-impl<'a> SimdjsonValueOrDocument<'a> for simdjson::ValueIterator<'_, 'a> {
-    fn get_double(&self) -> simdjson::SimdjsonResult<f64> {
-        simdjson::ValueIterator::get_double(self)
-    }
-
-    fn get_raw_json_string(&self) -> simdjson::SimdjsonResult<simdjson::RawJsonString> {
-        simdjson::ValueIterator::get_raw_json_string(self)
-    }
-
-    fn get_array(&self) -> simdjson::SimdjsonResult<simdjson::Array<'_, 'a>> {
-        simdjson::ValueIterator::get_array(self)
-    }
-
-    fn get_object(&self) -> simdjson::SimdjsonResult<simdjson::Object<'_, 'a>> {
-        simdjson::ValueIterator::get_object(self)
-    }
-
-    fn is_document(&self) -> bool {
-        false
-    }
-
-    fn at_end(&self) -> bool {
-        unreachable!("only documents have an end")
-    }
-}
-
-impl<'a> SimdjsonValueOrDocument<'a> for simdjson::Document<'a> {
-    fn get_double(&self) -> simdjson::SimdjsonResult<f64> {
-        simdjson::Document::get_double(self)
-    }
-
-    fn get_raw_json_string(&self) -> simdjson::SimdjsonResult<simdjson::RawJsonString> {
-        simdjson::Document::get_raw_json_string(self)
-    }
-
-    fn get_array(&self) -> simdjson::SimdjsonResult<simdjson::Array<'_, 'a>> {
-        simdjson::Document::get_array(self)
-    }
-
-    fn get_object(&self) -> simdjson::SimdjsonResult<simdjson::Object<'_, 'a>> {
-        simdjson::Document::get_object(self)
-    }
-
-    fn is_document(&self) -> bool {
-        true
-    }
-
-    fn at_end(&self) -> bool {
-        simdjson::Document::at_end(self)
-    }
-}
-
-fn ensure_simdjson_fully_parsed<'a, T: SimdjsonValueOrDocument<'a>>(vm: &Vm, value: &T) -> ThrowCompletionOr<()> {
-    if value.is_document() && !value.at_end() {
-        return json_malformed(vm);
-    }
-    Ok(())
-}
-
-fn parse_simdjson_number<'a, T: SimdjsonValueOrDocument<'a>>(
-    vm: &Vm,
-    value: &T,
-    raw_sv: &[u8],
-) -> ThrowCompletionOr<Value> {
-    match value.get_double() {
-        Ok(double_value) => {
-            ensure_simdjson_fully_parsed(vm, value)?;
-            return Ok(Value::from_f64(double_value));
-        }
-        Err(simdjson::ErrorCode::NumberError) => {}
-        Err(_) => return json_malformed(vm),
-    }
-
-    let end_before_trailing_json_whitespace = raw_sv
-        .iter()
-        .rposition(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
-        .map_or(0, |index| index + 1);
-    let raw_sv = &raw_sv[..end_before_trailing_json_whitespace];
-
-    // Validate JSON number format (parse_first_number is more lenient than spec)
-    // - No leading zeros (except "0" or "0.xxx")
-    // - No trailing decimal point (e.g., "1." is invalid)
-    let mut i = 0;
-    if i < raw_sv.len() && raw_sv[i] == b'-' {
-        i += 1;
-    }
-    if i < raw_sv.len() && raw_sv[i] == b'0' && i + 1 < raw_sv.len() && raw_sv[i + 1].is_ascii_digit() {
-        // Leading zero
-        return json_malformed(vm);
-    }
-    while i < raw_sv.len() && raw_sv[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i < raw_sv.len() && raw_sv[i] == b'.' {
-        i += 1;
-        if i >= raw_sv.len() || !raw_sv[i].is_ascii_digit() {
-            // Trailing decimal
-            return json_malformed(vm);
-        }
-    }
-
-    // Handle overflow to infinity (e.g., 1e309)
-    // simdjson returns NUMBER_ERROR for numbers that overflow double
-    // Use parse_first_number as fallback - it handles overflow correctly
-    let raw_code_units: Vec<u16> = raw_sv.iter().map(|byte| u16::from(*byte)).collect();
-    if let Some(result) = parse_first_number_f64(&raw_code_units)
-        && result.characters_parsed == raw_sv.len()
-    {
-        return Ok(Value::from_f64(result.value));
-    }
-
-    json_malformed(vm)
-}
-
-fn parse_simdjson_string<'a, T: SimdjsonValueOrDocument<'a>>(
-    vm: &Vm,
-    json_text: &JSONTextBytes<'_>,
-    value: &T,
-) -> ThrowCompletionOr<Value> {
-    // Use get_raw_json_string() to get the raw JSON string content (without quotes, with escapes),
-    // then unescape ourselves to properly handle lone surrogates like \uD800 which simdjson rejects.
-    let Ok(raw_string) = value.get_raw_json_string() else {
-        return json_malformed(vm);
-    };
-    let raw = &json_text.utf8[raw_string.raw..];
-    let remaining = &json_text.bytes()[raw_string.raw..];
-
-    // Find the length by looking for the closing quote (simdjson validated the structure)
-    let quote_offset = remaining
-        .iter()
-        .position(|byte| *byte == b'"')
-        .expect("simdjson validated the structure");
-    let candidate = &remaining[..quote_offset];
-
-    let Some(backslash_offset) = candidate.iter().position(|byte| *byte == b'\\') else {
-        let candidate = json_text.unescaped_text(candidate);
-        return Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            Utf16String::from_utf8(candidate),
-        )));
-    };
-
-    let mut length = backslash_offset;
-    while raw[length] != b'"' {
-        if raw[length] == b'\\' {
-            // Skip escaped character
-            length += 1;
-        }
-        length += 1;
-    }
-    let Some(unescaped) = unescape_json_string(&raw[..length]) else {
-        return json_malformed(vm);
-    };
-    Ok(Value::from_string(PrimitiveString::create(vm, unescaped)))
-}
-
-fn json_property_key(
-    vm: &Vm,
-    state: &mut JSONParseState<'_, '_, '_>,
-    raw_key: &[u8],
-) -> ThrowCompletionOr<PropertyKey> {
-    let entry = state.property_keys.entry_for(raw_key);
-    if let Some(key) = &entry.key
-        && entry.raw_key == raw_key
-    {
-        return Ok(PropertyKey::from(key.clone()));
-    }
-
-    let key = if raw_key.contains(&b'\\') {
-        let Some(unescaped_key) = unescape_json_string(raw_key) else {
-            return json_malformed(vm);
-        };
-        NonSymbolPropertyKey::from(&unescaped_key)
-    } else {
-        NonSymbolPropertyKey::from(Utf16FlyString::from_utf8(state.text.unescaped_text(raw_key)))
-    };
-    let entry = state.property_keys.entry_for(raw_key);
-    entry.raw_key = raw_key.to_vec();
-    entry.key = Some(key.clone());
-    Ok(PropertyKey::from(key))
-}
-
-fn parse_simdjson_array<'a, T: SimdjsonValueOrDocument<'a>>(
-    vm: &Vm,
-    state: &mut JSONParseState<'_, '_, '_>,
-    value: &T,
-    record: Option<usize>,
-) -> ThrowCompletionOr<Value> {
-    let realm = vm.current_realm().expect("JSON is parsed in a realm");
-
-    let Ok(simdjson_array) = value.get_array() else {
-        return json_malformed(vm);
-    };
-
-    let array = Array::create(vm, realm, 0, None).must();
-    let mut index: u64 = 0;
-
-    while simdjson_array.is_open() {
-        let Ok(element_value) = simdjson_array.current() else {
-            return json_malformed(vm);
-        };
-        let element_record = record.map(|_| state.records().create());
-        let parsed = parse_simdjson_value(vm, state, element_value, element_record)?;
-        array.define_direct_property(vm, &PropertyKey::from_number(index), parsed, DEFAULT_ATTRIBUTES);
-        index += 1;
-        if let (Some(record), Some(element_record)) = (record, element_record) {
-            state.records().records[record].elements.push(element_record);
-        }
-        simdjson_array.advance();
-    }
-
-    ensure_simdjson_fully_parsed(vm, value)?;
-    if let Some(record) = record {
-        state.records().set_value(record, Value::from_object(array));
-    }
-    Ok(Value::from_object(array))
-}
-
-fn parse_simdjson_object<'a, T: SimdjsonValueOrDocument<'a>>(
-    vm: &Vm,
-    state: &mut JSONParseState<'_, '_, '_>,
-    value: &T,
-    record: Option<usize>,
-) -> ThrowCompletionOr<Value> {
-    let realm = vm.current_realm().expect("JSON is parsed in a realm");
-
-    let Ok(simdjson_object) = value.get_object() else {
-        return json_malformed(vm);
-    };
-
-    let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
-    while simdjson_object.is_open() {
-        let Ok(field) = simdjson_object.current() else {
-            return json_malformed(vm);
-        };
-        // Use escaped_key() to get the raw JSON key (with escapes), then unescape ourselves
-        let raw_key = field.escaped_key();
-        let key = json_property_key(vm, state, raw_key)?;
-        let field_value = field.value();
-        let entry_record = record.map(|_| state.records().create());
-        let parsed = parse_simdjson_value(vm, state, field_value, entry_record)?;
-        object.define_direct_property(vm, &key, parsed, DEFAULT_ATTRIBUTES);
-        if let (Some(record), Some(entry_record)) = (record, entry_record) {
-            let records = state.records();
-            records.records[entry_record].key = key.to_utf16_string();
-            // Duplicate keys keep the last value, matching object property semantics.
-            let existing = records.records[record]
-                .entries
-                .iter()
-                .position(|entry| records.records[*entry].key == records.records[entry_record].key);
-            match existing {
-                Some(existing) => records.records[record].entries[existing] = entry_record,
-                None => records.records[record].entries.push(entry_record),
-            }
-        }
-        simdjson_object.advance();
-    }
-
-    ensure_simdjson_fully_parsed(vm, value)?;
-    if let Some(record) = record {
-        state.records().set_value(record, Value::from_object(object));
-    }
-    Ok(Value::from_object(object))
-}
-
-fn set_primitive_record(state: &mut JSONParseState<'_, '_, '_>, record: Option<usize>, value: Value, token: &[u8]) {
-    let Some(record) = record else {
-        return;
-    };
-    let source = json_token_source(state.text, token);
-    let records = state.records();
-    records.set_value(record, value);
-    records.records[record].source = Some(source);
-}
-
-fn parse_simdjson_value(
-    vm: &Vm,
-    state: &mut JSONParseState<'_, '_, '_>,
-    value: simdjson::ValueIterator<'_, '_>,
-    record: Option<usize>,
-) -> ThrowCompletionOr<Value> {
-    // NB: Deeply nested texts would otherwise run out of stack.
-    if vm.did_reach_stack_space_limit() {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    }
-
-    // NB: raw_json_token() must be captured before the value is consumed by the get_* calls below.
-    match value.type_() {
-        simdjson::JsonType::Null => {
-            let token = value.raw_json_token();
-            if value.is_null() != Ok(true) {
-                return json_malformed(vm);
-            }
-            set_primitive_record(state, record, Value::NULL, token);
-            Ok(Value::NULL)
-        }
-        simdjson::JsonType::Boolean => {
-            let token = value.raw_json_token();
-            let Ok(boolean_value) = value.get_bool() else {
-                return json_malformed(vm);
-            };
-            set_primitive_record(state, record, Value::from_bool(boolean_value), token);
-            Ok(Value::from_bool(boolean_value))
-        }
-        simdjson::JsonType::Number => {
-            let raw = value.raw_json_token();
-            let parsed = parse_simdjson_number(vm, &value, raw)?;
-            set_primitive_record(state, record, parsed, raw);
-            Ok(parsed)
-        }
-        simdjson::JsonType::String => {
-            let token = value.raw_json_token();
-            let parsed = parse_simdjson_string(vm, state.text, &value)?;
-            set_primitive_record(state, record, parsed, token);
-            Ok(parsed)
-        }
-        simdjson::JsonType::Array => parse_simdjson_array(vm, state, &value, record),
-        simdjson::JsonType::Object => parse_simdjson_object(vm, state, &value, record),
-        simdjson::JsonType::Unknown => json_malformed(vm),
-    }
-}
-
-fn parse_simdjson_document(
-    vm: &Vm,
-    state: &mut JSONParseState<'_, '_, '_>,
-    document: &simdjson::Document<'_>,
-    record: Option<usize>,
-) -> ThrowCompletionOr<Value> {
-    let json_type = document.type_();
-
-    // NB: raw_json_token() must be captured before the value is consumed by the get_* calls below.
-    let raw_token = document.raw_json_token();
-
-    match json_type {
-        simdjson::JsonType::Null => {
-            if document.is_null().is_err() {
-                return json_malformed(vm);
-            }
-            if !document.at_end() {
-                return json_malformed(vm);
-            }
-            set_primitive_record(state, record, Value::NULL, document.raw_json_token());
-            Ok(Value::NULL)
-        }
-        simdjson::JsonType::Boolean => {
-            let Ok(boolean_value) = document.get_bool() else {
-                return json_malformed(vm);
-            };
-            let boolean_literal: &[u8] = if boolean_value { b"true" } else { b"false" };
-            if !raw_token.starts_with(boolean_literal) {
-                return json_malformed(vm);
-            }
-            if !document.at_end() {
-                return json_malformed(vm);
-            }
-            set_primitive_record(state, record, Value::from_bool(boolean_value), raw_token);
-            Ok(Value::from_bool(boolean_value))
-        }
-        simdjson::JsonType::Number => {
-            if state.text.offset_of(raw_token) + raw_token.len() != state.text.bytes().len() {
-                return json_malformed(vm);
-            }
-            let parsed = parse_simdjson_number(vm, document, raw_token)?;
-            set_primitive_record(state, record, parsed, raw_token);
-            Ok(parsed)
-        }
-        simdjson::JsonType::String => {
-            let string_token = document.raw_json_token();
-            let parsed = parse_simdjson_string(vm, state.text, document)?;
-            set_primitive_record(state, record, parsed, string_token);
-            Ok(parsed)
-        }
-        simdjson::JsonType::Array => parse_simdjson_array(vm, state, document, record),
-        simdjson::JsonType::Object => parse_simdjson_object(vm, state, document, record),
-        simdjson::JsonType::Unknown => json_malformed(vm),
-    }
-}
-
 impl JSONObject {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<JSONObject> {
         realm.create_object(vm, |_| JSONObject {
@@ -1335,47 +1019,20 @@ impl JSONObject {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        let names = &NAMES;
+        object.define_native_functions(
             vm,
             realm,
-            &names.stringify,
-            raw_native!(JSONObject::stringify),
-            3,
-            attr,
-            None,
-        );
-        object.define_native_function(vm, realm, &names.parse, raw_native!(JSONObject::parse), 2, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.rawJSON,
-            raw_native!(JSONObject::raw_json),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isRawJSON,
-            raw_native!(JSONObject::is_raw_json),
-            1,
-            attr,
-            None,
+            &[
+                (&names.stringify, raw_native!(JSONObject::stringify), 3),
+                (&names.parse, raw_native!(JSONObject::parse), 2),
+                (&names.rawJSON, raw_native!(JSONObject::raw_json), 1),
+                (&names.isRawJSON, raw_native!(JSONObject::is_raw_json), 1),
+            ],
         );
 
         // 25.5.3 JSON [ @@toStringTag ], https://tc39.es/ecma262/#sec-json-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("JSON"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "JSON");
     }
 
     // 25.5.2 JSON.stringify ( value [ , replacer [ , space ] ] ), https://tc39.es/ecma262/#sec-json.stringify
@@ -1422,7 +1079,9 @@ impl JSONObject {
                 if is_array {
                     let replacer_object = replacer.as_object();
                     let replacer_length = length_of_array_like(vm, &replacer_object)?;
+                    const LINEAR_SEARCH_LIMIT: usize = 32;
                     let mut list: Vec<Utf16String> = Vec::new();
+                    let mut seen: Option<HashSet<Utf16String, foldhash::fast::RandomState>> = None;
                     for i in 0..replacer_length {
                         let replacer_value = replacer_object.get(vm, &PropertyKey::from_number(i))?;
                         let mut item = None;
@@ -1436,9 +1095,16 @@ impl JSONObject {
                                 item = Some(replacer_value.to_utf16_string(vm)?);
                             }
                         }
-                        if let Some(item) = item
-                            && !list.contains(&item)
-                        {
+                        let Some(item) = item else {
+                            continue;
+                        };
+                        let is_new = if list.len() < LINEAR_SEARCH_LIMIT {
+                            !list.contains(&item)
+                        } else {
+                            seen.get_or_insert_with(|| list.iter().cloned().collect())
+                                .insert(item.clone())
+                        };
+                        if is_new {
                             list.push(item);
                         }
                     }
@@ -1497,9 +1163,8 @@ impl JSONObject {
         let Some(text) = state.builder.finish() else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
         };
-        stringify_cache.last_text_length.set(state.builder.len());
-        // NB: A builder that starts with UTF-16 storage keeps it, so the storage of the text itself tells whether the
-        //     text needed it.
+        stringify_cache.last_text_length.set(text.length_in_code_units());
+        // Predict the next width from the finished string, which can be narrower than the builder.
         stringify_cache
             .last_was_utf16
             .set(matches!(text.as_units(), ak::Utf16StringUnits::Utf16(_)));
@@ -1520,7 +1185,7 @@ impl JSONObject {
             return Ok(Value::UNDEFINED);
         };
 
-        Ok(Value::from_string(PrimitiveString::create(vm, string)))
+        Ok(Value::from_utf16_string(vm, string))
     }
 
     /// Throws the TypeError of a cycle if one of the objects that were pushed without a cycle check is being
@@ -1545,6 +1210,37 @@ impl JSONObject {
         Ok(())
     }
 
+    /// The current value of an ordinary, writable, enumerable and configurable
+    /// own data property. A CreateDataProperty with that value has no effect.
+    #[inline]
+    fn json_default_data_property(vm: &Vm, object: Gc<Object>, key: &PropertyKey) -> Option<Value> {
+        if object.has_unimplemented_properties() || object.may_interfere_with_indexed_property_access() {
+            return None;
+        }
+        // NB: Host arrays can override [[DefineOwnProperty]], even for an
+        //     existing packed element. Check the exact class of the holder.
+        let class = class_of(object);
+        let property = if core::ptr::eq(class, Array::CLASS) && key.is_number() {
+            object.indexed_get(key.as_number())?
+        } else if core::ptr::eq(class, Object::CLASS)
+            && !object.has_intrinsic_accessors()
+            && !object.has_parameter_map()
+        {
+            object.storage_get(vm, key)?
+        } else {
+            return None;
+        };
+        (property.attributes == DEFAULT_ATTRIBUTES && !property.value.is_accessor()).then_some(property.value)
+    }
+
+    #[inline]
+    fn get_json_property(vm: &Vm, holder: Gc<Object>, key: &PropertyKey) -> ThrowCompletionOr<Value> {
+        match Self::json_default_data_property(vm, holder, key) {
+            Some(value) => Ok(value),
+            None => holder.get(vm, key),
+        }
+    }
+
     // 25.5.2.1 SerializeJSONProperty ( state, key, holder ), https://tc39.es/ecma262/#sec-serializejsonproperty
     // 1.4.1 SerializeJSONProperty ( state, key, holder ), https://tc39.es/proposal-json-parse-with-source/#sec-serializejsonproperty
     // Returns true if a value was serialized, false if the value was undefined (should be omitted).
@@ -1557,7 +1253,7 @@ impl JSONObject {
         Self::check_pending_cycles(vm, state)?;
 
         // 1. Let value be ? Get(holder, key).
-        let value = holder.get(vm, key)?;
+        let value = Self::get_json_property(vm, holder, key)?;
 
         Self::serialize_json_value(vm, state, key, Some(holder), value)
     }
@@ -1603,28 +1299,15 @@ impl JSONObject {
         // NB: What follows may run code.
         Self::check_pending_cycles(vm, state)?;
 
-        // OPTIMIZATION: The special property cache of the shape of an object without other properties may know that it
-        //               has no toJSON to call, and then what is known of the shape tells what to serialize of it when
-        //               nothing runs before it is serialized.
-        let mut shape_info = None;
-        if value.is_object()
-            && state.replacer_function.is_none()
-            && can_use_direct_property_access(&value.as_object())
-            && special_property_cache::known(&value.as_object(), SpecialPropertyKey::ToJson)
-                .is_some_and(|to_json| to_json.is_undefined())
-        {
-            shape_info = Some(state.shape_info(vm, value.as_object().shape()));
-        }
-
         // 2. If Type(value) is Object or BigInt, then
-        if (value.is_object() || value.is_bigint()) && shape_info.is_none() {
+        if value.is_object() || value.is_bigint() {
             // a. Let toJSON be ? GetV(value, "toJSON").
             let to_json = if value.is_object() {
                 special_property_cache::get(vm, &value.as_object(), SpecialPropertyKey::ToJson)?
             } else {
                 value.get_with_cache(
                     vm,
-                    &vm.names.toJSON,
+                    &NAMES.toJSON,
                     vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::JSONSerializeToJSON),
                 )?
             };
@@ -1632,7 +1315,7 @@ impl JSONObject {
             // b. If IsCallable(toJSON) is true, then
             if to_json.is_function() {
                 // i. Set value to ? Call(toJSON, value, « key »).
-                let key_string = Value::from_string(PrimitiveString::create(vm, key.to_utf16_string()));
+                let key_string = Self::json_property_name(vm, key);
                 value = call(vm, to_json, value, &[key_string])?;
             }
         }
@@ -1640,7 +1323,7 @@ impl JSONObject {
         // 3. If state.[[ReplacerFunction]] is not undefined, then
         if let Some(replacer_function) = state.replacer_function {
             // a. Set value to ? Call(state.[[ReplacerFunction]], holder, « key, value »).
-            let key_string = Value::from_string(PrimitiveString::create(vm, key.to_utf16_string()));
+            let key_string = Self::json_property_name(vm, key);
             let holder = holder.expect("a replacer function has a holder to see");
             value = call_function_object(vm, replacer_function, Value::from_object(holder), &[key_string, value])?;
         }
@@ -1650,10 +1333,9 @@ impl JSONObject {
             let value_object = value.as_object();
 
             // a. If value has an [[IsRawJSON]] internal slot, then
-            if value_object.is::<RawJSONObject>() {
+            if let Some(raw) = value_object.downcast::<RawJSONObject>() {
                 // i. Return ! Get(value, "rawJSON").
-                let raw_json = value_object.get(vm, &vm.names.rawJSON).must();
-                state.builder.append(raw_json.as_string().utf16_string_view());
+                state.builder.append(raw.raw_json().utf16_string_view());
                 return Ok(true);
             }
             // b. If value has a [[NumberData]] internal slot, then
@@ -1664,7 +1346,7 @@ impl JSONObject {
             // c. Else if value has a [[StringData]] internal slot, then
             else if value_object.is::<StringObject>() {
                 // i. Set value to ? ToString(value).
-                value = Value::from_string(PrimitiveString::create(vm, value.to_utf16_string(vm)?));
+                value = Value::from_utf16_string(vm, value.to_utf16_string(vm)?);
             }
             // d. Else if value has a [[BooleanData]] internal slot, then
             else if let Some(boolean) = value_object.downcast::<BooleanObject>() {
@@ -1736,7 +1418,7 @@ impl JSONObject {
             }
 
             // c. Return ? SerializeJSONObject(state, value).
-            Self::serialize_json_object(vm, state, value_object, shape_info)?;
+            Self::serialize_json_object(vm, state, value_object)?;
             return Ok(true);
         }
 
@@ -1758,23 +1440,20 @@ impl JSONObject {
         // Mark position before writing anything for this property
         let mark = state.builder.len();
 
-        // Write separator (comma and possibly newline/indent)
-        if !*first {
-            state.builder.append_ascii(",");
-            if state.has_gap {
-                state.builder.append_ascii("\n");
-                write_indent(&mut state.builder, &state.gap, state.indent_depth);
+        if state.has_gap {
+            if !*first {
+                state.builder.append_ascii(",");
             }
-        } else if state.has_gap {
             state.builder.append_ascii("\n");
             write_indent(&mut state.builder, &state.gap, state.indent_depth);
         }
 
-        // Write key and colon
-        state
-            .builder
-            .append_quoted_escaped_for_json(Utf16View::of_string(&key.to_utf16_string()));
-        state.builder.append_ascii(":");
+        let omit_comma = *first || state.has_gap;
+        if key.is_number() {
+            append_json_index(&mut state.builder, key.as_number(), omit_comma);
+        } else {
+            state.builder.append_json_named_key(key, omit_comma);
+        }
         if state.has_gap {
             state.builder.append_ascii(" ");
         }
@@ -1791,23 +1470,271 @@ impl JSONObject {
         Ok(())
     }
 
+    /// The keys of EnumerableOwnProperties(object, key) are strings. Keep them
+    /// as property keys until a call actually needs a JavaScript string.
+    fn enumerable_json_keys(vm: &Vm, object: Gc<Object>) -> ThrowCompletionOr<Vec<NonSymbolPropertyKey>> {
+        let mut keys = Vec::with_capacity(object.own_properties_count());
+        // OPTIMIZATION: If the shape gives the keys in their entirety, take the
+        //               snapshot directly. Never retain a table borrow across a call.
+        if object.indexed_storage_kind() == IndexedStorageKind::None
+            && object.own_string_keyed_properties_are_in_shape()
+        {
+            object.shape().for_each_property_in_insertion_order(|key, metadata| {
+                if metadata.attributes.is_enumerable()
+                    && let Some(key) = NonSymbolPropertyKey::new(key.clone())
+                {
+                    keys.push(key);
+                }
+                ControlFlow::Continue(())
+            });
+            return Ok(keys);
+        }
+        object.for_each_own_property_with_enumerability(vm, |key, enumerable| {
+            if enumerable && let Some(key) = NonSymbolPropertyKey::new(key.clone()) {
+                keys.push(key);
+            }
+            Ok(())
+        })?;
+        Ok(keys)
+    }
+
     fn serialize_json_own_properties(
         vm: &Vm,
         state: &mut StringifyState<'_>,
         object: Gc<Object>,
         first: &mut bool,
     ) -> ThrowCompletionOr<()> {
-        let property_list = MarkedVec::with_capacity(vm, object.own_properties_count());
-        object.for_each_own_property_with_enumerability(vm, |property_key, enumerable| {
-            if enumerable {
-                property_list.push(property_key.clone());
-            }
-            Ok(())
-        })?;
-        for index in 0..property_list.len() {
+        for property in Self::enumerable_json_keys(vm, object)? {
             Self::check_text_length(vm, state)?;
-            let property = property_list.get(index).expect("the index is in bounds");
             Self::serialize_json_object_property(vm, state, object, &property, first)?;
+        }
+        Ok(())
+    }
+
+    /// Emit primitive data properties until serializing a value could change the object.
+    /// The caller can then snapshot the remaining keys before running any JavaScript.
+    fn append_json_indexed_primitives(builder: &mut StringifyBuilder, object: &Object, first: &mut bool) -> u32 {
+        // OPTIMIZATION: With consecutive names only the last digit usually changes.
+        //               Leave room for the comma, quotes, colon and all ten digits of a u32.
+        let mut key = [0; 14];
+        let last_digit = key.len() - 3;
+        let mut start = last_digit - 2;
+        key[start..].copy_from_slice(b",\"0\":");
+        let count = object.indexed_packed_element_count();
+        for index in 0..count {
+            if let Some(element) = object.indexed_get(index) {
+                let value = element.value;
+                if !value.is_undefined() && !value.is_symbol() {
+                    let mark = builder.len();
+                    let prefix = &key[start + usize::from(*first)..];
+                    if builder.can_append(prefix.len()) {
+                        builder.text.append_ascii_bytes(prefix);
+                    }
+                    if !append_json_primitive(builder, value) {
+                        builder.truncate(mark);
+                        return index;
+                    }
+                    *first = false;
+                    if builder.overflowed {
+                        return count;
+                    }
+                }
+            }
+
+            // NB: Skipped values and holes still advance the index.
+            if key[last_digit] < b'9' {
+                key[last_digit] += 1;
+                continue;
+            }
+            let mut digit = last_digit;
+            while key[digit] == b'9' {
+                key[digit] = b'0';
+                digit -= 1;
+            }
+            // NB: Carrying into the opening quote grows the number by one digit.
+            if digit == start + 1 {
+                start -= 1;
+                key[start] = b',';
+                key[start + 1] = b'"';
+                key[digit] = b'1';
+            } else {
+                key[digit] += 1;
+            }
+        }
+        count
+    }
+
+    /// Snapshot the remaining enumerable indices before a getter or toJSON can change the object.
+    /// For packed storage the count alone describes all those keys. Read the values as we go
+    /// since later properties can change or even be inherited by the time we get to them.
+    fn serialize_json_indexed_properties(
+        vm: &Vm,
+        state: &mut StringifyState<'_>,
+        object: Gc<Object>,
+        first: &mut bool,
+    ) -> ThrowCompletionOr<()> {
+        let mut start = 0;
+        if !state.has_gap && object.indexed_storage_kind() != IndexedStorageKind::Dictionary {
+            start = Self::append_json_indexed_primitives(&mut state.builder, &object, first);
+            if start == object.indexed_packed_element_count() {
+                return Ok(());
+            }
+        }
+
+        if object.indexed_storage_kind() == IndexedStorageKind::Packed {
+            for index in start..object.indexed_packed_element_count() {
+                Self::serialize_json_indexed_property(vm, state, object, first, index)?;
+            }
+        } else {
+            let mut indices = object.indexed_indices();
+            if object.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+                indices.retain(|&index| {
+                    object
+                        .indexed_get(index)
+                        .is_some_and(|property| property.attributes.is_enumerable())
+                });
+            }
+            for index in indices {
+                if index >= start {
+                    Self::serialize_json_indexed_property(vm, state, object, first, index)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn serialize_json_indexed_property(
+        vm: &Vm,
+        state: &mut StringifyState<'_>,
+        object: Gc<Object>,
+        first: &mut bool,
+        index: u32,
+    ) -> ThrowCompletionOr<()> {
+        Self::check_text_length(vm, state)?;
+        if !state.has_gap
+            && let Some(element) = object.indexed_get(index)
+            && !element.value.is_accessor()
+        {
+            let value = element.value;
+            if value.is_undefined() || value.is_symbol() {
+                return Ok(());
+            }
+            let mark = state.builder.len();
+            append_json_index(&mut state.builder, index, *first);
+            if append_json_primitive(&mut state.builder, value)
+                || Self::serialize_json_value(vm, state, &PropertyKey::from(index), Some(object), value)?
+            {
+                *first = false;
+            } else {
+                state.builder.truncate(mark);
+            }
+            return Ok(());
+        }
+        Self::serialize_json_object_property(vm, state, object, &PropertyKey::from(index), first)
+    }
+
+    /// Serialize a dictionary of data properties without collecting the names or
+    /// looking them up again. No user code or GC can run while the table is borrowed.
+    /// On failure the caller discards the partial output before running any code.
+    fn append_json_dictionary_primitives(builder: &mut StringifyBuilder, object: &Object, first: &mut bool) -> bool {
+        match object.indexed_storage_kind() {
+            IndexedStorageKind::None => {}
+            IndexedStorageKind::Dictionary => {
+                for index in object.indexed_indices() {
+                    let element = object.indexed_get(index).expect("only present indices are listed");
+                    if !element.attributes.is_enumerable() || element.value.is_undefined() || element.value.is_symbol()
+                    {
+                        continue;
+                    }
+                    append_json_index(builder, index, *first);
+                    if !append_json_primitive(builder, element.value) {
+                        return false;
+                    }
+                    *first = false;
+                }
+            }
+            IndexedStorageKind::Packed | IndexedStorageKind::Holey => {
+                if Self::append_json_indexed_primitives(builder, object, first) != object.indexed_packed_element_count()
+                {
+                    return false;
+                }
+            }
+        }
+        let mut complete = true;
+        object.shape().for_each_property_in_insertion_order(|key, metadata| {
+            if !metadata.attributes.is_enumerable() || !key.is_string() {
+                return ControlFlow::Continue(());
+            }
+            let value = object.get_direct(metadata.offset);
+            if value.is_undefined() || value.is_symbol() {
+                return ControlFlow::Continue(());
+            }
+            builder.append_json_named_key(key, *first);
+            if !append_json_primitive(builder, value) {
+                complete = false;
+                return ControlFlow::Break(());
+            }
+            *first = false;
+            if builder.overflowed {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        complete
+    }
+
+    fn serialize_json_dictionary_properties(
+        vm: &Vm,
+        state: &mut StringifyState<'_>,
+        object: Gc<Object>,
+        first: &mut bool,
+    ) -> ThrowCompletionOr<()> {
+        let mark = state.builder.len();
+        if Self::append_json_dictionary_primitives(&mut state.builder, &object, first) {
+            return Ok(());
+        }
+        state.builder.truncate(mark);
+        *first = true;
+        // NB: Snapshot the named keys before an indexed getter can change them.
+        //     A dictionary can change in place, so check both its identity and its
+        //     generation before using a saved offset after a callback.
+        let shape = object.shape();
+        let generation = shape.dictionary_generation();
+        let mut properties = Vec::with_capacity(shape.property_count() as usize);
+        shape.for_each_property_in_insertion_order(|key, metadata| {
+            if metadata.attributes.is_enumerable()
+                && let Some(key) = NonSymbolPropertyKey::new(key.clone())
+            {
+                properties.push((key, metadata.offset));
+            }
+            ControlFlow::Continue(())
+        });
+
+        if object.indexed_storage_kind() != IndexedStorageKind::None {
+            Self::serialize_json_indexed_properties(vm, state, object, first)?;
+        }
+        for (key, offset) in properties {
+            Self::check_text_length(vm, state)?;
+            if object.shape() == shape && shape.dictionary_generation() == generation {
+                let value = object.get_direct(offset);
+                if !value.is_accessor() {
+                    if value.is_undefined() || value.is_symbol() {
+                        continue;
+                    }
+                    let mark = state.builder.len();
+                    state.builder.append_json_named_key(&key, *first);
+                    if append_json_primitive(&mut state.builder, value)
+                        || Self::serialize_json_value(vm, state, &key, Some(object), value)?
+                    {
+                        *first = false;
+                    } else {
+                        state.builder.truncate(mark);
+                    }
+                    continue;
+                }
+            }
+            Self::serialize_json_object_property(vm, state, object, &key, first)?;
         }
         Ok(())
     }
@@ -1828,6 +1755,51 @@ impl JSONObject {
         }
     }
 
+    /// Snapshot named keys before an indexed property can run code. A shape with
+    /// no named properties needs no snapshot even if a callback adds some later.
+    #[inline(always)]
+    fn serialize_json_shape_properties<const HAS_GAP: bool>(
+        vm: &Vm,
+        state: &mut StringifyState<'_>,
+        object: Gc<Object>,
+        first: &mut bool,
+    ) -> ThrowCompletionOr<()> {
+        let initial_shape = object.shape();
+        let info = (initial_shape.property_count() != 0).then(|| state.shape_info(vm, initial_shape));
+        if object.indexed_storage_kind() != IndexedStorageKind::None {
+            Self::serialize_json_indexed_properties(vm, state, object, first)?;
+        }
+        let Some(info) = info else {
+            return Ok(());
+        };
+        let keys = info.keys.as_view();
+        for property in &info.properties {
+            Self::check_text_length(vm, state)?;
+            if object.shape() == initial_shape {
+                let value = object.get_direct(property.offset);
+                if !value.is_accessor() {
+                    if value.is_undefined() || value.is_symbol() {
+                        continue;
+                    }
+                    let mark = state.builder.len();
+                    append_json_property_prefix::<HAS_GAP>(state, property, keys, *first);
+
+                    if append_json_primitive(&mut state.builder, value)
+                        || Self::serialize_json_value(vm, state, &property.property, Some(object), value)?
+                    {
+                        *first = false;
+                    } else {
+                        state.builder.truncate(mark);
+                    }
+                    continue;
+                }
+            }
+            Self::serialize_json_object_property(vm, state, object, &property.property, first)?;
+        }
+
+        Ok(())
+    }
+
     fn serialize_fast_plain_object_impl<const HAS_GAP: bool>(
         vm: &Vm,
         state: &mut StringifyState<'_>,
@@ -1845,33 +1817,8 @@ impl JSONObject {
         state.indent_depth += 1;
 
         state.builder.append_ascii("{");
-        let initial_shape = object.shape();
-        let info = state.shape_info(vm, initial_shape);
         let mut first = true;
-
-        for property in &info.properties {
-            Self::check_text_length(vm, state)?;
-            if object.shape() == initial_shape {
-                let value = object.get_direct(property.offset);
-                if !value.is_accessor() {
-                    if value.is_undefined() {
-                        continue;
-                    }
-                    let mark = state.builder.len();
-                    append_json_property_prefix::<HAS_GAP>(state, property, first);
-
-                    if append_json_primitive(&mut state.builder, value)
-                        || Self::serialize_json_value(vm, state, &property.property, Some(object), value)?
-                    {
-                        first = false;
-                    } else {
-                        state.builder.truncate(mark);
-                    }
-                    continue;
-                }
-            }
-            Self::serialize_json_object_property(vm, state, object, &property.property, &mut first)?;
-        }
+        Self::serialize_json_shape_properties::<HAS_GAP>(vm, state, object, &mut first)?;
 
         state.indent_depth -= 1;
         if HAS_GAP && !first {
@@ -1884,12 +1831,7 @@ impl JSONObject {
     }
 
     // 25.5.2.4 SerializeJSONObject ( state, value ), https://tc39.es/ecma262/#sec-serializejsonobject
-    fn serialize_json_object(
-        vm: &Vm,
-        state: &mut StringifyState<'_>,
-        object: Gc<Object>,
-        shape_info: Option<Rc<StringifyShapeInfo>>,
-    ) -> ThrowCompletionOr<()> {
+    fn serialize_json_object(vm: &Vm, state: &mut StringifyState<'_>, object: Gc<Object>) -> ThrowCompletionOr<()> {
         if vm.did_reach_stack_space_limit() {
             // NB: A cycle that was not looked for yet is what the stack ran out for.
             Self::check_pending_cycles(vm, state)?;
@@ -1913,27 +1855,10 @@ impl JSONObject {
                 Self::check_text_length(vm, state)?;
                 Self::serialize_json_object_property(vm, state, object, &PropertyKey::from(property), &mut first)?;
             }
-        } else if state.replacer_function.is_none() && !state.has_gap && can_use_direct_property_access(&object) {
-            let initial_shape = object.shape();
-            let info = shape_info.unwrap_or_else(|| state.shape_info(vm, initial_shape));
-            for property in &info.properties {
-                Self::check_text_length(vm, state)?;
-                if object.shape() == initial_shape && !object.get_direct(property.offset).is_accessor() {
-                    let value = object.get_direct(property.offset);
-
-                    let mark = state.builder.len();
-                    property.append_serialized_key(&mut state.builder, first);
-
-                    let wrote_value = Self::serialize_json_value(vm, state, &property.property, Some(object), value)?;
-                    if wrote_value {
-                        first = false;
-                    } else {
-                        state.builder.truncate(mark);
-                    }
-                } else {
-                    Self::serialize_json_object_property(vm, state, object, &property.property, &mut first)?;
-                }
-            }
+        } else if state.replacer_function.is_none() && !state.has_gap && can_use_direct_property_access(object) {
+            Self::serialize_json_shape_properties::<false>(vm, state, object, &mut first)?;
+        } else if state.replacer_function.is_none() && !state.has_gap && can_serialize_json_dictionary(object) {
+            Self::serialize_json_dictionary_properties(vm, state, object, &mut first)?;
         } else {
             Self::serialize_json_own_properties(vm, state, object, &mut first)?;
         }
@@ -1985,8 +1910,7 @@ impl JSONObject {
 
         state.builder.append_ascii("[");
 
-        // OPTIMIZATION: Serializing a string, a number, a boolean, null or undefined runs no code, so a run of them is
-        //               read from the elements of a packed array without looking the array up again for each one.
+        // OPTIMIZATION: Read a run of packed elements directly until serialization could run code.
         let mut first_generic_index = 0;
         if let Some(array) = simple_array
             && state.replacer_function.is_none()
@@ -1995,27 +1919,32 @@ impl JSONObject {
             while index < length && array.is_simple_packed_array() {
                 let builder = &mut state.builder;
                 let is_first = index == 0;
-                let indent_depth = state.indent_depth;
-                // SAFETY: Appending the JSON text of a primitive to the builder writes no array.
-                let (visited, value_that_is_not_primitive) = unsafe {
-                    array.with_indexed_packed_elements_from(index as u32, |elements| {
-                        let elements = &elements[..elements.len().min((length - index) as usize)];
-                        // OPTIMIZATION: Whether there is a gap is the same for all elements, so each case has its own
-                        //               loop.
-                        if state.has_gap {
-                            append_json_array_primitives(builder, elements, is_first, Some((&state.gap, indent_depth)))
-                        } else {
-                            append_json_array_primitives(builder, elements, is_first, None)
-                        }
-                    })
+                let end = array.indexed_packed_elements_span_size().min(length as u32);
+                if index >= u64::from(end) {
+                    break;
+                }
+                let first = array
+                    .indexed_get(index as u32)
+                    .expect("a packed array has its elements")
+                    .value;
+                let gap = state.has_gap.then_some((&state.gap, state.indent_depth));
+                // OPTIMIZATION: An object usually needs the full serializer. Only read this element
+                //               in that case, as a call to toJSON may change all the others.
+                let (visited, next_value) = if first.is_object() {
+                    let stack = (!state.has_gap).then_some(&state.object_stack);
+                    append_json_array_elements(builder, core::slice::from_ref(&first), is_first, gap, stack)
+                } else {
+                    append_json_array_run(builder, &array, index as u32, end, gap, &state.object_stack)
                 };
                 index += visited as u64;
-                let Some(value) = value_that_is_not_primitive else {
-                    break;
+                let Some(value) = next_value else {
+                    continue;
                 };
                 Self::check_text_length(vm, state)?;
                 if value.is_object() && state.property_list.is_none() && is_fast_plain_json_object(value.as_object()) {
                     Self::serialize_fast_plain_object(vm, state, value.as_object())?;
+                } else if value.is_object() && is_fast_json_array(value.as_object()) {
+                    Self::serialize_json_array(vm, state, value.as_object())?;
                 } else {
                     let key = PropertyKey::from_number(index);
                     if !Self::serialize_json_value(vm, state, &key, Some(object), value)? {
@@ -2073,25 +2002,32 @@ impl JSONObject {
 
     // 25.5.1 JSON.parse ( text [ , reviver ] ), https://tc39.es/ecma262/#sec-json.parse
     fn parse(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("JSON is parsed in a realm");
-
         let text = vm.argument(0);
         let reviver = vm.argument(1);
 
         // 1. Let jsonString be ? ToString(text).
-        let json_string = text.to_utf16_string(vm)?;
+        // OPTIMIZATION: The argument keeps a string alive throughout the parse. Use its code units
+        //               directly, including those stored inline in the string cell.
+        let input;
+        let converted;
+        let json_string = if text.is_string() {
+            input = text.as_string();
+            input.resolved_utf16_string_view()
+        } else {
+            converted = text.to_utf16_string(vm)?;
+            Utf16View::of_string(&converted)
+        };
 
         // 2. Let parseResult be ? ParseJSON(jsonString).
         // 3. Let unfiltered be parseResult.[[Value]].
-        // NB: We build the JSON Parse Record snapshot inline during parsing, but only
-        //     when a reviver is present and may observe the matched source text.
-        let mut root_record = reviver.is_function().then(|| JSONParseRecords::new(vm));
-        let unfiltered = Self::parse_json(vm, Utf16View::of_string(&json_string), root_record.as_mut())?;
-
         // 4. If IsCallable(reviver) is false, return unfiltered.
-        let Some(root_record) = root_record else {
-            return Ok(unfiltered);
-        };
+        // OPTIMIZATION: Only a reviver can observe the parse records.
+        if !reviver.is_function() {
+            return Self::parse_json(vm, json_string, None);
+        }
+        let realm = vm.current_realm().expect("JSON is parsed in a realm");
+        let mut root_record = JSONParseRecords::new(vm);
+        let unfiltered = Self::parse_json(vm, json_string, Some(&mut root_record))?;
 
         // 5. Let root be OrdinaryObjectCreate(%Object.prototype%).
         let root = Object::create(vm, realm, Some(realm.object_prototype()));
@@ -2106,71 +2042,61 @@ impl JSONObject {
         // NB: The records keep every value they reference alive themselves.
 
         // 9. Return ? InternalizeJSONProperty(root, rootName, reviver, snapshot).
-        Self::internalize_json_property(
-            vm,
-            root,
-            &root_name,
-            reviver.as_function(),
-            &root_record,
-            Some(JSONParseRecords::ROOT),
-        )
+        let empty_shape = realm.new_object_shape();
+        let state = ReviverState {
+            reviver: reviver.as_function(),
+            records: &root_record,
+            text: json_string,
+            empty_shape,
+            source_shape: empty_shape.create_put_transition(vm, &NAMES.source, DEFAULT_ATTRIBUTES),
+        };
+        Self::internalize_json_property(vm, root, &root_name, &state, Some(JSONParseRecords::ROOT))
     }
 
     // 25.5.1.1 ParseJSON ( text ), https://tc39.es/ecma262/#sec-ParseJSON
-    pub fn parse_json(
-        vm: &Vm,
+    pub fn parse_json<'vm>(
+        vm: &'vm Vm,
         text: Utf16View<'_>,
-        root_record: Option<&mut JSONParseRecords<'_>>,
+        root_record: Option<&mut JSONParseRecords<'vm>>,
     ) -> ThrowCompletionOr<Value> {
+        let realm = vm.current_realm().expect("JSON is parsed in a realm");
+
         // 1. If StringToCodePoints(text) is not a valid JSON text as specified in ECMA-404, throw a SyntaxError exception.
-        // NB: Per ECMA-404, the BOM is not valid JSON whitespace. simdjson silently skips it, so we must reject it explicitly.
-        if text.length_in_code_units() >= 1 && text.code_unit_at(0) == 0xFEFF {
-            return json_malformed(vm);
-        }
-
-        // OPTIMIZATION: Without a reviver, nothing needs the parse nodes but their values, so the values are made while
-        //               the text is read.
-        if root_record.is_none() {
-            let realm = vm.current_realm().expect("JSON is parsed in a realm");
-            return parse_json_text(vm, realm, text);
-        }
-
-        let Some(text_bytes) = json_text_bytes(text) else {
-            return json_malformed(vm);
-        };
-
-        let Ok(document) = simdjson::iterate(&text_bytes.utf8, text_bytes.length) else {
-            return json_malformed(vm);
-        };
-
-        let record = root_record.is_some().then_some(JSONParseRecords::ROOT);
-        let mut state = JSONParseState {
-            text: &text_bytes,
-            property_keys: JSONPropertyKeyCache::new(),
-            records: root_record,
-        };
-
         // 2. Let scriptString be the string-concatenation of "(", text, and ");".
         // 3. Let script be ParseText(scriptString, Script).
         // 4. NOTE: The early error rules defined in 13.2.5.1 have special handling for the above invocation of ParseText.
         // 5. Assert: script is a Parse Node.
         // 6. Let result be ! Evaluation of script.
-        let result = parse_simdjson_document(vm, &mut state, &document, record)?;
+        // NB: Validate the text and construct the values while reading each token. Only
+        //     JSON.parse with a reviver also needs the parse records.
+        let result = parse_json_text(vm, realm, text, root_record)?;
 
         // 7. NOTE: The PropertyDefinitionEvaluation semantics defined in 13.2.5.5 have special handling for the above evaluation.
         // 8. Assert: result is either a String, a Number, a Boolean, an Object that is defined by either an ArrayLiteral or an ObjectLiteral, or null.
 
-        // 9. Return result.
+        // 9. Return the Record { [[ParseNode]]: script, [[Value]]: result }.
+        // NB: The caller requesting a snapshot already has it in root_record.
         Ok(result)
     }
 
-    // 25.5.1.1 InternalizeJSONProperty ( holder, name, reviver, parseRecord ), https://tc39.es/ecma262/#sec-internalizejsonproperty
+    /// Keys passed to a reviver, replacer or toJSON method are always strings.
+    fn json_property_name(vm: &Vm, key: &PropertyKey) -> Value {
+        // OPTIMIZATION: Array indices larger than the numeric string cache are normally
+        //               used only once. Write them directly into a small string cell.
+        if key.is_number() && key.as_number() as usize >= vm.numeric_string_cache().len() {
+            let digits = DecimalDigits::new(u64::from(key.as_number()));
+            Value::from_string(InlineString::create(vm, Utf16View::Ascii(digits.as_bytes())))
+        } else {
+            key.to_value(vm)
+        }
+    }
+
+    // 25.5.1.4 InternalizeJSONProperty ( holder, name, reviver, parseRecord ), https://tc39.es/ecma262/#sec-internalizejsonproperty
     fn internalize_json_property(
         vm: &Vm,
         holder: Gc<Object>,
         name: &PropertyKey,
-        reviver: Gc<FunctionObject>,
-        records: &JSONParseRecords<'_>,
+        state: &ReviverState<'_, '_>,
         parse_record: Option<usize>,
     ) -> ThrowCompletionOr<Value> {
         // NB: A reviver can replace a value with an arbitrarily deep object graph, which would otherwise run out of
@@ -2179,50 +2105,53 @@ impl JSONObject {
             return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
         }
 
-        let realm = vm.current_realm().expect("JSON is parsed in a realm");
+        let records = state.records;
 
         // 1. Let value be ? Get(holder, name).
-        let value = holder.get(vm, name)?;
+        let value = Self::get_json_property(vm, holder, name)?;
 
         // 2. Let context be OrdinaryObjectCreate(%Object.prototype%).
-        let context = Object::create(vm, realm, Some(realm.object_prototype()));
+        // OPTIMIZATION: Allocate the context with the final shape once we know whether
+        //               it has a source. No code runs between the two steps.
+        let mut source = None;
 
         // 3. If parseRecord is a JSON Parse Record and SameValue(parseRecord.[[Value]], value) is true, then
-        // NB: An empty List of records is represented as None here.
-        let mut element_records: Option<&[usize]> = None;
-        let mut entry_records: Option<&[usize]> = None;
-        if let Some(parse_record) = parse_record
-            && same_value(records.value(parse_record), value)
+        // NB: The original children follow their parent in source order. Object
+        //     properties may need to be visited in a different order.
+        let mut child_records = 0..0;
+        let mut entry_records = None;
+        if let Some(record) = parse_record
+            && records.matches_value(record, value)
         {
-            let parse_record = &records.records[parse_record];
-
             // a. If value is not an Object, then
-            if !value.is_object() {
-                // i. Let parseNode be parseRecord.[[ParseNode]].
-                // ii. Assert: parseNode is neither an ArrayLiteral Parse Node nor an ObjectLiteral Parse Node.
-                // iii. Let sourceText be the source text matched by parseNode.
-                // iv. Perform ! CreateDataPropertyOrThrow(context, "source", CodePointsToString(sourceText)).
-                // NB: We captured sourceText while parsing rather than from a retained parse node.
-                let source = parse_record
-                    .source
-                    .clone()
-                    .expect("a primitive's record has its source");
-                context
-                    .create_data_property_or_throw(
-                        vm,
-                        &vm.names.source,
-                        Value::from_string(PrimitiveString::create(vm, source)),
-                    )
-                    .must();
+            match &records.records[record] {
+                JSONParseRecord::Primitive(range) => {
+                    // i. Let parseNode be parseRecord.[[ParseNode]].
+                    // ii. Assert: parseNode is neither an ArrayLiteral Parse Node nor an ObjectLiteral Parse Node.
+                    // iii. Let sourceText be the source text matched by parseNode.
+                    let source_text = state.text.substring_view(range.start as usize, range.len());
+                    source = Some(create_json_string(vm, source_text));
+                }
+                JSONParseRecord::Container { next, entries } => {
+                    // b. Let elementRecords be parseRecord.[[Elements]].
+                    child_records = record + 1..*next as usize;
+                    // c. Let entryRecords be parseRecord.[[Entries]].
+                    entry_records = entries.map(|index| &records.properties[index.get() as usize - 1]);
+                }
             }
-            // b. Let elementRecords be parseRecord.[[Elements]].
-            element_records = Some(&parse_record.elements);
-            // c. Let entryRecords be parseRecord.[[Entries]].
-            entry_records = Some(&parse_record.entries);
         }
         // 4. Else,
         //     a. Let elementRecords be a new empty List.
         //     b. Let entryRecords be a new empty List.
+
+        let context = if let Some(source) = source {
+            // 3.a.iv. Perform ! CreateDataPropertyOrThrow(context, "source", CodePointsToString(sourceText)).
+            let context = Object::create_with_premade_shape(vm, state.source_shape);
+            context.initialize_direct(0, Value::from_string(source));
+            context
+        } else {
+            Object::create_with_premade_shape(vm, state.empty_shape)
+        };
 
         // 5. If value is an Object, then
         if value.is_object() {
@@ -2231,15 +2160,19 @@ impl JSONObject {
 
             let value_object = value.as_object();
             let process_property = |key: &PropertyKey, child_record: Option<usize>| -> ThrowCompletionOr<()> {
-                // i/ii/iii. Let newElement be ? InternalizeJSONProperty(value, propertyKey, reviver, elementRecord/entryRecord).
-                let new_element =
-                    Self::internalize_json_property(vm, value_object, key, reviver, records, child_record)?;
-                // If newElement is undefined, perform ? value.[[Delete]](propertyKey).
+                // 5.b.iv.3. Let newElement be ? InternalizeJSONProperty(value, propertyKey, reviver, elementRecord).
+                // 5.c.ii.2. Let newElement be ? InternalizeJSONProperty(value, propertyKey, reviver, entryRecord).
+                let new_element = Self::internalize_json_property(vm, value_object, key, state, child_record)?;
+                // 5.b.iv.4, 5.c.ii.3. If newElement is undefined, then
+                //     a. Perform ? value.[[Delete]](propertyKey).
                 if new_element.is_undefined() {
                     value_object.internal_delete(vm, key)?;
                 }
-                // Else, perform ? CreateDataProperty(value, propertyKey, newElement).
-                else {
+                // 5.b.iv.5, 5.c.ii.4. Else,
+                //     a. Perform ? CreateDataProperty(value, propertyKey, newElement).
+                // OPTIMIZATION: The callback can change the descriptor. Only skip the
+                //               write if the property still has the exact desired state.
+                else if Self::json_default_data_property(vm, value_object, key) != Some(new_element) {
                     value_object.create_data_property(vm, key, new_element, None, None)?;
                 }
                 Ok(())
@@ -2248,44 +2181,48 @@ impl JSONObject {
             // b. If isArray is true, then
             if is_array {
                 // i. Let elementRecordsLength be the number of elements in elementRecords.
-                let element_records_length = element_records.map_or(0, <[usize]>::len);
+                // NB: Walk the original elements by skipping their subtrees. The live array
+                //     may have changed length in a previous reviver call.
                 // ii. Let length be ? LengthOfArrayLike(value).
                 let length = length_of_array_like(vm, &value_object)?;
-                // iii-iv. Repeat, while index < length,
+                // iii. Let index be 0.
+                // iv. Repeat, while index < length,
                 for index in 0..length {
+                    // 1. Let propertyKey be ! ToString(𝔽(index)).
+                    let property_key = PropertyKey::from_number(index);
                     // 2. If index < elementRecordsLength, let elementRecord be elementRecords[index]; else let elementRecord be empty.
-                    let element_record = element_records
-                        .filter(|_| index < element_records_length as u64)
-                        .map(|element_records| element_records[index as usize]);
-                    process_property(&PropertyKey::from_number(index), element_record)?;
+                    let element_record = records.take_child(&mut child_records);
+                    process_property(&property_key, element_record)?;
+                    // 6. Set index to index + 1.
                 }
             }
             // c. Else,
             else {
                 // i. Let keys be ? EnumerableOwnProperties(value, key).
-                let keys = value_object.enumerable_own_property_names(vm, PropertyKind::Key)?;
+                let keys = Self::enumerable_json_keys(vm, value_object)?;
                 // ii. For each String propertyKey of keys, do
-                for index in 0..keys.len() {
-                    let property_key = keys.get(index).expect("the index is in bounds");
-                    let key = property_key.as_string().utf16_string();
+                // OPTIMIZATION: If the list of names is unchanged, it has no duplicates
+                //               and we can just walk the children in source order.
+                let in_order =
+                    matches!(entry_records, Some(JSONPropertyRecords::Names(names)) if names.as_ref() == keys);
+                for key in keys {
                     // 1. If there exists an element entry of entryRecords such that entry.[[Key]] is propertyKey,
                     //    let entryRecord be entry; else let entryRecord be empty.
-                    let entry_record = entry_records.and_then(|entry_records| {
-                        entry_records
-                            .iter()
-                            .find(|entry| records.records[**entry].key == key)
-                            .copied()
-                    });
-                    process_property(&PropertyKey::from(&key), entry_record)?;
+                    let entry_record = if in_order {
+                        records.take_child(&mut child_records)
+                    } else {
+                        entry_records.and_then(|entries| records.entry_record(entries, child_records.start, &key))
+                    };
+                    process_property(&key, entry_record)?;
                 }
             }
         }
 
         // 6. Return ? Call(reviver, holder, « name, value, context »).
-        let name_string = Value::from_string(PrimitiveString::create(vm, name.to_utf16_string()));
+        let name_string = Self::json_property_name(vm, name);
         call_function_object(
             vm,
-            reviver,
+            state.reviver,
             Value::from_object(holder),
             &[name_string, value, Value::from_object(context)],
         )
@@ -2296,8 +2233,8 @@ impl JSONObject {
         let realm = vm.current_realm().expect("JSON.rawJSON runs in a realm");
 
         // 1. Let jsonString be ? ToString(text).
-        let json_string = vm.argument(0).to_utf16_string(vm)?;
-        let json_string_view = Utf16View::of_string(&json_string);
+        let json_string = vm.argument(0).to_primitive_string(vm)?;
+        let json_string_view = json_string.resolved_utf16_string_view();
 
         // 2. If jsonString is the empty String, throw a SyntaxError exception.
         if json_string_view.is_empty() {
@@ -2335,19 +2272,9 @@ impl JSONObject {
 
         // 7. Let internalSlotsList be « [[IsRawJSON]] ».
         // 8. Let obj be OrdinaryObjectCreate(null, internalSlotsList).
-        let object = RawJSONObject::create(vm, realm, None);
-
         // 9. Perform ! CreateDataPropertyOrThrow(obj, "rawJSON", jsonString).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &vm.names.rawJSON,
-                Value::from_string(PrimitiveString::create(vm, json_string)),
-            )
-            .must();
-
         // 10. Perform ! SetIntegrityLevel(obj, frozen).
-        object.set_integrity_level(vm, IntegrityLevel::Frozen).must();
+        let object = RawJSONObject::create(vm, realm, json_string);
 
         // 11. Return obj.
         Ok(Value::from_object(object))

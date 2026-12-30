@@ -10,9 +10,10 @@
 use core::cell::{Cell, RefCell};
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Value, Vm};
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
+use crate::bindings::conversions::{FrozenArray, WorldArrays};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context, wrap};
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
 use crate::bindings::world::with_call_context;
@@ -76,7 +77,7 @@ impl Representation {
 // https://w3c.github.io/clipboard-apis/#clipboard-item-interface
 #[derive(Trace)]
 pub(crate) struct ClipboardItem {
-    this: Cell<Option<Ref<ClipboardItem>>>,
+    this: RecordedCell<Option<Ref<ClipboardItem>>>,
 
     // https://w3c.github.io/clipboard-apis/#list-of-representations
     representations: GcRefCell<Vec<Representation>>,
@@ -88,6 +89,7 @@ pub(crate) struct ClipboardItem {
     // https://w3c.github.io/clipboard-apis/#clipboarditem-types-array
     #[gc(untraced)]
     types: RefCell<Vec<Utf16String>>,
+    types_arrays: WorldArrays,
 
     // https://w3c.github.io/clipboard-apis/#clipboarditem-clipboard-change-count-at-read
     clipboard_change_count_at_read: Cell<Option<usize>>,
@@ -117,12 +119,12 @@ struct GetTypeInParallel {
 }
 
 fn not_found_error(r#type: &Utf16String) -> Exception {
-    Exception::Dom(
+    Exception::dom(
         "NotFoundError",
-        Utf16String::from_utf8(&format!(
+        &format!(
             "No data found for MIME type: {}",
             String::from_utf16_lossy(&r#type.to_utf16())
-        )),
+        ),
     )
 }
 
@@ -143,10 +145,11 @@ fn resolve_with_blob(vm: &Vm, realm: Gc<Realm>, promise: StoredPromise, blob: Re
 impl ClipboardItem {
     pub(crate) fn create(vm: &Vm) -> Ref<ClipboardItem> {
         let item = allocate(vm, |_| ClipboardItem {
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             representations: GcRefCell::new(Vec::new()),
             presentation_style: Cell::new(PresentationStyle::Unspecified),
             types: RefCell::new(Vec::new()),
+            types_arrays: WorldArrays::default(),
             clipboard_change_count_at_read: Cell::new(None),
             originating_system_clipboard_item: RefCell::new(None),
             unsanitized_mime_types: RefCell::new(Vec::new()),
@@ -198,10 +201,10 @@ impl ClipboardItem {
             // 5. Let mimeType be the result of parsing a MIME type given key.
             // 6. If mimeType is failure, then throw a TypeError.
             let Some(mime_type) = MimeType::parse(&key_without_prefix) else {
-                return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
+                return Err(Exception::type_error(&format!(
                     "Invalid MIME type: {}",
                     String::from_utf16_lossy(&key.to_utf16())
-                ))));
+                )));
             };
 
             let mime_type_serialized = Utf16String::from_utf8(&mime_type.serialize());
@@ -214,10 +217,10 @@ impl ClipboardItem {
                 .iter()
                 .any(|item| item.mime_type == mime_type_serialized && item.is_custom == is_custom);
             if exists {
-                return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
+                return Err(Exception::type_error(&format!(
                     "Duplicate MIME type: {}",
                     String::from_utf16_lossy(&key.to_utf16())
-                ))));
+                )));
             }
 
             // 11. Let mimeTypeString be the result of serializing a MIME type with mimeType.
@@ -253,8 +256,9 @@ impl ClipboardItem {
         Ok(self.presentation_style.get())
     }
 
-    pub(crate) fn types(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        Ok(self.types.borrow().clone())
+    pub(crate) fn types(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.types_arrays
+            .get_or_create(cx, || FrozenArray::from_values(cx, self.types.borrow().clone()))
     }
 
     pub(crate) fn representations<'vm>(&self, vm: &'vm Vm) -> MarkedVec<'vm, Representation> {
@@ -269,6 +273,7 @@ impl ClipboardItem {
 
     pub(crate) fn append_representation(&self, vm: &Vm, representation: Representation) {
         self.types.borrow_mut().push(representation.mime_type.clone());
+        self.types_arrays.clear(vm);
         self.representations.borrow_mut(vm).push(representation);
     }
 
@@ -306,10 +311,10 @@ impl ClipboardItem {
         // 4. Let mimeType be the result of parsing a MIME type given type.
         // 5. If mimeType is failure, then throw a TypeError.
         let Some(mime_type) = MimeType::parse(&type_without_prefix) else {
-            return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
+            return Err(Exception::type_error(&format!(
                 "Invalid MIME type: {}",
                 String::from_utf16_lossy(&r#type.to_utf16())
-            ))));
+            )));
         };
 
         let mime_type_serialized = Utf16String::from_utf8(&mime_type.serialize());
@@ -463,11 +468,9 @@ fn get_type_in_parallel(vm: &Vm, steps: GetTypeInParallel) {
                 with_temporary_execution_context(promise.realm(), || {
                     promise.reject_with_exception(
                         vm,
-                        Exception::Dom(
+                        Exception::dom(
                             "InvalidStateError",
-                            Utf16String::from_utf8(
-                                "This clipboard item is missing an originating system clipboard entry",
-                            ),
+                            "This clipboard item is missing an originating system clipboard entry",
                         ),
                     );
                 });

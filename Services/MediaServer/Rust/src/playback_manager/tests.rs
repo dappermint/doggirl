@@ -17,9 +17,16 @@ use libaudio_rust::sample_specification::SampleSpecification;
 use libipc_rust::transport::Transport;
 use libipc_rust::wire::Utf16String;
 use libmedia_rust::codec_id::CodecID;
+use libmedia_rust::codec_parameters::ParsedCodec;
+use libmedia_rust::coded_frame::CodedFrame;
+use libmedia_rust::color::color_metadata::ColorMetadata;
+use libmedia_rust::decoder_capabilities::DecoderCapabilities;
+use libmedia_rust::demuxer::{DemuxerTrackReader, ScanStateChangeHandler};
 use libmedia_rust::frame_flags::FrameFlags;
 use libmedia_rust::incrementally_populated_stream::IncrementallyPopulatedStream;
-use libmedia_rust::video_decoder_registry::VideoDecoderSet;
+use libmedia_rust::video_decoder::{DecodeCompletedCallback, DecodeIntent, StorageFreedCallback, VideoDecoder};
+use libmedia_rust::video_decoder_registry::{VideoDecoderRegistration, VideoDecoderSet};
+use libmedia_rust::video_frame::VideoFrame;
 use libmedia_rust::video_presentation::video_presentation_client_connection::{
     VideoPresentationClientConnection, VideoPresentationClientDispatcherSlot, VideoPresentationClientEffect,
     VideoPresentationSink,
@@ -35,6 +42,7 @@ fn install_decoders() -> MutexGuard<'static, ()> {
     let installed_decoders = lock_installed_decoders_for_test();
     load_bundled_ffmpeg().unwrap();
     install_audio_decoders(vec![audio_decoders()]);
+    install_video_decoders(vec![VideoDecoderSet::Registrations(ffmpeg_video_decoders())]);
     installed_decoders
 }
 
@@ -58,6 +66,12 @@ fn resolution_flag() -> (Rc<Cell<bool>>, AddMediaSourcePromise) {
         })
     };
     (resolved, promise)
+}
+
+fn add_live_source(event_loop: &ManuallyPumpedEventLoop, manager: &PlaybackManager, source: &Arc<LiveDemuxer>) {
+    let (source_added, promise) = resolution_flag();
+    manager.add_live_source(source, promise);
+    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
 }
 
 fn mono_audio() -> SampleSpecification {
@@ -210,6 +224,7 @@ fn play_to_end(event_loop: &Arc<ManuallyPumpedEventLoop>) -> Option<PlaybackMana
     manager.seek(
         manager.duration() - Duration::from_milliseconds(100),
         SeekMode::Accurate,
+        |_| {},
     );
     if !event_loop.pump_until(|| manager.state() == PlaybackState::Ended, Duration::from_seconds(2)) {
         return None;
@@ -224,7 +239,7 @@ fn seek_after_playing_to_the_end_continues_playing() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = play_to_end(&event_loop).expect("Expected playback to end");
 
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
     assert!(event_loop.pump_until(|| manager.state() != PlaybackState::Seeking, Duration::from_seconds(2)));
     assert_eq!(manager.state(), PlaybackState::Playing);
 }
@@ -236,7 +251,7 @@ fn seek_after_pausing_at_the_end_stays_paused() {
     let manager = play_to_end(&event_loop).expect("Expected playback to end");
 
     manager.pause();
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
     assert!(event_loop.pump_until(|| manager.state() != PlaybackState::Seeking, Duration::from_seconds(2)));
     assert_eq!(manager.state(), PlaybackState::Paused);
 }
@@ -297,9 +312,7 @@ fn a_live_source_plays_as_it_is_given_audio() {
     let manager = create_manager(&event_loop, PlaybackMode::Live);
 
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -408,6 +421,174 @@ fn media_source_removed_while_being_added_is_abandoned() {
     assert_eq!(manager.audio_tracks().len(), 1);
 }
 
+// A demuxer that reports the realtime start time it is given, and otherwise reads through another demuxer.
+struct RealtimeStartDemuxer {
+    inner: Arc<dyn Demuxer>,
+    start_time_realtime: Option<UnixDateTime>,
+}
+
+impl Demuxer for RealtimeStartDemuxer {
+    fn create_context_for_track(&self, track: &Track) -> DecoderErrorOr<Box<dyn DemuxerTrackReader>> {
+        self.inner.create_context_for_track(track)
+    }
+
+    fn get_tracks_for_type(&self, track_type: TrackType) -> DecoderErrorOr<Vec<Track>> {
+        self.inner.get_tracks_for_type(track_type)
+    }
+
+    fn get_preferred_track_for_type(&self, track_type: TrackType) -> DecoderErrorOr<Option<Track>> {
+        self.inner.get_preferred_track_for_type(track_type)
+    }
+
+    fn start_time_realtime(&self) -> Option<UnixDateTime> {
+        self.start_time_realtime
+    }
+
+    fn earliest_possible_position(&self) -> Duration {
+        self.inner.earliest_possible_position()
+    }
+
+    forward_to_inner_demuxer!();
+}
+
+fn add_source_with_realtime_start(
+    event_loop: &ManuallyPumpedEventLoop,
+    manager: &PlaybackManager,
+    path: &str,
+    start_time_realtime: Option<UnixDateTime>,
+) -> Arc<dyn Demuxer> {
+    let demuxer: Arc<dyn Demuxer> = Arc::new(RealtimeStartDemuxer {
+        inner: create_test_demuxer(&load_test_file(path)),
+        start_time_realtime,
+    });
+    let (source_added, promise) = resolution_flag();
+    manager.add_media_source_from_demuxer(&demuxer, promise);
+    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    demuxer
+}
+
+// Reads the audio of its inner demuxer, with an extra preferred audio track whose codec no decoder supports. The extra
+// track reads the same data as the first of the others, so that only its codec stops it from playing.
+struct UndecodablePreferredAudioDemuxer {
+    inner: Arc<dyn Demuxer>,
+    decodable_track: Track,
+    undecodable_track: Track,
+}
+
+impl UndecodablePreferredAudioDemuxer {
+    fn create(inner: Arc<dyn Demuxer>) -> Self {
+        let decodable_track = inner.get_tracks_for_type(TrackType::Audio).unwrap()[0].clone();
+        let mut undecodable_track = Track::new(
+            TrackType::Audio,
+            decodable_track.identifier() + 1000,
+            decodable_track.kind(),
+            Utf16String::default(),
+            Utf16String::default(),
+        );
+        undecodable_track.set_audio_data(decodable_track.audio_data().clone());
+        undecodable_track.set_parsed_codec(ParsedCodec::new(CodecID::Unknown));
+        Self {
+            inner,
+            decodable_track,
+            undecodable_track,
+        }
+    }
+}
+
+impl Demuxer for UndecodablePreferredAudioDemuxer {
+    fn create_context_for_track(&self, track: &Track) -> DecoderErrorOr<Box<dyn DemuxerTrackReader>> {
+        if *track == self.undecodable_track {
+            return self.inner.create_context_for_track(&self.decodable_track);
+        }
+        self.inner.create_context_for_track(track)
+    }
+
+    fn get_tracks_for_type(&self, track_type: TrackType) -> DecoderErrorOr<Vec<Track>> {
+        let mut tracks = self.inner.get_tracks_for_type(track_type)?;
+        if track_type == TrackType::Audio {
+            tracks.insert(0, self.undecodable_track.clone());
+        }
+        Ok(tracks)
+    }
+
+    fn get_preferred_track_for_type(&self, track_type: TrackType) -> DecoderErrorOr<Option<Track>> {
+        if track_type == TrackType::Audio {
+            return Ok(Some(self.undecodable_track.clone()));
+        }
+        self.inner.get_preferred_track_for_type(track_type)
+    }
+
+    forward_to_inner_demuxer!();
+}
+
+fn add_demuxer_and_wait(
+    event_loop: &ManuallyPumpedEventLoop,
+    manager: &PlaybackManager,
+    demuxer: &Arc<dyn Demuxer>,
+) -> DecoderErrorOr<AddedTracks> {
+    let result = Rc::new(RefCell::new(None));
+    {
+        let result = result.clone();
+        manager.add_media_source_from_demuxer(demuxer, Box::new(move |added| *result.borrow_mut() = Some(added)));
+    }
+    assert!(event_loop.pump_until(|| result.borrow().is_some(), Duration::from_seconds(2)));
+    result.borrow_mut().take().unwrap()
+}
+
+#[test]
+fn a_track_that_no_decoder_supports_is_left_out_and_not_preferred() {
+    let _installed_decoders = install_decoders();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let manager = create_manager(&event_loop, PlaybackMode::Default);
+    let undecodable_demuxer =
+        UndecodablePreferredAudioDemuxer::create(create_test_demuxer(&load_test_file("Ogg/sine_opus_1005ms.ogg")));
+    let decodable_track = undecodable_demuxer.decodable_track.clone();
+    let demuxer: Arc<dyn Demuxer> = Arc::new(undecodable_demuxer);
+
+    let added_tracks = add_demuxer_and_wait(&event_loop, &manager, &demuxer).unwrap();
+    assert_eq!(added_tracks.audio_tracks, vec![decodable_track.clone()]);
+    assert_eq!(manager.audio_tracks(), vec![decodable_track]);
+    assert_eq!(manager.preferred_audio_track(), None);
+}
+
+#[test]
+fn a_source_with_no_track_that_a_decoder_supports_is_rejected() {
+    let _installed_decoders = install_decoders();
+    install_audio_decoders(vec![]);
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let manager = create_manager(&event_loop, PlaybackMode::Default);
+    let demuxer = create_test_demuxer(&load_test_file("Ogg/sine_opus_1005ms.ogg"));
+
+    let error = add_demuxer_and_wait(&event_loop, &manager, &demuxer).err().unwrap();
+    assert_eq!(error.category(), DecoderErrorCategory::NotImplemented);
+    assert!(manager.audio_tracks().is_empty());
+}
+
+// The realtime start time comes from the first source that reports one. Sources added later do not replace it.
+#[test]
+fn the_first_realtime_start_time_of_the_added_sources_is_kept() {
+    let _installed_decoders = install_decoders();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let manager = create_manager(&event_loop, PlaybackMode::Default);
+    let first_start_time = UnixDateTime::from_seconds_since_epoch(1_000_000);
+    let second_start_time = UnixDateTime::from_seconds_since_epoch(2_000_000);
+
+    add_source_with_realtime_start(
+        &event_loop,
+        &manager,
+        "Ogg/sine_opus_1005ms.ogg",
+        Some(first_start_time),
+    );
+    assert_eq!(manager.start_time_realtime(), Some(first_start_time));
+
+    let source_without_start_time = add_source_with_realtime_start(&event_loop, &manager, "vp9_in_webm.webm", None);
+    assert_eq!(manager.start_time_realtime(), Some(first_start_time));
+
+    manager.remove_media_source(&*source_without_start_time);
+    add_source_with_realtime_start(&event_loop, &manager, "vp9_in_webm.webm", Some(second_start_time));
+    assert_eq!(manager.start_time_realtime(), Some(first_start_time));
+}
+
 // Live media plays in real time whether or not any of it arrives.
 #[test]
 fn a_live_playback_keeps_time_without_data() {
@@ -416,9 +597,7 @@ fn a_live_playback_keeps_time_without_data() {
     let manager = create_manager(&event_loop, PlaybackMode::Live);
 
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -456,9 +635,7 @@ fn a_paused_live_playback_ends_once_its_sources_have() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -480,9 +657,7 @@ fn a_live_playback_played_while_a_source_is_being_added_goes_on() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     manager.start();
     manager.play();
     live_source.end();
@@ -504,9 +679,7 @@ fn a_live_playback_with_an_enabled_track_played_while_a_source_is_being_added_go
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = Rc::new(create_manager(&event_loop, PlaybackMode::Live));
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -542,9 +715,7 @@ fn a_live_playback_with_no_tracks_enabled_ends_once_its_sources_have() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     manager.start();
     manager.play();
     // With no media arriving, nothing else wakes the loop to look at the state.
@@ -581,6 +752,28 @@ fn playing_a_live_playback_whose_sources_have_ended_ends_it_again() {
     assert!(event_loop.pump_until(|| manager.state() == PlaybackState::Ended, Duration::from_seconds(2)));
 }
 
+// Presents the first video track over a channel of its own, and waits until its sink ticks.
+fn present_first_video_track(
+    event_loop: &Arc<ManuallyPumpedEventLoop>,
+    manager: &PlaybackManager,
+) -> (TestPresentationChannel, VideoPresentationSink) {
+    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
+    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
+    PlaybackManager::set_video_sink_ticking(handle, true);
+    let mut channel = TestPresentationChannel::create(event_loop);
+    channel.client.create_edge(handle).unwrap();
+    assert!(
+        channel.spin_until(
+            |channel| channel.ready_sinks.contains_key(&handle),
+            Duration::from_seconds(2)
+        ),
+        "The video edge never became ready"
+    );
+    let sink = channel.ready_sinks[&handle].clone();
+    assert!(channel.spin_until(|_| sink.is_ticking(), Duration::from_seconds(2)));
+    (channel, sink)
+}
+
 // RFC 6386, 9.1: A VP8 keyframe header for 64x36, followed by data that isn't a VP8 frame.
 fn undecodable_vp8_keyframe() -> Box<[u8]> {
     let mut frame = [0xffu8; 64];
@@ -614,7 +807,6 @@ fn count_errors(manager: &PlaybackManager) -> Rc<Cell<usize>> {
 #[test]
 fn a_live_track_goes_on_past_media_it_cannot_decode() {
     let _installed_decoders = install_decoders();
-    install_video_decoders(vec![VideoDecoderSet::Registrations(ffmpeg_video_decoders())]);
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let errors = count_errors(&manager);
@@ -631,21 +823,8 @@ fn a_live_track_goes_on_past_media_it_cannot_decode() {
     };
     push_undecodable_keyframe();
 
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
-    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
-    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
-    PlaybackManager::set_video_sink_ticking(handle, true);
-    let mut channel = TestPresentationChannel::create(&event_loop);
-    channel.client.create_edge(handle).unwrap();
-    assert!(
-        channel.spin_until(
-            |channel| channel.ready_sinks.contains_key(&handle),
-            Duration::from_seconds(2)
-        ),
-        "The video edge never became ready"
-    );
+    add_live_source(&event_loop, &manager, &live_source);
+    let (mut channel, _) = present_first_video_track(&event_loop, &manager);
     manager.start();
     manager.play();
 
@@ -671,7 +850,6 @@ fn a_live_track_goes_on_past_media_it_cannot_decode() {
 #[test]
 fn a_live_track_that_has_shown_a_frame_goes_on_past_media_it_cannot_decode() {
     let _installed_decoders = install_decoders();
-    install_video_decoders(vec![VideoDecoderSet::Registrations(ffmpeg_video_decoders())]);
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let errors = count_errors(&manager);
@@ -718,23 +896,8 @@ fn a_live_track_that_has_shown_a_frame_goes_on_past_media_it_cannot_decode() {
     push_keyframe();
     feed.start();
 
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
-    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
-    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
-    PlaybackManager::set_video_sink_ticking(handle, true);
-    let mut channel = TestPresentationChannel::create(&event_loop);
-    channel.client.create_edge(handle).unwrap();
-    assert!(
-        channel.spin_until(
-            |channel| channel.ready_sinks.contains_key(&handle),
-            Duration::from_seconds(2)
-        ),
-        "The video edge never became ready"
-    );
-    let sink = channel.ready_sinks[&handle].clone();
-    assert!(channel.spin_until(|_| sink.is_ticking(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
+    let (mut channel, sink) = present_first_video_track(&event_loop, &manager);
     manager.start();
     manager.play();
     let shown_frame = || {
@@ -765,6 +928,241 @@ fn a_live_track_that_has_shown_a_frame_goes_on_past_media_it_cannot_decode() {
     live_source.end();
 }
 
+static DECODERS_CREATED: AtomicUsize = AtomicUsize::new(0);
+static FRAMES_RECEIVED: AtomicUsize = AtomicUsize::new(0);
+static FAILURES_REPORTED: AtomicUsize = AtomicUsize::new(0);
+static FAILURE_BURSTS: AtomicUsize = AtomicUsize::new(0);
+static FAILURES_ARE_OUT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
+
+// Decodes keyframes and fails every other frame once, as a decoder does when given frames whose references it lacks.
+struct DecoderFailingInterFrames {
+    inner: Box<dyn VideoDecoder>,
+    failure_is_pending: bool,
+    failed_since_keyframe: bool,
+}
+
+impl DecoderFailingInterFrames {
+    fn registrations() -> &'static [VideoDecoderRegistration] {
+        static REGISTRATIONS: [VideoDecoderRegistration; 1] = [VideoDecoderRegistration::Functions {
+            capabilities: |_| {
+                Some(DecoderCapabilities {
+                    smooth: true,
+                    power_efficient: true,
+                })
+            },
+            create: |codec_id, codec_initialization_data| {
+                DECODERS_CREATED.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(DecoderFailingInterFrames {
+                    inner: ffmpeg_video_decoders()[0].create(codec_id, codec_initialization_data)?,
+                    failure_is_pending: false,
+                    failed_since_keyframe: false,
+                }))
+            },
+        }];
+        &REGISTRATIONS
+    }
+}
+
+impl VideoDecoder for DecoderFailingInterFrames {
+    fn set_storage_freed_callback(&mut self, callback: Option<StorageFreedCallback>) {
+        self.inner.set_storage_freed_callback(callback);
+    }
+
+    fn set_decode_completed_callback(&mut self, callback: Option<DecodeCompletedCallback>) {
+        self.inner.set_decode_completed_callback(callback);
+    }
+
+    fn has_any_decode_in_progress(&self) -> bool {
+        self.failure_is_pending || self.inner.has_any_decode_in_progress()
+    }
+
+    fn receive_coded_data(&mut self, coded_frame: &CodedFrame, intent: DecodeIntent) -> DecoderErrorOr<()> {
+        FRAMES_RECEIVED.fetch_add(1, Ordering::SeqCst);
+        if !coded_frame.is_keyframe() {
+            self.failure_is_pending = true;
+            return Ok(());
+        }
+        self.failed_since_keyframe = false;
+        self.inner.receive_coded_data(coded_frame, intent)
+    }
+
+    fn signal_end_of_stream(&mut self) {
+        self.inner.signal_end_of_stream();
+    }
+
+    fn take_next_output(
+        &mut self,
+        container_color_metadata: &ColorMetadata,
+        target: Option<Duration>,
+    ) -> DecoderErrorOr<Arc<VideoFrame>> {
+        if std::mem::take(&mut self.failure_is_pending) {
+            FAILURES_REPORTED.fetch_add(1, Ordering::SeqCst);
+            if !std::mem::replace(&mut self.failed_since_keyframe, true) {
+                FAILURE_BURSTS.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut category = DecoderErrorCategory::Corrupted;
+            if FAILURES_ARE_OUT_OF_MEMORY.load(Ordering::SeqCst) {
+                category = DecoderErrorCategory::Memory;
+            }
+            return Err(DecoderError::with_description(
+                category,
+                "This decoder fails every frame that isn't a keyframe",
+            ));
+        }
+        self.inner.take_next_output(container_color_metadata, target)
+    }
+
+    fn flush(&mut self) {
+        self.failure_is_pending = false;
+        self.inner.flush();
+    }
+
+    fn name(&self) -> String {
+        "DecoderFailingInterFrames".to_string()
+    }
+}
+
+// A live track goes on decoding with the same decoder past frames that fail, showing each keyframe. Each failure asks
+// the source for a keyframe, unless an earlier request is still waiting to go out.
+#[test]
+fn a_live_track_shows_its_keyframes_when_its_other_frames_fail_to_decode() {
+    play_a_live_track_whose_inter_frames_fail(false);
+}
+
+// A decoder that fails other than on one frame is replaced at the next keyframe, without the frames it can't decode.
+#[test]
+fn a_live_track_starts_a_new_decoder_at_each_keyframe_when_its_decoder_fails() {
+    play_a_live_track_whose_inter_frames_fail(true);
+}
+
+fn play_a_live_track_whose_inter_frames_fail(failures_are_out_of_memory: bool) {
+    let _installed_decoders = install_decoders();
+    FAILURES_ARE_OUT_OF_MEMORY.store(failures_are_out_of_memory, Ordering::SeqCst);
+    install_video_decoders(vec![VideoDecoderSet::Registrations(
+        DecoderFailingInterFrames::registrations(),
+    )]);
+    DECODERS_CREATED.store(0, Ordering::SeqCst);
+    FRAMES_RECEIVED.store(0, Ordering::SeqCst);
+    FAILURES_REPORTED.store(0, Ordering::SeqCst);
+    FAILURE_BURSTS.store(0, Ordering::SeqCst);
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let manager = create_manager(&event_loop, PlaybackMode::Live);
+    let errors = count_errors(&manager);
+
+    let file_demuxer = create_test_demuxer(&load_test_file("vp9_in_webm.webm"));
+    let file_track = file_demuxer.get_tracks_for_type(TrackType::Video).unwrap()[0].clone();
+    let mut file_reader = file_demuxer.create_context_for_track(&file_track).unwrap();
+    let keyframe = file_reader.get_next_sample_for_track().unwrap();
+    assert!(keyframe.is_keyframe());
+    let inter_frame = file_reader.get_next_sample_for_track().unwrap();
+    assert!(!inter_frame.is_keyframe());
+    let keyframe_data: Arc<[u8]> = Arc::from(keyframe.data());
+    let inter_frame_data: Arc<[u8]> = Arc::from(inter_frame.data());
+
+    let live_source = LiveDemuxer::create_for_video(event_loop.handle(), 1, Utf16String::default());
+    let keyframe_requests = count_keyframe_requests(&live_source);
+    // Like a live source, this gives frames as time goes on, with a keyframe every half second.
+    const FRAMES_PER_KEYFRAME: usize = 15;
+    let frames_pushed = Arc::new(AtomicUsize::new(0));
+    let push_frame = {
+        let live_source = live_source.clone();
+        let frames_pushed = frames_pushed.clone();
+        move || {
+            let frame_index = frames_pushed.fetch_add(1, Ordering::SeqCst);
+            if frame_index.is_multiple_of(FRAMES_PER_KEYFRAME) {
+                live_source.push_video_frame(
+                    CodecID::VP9,
+                    FrameFlags::Keyframe,
+                    MonotonicTime::now(),
+                    Box::from(&*keyframe_data),
+                );
+                return;
+            }
+            live_source.push_video_frame(
+                CodecID::VP9,
+                FrameFlags::None,
+                MonotonicTime::now(),
+                Box::from(&*inter_frame_data),
+            );
+        }
+    };
+    push_frame();
+    let feed = Timer::create_repeating(event_loop.handle(), Duration::from_milliseconds(33), push_frame);
+    feed.start();
+
+    add_live_source(&event_loop, &manager, &live_source);
+    let (mut channel, sink) = present_first_video_track(&event_loop, &manager);
+    manager.start();
+    manager.play();
+
+    let mut shown_frame_timestamps: Vec<Duration> = Vec::new();
+    channel.spin_until(
+        |_| {
+            let _ = sink.update(MonotonicTime::now());
+            if let Some(frame) = sink.current_frame()
+                && shown_frame_timestamps.last() != Some(&frame.timestamp())
+            {
+                shown_frame_timestamps.push(frame.timestamp());
+            }
+            false
+        },
+        Duration::from_seconds(2),
+    );
+    feed.stop();
+    // The requests for the failures so far go out once the event loop runs.
+    let keyframe_requests_cover_failure_bursts = channel.spin_until(
+        |_| keyframe_requests.load(Ordering::SeqCst) >= FAILURE_BURSTS.load(Ordering::SeqCst),
+        Duration::from_seconds(1),
+    );
+    let keyframe_requests = keyframe_requests.load(Ordering::SeqCst);
+
+    let frames_pushed = frames_pushed.load(Ordering::SeqCst);
+    let keyframes_pushed = frames_pushed.div_ceil(FRAMES_PER_KEYFRAME);
+    if failures_are_out_of_memory {
+        assert!(DECODERS_CREATED.load(Ordering::SeqCst) >= 2);
+    } else {
+        assert_eq!(DECODERS_CREATED.load(Ordering::SeqCst), 1);
+    }
+    // Each frame is decoded once, so each inter frame fails at most once. Only starting the playback may have the first
+    // group of pictures given again.
+    let frames_received = FRAMES_RECEIVED.load(Ordering::SeqCst);
+    assert!(
+        frames_received <= frames_pushed + FRAMES_PER_KEYFRAME,
+        "{frames_received} frames were decoded of {frames_pushed} pushed"
+    );
+    assert!(
+        failures_are_out_of_memory || frames_received >= frames_pushed / 2,
+        "Only {frames_received} frames were decoded of {frames_pushed} pushed"
+    );
+    let failures_reported = FAILURES_REPORTED.load(Ordering::SeqCst);
+    assert!(
+        failures_reported <= frames_pushed - keyframes_pushed,
+        "{failures_reported} failures were reported for {frames_pushed} frames"
+    );
+    assert!(
+        shown_frame_timestamps.len() >= 2,
+        "Only {} of {} keyframes were shown",
+        shown_frame_timestamps.len(),
+        keyframes_pushed
+    );
+    let failure_bursts = FAILURE_BURSTS.load(Ordering::SeqCst);
+    assert!(failure_bursts >= 1, "No frame failed");
+    assert!(
+        keyframe_requests_cover_failure_bursts,
+        "{keyframe_requests} keyframe requests were made for {failure_bursts} bursts of failures"
+    );
+    // Besides the requests for failures, only starting the playback may make the demuxer ask for a keyframe.
+    assert!(
+        keyframe_requests <= failures_reported + 1,
+        "{keyframe_requests} keyframe requests were made for {failures_reported} failures"
+    );
+    assert_eq!(errors.get(), 0);
+    assert_eq!(manager.state(), PlaybackState::Playing);
+
+    channel.server.shutdown();
+    live_source.end();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostEvent {
     StateChange(PlaybackStateSnapshot),
@@ -784,12 +1182,6 @@ fn record_host_events(manager: &PlaybackManager) -> Rc<RefCell<Vec<HostEvent>>> 
         let events = events.clone();
         manager.set_on_playback_state_settled_change(Some(Box::new(move |snapshot| {
             events.borrow_mut().push(HostEvent::SettledChange(snapshot));
-        })));
-    }
-    {
-        let events = events.clone();
-        manager.set_on_seek_decided(Some(Box::new(move |decision| {
-            events.borrow_mut().push(HostEvent::SeekDecided(decision));
         })));
     }
     events
@@ -890,8 +1282,12 @@ struct VideoPlayback {
 
 impl VideoPlayback {
     fn create() -> Self {
+        Self::create_with_audio_output_factory(AudioOutputFactory::create_null())
+    }
+
+    fn create_with_audio_output_factory(audio_output_factory: Arc<AudioOutputFactory>) -> Self {
         let event_loop = ManuallyPumpedEventLoop::create();
-        let manager = create_manager(&event_loop, PlaybackMode::Default);
+        let manager = PlaybackManager::create(event_loop.handle(), audio_output_factory, PlaybackMode::Default);
         let added_tracks = Rc::new(RefCell::new(None));
         {
             let added_tracks = added_tracks.clone();
@@ -929,7 +1325,7 @@ impl VideoPlayback {
     // A seek with no track enabled ends playback once its deferred update runs.
     fn end_with_nothing_enabled(&self) {
         self.manager.start();
-        self.manager.seek(Duration::zero(), SeekMode::Accurate);
+        self.manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
         assert_eq!(self.manager.state(), PlaybackState::Seeking);
         assert!(self.event_loop.pump_until(
             || self.manager.state() == PlaybackState::Ended,
@@ -942,13 +1338,13 @@ impl Drop for VideoPlayback {
     fn drop(&mut self) {
         self.manager.set_on_playback_state_change(None);
         self.manager.set_on_playback_state_settled_change(None);
-        self.manager.set_on_seek_decided(None);
     }
 }
 
 // Starting reports no data, and holds until the pipeline has data and the owner has started playback, in either order.
 #[test]
 fn starting_holds_until_there_is_data_and_playback_has_started() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     assert_eq!(manager.state(), PlaybackState::Starting);
@@ -972,10 +1368,12 @@ fn starting_holds_until_there_is_data_and_playback_has_started() {
 // A seek before playback starts is decided before the state changes, and resolves without waiting for start().
 #[test]
 fn a_seek_out_of_starting_does_not_wait_for_playback_to_start() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     let events = record_host_events(manager);
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    let record_decision = |decision| events.borrow_mut().push(HostEvent::SeekDecided(decision));
+    manager.seek(Duration::zero(), SeekMode::Accurate, record_decision);
     let recorded = events.borrow().clone();
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0], HostEvent::SeekDecided(SeekDecision::Seek));
@@ -988,8 +1386,9 @@ fn a_seek_out_of_starting_does_not_wait_for_playback_to_start() {
 // seek().
 #[test]
 fn a_seek_never_resolves_before_seek_returns() {
+    let _installed_decoders = install_decoders();
     let playback = VideoPlayback::create();
-    playback.manager.seek(Duration::zero(), SeekMode::Accurate);
+    playback.manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
     assert_eq!(playback.manager.state(), PlaybackState::Seeking);
     playback.pump();
     assert_eq!(playback.manager.state(), PlaybackState::Ended);
@@ -997,18 +1396,19 @@ fn a_seek_never_resolves_before_seek_returns() {
 
 #[test]
 fn seek_targets_are_clamped_and_fast_seeks_land_on_the_attached_sinks_targets() {
+    let _installed_decoders = install_decoders();
     let (playback, _, _edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     let duration = manager.duration();
     assert!(duration > Duration::zero());
 
-    manager.seek(duration + Duration::from_seconds(10), SeekMode::Accurate);
+    manager.seek(duration + Duration::from_seconds(10), SeekMode::Accurate, |_| {});
     assert_eq!(manager.current_time(), duration);
-    manager.seek(Duration::from_seconds(-10), SeekMode::Accurate);
+    manager.seek(Duration::from_seconds(-10), SeekMode::Accurate, |_| {});
     assert_eq!(manager.current_time(), manager.earliest_possible_position());
 
     let current_time = manager.current_time();
-    manager.seek(current_time, SeekMode::ApproximateForSpeed);
+    manager.seek(current_time, SeekMode::ApproximateForSpeed, |_| {});
     assert_eq!(manager.current_time(), current_time);
 
     let target = duration.scaled_by(1, 2);
@@ -1017,25 +1417,27 @@ fn seek_targets_are_clamped_and_fast_seeks_land_on_the_attached_sinks_targets() 
             .added_tracks
             .demuxer
             .select_fast_seek_target_for_track(&playback.track, target, SeekMode::FastAfter);
-    manager.seek(target, SeekMode::ApproximateForSpeed);
+    manager.seek(target, SeekMode::ApproximateForSpeed, |_| {});
     assert_eq!(manager.current_time(), expected);
     let expected = playback.added_tracks.demuxer.select_fast_seek_target_for_track(
         &playback.track,
         Duration::zero(),
         SeekMode::FastBefore,
     );
-    manager.seek(Duration::zero(), SeekMode::ApproximateForSpeed);
+    manager.seek(Duration::zero(), SeekMode::ApproximateForSpeed, |_| {});
     assert_eq!(manager.current_time(), expected);
 }
 
 // With an unbounded duration and nothing buffered, nothing is seekable, so the seek is skipped and nothing changes.
 #[test]
 fn a_seek_with_nothing_seekable_is_skipped() {
+    let _installed_decoders = install_decoders();
     let playback = VideoPlayback::create();
     let manager = &playback.manager;
     manager.set_duration(Duration::max());
     let events = record_host_events(manager);
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    let record_decision = |decision| events.borrow_mut().push(HostEvent::SeekDecided(decision));
+    manager.seek(Duration::zero(), SeekMode::Accurate, record_decision);
     assert_eq!(*events.borrow(), [HostEvent::SeekDecided(SeekDecision::Skip)]);
     assert_eq!(manager.state(), PlaybackState::Starting);
     playback.pump();
@@ -1046,22 +1448,24 @@ fn a_seek_with_nothing_seekable_is_skipped() {
 // already is still reaches the sinks.
 #[test]
 fn seeks_while_seeking_begin_again_without_a_state_change() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     manager.start();
     edge.report(PipelineStatus::HaveData);
     assert_eq!(manager.state(), PlaybackState::Paused);
     let events = record_host_events(manager);
+    let record_decision = |decision| events.borrow_mut().push(HostEvent::SeekDecided(decision));
     let seeks_before = edge.seek_count();
 
-    manager.seek(Duration::from_milliseconds(100), SeekMode::Accurate);
+    manager.seek(Duration::from_milliseconds(100), SeekMode::Accurate, record_decision);
     assert_eq!(states_of(&events.borrow()), [PlaybackState::Seeking]);
     assert_eq!(edge.seek_count(), seeks_before + 1);
-    manager.seek(Duration::from_milliseconds(200), SeekMode::Accurate);
+    manager.seek(Duration::from_milliseconds(200), SeekMode::Accurate, record_decision);
     assert_eq!(states_of(&events.borrow()), [PlaybackState::Seeking]);
     assert_eq!(edge.seek_count(), seeks_before + 2);
     assert_eq!(manager.current_time(), Duration::from_milliseconds(200));
-    manager.seek(Duration::from_milliseconds(200), SeekMode::Accurate);
+    manager.seek(Duration::from_milliseconds(200), SeekMode::Accurate, record_decision);
     assert_eq!(edge.seek_count(), seeks_before + 3);
     let decisions = events
         .borrow()
@@ -1088,6 +1492,7 @@ fn start_playing(edge: &ScriptedVideoEdge, manager: &PlaybackManager) {
 // blocked.
 #[test]
 fn buffering_is_entered_when_blocked_and_left_once_data_arrives() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     start_playing(&edge, manager);
@@ -1107,6 +1512,7 @@ fn buffering_is_entered_when_blocked_and_left_once_data_arrives() {
 // owner is not told of as a seek.
 #[test]
 fn suspended_playback_plays_again_through_a_seek_to_its_position() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     manager.start();
@@ -1116,6 +1522,7 @@ fn suspended_playback_plays_again_through_a_seek_to_its_position() {
     assert_eq!(manager.state(), PlaybackState::Suspended);
 
     let events = record_host_events(manager);
+    let record_decision = |decision| events.borrow_mut().push(HostEvent::SeekDecided(decision));
     let seeks_before = edge.seek_count();
     manager.play();
     let recorded = events.borrow().clone();
@@ -1131,7 +1538,7 @@ fn suspended_playback_plays_again_through_a_seek_to_its_position() {
 
     // A paused seek that the suspended pipeline resolves leaves playback suspended rather than paused.
     manager.pause();
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    manager.seek(Duration::zero(), SeekMode::Accurate, record_decision);
     edge.report(PipelineStatus::Suspended);
     assert_eq!(manager.state(), PlaybackState::Suspended);
 }
@@ -1149,11 +1556,12 @@ fn verified_end_time(playback: &VideoPlayback) -> Duration {
 // The timer stops while the rate is zero.
 #[test]
 fn an_unticked_track_ends_at_its_verified_end_time() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(false);
     let manager = &playback.manager;
     let end_time = verified_end_time(&playback);
     manager.start();
-    manager.seek(end_time - Duration::from_milliseconds(150), SeekMode::Accurate);
+    manager.seek(end_time - Duration::from_milliseconds(150), SeekMode::Accurate, |_| {});
     edge.report(PipelineStatus::HaveData);
     assert_eq!(manager.state(), PlaybackState::Paused);
 
@@ -1174,14 +1582,39 @@ fn an_unticked_track_ends_at_its_verified_end_time() {
     assert_eq!(manager.current_time(), manager.duration());
 }
 
+// A duration from the owner that is before the end of the track's last frame ends the track when playback reaches it.
+#[test]
+fn an_unticked_track_ends_at_a_duration_before_its_verified_end_time() {
+    let _installed_decoders = install_decoders();
+    let (playback, _, edge) = VideoPlayback::create_with_edge(false);
+    let manager = &playback.manager;
+    let end_time = verified_end_time(&playback);
+    let duration = end_time - Duration::from_milliseconds(20);
+    manager.set_duration(duration);
+    manager.start();
+    manager.seek(duration - Duration::from_milliseconds(100), SeekMode::Accurate, |_| {});
+    edge.report(PipelineStatus::HaveData);
+    assert_eq!(manager.state(), PlaybackState::Paused);
+
+    manager.play();
+    assert_eq!(manager.state(), PlaybackState::Playing);
+    assert!(
+        playback
+            .event_loop
+            .pump_until(|| manager.state() == PlaybackState::Ended, Duration::from_seconds(2))
+    );
+    assert_eq!(manager.current_time(), duration);
+}
+
 // A status the sink can no longer change keeps the end of the track to the sink, so no timer ends playback early.
 #[test]
 fn an_unticked_track_whose_sink_reports_an_error_does_not_end() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(false);
     let manager = &playback.manager;
     let end_time = verified_end_time(&playback);
     manager.start();
-    manager.seek(end_time - Duration::from_milliseconds(50), SeekMode::Accurate);
+    manager.seek(end_time - Duration::from_milliseconds(50), SeekMode::Accurate, |_| {});
     edge.report(PipelineStatus::HaveData);
     manager.play();
     assert_eq!(manager.state(), PlaybackState::Playing);
@@ -1195,6 +1628,7 @@ fn an_unticked_track_whose_sink_reports_an_error_does_not_end() {
 // Video sinks hear of the clock resuming when the rate leaves zero during playback, and only then.
 #[test]
 fn video_sinks_hear_of_the_clock_resuming_when_the_rate_leaves_zero_while_playing() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     start_playing(&edge, manager);
@@ -1213,10 +1647,31 @@ fn video_sinks_hear_of_the_clock_resuming_when_the_rate_leaves_zero_while_playin
     assert!(!edge.take_events().contains(&EdgeEvent::ClockResumed));
 }
 
+// Video sinks do not hear of the clock resuming while playback is starting, because the clock is paused until Playing.
+#[test]
+fn video_sinks_do_not_hear_of_the_clock_resuming_while_playback_is_starting() {
+    let _installed_decoders = install_decoders();
+    let (playback, _, edge) = VideoPlayback::create_with_edge(true);
+    let manager = &playback.manager;
+    manager.start();
+    manager.play();
+    assert_eq!(manager.state(), PlaybackState::Starting);
+    edge.take_events();
+
+    manager.set_playback_rate(0.0);
+    manager.set_playback_rate(1.0);
+    assert!(!edge.take_events().contains(&EdgeEvent::ClockResumed));
+
+    edge.report(PipelineStatus::HaveData);
+    assert_eq!(manager.state(), PlaybackState::Playing);
+    assert!(edge.take_events().contains(&EdgeEvent::ClockResumed));
+}
+
 // The settled flag is computed before the handler runs, so the state change that settles playback carries it, and the
 // change of the flag is dispatched after it.
 #[test]
 fn the_state_change_that_settles_playback_carries_the_settled_flag() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     manager.start();
@@ -1247,6 +1702,7 @@ fn the_state_change_that_settles_playback_carries_the_settled_flag() {
 // attached sink for track_is_enabled().
 #[test]
 fn a_reserved_handle_enables_a_track_before_its_sink_is_attached() {
+    let _installed_decoders = install_decoders();
     let playback = VideoPlayback::create();
     let manager = &playback.manager;
     verified_end_time(&playback);
@@ -1269,7 +1725,7 @@ fn a_reserved_handle_enables_a_track_before_its_sink_is_attached() {
     assert_eq!(replacement.take_events(), [EdgeEvent::Ticking(true)]);
     PlaybackManagerVideoEdgeRegistry.release_video_edge(handle, &edge.pump);
     assert!(manager.track_is_enabled(&playback.track));
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
     assert_eq!(edge.seek_count(), 0);
     assert_eq!(replacement.seek_count(), 1);
 
@@ -1277,9 +1733,44 @@ fn a_reserved_handle_enables_a_track_before_its_sink_is_attached() {
     assert!(!manager.track_is_enabled(&playback.track));
 }
 
+#[test]
+fn disabling_a_handle_of_another_manager_leaves_it_registered() {
+    let _installed_decoders = install_decoders();
+    let (playback, handle, edge) = VideoPlayback::create_with_edge(false);
+    assert_eq!(edge.take_events(), [EdgeEvent::Ticking(false)]);
+
+    let other_playback = VideoPlayback::create();
+    other_playback.manager.disable_video_sink_by_handle(handle);
+    PlaybackManager::set_video_sink_ticking(handle, true);
+    assert_eq!(edge.take_events(), [EdgeEvent::Ticking(true)]);
+    assert!(playback.manager.track_is_enabled(&playback.track));
+}
+
+#[test]
+fn a_track_enabled_again_waits_for_its_new_sink_to_have_data() {
+    let _installed_decoders = install_decoders();
+    let (playback, handle, edge) = VideoPlayback::create_with_edge(true);
+    let manager = &playback.manager;
+    manager.start();
+    edge.report(PipelineStatus::HaveData);
+    assert_eq!(manager.state(), PlaybackState::Paused);
+
+    manager.disable_video_sink_by_handle(handle);
+    let handle = manager.reserve_video_sink_handle(&playback.track);
+    manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
+    playback.pump();
+    assert_eq!(manager.state(), PlaybackState::Seeking);
+
+    PlaybackManager::set_video_sink_ticking(handle, true);
+    let edge = ScriptedVideoEdge::attach(handle);
+    edge.report(PipelineStatus::HaveData);
+    assert_eq!(manager.state(), PlaybackState::Paused);
+}
+
 // An owner that has not observed the end has a track change resume playback as if it never ended.
 #[test]
 fn a_track_enabled_in_ended_playback_resumes_it_for_an_owner_that_did_not_see_the_end() {
+    let _installed_decoders = install_decoders();
     let playback = VideoPlayback::create();
     let manager = &playback.manager;
     manager.play();
@@ -1294,6 +1785,7 @@ fn a_track_enabled_in_ended_playback_resumes_it_for_an_owner_that_did_not_see_th
 // seeks back to where playback was.
 #[test]
 fn a_track_enabled_in_ended_playback_moves_the_pipeline_to_the_end() {
+    let _installed_decoders = install_decoders();
     let playback = VideoPlayback::create();
     let manager = &playback.manager;
     manager.play();
@@ -1314,12 +1806,13 @@ fn a_track_enabled_in_ended_playback_moves_the_pipeline_to_the_end() {
 // Ended playback remembers whether it is to play, and a seek out of it plays or not accordingly.
 #[test]
 fn ended_playback_remembers_whether_to_play_for_its_next_seek() {
+    let _installed_decoders = install_decoders();
     let playback = VideoPlayback::create();
     let manager = &playback.manager;
     manager.play();
     playback.end_with_nothing_enabled();
     manager.pause();
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
     assert_eq!(manager.state(), PlaybackState::Seeking);
     assert!(!manager.is_playing());
 
@@ -1328,7 +1821,7 @@ fn ended_playback_remembers_whether_to_play_for_its_next_seek() {
     playback.end_with_nothing_enabled();
     manager.play();
     assert_eq!(manager.state(), PlaybackState::Ended);
-    manager.seek(Duration::zero(), SeekMode::Accurate);
+    manager.seek(Duration::zero(), SeekMode::Accurate, |_| {});
     assert_eq!(manager.state(), PlaybackState::Seeking);
     assert!(manager.is_playing());
 }
@@ -1365,10 +1858,69 @@ fn an_audio_output_that_fails_to_open_disables_audio() {
     assert_eq!(manager.state(), PlaybackState::Ended);
 }
 
+// A source with audio that is added during playback starts its audio sink at once, and an output that fails to open
+// as it starts leaves playback going without audio.
+#[test]
+fn an_audio_output_that_fails_to_open_during_playback_disables_audio() {
+    let _installed_decoders = install_decoders();
+    let failing_output_factory = AudioOutputFactory::create(Box::new(|_, _, _, completion| {
+        completion(Err(Error::from_string_literal("The output could not be opened")));
+    }));
+    let playback = VideoPlayback::create_with_audio_output_factory(failing_output_factory);
+    let manager = &playback.manager;
+    let handle = manager.reserve_video_sink_handle(&playback.track);
+    PlaybackManager::set_video_sink_ticking(handle, true);
+    let edge = ScriptedVideoEdge::attach(handle);
+    start_playing(&edge, manager);
+
+    let (source_added, promise) = resolution_flag();
+    add_stream(manager, &load_test_file("Ogg/sine_opus_1005ms.ogg"), promise);
+    assert!(
+        playback
+            .event_loop
+            .pump_until(|| source_added.get(), Duration::from_seconds(2))
+    );
+    assert_eq!(manager.state(), PlaybackState::Playing);
+    assert!(manager.inner.borrow().core.audio_disabled_reason.is_some());
+    let time_reader = manager.inner.borrow().core.time_reader.clone();
+    assert!(time_reader.time_state(MonotonicTime::now()).is_advancing);
+}
+
+// A clock that replaces the playback's clock runs only while playback is playing, not from when the owner asks to play.
+#[test]
+fn a_clock_set_before_playback_is_playing_waits_for_it() {
+    let _installed_decoders = install_decoders();
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let manager = create_manager(&event_loop, PlaybackMode::Default);
+    let (source_added, promise) = resolution_flag();
+    add_stream(&manager, &load_test_file("Ogg/sine_opus_1005ms.ogg"), promise);
+    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    let track = manager.audio_tracks()[0].clone();
+    manager.play();
+    manager.enable_an_audio_track(&track, ResumeEndedPlayback::No);
+    let clock_is_advancing = || {
+        let time_reader = manager.inner.borrow().core.time_reader.clone();
+        time_reader.time_state(MonotonicTime::now()).is_advancing
+    };
+
+    manager
+        .inner
+        .borrow_mut()
+        .handle_audio_output_error(Error::from_string_literal("The output could not be opened"));
+    assert_eq!(manager.state(), PlaybackState::Starting);
+    assert!(manager.is_playing());
+    assert!(!clock_is_advancing());
+
+    manager.start();
+    assert_eq!(manager.state(), PlaybackState::Playing);
+    assert!(clock_is_advancing());
+}
+
 // A checkpoint taken when a read unblocks leaves playback unsettled while a waiting sink has yet to report past it. A
 // sink with data to present is never behind.
 #[test]
 fn a_waiting_sink_behind_the_latest_checkpoint_unsettles_playback() {
+    let _installed_decoders = install_decoders();
     let (playback, _, edge) = VideoPlayback::create_with_edge(true);
     let manager = &playback.manager;
     manager.start();

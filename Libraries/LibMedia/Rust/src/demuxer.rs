@@ -76,6 +76,15 @@ pub trait DemuxerTrackControl: Send + Sync {
     fn set_blocking_reads_aborted_for_track(&self);
     fn reset_blocking_reads_aborted_for_track(&self);
     fn set_read_blocked_change_handler_for_track(&self, handler: Option<ReadBlockedChangeHandler>);
+
+    // Does nothing if the source can't send a keyframe on request.
+    fn request_keyframe_for_track(&self) {}
+
+    // Whether the source is live and its reader has been given all that it has so far, so that nothing says when more
+    // follows.
+    fn reader_is_caught_up_with_live_source(&self) -> bool {
+        false
+    }
 }
 
 // The control of a track whose reader reads the stream through a separate cursor.
@@ -124,9 +133,14 @@ pub trait Demuxer: Send + Sync {
     // Describes the demuxer and what it reads, for people diagnosing playback.
     fn name(&self) -> String;
 
-    fn select_fast_seek_target_for_track(&self, track: &Track, target: Duration, mode: SeekMode) -> Duration;
+    // A container without an index of its keyframes can't pick a better target than the one asked for.
+    fn select_fast_seek_target_for_track(&self, _track: &Track, target: Duration, _mode: SeekMode) -> Duration {
+        target
+    }
 
-    fn duration_of_track(&self, track: &Track) -> DecoderErrorOr<Duration>;
+    fn duration_of_track(&self, _track: &Track) -> DecoderErrorOr<Duration> {
+        self.total_duration()
+    }
     fn total_duration(&self) -> DecoderErrorOr<Duration>;
 
     // Returns the timeline offset if the media resource provides one.

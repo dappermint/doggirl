@@ -97,7 +97,7 @@ describe("basic functionality", () => {
 
         expect(() => "aaa".replace(pattern, "b")).toThrowWithMessage(
             TypeError,
-            "Cannot set property 'lastIndex' of [object RegExpObject]"
+            "Cannot set read-only property 'lastIndex' of [object RegExpObject]"
         );
     });
 
@@ -238,6 +238,44 @@ describe("replacing with functions and substitutions", () => {
         expect(nonGlobal.lastIndex).toBe(5);
     });
 
+    test("captures in the arguments of a replacer and in substitutions", () => {
+        const native = /(\d)(x)?(y)?/g;
+        const generic = /(\d)(x)?(y)?/g;
+        const exec = generic.exec;
+        generic.exec = function (string) {
+            return exec.call(this, string);
+        };
+        for (const regexp of [native, generic]) {
+            const calls = [];
+            const result = "a1xb2y".replace(regexp, (...args) => {
+                calls.push(args);
+                return { toString: () => `<${args[0]}>` };
+            });
+            expect(result).toBe("a<1x>b<2y>");
+            expect(calls).toEqual([
+                ["1x", "1", "x", undefined, 1, "a1xb2y"],
+                ["2y", "2", undefined, "y", 4, "a1xb2y"],
+            ]);
+            expect("a1xb2y".replace(regexp, "[$1|$2|$3|$&]")).toBe("a[1|x||1x]b[2||y|2y]");
+            expect("a1xb2y".replace(regexp, (match, digit) => "-".repeat(3) + digit)).toBe("a---1b---2");
+        }
+    });
+
+    test("a replacer that throws leaves lastIndex and the legacy static properties to the matches", () => {
+        const regexp = /(\d)/g;
+        let calls = 0;
+        expect(() =>
+            "a1b2c3".replace(regexp, () => {
+                if (++calls === 2) throw new Error("stop");
+                return "x";
+            })
+        ).toThrow(Error);
+        expect(calls).toBe(2);
+        expect(regexp.lastIndex).toBe(0);
+        expect(RegExp.lastMatch).toBe("3");
+        expect(RegExp.$1).toBe("3");
+    });
+
     test("substitutions", () => {
         expect("a1b22".replace(/(\d)(x)?/g, "[$1|$2|$&|$`|$']")).toBe("a[1||1|a|b22]b[2||2|a1b|2][2||2|a1b2|]");
         expect("hello".replace(/l/g, "$$")).toBe("he$$o");
@@ -303,4 +341,47 @@ test("no-op replacements preserve semantics and legacy properties", () => {
 test("global replace finds a match after a start position that runs out of backtracking steps", () => {
     const string = "x" + "a".repeat(32) + "!z";
     expect(string.replace(/x(?:(a|aa)+)+b|z/g, "Z")).toBe("x" + "a".repeat(32) + "!Z");
+});
+
+test("global regexp without captures and a replacement that is not plain text", () => {
+    const indices = [];
+    const upper = (match, index, string) => {
+        expect(string).toBe("a1b2é3");
+        indices.push(index);
+        return `<${match}>`;
+    };
+    expect("a1b2é3".replace(/[0-9]/g, upper)).toBe("a<1>b<2>é<3>");
+    expect(indices).toEqual([1, 3, 5]);
+    expect(RegExp.lastMatch).toBe("3");
+
+    expect("a1b2".replace(/[0-9]/g, "[$&|$`]")).toBe("a[1|a]b[2|a1b]");
+    expect("ab".replace(/(?:)/g, (match, index) => index)).toBe("0a1b2");
+    expect("\u{1f600}".replace(/(?:)/g, () => "-")).toBe("-\ud83d-\ude00-");
+    expect("\u{1f600}".replace(/(?:)/gu, () => "-")).toBe("-\u{1f600}-");
+
+    const regexp = /x/g;
+    regexp.lastIndex = 2;
+    expect("xaxbx".replace(regexp, () => "y")).toBe("yayby");
+    expect(regexp.lastIndex).toBe(0);
+});
+
+test("replacement function that uses the same regexp", () => {
+    const regexp = /[a-c]/g;
+    const result = "a-b-c".replace(regexp, match => "xaxbxcx".replace(regexp, () => match));
+    expect(result).toBe("xaxaxax-xbxbxbx-xcxcxcx");
+});
+
+test("matches of a character class at every place of the input", () => {
+    for (const suffix of ["", "\u1234"]) {
+        for (let length = 1; length < 40; ++length) {
+            for (let start = 0; start < length; ++start) {
+                const before = "x".repeat(start);
+                const after = "x".repeat(length - start - 1) + suffix;
+                const mark = (match, position) => `<${position}:${match}>`;
+                expect((before + ":" + after).replace(/[=:]/g, mark)).toBe(`${before}<${start}::>${after}`);
+                expect((before + "AB" + after).replace(/[A-Z]+/g, mark)).toBe(`${before}<${start}:AB>${after}`);
+                expect((before + after).replace(/[=:]/g, mark)).toBe(before + after);
+            }
+        }
+    }
 });

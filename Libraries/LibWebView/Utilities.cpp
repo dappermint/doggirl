@@ -9,13 +9,14 @@
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
 #include <AK/Utf16String.h>
-#include <LibCore/Directory.h>
 #include <LibCore/File.h>
+#include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/StringFFI.h>
 #include <LibWebView/Utilities.h>
 
 #if defined(AK_OS_WINDOWS)
@@ -104,6 +105,38 @@ ErrorOr<IPC::File> open_local_file_for_renderer(ByteString const& path)
 #endif
 }
 
+ErrorOr<ByteString> existing_downloads_directory()
+{
+    auto downloads_directory = Core::StandardPaths::downloads_directory();
+    // NB: A relative path would name another directory depending on where the browser was started.
+    if (!LexicalPath { downloads_directory }.is_absolute())
+        return Error::from_errno(EINVAL);
+    if (!FileSystem::exists(downloads_directory))
+        return Error::from_errno(ENOENT);
+    if (!FileSystem::is_directory(downloads_directory))
+        return Error::from_errno(ENOTDIR);
+    return downloads_directory;
+}
+
+ErrorOr<ByteString> ensure_downloads_directory()
+{
+    auto create_if_missing = []() -> ErrorOr<ByteString> {
+        auto existing_directory = existing_downloads_directory();
+        if (!existing_directory.is_error() || existing_directory.error().code() != ENOENT)
+            return existing_directory;
+
+        // NB: This fails if the directory that it is in is missing. Something else may have created it by now.
+        if (auto result = Core::System::mkdir(Core::StandardPaths::downloads_directory(), 0755); result.is_error() && result.error().code() != EEXIST)
+            return result.release_error();
+        return existing_downloads_directory();
+    };
+
+    auto downloads_directory = create_if_missing();
+    if (downloads_directory.is_error())
+        dbgln("Unable to use the downloads directory {}: {}. Use the XDG_DOWNLOAD_DIR environment variable to set a new downloads directory", Core::StandardPaths::downloads_directory(), downloads_directory.error());
+    return downloads_directory;
+}
+
 ErrorOr<JsonObject> read_json_file(ByteString const& path)
 {
     auto file = Core::File::open(path, Core::File::OpenMode::Read);
@@ -123,13 +156,15 @@ ErrorOr<JsonObject> read_json_file(ByteString const& path)
 
 ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
 {
-    auto directory = LexicalPath { path }.parent();
-    TRY(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
-
-    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Write));
-    TRY(file->write_until_depleted(value.serialized()));
-
-    return {};
+    auto json = value.serialized();
+    auto error = FFI::webview_write_json_file(ffi_bytes(path), ffi_bytes(json));
+    if (error == 0)
+        return {};
+#if defined(AK_OS_WINDOWS)
+    return Error::from_windows_error(static_cast<u32>(error));
+#else
+    return Error::from_errno(error);
+#endif
 }
 
 ByteString sleep_inhibition_reason(StringView activity, URL::URL const& url, IsPrivate is_private)

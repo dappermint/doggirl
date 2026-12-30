@@ -63,7 +63,8 @@ struct SessionHistoryDocumentStateDescriptor {
     bool ever_populated { false };
     UserAgentInitiated user_agent_initiated { UserAgentInitiated::No };
     Utf16String navigable_target_name;
-    // AD-HOC: Only the UI process uses nested histories, so they are not encoded.
+    // AD-HOC: The UI process keeps nested histories with its own entries. So, they're not encoded, and the descriptors
+    //         that it makes have none.
     Vector<SessionHistoryNestedHistoryDescriptor> nested_histories;
 };
 
@@ -132,7 +133,7 @@ struct SessionHistoryNestedHistoryDescriptor {
 
 // https://html.spec.whatwg.org/multipage/history.html#session-history-entry
 
-WEBCOMMON_API SessionHistoryEntryDescriptor create_initial_session_history_entry_descriptor(CrossProcessId document_state_id, Optional<URL::URL> about_base_url, Utf16String navigable_target_name);
+WEBCOMMON_API SessionHistoryEntryDescriptor create_initial_session_history_entry_descriptor(CrossProcessId document_state_id, CrossProcessId directive_state_id, Optional<URL::URL> about_base_url, Utf16String navigable_target_name);
 
 WEBCOMMON_API PendingSessionHistoryEntryDescriptor create_pending_session_history_entry_descriptor(SessionHistoryEntryDescriptor);
 
@@ -145,39 +146,11 @@ WEBCOMMON_API SessionHistoryEntryIdentity session_history_entry_identity(Session
 namespace IPC {
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::HistoryEntryUpdates const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::HistoryEntryUpdates> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SessionHistoryEntryDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SessionHistoryEntryDescriptor> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::PendingSessionHistoryEntryDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::PendingSessionHistoryEntryDescriptor> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SessionHistoryEntryScrollPositionData const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SessionHistoryEntryScrollPositionData> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SessionHistoryEntryPersistedState const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::SessionHistoryEntryPersistedState> decode(Decoder&);
-
-template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SessionHistoryDocumentStateDescriptor const&);
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::SessionHistoryDocumentStateDescriptor> decode(Decoder&);
 
 }
+
+#include <LibWebCommon/HTML/SessionHistoryEntryDescriptorCodecs.h>

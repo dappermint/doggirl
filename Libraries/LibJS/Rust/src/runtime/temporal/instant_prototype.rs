@@ -7,18 +7,17 @@
 //! %Temporal.Instant.prototype%.
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    RoundingMode, big_floor, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
+    RoundingMode, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
 use crate::runtime::big_int::BigInt;
-use crate::runtime::big_int_algorithms;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{HOURS_PER_DAY, MINUTES_PER_HOUR, MS_PER_DAY, NS_PER_DAY, SECONDS_PER_MINUTE};
 use crate::runtime::error::ErrorKind;
@@ -26,85 +25,53 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::date_time_format::{FormattableDateTime, format_date_time};
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionRequired, create_date_time_format};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::{
     ArithmeticOperation, DurationOperation, SecondsPrecision, Unit, UnitDefault, UnitGroup, UnitValue,
-    get_temporal_fractional_second_digits_option, get_temporal_unit_valued_option, temporal_unit_to_string,
-    to_seconds_string_precision_record, validate_temporal_rounding_increment, validate_temporal_unit_value,
+    get_options_or_string_option, get_temporal_fractional_second_digits_option, get_temporal_unit_valued_option,
+    temporal_unit_to_string, to_seconds_string_precision_record, validate_temporal_rounding_increment,
+    validate_temporal_unit_value,
 };
 use crate::runtime::temporal::calendar::ISO8601_CALENDAR;
 use crate::runtime::temporal::instant::{
-    Instant, NANOSECONDS_PER_MILLISECOND, add_duration_to_instant, create_temporal_instant,
-    difference_temporal_instant, round_temporal_instant, temporal_instant_to_string, to_temporal_instant,
+    Instant, add_duration_to_instant, create_temporal_instant, difference_temporal_instant, epoch_milliseconds,
+    round_temporal_instant, temporal_instant_to_string, to_temporal_instant,
 };
 use crate::runtime::temporal::time_zone::to_temporal_time_zone_identifier;
 use crate::runtime::temporal::zoned_date_time::create_temporal_zoned_date_time;
 use crate::utf16::Utf16View;
 
-// 8.3 Properties of the Temporal.Instant Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-instant-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct InstantPrototype {
-    base: Object,
-}
+pub(crate) static EPOCH_MILLISECONDS_GETTER: RawNativeFunctionPointer =
+    raw_native!(InstantPrototype::epoch_milliseconds_getter);
 
-define_object_class!(InstantPrototype, extends: [Object], methods: {
-    initialize: InstantPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 8.3 Properties of the Temporal.Instant Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-instant-prototype-object
+define_prototype!(InstantPrototype);
 
 fn typed_this_instant(vm: &Vm) -> ThrowCompletionOr<Gc<Instant>> {
     typed_this_object::<Instant>(vm, "Temporal.Instant")
 }
 
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
-}
-
 impl InstantPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<InstantPrototype> {
-        realm.create_prototype_object(vm, |_| InstantPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 8.3.2 Temporal.Instant.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-instant-prototype-object
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.Instant")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.Instant");
 
-        object.define_native_accessor(
+        object.define_native_getters(
             vm,
             realm,
-            &names.epochMilliseconds,
-            raw_native!(InstantPrototype::epoch_milliseconds_getter),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.epochNanoseconds,
-            raw_native!(InstantPrototype::epoch_nanoseconds_getter),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
+            &[
+                (&names.epochMilliseconds, EPOCH_MILLISECONDS_GETTER),
+                (
+                    &names.epochNanoseconds,
+                    raw_native!(InstantPrototype::epoch_nanoseconds_getter),
+                ),
+            ],
         );
 
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -142,10 +109,8 @@ impl InstantPrototype {
         let nanoseconds = instant.epoch_nanoseconds();
 
         // 4. Let ms be floor(ℝ(ns) / 10**6).
-        let milliseconds = big_floor(nanoseconds.big_integer(), &NANOSECONDS_PER_MILLISECOND);
-
         // 5. Return 𝔽(ms).
-        Ok(Value::from_f64(big_int_algorithms::to_double(&milliseconds)))
+        Ok(epoch_milliseconds(nanoseconds.big_integer()))
     }
 
     // 8.3.4 get Temporal.Instant.prototype.epochNanoseconds, https://tc39.es/proposal-temporal/#sec-get-temporal.instant.prototype.epochnanoseconds
@@ -232,8 +197,6 @@ impl InstantPrototype {
 
     // 8.3.9 Temporal.Instant.prototype.round ( roundTo ), https://tc39.es/proposal-temporal/#sec-temporal.instant.prototype.round
     fn round(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-
         let round_to_value = vm.argument(0);
 
         // 1. Let instant be the this value.
@@ -246,24 +209,12 @@ impl InstantPrototype {
         }
 
         // 4. If roundTo is a String, then
-        let round_to = if round_to_value.is_string() {
-            // a. Let paramString be roundTo.
-            let param_string = round_to_value;
-
-            // b. Set roundTo to OrdinaryObjectCreate(null).
-            let round_to = Object::create(vm, realm, None);
-
-            // c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
-            round_to
-                .create_data_property_or_throw(vm, &vm.names.smallestUnit, param_string)
-                .must();
-            round_to
-        }
+        //     a. Let paramString be roundTo.
+        //     b. Set roundTo to OrdinaryObjectCreate(null).
+        //     c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
         // 5. Else,
-        else {
-            // a. Set roundTo to ? GetOptionsObject(roundTo).
-            get_options_object(vm, round_to_value)?
-        };
+        //     a. Set roundTo to ? GetOptionsObject(roundTo).
+        let round_to = get_options_or_string_option(vm, round_to_value, &NAMES.smallestUnit)?;
 
         // 6. NOTE: The following steps read options and perform independent validation in alphabetical order
         //    (GetRoundingIncrementOption reads "roundingIncrement" and GetRoundingModeOption reads "roundingMode").
@@ -275,11 +226,10 @@ impl InstantPrototype {
         let rounding_mode = get_rounding_mode_option(vm, &round_to, RoundingMode::HalfExpand)?;
 
         // 9. Let smallestUnit be ? GetTemporalUnitValuedOption(roundTo, "smallestUnit", REQUIRED).
-        let smallest_unit =
-            get_temporal_unit_valued_option(vm, &round_to, &vm.names.smallestUnit, UnitDefault::Required)?;
+        let smallest_unit = get_temporal_unit_valued_option(vm, &round_to, &NAMES.smallestUnit, UnitDefault::Required)?;
 
         // 10. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
         let UnitValue::Unit(smallest_unit_value) = smallest_unit else {
             unreachable!("the smallest unit was validated");
         };
@@ -360,20 +310,20 @@ impl InstantPrototype {
 
         // 7. Let smallestUnit be ? GetTemporalUnitValuedOption(resolvedOptions, "smallestUnit", UNSET).
         let smallest_unit =
-            get_temporal_unit_valued_option(vm, &resolved_options, &vm.names.smallestUnit, UnitDefault::Unset)?;
+            get_temporal_unit_valued_option(vm, &resolved_options, &NAMES.smallestUnit, UnitDefault::Unset)?;
 
         // 8. Let timeZone be ? Get(resolvedOptions, "timeZone").
-        let time_zone_value = resolved_options.get(vm, &vm.names.timeZone)?;
+        let time_zone_value = resolved_options.get(vm, &NAMES.timeZone)?;
 
         // 9. Perform ? ValidateTemporalUnitValue(smallestUnit, TIME).
-        validate_temporal_unit_value(vm, &vm.names.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
+        validate_temporal_unit_value(vm, &NAMES.smallestUnit, smallest_unit, UnitGroup::Time, &[])?;
 
         // 10. If smallestUnit is HOUR, throw a RangeError exception.
         if smallest_unit == UnitValue::Unit(Unit::Hour) {
             return vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::OptionIsNotValidValue,
-                &[&temporal_unit_to_string(Unit::Hour), &vm.names.smallestUnit],
+                &[&temporal_unit_to_string(Unit::Hour), &NAMES.smallestUnit],
             );
         }
 
@@ -400,7 +350,7 @@ impl InstantPrototype {
         let rounded_instant = create_temporal_instant(vm, BigInt::create(vm, rounded_nanoseconds), None).must();
 
         // 15. Return TemporalInstantToString(roundedInstant, timeZone, precision.[[Precision]]).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_instant_to_string(
                 &rounded_instant,
@@ -435,7 +385,7 @@ impl InstantPrototype {
 
         // 4. Return ? FormatDateTime(dateFormat, instant).
         let formatted = format_date_time(vm, &date_format, &FormattableDateTime::Instant(instant))?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 8.3.13 Temporal.Instant.prototype.toJSON ( ), https://tc39.es/proposal-temporal/#sec-temporal.instant.prototype.tojson
@@ -445,7 +395,7 @@ impl InstantPrototype {
         let instant = typed_this_instant(vm)?;
 
         // 3. Return TemporalInstantToString(instant, undefined, AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_instant_to_string(&instant, None, SecondsPrecision::Auto),
         ))

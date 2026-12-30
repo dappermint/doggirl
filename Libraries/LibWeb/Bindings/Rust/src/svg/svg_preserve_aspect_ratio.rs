@@ -42,7 +42,7 @@ fn meet_or_slice_keyword(meet_or_slice: u16) -> &'static str {
 }
 
 fn preserve_aspect_ratio_name() -> Utf16FlyString {
-    Utf16FlyString::from_utf8("preserveAspectRatio")
+    ak::fly_string!("preserveAspectRatio")
 }
 
 // https://svgwg.org/svg2-draft/coords.html#InterfaceSVGPreserveAspectRatio
@@ -70,9 +70,9 @@ impl SVGPreserveAspectRatio {
 
     fn ensure_not_read_only(&self) -> WebIdlResult<()> {
         if self.read_only {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NoModificationAllowedError",
-                Utf16String::from_ascii(b"Cannot modify a read-only SVGPreserveAspectRatio"),
+                "Cannot modify a read-only SVGPreserveAspectRatio",
             ));
         }
         Ok(())

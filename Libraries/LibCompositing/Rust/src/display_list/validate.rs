@@ -9,158 +9,57 @@
 //! damage and the player make of it are sound. The tape of a page and that of a 2D canvas each hold only the
 //! commands of their own kind.
 
-use super::builder::{COMMAND_ALIGNMENT, HEADER_SIZE, bounding_rect_computed_from_payload, read_command, read_header};
+use super::builder::{COMMAND_ALIGNMENT, HEADER_SIZE, bounding_rect_computed_from_payload, read_command};
 use super::commands::*;
 use libgfx_rust::filter::Filter;
-use libgfx_rust::{
-    CapStyle, Color, CompositingAndBlendingOperator, GlyphRunOrientation, GradientInterpolationMethod,
-    GradientInterpolationType, HueInterpolationMethod, IntRect, IntSize, InterpolationColorSpace, JoinStyle, LineStyle,
-    MaskKind, Orientation, PolarColorSpace, RectangularColorSpace, ScalingMode, ShouldAntiAlias, WindingRule,
-};
-use std::mem::{align_of, offset_of, size_of};
+use libgfx_rust::{Color, IntRect};
+use std::mem::{align_of, size_of};
+use zerocopy::{ConvertError, TryFromBytes};
 
 pub type ValidationError = &'static str;
 
 const RUN_SIZE: usize = size_of::<DisplayListCommandRun>();
 
-// An enum that a tape stores as its raw discriminant.
-trait TapeEnum {
-    const SIZE: usize;
-    fn is_valid(raw: i64) -> bool;
-}
-
-macro_rules! tape_enum {
-    ($name:ident as $repr:ty { $($variant:ident),+ $(,)? }) => {
-        impl TapeEnum for $name {
-            const SIZE: usize = size_of::<$repr>();
-            fn is_valid(raw: i64) -> bool {
-                // A variant added to the enum does not compile here until it is listed.
-                fn _every_variant_is_listed(value: $name) {
-                    match value {
-                        $($name::$variant => {})+
-                    }
-                }
-                $(raw == $name::$variant as $repr as i64)||+
-            }
-        }
-    };
-}
-
-tape_enum!(InlineClipKind as u8 { Rect, RoundedRect, Path });
-tape_enum!(ClipMode as u8 { Intersect, Difference });
-tape_enum!(PathPaintKind as u8 { Color, PaintStyle });
-tape_enum!(DisplayListPaintStyleType as u8 { None, LinearGradient, RadialGradient, Pattern });
-tape_enum!(DisplayListGradientSpreadMethod as u8 { Pad, Repeat, Reflect });
-tape_enum!(Canvas2DPaintKind as u8 {
-    Color,
-    LinearGradient,
-    RadialGradient,
-    ConicGradient,
-    Pattern,
-});
-tape_enum!(Canvas2DPatternRepetition as u8 { Repeat, RepeatX, RepeatY, NoRepeat });
-tape_enum!(WindingRule as i32 { Nonzero, EvenOdd });
-tape_enum!(LineStyle as u8 { Solid, Dotted, Dashed });
-tape_enum!(ScalingMode as i32 { None, Bilinear, BilinearMipmap, NearestNeighbor });
-tape_enum!(Canvas2DColorSpace as u8 { Srgb, SrgbLinear, DisplayP3, DisplayP3Linear });
-tape_enum!(MaskKind as i32 { Alpha, Luminance });
-tape_enum!(ShouldAntiAlias as u8 { Yes, No });
-tape_enum!(InterpolationColorSpace as i32 { LinearRGB, SRGB });
-tape_enum!(CapStyle as i32 { Butt, Round, Square });
-tape_enum!(JoinStyle as i32 { Miter, Round, Bevel });
-tape_enum!(Orientation as i32 { Horizontal, Vertical });
-tape_enum!(GlyphRunOrientation as i32 { Horizontal, Vertical, VerticalCounterclockwise });
-tape_enum!(GradientInterpolationType as u8 { Rectangular, Polar });
-tape_enum!(RectangularColorSpace as u8 {
-    Srgb,
-    SrgbLinear,
-    DisplayP3,
-    DisplayP3Linear,
-    A98Rgb,
-    ProphotoRgb,
-    Rec2020,
-    Lab,
-    Oklab,
-    Xyz,
-    XyzD50,
-    XyzD65,
-});
-tape_enum!(PolarColorSpace as u8 { Hsl, Hwb, Lch, Oklch });
-tape_enum!(HueInterpolationMethod as u8 { Shorter, Longer, Increasing, Decreasing });
-
-impl TapeEnum for CompositingAndBlendingOperator {
-    const SIZE: usize = size_of::<i32>();
-    fn is_valid(raw: i64) -> bool {
-        i32::try_from(raw).ok().and_then(Self::from_i32).is_some()
+// Reads the struct that `bytes` start with, unless one of its bools or enums has an invalid value.
+fn read<T: TryFromBytes>(bytes: &[u8], error_if_too_short: ValidationError) -> Result<T, ValidationError> {
+    match T::try_read_from_prefix(bytes) {
+        Ok((value, _)) => Ok(value),
+        Err(ConvertError::Size(_)) => Err(error_if_too_short),
+        Err(_) => Err("Display list holds an invalid bool or enum value"),
     }
 }
 
-// The bytes of one command payload. Offsets are relative to the payload start, where the command struct begins.
+// The bytes of one command payload, which spans are relative to the start of.
 #[derive(Clone, Copy)]
 struct Payload<'a> {
     bytes: &'a [u8],
 }
 
-impl Payload<'_> {
-    fn u8_at(self, offset: usize) -> u8 {
-        self.bytes[offset]
+impl<'a> Payload<'a> {
+    // The bytes of a span, which must lie inside the payload.
+    fn span(self, span: DisplayListDataSpan) -> Result<&'a [u8], ValidationError> {
+        let start = span.offset as usize;
+        start
+            .checked_add(span.size as usize)
+            .and_then(|end| self.bytes.get(start..end))
+            .ok_or("Display list span exceeds its command payload")
     }
 
-    fn u32_at(self, offset: usize) -> u32 {
-        u32::from_ne_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
-    }
-
-    fn u64_at(self, offset: usize) -> u64 {
-        u64::from_ne_bytes(self.bytes[offset..offset + 8].try_into().unwrap())
-    }
-
-    fn i32_at(self, offset: usize) -> i32 {
-        i32::from_ne_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
-    }
-
-    fn f32_at(self, offset: usize) -> f32 {
-        f32::from_ne_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
-    }
-
-    fn bool_at(self, offset: usize) -> Result<(), ValidationError> {
-        if self.u8_at(offset) > 1 {
-            return Err("Display list command has an invalid bool");
+    // A span that is empty or holds a serialized filter graph, which the player builds without checking it. Decoding
+    // refuses a malformed filter, or one nested too deeply. A filter may draw the images of its feImage primitives: The
+    // player takes them from the frames that came with the commands, and draws any other as nothing.
+    fn filter(self, span: DisplayListDataSpan) -> Result<(), ValidationError> {
+        let bytes = self.span(span)?;
+        if !bytes.is_empty() && Filter::deserialize(bytes).is_none() {
+            return Err("Display list command has a malformed filter");
         }
         Ok(())
     }
 
-    fn enum_at<E: TapeEnum>(self, offset: usize) -> Result<(), ValidationError> {
-        let raw = match E::SIZE {
-            1 => i64::from(self.u8_at(offset)),
-            4 => i64::from(self.i32_at(offset)),
-            _ => unreachable!(),
-        };
-        if !E::is_valid(raw) {
-            return Err("Display list command has an invalid enum value");
-        }
-        Ok(())
-    }
-
-    // A span of opaque bytes, which must lie inside the payload.
-    fn span_at(self, offset: usize) -> Result<(usize, usize), ValidationError> {
-        let start = self.u32_at(offset + offset_of!(DisplayListDataSpan, offset)) as usize;
-        let size = self.u32_at(offset + offset_of!(DisplayListDataSpan, size)) as usize;
-        if start.checked_add(size).is_none_or(|end| end > self.bytes.len()) {
-            return Err("Display list span exceeds its command payload");
-        }
-        Ok((start, size))
-    }
-
-    // A span that holds a serialized filter graph, which the player builds without checking it.
-    fn filter_span_at(self, offset: usize) -> Result<Filter, ValidationError> {
-        let (start, size) = self.span_at(offset)?;
-        Filter::deserialize(&self.bytes[start..start + size]).ok_or("Display list command has a malformed filter")
-    }
-
-    // A span of `T` values, which the player reads in place.
-    fn array_span_at<T>(self, offset: usize) -> Result<usize, ValidationError> {
-        let (start, size) = self.span_at(offset)?;
-        if !size.is_multiple_of(size_of::<T>()) || !start.is_multiple_of(align_of::<T>()) {
+    // The number of values in a span of `T`, which the player reads in place.
+    fn array_length<T>(self, span: DisplayListDataSpan) -> Result<usize, ValidationError> {
+        let size = self.span(span)?.len();
+        if !size.is_multiple_of(size_of::<T>()) || !(span.offset as usize).is_multiple_of(align_of::<T>()) {
             return Err("Display list array span is not a whole number of aligned values");
         }
         Ok(size / size_of::<T>())
@@ -177,8 +76,8 @@ struct NestedSpans<'a> {
 }
 
 impl NestedSpans<'_> {
-    fn add(&mut self, offset: usize) -> Result<(), ValidationError> {
-        let (start, size) = self.payload.span_at(offset)?;
+    fn add(&mut self, span: DisplayListDataSpan) -> Result<(), ValidationError> {
+        let (start, size) = (span.offset as usize, self.payload.span(span)?.len());
         if size == 0 {
             return Ok(());
         }
@@ -200,10 +99,20 @@ impl NestedSpans<'_> {
     }
 }
 
-fn validate_color_stops(payload: Payload, offset: usize, must_have_stops: bool) -> Result<(), ValidationError> {
-    let colors = payload.array_span_at::<Color>(offset + offset_of!(DisplayListGradientColorStops, colors))?;
-    let positions = payload.array_span_at::<f32>(offset + offset_of!(DisplayListGradientColorStops, positions))?;
-    payload.bool_at(offset + offset_of!(DisplayListGradientColorStops, repeating))?;
+fn validate_shadow_blur_radius(radius: f32) -> Result<(), ValidationError> {
+    if !radius.is_finite() || radius < 0.0 {
+        return Err("Shadow blur radius must be finite and nonnegative");
+    }
+    Ok(())
+}
+
+fn validate_color_stops(
+    payload: Payload,
+    color_stops: DisplayListGradientColorStops,
+    must_have_stops: bool,
+) -> Result<(), ValidationError> {
+    let colors = payload.array_length::<Color>(color_stops.colors)?;
+    let positions = payload.array_length::<f32>(color_stops.positions)?;
     if colors != positions {
         return Err("Display list gradient has a different number of colors and positions");
     }
@@ -213,138 +122,78 @@ fn validate_color_stops(payload: Payload, offset: usize, must_have_stops: bool) 
     Ok(())
 }
 
-fn validate_interpolation_method(payload: Payload, offset: usize) -> Result<(), ValidationError> {
-    payload
-        .enum_at::<GradientInterpolationType>(offset + offset_of!(GradientInterpolationMethod, interpolation_type))?;
-    payload
-        .enum_at::<RectangularColorSpace>(offset + offset_of!(GradientInterpolationMethod, rectangular_color_space))?;
-    payload.enum_at::<PolarColorSpace>(offset + offset_of!(GradientInterpolationMethod, polar_color_space))?;
-    payload
-        .enum_at::<HueInterpolationMethod>(offset + offset_of!(GradientInterpolationMethod, hue_interpolation_method))
-}
+fn validate_path_paint(payload: Payload, paint: PathPaint, nested: &mut NestedSpans) -> Result<(), ValidationError> {
+    const MALFORMED: ValidationError = "Display list path has a malformed gradient or pattern";
 
-fn validate_optional_at(payload: Payload, offset: usize, has_value_offset: usize) -> Result<(), ValidationError> {
-    payload.bool_at(offset + has_value_offset)
-}
-
-fn validate_paint_style(
-    payload: Payload,
-    offset: usize,
-    paint_kind_offset: usize,
-    nested: &mut NestedSpans,
-) -> Result<(), ValidationError> {
-    payload.enum_at::<PathPaintKind>(paint_kind_offset)?;
-    let style_type_offset = offset + offset_of!(DisplayListPaintStyle, paint_style_type);
-    payload.enum_at::<DisplayListPaintStyleType>(style_type_offset)?;
-    let gradient = offset + offset_of!(DisplayListPaintStyle, gradient);
-    validate_optional_at(
-        payload,
-        gradient + offset_of!(DisplayListGradientPaintStyle, gradient_transform),
-        offset_of!(OptionalAffineTransform, has_value),
-    )?;
-    payload.enum_at::<DisplayListGradientSpreadMethod>(
-        gradient + offset_of!(DisplayListGradientPaintStyle, spread_method),
-    )?;
-    payload.enum_at::<InterpolationColorSpace>(gradient + offset_of!(DisplayListGradientPaintStyle, color_space))?;
-    validate_color_stops(
-        payload,
-        gradient + offset_of!(DisplayListGradientPaintStyle, color_stops),
-        false,
-    )?;
-    validate_optional_at(
-        payload,
-        offset + offset_of!(DisplayListPaintStyle, pattern_transform),
-        offset_of!(OptionalAffineTransform, has_value),
-    )?;
-    let pattern_tile = offset + offset_of!(DisplayListPaintStyle, pattern_tile);
-    let paints_pattern = payload.u8_at(paint_kind_offset) == PathPaintKind::PaintStyle as u8
-        && payload.u8_at(style_type_offset) == DisplayListPaintStyleType::Pattern as u8;
-    if paints_pattern {
-        nested.add(pattern_tile)
-    } else {
-        payload.span_at(pattern_tile).map(|_| ())
+    let style = payload.span(paint.style)?;
+    match paint.kind {
+        PathPaintKind::Color => style.is_empty().then_some(()).ok_or(MALFORMED),
+        PathPaintKind::LinearGradient | PathPaintKind::RadialGradient => {
+            let gradient = PathGradient::try_read_from_bytes(style).map_err(|_| MALFORMED)?;
+            validate_color_stops(payload, gradient.color_stops, false)
+        }
+        PathPaintKind::Pattern => {
+            let pattern = PathPattern::try_read_from_bytes(style).map_err(|_| MALFORMED)?;
+            nested.add(pattern.tile)
+        }
     }
 }
 
 // The runs must split the glyphs exactly, since the player hands each run the glyphs that follow the previous run.
-fn validate_canvas_2d_glyph_runs(payload: Payload) -> Result<(), ValidationError> {
+fn validate_canvas_2d_glyph_runs(payload: Payload, command: &Canvas2DDrawGlyphRuns) -> Result<(), ValidationError> {
     const MISMATCH: ValidationError = "Canvas glyph runs do not cover their glyphs";
 
-    let run_count = payload.array_span_at::<Canvas2DGlyphRun>(offset_of!(Canvas2DDrawGlyphRuns, runs))?;
-    let glyph_count = payload.array_span_at::<DisplayListGlyph>(offset_of!(Canvas2DDrawGlyphRuns, glyphs))?;
-    let (runs_start, _) = payload.span_at(offset_of!(Canvas2DDrawGlyphRuns, runs))?;
-    let mut remaining_glyphs = glyph_count as u64;
-    for run in 0..run_count {
-        let run_offset = runs_start + run * size_of::<Canvas2DGlyphRun>();
-        let run_glyph_count = payload.u64_at(run_offset + offset_of!(Canvas2DGlyphRun, glyph_count));
-        remaining_glyphs = remaining_glyphs.checked_sub(run_glyph_count).ok_or(MISMATCH)?;
+    payload.array_length::<Canvas2DGlyphRun>(command.runs)?;
+    let mut remaining_glyphs = payload.array_length::<DisplayListGlyph>(command.glyphs)? as u64;
+    for run in payload
+        .span(command.runs)?
+        .as_chunks::<{ size_of::<Canvas2DGlyphRun>() }>()
+        .0
+    {
+        let run = read_command::<Canvas2DGlyphRun>(run);
+        remaining_glyphs = remaining_glyphs.checked_sub(run.glyph_count).ok_or(MISMATCH)?;
     }
     if remaining_glyphs != 0 {
         return Err(MISMATCH);
     }
-    if !payload
-        .f32_at(offset_of!(Canvas2DDrawGlyphRuns, horizontal_scale))
-        .is_finite()
-    {
+    if !command.horizontal_scale.is_finite() {
         return Err("Canvas glyph runs have a horizontal scale that is not finite");
     }
     Ok(())
 }
 
-fn validate_canvas_2d_paint(payload: Payload, offset: usize) -> Result<(), ValidationError> {
-    payload.enum_at::<Canvas2DPaintKind>(offset + offset_of!(Canvas2DPaint, kind))?;
-    payload.enum_at::<Canvas2DPatternRepetition>(offset + offset_of!(Canvas2DPaint, pattern_repetition))?;
-    payload.bool_at(offset + offset_of!(Canvas2DPaint, pattern_has_image))?;
-    payload.bool_at(offset + offset_of!(Canvas2DPaint, pattern_smoothing_disabled))?;
-    validate_color_stops(payload, offset + offset_of!(Canvas2DPaint, color_stops), false)?;
-    validate_optional_at(
-        payload,
-        offset + offset_of!(Canvas2DPaint, pattern_transform),
-        offset_of!(OptionalAffineTransform, has_value),
-    )
-}
-
-fn validate_canvas_2d_compositing(payload: Payload, offset: usize) -> Result<(), ValidationError> {
-    payload.span_at(offset + offset_of!(Canvas2DCompositing, filter))?;
-    payload.bool_at(offset + offset_of!(Canvas2DCompositing, has_filter))?;
-    if payload.u8_at(offset + offset_of!(Canvas2DCompositing, has_filter)) != 0 {
-        // Decoding refuses a malformed filter, or one nested too deeply. A filter may draw the images of its feImage
-        // primitives: The player takes them from the frames that came with the commands, and draws any other as nothing.
-        payload.filter_span_at(offset + offset_of!(Canvas2DCompositing, filter))?;
-    }
-    payload.bool_at(offset + offset_of!(Canvas2DCompositing, filter_in_bitmap_space))?;
-    // The player turns the global alpha into a byte, which only a value from 0 to 1 converts to.
-    let global_alpha = payload.f32_at(offset + offset_of!(Canvas2DCompositing, global_alpha));
+fn validate_canvas_2d_global_alpha(global_alpha: f32) -> Result<(), ValidationError> {
     if !(0.0..=1.0).contains(&global_alpha) {
         return Err("Canvas 2D stream command has a global alpha outside 0 to 1");
     }
-    payload.enum_at::<CompositingAndBlendingOperator>(
-        offset + offset_of!(Canvas2DCompositing, compositing_and_blending_operator),
-    )?;
-    payload.bool_at(offset + offset_of!(Canvas2DCompositing, has_shadow))?;
-    let shadow_offset = offset + offset_of!(Canvas2DCompositing, shadow);
-    let shadow_offset_x = payload.f32_at(shadow_offset + offset_of!(Canvas2DShadow, offset_x));
-    let shadow_offset_y = payload.f32_at(shadow_offset + offset_of!(Canvas2DShadow, offset_y));
-    let shadow_blur = payload.f32_at(shadow_offset + offset_of!(Canvas2DShadow, blur));
-    if !shadow_offset_x.is_finite() || !shadow_offset_y.is_finite() || !(shadow_blur.is_finite() && shadow_blur >= 0.0)
+    Ok(())
+}
+
+fn validate_canvas_2d_compositing(payload: Payload, compositing: Canvas2DCompositing) -> Result<(), ValidationError> {
+    payload.filter(compositing.filter)?;
+    validate_canvas_2d_global_alpha(compositing.global_alpha)?;
+    let shadow = compositing.shadow;
+    if !shadow.offset_x.is_finite() || !shadow.offset_y.is_finite() || !(shadow.blur.is_finite() && shadow.blur >= 0.0)
     {
         return Err("Canvas 2D stream command has a shadow with an offset or blur that is not finite or is negative");
     }
     Ok(())
 }
 
-fn command_struct_size(command_type: DisplayListCommandType) -> usize {
-    struct StructSize;
-    impl CommandStructVisitor for StructSize {
-        type Output = usize;
-        fn visit<C: DisplayListCommand>(self) -> usize {
-            size_of::<C>()
+// Checks that `bytes` start with a valid struct of a command, and returns its size.
+fn validate_command_struct(command_type: DisplayListCommandType, bytes: &[u8]) -> Result<usize, ValidationError> {
+    struct ValidateStruct<'a>(&'a [u8]);
+    impl CommandStructVisitor for ValidateStruct<'_> {
+        type Output = Result<usize, ValidationError>;
+        fn visit<C: DisplayListCommand>(self) -> Self::Output {
+            read::<C>(self.0, "Display list command payload is too small for its command")?;
+            Ok(size_of::<C>())
         }
     }
-    visit_command_struct(command_type, StructSize)
+    visit_command_struct(command_type, ValidateStruct(bytes))
 }
 
-// Checks the fields of the command struct at the start of `payload` whose bytes could hold an invalid value.
+// Checks what the fields of the valid command struct at the start of `payload` say.
 fn validate_command_fields(
     command_type: DisplayListCommandType,
     payload: Payload,
@@ -354,259 +203,144 @@ fn validate_command_fields(
     let p = payload;
     match command_type {
         T::DrawGlyphRun => {
-            let stroke_width = p.f32_at(offset_of!(DrawGlyphRun, stroke_width));
-            if !stroke_width.is_finite() || stroke_width < 0.0 {
+            let command = read_command::<DrawGlyphRun>(p.bytes);
+            if !command.stroke_width.is_finite() || command.stroke_width < 0.0 {
                 return Err("Glyph run stroke width must be finite and nonnegative");
             }
-            p.array_span_at::<DisplayListGlyph>(offset_of!(DrawGlyphRun, glyphs))?;
-            p.enum_at::<GlyphRunOrientation>(offset_of!(DrawGlyphRun, orientation))?;
+            p.array_length::<DisplayListGlyph>(command.glyphs)?;
+            if !command.horizontal_scale.is_finite() {
+                return Err("Glyph run horizontal scale must be finite");
+            }
         }
-        T::FillRect => {
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillRect, compositing_and_blending_operator))?;
-        }
-        T::PaintCaret => p.bool_at(offset_of!(PaintCaret, should_blink))?,
-        T::DrawScaledDecodedImageFrame => {
-            validate_optional_at(
-                p,
-                offset_of!(DrawScaledDecodedImageFrame, src_rect),
-                offset_of!(OptionalFloatRect, has_value),
-            )?;
-            p.enum_at::<ScalingMode>(offset_of!(DrawScaledDecodedImageFrame, scaling_mode))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawScaledDecodedImageFrame,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawScaledDecodedImageFrame, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
-            p.bool_at(offset_of!(DrawScaledDecodedImageFrame, apply_force_dark))?;
-            p.bool_at(offset_of!(DrawScaledDecodedImageFrame, force_dark_as_fill))?;
-        }
-        T::DrawRepeatedDecodedImageFrame => {
-            p.enum_at::<ScalingMode>(offset_of!(DrawRepeatedDecodedImageFrame, scaling_mode))?;
-            let repeat = offset_of!(DrawRepeatedDecodedImageFrame, repeat);
-            p.bool_at(repeat + offset_of!(Repeat, x))?;
-            p.bool_at(repeat + offset_of!(Repeat, y))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawRepeatedDecodedImageFrame,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawRepeatedDecodedImageFrame, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
-            p.bool_at(offset_of!(DrawRepeatedDecodedImageFrame, apply_force_dark))?;
-            p.bool_at(offset_of!(DrawRepeatedDecodedImageFrame, force_dark_as_fill))?;
-        }
-        T::DrawRepeatedTile => {
-            nested.add(offset_of!(DrawRepeatedTile, tile))?;
-            p.enum_at::<ScalingMode>(offset_of!(DrawRepeatedTile, scaling_mode))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawRepeatedTile,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawRepeatedTile, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
-            let repeat = offset_of!(DrawRepeatedTile, repeat);
-            p.bool_at(repeat + offset_of!(Repeat, x))?;
-            p.bool_at(repeat + offset_of!(Repeat, y))?;
-        }
-        T::DrawTiledDecodedImageFrame => {
-            p.enum_at::<ScalingMode>(offset_of!(DrawTiledDecodedImageFrame, scaling_mode))?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawTiledDecodedImageFrame, tile_count_x),
-                offset_of!(OptionalU32, has_value),
-            )?;
-            validate_optional_at(
-                p,
-                offset_of!(DrawTiledDecodedImageFrame, tile_count_y),
-                offset_of!(OptionalU32, has_value),
-            )?;
-            p.bool_at(offset_of!(DrawTiledDecodedImageFrame, apply_force_dark))?;
-        }
-        T::DrawCompositedContext => {
-            p.enum_at::<ScalingMode>(offset_of!(DrawCompositedContext, scaling_mode))?;
-            p.bool_at(offset_of!(DrawCompositedContext, snap_origin_if_untransformed))?;
-        }
-        T::DrawCanvas => p.enum_at::<ScalingMode>(offset_of!(DrawCanvas, scaling_mode))?,
-        T::DrawVideoFrame => p.enum_at::<ScalingMode>(offset_of!(DrawVideoFrame, scaling_mode))?,
+        T::DrawRepeatedTile => nested.add(read_command::<DrawRepeatedTile>(p.bytes).tile)?,
         T::PaintLinearGradient => {
-            validate_color_stops(p, offset_of!(PaintLinearGradient, color_stops), true)?;
-            validate_interpolation_method(p, offset_of!(PaintLinearGradient, interpolation_method))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                PaintLinearGradient,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(PaintLinearGradient, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
+            validate_color_stops(p, read_command::<PaintLinearGradient>(p.bytes).color_stops, true)?;
         }
         T::PaintRadialGradient => {
-            validate_color_stops(p, offset_of!(PaintRadialGradient, color_stops), true)?;
-            validate_interpolation_method(p, offset_of!(PaintRadialGradient, interpolation_method))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                PaintRadialGradient,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(PaintRadialGradient, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
+            validate_color_stops(p, read_command::<PaintRadialGradient>(p.bytes).color_stops, true)?;
         }
         T::PaintConicGradient => {
-            validate_color_stops(p, offset_of!(PaintConicGradient, color_stops), true)?;
-            validate_interpolation_method(p, offset_of!(PaintConicGradient, interpolation_method))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                PaintConicGradient,
-                compositing_and_blending_operator
-            ))?;
-            validate_optional_at(
-                p,
-                offset_of!(PaintConicGradient, isolated_backdrop_color),
-                offset_of!(OptionalColor, has_value),
-            )?;
+            validate_color_stops(p, read_command::<PaintConicGradient>(p.bytes).color_stops, true)?;
         }
         T::PaintTextShadow => {
-            p.array_span_at::<DisplayListGlyph>(offset_of!(PaintTextShadow, glyphs))?;
-            p.array_span_at::<TextShadowLayer>(offset_of!(PaintTextShadow, layers))?;
-            p.enum_at::<GlyphRunOrientation>(offset_of!(PaintTextShadow, orientation))?;
+            let command = read_command::<PaintTextShadow>(p.bytes);
+            p.array_length::<DisplayListGlyph>(command.glyphs)?;
+            p.array_length::<TextShadowLayer>(command.layers)?;
+            for layer in p
+                .span(command.layers)?
+                .as_chunks::<{ size_of::<TextShadowLayer>() }>()
+                .0
+            {
+                validate_shadow_blur_radius(read_command::<TextShadowLayer>(layer).blur_radius)?;
+            }
+            if !command.horizontal_scale.is_finite() {
+                return Err("Text shadow horizontal scale must be finite");
+            }
+        }
+        T::PaintOuterBoxShadow => {
+            validate_shadow_blur_radius(read_command::<PaintOuterBoxShadow>(p.bytes).blur_radius)?;
+        }
+        T::PaintInnerBoxShadow => {
+            validate_shadow_blur_radius(read_command::<PaintInnerBoxShadow>(p.bytes).blur_radius)?;
         }
         T::PaintPathBoxShadow => {
-            p.span_at(offset_of!(PaintPathBoxShadow, shape_path_data))?;
-            p.span_at(offset_of!(PaintPathBoxShadow, spread_shadow_shape_path_data))?;
-            p.bool_at(offset_of!(PaintPathBoxShadow, inner))?;
+            let command = read_command::<PaintPathBoxShadow>(p.bytes);
+            validate_shadow_blur_radius(command.blur_radius)?;
+            p.span(command.shape_path_data)?;
+            p.span(command.spread_shadow_shape_path_data)?;
         }
         T::FillPath => {
-            p.span_at(offset_of!(FillPath, path_data))?;
-            validate_paint_style(
-                p,
-                offset_of!(FillPath, paint_style),
-                offset_of!(FillPath, paint_kind),
-                nested,
-            )?;
-            p.enum_at::<WindingRule>(offset_of!(FillPath, winding_rule))?;
-            p.enum_at::<ShouldAntiAlias>(offset_of!(FillPath, should_anti_alias))?;
+            let command = read_command::<FillPath>(p.bytes);
+            p.span(command.path_data)?;
+            validate_path_paint(p, command.paint, nested)?;
         }
         T::StrokePath => {
-            p.enum_at::<CapStyle>(offset_of!(StrokePath, cap_style))?;
-            p.enum_at::<JoinStyle>(offset_of!(StrokePath, join_style))?;
-            p.array_span_at::<f32>(offset_of!(StrokePath, dash_array))?;
-            p.span_at(offset_of!(StrokePath, path_data))?;
-            validate_paint_style(
-                p,
-                offset_of!(StrokePath, paint_style),
-                offset_of!(StrokePath, paint_kind),
-                nested,
-            )?;
-            p.enum_at::<ShouldAntiAlias>(offset_of!(StrokePath, should_anti_alias))?;
+            let command = read_command::<StrokePath>(p.bytes);
+            p.array_length::<f32>(command.dash_array)?;
+            p.span(command.path_data)?;
+            validate_path_paint(p, command.paint, nested)?;
         }
-        T::DrawLine => p.enum_at::<LineStyle>(offset_of!(DrawLine, style))?,
-        T::DrawRect => p.bool_at(offset_of!(DrawRect, rough))?,
         T::DrawIsolatedGroup => {
-            nested.add(offset_of!(DrawIsolatedGroup, content))?;
-            nested.add(offset_of!(DrawIsolatedGroup, mask))?;
-            // A group without a filter has an empty span.
-            if p.span_at(offset_of!(DrawIsolatedGroup, filter))?.1 != 0 {
-                p.filter_span_at(offset_of!(DrawIsolatedGroup, filter))?;
-            }
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(
-                DrawIsolatedGroup,
-                compositing_and_blending_operator
-            ))?;
-            p.enum_at::<MaskKind>(offset_of!(DrawIsolatedGroup, mask_kind))?;
+            let command = read_command::<DrawIsolatedGroup>(p.bytes);
+            nested.add(command.content)?;
+            nested.add(command.mask)?;
+            p.filter(command.filter)?;
         }
-        T::DeclareMaskContent => nested.add(offset_of!(DeclareMaskContent, content))?,
-        T::PaintVectorImage => {
-            nested.add(offset_of!(PaintVectorImage, records))?;
-            p.bool_at(offset_of!(PaintVectorImage, requires_direct_replay))?;
-            p.bool_at(offset_of!(PaintVectorImage, apply_force_dark))?;
+        T::DeclareMaskContent => nested.add(read_command::<DeclareMaskContent>(p.bytes).content)?,
+        T::PaintVectorImage => nested.add(read_command::<PaintVectorImage>(p.bytes).records)?,
+        T::Canvas2DSolidFillPath => {
+            let command = read_command::<Canvas2DSolidFillPath>(p.bytes);
+            p.span(command.path_data)?;
+            validate_canvas_2d_global_alpha(command.global_alpha)?;
         }
-        T::CompositorScrollbar => {
-            p.bool_at(offset_of!(CompositorScrollbar, vertical))?;
-            p.bool_at(offset_of!(CompositorScrollbar, ignores_pointer_input))?;
-        }
-        T::PaintScrollBar => p.bool_at(offset_of!(PaintScrollBar, vertical))?,
         T::Canvas2DFillPath => {
-            p.span_at(offset_of!(Canvas2DFillPath, path_data))?;
-            validate_canvas_2d_paint(p, offset_of!(Canvas2DFillPath, paint))?;
-            p.enum_at::<WindingRule>(offset_of!(Canvas2DFillPath, winding_rule))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DFillPath, compositing))?;
+            let command = read_command::<Canvas2DFillPath>(p.bytes);
+            p.span(command.path_data)?;
+            validate_color_stops(p, command.paint.color_stops, false)?;
+            validate_canvas_2d_compositing(p, command.compositing)?;
+        }
+        T::Canvas2DSolidStrokePath => {
+            let command = read_command::<Canvas2DSolidStrokePath>(p.bytes);
+            p.span(command.path_data)?;
+            validate_canvas_2d_global_alpha(command.global_alpha)?;
         }
         T::Canvas2DStrokePath => {
-            p.span_at(offset_of!(Canvas2DStrokePath, path_data))?;
-            validate_canvas_2d_paint(p, offset_of!(Canvas2DStrokePath, paint))?;
-            p.enum_at::<CapStyle>(offset_of!(Canvas2DStrokePath, cap_style))?;
-            p.enum_at::<JoinStyle>(offset_of!(Canvas2DStrokePath, join_style))?;
-            p.array_span_at::<f32>(offset_of!(Canvas2DStrokePath, dash_array))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DStrokePath, compositing))?;
-        }
-        T::Canvas2DFillRect => {
-            validate_canvas_2d_paint(p, offset_of!(Canvas2DFillRect, paint))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DFillRect, compositing))?;
-        }
-        T::Canvas2DStrokeRect => {
-            validate_canvas_2d_paint(p, offset_of!(Canvas2DStrokeRect, paint))?;
-            p.enum_at::<CapStyle>(offset_of!(Canvas2DStrokeRect, cap_style))?;
-            p.enum_at::<JoinStyle>(offset_of!(Canvas2DStrokeRect, join_style))?;
-            p.array_span_at::<f32>(offset_of!(Canvas2DStrokeRect, dash_array))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DStrokeRect, compositing))?;
+            let command = read_command::<Canvas2DStrokePath>(p.bytes);
+            p.span(command.path_data)?;
+            validate_color_stops(p, command.paint.color_stops, false)?;
+            p.array_length::<f32>(command.dash_array)?;
+            validate_canvas_2d_compositing(p, command.compositing)?;
         }
         T::Canvas2DDrawGlyphRuns => {
-            validate_canvas_2d_glyph_runs(p)?;
-            validate_canvas_2d_paint(p, offset_of!(Canvas2DDrawGlyphRuns, paint))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DDrawGlyphRuns, compositing))?;
+            let command = read_command::<Canvas2DDrawGlyphRuns>(p.bytes);
+            validate_canvas_2d_glyph_runs(p, &command)?;
+            validate_color_stops(p, command.paint.color_stops, false)?;
+            validate_canvas_2d_compositing(p, command.compositing)?;
         }
         T::Canvas2DDrawImageFrame => {
-            p.enum_at::<ScalingMode>(offset_of!(Canvas2DDrawImageFrame, scaling_mode))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DDrawImageFrame, compositing))?;
+            validate_canvas_2d_compositing(p, read_command::<Canvas2DDrawImageFrame>(p.bytes).compositing)?;
         }
         T::Canvas2DDrawCanvas => {
-            p.enum_at::<ScalingMode>(offset_of!(Canvas2DDrawCanvas, scaling_mode))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DDrawCanvas, compositing))?;
+            validate_canvas_2d_compositing(p, read_command::<Canvas2DDrawCanvas>(p.bytes).compositing)?;
         }
         T::Canvas2DDrawVideoFrame => {
-            p.enum_at::<ScalingMode>(offset_of!(Canvas2DDrawVideoFrame, scaling_mode))?;
-            validate_canvas_2d_compositing(p, offset_of!(Canvas2DDrawVideoFrame, compositing))?;
+            validate_canvas_2d_compositing(p, read_command::<Canvas2DDrawVideoFrame>(p.bytes).compositing)?;
         }
         T::Canvas2DClipPath => {
-            p.span_at(offset_of!(Canvas2DClipPath, path_data))?;
-            p.enum_at::<WindingRule>(offset_of!(Canvas2DClipPath, winding_rule))?;
+            p.span(read_command::<Canvas2DClipPath>(p.bytes).path_data)?;
         }
         T::Canvas2DPutPixels => {
-            let (_, size) = p.span_at(offset_of!(Canvas2DPutPixels, pixels))?;
-            let size_offset = offset_of!(Canvas2DPutPixels, size);
-            let width = p.i32_at(size_offset + offset_of!(IntSize, width));
-            let height = p.i32_at(size_offset + offset_of!(IntSize, height));
+            let command = read_command::<Canvas2DPutPixels>(p.bytes);
+            let (width, height) = (command.size.width, command.size.height);
             let pixels_size = i64::from(width)
                 .checked_mul(i64::from(height))
                 .and_then(|area| area.checked_mul(4))
                 .and_then(|pixels_size| usize::try_from(pixels_size).ok());
-            if width <= 0 || height <= 0 || pixels_size != Some(size) {
+            if width <= 0 || height <= 0 || pixels_size != Some(p.span(command.pixels)?.len()) {
                 return Err("Canvas 2D pixels do not fill their size");
             }
-            p.enum_at::<Canvas2DColorSpace>(offset_of!(Canvas2DPutPixels, color_space))?;
         }
-        T::PaintOuterBoxShadow
-        | T::PaintInnerBoxShadow
+        T::FillRect
+        | T::PaintCaret
+        | T::DrawScaledDecodedImageFrame
+        | T::DrawRepeatedDecodedImageFrame
+        | T::DrawTiledDecodedImageFrame
+        | T::DrawCompositedContext
+        | T::DrawCanvas
+        | T::DrawVideoFrame
         | T::FillRectWithRoundedCorners
         | T::FillRoundedRectRing
         | T::DrawEllipse
+        | T::DrawLine
+        | T::DrawRect
         | T::BackdropFilterRegion
         | T::CompositorWheelHitTestTarget
         | T::CompositorWheelHitTestTargetWithCornerRadii
         | T::CompositorMainThreadWheelEventRegion
         | T::CompositorBlockingWheelEventRegion
         | T::CompositorNestedContextWheelRegion
+        | T::CompositorScrollbar
+        | T::PaintScrollBar
         | T::Canvas2DClearRect
         | T::Canvas2DSetTransform
         | T::Canvas2DSave
@@ -615,14 +349,6 @@ fn validate_command_fields(
         | T::Canvas2DClearCanvas
         | T::Canvas2DPutImageFrame => {}
     }
-    Ok(())
-}
-
-fn validate_inline_clip(payload: Payload, offset: usize) -> Result<(), ValidationError> {
-    payload.enum_at::<InlineClipKind>(offset + offset_of!(DisplayListInlineClip, kind))?;
-    payload.enum_at::<ClipMode>(offset + offset_of!(DisplayListInlineClip, mode))?;
-    payload.enum_at::<WindingRule>(offset + offset_of!(DisplayListInlineClip, path_winding_rule))?;
-    payload.span_at(offset + offset_of!(DisplayListInlineClip, path_data))?;
     Ok(())
 }
 
@@ -666,16 +392,7 @@ enum TapeKind {
 }
 
 fn validate_header_bytes(bytes: &[u8], kind: TapeKind) -> Result<DisplayListCommandHeader, ValidationError> {
-    if bytes.len() < HEADER_SIZE {
-        return Err("Display list ends inside a command header");
-    }
-    if DisplayListCommandType::from_u8(bytes[offset_of!(DisplayListCommandHeader, command_type)]).is_none() {
-        return Err("Display list command has an invalid type");
-    }
-    if bytes[offset_of!(DisplayListCommandHeader, has_inline_transform)] > 1 {
-        return Err("Display list command header has an invalid bool");
-    }
-    let header = read_header(bytes);
+    let header = read::<DisplayListCommandHeader>(bytes, "Display list ends inside a command header")?;
     match kind {
         TapeKind::DisplayList | TapeKind::RecordsNestedInDisplayListRecord => {
             if header.command_type.is_canvas_2d() {
@@ -695,7 +412,7 @@ fn validate_header_bytes(bytes: &[u8], kind: TapeKind) -> Result<DisplayListComm
             if !header.command_type.is_canvas_2d() {
                 return Err("Canvas 2D stream holds a command of a display list");
             }
-            // The canvas player plays commands one by one under the state of the canvas.
+            // A canvas draws its commands one by one under its state.
             if header.inline_clip_count != 0 || header.has_inline_transform {
                 return Err("Canvas 2D stream command has inline clips or an inline transform");
             }
@@ -728,11 +445,10 @@ fn validate_records<'a>(
             } else {
                 0
             };
-        let struct_size = command_struct_size(header.command_type);
-        if entries_size > payload_size || struct_size > payload_size - entries_size {
-            return Err("Display list command payload is too small for its command");
-        }
-        let entries_offset = payload_size - entries_size;
+        let entries_offset = payload_size
+            .checked_sub(entries_size)
+            .ok_or("Display list command payload is too small for its tail entries")?;
+        let struct_size = validate_command_struct(header.command_type, &payload.bytes[..entries_offset])?;
         if !entries_offset.is_multiple_of(COMMAND_ALIGNMENT) {
             return Err("Display list command tail entries are not aligned");
         }
@@ -750,7 +466,9 @@ fn validate_records<'a>(
                 0
             };
         for index in 0..usize::from(header.inline_clip_count) {
-            validate_inline_clip(payload, clips_offset + index * INLINE_CLIP_ENTRY_SIZE)?;
+            let clip = &payload.bytes[clips_offset + index * INLINE_CLIP_ENTRY_SIZE..];
+            let clip = read::<DisplayListInlineClip>(clip, "Display list ends inside an inline clip")?;
+            payload.span(clip.path_data)?;
         }
         for (start, size) in nested.spans {
             pending.push(&payload.bytes[start..start + size]);
@@ -761,13 +479,6 @@ fn validate_records<'a>(
         offset = payload_start + payload_size;
     }
     Ok(())
-}
-
-fn read_run(bytes: &[u8]) -> Result<DisplayListCommandRun, ValidationError> {
-    if bytes[offset_of!(DisplayListCommandRun, has_compositor_metadata)] > 1 {
-        return Err("Display list command run has an invalid bool");
-    }
-    Ok(read_command(bytes))
 }
 
 /// Checks a tape and the raw bytes of its run table. Runs must start at zero, follow each other without gaps, stay
@@ -783,7 +494,7 @@ pub fn validate_tape(tape: &[u8], run_bytes: &[u8]) -> Result<Vec<DisplayListCom
     let mut pending = Vec::new();
     let mut next_offset = 0;
     for run_record in run_bytes.as_chunks::<RUN_SIZE>().0 {
-        let run = read_run(run_record)?;
+        let run = read::<DisplayListCommandRun>(run_record, "Display list run table ends inside a run")?;
         let size = run.size as usize;
         if run.offset as usize != next_offset || size == 0 || !size.is_multiple_of(COMMAND_ALIGNMENT) {
             return Err("Display list command runs do not cover the tape");
@@ -835,19 +546,17 @@ pub fn validate_canvas_2d_tape(tape: &[u8]) -> Result<(), ValidationError> {
 mod tests {
     use super::*;
     use crate::display_list::builder::DisplayListBuilder;
-    use crate::display_list::storage::write_run_with_zeroed_padding;
     use crate::display_list::test_fixtures::{caret, fill, scroll_bar};
+    use libgfx_rust::{CompositingAndBlendingOperator, GlyphRunOrientation, MaskKind};
+    use std::mem::offset_of;
+    use zerocopy::IntoBytes;
 
     fn fill_rect() -> FillRect {
         fill(IntRect::new(0, 0, 10, 10), Color::default())
     }
 
     fn run_table_bytes(runs: &[DisplayListCommandRun]) -> Vec<u8> {
-        let mut bytes = vec![0; runs.len() * RUN_SIZE];
-        for (run, out) in runs.iter().zip(bytes.chunks_exact_mut(RUN_SIZE)) {
-            write_run_with_zeroed_padding(run, out);
-        }
-        bytes
+        runs.as_bytes().to_vec()
     }
 
     // A list from another process can hold records whose rects, clips and shadows reach past where coordinates fit.
@@ -874,7 +583,7 @@ mod tests {
         builder.append(
             &PaintOuterBoxShadow {
                 color: Color::default(),
-                blur_radius: i32::MAX,
+                blur_radius: i32::MAX as f32,
                 device_content_rect: IntRect::new(0, 0, 10, 10),
                 content_corner_radii: CornerRadii::default(),
                 shadow_rect: IntRect::new(0, 0, 10, 10),
@@ -954,6 +663,92 @@ mod tests {
     }
 
     #[test]
+    fn shadow_blur_radii_must_be_finite_and_nonnegative() {
+        use libgfx_rust::CornerRadii;
+
+        fn check(command: &impl DisplayListCommand, data: &[u8], expected: Result<(), ValidationError>) {
+            let mut builder = DisplayListBuilder::new();
+            builder.append(command, data, ContextRef::default());
+            let recorded = builder.finish();
+            let runs = run_table_bytes(&recorded.command_runs);
+            assert_eq!(validate_tape(&recorded.bytes, &runs).map(|_| ()), expected);
+        }
+
+        let invalid = Err("Shadow blur radius must be finite and nonnegative");
+        for (blur_radius, expected) in [
+            (0.0_f32, Ok(())),
+            (0.5, Ok(())),
+            (f32::NAN, invalid),
+            (f32::INFINITY, invalid),
+            (f32::NEG_INFINITY, invalid),
+            (-0.25, invalid),
+        ] {
+            let rect = IntRect::new(0, 0, 10, 10);
+            check(
+                &PaintOuterBoxShadow {
+                    color: Color::default(),
+                    blur_radius,
+                    device_content_rect: rect,
+                    content_corner_radii: CornerRadii::default(),
+                    shadow_rect: rect,
+                    shadow_corner_radii: CornerRadii::default(),
+                },
+                &[],
+                expected,
+            );
+            check(
+                &PaintInnerBoxShadow {
+                    color: Color::default(),
+                    blur_radius,
+                    device_content_rect: rect,
+                    content_corner_radii: CornerRadii::default(),
+                    outer_shadow_rect: rect,
+                    inner_shadow_rect: rect,
+                    inner_shadow_corner_radii: CornerRadii::default(),
+                },
+                &[],
+                expected,
+            );
+            check(
+                &PaintPathBoxShadow {
+                    color: Color::default(),
+                    blur_radius,
+                    spread_distance: 0.0,
+                    offset: Default::default(),
+                    shape_path_bounding_rect: rect.to_float(),
+                    shape_path_data: DisplayListDataSpan::default(),
+                    spread_shadow_shape_path_data: DisplayListDataSpan::default(),
+                    inner: false,
+                },
+                &[],
+                expected,
+            );
+            let mut layers = [0; size_of::<[TextShadowLayer; 2]>()];
+            let start = size_of::<TextShadowLayer>() + offset_of!(TextShadowLayer, blur_radius);
+            layers[start..start + 4].copy_from_slice(&blur_radius.to_ne_bytes());
+            check(
+                &PaintTextShadow {
+                    font_id: FontResourceId(1),
+                    glyphs: DisplayListDataSpan::default(),
+                    layers: DisplayListDataSpan {
+                        offset: size_of::<PaintTextShadow>() as u32,
+                        size: layers.len() as u32,
+                    },
+                    shadows_bounding_rect: rect,
+                    rect,
+                    translation: Default::default(),
+                    scale: 1.0,
+                    horizontal_scale: 1.0,
+                    orientation: GlyphRunOrientation::Horizontal,
+                    font_smoothing: FontSmoothing::Auto,
+                },
+                &layers,
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn each_bool_of_a_compositor_scrollbar_is_checked() {
         let mut builder = DisplayListBuilder::new();
         builder.append(
@@ -984,7 +779,7 @@ mod tests {
             tape[HEADER_SIZE + offset] = 2;
             assert_eq!(
                 validate_tape(&tape, &run_bytes),
-                Err("Display list command has an invalid bool")
+                Err("Display list holds an invalid bool or enum value")
             );
         }
     }

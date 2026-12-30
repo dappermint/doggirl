@@ -7,10 +7,11 @@
 //! The before-change styles a style stabilization epoch decides CSS transitions against.
 
 use super::boundary::StyleChange;
+use super::computed::FinalStyleRecordID;
 use super::pipeline::Record;
 use super::tree::StyleNodeID;
 use super::{RetainedState, ViewLonghands};
-use crate::css::animated_overlay::FfiAnimatedOverlayEntry;
+use crate::css::animated_overlay::AnimatedOverlayEntry;
 use crate::css::style_value::StyleValueData;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -27,6 +28,13 @@ pub(crate) struct TransitionBaselines {
     baselines: crate::cow_map::CowMap<StyleNodeID, SmallVec<[TargetBaseline; 1]>>,
 }
 
+/// The before-change style of a transition target, or none where the target held no style.
+pub(crate) struct TransitionBaseline {
+    pub(crate) node: StyleNodeID,
+    pub(crate) pseudo_kind: u8,
+    pub(crate) before_change_style: Option<Arc<Record>>,
+}
+
 /// The baseline of a transition target, by its pseudo-element kind.
 type TargetBaseline = (u8, Option<Arc<Record>>);
 
@@ -35,6 +43,30 @@ impl TransitionBaselines {
     pub(crate) fn heap_size(&self) -> usize {
         use crate::heap_size::small_vec_bytes;
         self.baselines.heap_size() + self.baselines.values().map(small_vec_bytes).sum::<usize>()
+    }
+
+    /// The baselines the first pass named, in its order, as the first one named for a target is the one it keeps.
+    pub(crate) fn of_first_pass(first_pass: &[TransitionBaseline]) -> Self {
+        let mut baselines = Self::default();
+        for baseline in first_pass {
+            baselines.insert(
+                baseline.node,
+                baseline.pseudo_kind,
+                baseline.before_change_style.as_ref(),
+            );
+        }
+        baselines
+    }
+
+    /// The host and the render state share the first pass's map. The few baselines that transitions already recorded
+    /// during that pass are laid over it, as they are kept in preference to any later one.
+    fn extend(&mut self, first_pass: &Self) {
+        let recorded = std::mem::replace(self, first_pass.clone());
+        for (&node, targets) in recorded.baselines.iter() {
+            let baselines = self.baselines.entry(node).or_default();
+            baselines.retain(|(kind, _)| targets.iter().all(|(recorded_kind, _)| recorded_kind != kind));
+            baselines.extend(targets.iter().cloned());
+        }
     }
 
     /// Keeps `record` as the target's baseline where it has none.
@@ -68,10 +100,11 @@ impl TransitionBaselines {
     pub(crate) fn follow(&mut self, change: &StyleChange) {
         match *change {
             StyleChange::RecordTransitionBaseline {
-                node: Some(node),
+                node,
                 pseudo_kind,
                 ref style_record,
             } => self.insert(node, pseudo_kind, style_record.record()),
+            StyleChange::RecordFirstPassTransitionBaselines { ref baselines } => self.extend(baselines),
             StyleChange::ReleaseTransitionBaselines if !self.baselines.is_empty() => {
                 self.baselines = Default::default();
             }
@@ -91,7 +124,7 @@ impl TransitionBaselines {
 #[derive(Clone, Copy)]
 pub(crate) enum InheritedAnimatedValue<'a> {
     /// An ancestor's animation, other than a transition, sets the value.
-    Animation(&'a FfiAnimatedOverlayEntry),
+    Animation(&'a AnimatedOverlayEntry),
     /// Ancestors transition the value; this is the base value beneath their transitions.
     BeneathTransitions(&'a StyleValueData),
 }
@@ -110,21 +143,25 @@ impl RetainedState {
         self.transition_baselines.insert(node, pseudo_kind, record.as_ref());
     }
 
+    pub(crate) fn record_first_pass_transition_baselines(&mut self, baselines: &TransitionBaselines) {
+        self.transition_baselines.extend(baselines);
+    }
+
     /// The baseline of `node`'s element or pseudo-element of kind `pseudo_kind`, which holds no record where the
     /// target held no style, or none before a pass has recorded one.
     pub(crate) fn transition_baseline(&self, node: StyleNodeID, pseudo_kind: u8) -> Option<Option<&Arc<Record>>> {
         self.transition_baselines.get(node, pseudo_kind)
     }
 
-    /// Whether an ancestor `node` inherits from holds animated values, which is the only way it inherits one.
-    pub(crate) fn ancestors_hold_animated_values(&self, node: StyleNodeID) -> bool {
-        let mut ancestor = self.projection.inheritance_parent(node);
+    /// Whether `parent`, which a transition target inherits from, or an ancestor it inherits from holds animated values,
+    /// which is the only way the target inherits one.
+    pub(crate) fn inheritance_chain_holds_animated_values(&self, parent: StyleNodeID) -> bool {
+        let mut ancestor = Some(parent);
         while let Some(current) = ancestor {
-            if let Some(record) = self.computed_group_sets.assigned_style_record(current)
-                && self
-                    .computed_group_sets
-                    .style_record_view(record.raw())
-                    .is_some_and(|view| view.animated_overlay.is_some())
+            if self
+                .computed_group_sets
+                .assigned_style_record(current)
+                .is_some_and(FinalStyleRecordID::is_animation_overlay)
             {
                 return true;
             }
@@ -133,7 +170,7 @@ impl RetainedState {
         false
     }
 
-    /// Where an inherited value of `property` in `longhands`, a record of `node`'s, comes from when an
+    /// Where an inherited value of `property` in `longhands`, a record that inherits from `parent`'s, comes from when an
     /// ancestor animates it. A record the engine derives holds the animated value its parent passed
     /// on in its table, where a transition decides against the value beneath the animations: an
     /// animation's value, where an ancestor's animation other than a transition sets it, or else the
@@ -141,7 +178,7 @@ impl RetainedState {
     /// transitions it. None when no ancestor along that chain animates the property.
     pub(crate) fn inherited_animated_value(
         &self,
-        node: StyleNodeID,
+        parent: StyleNodeID,
         longhands: ViewLonghands<'_>,
         property: u16,
     ) -> Option<InheritedAnimatedValue<'_>> {
@@ -149,7 +186,7 @@ impl RetainedState {
             return None;
         }
         let mut transition_entry = None;
-        let mut ancestor = self.projection.inheritance_parent(node);
+        let mut ancestor = Some(parent);
         while let Some(current) = ancestor {
             let record = self.computed_group_sets.assigned_style_record(current)?;
             let view = self.computed_group_sets.style_record_view(record.raw())?;

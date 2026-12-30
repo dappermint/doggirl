@@ -1,0 +1,89 @@
+created folder "News" at 0, matching event: true, stored: true
+default parent: toolbar_____, dated: true
+created bookmark "Home" at 0, matching event: true, stored: true
+canonical URL: https://example.test/, same parent: true
+created bookmark "First" at 0, matching event: true, stored: true
+created folder "Nested" at 2, matching event: true, stored: true
+created folder "Other" at 1, matching event: true, stored: true
+invalid URL: rejected
+missing URL: rejected
+negative index: rejected
+invalid index: rejected
+missing parent: rejected
+bookmark as parent: rejected
+root: rejected
+unexpected property: rejected
+optional callback: Optional callback
+optional callback: Optional callback
+extra argument: rejected
+toolbar: News, Other, Optional callback, Optional callback
+folder: First, Home, Nested
+updated: New title, https://updated.test/path#part, same id and date: true
+onChanged: {"title":"New title"}
+onChanged: {"url":"https://updated.test/path#part"}
+cleared title: "", kept URL: true
+onChanged: {"title":""}
+renamed folder: Articles, onChanged: {"title":"Articles"}
+optional update callback: Articles
+optional update callback: Articles
+extra update argument: rejected
+missing item: rejected
+root folder: rejected
+URL for folder: rejected
+bad URL: rejected
+empty changes: rejected
+unexpected change: rejected
+unchanged after invalid updates: true
+redundant update: false
+self: rejected
+into descendant: rejected
+into bookmark: rejected
+unknown target: rejected
+invalid position: rejected
+unknown bookmark: rejected
+move toolbar: rejected
+move from 0 to 2: old true, new true, stored true
+moved forward: https://updated.test/path#part, Nested, First
+move from 2 to 0: old true, new true, stored true
+optional move callback: 0
+optional move callback: 0
+extra move argument: rejected
+move from 2 to 0: old true, new true, stored true
+move from 1 to 0: old true, new true, stored true
+move from 1 to 4: old true, new true, stored true
+move from 0 to 4: old true, new true, stored true
+after moves: Other, Optional callback, Optional callback, Nested, Articles, remaining in Articles: First
+redundant move: false
+non-empty folder: rejected
+remove toolbar: rejected
+missing folder: rejected
+after failed removals: First
+remove bookmark returned undefined, matching event: true
+remove twice: rejected
+remove folder returned undefined, matching event: true
+removeTree folder returned undefined, matching event: true
+removed descendant: rejected
+removed child separately: false, remaining: Optional callback, Optional callback, Nested
+created bookmark "" at 0, matching event: true, stored: true
+removeTree bookmark returned undefined, matching event: true
+empty: true
+created folder "Callback remove" at 3, matching event: true, stored: true
+optional remove callback: undefined
+created folder "Callback removeTree" at 3, matching event: true, stored: true
+optional removeTree callback: undefined
+extra remove argument: rejected
+remove folder date: true
+move folder dates: true
+same title kept timestamp: true
+updated old timestamp: true
+unchanged bookmark timestamp updated: true
+created folder "Last" at 0, matching event: true, stored: true
+created folder "Move candidate" at 1, matching event: true, stored: true
+move depth limit: rejected
+move rejection kept parent: true
+folder depth limit: rejected
+bookmark depth limit: rejected
+depth still readable: true
+depth rejection emitted event: false
+created bookmark "" at 0, matching event: true, stored: true
+parent date after insertion: true

@@ -8,6 +8,7 @@ import argparse
 import http.server
 import json
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import time
 from pathlib import Path
 
 helpers = runpy.run_path(str(Path(__file__).with_name("test-webdriver-delete-session.py")))
+wait_for_port = runpy.run_path(str(Path(__file__).parents[1] / "LibWeb" / "devtools.py"))["wait_for_port"]
 TIMEOUT_SECONDS = helpers["EVENT_TIMEOUT_SECONDS"]
 LocalHTTPServer = helpers["LocalHTTPServer"]
 
@@ -43,7 +45,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(f"<!doctype html><title>{self.path}</title><script>window.load = {load};</script>".encode())
+        html = f"<!doctype html><title>{self.path} {load}</title><script>window.load = {load};</script>"
+        self.wfile.write(html.encode())
 
     def log_message(self, format, *args):
         pass
@@ -54,21 +57,13 @@ class ConnectionClosed(Exception):
 
 
 class DevToolsClient:
-    def __init__(self, port, deadline=None):
+    def __init__(self, port):
         # The server takes one client at a time, and turns another away until it's done with the previous one.
-        if deadline is None:
-            deadline = time.monotonic() + TIMEOUT_SECONDS
+        deadline = time.monotonic() + TIMEOUT_SECONDS
         while True:
-            try:
-                self.socket = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT_SECONDS)
-            except OSError:
-                # The server isn't listening yet.
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.05)
-                continue
+            self.socket = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT_SECONDS)
             self.buffer = b""
-            self.console = None
+            self.target = {}
             try:
                 self.receive()
                 return
@@ -103,7 +98,7 @@ class DevToolsClient:
             # The server replaces the frame target whenever a load finishes, and the new target's form can arrive
             # at any point of an exchange: follow it, as a client would, so that later requests go to the live target.
             if packet.get("type") == "target-available-form":
-                self.console = packet["target"]["consoleActor"]
+                self.target = packet["target"]
             if predicate(packet):
                 return packet
 
@@ -125,42 +120,29 @@ class DevToolsClient:
         self.receive_matching(lambda packet: packet.get("type") == "target-available-form")
 
     def submit(self, script):
-        # Hands the script to the current target's console, and returns that console and the script's resultID once the
-        # console accepts it. Each request gets one answer: a resultID, or an unknownActor error naming the console if a
-        # target switch removed it first. Only the error means the request was lost, so ask the new target's console
-        # again then. A target switch alone doesn't: The old console stays registered until a deferred task removes it,
-        # so it may still accept a request that arrives after the switch. An error for an earlier console is stale.
-        def unknown_actor(packet, console):
-            return packet.get("error") == "unknownActor" and console in packet.get("message", "")
-
         while True:
-            console = self.console
+            console = self.target["consoleActor"]
             self.send({"to": console, "type": "evaluateJSAsync", "text": script})
-            packet = self.receive_matching(
-                lambda packet, console=console: (
-                    (packet.get("from") == console and "resultID" in packet) or unknown_actor(packet, console)
-                )
-            )
-            if "resultID" in packet:
-                return console, packet["resultID"]
-            if self.console == console:
+            reply = self.receive_matching(lambda p, console=console: p.get("from") == console and "type" not in p)
+            if "resultID" in reply:
+                return console, reply["resultID"]
+            assert reply.get("error") == "unknownActor", reply
+            if self.target["consoleActor"] == console:
                 self.follow_frame_target()
 
+    def evaluate_once(self, script):
+        console, result_id = self.submit(script)
+        return self.receive_matching(
+            lambda p: p.get("from") == console and p.get("type") == "evaluationResult" and p["resultID"] == result_id
+        )
+
     def evaluate(self, script):
-        # A console that a target switch destroys after accepting the script drops its pending result, so evaluate the
-        # script again in the new target's console then.
         while True:
-            console, result_id = self.submit(script)
-            result = self.receive_matching(
-                lambda packet, console=console, result_id=result_id: (
-                    (packet.get("type") == "evaluationResult" and packet.get("resultID") == result_id)
-                    or self.console != console
-                )
-            )
-            if self.console != console:
+            result = self.evaluate_once(script)
+            if result["from"] != self.target["consoleActor"]:
                 continue
-            assert not result.get("hasException"), result.get("exceptionMessage")
-            return result.get("result")
+            assert not result["hasException"], result
+            return result["result"]
 
     def close(self):
         self.socket.close()
@@ -175,63 +157,32 @@ def wait_until(description, condition):
     raise AssertionError(f"Timed out waiting until {description}")
 
 
-def wait_for_page(client, url, path):
+def wait_for_page(client, url, title):
     # The tab takes the title of the page's document once that document is active.
     def tab_shows_page():
         tab = client.tab()
-        return tab.get("url") == url and tab.get("title") == path
+        return tab.get("url") == url and tab.get("title") == title
 
     wait_until(f"the tab shows {url}", tab_shows_page)
 
 
-def launch(ladybird_binary, profile, url):
-    # Launches the browser with DevTools on a free port and connects the first client, whose connection doubles as the
-    # check that the server is up: a throwaway probe would hold the server's one connection slot until it noticed the
-    # probe had gone, and turn the client away meanwhile.
-    # Another process can take the port between unused_port() and the server's bind(), so try another one then. The
-    # attempts share one deadline, so a server that never comes up fails the test within it.
-    deadline = time.monotonic() + TIMEOUT_SECONDS
-    for _ in range(5):
-        if time.monotonic() >= deadline:
-            break
-        devtools_port = helpers["unused_port"]()
-        process = subprocess.Popen(
-            [
-                ladybird_binary,
-                "--headless=manual",
-                f"--profile-path={profile}",
-                f"--devtools={devtools_port}",
-                "--expose-internals-object",
-                url,
-            ],
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        bind_failed = threading.Event()
-
-        def forward_stderr(stderr=process.stderr, bind_failed=bind_failed):
-            assert stderr is not None
-            for line in stderr:
-                if line.startswith("Unable to launch devtools server"):
-                    bind_failed.set()
-                sys.stderr.write(line)
-
-        threading.Thread(target=forward_stderr, daemon=True).start()
-
-        try:
-            while not bind_failed.is_set() and process.poll() is None and time.monotonic() < deadline:
-                try:
-                    attempt_deadline = min(deadline, time.monotonic() + 1)
-                    return process, devtools_port, DevToolsClient(devtools_port, deadline=attempt_deadline)
-                except (OSError, ConnectionClosed):
-                    # A server that turns the client away may be another process's, on a port it took first.
-                    pass
-        except BaseException:
-            # The browser holds the test's output open, so one left running would keep the test from finishing.
-            stop(process)
-            raise
+def launch(ladybird_binary, profile, url, option="--expose-internals-object"):
+    command = [
+        ladybird_binary,
+        "--headless=manual",
+        f"--profile-path={profile}",
+        "--devtools=0",
+        option,
+        url,
+    ]
+    process = subprocess.Popen(command, stderr=subprocess.PIPE, bufsize=0)
+    try:
+        port = wait_for_port(process)
+        threading.Thread(target=shutil.copyfileobj, args=(process.stderr, sys.stderr.buffer), daemon=True).start()
+        return process, port, DevToolsClient(port)
+    except BaseException:
         stop(process)
-    raise AssertionError("The DevTools server didn't start")
+        raise
 
 
 def stop(process):
@@ -262,16 +213,12 @@ def test_cross_site_navigation(ladybird_binary, profile, server):
     process, devtools_port, client = launch(ladybird_binary, profile, source_url)
     try:
         try:
-            wait_for_page(client, source_url, "/source")
+            wait_for_page(client, source_url, "/source 1")
             client.watch_frame_targets()
 
-            # A cross-site navigation moves the tab into a page of another process. Don't wait for its result: The
-            # navigation is what switches the target, so evaluate() would see the result lost, and run the navigation
-            # a second time. But the source page's own load can still finish and switch the target before the request
-            # arrives, so it needs submit() to hand it to a live console.
             navigate = f"setTimeout(() => location.href = {json.dumps(target_url)}, 0)"
             client.submit(navigate)
-            wait_for_page(client, target_url, "/target")
+            wait_for_page(client, target_url, "/target 1")
         finally:
             client.close()
 
@@ -287,17 +234,16 @@ def test_crash_recovery(ladybird_binary, profile, server):
     process, devtools_port, client = launch(ladybird_binary, profile, url)
     try:
         try:
-            wait_for_page(client, url, "/crash")
+            wait_for_page(client, url, "/crash 1")
             client.watch_frame_targets()
             assert client.evaluate("window.load") == 1
 
-            # The headless browser restores the crashed tab into a page of a new process, and the client inspects
-            # that page's document once it's active.
-            # A target switch can remove the console before the crash request reaches it, and the server then drops
-            # the request: submit() asks the new target's console again, until one accepts it.
-            client.submit("internals.panicRenderStateForTesting()")
-            # A target form for the crashed page itself can still arrive first.
-            wait_until("the client inspects the restored page", lambda: client.evaluate("window.load") == 2)
+            result = client.evaluate_once("internals.panicRenderStateForTesting()")
+            assert result["hasException"] and result["exceptionMessage"], result
+
+            while client.target["title"] != "/crash 2":
+                client.follow_frame_target()
+            assert client.evaluate("window.load") == 2
         finally:
             client.close()
 

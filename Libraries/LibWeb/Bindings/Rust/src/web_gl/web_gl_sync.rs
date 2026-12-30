@@ -8,11 +8,13 @@
 
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
+use super::object_memory::ObjectKind;
 use super::state::ContextState;
 use super::web_gl_object::{InvalidOperation, WebGLObject};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct WebGLSync {
     object: WebGLObject,
     /// The name of the sync object, which is no GL name of the kind that other objects have.
@@ -24,13 +26,15 @@ impl Wrappable for WebGLSync {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         self.object.relevant_realm()
     }
-}
 
-impl Inherits<WebGLObject> for WebGLSync {
-    fn parent(&self) -> &WebGLObject {
-        &self.object
+    const FINALIZES: bool = true;
+
+    fn finalize(object: Ref<Self>) {
+        object.object.finalize_with_handle(ObjectKind::Sync, object.sync_handle);
     }
 }
+
+inherits!(WebGLSync, WebGLObject, object);
 
 impl WebGLSync {
     pub(crate) fn create(vm: &Vm, context: &ContextState, sync_handle: u32) -> Ref<Self> {

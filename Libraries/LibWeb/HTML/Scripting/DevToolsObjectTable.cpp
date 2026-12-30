@@ -10,8 +10,6 @@
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/HTMLCollection.h>
-#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/WebDriver/JSON.h>
 #include <LibWebCommon/WebView/Debugger.h>
@@ -36,7 +34,6 @@ void web_devtools_set_value(WebView::DebuggerValue&, WebView::DebuggerValueType,
 WebView::DebuggerValue* web_devtools_set_prototype(WebView::DebuggerObjectProperties&);
 WebView::DebuggerProperty* web_devtools_append_property(WebView::DebuggerObjectProperties&, FlatPtr name, bool writable, bool enumerable, bool configurable);
 WebView::DebuggerValue* web_devtools_set_property_value(WebView::DebuggerProperty&, u8 which);
-bool web_devtools_is_node_list_or_html_collection(Bindings::Wrappable const&);
 void web_devtools_node_grip_fields(DOM::Node&, void* context, WebDriver::JSONNodeSteps);
 }
 
@@ -89,11 +86,6 @@ WebView::DebuggerValue* web_devtools_set_property_value(WebView::DebuggerPropert
     VERIFY_NOT_REACHED();
 }
 
-bool web_devtools_is_node_list_or_html_collection(Bindings::Wrappable const& wrappable)
-{
-    return is<DOM::NodeList>(wrappable) || is<DOM::HTMLCollection>(wrappable);
-}
-
 // NB: The grip fields of a node, which the Rust bindings give the grip of a node.
 void web_devtools_node_grip_fields(DOM::Node& node, void* context, WebDriver::JSONNodeSteps steps)
 {
@@ -103,7 +95,7 @@ void web_devtools_node_grip_fields(DOM::Node& node, void* context, WebDriver::JS
     preview.set("nodeType"sv, node.node_type());
     preview.set("isConnected"sv, node.is_connected());
 
-    auto node_name = preview_text(node.node_name().view());
+    auto node_name = preview_text(node.node_name());
     if (auto const* element = as_if<DOM::Element>(node)) {
         // The nodeName of an HTML element is its tag name in uppercase, but a console writes the tag the way the
         // markup does.
@@ -117,7 +109,7 @@ void web_devtools_node_grip_fields(DOM::Node& node, void* context, WebDriver::JS
         preview.set("attributes"sv, move(attributes));
         preview.set("attributesLength"sv, element->attribute_list_size());
     } else if (auto const* character_data = as_if<DOM::CharacterData>(node)) {
-        preview.set("textContent"sv, preview_text(character_data->data()));
+        preview.set("textContent"sv, preview_text(DOM::data_of(*character_data)));
     } else if (auto const* document = as_if<DOM::Document>(node)) {
         preview.set("location"sv, document->url().serialize());
     }
