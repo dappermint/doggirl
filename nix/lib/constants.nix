@@ -1,10 +1,7 @@
 # Verified against Ladybird / doggirl C++ and Rust sources:
-# - Libraries/LibWebView/Settings.h
-# - Libraries/LibWebView/Settings.cpp
-# - Libraries/LibWebView/SearchEngine.cpp
+# - Libraries/LibWebView/Rust/src/settings/ (mod.rs, json.rs, config_variables.rs, content_blocker_lists.rs)
 # - Libraries/LibWebView/UserAgent.cpp
-# - Libraries/LibWebView/PermissionManager.cpp
-# - Libraries/LibWebCommon/HTML/AutoplayPolicy.cpp
+# - Libraries/LibWebView/Rust/src/permissions.rs
 # - Libraries/LibWebCommon/Permissions/Permissions.cpp
 # - Libraries/LibPlatformFeatures/Feature.cpp
 # - Libraries/LibJS/Rust/src/jit_options.rs
@@ -24,7 +21,7 @@
     "Yandex"
   ];
 
-  # All 27 built-in content blocker lists registered in Settings::reset_to_defaults().
+  # Built-in content blocker lists from settings/content_blocker_lists.rs.
   builtinContentBlockerLists = [
     # General lists
     "easyList"

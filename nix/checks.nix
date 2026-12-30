@@ -458,30 +458,39 @@ in
         constants = json.loads(Path(sys.argv[2]).read_text())
         manifest = json.loads(Path(sys.argv[3]).read_text())
 
-        settings_cpp = (repo / "Libraries/LibWebView/Settings.cpp").read_text()
-        settings_h = (repo / "Libraries/LibWebView/Settings.h").read_text()
-        search_cpp = (repo / "Libraries/LibWebView/SearchEngine.cpp").read_text()
+        settings_dir = repo / "Libraries/LibWebView/Rust/src/settings"
+        settings_rs = (settings_dir / "mod.rs").read_text()
+        json_rs = (settings_dir / "json.rs").read_text()
+        lists_rs = (settings_dir / "content_blocker_lists.rs").read_text()
+        config_rs = (settings_dir / "config_variables.rs").read_text()
         perm_cpp = (repo / "Libraries/LibWebCommon/Permissions/Permissions.cpp").read_text()
-        autoplay_cpp = (repo / "Libraries/LibWebCommon/HTML/AutoplayPolicy.cpp").read_text()
         ua_cpp = (repo / "Libraries/LibWebView/UserAgent.cpp").read_text()
         feature_cpp = (repo / "Libraries/LibPlatformFeatures/Feature.cpp").read_text()
 
-        # 1. Built-in search engines match SearchEngine.cpp exactly.
-        cpp_engines = re.findall(r'\{\s*"([^"]+)"_string,\s*"https?://', search_cpp)
-        assert sorted(cpp_engines) == sorted(constants["builtinSearchEngines"]), (
-            f"search engine mismatch: cpp={cpp_engines} nix={constants['builtinSearchEngines']}"
+        def setting_names(enum):
+            block = re.search(r'names!\(' + enum + r'\s*\{([^}]+)\}\);', json_rs)
+            assert block, f"missing settings enum {enum}"
+            return re.findall(r'\w+:\s*"([^"]+)"', block.group(1))
+
+        # 1. Compare the built-in search engines with the Rust table.
+        table = re.search(r'const BUILTIN_SEARCH_ENGINES:.*?=\s*\[(.*?)\];', settings_rs, re.DOTALL)
+        assert table, "missing built-in search engines"
+        engines = table.group(1)
+        rust_engines = re.findall(r'\(\s*"([^"]+)",\s*"https?://', engines)
+        assert sorted(rust_engines) == sorted(constants["builtinSearchEngines"]), (
+            f"search engine mismatch: rust={rust_engines} nix={constants['builtinSearchEngines']}"
         )
 
-        # 2. Built-in content blocker lists match Settings.cpp add_list() calls exactly.
-        cpp_lists = re.findall(r'add_list\("([^"]+)"sv,', settings_cpp)
-        assert sorted(cpp_lists) == sorted(constants["builtinContentBlockerLists"]), (
-            f"content blocker lists mismatch: cpp={cpp_lists} nix={constants['builtinContentBlockerLists']}"
+        # 2. Include both general and language-specific content blocker lists.
+        rust_lists = re.findall(r'\blist\(\s*"([^"]+)",', lists_rs)
+        assert sorted(rust_lists) == sorted(constants["builtinContentBlockerLists"]), (
+            f"content blocker lists mismatch: rust={rust_lists} nix={constants['builtinContentBlockerLists']}"
         )
 
-        # 3. Colour themes match ENUMERATE_COLOR_THEMES in Settings.h.
-        cpp_themes = re.findall(r'X\(\w+,\s*"([^"]+)"\)', settings_h)
-        assert sorted(cpp_themes) == sorted(constants["colorThemes"]), (
-            f"colour themes mismatch: cpp={cpp_themes} nix={constants['colorThemes']}"
+        # 3. Colour themes use the names stored in Settings.json.
+        rust_themes = setting_names("ColorTheme")
+        assert sorted(rust_themes) == sorted(constants["colorThemes"]), (
+            f"colour themes mismatch: rust={rust_themes} nix={constants['colorThemes']}"
         )
 
         # 4. Permission names match Permissions.cpp.
@@ -490,10 +499,10 @@ in
             f"permission names mismatch: cpp={cpp_perms} nix={constants['permissionNames']}"
         )
 
-        # 5. Autoplay policies match AutoplayPolicy.cpp.
-        cpp_autoplay = re.findall(r'return u"([^"]+)"sv;', autoplay_cpp)
-        assert sorted(cpp_autoplay) == sorted(constants["autoplayPolicies"]), (
-            f"autoplay policies mismatch: cpp={cpp_autoplay} nix={constants['autoplayPolicies']}"
+        # 5. Check the persisted autoplay policy names.
+        rust_autoplay = setting_names("AutoplayPolicy")
+        assert sorted(rust_autoplay) == sorted(constants["autoplayPolicies"]), (
+            f"autoplay policies mismatch: rust={rust_autoplay} nix={constants['autoplayPolicies']}"
         )
 
         # 6. User-Agent presets match UserAgent.cpp.
@@ -508,11 +517,11 @@ in
             f"platform features mismatch: cpp={cpp_features} nix={constants['platformFeatures']}"
         )
 
-        # 8. Every CONFIG_VARIABLE_DEFINITIONS .name in Settings.cpp is covered in constants.
-        cpp_config_vars = re.findall(r'\.name\s*=\s*"([^"]+)"sv,', settings_cpp)
+        # 8. Check the names in the config variable definitions.
+        rust_config_vars = re.findall(r'^\s*name:\s*"([^"]+)",', config_rs, re.MULTILINE)
         nix_config_vars = [v["key"] for v in constants["configVariables"].values()]
-        assert sorted(cpp_config_vars) == sorted(nix_config_vars), (
-            f"configVariables mismatch: cpp={cpp_config_vars} nix={nix_config_vars}"
+        assert sorted(rust_config_vars) == sorted(nix_config_vars), (
+            f"configVariables mismatch: rust={rust_config_vars} nix={nix_config_vars}"
         )
 
         # 9. Validate generated developer profile Settings.json, Permissions.json, Bookmarks.json.
@@ -567,8 +576,10 @@ in
             "colorTheme": "lavender",
         }
 
-        # Verify every *_KEY constant declared in Settings.cpp is represented in our generated schema.
-        cpp_keys = set(re.findall(r'static constexpr auto \w+_KEY = "([^"]+)"sv;', settings_cpp))
+        # Collect the JSON keys read by the Rust settings loader and its typed accessors.
+        rust_keys = set(re.findall(r'\.(?:array|bool|get|integer|named|object|string)\(\s*"([^"]+)"', json_rs))
+        rust_keys.update(re.findall(r'const \w+_KEY: &str = "([^"]+)"', json_rs))
+        assert "firstRunComplete" in rust_keys and "configVariables" in rust_keys
         present_keys = set()
         def collect_keys(obj):
             if isinstance(obj, dict):
@@ -579,8 +590,13 @@ in
                 for item in obj:
                     collect_keys(item)
         collect_keys(settings)
-        missing_keys = cpp_keys - present_keys
-        assert not missing_keys, f"Settings.cpp keys missing from generated JSON: {sorted(missing_keys)}"
+        # The module leaves runtime file history and optional DNS auto-selection,
+        # exceptions and DNS-over-HTTPS paths to the browser.
+        unmanaged_keys = {"lastOpenDirectory", "auto", "exceptions", "path"}
+        missing_keys = rust_keys - present_keys
+        assert missing_keys == unmanaged_keys, (
+            f"settings/json.rs coverage changed: {sorted(missing_keys ^ unmanaged_keys)}"
+        )
         assert settings["content"]["defaultZoomLevelFactor"] == 1.1
         assert settings["content"]["zoomPerHost"] == {
             "docs.example.org": 0.9,
@@ -608,7 +624,7 @@ in
                 "updateChecks": False,
             },
         }
-        assert set(settings["contentBlockers"]["builtInLists"].keys()) == set(cpp_lists)
+        assert set(settings["contentBlockers"]["builtInLists"].keys()) == set(rust_lists)
         assert settings["contentBlockers"]["builtInLists"]["easyList"] is True
         assert settings["contentBlockers"]["builtInLists"]["ruAdList"] is False
         assert settings["dnsSettings"] == {
@@ -618,7 +634,7 @@ in
             "type": "tls",
             "dnssec": True,
         }
-        assert set(settings["configVariables"].keys()) == set(cpp_config_vars)
+        assert set(settings["configVariables"].keys()) == set(rust_config_vars)
         assert settings["configVariables"]["extensions.allow_unsigned"] is True
         assert settings["configVariables"]["ui.window.ignore_pointer_in_background_windows"] is False
         assert settings["configVariables"]["updates.check_interval_minutes"] == 120
@@ -632,7 +648,7 @@ in
         assert default_settings["dnsSettings"]["port"] == 53
         assert default_settings["dnsSettings"]["type"] == "udp"
 
-        # Validate Permissions.json (PermissionManager.cpp v1 schema).
+        # Validate Permissions.json (permissions.rs v1 schema).
         perms = json.loads(Path(dev["permissionsFile"]).read_text())
         assert perms["version"] == 1
         assert perms["embargoes"] == []
@@ -653,7 +669,7 @@ in
         assert folder["title"] == "Development"
         assert folder["children"][1]["children"][0]["id"] == "custom-stable-id"
 
-        print("schema-validation: all C++ constants and generated JSON files verified")
+        print("schema-validation: all Rust and C++ constants and generated JSON files verified")
         PY
         touch "$out"
       '';
