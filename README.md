@@ -4,7 +4,7 @@
 
 doggirl is [dappermint](https://github.com/dappermint)'s hard fork of [ladybird](https://github.com/LadybirdBrowser/ladybird), an independent web browser built around its own standards-based engine. the fork focuses on browser performance and interaction latency. it keeps ladybird's [multi-process architecture](Documentation/ProcessArchitecture.md) and works on hot paths in the javascript engine, layout, style and rendering
 
-v0.5.1 merges upstream ladybird through `769c0acc368`, adds fresh LibWeb-only Rust PGO, speeds up SVG geometry reads and style updates, and avoids premature JIT recompilation on shared scripts. [release history](https://github.com/dappermint/doggirl/releases)
+v0.5.2 merges Ladybird through `fdc16b4cb86`, brings Doggirl’s shared JIT feedback and cross-realm templates to the updated compiler and refreshes Rust profile-guided optimisation using LibWeb tests. [release history](https://github.com/dappermint/doggirl/releases)
 
 > [!IMPORTANT]
 > doggirl is pre-alpha. expect compatibility gaps and crashes
@@ -14,13 +14,13 @@ v0.5.1 merges upstream ladybird through `769c0acc368`, adds fresh LibWeb-only Ru
 the nix flake installs a prebuilt macOS bundle on `aarch64-darwin` using a SHA-256 pin. try the release without installing it
 
 ```sh
-nix run github:dappermint/doggirl/v0.5.1#doggirl
+nix run github:dappermint/doggirl/v0.5.2#doggirl
 ```
 
 install the same release in your user profile
 
 ```sh
-nix profile install github:dappermint/doggirl/v0.5.1#doggirl
+nix profile install github:dappermint/doggirl/v0.5.2#doggirl
 doggirl
 ```
 
@@ -29,7 +29,7 @@ doggirl
 pin the release in your `flake.nix` inputs
 
 ```nix
-inputs.doggirl.url = "github:dappermint/doggirl/v0.5.1";
+inputs.doggirl.url = "github:dappermint/doggirl/v0.5.2";
 ```
 
 add `doggirl` to your `outputs` arguments. add the module and option below to your existing `nix-darwin` configuration's `modules` list
@@ -45,6 +45,15 @@ modules = [
 apply your configuration with `sudo darwin-rebuild switch --flake .#my-mac`, using your configuration name in place of `my-mac`. the module installs the prebuilt bundle and exposes settings for profiles and launch flags. [nix module options](Documentation/Nix.md)
 
 for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environment.systemPackages` or `home.packages`
+
+## v0.5.2 test results
+
+- LibWeb passed 24,912 tests and skipped 121 on the profiled release build, with no failures, timeouts or crashes
+- LibJS passed 10,710 runtime tests with 3 expected failures in each of four modes (default, interpreter, synchronous JIT and moving GC). all 1,114 JIT tests passed in both stress runs and all 221 IR tests passed
+- all 170 LibGC C++ tests passed. the unpacked macOS bundle passed signature, HTTP, JavaScript, flex layout and canvas checks
+- ten repository checks passed. workspace `cargo fmt --check` and strict Clippy still report existing issues from both branches
+
+[full test results](https://github.com/dappermint/doggirl/releases/download/v0.5.2/test-results.json)
 
 ## v0.5.1 test results
 
@@ -95,6 +104,14 @@ for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environmen
 all 59 libweb cases that failed or crashed in v0.4.0 passed in v0.4.1. [test results](https://github.com/dappermint/doggirl/releases/download/v0.4.1/test-results.json)
 
 ## speedometer 3.1
+
+### v0.5.2 development build against Firefox
+
+on an Apple M5 Pro running macOS 27.4, the development build scored 50.86 against Firefox 162.0.2’s 48.63 (median scores across 12 paired, headless launches). the geometric mean of paired ratios put Doggirl 2.41% ahead, with a 95% confidence interval from +0.56% to +4.28%. an independent eight-pair repeat estimated +2.43%, with a wider interval from −0.57% to +5.52% that includes a tie.
+
+we measured the engine before the release version bump. the profile used only LibWeb tests. the comparison combines upstream changes, Doggirl changes and profile-guided optimisation.
+
+[raw runs and build hashes](https://github.com/dappermint/doggirl/releases/download/v0.5.2/speedometer-3.1.json)
 
 ### v0.5.1 fresh PGO against unprofiled merge, prior fresh PGO and chromium
 

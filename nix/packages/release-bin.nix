@@ -2,8 +2,8 @@
   lib,
   stdenvNoCC,
   fetchurl,
-  version ? "0.5.1",
-  hash ? "sha256-4jgwM7UmacrqvcEKMiqZAYy6bycrm5t1JgfVNqjqcfI=",
+  version ? "0.5.2",
+  hash ? "sha256-cRjKzpUHJxlKG74pHNee/wLswWRj5Pt8JFtpb+k6kh0=",
 }:
 
 stdenvNoCC.mkDerivation {
