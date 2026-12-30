@@ -11,6 +11,22 @@ v0.5.2 merges Ladybird through `fdc16b4cb86`, brings Doggirl’s shared JIT feed
 
 ## install on apple silicon
 
+the prebuilt app requires macOS 14.4 or later. it is ad hoc signed and has not been notarised by Apple.
+
+### Homebrew
+
+install the latest release from [dappermint’s tap](https://github.com/dappermint/homebrew-tap)
+
+```sh
+brew tap dappermint/tap
+brew trust --cask dappermint/tap/doggirl
+brew install --cask dappermint/tap/doggirl
+```
+
+update with `brew upgrade --cask dappermint/tap/doggirl`.
+
+### Nix
+
 the nix flake installs a prebuilt macOS bundle on `aarch64-darwin` using a SHA-256 pin. try the release without installing it
 
 ```sh
