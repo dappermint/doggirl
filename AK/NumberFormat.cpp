@@ -58,22 +58,6 @@ String human_readable_size(u64 size, HumanReadableBasedOn based_on, UseThousands
     return human_readable_quantity(size, based_on, "B"sv, use_thousands_separator);
 }
 
-String human_readable_size_long(u64 size, UseThousandsSeparator use_thousands_separator)
-{
-    if (size < 1 * KiB) {
-        if (use_thousands_separator == UseThousandsSeparator::Yes)
-            return MUST(String::formatted("{:'d} bytes", size));
-
-        return MUST(String::formatted("{} bytes", size));
-    }
-
-    auto human_readable_size_string = human_readable_size(size, HumanReadableBasedOn::Base2, use_thousands_separator);
-    if (use_thousands_separator == UseThousandsSeparator::Yes)
-        return MUST(String::formatted("{} ({:'d} bytes)", human_readable_size_string, size));
-
-    return MUST(String::formatted("{} ({} bytes)", human_readable_size_string, size));
-}
-
 String human_readable_time(Duration duration)
 {
     auto milliseconds = duration.to_milliseconds();
@@ -146,24 +130,6 @@ String human_readable_short_time(Duration duration)
             builder.append(' ');
         builder.appendff("{:.3}s", seconds);
     }
-
-    return MUST(builder.to_string());
-}
-
-String human_readable_digital_time(i64 time_in_seconds)
-{
-    auto hours = time_in_seconds / 3600;
-    time_in_seconds = time_in_seconds % 3600;
-
-    auto minutes = time_in_seconds / 60;
-    time_in_seconds = time_in_seconds % 60;
-
-    StringBuilder builder;
-
-    if (hours > 0)
-        builder.appendff("{:02}:", hours);
-    builder.appendff("{:02}:", minutes);
-    builder.appendff("{:02}", time_in_seconds);
 
     return MUST(builder.to_string());
 }

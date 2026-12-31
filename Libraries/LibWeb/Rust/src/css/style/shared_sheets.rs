@@ -9,19 +9,18 @@
 use super::boundary::StyleChange;
 use super::pointer_key::{PointerKey, PointerLookup};
 use super::tree::TreeScopeID;
+use crate::css::cascaded_properties::CascadeOrigin;
 use crate::css::media_list::MediaList;
 use crate::css::parser::query_parser::FfiMediaEnvironment;
 use crate::css::parser::syntax_parser::{ParsedStyleSheet, SharedSheet};
 use crate::css::rule::NativeRuleList;
 use crate::css::rule::compilation::compile_shared_contents;
 use crate::css::rule::read::rule_list_has_anonymous_layer;
-use crate::css::static_data::StaticArc;
 use crate::css::style_sheet::{NativeMediaEvaluationState, NativeStyleSheet, write_rule_conditions};
 use crate::fast_hash::FastMap;
 use crate::render_state::{ArenaChange, DocumentHost};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -30,7 +29,7 @@ const MAX_DETACHED_SHARED_COMPILED_SHEETS: usize = 8;
 
 pub(crate) struct SharedCompiledSheet {
     contents_lookup: PointerLookup,
-    base_url: Box<[u8]>,
+    base_url: Box<str>,
     contents: Rc<NativeStyleSheet>,
     sheet: u32,
     media_state: RefCell<NativeMediaEvaluationState>,
@@ -42,11 +41,11 @@ impl SharedCompiledSheet {
         &self.contents
     }
 
-    pub(super) fn base_url(&self) -> &[u8] {
+    pub(super) fn base_url(&self) -> &str {
         &self.base_url
     }
 
-    fn has_key(&self, contents_lookup: PointerLookup, base_url: &[u8]) -> bool {
+    fn has_key(&self, contents_lookup: PointerLookup, base_url: &str) -> bool {
         self.contents_lookup == contents_lookup && *self.base_url == *base_url
     }
 
@@ -83,7 +82,7 @@ pub(crate) struct SharedCompiledSheets {
 }
 
 impl SharedCompiledSheets {
-    fn get(&self, contents_lookup: PointerLookup, base_url: &[u8]) -> Option<Rc<SharedCompiledSheet>> {
+    fn get(&self, contents_lookup: PointerLookup, base_url: &str) -> Option<Rc<SharedCompiledSheet>> {
         self.sheets
             .borrow()
             .get(&contents_lookup)?
@@ -110,10 +109,6 @@ impl SharedCompiledSheets {
 /// Lends the media environment of a document to a visit of it.
 pub(crate) type LendMediaEnvironment<'a> = dyn FnMut(&mut dyn FnMut(FfiMediaEnvironment<'_>)) + 'a;
 
-/// Where a host lends the environment of its document to a call, which it makes with `context` and the environment.
-pub type FfiWithMediaEnvironment =
-    unsafe extern "C" fn(*mut c_void, *mut c_void, unsafe extern "C" fn(*mut c_void, FfiMediaEnvironment<'_>));
-
 /// Has `sheet`, a sheet that may share its compiled program, attached to `tree_scope` take the program of the document's
 /// sheets with the same contents and base URL, compiling one if none does, and answers the sheet number of the program,
 /// or 0 where the sheet is to have one of its own. `with_environment` lends the document's media environment for a
@@ -122,7 +117,7 @@ pub(crate) fn share_compiled(
     host: &DocumentHost,
     sheet: &NativeStyleSheet,
     tree_scope: TreeScopeID,
-    base_url: &[u8],
+    base_url: &str,
     with_environment: &mut LendMediaEnvironment<'_>,
     declares_transitions: &mut bool,
 ) -> u32 {
@@ -149,9 +144,9 @@ pub(crate) fn share_compiled(
         let contents_key = PointerKey::new(&contents, ());
         let contents = NativeStyleSheet::new(
             NativeRuleList::from_parsed(SharedSheet::Owned(contents)),
-            MediaList::new(StaticArc::default()),
+            MediaList::default(),
         );
-        let sheet_id = super::rule_writes::add_sheet(host, super::bridge::FfiCascadeOrigin::Author);
+        let sheet_id = super::rule_writes::add_sheet(host, CascadeOrigin::Author);
         let shared = Rc::new(SharedCompiledSheet {
             contents_lookup,
             base_url: base_url.into(),
@@ -181,24 +176,6 @@ pub(crate) fn share_compiled(
     let sheet_id = shared.sheet;
     sheet.set_shared_compiled(Some(shared));
     sheet_id
-}
-
-/// # Safety
-///
-/// `with_environment` must call its callback once, with an environment that stays valid for the call.
-unsafe fn lend_environment(
-    environment_context: *mut c_void,
-    with_environment: FfiWithMediaEnvironment,
-    visit: &mut dyn FnMut(FfiMediaEnvironment<'_>),
-) {
-    unsafe extern "C" fn call(visit: *mut c_void, environment: FfiMediaEnvironment<'_>) {
-        // SAFETY: The context is the visit below, for the duration of the call.
-        let visit = unsafe { &mut *visit.cast::<&mut dyn FnMut(FfiMediaEnvironment<'_>)>() };
-        visit(environment);
-    }
-    let mut visit = visit;
-    // SAFETY: Guaranteed by the caller.
-    unsafe { with_environment(environment_context, (&raw mut visit).cast(), call) };
 }
 
 fn evaluate_media_queries(host: &DocumentHost, shared: &SharedCompiledSheet, environment: FfiMediaEnvironment<'_>) {
@@ -257,17 +234,7 @@ pub(crate) fn detach_occurrences(
 }
 
 /// Evaluates the media queries of the document's shared compiled sheets, each in the environment `with_environment` lends.
-///
-/// # Safety
-///
-/// `with_environment` must call its callback once, with an environment that stays valid for the call, and must not
-/// destroy the host.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_sheets_evaluate_shared_compiled_media(
-    host: &DocumentHost,
-    environment_context: *mut c_void,
-    with_environment: FfiWithMediaEnvironment,
-) {
+pub(super) fn evaluate_shared_compiled_media(host: &DocumentHost, with_environment: &mut LendMediaEnvironment<'_>) {
     let sheets: Vec<_> = host
         .shared_compiled_sheets()
         .sheets
@@ -277,9 +244,7 @@ pub unsafe extern "C" fn rust_style_sheets_evaluate_shared_compiled_media(
         .cloned()
         .collect();
     for shared in sheets {
-        let mut evaluate = |environment: FfiMediaEnvironment<'_>| evaluate_media_queries(host, &shared, environment);
-        // SAFETY: Guaranteed by the caller.
-        unsafe { lend_environment(environment_context, with_environment, &mut evaluate) };
+        with_environment(&mut |environment| evaluate_media_queries(host, &shared, environment));
     }
 }
 

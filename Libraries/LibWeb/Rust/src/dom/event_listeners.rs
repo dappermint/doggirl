@@ -35,6 +35,7 @@ use libgc_api::member::store_member;
 use smallvec::SmallVec;
 
 use super::blocking_wheel_handlers;
+use super::cssom_view::document_element;
 use super::dispatch;
 use super::event_target::EVENT_TARGET_IS_WINDOW;
 use super::event_target::EventTargetRef;
@@ -47,11 +48,11 @@ use super::node::NodeCell;
 use super::node::compress;
 use super::node::decompress;
 use super::node::heap_region_base;
-use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER;
 use super::node_core::NodePointer;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNodeRef;
+use crate::html::body::body_element;
 use crate::html::window::WindowCore;
 use crate::stage::MainThread;
 
@@ -193,18 +194,6 @@ impl ListenerCallback<'_> {
     pub fn as_ptr(self) -> *const c_void {
         self.data
     }
-}
-
-/// The compressed pointer of the JS object of `callback`.
-///
-/// # Safety
-///
-/// `callback` must be a live WebIDL::CallbackType.
-#[inline(always)]
-unsafe fn callback_identity(callback: NonNull<c_void>) -> NonZeroU32 {
-    // SAFETY: The callback keeps its object alive at the offset the bindings assert.
-    let object = unsafe { *callback.as_ptr().byte_add(CALLBACK_TYPE_CALLBACK_OFFSET).cast::<u32>() };
-    NonZeroU32::new(object).expect("a callback has an object")
 }
 
 /// A listener held by the code that adds, removes or invokes it, valid for as long as something keeps it alive: the
@@ -392,34 +381,6 @@ fn update_listener_type_summaries(target: EventTargetRef, list: &EventListenerLi
         .set_listener_types(capture_listener_types, bubble_listener_types);
 }
 
-/// The first child of `parent` for which `predicate` holds.
-fn first_child_where(parent: NodeRef, predicate: impl Fn(NodeRef) -> bool) -> Option<NodeRef> {
-    let mut child = parent.first_child();
-    while let Some(node) = child {
-        if predicate(node) {
-            return Some(node);
-        }
-        child = node.next_sibling();
-    }
-    None
-}
-
-/// The type of `fields`, borrowed for as long as the listener lives.
-/// The body element of `document`: the first of the html element's children that is either a body element or a
-/// frameset element, or null if there is no such element.
-/// https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
-fn body_element(document: NodeRef) -> Option<NodeRef> {
-    // NB: The html element is the document element where that is an html element.
-    let html = first_child_where(document, NodeRef::is_element)
-        .filter(|element| element.class_id() == NodeClassId::HTMLHtmlElement)?;
-    first_child_where(html, |child| {
-        matches!(
-            child.class_id(),
-            NodeClassId::HTMLBodyElement | NodeClassId::HTMLFrameSetElement
-        )
-    })
-}
-
 /// https://dom.spec.whatwg.org/#default-passive-value
 pub(super) fn default_passive_value_of_type(event_type: usize, event_target: EventTargetRef) -> bool {
     // 1. Return true if all of the following are true:
@@ -438,10 +399,7 @@ pub(super) fn default_passive_value_of_type(event_type: usize, event_target: Eve
         }
         if let Some(node) = event_target.as_node() {
             let document = node.document();
-            if node == document
-                || first_child_where(document, NodeRef::is_element) == Some(node)
-                || body_element(document) == Some(node)
-            {
+            if node == document || document_element(document) == Some(node) || body_element(document) == Some(node) {
                 return true;
             }
         }
@@ -725,31 +683,6 @@ pub(super) fn append_event_listener(
         false => core.set_listener_types(core.capture_listener_types(), core.bubble_listener_types() | bit),
     }
     event_listener_list_changed(main_thread, target, listener, true);
-}
-
-/// Step 2 of the removeEventListener() steps of DOM::EventTarget: if `target`'s event listener list contains an event
-/// listener whose type is the interned string whose raw word is `type_raw`, whose callback is `callback`, and whose
-/// capture is `capture`, then removes an event listener with the target and that listener.
-/// https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
-///
-/// # Safety
-///
-/// The target, and the callback where it is not null, must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_remove_matching_event_listener(
-    target: EntryEventTarget<'_>,
-    type_raw: usize,
-    callback: Option<NonNull<c_void>>,
-    capture: bool,
-) {
-    let Some(callback) = callback else {
-        // NB: The callback of every listener in the list is not null.
-        return;
-    };
-    let (mut main_thread, target) = target.enter();
-    // SAFETY: The callback is live.
-    let callback = unsafe { callback_identity(callback) };
-    remove_matching_event_listener(&mut main_thread, target, type_raw, callback, capture);
 }
 
 /// https://dom.spec.whatwg.org/#remove-all-event-listeners

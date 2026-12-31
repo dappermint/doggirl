@@ -91,6 +91,9 @@ public:
     void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at = UnixDateTime::now());
     Vector<StoredOmniboxEngagement> omnibox_engagements(StringView input, size_t limit = 50);
 
+    static bool engagement_matches_url(OmniboxEngagement const&, URL::URL const&);
+    static bool engagement_matches_site(OmniboxEngagement const&, URL::URL const&);
+
     enum class Removal {
         Missing,
         Removed,
@@ -98,8 +101,8 @@ public:
     };
     Removal remove_entry_for_url(URL::URL const&, RemoveHistoryEntryEngagements = RemoveHistoryEntryEngagements::Yes);
     // Returns the URLs of the entries that it removed.
-    Vector<String> remove_entries_for_same_site(URL::URL const&);
-    void remove_entries_accessed_since(UnixDateTime since);
+    ErrorOr<Vector<String>> remove_entries_for_same_site(URL::URL const&);
+    bool remove_entries_accessed_since(UnixDateTime since);
 
 private:
     struct Statements {
@@ -150,8 +153,8 @@ private:
         virtual Vector<StoredOmniboxEngagement> omnibox_engagements(StringView normalized_url_input, StringView normalized_search_input, size_t limit) = 0;
 
         virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) = 0;
-        virtual Vector<String> remove_entries_for_same_site(StringView site_key) = 0;
-        virtual void remove_entries_accessed_since(UnixDateTime since) = 0;
+        virtual ErrorOr<Vector<String>> remove_entries_for_same_site(StringView site_key) = 0;
+        virtual bool remove_entries_accessed_since(UnixDateTime since) = 0;
     };
 
     class TransientStorage : public StorageImpl {
@@ -182,8 +185,8 @@ private:
         virtual Vector<StoredOmniboxEngagement> omnibox_engagements(StringView normalized_url_input, StringView normalized_search_input, size_t limit) override;
 
         virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
-        virtual Vector<String> remove_entries_for_same_site(StringView site_key) override;
-        virtual void remove_entries_accessed_since(UnixDateTime since) override;
+        virtual ErrorOr<Vector<String>> remove_entries_for_same_site(StringView site_key) override;
+        virtual bool remove_entries_accessed_since(UnixDateTime since) override;
 
     private:
         Optional<FaviconStore&> m_favicon_store;
@@ -214,8 +217,8 @@ private:
         virtual Vector<StoredOmniboxEngagement> omnibox_engagements(StringView normalized_url_input, StringView normalized_search_input, size_t limit) override;
 
         virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
-        virtual Vector<String> remove_entries_for_same_site(StringView site_key) override;
-        virtual void remove_entries_accessed_since(UnixDateTime since) override;
+        virtual ErrorOr<Vector<String>> remove_entries_for_same_site(StringView site_key) override;
+        virtual bool remove_entries_accessed_since(UnixDateTime since) override;
 
     private:
         ErrorOr<Optional<HistoryEntry>> read_entry(String const& url, bool with_favicon);

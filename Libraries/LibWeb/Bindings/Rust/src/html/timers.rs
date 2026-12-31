@@ -20,7 +20,7 @@ use libjs_rust::api::{
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
 };
@@ -31,6 +31,7 @@ use crate::bindings::world::StoredValue;
 use crate::content_security_policy::blocking_algorithms::{
     policies_block_string_compilation, world_allows_compilation,
 };
+use crate::dom::document::CppDocument;
 use crate::fetch::infrastructure::http::requests::ParserMetadata;
 use crate::fetch::request::RequestPriority;
 use crate::html::environments::with_settings_prepared_to_run_a_callback;
@@ -1110,40 +1111,33 @@ fn invoke_timer_handler(
 }
 
 /// Clears the map of active timers of the global of the settings object, as its document is destroyed or its worker
-/// closes, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_clear_map_of_active_timers(
-    global_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
-    let vm = global_settings_object.vm();
-    let settings_object = CppEnvironmentSettingsObject::from_lent(global_settings_object);
-    if let Some(timers) = timers_of_settings_object_if_any(vm, &settings_object) {
+/// closes.
+pub(super) fn clear_map_of_active_timers(vm: &Vm, settings_object: &CppEnvironmentSettingsObject) {
+    if let Some(timers) = timers_of_settings_object_if_any(vm, settings_object) {
         timers.clear_map_of_active_timers(vm);
     }
 }
 
 /// The page visibility change steps for the timers of the Window, as the visibility state of its associated Document
-/// changes, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_window_timers_document_visibility_state_changed(window: &LentCppCell<cpp_class::Window>) {
-    let vm = window.vm();
-    let window = CppWindow::from_lent(window);
-    let timers = match timers_of_window_if_any(vm, &window) {
+/// changes.
+pub(super) fn document_visibility_state_changed(vm: &Vm, window: &CppWindow) {
+    let timers = match timers_of_window_if_any(vm, window) {
         Some(timers) => timers,
         // NB: A document that hides starts its grace period whether or not it has used timers yet, so a Window that
         //     has none gets them as its document hides.
-        None if document_state_of(&window).hidden => timers_of(vm, window.realm().global_object()),
+        None if document_state_of(window).hidden => timers_of(vm, window.realm().global_object()),
         None => return,
     };
     GlobalTimers::document_visibility_state_changed(timers, vm);
 }
 
-/// Re-arms the timers of the Window as its associated Document starts or stops playing audio, which a hidden document
-/// that does keeps its timers for, for C++. The grace period keeps running either way.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_window_timers_document_audio_play_state_changed(window: &LentCppCell<cpp_class::Window>) {
-    let vm = window.vm();
-    if let Some(timers) = timers_of_window_if_any(vm, &CppWindow::from_lent(window)) {
+/// Re-arms the timers of the Window of the document as the document starts or stops playing audio, which a hidden
+/// document that does keeps its timers for. The grace period keeps running either way.
+pub(crate) fn document_audio_play_state_changed(vm: &Vm, document: &CppDocument) {
+    let window = document
+        .window()
+        .filter(|window| window.associated_document().as_ptr() == document.as_ptr());
+    if let Some(timers) = window.and_then(|window| timers_of_window_if_any(vm, &window)) {
         timers.realign_timers();
     }
 }

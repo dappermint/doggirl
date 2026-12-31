@@ -118,6 +118,63 @@ TEST_CASE(known_hsts_host_lookups_made_after_request_server_dies_answer_that_the
     EXPECT_EQ(events, (Vector<StringView> { "died"sv, "known"sv }));
 }
 
+TEST_CASE(requests_made_after_request_server_dies_end)
+{
+    Core::EventLoop event_loop;
+
+    auto connected = connect_client(1);
+    auto died = false;
+    connected.client->on_request_server_died = [&] { died = true; };
+
+    (void)MUST(connected.request_server.create_transport());
+    event_loop.spin_until([&] { return died; });
+
+    Vector<NonnullRefPtr<Requests::Request>> requests {
+        start_request(*connected.client),
+        connected.client->adopt_request(2, 1).release_nonnull(),
+    };
+    Vector<Optional<Requests::NetworkError>> errors;
+    for (auto& request : requests) {
+        request->set_unbuffered_request_callbacks(
+            [](auto&&...) { },
+            [](auto&&...) { },
+            [](auto&&...) { },
+            [&](auto, auto const&, auto error) { errors.append(error); });
+    }
+    EXPECT(errors.is_empty());
+
+    event_loop.spin_until([&] { return errors.size() == requests.size(); });
+    for (auto const& error : errors)
+        EXPECT(error == Requests::NetworkError::RequestServerDied);
+}
+
+TEST_CASE(websockets_made_after_request_server_dies_fail)
+{
+    Core::EventLoop event_loop;
+
+    auto connected = connect_client(1);
+    auto died = false;
+    connected.client->on_request_server_died = [&] { died = true; };
+    (void)MUST(connected.request_server.create_transport());
+    event_loop.spin_until([&] { return died; });
+
+    auto url = URL::Parser::basic_parse("ws://example.com/"sv);
+    VERIFY(url.has_value());
+    auto websocket = connected.client->websocket_connect(*url, {}, "https://example.com"sv, {}, {}, HTTP::HeaderList::create(), 0, HTTP::Cookie::SameSiteContext {});
+    VERIFY(websocket);
+    Optional<Requests::WebSocket::Error> websocket_error;
+    Optional<bool> closed_cleanly;
+    websocket->on_error = [&](Requests::WebSocket::Error error) { websocket_error = error; };
+    websocket->on_close = [&](u16, ByteString, bool was_clean) { closed_cleanly = was_clean; };
+
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+
+    EXPECT(websocket_error == Requests::WebSocket::Error::CouldNotEstablishConnection);
+    EXPECT(closed_cleanly == false);
+    EXPECT(websocket->ready_state() == Requests::WebSocket::ReadyState::Closed);
+    EXPECT_EQ(Requests::RequestClient::count_with_unfinished_websockets(), 0u);
+}
+
 // LeakSanitizer reports what a joined thread allocated to read a response body and did not free.
 TEST_CASE(a_thread_that_read_a_response_body_can_exit)
 {
@@ -223,6 +280,39 @@ TEST_CASE(a_request_stopped_by_its_data_callback_reports_nothing_more)
     send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
 
     event_loop.spin_until([&] { return received_data; });
+    EXPECT(!finished);
+}
+
+TEST_CASE(a_request_stopped_before_its_whole_body_is_delivered_reports_the_stop_after_request_server_finished_it)
+{
+    Core::EventLoop event_loop;
+
+    auto connected = connect_client(1);
+    auto request_server = MUST(connected.request_server.create_transport());
+    auto request = start_request(*connected.client);
+    bool finished = false;
+    size_t stop_count = 0;
+    request->set_body_delivery_paused(true);
+    request->set_unbuffered_request_callbacks(
+        [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) { },
+        [](Requests::ResponseData) { },
+        [](Core::ImmutableBytes) { },
+        [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) { finished = true; });
+    request->set_stop_callback([&] { ++stop_count; });
+
+    auto body = "body"sv;
+    auto pipe = response_pipe_holding(body);
+    auto send = [&](IPC::MessageBuffer message) { MUST(message.transfer_message(*request_server)); };
+    send(MUST(Messages::RequestClient::RequestStarted::static_encode(request->id(), move(pipe.reader))));
+    send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request->id(), URL::about_blank(), Vector<HTTP::Header> {}, 200, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, false)));
+    send(MUST(Messages::RequestClient::RequestFinished::static_encode(request->id(), body.length(), Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
+
+    event_loop.spin_until([&] { return request->is_finished(); });
+    EXPECT(!finished);
+
+    request->stop();
+    request->stop();
+    EXPECT_EQ(stop_count, 1u);
     EXPECT(!finished);
 }
 

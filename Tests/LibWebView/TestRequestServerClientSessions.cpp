@@ -7,7 +7,9 @@
 #include "HeadlessTest.h"
 #include "PageServer.h"
 #include <AK/LexicalPath.h>
+#include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
 #include <LibCore/System.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
@@ -17,9 +19,13 @@
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Page/InputEvent.h>
+#include <LibWebSocket/WebSocket.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/HelperProcess.h>
@@ -32,6 +38,8 @@
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/UIRequestSession.h>
 #include <LibWebView/Utilities.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WorkerAgentManager.h>
 
 namespace {
@@ -51,6 +59,92 @@ public:
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         browser_options.allow_popups = WebView::AllowPopups::Yes;
     }
+};
+
+class ZeroIdleTimeoutApplication : public TestApplication {
+    WEB_VIEW_APPLICATION(ZeroIdleTimeoutApplication)
+
+public:
+    using TestApplication::TestApplication;
+
+    virtual void create_platform_options(WebView::BrowserOptions& browser, WebView::RequestServerOptions& server, WebView::WebContentOptions& content) override
+    {
+        TestApplication::create_platform_options(browser, server, content);
+        server.idle_site_request_server_timeout = AK::Duration::zero();
+    }
+};
+
+class QueuedWebSocket {
+public:
+    explicit QueuedWebSocket(WebView::BrowsingSession& session)
+        : instance(MUST(WebView::RequestServerManager::the().instance_for_site(session, "http://a.example"_utf16)))
+        , m_payload(MUST(ByteBuffer::create_zeroed(8 * MiB)))
+    {
+        auto const& site = *instance->site();
+        Vector<RequestServer::SiteGrant> grants { { .top_level_site = site, .frame_site = site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true } };
+        auto connection = MUST(WebView::RequestServerManager::the().connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, site, grants));
+        m_client = MUST(connection.end.connect<Requests::RequestClient>(connection.client_id));
+
+        auto listener = MUST(Core::TCPServer::try_create());
+        MUST(listener->listen(IPv4Address { 127, 0, 0, 1 }, 0));
+        listener->on_ready_to_accept = [&] {
+            auto socket = MUST(listener->accept());
+            m_socket = socket.ptr();
+            m_peer = MUST(WebSocket::WebSocket::accept(move(socket), {}));
+            m_peer->on_message = [this](WebSocket::Message message) { m_received = message.release_data(); };
+            m_peer->start();
+        };
+
+        auto url = URL::Parser::basic_parse(ByteString::formatted("ws://127.0.0.1:{}/", *listener->local_port())).release_value();
+        HTTP::NetworkIsolationKey key { .top_level_site = site, .frame_site = site };
+        auto websocket = m_client->websocket_connect(url, key, "http://a.example"sv, {}, {}, HTTP::HeaderList::create(), 0, {});
+        VERIFY(Test::spin_until([&] { return websocket->ready_state() == Requests::WebSocket::ReadyState::Open; }));
+
+        // Leave more than the TCP buffers can take, and read none of it until the last client is gone.
+        m_socket->set_notifications_enabled(false);
+        websocket->send(m_payload, false);
+        VERIFY(websocket->finishing_size() > 0);
+    }
+
+    int client_id() const { return m_client->request_server_client_id(); }
+
+    void disconnect()
+    {
+        m_client->finish_websockets(MonotonicTime::now() + AK::Duration::from_seconds(10));
+        m_client->shutdown();
+        VERIFY(Test::spin_until([&] { return !instance || !instance->has_client(client_id()); }));
+    }
+
+    void expect_waiting()
+    {
+        VERIFY(Test::spin_until([&] { return !instance || instance->client_ids().is_empty(); }));
+        EXPECT(!Test::spin_until([&] { return !instance; }, AK::Duration::from_milliseconds(100)));
+        EXPECT(m_received.is_empty());
+    }
+
+    void expect_delivery()
+    {
+        VERIFY(m_peer->ready_state() == WebSocket::ReadyState::Open);
+        m_socket->set_notifications_enabled(true);
+        EXPECT(Test::spin_until([&] { return !m_received.is_empty() || m_peer->ready_state() == WebSocket::ReadyState::Closed; }));
+        EXPECT(m_received == m_payload);
+    }
+
+    void expect_delivery_and_retirement()
+    {
+        expect_delivery();
+        EXPECT(Test::spin_until([&] { return !instance; }));
+    }
+
+    // A strong reference would keep the UI client connected even after retirement.
+    WeakPtr<WebView::RequestServerInstance> instance;
+
+private:
+    RefPtr<Requests::RequestClient> m_client;
+    Core::TCPSocket* m_socket { nullptr };
+    RefPtr<WebSocket::WebSocket> m_peer;
+    ByteBuffer m_payload;
+    ByteBuffer m_received;
 };
 
 class DownloadDialogApplication : public Test::HeadlessApplication {
@@ -98,6 +192,26 @@ int connect_request_server_client(WebView::BrowsingSession& session)
     auto connection = MUST(WebView::connect_new_request_server_client(session, RequestServer::SiteBinding::Bound));
     s_clients.append(MUST(connection.end.connect<Requests::RequestClient>(connection.client_id)));
     return connection.client_id;
+}
+
+ErrorOr<NonnullRefPtr<WebView::Extension>, String> load_test_extension(TestApplication& app, StringView parent_directory, StringView optional_permissions)
+{
+    auto directory = ByteString::formatted("{}/extension", parent_directory);
+    MUST(Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes));
+    auto write_file = [&](StringView name, StringView contents) {
+        auto file = MUST(Core::File::open(ByteString::formatted("{}/{}", directory, name), Core::File::OpenMode::Write));
+        MUST(file->write_until_depleted(contents.bytes()));
+    };
+    auto manifest = ByteString::formatted(R"({{ "manifest_version": 2, "name": "Test", "version": "1.0", "optional_permissions": [{}], "web_accessible_resources": ["page.html"] }})", optional_permissions);
+    write_file("manifest.json"sv, manifest);
+    write_file("page.html"sv, "<title>ready</title>"sv);
+    return app.load_extension(directory);
+}
+
+void load_extension_page(WebView::HeadlessWebView& view, WebView::Extension const& extension)
+{
+    view.load_from_browser_ui(extension.base_url().complete_url("page.html"sv).release_value());
+    VERIFY(Test::spin_until([&] { return view.title() == "ready"sv; }));
 }
 
 // Loads a page that a link covers, and chooses to save the link from its context menu.
@@ -232,10 +346,13 @@ TEST_CASE(retiring_a_private_session_settles_pending_requests)
     Core::EventLoop::current().spin_until([&] { return received; });
 
     auto estimate = manager.estimate_cache_size_accessed_since(UnixDateTime::earliest());
-    auto clear = manager.clear_cache(UnixDateTime::earliest());
+    auto clear = manager.clear_cache(UnixDateTime::earliest(), { .private_session_id = session->id() });
+    // The only server here has no site. Website clears still have to wait for its Alt-Svc cache.
+    auto website_clear = manager.clear_cache(UnixDateTime::earliest(), { .websites_only = true, .private_session_id = session->id() });
+    EXPECT(!website_clear->is_resolved());
     session = nullptr;
     EXPECT(!instance->control_client().is_open());
-    Core::EventLoop::current().spin_until([&] { return finished && estimate->is_resolved() && clear->is_resolved(); });
+    VERIFY(Test::spin_until([&] { return finished && estimate->is_resolved() && clear->is_resolved() && website_clear->is_resolved(); }));
     EXPECT(!instance->ui_client().is_open());
 }
 
@@ -332,6 +449,353 @@ TEST_CASE(browser_requests_apply_hsts_before_selecting_a_site)
     check("http://sub.localhost./"sv, "http://sub.localhost./"sv);
 }
 
+TEST_CASE(only_the_request_server_of_a_permitted_host_gets_its_cookies_for_an_extension)
+{
+    Test::HeadlessTestEnvironment environment { "TestExtensionCookies"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto& manager = WebView::Application::request_server_manager();
+    auto& session = WebView::Application::default_session();
+
+    auto extension = TRY_OR_FAIL(load_test_extension(*app, environment.directory(), R"("https://a.example/*", "https://b.example/*")"sv));
+    constexpr auto a_permission = R"({"permissions":[],"origins":["https://a.example/*"]})"sv;
+    constexpr auto b_permission = R"({"permissions":[],"origins":["https://b.example/*"]})"sv;
+    TRY_OR_FAIL(app->extension_registry().change_granted_permissions(*extension, a_permission, true));
+
+    auto view = Test::create_view();
+    load_extension_page(*view, *extension);
+    auto& bindings = view->page().client().request_server_site_bindings();
+
+    auto a_url = URL::Parser::basic_parse("https://a.example/"sv).release_value();
+    auto b_url = URL::Parser::basic_parse("https://b.example/"sv).release_value();
+    auto a_site = "https://a.example"_utf16;
+    auto extension_site = URL::Site::serialize_for_partitioning(extension->base_url().origin()).release_value();
+    HTTP::Cookie::PartitionContext a_context { .top_level_site = a_site };
+    auto same_site = HTTP::Cookie::SameSiteContext::same_site();
+    session.cookie_jar->set_cookie(a_url, *HTTP::Cookie::parse_cookie(a_url, "name=a; SameSite=Strict"sv), HTTP::Cookie::Source::Http, {}, same_site);
+    session.cookie_jar->set_cookie(b_url, *HTTP::Cookie::parse_cookie(b_url, "name=b; SameSite=Strict"sv), HTTP::Cookie::Source::Http, {}, same_site);
+    HTTP::Cookie::PartitionContext extension_context { .top_level_site = extension_site };
+    session.cookie_jar->set_cookie(b_url, *HTTP::Cookie::parse_cookie(b_url, "third-party=b; SameSite=None; Secure"sv), HTTP::Cookie::Source::Http, extension_context, same_site);
+
+    auto retrieve = [&](WebView::RequestServerInstance& instance, int client_id, URL::URL const& url, HTTP::Cookie::PartitionContext const& context) {
+        return instance.control_client().on_retrieve_http_cookie(client_id, url, context, same_site);
+    };
+    auto store = [&](WebView::RequestServerInstance& instance, int client_id, URL::URL const& url, StringView cookie) {
+        HTTP::HSTS::ParsedHSTSPolicy policy { .max_age = AK::Duration::from_seconds(1000), .include_sub_domains = false };
+        instance.control_client().on_store_response_cookies_and_hsts_policy(client_id, url, a_context, same_site, { *HTTP::Cookie::parse_cookie(url, cookie) }, policy);
+    };
+    auto cookie_of_a = [&] {
+        return session.cookie_jar->get_cookie(a_url, HTTP::Cookie::Source::Http, a_context, same_site);
+    };
+
+    auto own_client_id = *bindings.client_id_for(extension_site);
+    auto own_instance = manager.instance_for_client(own_client_id);
+    EXPECT(own_instance->site() == extension_site);
+    EXPECT_EQ(retrieve(*own_instance, own_client_id, a_url, { .top_level_site = extension_site }), ""sv);
+    EXPECT_EQ(retrieve(*own_instance, own_client_id, a_url, a_context), ""sv);
+
+    EXPECT(!WebView::ExtensionWebRequests::connect_for_host_permission(bindings, b_url).has_value());
+    auto connection = WebView::ExtensionWebRequests::connect_for_host_permission(bindings, a_url);
+    VERIFY(connection.has_value());
+    auto client_id = connection->client_id;
+    auto a_instance = MUST(manager.instance_for_site(session, a_site));
+    EXPECT_NE(a_instance.ptr(), own_instance.ptr());
+    EXPECT_EQ(WebView::ExtensionWebRequests::extension_of_client(client_id).ptr(), extension.ptr());
+
+    EXPECT_EQ(retrieve(*a_instance, client_id, a_url, a_context), "name=a"sv);
+    store(*a_instance, client_id, a_url, "name=changed; SameSite=Strict"sv);
+    EXPECT_EQ(cookie_of_a(), "name=changed"sv);
+    EXPECT(!session.hsts_store->is_known_hsts_host("a.example"_string));
+
+    TRY_OR_FAIL(app->extension_registry().change_granted_permissions(*extension, b_permission, true));
+    EXPECT_EQ(retrieve(*a_instance, client_id, b_url, a_context), ""sv);
+    EXPECT_EQ(retrieve(*a_instance, client_id, b_url, { .top_level_site = "https://b.example"_utf16 }), ""sv);
+    store(*a_instance, client_id, b_url, "third-party=changed; SameSite=None; Secure"sv);
+    EXPECT_EQ(retrieve(*own_instance, own_client_id, b_url, extension_context), "third-party=b"sv);
+
+    // A request that runs while the permission is taken away goes on without the cookies.
+    TRY_OR_FAIL(app->extension_registry().change_granted_permissions(*extension, a_permission, false));
+    EXPECT_EQ(retrieve(*a_instance, client_id, a_url, a_context), ""sv);
+    store(*a_instance, client_id, a_url, "name=late"sv);
+    EXPECT_EQ(cookie_of_a(), "name=changed"sv);
+    EXPECT(!WebView::ExtensionWebRequests::connect_for_host_permission(bindings, a_url).has_value());
+}
+
+TEST_CASE(a_request_server_that_only_an_extension_uses_ends_with_its_last_client)
+{
+    Test::HeadlessTestEnvironment environment { "TestExtensionRequestServerLifetime"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto& manager = WebView::Application::request_server_manager();
+
+    auto extension = TRY_OR_FAIL(load_test_extension(*app, environment.directory(), "\"*://*/*\""sv));
+    TRY_OR_FAIL(app->extension_registry().change_granted_permissions(*extension, R"({"permissions":[],"origins":["*://*/*"]})"sv, true));
+    auto view = Test::create_view();
+    load_extension_page(*view, *extension);
+    auto& bindings = view->page().client().request_server_site_bindings();
+
+    auto connect = [&](StringView url) {
+        auto connection = WebView::ExtensionWebRequests::connect_for_host_permission(bindings, URL::Parser::basic_parse(url).release_value());
+        VERIFY(connection.has_value());
+        return connection;
+    };
+    auto a_connection = connect("https://a.example/"sv);
+    auto b_connection = connect("https://b.example/"sv);
+    auto a_client_id = a_connection->client_id;
+    auto a_instance = manager.instance_for_client(a_client_id);
+    auto b_instance = manager.instance_for_client(b_connection->client_id);
+    EXPECT(a_instance->site() == "https://a.example"_utf16);
+    EXPECT(b_instance->site() == "https://b.example"_utf16);
+
+    // NB: One that a page used stays for another minute, which is longer than this waits.
+    a_connection.clear();
+    EXPECT(Test::spin_until([&] { return a_instance->is_retired(); }));
+    EXPECT(!b_instance->is_retired());
+
+    EXPECT(bindings.has_client(a_client_id));
+    auto c_connection = connect("https://c.example/"sv);
+    EXPECT(!bindings.has_client(a_client_id));
+    EXPECT(bindings.has_client(b_connection->client_id));
+
+    // Nothing would use a replacement for one that crashed.
+    b_instance->control_client().shutdown();
+    EXPECT(Test::spin_until([&] { return b_instance->is_retired(); }));
+}
+
+TEST_CASE(queued_websocket_outlives_the_last_host_permission_client)
+{
+    Test::HeadlessTestEnvironment environment { "TestHostPermissionWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto extension = TRY_OR_FAIL(load_test_extension(*app, environment.directory(), R"("http://a.example/*")"sv));
+    TRY_OR_FAIL(app->extension_registry().change_granted_permissions(*extension, R"({"permissions":[],"origins":["http://a.example/*"]})"sv, true));
+    auto view = Test::create_view();
+    load_extension_page(*view, *extension);
+    auto& bindings = view->page().client().request_server_site_bindings();
+
+    QueuedWebSocket page(WebView::Application::default_session());
+    auto connection = WebView::ExtensionWebRequests::connect_for_host_permission(bindings, URL::Parser::basic_parse("http://a.example/"sv).release_value());
+    VERIFY(connection.has_value());
+    page.disconnect();
+    EXPECT(page.instance && page.instance->has_client(connection->client_id));
+    connection.clear();
+    page.expect_waiting();
+    page.expect_delivery_and_retirement();
+}
+
+TEST_CASE(queued_websocket_outlives_a_discarded_tab)
+{
+    Test::HeadlessTestEnvironment environment { "TestDiscardWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    QueuedWebSocket page(WebView::Application::default_session());
+    WebView::RequestServerManager::the().retire_without_delay_once_disconnected(page.client_id());
+    page.disconnect();
+    page.expect_waiting();
+    page.expect_delivery_and_retirement();
+
+    auto& manager = WebView::RequestServerManager::the();
+    auto& session = WebView::Application::default_session();
+    auto idle = TRY_OR_FAIL(manager.instance_for_site(session, "http://b.example"_utf16));
+    {
+        auto client = TRY_OR_FAIL(manager.connect_new_client(*idle, session, RequestServer::SiteBinding::Bound));
+        manager.retire_without_delay_once_disconnected(client.client_id);
+    }
+    EXPECT(Test::spin_until([&] { return idle->is_retired(); }));
+}
+
+TEST_CASE(queued_websocket_outlives_a_zero_idle_timeout)
+{
+    Test::HeadlessTestEnvironment environment { "TestIdleWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<ZeroIdleTimeoutApplication>());
+    QueuedWebSocket page(WebView::Application::default_session());
+    QueuedWebSocket other(WebView::Application::default_session());
+    page.disconnect();
+    other.disconnect();
+    page.expect_waiting();
+    page.expect_delivery();
+    other.expect_waiting();
+    other.expect_delivery_and_retirement();
+}
+
+static void expect_retirement_after_clear_and_websocket(QueuedWebSocket& page, Core::Promise<Empty>& clearing, bool websocket_ends_first)
+{
+    if (websocket_ends_first)
+        page.instance->control_client().on_detached_websockets_changed(false);
+    EXPECT(Test::spin_until([&] { return clearing.is_resolved() || clearing.is_rejected(); }));
+    EXPECT(clearing.is_resolved());
+    if (websocket_ends_first) {
+        EXPECT(Test::spin_until([&] { return !page.instance; }));
+    } else {
+        page.expect_waiting();
+        page.expect_delivery_and_retirement();
+    }
+}
+
+TEST_CASE(queued_websocket_and_cache_clear_both_outlive_the_idle_timeout)
+{
+    Test::HeadlessTestEnvironment environment { "TestCacheClearWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<ZeroIdleTimeoutApplication>());
+    for (auto clear_starts_first : { true, false }) {
+        for (auto websocket_ends_first : { false, true }) {
+            QueuedWebSocket page(WebView::Application::default_session());
+            page.disconnect();
+            if (!clear_starts_first)
+                page.expect_waiting();
+            VERIFY(page.instance);
+            auto clearing = WebView::RequestServerManager::the().clear_cache(UnixDateTime::earliest(), {});
+            expect_retirement_after_clear_and_websocket(page, *clearing, websocket_ends_first);
+        }
+    }
+}
+
+TEST_CASE(queued_websocket_and_cache_clear_both_delay_capacity_eviction)
+{
+    Test::HeadlessTestEnvironment environment { "TestEvictionCacheClear"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>({ { "--max-site-request-servers=1"sv } }));
+    auto& manager = WebView::RequestServerManager::the();
+    auto& session = WebView::Application::default_session();
+    for (auto clear_starts_first : { true, false }) {
+        for (auto websocket_ends_first : { false, true }) {
+            QueuedWebSocket page(session);
+            page.disconnect();
+            auto request_eviction = [&] { EXPECT(!MUST(manager.instance_for_site(session, "http://b.example"_utf16))->site().has_value()); };
+            if (!clear_starts_first)
+                request_eviction();
+            auto clearing = manager.clear_cache(UnixDateTime::earliest(), {});
+            if (clear_starts_first)
+                request_eviction();
+            expect_retirement_after_clear_and_websocket(page, *clearing, websocket_ends_first);
+        }
+    }
+}
+
+TEST_CASE(queued_websocket_delays_capacity_eviction)
+{
+    Test::HeadlessTestEnvironment environment { "TestEvictionWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>({ { "--max-site-request-servers=1"sv } }));
+    auto& manager = WebView::RequestServerManager::the();
+    auto& session = WebView::Application::default_session();
+    QueuedWebSocket page(session);
+    page.disconnect();
+    auto other = TRY_OR_FAIL(manager.instance_for_site(session, "http://b.example"_utf16));
+    EXPECT(!other->site().has_value());
+    page.expect_waiting();
+    page.expect_delivery_and_retirement();
+    auto next = TRY_OR_FAIL(manager.instance_for_site(session, "http://c.example"_utf16));
+    EXPECT(next->site() == "http://c.example"_utf16);
+    auto replacement = TRY_OR_FAIL(manager.instance_for_site(session, "http://d.example"_utf16));
+    EXPECT(next->is_retired());
+    EXPECT(replacement->site() == "http://d.example"_utf16);
+}
+
+TEST_CASE(clearing_the_cache_of_one_site_delays_capacity_eviction)
+{
+    Test::HeadlessTestEnvironment environment { "TestSiteCacheClear"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>({ { "--max-site-request-servers=1"sv } }));
+    auto& manager = WebView::RequestServerManager::the();
+    auto& session = WebView::Application::default_session();
+    auto site = "http://a.example"_utf16;
+
+    WeakPtr<WebView::RequestServerInstance> instance = TRY_OR_FAIL(manager.instance_for_site(session, site));
+    manager.clear_cache_of_site(site);
+    EXPECT(!TRY_OR_FAIL(manager.instance_for_site(session, "http://b.example"_utf16))->site().has_value());
+    EXPECT(instance);
+    EXPECT(Test::spin_until([&] { return !instance; }));
+}
+
+TEST_CASE(download_that_outlives_its_client_delays_retirement)
+{
+    Test::HeadlessTestEnvironment environment { "TestDownloadRetirement"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<ZeroIdleTimeoutApplication>());
+    auto& manager = WebView::RequestServerManager::the();
+    auto& session = WebView::Application::default_session();
+    auto site = "http://a.example"_utf16;
+    Test::PageServer server([](StringView) -> Test::PageResponse { return { .body = "download"sv, .hold_last_byte = true }; });
+
+    for (auto stops : { false, true }) {
+        WeakPtr<WebView::RequestServerInstance> instance = TRY_OR_FAIL(manager.instance_for_site(session, site));
+        Vector<RequestServer::SiteGrant> grants { { .top_level_site = site, .frame_site = site, .may_be_without_cross_site_ancestor = true, .may_be_same_site = true } };
+        auto connection = TRY_OR_FAIL(manager.connect_new_client(*instance, session, RequestServer::SiteBinding::Bound, site, grants));
+        auto client = TRY_OR_FAIL(connection.end.connect<Requests::RequestClient>(connection.client_id));
+
+        HTTP::NetworkIsolationKey key { .top_level_site = site, .frame_site = site };
+        auto page_request = client->start_request("GET"sv, server.url("127.0.0.1"sv, "/"sv), {}, {}, {}, HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No, Requests::RequestClient::TransferLease::Yes, {}, Requests::RequestClient::CacheMissNotification::No, 0, key);
+        VERIFY(page_request);
+        page_request->set_body_delivery_paused(true);
+        bool received_headers = false;
+        page_request->set_unbuffered_request_callbacks([&](auto, auto, auto const&, auto) { received_headers = true; }, [](auto) { }, [](auto) { }, [](auto, auto const&, auto) { });
+        VERIFY(Test::spin_until([&] { return received_headers; }));
+
+        auto download = instance->ui_client().adopt_request(connection.client_id, page_request->id(), Requests::RequestClient::TransferLease::No, connection.client_id);
+        VERIFY(download);
+        bool finished = false;
+        download->set_buffered_request_finished_callback([&](auto, auto const&, auto const& error, auto, auto, auto, auto, auto payload) {
+            EXPECT(!error.has_value());
+            EXPECT_EQ(StringView { payload.bytes() }, "download"sv);
+            finished = true;
+        });
+
+        // Reports the last client gone before the end of the download, as when the control connection is read first.
+        instance->control_client().on_client_disconnected(connection.client_id);
+        EXPECT(!Test::spin_until([&] { return !instance; }, AK::Duration::from_milliseconds(100)));
+
+        if (stops)
+            download->stop();
+        else
+            server.send_held_responses();
+        EXPECT(Test::spin_until([&] { return !instance; }));
+        EXPECT(Test::spin_until([&] { return finished; }, AK::Duration::from_milliseconds(stops ? 0 : 5000)) != stops);
+    }
+}
+
+TEST_CASE(queued_websocket_does_not_delay_private_session_teardown)
+{
+    Test::HeadlessTestEnvironment environment { "TestPrivateWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<ZeroIdleTimeoutApplication>());
+    RefPtr<WebView::BrowsingSession> session = WebView::Application::session_for_new_view(WebView::IsPrivate::Yes);
+    QueuedWebSocket page(*session);
+    page.disconnect();
+    page.expect_waiting();
+    session = nullptr;
+    EXPECT(!WebView::Application::private_session_if_open());
+    EXPECT(!page.instance);
+}
+
+TEST_CASE(queued_websocket_does_not_keep_a_crashed_server)
+{
+    Test::HeadlessTestEnvironment environment { "TestLostWebSocket"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<ZeroIdleTimeoutApplication>());
+    QueuedWebSocket page(WebView::Application::default_session());
+    page.disconnect();
+    page.expect_waiting();
+    if (page.instance)
+        page.instance->control_client().shutdown();
+    EXPECT(Test::spin_until([&] { return !page.instance; }));
+}
+
+TEST_CASE(a_page_of_an_extension_in_a_frame_of_another_site_gets_no_client_for_its_hosts)
+{
+    Test::HeadlessTestEnvironment environment { "TestFramedExtensionPage"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto extension = TRY_OR_FAIL(load_test_extension(*app, environment.directory(), "\"*://*/*\""sv));
+    TRY_OR_FAIL(app->extension_registry().change_granted_permissions(*extension, R"({"permissions":[],"origins":["*://*/*"]})"sv, true));
+    auto frame_url = extension->base_url().complete_url("page.html"sv).release_value();
+    auto body = ByteString::formatted("<!DOCTYPE html><iframe src=\"{}\" onload=\"document.title = 'loaded'\"></iframe>", frame_url);
+
+    Test::PageServer server { [&](StringView) -> Test::PageResponse { return { .body = body }; } };
+    auto view = Test::create_view();
+    view->load_from_browser_ui(server.url("localhost"sv, "/"sv));
+    VERIFY(Test::spin_until([&] { return view->title() == "loaded"sv; }));
+
+    size_t processes_of_extension = 0;
+    WebView::WebContentClient::for_each_client([&](WebView::WebContentClient& client) {
+        auto& bindings = client.request_server_site_bindings();
+        if (!bindings.client_id().has_value() || WebView::ExtensionWebRequests::extension_of_client(*bindings.client_id()).ptr() != extension.ptr())
+            return IterationDecision::Continue;
+        ++processes_of_extension;
+        EXPECT(!WebView::ExtensionWebRequests::connect_for_host_permission(bindings, URL::Parser::basic_parse("https://a.example/"sv).release_value()).has_value());
+        return IterationDecision::Continue;
+    });
+    EXPECT_EQ(processes_of_extension, 1u);
+}
+
 TEST_CASE(a_request_of_the_browser_itself_has_the_cookies_of_the_site_it_is_for)
 {
     Test::HeadlessTestEnvironment environment { "TestBrowserRequestCookies"sv };
@@ -422,7 +886,12 @@ TEST_CASE(private_views_start_with_fresh_site_data_after_the_last_one_closes)
     Test::HeadlessTestEnvironment environment { "TestPrivateViewSiteData"sv };
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
     auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
-    Test::PageServer server([](StringView path, StringView request) -> Test::PageResponse {
+    size_t requests = 0;
+    Test::PageServer server([&](StringView path, StringView request) -> Test::PageResponse {
+        if (path == "/cached"sv) {
+            ++requests;
+            return { .cache_control = "max-age=3600"sv, .body = "!"sv };
+        }
         if (path == "/copy"sv)
             return { .body = "<script>document.title = 'result:' + (sessionStorage.marker || 'empty')</script>"sv };
         if (path == "/write"sv)
@@ -447,6 +916,16 @@ TEST_CASE(private_views_start_with_fresh_site_data_after_the_last_one_closes)
     Core::EventLoop::current().spin_until([] { return !WebView::Application::private_session_if_open(); });
     auto old_view = visit("/read"sv);
     EXPECT_EQ(old_view->title(), "result:empty"sv);
+    EXPECT_EQ(visit("/write"sv)->title(), "result:stored"sv);
+
+    // Resetting private browsing can leave the old views alive while the next session opens.
+    // A clear for the new session should leave the response in the old view's cache.
+    auto fetch = [](auto& view) {
+        auto title = view->title();
+        view->run_javascript("fetch('/cached').then(response => response.text()).then(text => document.title += text)"_string);
+        EXPECT(Test::spin_until([&] { return title != view->title(); }));
+    };
+    fetch(old_view);
     old_view->run_javascript("sessionStorage.marker = 'previous'; document.title = 'ready'"_string);
     VERIFY(Test::spin_until([&] { return old_view->title() == "ready"sv; }));
     EXPECT_EQ(visit("/copy"sv, old_view->view_id())->title(), "result:previous"sv);
@@ -454,6 +933,42 @@ TEST_CASE(private_views_start_with_fresh_site_data_after_the_last_one_closes)
     auto new_view = visit("/write"sv);
     EXPECT_EQ(visit("/copy"sv, old_view->view_id())->title(), "result:empty"sv);
     EXPECT(!new_view->copy_session_history_from(*old_view));
+
+    fetch(new_view);
+    fetch(old_view);
+    fetch(new_view);
+    EXPECT_EQ(requests, 2u);
+
+    auto& manager = WebView::Application::request_server_manager();
+    TRY_OR_FAIL(manager.clear_cache(UnixDateTime::earliest(), { .private_session_id = new_view->page().client().session().id() })->await());
+    fetch(old_view);
+    EXPECT_EQ(requests, 2u);
+    fetch(new_view);
+    EXPECT_EQ(requests, 3u);
+
+    TRY_OR_FAIL(manager.clear_cache(UnixDateTime::earliest(), { .all_private_sessions = true })->await());
+    fetch(old_view);
+    fetch(new_view);
+    EXPECT_EQ(requests, 5u);
+
+    // The host is the same in both views. Clearing its cookie only affects the new session.
+    size_t old_removals = 0;
+    size_t new_removals = 0;
+    old_view->listen_for_host_cookie_changes([&](auto cookies) { old_removals += cookies.size(); });
+    new_view->listen_for_host_cookie_changes([&](auto cookies) { new_removals += cookies.size(); });
+    auto removal = new_view->session().cookie_jar->expire_cookies_accessed_since(UnixDateTime::earliest());
+    old_view->stop_listening_for_host_cookie_changes();
+    new_view->stop_listening_for_host_cookie_changes();
+    TRY_OR_FAIL(move(removal));
+    EXPECT_EQ(old_removals, 0u);
+    EXPECT_EQ(new_removals, 1u);
+
+    // Settings clears all site data, including the previous session while its views are closing.
+    auto& old_cookies = *old_view->session().cookie_jar;
+    EXPECT_EQ(old_cookies.get_all_cookies().size(), 1u);
+    using Delete = WebView::Application::ClearBrowsingDataOptions::Delete;
+    TRY_OR_FAIL(app->clear_browsing_data({ .delete_site_data = Delete::Yes })->await());
+    EXPECT(old_cookies.get_all_cookies().is_empty());
 }
 
 // RequestServer asks the UI process for the cookies of a request by the ID of the client that made it. The UI process

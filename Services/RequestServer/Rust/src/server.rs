@@ -27,7 +27,7 @@ use libipc_rust::{Arrival, Connection, EndpointMessage, MAX_MESSAGE_ATTACHMENT_C
 use liburl_rust::{BasicParseOptions, Url};
 use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::aia::clear_aia_state;
 use crate::alternative_services::AlternativeServiceCache;
@@ -84,15 +84,28 @@ pub const MAXIMUM_FINISHING_WEBSOCKET_SIZE_PER_SITE: u64 = 32 * 1024 * 1024;
 const MINIMUM_FINISHING_WEBSOCKET_SIZE: u64 = 128 * 1024;
 const MAXIMUM_CONNECTIONS_PER_HOST: c_long = 6;
 
+/// The certificates of the system, which the UI process sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemCertificates {
+    Awaited,
+    Arrived,
+    /// The UI process couldn't read the store of the roots.
+    Unavailable,
+}
+
 pub struct Options {
     /// Where statistics about the process are logged, if anywhere.
     pub stats_log: Option<StatsLog>,
     /// Where responses are stored for later, if anywhere.
     pub disk_cache: Option<DiskCache>,
+    /// A configured cache that could not be opened can still have responses on disk.
+    pub disk_cache_initialization_failed: bool,
     /// A file of certificates to trust in place of the system's.
     pub certificate_path: Option<CString>,
     /// Whether names under the "test" top-level domain are this machine.
     pub is_test_mode: bool,
+    /// Whether the UI process sends the certificates of the system, which connections then wait for.
+    pub waits_for_system_certificates: bool,
     /// The local files that stand in for the responses of some URLs.
     pub resource_substitutions: Option<ResourceSubstitutionMap>,
     /// Whether libcurl wakes every transfer that waits for a connection once one can take more of them.
@@ -187,6 +200,8 @@ pub struct Server {
     pub proxy_configuration: RefCell<ProxyConfiguration>,
     /// The CURLOPT_RESOLVE entry of each proxy that is given by name, keyed by host and port.
     proxy_resolve_entries: RefCell<HashMap<String, String>>,
+    system_certificates: watch::Sender<SystemCertificates>,
+    system_certificates_message_count: Cell<u64>,
     /// Resolves the names of proxies with the system resolver.
     system_resolver: RefCell<Option<Rc<Resolver>>>,
 
@@ -565,6 +580,52 @@ impl request_server_control::Handler for Rc<Server> {
         Ok(())
     }
 
+    fn set_system_certificates(&mut self, message: control::SetSystemCertificates) -> Result<(), Misbehavior> {
+        let message_count = self.system_certificates_message_count.get() + 1;
+        self.system_certificates_message_count.set(message_count);
+        let knows_all_restrictions = message.knows_all_restrictions;
+        let this = self.this.clone();
+        #[cfg(windows)]
+        let ders_and_uses = |certificates: Vec<crate::ipc_types::RequestServer_SystemCertificate>| {
+            let certificates = certificates.into_iter();
+            certificates
+                .map(|certificate| (certificate.der, certificate.is_trusted_for_servers))
+                .collect()
+        };
+        tokio::task::spawn_local(async move {
+            #[cfg(windows)]
+            let certificates = crate::tls::parse_certificates_of_system(crate::tls::WindowsCertificates {
+                roots: ders_and_uses(message.roots),
+                intermediates: ders_and_uses(message.intermediates),
+                disallowed: message.disallowed.into_iter().collect(),
+                knows_all_restrictions,
+            })
+            .await;
+            #[cfg(not(windows))]
+            let has_no_roots = message.roots.is_empty();
+
+            // Newer certificates may have arrived, and been parsed first.
+            if let Some(server) = this.upgrade()
+                && server.system_certificates_message_count.get() == message_count
+            {
+                #[cfg(windows)]
+                if let Some(certificates) = certificates {
+                    crate::tls::set_certificates_of_system(certificates);
+                }
+                #[cfg(windows)]
+                let has_no_roots = crate::tls::has_no_roots();
+                server
+                    .system_certificates
+                    .send_replace(if has_no_roots && !knows_all_restrictions {
+                        SystemCertificates::Unavailable
+                    } else {
+                        SystemCertificates::Arrived
+                    });
+            }
+        });
+        Ok(())
+    }
+
     fn connect_new_client(
         &mut self,
         new_client: control::ConnectNewClient,
@@ -780,13 +841,14 @@ impl request_server_control::Handler for Rc<Server> {
         message: control::RemoveCacheEntriesAccessedSince,
         reply: Reply<control::RemoveCacheEntriesAccessedSinceResponse>,
     ) -> Result<(), Misbehavior> {
-        if let Some(disk_cache) = &self.options.disk_cache {
-            disk_cache.remove_entries_accessed_since(message.since);
-        }
+        let success = match &self.options.disk_cache {
+            Some(cache) => cache.remove_entries_accessed_since(message.since).is_ok(),
+            None => !self.options.disk_cache_initialization_failed,
+        };
         self.alternative_services
             .borrow_mut()
             .remove_entries_received_since(message.since);
-        reply.send(control::RemoveCacheEntriesAccessedSinceResponse);
+        reply.send(control::RemoveCacheEntriesAccessedSinceResponse { success });
         Ok(())
     }
 
@@ -928,6 +990,14 @@ impl request_server_control::Handler for Rc<Server> {
 
     fn peer_disconnected(&mut self) {
         self.is_control_open.set(false);
+        // No certificates will arrive anymore, but clients can outlive this connection.
+        self.system_certificates.send_if_modified(|state| {
+            let is_awaited = *state == SystemCertificates::Awaited;
+            if is_awaited {
+                *state = SystemCertificates::Unavailable;
+            }
+            is_awaited
+        });
         // Ending a private session closes its control connection. Stop its clients before
         // disconnecting the filters, which would otherwise let unfiltered data through.
         let private_clients: Vec<_> = self
@@ -1124,6 +1194,12 @@ impl request_server::Handler for ClientHandler {
         };
 
         if adopt().is_none() {
+            ak::warnln!(
+                "RequestServer: Client {} can't adopt request {} of client {}",
+                client.id,
+                request.source_request_id,
+                request.source_client_id
+            );
             client.post(failed_request(target_request_id, Requests_NetworkError::Unknown));
         }
         Ok(())
@@ -1244,17 +1320,21 @@ impl request_server::Handler for ClientHandler {
         reply: Reply<messages::ResolveHostResponse>,
     ) -> Result<(), Misbehavior> {
         let Self { server, client } = self;
-        let options = LookupOptions {
-            cache_only: request.cache_only,
-            bypass_cache: request.bypass_cache,
-            ..server.lookup_options()
-        };
-        // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see
-        // this lookup, so nothing is looked up while one is configured. A lookup in the cache only sends
-        // nothing, so it is answered then too.
-        let is_proxied = !server.proxy_configuration.borrow().is_empty() && !options.cache_only;
         let resolver = client.resolver.clone();
+        let server = server.clone();
         tokio::task::spawn_local(async move {
+            if !request.cache_only {
+                server.wait_for_newest_system_certificates().await;
+            }
+            let options = LookupOptions {
+                cache_only: request.cache_only,
+                bypass_cache: request.bypass_cache,
+                ..server.lookup_options()
+            };
+            // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see
+            // this lookup, so nothing is looked up while one is configured. A lookup in the cache only sends
+            // nothing, so it is answered then too.
+            let is_proxied = !server.proxy_configuration.borrow().is_empty() && !options.cache_only;
             let host = String::from_utf8(request.host.0)
                 .ok()
                 .filter(|host| !is_proxied && !host.is_empty() && host.len() <= 253);
@@ -1680,6 +1760,7 @@ impl Server {
         let client = Rc::downgrade(client);
         let server = self.clone();
         tokio::task::spawn_local(async move {
+            server.wait_for_newest_system_certificates().await;
             let can_probe =
                 || server.proxy_configuration.borrow().is_empty() && settings == *server.dns_settings.borrow();
             let answer = if can_probe() {
@@ -1829,7 +1910,14 @@ impl Server {
             return;
         }
         if websocket.finish(0) {
-            self.websockets_without_client.borrow_mut().push(websocket.clone());
+            let mut websockets = self.websockets_without_client.borrow_mut();
+            websockets.push(websocket.clone());
+            if websockets.len() == 1 {
+                // This must reach the UI process before Client::drop reports the disconnection.
+                self.post_to_control(request_server_control_client::messages::DetachedWebsocketsChanged {
+                    has_detached_websockets: true,
+                });
+            }
         }
         websocket.did_lose_client();
     }
@@ -1871,18 +1959,46 @@ impl Server {
             if let Some(this) = this.upgrade() {
                 let websocket = {
                     let mut websockets = this.websockets_without_client.borrow_mut();
-                    let index = websockets
+                    let Some(index) = websockets
                         .iter()
-                        .position(|other| std::ptr::eq(Rc::as_ptr(other), websocket.as_ptr()));
-                    index.map(|index| websockets.swap_remove(index))
+                        .position(|other| std::ptr::eq(Rc::as_ptr(other), websocket.as_ptr()))
+                    else {
+                        return;
+                    };
+                    websockets.swap_remove(index)
                 };
                 drop(websocket);
+                if this.websockets_without_client.borrow().is_empty() {
+                    this.post_to_control(request_server_control_client::messages::DetachedWebsocketsChanged {
+                        has_detached_websockets: false,
+                    });
+                }
             }
         });
     }
 
     pub fn uses_configured_dns_server(&self) -> bool {
         self.dns_settings.borrow().server_hostname.is_some()
+    }
+
+    /// Whatever connects to a server that it verifies waits for this first. Without any roots, this asks for them again,
+    /// since their store may be readable by now.
+    pub async fn wait_for_newest_system_certificates(&self) {
+        let are_unavailable = *self.system_certificates.borrow() == SystemCertificates::Unavailable;
+        if are_unavailable && self.has_control_connection() {
+            self.system_certificates.send_replace(SystemCertificates::Awaited);
+            self.post_to_control(request_server_control_client::messages::NeedsSystemCertificates {});
+        }
+        self.wait_for_system_certificates().await;
+    }
+
+    pub async fn wait_for_system_certificates(&self) {
+        // NB: This fails only once the sender is gone, which this borrows.
+        let _ = self
+            .system_certificates
+            .subscribe()
+            .wait_for(|state| *state != SystemCertificates::Awaited)
+            .await;
     }
 
     /// Resolves the host of a proxy that is given by name, so that curl does not have to.
@@ -2046,6 +2162,12 @@ pub async fn run(control: Transport, options: Options) {
     let mut server = Rc::new_cyclic(|this| Server {
         control,
         is_control_open: Cell::new(true),
+        system_certificates: watch::Sender::new(if options.waits_for_system_certificates {
+            SystemCertificates::Awaited
+        } else {
+            SystemCertificates::Arrived
+        }),
+        system_certificates_message_count: Cell::new(0),
         arrivals,
         options,
         this: this.clone(),

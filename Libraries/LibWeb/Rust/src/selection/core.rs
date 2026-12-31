@@ -295,6 +295,11 @@ impl SelectionCore {
         });
     }
 
+    /// The range that holds what the user selected, where its start and end are in different trees.
+    pub(crate) fn composed_range(&self) -> Option<&RangeCell> {
+        range_of_member(&self.composed_range)
+    }
+
     /// Has the selection be what its range holds.
     pub(crate) fn forget_composed_range(&self) {
         if let Some(range) = range_of_member(&self.composed_range) {
@@ -394,16 +399,10 @@ impl SelectionCore {
         // NB: The old range stays alive on the stack, where the conservative scan finds it.
         hooks::selection_range_changed(main_thread, self.document(), old_range, range);
 
-        let touched_nodes = [old_points, self.composed_points(main_thread)]
-            .into_iter()
-            .flatten()
-            .flat_map(|(start, end)| {
-                crate::dom::element_visibility::nodes_touched_by_selection(main_thread, start, end)
-            });
-        crate::dom::element_visibility::update_relevance_to_the_user_around(
+        crate::dom::element_visibility::update_relevance_to_the_user_of_selection(
             main_thread,
             self.document(),
-            touched_nodes,
+            old_points,
         );
     }
 
@@ -424,8 +423,9 @@ impl SelectionCore {
         // 1. If the root of the range's boundary points are not the document associated with this, abort these steps.
         // SAFETY: The caller holds the live range.
         let ((start_container, _), _) = range_boundary_points(main_thread, unsafe { range.as_ref() });
-        let start_container = NodeRef::from(start_container);
-        if root(main_thread, start_container) != self.document() {
+        // INTEROP: A range in a shadow tree of the document is added too, as collapse() and setBaseAndExtent() take nodes
+        //          in one.
+        if !self.is_shadow_including_inclusive_ancestor_of_document(NodeRef::from(start_container)) {
             return;
         }
 

@@ -49,7 +49,8 @@ use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::strings::BorrowedString;
+use crate::dom::svg_graphics_element::owner_svg_element;
+use crate::dom::view_transition_tree::view_transition_tree_element_of_kind;
 use crate::fast_hash::FastSet;
 use crate::layout::node_data::NodeSlotId;
 use crate::render_state::{BegunRead, DocumentHost};
@@ -336,16 +337,16 @@ impl AbstractElement {
         let Some(pseudo_element) = self.pseudo_element.filter(|_| self.is_synthetic_pseudo_element()) else {
             return;
         };
-        // A style update keeps current the records of the pseudo-elements an element generates boxes for: its ::before,
-        // ::after and ::first-letter, and a list item's ::marker. A read settles any other kind again.
-        let is_kept_current = match pseudo_element {
-            pseudo_kind::BEFORE | pseudo_kind::AFTER | pseudo_kind::FIRST_LETTER => true,
-            pseudo_kind::MARKER => as_element(main_thread, self.element)
-                .installed_style()
-                .is_some_and(|style| style.computed_values().display().is_list_item()),
-            _ => false,
-        };
-        if is_kept_current && self.installed_style(main_thread).is_some() {
+        // A CSSOM read can install a record of its own. Only the originating element's record tells which
+        // pseudo-elements the style pass keeps current.
+        if matches!(
+            pseudo_element,
+            pseudo_kind::BEFORE | pseudo_kind::AFTER | pseudo_kind::FIRST_LETTER | pseudo_kind::MARKER
+        ) && as_element(main_thread, self.element)
+            .installed_style()
+            .is_some_and(|style| style.pseudo_element_styles().bits() & (1 << pseudo_element) != 0)
+            && self.installed_style(main_thread).is_some()
+        {
             return;
         }
 
@@ -418,6 +419,12 @@ impl AbstractElement {
     fn svg_sizing_properties_apply(self, main_thread: &MainThread<'_>) -> bool {
         if !self.element.class_id().is_a(NodeClassId::SVGElement) {
             return true;
+        }
+        // INTEROP: Like in other engines, they do not size an ‘svg’ that is nested in another one, which its attributes do.
+        //          https://github.com/w3c/svgwg/pull/1059
+        // FIXME: Those attributes should not be presentation attributes of a nested ‘svg’ either.
+        if self.element.class_id() == NodeClassId::SVGSVGElement && owner_svg_element(self.element).is_some() {
+            return false;
         }
         matches!(
             as_element(main_thread, self.element).local_name().raw_identity(),
@@ -673,6 +680,16 @@ impl ComputedStyleDeclarations {
     }
 
     fn owner(&self, element: NodeRef) -> AbstractElement {
+        // NB: An element stands for a view transition pseudo-element while the view transition tree holds it.
+        if let Some(pseudo_element) = self.pseudo_element
+            && let Some(element) =
+                view_transition_tree_element_of_kind(element, pseudo_element, self.name_argument.as_ref())
+        {
+            return AbstractElement {
+                element,
+                pseudo_element: None,
+            };
+        }
         AbstractElement {
             element,
             pseudo_element: self.pseudo_element,
@@ -1197,65 +1214,6 @@ pub mod computed_style_map {
     }
 }
 
-/// The steps an inline style runs around a change of its declarations.
-pub mod inline_style {
-    use super::*;
-
-    unsafe extern "C" {
-        fn web_css_prepare_for_inline_style_change(element: &NodeCell);
-        /// Records that the declarations of the inline style of `element` changed, where its style attribute can follow
-        /// them later, and answers whether it can.
-        fn web_css_defer_inline_style_attribute_update(element: &NodeCell) -> bool;
-    }
-
-    /// Whether the text of the inline style of the element is parsed in quirks mode.
-    pub fn in_quirks_mode(cx: impl OnMainThread, element: &NodeCell) -> bool {
-        bindings::node(cx, element).document().document_core().in_quirks_mode()
-    }
-
-    pub fn prepare_to_update_style_attribute(cx: impl OnMainThread, element: &NodeCell) {
-        let (_main_thread, element) = bindings::main_thread_and_node(cx, element);
-        // OPTIMIZATION: A geometry read can leave paint-only selector facts pending. An inline
-        //               declaration is not a replayable fact, so consume the boundary while the old
-        //               declaration block is still authoritative.
-        super::super::sheet_input::flush_deferred_style_change_event(element.document());
-        // SAFETY: The element is live.
-        unsafe { web_css_prepare_for_inline_style_change(element.cell()) };
-    }
-
-    /// Steps 3 to 6 of https://drafts.csswg.org/cssom/#update-style-attribute-for, for an owner node that is not null.
-    pub fn update_style_attribute(
-        cx: impl OnMainThread,
-        owner_node: &NodeCell,
-        serialize: impl FnOnce() -> Utf16String,
-        updating: &std::cell::Cell<bool>,
-    ) {
-        let (mut main_thread, owner_node) = bindings::main_thread_and_node(cx, owner_node);
-        // OPTIMIZATION: Keep the parsed declaration block authoritative and serialize it only when
-        //               something observes the textual attribute value.
-        // SAFETY: The element is live.
-        if unsafe { web_css_defer_inline_style_attribute_update(owner_node.cell()) } {
-            return;
-        }
-
-        // 4. Set declaration block’s updating flag.
-        updating.set(true);
-
-        // 5. Set an attribute value for owner node using "style" and the result of serializing declaration block.
-        crate::dom::attributes::set_an_attribute_value(
-            &mut main_thread,
-            owner_node,
-            const { BorrowedString::constant("style") },
-            serialize(),
-            None,
-            None,
-        );
-
-        // 6. Unset declaration block’s updating flag.
-        updating.set(false);
-    }
-}
-
 #[cfg(test)]
 mod ffi_test_stubs {
     use super::*;
@@ -1268,10 +1226,4 @@ mod ffi_test_stubs {
     extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_update_view_transition_pseudo_element_styles(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_prepare_for_inline_style_change(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_defer_inline_style_attribute_update(_: &NodeCell) -> bool {
-        true
-    }
 }

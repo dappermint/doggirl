@@ -15,7 +15,6 @@
 //! The requests of the fetches are made in Bindings/Rust/src/html/html_link_element.rs.
 
 use crate::bindings_hooks::bindings_hooks;
-use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::ffi::c_void;
@@ -27,10 +26,14 @@ use std::sync::Arc;
 
 use ak::Utf16StringUnits;
 
+use crate::css::media_list::MediaList;
 use crate::css::parser::syntax_parser::ParsedStyleSheet;
+use crate::css::rule::NativeRuleList;
 use crate::css::style::scope_sheets::{self, RawSheet, ScopeSheet};
+use crate::css::style::sheet_imports;
 use crate::css::style::sheet_input::{self, RecordInEngine};
-use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+use crate::css::style::sheet_parsing::FetchedStyleSheet;
+use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::bindings;
 use crate::dom::bindings::OnMainThread;
@@ -52,8 +55,6 @@ use crate::dom::element_core::ELEMENT_STATE_OPEN_IN_PARSER;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
-use crate::dom::hooks;
-use crate::dom::hooks::ImageStep;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
@@ -61,7 +62,6 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_OPEN_HAS_EXPECT_LINK;
 use crate::dom::node_core::DocumentReadyState;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::node_ref::RawNodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::is_browsing_context_connected;
 use crate::dom::strings::BorrowedString;
@@ -70,62 +70,26 @@ use crate::dom::strings::units_slice;
 use crate::dom::trace::WrappableMember;
 use crate::editing::document_editing::WeakNode;
 use crate::encoding_detection::get_an_encoding;
+use crate::html::document_lifecycle::{root_node, rooted_node};
 use crate::html::event_loop::task::TaskSource;
 use crate::html::event_loop::task::queue_an_element_task;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::script;
+use crate::html::source_set;
 use crate::html::style_element;
-use crate::html::style_element::LOADING_STATE_ERROR;
-use crate::html::style_element::LOADING_STATE_LOADED;
-use crate::html::style_element::LOADING_STATE_LOADING;
 use crate::stage::MainThread;
-use liburl_rust::RustUrl;
+use crate::thread_pool::run_on_thread_pool;
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::url::percent_decode_bytes;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 unsafe extern "C" {
     /// Stops the fetch of `controller`, a Fetch::Infrastructure::FetchController.
-    fn web_html_link_element_stop_fetch(controller: NonNull<c_void>);
-    /// Whether the event loop has updated the rendering of `document`.
-    fn web_html_link_element_document_has_been_rendered(document: RawNodeRef) -> bool;
-    /// Decodes `bytes` as an icon whose MIME type is `mime_type`, or empty where it has none. Calls
-    /// rust_html_link_element_icon_decoded() with the icon and `fetch_generation`.
-    fn web_html_link_element_decode_icon(
-        link: RawNodeRef,
-        bytes: ak::Span<'_, u8>,
-        icon_url: &RustUrl,
-        response_url: &RustUrl,
-        mime_type: ak::Span<'_, u8>,
-        fetch_generation: u64,
-    );
-    /// Decodes `bytes`, where an empty encoding stands for none, and parses them as a style sheet of the node document
-    /// of `link` off the main thread. Calls rust_html_link_element_style_sheet_parsed() with the result and `steps`,
-    /// which this takes ownership of. Returns false if the bytes could not be decoded.
-    fn web_html_link_element_parse_style_sheet(
-        link: RawNodeRef,
-        bytes: ak::Span<'_, u8>,
-        environment_encoding: ak::Span<'_, u8>,
-        mime_type_charset: ak::Span<'_, u8>,
-        steps: *mut c_void,
-    ) -> bool;
-    /// The NativeStyleSheet of a new CSS style sheet of `document` with the rules of `parse`, a ParsedStyleSheet that
-    /// this takes ownership of. A reference to the state of the sheet passes to the caller.
-    fn web_html_link_element_create_style_sheet(
-        document: RawNodeRef,
-        parse: *const c_void,
-        location: &RustUrl,
-        base_url: &RustUrl,
-        referrer_policy: u8,
-    ) -> NonNull<c_void>;
-    /// As for web_html_link_element_create_style_sheet(), for a sheet without rules.
-    fn web_html_link_element_create_empty_style_sheet(
-        document: RawNodeRef,
-        location: Option<&RustUrl>,
-    ) -> NonNull<c_void>;
+    pub(super) fn web_fetch_controller_stop(controller: NonNull<c_void>);
 }
 
 // The link types that apply to a link element, as LinkCore keeps them.
@@ -161,7 +125,7 @@ pub(crate) struct LinkCore {
     document_load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     /// A Fetch::Infrastructure::FetchController.
     fetch_controller: WrappableMember,
-    /// An HTML::Favicon.
+    /// The loaded icon, a cell of the bindings.
     favicon: WrappableMember,
 }
 
@@ -193,7 +157,7 @@ impl RustPayload for LinkCore {
 /// The class of the link elements, whose state is a LinkCore.
 pub(crate) static PAYLOAD: PayloadClass = payload_class::<LinkCore>();
 
-/// A sheet an element holds, as an `Rc` or as a [`ScopeSheet`], which also keeps the state of the sheet alive.
+/// A sheet an element holds, as an `Rc` or as a [`ScopeSheet`].
 #[repr(transparent)]
 pub(crate) struct HeldSheet<T: RawSheet>(Cell<*const NativeStyleSheet>, PhantomData<T>);
 
@@ -228,12 +192,12 @@ impl<T: RawSheet> HeldSheet<T> {
     }
 }
 
-// SAFETY: Visits the state of the sheet, which traces the sheet.
+// SAFETY: Visits the sheet.
 unsafe impl<T: RawSheet> Trace for HeldSheet<T> {
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
         // SAFETY: A held sheet is a live sheet.
-        if let (Some(raw_visitor), Some(sheet)) = (visitor.as_raw(), unsafe { self.0.get().as_ref() }) {
-            scope_sheets::visit(sheet, raw_visitor);
+        if let Some(sheet) = unsafe { self.0.get().as_ref() } {
+            sheet.trace(visitor);
         }
     }
 }
@@ -607,13 +571,7 @@ fn attribute_is_empty(main_thread: &MainThread<'_>, link: NodeRef, name: usize) 
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#matches-the-environment
 fn media_attribute_matches_environment(main_thread: &mut MainThread<'_>, link: NodeRef) -> bool {
     let media = attribute_value(main_thread, link, ak::fly_string_raw!("media"));
-    hooks::image_step(
-        main_thread,
-        link,
-        ImageStep::MediaMatchesTheEnvironment,
-        media.raw_identity(),
-        None,
-    ) != 0.0
+    source_set::media_matches_the_environment(link.document(), &media)
 }
 
 /// The attribute change steps of a link element.
@@ -802,12 +760,14 @@ fn remove_loaded_style_sheet(link: NodeRef) {
     }
 }
 
-/// The state of the style sheet associated with `link`, a link element, or null.
-pub fn associated_css_style_sheet(cx: impl OnMainThread, link: &NodeCell) -> *const c_void {
-    link_core(&node(cx, link))
-        .loaded_style_sheet
-        .get()
-        .map_or(core::ptr::null(), |sheet| sheet.companion())
+/// Calls `callback` with the style sheet associated with `link`, a link element.
+pub fn with_associated_css_style_sheet<R>(
+    cx: impl OnMainThread,
+    link: &NodeCell,
+    callback: impl FnOnce(&NativeStyleSheet) -> R,
+) -> Option<R> {
+    let sheet = link_core(&node(cx, link)).loaded_style_sheet.get();
+    sheet.map(|sheet| callback(&sheet))
 }
 
 /// The removing steps of a link element.
@@ -1126,7 +1086,7 @@ fn fetch_and_process_the_linked_resource(main_thread: &mut MainThread<'_>, link:
     cancel_pending_style_sheet_processing(main_thread, link, UnblockRendering::No);
     if let Some(fetch_controller) = core.fetch_controller.get() {
         // SAFETY: The element keeps its fetch controller alive.
-        unsafe { web_html_link_element_stop_fetch(fetch_controller) };
+        unsafe { web_fetch_controller_stop(fetch_controller) };
         core.fetch_controller.clear();
         script::script_blocking_style_sheet_set_remove(link.document(), link);
     }
@@ -1317,8 +1277,7 @@ fn contributes_a_script_blocking_style_sheet(main_thread: &mut MainThread<'_>, l
 
 /// AD-HOC: Once the document has been rendered, a style sheet that loads no longer stops it from rendering.
 fn holds_first_rendering(link: NodeRef) -> bool {
-    // SAFETY: The document is live.
-    !unsafe { web_html_link_element_document_has_been_rendered(link.document()) }
+    !link.document().document_core().has_been_rendered()
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet:linked-resource-fetch-setup-steps
@@ -1377,51 +1336,22 @@ pub struct LinkedResource<'a> {
     pub mime_type: Option<MimeType>,
     pub is_cors_same_origin: bool,
     pub is_same_origin_with_document: bool,
-    /// A ReferrerPolicy::ReferrerPolicy.
-    pub referrer_policy: u8,
+    pub referrer_policy: ReferrerPolicy,
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics.html#process-the-linked-resource
 pub fn process_the_linked_resource(cx: impl OnMainThread, link: &NodeCell, resource: LinkedResource<'_>) {
     let (mut main_thread, link) = bindings::main_thread_and_node(cx, link);
     let core = link_core(&link);
-    if core.has_link_type(LINK_TYPE_ICON) {
-        process_the_linked_icon_resource(link, &resource);
-    } else if core.has_link_type(LINK_TYPE_STYLESHEET) {
+    if core.has_link_type(LINK_TYPE_STYLESHEET) {
         process_the_linked_stylesheet_resource(&mut main_thread, link, resource);
-    }
-}
-
-/// AD-HOC: The spec is underspecified for fetching and processing rel="icon". See:
-///         https://github.com/whatwg/html/issues/1769
-fn process_the_linked_icon_resource(link: NodeRef, resource: &LinkedResource<'_>) {
-    let Some(body_bytes) = resource.body_bytes else {
-        return;
-    };
-    let response_url = resource.url_list.last().unwrap_or(resource.request_url);
-    let mime_type = resource
-        .mime_type
-        .as_ref()
-        .map_or_else(String::new, MimeType::serialize);
-    // SAFETY: The link is live, and the URLs and strings are lent for the call.
-    unsafe {
-        web_html_link_element_decode_icon(
-            link,
-            ak::Span::new(body_bytes),
-            &RustUrl::from_url(resource.request_url),
-            &RustUrl::from_url(response_url),
-            ak::Span::new(mime_type.as_bytes()),
-            link_core(&link).current_fetch_generation.get(),
-        );
     }
 }
 
 struct ParsedStyleSheetSteps {
     fetch_generation: u64,
-    location: Url,
-    base_url: Url,
+    source: StyleSheetSource,
     origin_clean: bool,
-    referrer_policy: u8,
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet:process-the-linked-resource
@@ -1493,41 +1423,48 @@ fn process_the_linked_stylesheet_resource(
         //     2. Otherwise, return the document's character encoding. [DOM]
         let environment_encoding = attribute(as_element(main_thread, link), ak::fly_string_raw!("charset"))
             .and_then(|charset| get_an_encoding(charset.units()))
-            .or_else(|| document.document_object().encoding())
-            .unwrap_or_default();
-        let mime_type_charset = resource
-            .mime_type
-            .as_ref()
-            .and_then(|mime_type| mime_type.parameters().find(|(name, _)| *name == "charset"))
-            .map_or("", |(_, charset)| charset);
-
+            .or_else(|| document.document_object().encoding());
         // The sheet's relative URLs resolve against the URL the sheet was fetched from, after any redirect; its
         // location stays the URL it was linked at.
         let (Some(location), Some(base_url)) = (resource.url_list.first(), resource.url_list.last()) else {
             unreachable!("a response with a body has a URL");
         };
-        let steps = Box::new(ParsedStyleSheetSteps {
+        let steps = ParsedStyleSheetSteps {
             fetch_generation,
-            location: location.clone(),
-            base_url: base_url.clone(),
+            source: StyleSheetSource {
+                location: Some(location.clone()),
+                base_url: Some(base_url.clone()),
+                requested_url: None,
+                fetched_referrer_policy: Some(resource.referrer_policy),
+            },
             origin_clean: resource.is_cors_same_origin,
-            referrer_policy: resource.referrer_policy,
-        });
+        };
         core.set(LINK_STYLE_SHEET_PROCESSING_PENDING, true);
-        // SAFETY: The link is live, the bytes are lent for the call, and C++ takes the steps.
-        if unsafe {
-            web_html_link_element_parse_style_sheet(
-                link,
-                ak::Span::new(body_bytes),
-                ak::Span::new(environment_encoding.as_bytes()),
-                ak::Span::new(mime_type_charset.as_bytes()),
-                Box::into_raw(steps).cast(),
-            )
-        } {
-            return;
-        }
-        ak::dbgln!("Failed to decode CSS file: {}", base_url.as_str());
-        core.set(LINK_STYLE_SHEET_PROCESSING_PENDING, false);
+        // SAFETY: The steps run on the main thread.
+        let cx = unsafe { OnMainThreadByContract::new() };
+        let sheet = FetchedStyleSheet::new(
+            cx,
+            document.cell(),
+            environment_encoding,
+            resource.mime_type.as_ref(),
+            body_bytes,
+        );
+        let (link, document) = (root_node(link), root_node(document));
+        run_on_thread_pool(
+            || sheet.parse(),
+            move |parse| {
+                // SAFETY: The event loop runs this on the main thread, where no code holds a borrow of a node.
+                let cx = unsafe { OnMainThreadByContract::new() };
+                style_sheet_parsed(
+                    &mut bindings::main_thread(cx),
+                    rooted_node(&link),
+                    rooted_node(&document),
+                    parse,
+                    steps,
+                );
+            },
+        );
+        return;
     }
 
     // 5. Otherwise, fire an event named error at element.
@@ -1551,13 +1488,12 @@ fn associate_an_empty_style_sheet(main_thread: &mut MainThread<'_>, link: NodeRe
         let href = attribute_value(main_thread, link, ak::fly_string_raw!("href"));
         document.document_object().encoding_parse_url(href.as_units())
     });
-    let location = location.as_ref().map(RustUrl::from_url);
-    // SAFETY: The document is live, the URL is lent for the call, and C++ returns a live sheet with a reference to its
-    //         state, which the link takes over.
-    let sheet = unsafe {
-        let sheet = web_html_link_element_create_empty_style_sheet(document, location.as_ref());
-        ScopeSheet::adopt(sheet.cast::<NativeStyleSheet>().as_ref())
+    let source = StyleSheetSource {
+        location,
+        ..StyleSheetSource::default()
     };
+    let rules = NativeRuleList::new(Vec::new(), None);
+    let sheet = ScopeSheet::create(Some(document), rules, MediaList::default(), source);
     associate_style_sheet(link, sheet, resource.is_cors_same_origin);
 }
 
@@ -1605,27 +1541,18 @@ fn style_sheet_parsed(
         }
 
         // 1. Create a CSS style sheet with the following properties:
-        // NB: process_the_linked_stylesheet_resource() has the properties. The sheet records its referrer policy as it
-        //     is created, before its imports start to load.
-        // SAFETY: The document is live, C++ takes the parse, the URLs are lent for the call, and C++ returns a live
-        //         sheet with a reference to its state, which the link takes over.
-        let sheet = unsafe {
-            let sheet = web_html_link_element_create_style_sheet(
-                document,
-                Arc::into_raw(parse).cast(),
-                &RustUrl::from_url(&steps.location),
-                &RustUrl::from_url(&steps.base_url),
-                steps.referrer_policy,
-            );
-            ScopeSheet::adopt(sheet.cast::<NativeStyleSheet>().as_ref())
-        };
+        // NB: process_the_linked_stylesheet_resource() has the properties. The sheet has its source as it is created,
+        //     before its imports start to load, which resolve against it.
+        parse.report_errors();
+        let rules = NativeRuleList::from_parsed(parse);
+        let sheet = ScopeSheet::create(Some(document), rules, MediaList::default(), steps.source);
         let sheet_ref = sheet.retained();
         associate_style_sheet(link, sheet, steps.origin_clean);
 
         // NB: The sheet has to be associated before its critical subresources (@import rules)
         //     get fetched. Wait for them before firing load and unblocking scripts.
-        let loading_state = style_element::loading_state(&sheet_ref);
-        if loading_state == LOADING_STATE_LOADING {
+        let loading_state = sheet_imports::loading_state(&sheet_ref);
+        if loading_state == sheet_imports::LoadingState::Loading {
             core.fetch_generation_waiting_for_critical_subresources
                 .set(Some(steps.fetch_generation));
             return;
@@ -1634,7 +1561,7 @@ fn style_sheet_parsed(
         // 2. Fire an event named load at element.
         // INTEROP: Other browsers fire error instead when an import failed, including before the
         //          sheet was associated with the link.
-        let event_type = if loading_state == LOADING_STATE_ERROR {
+        let event_type = if loading_state == sheet_imports::LoadingState::Error {
             ERROR
         } else {
             LOAD
@@ -1671,16 +1598,24 @@ fn finish_processing_the_linked_stylesheet_resource(
     core.set(LINK_STYLE_SHEET_PROCESSING_PENDING, false);
 
     if let Some(sheet) = core.loaded_style_sheet.get() {
-        let loading_state = style_element::loading_state(&sheet);
-        if loading_state == LOADING_STATE_LOADED || loading_state == LOADING_STATE_ERROR {
-            finished_loading_critical_subresources(main_thread, link, loading_state == LOADING_STATE_ERROR);
+        let loading_state = sheet_imports::loading_state(&sheet);
+        if loading_state.is_over() {
+            finished_loading_critical_subresources(
+                main_thread,
+                link,
+                loading_state == sheet_imports::LoadingState::Error,
+            );
         }
     } else {
         core.stop_delaying_document_load_event();
     }
 }
 
-fn finished_loading_critical_subresources(main_thread: &mut MainThread<'_>, link: NodeRef, any_failed: bool) {
+pub(crate) fn finished_loading_critical_subresources(
+    main_thread: &mut MainThread<'_>,
+    link: NodeRef,
+    any_failed: bool,
+) {
     let core = link_core(&link);
     // NB: The style sheet of an older fetch stays associated until a newer fetch's response is processed. That newer
     //     fetch owns the document load event delayer, so the old sheet's imports must not release it.
@@ -1741,85 +1676,55 @@ pub fn did_stop_fetch(cx: impl OnMainThread, link: &NodeCell) {
     stop_blocking_on_style_sheet(&mut main_thread, link, UnblockRendering::Yes);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_link_element_finished_loading_critical_subresources(link: EntryNode<'_>, any_failed: bool) {
-    let (mut main_thread, link) = link.enter();
-    finished_loading_critical_subresources(&mut main_thread, link, any_failed);
-}
-
-/// Runs `steps` with `parse`, the ParsedStyleSheet that `link` loaded for `loaded_document`, and takes both.
+/// Sets the icon of `link` to `icon`, which was decoded for the fetch of `fetch_generation`, or to none where decoding
+/// failed. Returns false where the fetch no longer matters.
 ///
 /// # Safety
 ///
-/// As for [`rust_html_link_element_finished_loading_critical_subresources`], and `loaded_document` must be a live
-/// document, `parse` a parse that the caller gives up, and `steps` those that web_html_link_element_parse_style_sheet()
-/// was given.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_link_element_style_sheet_parsed(
-    link: EntryNode<'_>,
-    loaded_document: RawNodeRef,
-    parse: *const c_void,
-    steps: *mut c_void,
-) {
-    let (mut main_thread, link) = link.enter();
-    // SAFETY: Guaranteed by the caller.
-    let (parse, steps) = unsafe {
-        (
-            Arc::from_raw(parse.cast::<ParsedStyleSheet>()),
-            Box::from_raw(steps.cast::<ParsedStyleSheetSteps>()),
-        )
-    };
-    style_sheet_parsed(&mut main_thread, link, loaded_document, parse, *steps);
-}
-
-/// # Safety
-///
-/// `steps` must be steps that web_html_link_element_parse_style_sheet() was given, which this takes ownership of.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_link_element_drop_parsed_style_sheet_steps(steps: *mut c_void) {
-    // SAFETY: Guaranteed by the caller.
-    drop(unsafe { Box::from_raw(steps.cast::<ParsedStyleSheetSteps>()) });
-}
-
-/// Sets the icon of `link` to `favicon`, the HTML::Favicon decoded for the fetch of `fetch_generation`, or to none
-/// where decoding failed. Returns false where the fetch no longer matters.
-///
-/// # Safety
-///
-/// `favicon` must be a live HTML::Favicon.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_link_element_icon_decoded(
-    link: EntryNode<'_>,
-    favicon: Option<NonNull<c_void>>,
+/// `icon` must be a live cell.
+pub unsafe fn set_icon(
+    cx: impl OnMainThread,
+    link: &NodeCell,
+    icon: Option<NonNull<c_void>>,
     fetch_generation: u64,
 ) -> bool {
-    let (_, link) = link.enter();
+    let link = bindings::node(cx, link);
     let core = link_core(&link);
     if core.current_fetch_generation.get() != fetch_generation || !is_fully_active(link.document()) {
         return false;
     }
-    match favicon {
-        Some(favicon) => core.favicon.set(favicon),
+    match icon {
+        Some(icon) => core.favicon.set(icon),
         None => core.favicon.clear(),
     }
     true
 }
 
-/// The HTML::Favicon that `link`, a link element, loaded, or null where it has none or lacks the icon link type.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_link_element_favicon(link: EntryNode<'_>) -> *mut c_void {
-    let (_, link) = link.enter();
-    let core = link_core(&link);
-    core.favicon
-        .get()
-        .filter(|_| core.has_link_type(LINK_TYPE_ICON))
-        .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+/// The loaded icon, whose link element has the icon keyword and a media attribute that matches the environment, with
+/// the greatest key in the head of `document`, and its element. The last one in tree order of those with equal keys.
+pub fn last_applicable_icon_by_key(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    key: impl Fn(NonNull<c_void>) -> i64,
+) -> Option<(NodeRef, NonNull<c_void>)> {
+    let (mut main_thread, document) = bindings::main_thread_and_node(cx, document);
+    // NOTE: firefox also load favicons outside the head tag, which is against spec (see table 4.6.7)
+    crate::html::title::head_element(document)?
+        .descendants()
+        .filter(is_icon_link)
+        .filter_map(|link| Some((link, link_core(&link).favicon.get()?)))
+        .filter(|(link, _)| media_attribute_matches_environment(&mut main_thread, *link))
+        .max_by_key(|(_, icon)| key(*icon))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_link_element_has_icon_link_type(link: EntryNode<'_>) -> bool {
-    let (_, link) = link.enter();
-    link_core(&link).has_link_type(LINK_TYPE_ICON)
+fn is_icon_link(node: &NodeRef) -> bool {
+    node.class_id() == NodeClassId::HTMLLinkElement && link_core(node).has_link_type(LINK_TYPE_ICON)
+}
+
+pub fn has_link_with_icon_keyword(cx: impl OnMainThread, document: &NodeCell) -> bool {
+    bindings::node(cx, document)
+        .descendants()
+        .any(|node| is_icon_link(&node))
 }
 
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#implicitly-potentially-render-blocking

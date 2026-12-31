@@ -9,8 +9,7 @@
 //! host's side of the mirror.
 
 use super::bridge::{
-    FfiElementArrival, FfiFeatureKind, FfiFeatureValueKind, FfiLocalFeatureDelta, FfiStateDelta, FfiStateFact,
-    FfiTreeDelta, FfiTreeRelations,
+    FfiElementArrival, FfiFeatureKind, FfiFeatureValueKind, FfiLocalFeatureDelta, FfiTreeDelta, FfiTreeRelations,
 };
 use super::dom_tree_relations::{
     PreviousSiblings, arrived_element_at_or_after, arrived_element_at_or_before, dom_order_link_of, relations_of,
@@ -19,6 +18,7 @@ use super::dom_tree_relations::{
 use super::engine_calls::EngineWrite;
 use super::host_atoms;
 use super::index::{AttributeFact, StyleAtomID};
+use super::input_types::StateFact;
 use super::presentational_hints::republish_presentational_hints;
 use super::projection_writes::ElementArrivalFacts;
 use super::tree::StyleNodeID;
@@ -251,7 +251,7 @@ pub(crate) fn published_host(element: &NodeRef) -> Option<(&DocumentHost, StyleN
 
 /// Stages `element` taking the value `new_value` of the state `fact`, where its initial features are published, and
 /// otherwise notes it of an element that may wait in a display:none subtree.
-pub(crate) fn record_element_state_changed(element: NodeRef, fact: FfiStateFact, new_value: bool) {
+pub(crate) fn record_element_state_changed(element: NodeRef, fact: StateFact, new_value: bool) {
     let Some((host, node)) = published_host(&element) else {
         super::arrivals::record_waiting_element_state_changed(element, fact as u8);
         return;
@@ -259,11 +259,10 @@ pub(crate) fn record_element_state_changed(element: NodeRef, fact: FfiStateFact,
     let memo = host.engine_memo();
     memo.arrivals
         .request_frame_for_first_recorded_input(host, element.document(), false);
-    memo.projection.borrow_mut().writes().record_ffi_state(&FfiStateDelta {
-        node: node.raw(),
-        fact,
-        new_value,
-    });
+    memo.projection
+        .borrow_mut()
+        .writes()
+        .record_state(node, fact, new_value);
 }
 
 /// Stages whether `element` is now `:empty`, where `changing_child` went from counting towards its text as
@@ -346,12 +345,10 @@ pub(crate) fn record_element_custom_states_changed(_: &mut MainThread<'_>, eleme
     let Some((host, node)) = published_host(&element) else {
         return;
     };
-    let atoms: Vec<StyleAtomID> = custom_states::with_custom_states(element, |states| {
-        states
-            .iter()
-            // SAFETY: The state is live for the call.
-            .map(|state| unsafe { host_atoms::intern(host, state.raw_identity()) })
-            .collect()
+    let mut atoms: Vec<StyleAtomID> = Vec::new();
+    custom_states::for_each_matched_custom_state(element, |state| {
+        // SAFETY: The state is live for the call.
+        atoms.push(unsafe { host_atoms::intern(host, state.raw_identity()) });
     });
     host.engine_memo()
         .projection
@@ -535,7 +532,7 @@ pub(crate) fn record_element_attribute_changed(
         _ => false,
     };
     if sizes_replaced_content {
-        arrival_walk::publish_replaced_content_input(element);
+        super::replaced_content::record_replaced_content_input(main_thread, element);
     }
 
     // A table's border and cellpadding attributes move its cells' border and padding hints.
@@ -658,8 +655,16 @@ impl<'h> ElementArrivals<'h> {
             .borrow_mut()
             .writes()
             .record_element_arrival(node, &arrival, &facts, custom_states, relations);
-        if arrival.associated_pseudo_kind_plus_one != 0 {
-            memo.note_backing_element(node);
+        match arrival.associated_pseudo_kind_plus_one.checked_sub(1) {
+            Some(kind) if super::publication::pseudo_kind::is_named_view_transition(kind) => {
+                let name = crate::dom::view_transition_tree::view_transition_name(element.node().into())
+                    .expect("an element standing for a named view transition pseudo-element has a name");
+                // SAFETY: The element holds the name.
+                let name = unsafe { super::host_atoms::intern(host, name.raw_identity()) };
+                memo.note_view_transition_name(node, name);
+            }
+            Some(kind) if !super::publication::pseudo_kind::is_view_transition(kind) => memo.note_backing_element(node),
+            _ => {}
         }
         // The engine finds an element by its ID as it is written, in every mode.
         if let Some(name) = id_name {

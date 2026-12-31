@@ -1,0 +1,8 @@
+Harness status: OK
+
+Found 3 tests
+
+3 Pass
+Pass	The specified CSS Animations work on view transition pseudos.
+Pass	The specified CSS Animations and script animations work on view transition pseudos
+Pass	The specified CSS Animations are removed if setting display:none.

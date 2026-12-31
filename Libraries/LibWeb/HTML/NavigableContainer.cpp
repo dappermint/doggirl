@@ -10,10 +10,7 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibURL/Origin.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentLoading.h>
-#include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -37,7 +34,6 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
-#include <LibWebCommon/MimeSniff/MimeType.h>
 
 namespace Web::HTML {
 
@@ -142,8 +138,7 @@ void swap_content_navigable_to_remote(Badge<Page>, NavigableContainer& container
     }
     set_content_navigable(container, remote_navigable);
     remote_navigable->give_natural_size_to_container();
-    container.publish_dom_paint_facts();
-    container.set_needs_repaint();
+    DOM::RustFFI::rust_html_content_navigable_changed(&container);
 
     local_navigable.set_container(nullptr);
     local_navigable.set_delaying_load_events(false);
@@ -160,8 +155,7 @@ void swap_content_navigable_to_local(Badge<Page>, NavigableContainer& container,
     VERIFY(remote_navigable.provisional_navigable().ptr() == &navigable);
 
     set_content_navigable(container, navigable);
-    container.publish_dom_paint_facts();
-    container.set_needs_repaint();
+    DOM::RustFFI::rust_html_content_navigable_changed(&container);
 
     remote_navigable.set_container(nullptr);
 }
@@ -373,17 +367,6 @@ PermissionsPolicy::PermissionsPolicy create_a_permissions_policy(GC::Ptr<Navigab
     return PermissionsPolicy::create_a_permissions_policy_for_a_navigable(PermissionsPolicy::NavigableContainerPolicyInputs { node_document.permissions_policy(), node_document.origin(), container_policy }, origin);
 }
 
-Optional<CSS::SizeWithAspectRatio> natural_size_of_shown_content_document(NavigableContainer const& container)
-{
-    Layout::RustFFI::FfiNaturalSize natural_size {};
-    if (!DOM::RustFFI::rust_html_navigable_container_natural_size_of_shown_content_document(&container, &natural_size))
-        return {};
-    CSS::SizeWithAspectRatio size { natural_size.width, natural_size.height, {} };
-    if (natural_size.has_aspect_ratio)
-        size.aspect_ratio = CSSPixelFraction { natural_size.aspect_ratio_numerator, natural_size.aspect_ratio_denominator };
-    return size;
-}
-
 CSSPixelRect content_navigable_viewport_rect(NavigableContainer const& container, Layout::Node const& layout_node)
 {
     Layout::RustFFI::FfiNaturalSize natural_size {};
@@ -442,12 +425,6 @@ HTML::LocalNavigable* web_html_create_and_initialize_a_child_navigable(Node* nod
     return navigable.ptr();
 }
 
-void web_html_navigable_container_content_navigable_changed(Node* container)
-{
-    container->publish_dom_paint_facts();
-    container->set_needs_repaint();
-}
-
 void web_html_append_the_steps_for_creating_a_child_navigable(Node* node, HTML::LocalNavigable* raw_navigable)
 {
     auto& container = as<HTML::NavigableContainer>(*node);
@@ -502,35 +479,6 @@ void web_html_invoke_webdriver_bidi_navigable_destroyed(Node* container, HTML::N
 {
     if (WebDriver::BiDi::is_active())
         WebDriver::BiDi::navigation_event(*navigable, "browsingContext.contextDestroyed"sv, {}, container->document().url());
-}
-
-void* web_html_embed_or_object_observe_document_activity(Node* element)
-{
-    auto observer = DocumentObserver::create(element->document());
-    auto steps_for = [&](bool became_active) {
-        return GC::create_function<void()>(GC::Heap::the(), GC::captures(*element, became_active), [](Node& element, auto& became_active) {
-            rust_html_embed_or_object_document_activity_changed(&element, became_active);
-        });
-    };
-    observer->set_document_became_active(steps_for(true));
-    observer->set_document_became_inactive(steps_for(false));
-    return observer.ptr();
-}
-
-void web_html_element_retarget_document_observer(Node* element, void* observer)
-{
-    static_cast<DocumentObserver*>(observer)->retarget_for_adoption(element->document());
-}
-
-void web_html_embed_or_object_natural_size_changed(Node* element)
-{
-    CSS::record_element_replaced_content_input(as<Element>(*element));
-    element->set_needs_layout_update(RustFFI::LayoutUpdateReason::EmbeddedDocumentResized);
-}
-
-bool web_html_can_load_document_with_essence(ReadonlyBytes essence)
-{
-    return can_load_document_with_type(*MimeSniff::MimeType::parse(StringView { essence }));
 }
 
 }

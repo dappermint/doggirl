@@ -64,6 +64,7 @@ use crate::fetch::response::is_ok_status;
 use crate::html::cors_setting_attribute::{
     CORSSettingAttribute, cors_setting_attribute_from_keyword, cors_settings_attribute_credentials_mode,
 };
+use crate::html::favicon::process_the_linked_icon_resource;
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::{
     OnFetchScriptComplete, create_a_potential_cors_request, fetch_a_modulepreload_module_script_graph,
@@ -146,10 +147,7 @@ fn device_pixel_ratio(environment: &CppEnvironmentSettingsObject) -> f64 {
 }
 
 fn fire_an_event(element: &CppElement, name: &str) {
-    // SAFETY: The element is live, and is an EventTarget whose cell starts where the element's does, as EventTarget is
-    //         its primary base class.
-    let event_target = unsafe { CppEventTarget::from_raw(element.as_ptr()) };
-    event_target.dispatch_event(Event::create(name, false, false, false));
+    CppEventTarget::of_node(element.cell()).dispatch_event(Event::create(name, false, false, false));
 }
 
 fn fetch_generation_of(el: &CppElement) -> u64 {
@@ -410,9 +408,8 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
         &el.relevant_settings_object(),
         &materialize(&request),
         &FetchAlgorithms {
-            body_intent: BodyIntent::ConsumeForCallback,
-            process_response: None,
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+            ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
         },
         UseParallelQueue::No,
     );
@@ -430,7 +427,7 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
 
 impl ProcessResponseConsumeBody for DefaultFetch {
     /// Step 6 of https://html.spec.whatwg.org/multipage/semantics.html#default-fetch-and-process-the-linked-resource
-    fn process_response(&self, _vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // "if, since the resource in question was fetched, it has become appropriate to fetch it again"
         if self.fetch_generation != fetch_generation_of(&self.element) {
             return;
@@ -466,9 +463,13 @@ impl ProcessResponseConsumeBody for DefaultFetch {
             is_same_origin_with_document: described
                 .url()
                 .is_some_and(|url| self.element.document().origin().is_same_origin(&url.origin())),
-            referrer_policy: response.parse_referrer_policy() as u8,
+            referrer_policy: response.parse_referrer_policy().to_record(),
         };
-        link::process_the_linked_resource(self.element.on_main_thread(), self.element.cell(), resource);
+        if link_types_of(self.element.on_main_thread(), self.element.cell()) & LINK_TYPE_ICON != 0 {
+            process_the_linked_icon_resource(vm, &self.element, self.fetch_generation, &resource);
+        } else {
+            link::process_the_linked_resource(self.element.on_main_thread(), self.element.cell(), resource);
+        }
     }
 }
 
@@ -671,9 +672,8 @@ fn fetch_and_process_the_linked_prefetch_resource(vm: &Vm, el: &CppElement) {
         &el.relevant_settings_object(),
         &materialize(&request),
         &FetchAlgorithms {
-            body_intent: BodyIntent::ConsumeForCallback,
-            process_response: None,
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, process_prefetch_response)),
+            ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
         },
         UseParallelQueue::No,
     );
@@ -834,9 +834,8 @@ fn preload(vm: &Vm, options: &mut LinkProcessingOptions, process_response: Optio
         &options.environment,
         &materialize(&request),
         &FetchAlgorithms {
-            body_intent: BodyIntent::ConsumeForCallback,
-            process_response: None,
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+            ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
         },
         UseParallelQueue::No,
     );

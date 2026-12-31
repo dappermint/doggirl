@@ -20,7 +20,6 @@
 #include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/DOM/ChildNode.h>
 #include <LibWeb/DOM/ElementData.h>
-#include <LibWeb/DOM/NonDocumentTypeChildNode.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/QualifiedName.h>
 #include <LibWeb/Export.h>
@@ -49,14 +48,9 @@ enum class ScrollLogicalPosition : u8;
 
 namespace Web::DOM {
 
-enum class ScrollIntoViewMode : u8 {
-    Always,
-    IfNeeded,
-};
-
-// Scrolls the element into view as scrollIntoView() does, or where it is null, scrolls the target range into view, see
+// Scrolls the element into view as scrollIntoView() does, see
 // Bindings/Rust/src/html/navigable_scrolling/scroll_into_view.rs.
-extern "C" void web_dom_scroll_into_view(Node*, AbstractRange const*, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_, ScrollIntoViewMode = ScrollIntoViewMode::Always);
+extern "C" void web_dom_scroll_into_view(Node&, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_);
 
 // NB: For callers outside LibWeb, which cannot link against an export of the Rust crates directly.
 WEB_API void scroll_element_into_view(Element&, Bindings::ScrollBehavior, Bindings::ScrollLogicalPosition block, Bindings::ScrollLogicalPosition inline_);
@@ -71,17 +65,11 @@ enum class CustomElementState : u8 {
     Custom,
 };
 
-enum class FullscreenRequester : u8 {
-    Bindings,
-    WebDriver,
-};
-
 // NB: libweb_rust defines, allocates and destroys every element whose class is Element, see
 //     Rust/src/dom/element_objects.rs.
 class WEB_API AK_COMPACT_EMPTY_BASES Element
     : public ParentNode
     , public ChildNode<Element>
-    , public NonDocumentTypeChildNode<Element>
     , public Animations::Animatable {
     GC_CELL(Element, ParentNode);
 
@@ -128,16 +116,8 @@ public:
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
 
-    // A filter over the local names of the attributes and the classes of this element and its descendants: a name whose
-    // bit is clear is on none of them. Bits are only ever added, so a name may keep its bit after it is last removed.
-    static u64 name_filter_bit(Utf16FlyString const& name) { return 1ull << (name.hash() % 64); }
-    u64 subtree_name_filter() const { return m_element_core.subtree_name_filter; }
-    void add_to_subtree_name_filter(u64 bits);
-
     GC::Ptr<NamedNodeMap const> attributes() const;
     GC::Ptr<NamedNodeMap> attributes();
-
-    GC::Ref<DOMTokenList> class_list();
 
     int client_top() const;
     int client_left() const;
@@ -153,8 +133,6 @@ public:
 
     // Tells the hover of the render clock what link this element is, as its href or style node changed.
     void record_style_environment_change();
-
-    void set_inline_style_declarations_from_text(Utf16View text, bool text_is_value);
 
     [[nodiscard]] bool has_custom_highlight_styles() const;
 
@@ -216,11 +194,6 @@ public:
     // The element's own declarations, without making their CSSOM object; null if it has none.
     CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
     bool has_inline_style_declarations() const;
-    void set_inline_style(GC::Ptr<CSS::CSSStyleProperties>);
-    void prepare_for_inline_style_change();
-    bool can_defer_inline_style_attribute_update() const;
-    void did_update_inline_style();
-    void clone_inline_style_from(Element const&);
 
     GC::Ref<CSS::CSSStyleProperties> style();
 
@@ -230,12 +203,10 @@ public:
     Optional<Utf16String> inner_html() const;
     // NB: False if the steps threw.
 
-    void request_fullscreen(GC::Ptr<WebIDL::Promise>, FullscreenRequester = FullscreenRequester::Bindings);
+    void request_fullscreen_for_webdriver(GC::Ref<WebIDL::Promise>);
 
     // https://fullscreen.spec.whatwg.org/#fullscreen-flag
     bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
-
-    bool is_picture_in_picture_element() const;
 
     // NB: Empty if the steps threw.
     Optional<Utf16String> outer_html() const;
@@ -243,8 +214,6 @@ public:
     bool set_outer_html(Utf16String const& html);
 
     bool is_focused() const;
-
-    bool is_being_activated() const { return has_element_state_flag(RustFFI::ELEMENT_STATE_BEING_ACTIVATED); }
 
     bool is_document_element() const;
 
@@ -273,8 +242,6 @@ public:
     bool style_depends_on_viewport_metrics() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS); }
     bool style_depends_on_size_container_query() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY); }
     bool is_size_query_container() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER); }
-
-    bool child_style_uses_tree_counting_function() const { return has_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
 
@@ -322,28 +289,7 @@ public:
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
 
-    // https://drafts.csswg.org/css-position-4/#in-the-top-layer
-    // An element el is in the top layer if el is contained in its node document’s top layer
-    // but not contained in its node document’s pending top layer removals.
-    // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
-    bool in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_IN_TOP_LAYER; }
-
-    // https://drafts.csswg.org/css-position-4/#render-in-the-top-layer
-    // An element el is rendered in the top layer if el is contained in its node document’s top layer,
-    // FIXME: and el has overlay: auto.
-    // NB: libweb_rust keeps this, see Rust/src/dom/top_layer.rs.
-    bool rendered_in_top_layer() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER; }
-
-    // https://drafts.csswg.org/css-images-4/#element-not-rendered
-    bool not_rendered(Layout::BegunRead const& read) const;
-
-    // https://drafts.csswg.org/css-view-transitions-1/#document-scoped-view-transition-name
-    Optional<Utf16FlyString> document_scoped_view_transition_name();
-
     virtual void initialize_element() { }
-
-    // Whether the element holds a style node whose initial features the style engine has not been told yet.
-    bool initial_style_features_pending() const { return has_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING); }
 
     // The state the element's class keeps in its core, which libweb_rust reads and writes, see
     // Rust/src/dom/element_core.rs.
@@ -352,16 +298,12 @@ public:
     // The RustFFI::HTML_ELEMENT_STATE_* bits of an HTML element.
     u8 html_element_state() const { return m_element_core.html_element_state; }
 
-    bool has_element_core_flag(u8 flag) const { return m_element_core.flags & flag; }
     bool has_element_style_flag(u16 flag) const { return m_element_core.style_flags & flag; }
 
 protected:
     explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
-
-    bool has_element_state_flag(u8 flag) const { return m_element_core.state_flags & flag; }
-    void set_element_state_flag(u8 flag, bool value) { m_element_core.state_flags = static_cast<u8>(value ? (m_element_core.state_flags | flag) : (m_element_core.state_flags & ~flag)); }
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
@@ -373,7 +315,6 @@ protected:
 
 private:
     void synchronize_style_attribute() const;
-    bool style_attribute_is_watched_as_it_changes() const;
     Optional<size_t> find_attribute_index(Utf16FlyString const& qualified_name) const;
     Optional<size_t> find_attribute_index_ns(Optional<Utf16FlyString> const&, Utf16FlyString const& local_name) const;
 
@@ -438,18 +379,5 @@ inline bool Element::has_class(Utf16FlyString const& class_name, CaseSensitivity
 struct RustAttributeHooks {
     static bool trusted_types_compliant_attribute_value(RustFFI::HookException*, Node*, QualifiedName::Impl*, size_t value, size_t* verified_value);
 };
-
-// Calls the libweb_rust predicate `predicate` with the code units of `string`.
-template<bool (*predicate)(u8 const*, u16 const*, size_t)>
-bool call_with_code_units(Utf16View const& string)
-{
-    if (string.has_latin1_storage())
-        return predicate(string.latin1_span().data(), nullptr, string.length_in_code_units());
-    return predicate(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
-}
-
-// https://dom.spec.whatwg.org/#valid-element-local-name
-// NB: libweb_rust runs the algorithm, see Rust/src/dom/qualified_name.rs.
-inline bool is_valid_element_local_name(Utf16View const& name) { return call_with_code_units<RustFFI::rust_dom_is_valid_element_local_name>(name); }
 
 }

@@ -14,9 +14,12 @@ use std::sync::OnceLock;
 use ak::Utf16String;
 use liburl_rust::Url;
 
+use crate::css::style::sheet_imports::StyleSheetImport;
+use crate::css::style_sheet::NativeStyleSheet;
 use crate::dom::dispatch::EventHooks;
 use crate::dom::document_highlights::HighlightRegistryOps;
 use crate::dom::hooks::InlineType;
+use crate::dom::intersection_observation::IntersectionObserverHooks;
 use crate::dom::mutation_observers::MutationObserverHooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_object_hooks::NodeObjectHooks;
@@ -24,16 +27,20 @@ use crate::dom::promise::PromiseHooks;
 use crate::dom::scroll_hooks::ScrollHooks;
 use crate::html::close_watcher::CloseWatcherScriptOps;
 use crate::html::custom_element_registry::CustomElementHooks;
+use crate::html::document_lifecycle::DocumentLifecycleHooks;
 use crate::html::file_input::FileListOps;
 use crate::html::form_submission::EntryListOps;
 use crate::html::image_hooks::ImageHooks;
 use crate::html::key_input_hooks::{ClipboardHooks, PointersHooks};
 use crate::html::link::LinkedResourceSteps;
 use crate::html::media_data::MediaElementOps;
+use crate::html::navigable_container::EmbeddedContentHooks;
 use crate::html::navigation_hooks::NavigationHooks;
+use crate::html::script::{InlineScriptPosition, ScriptElementFetchOptions};
 use crate::html::window_hooks::WindowHooks;
 use crate::page::PageHooks;
 use crate::stage::MainThread;
+use crate::svg::use_element::ResourceDocumentHooks;
 
 /// What the bindings do to keep content from running script that its policies do not allow.
 pub struct SecurityHooks {
@@ -70,24 +77,91 @@ pub struct ScriptHooks {
     ///
     /// `result` must be a live cell that create_an_import_map_parse_result() answered.
     pub register_an_import_map: unsafe fn(element: &NodeCell, result: NonNull<c_void>),
+    /// Fetches a classic script given the CORS setting of the options and the name of an encoding, and marks the
+    /// element as ready given the result.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
+    pub fetch_a_classic_script:
+        fn(element: &NodeCell, url: &Url, options: ScriptElementFetchOptions, encoding: &Utf16String),
+    /// Fetches an external module script graph, whose integrity metadata it resolves first where the options have none,
+    /// and queues a task that marks the element as ready given the result.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
+    pub fetch_an_external_module_script_graph: fn(element: &NodeCell, url: Url, options: ScriptElementFetchOptions),
+    /// Fetches an inline module script graph given the document base URL of the element, and queues a task that marks
+    /// the element as ready given the result.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
+    pub fetch_an_inline_module_script_graph: fn(
+        element: &NodeCell,
+        source_text: Utf16String,
+        position: InlineScriptPosition,
+        options: ScriptElementFetchOptions,
+    ),
+    /// Creates a classic script, an HTML::Script, given the document base URL of the element.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#creating-a-classic-script
+    pub create_a_classic_script: fn(
+        element: &NodeCell,
+        source_text: Utf16String,
+        position: InlineScriptPosition,
+        options: ScriptElementFetchOptions,
+    ) -> NonNull<c_void>,
+    /// Runs a classic script. Runs script.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
+    ///
+    /// # Safety
+    ///
+    /// `script` must be a live HTML::ClassicScript.
+    pub run_a_classic_script: unsafe fn(script: NonNull<c_void>),
+    /// Runs a module script. Runs script.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    ///
+    /// # Safety
+    ///
+    /// `script` must be a live HTML::ModuleScript.
+    pub run_a_module_script: unsafe fn(script: NonNull<c_void>),
 }
 
-/// What the bindings do for the script elements. One of the hooks can run script, so nothing borrowed from the tree may
-/// be held across a call.
+/// What the bindings do for the script elements. Some of the hooks can run script, so nothing borrowed from the tree
+/// may be held across a call.
 pub(crate) fn script_hooks(_main_thread: &mut MainThread<'_>) -> &'static ScriptHooks {
     &bindings_hooks().scripts
+}
+
+/// How the bindings perform a microtask checkpoint, which can run script.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+pub struct MicrotaskHooks {
+    pub perform_a_checkpoint: fn(),
+    /// Performs a microtask checkpoint if the JavaScript execution context stack is empty.
+    pub perform_a_checkpoint_if_no_script_runs: fn(),
+    /// Performs a microtask checkpoint with the JavaScript execution context stack set aside, as spinning the event
+    /// loop does.
+    pub perform_a_checkpoint_outside_of_script: fn(),
+}
+
+/// How the bindings perform a microtask checkpoint. The hooks can run script, so nothing borrowed from the tree may be
+/// held across a call.
+pub(crate) fn microtask_hooks(_main_thread: &mut MainThread<'_>) -> &'static MicrotaskHooks {
+    &bindings_hooks().microtasks
 }
 
 pub struct BindingsHooks {
     pub clipboard: ClipboardHooks,
     pub close_watchers: CloseWatcherScriptOps,
     pub custom_elements: CustomElementHooks,
+    /// Discards the fetches that the speculative HTML parser of the document started.
+    pub discard_speculative_preloads: fn(document: &NodeCell),
+    pub document_lifecycle: DocumentLifecycleHooks,
+    pub embedded_content: EmbeddedContentHooks,
     pub events: EventHooks,
+    /// Fetches the style sheet that the import, which holds the document, imports into the style sheet, and answers
+    /// whether there is one to import.
+    pub fetch_a_style_sheet_import:
+        fn(import: &StyleSheetImport, document: &NodeCell, parent_style_sheet: &NativeStyleSheet) -> bool,
     pub file_lists: FileListOps,
     pub form_submission: EntryListOps,
     pub highlight_registries: HighlightRegistryOps,
     pub images: ImageHooks,
+    pub intersection_observers: IntersectionObserverHooks,
     pub media_elements: MediaElementOps,
+    pub microtasks: MicrotaskHooks,
     pub mutation_observers: MutationObserverHooks,
     pub navigation: NavigationHooks,
     pub node_objects: NodeObjectHooks,
@@ -96,9 +170,12 @@ pub struct BindingsHooks {
     pub promises: PromiseHooks,
     /// Runs the steps for the link element. Can start fetches, and run script.
     pub run_linked_resource_steps: fn(link: &NodeCell, LinkedResourceSteps),
+    pub resource_documents: ResourceDocumentHooks,
     pub scripts: ScriptHooks,
     pub scrolling: ScrollHooks,
     pub security: SecurityHooks,
+    /// Lets go of the responses that the requests of the document share while it loads, as its load has ended.
+    pub stop_sharing_responses: fn(document: &NodeCell),
     pub windows: WindowHooks,
 }
 

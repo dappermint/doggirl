@@ -42,8 +42,6 @@ mod socket;
 mod stats_log;
 #[cfg(target_os = "macos")]
 mod system_trust_macos;
-#[cfg(windows)]
-mod system_trust_windows;
 mod tls;
 
 mod websocket;
@@ -249,10 +247,12 @@ mod entry {
         let guess_mime_type = ffi_options.guess_mime_type;
         let options = Options {
             stats_log,
+            disk_cache_initialization_failed: disk_cache_mode.is_some() && disk_cache.is_none(),
             disk_cache,
             certificate_path: (!certificate_path.is_empty())
                 .then(|| CString::new(certificate_path).ok())
                 .flatten(),
+            waits_for_system_certificates: cfg!(windows),
             is_test_mode: ffi_options.is_test_mode,
             resource_substitutions,
             curl_wakes_all_pending_transfers: ffi_options.curl_wakes_all_pending_transfers,
@@ -282,10 +282,7 @@ mod entry {
         apply_sandbox(ffi_options, &substituted_files, disk_cache_directory.as_deref())?;
 
         #[cfg(windows)]
-        {
-            tls::read_certificates_of_system_ahead();
-            crate::dns::prepare_system_resolver();
-        }
+        crate::dns::prepare_system_resolver();
 
         // SAFETY: The caller promises that the bytes are readable.
         let mach_server_name = unsafe { ffi_options.mach_server_name.to_string() };

@@ -68,9 +68,8 @@ struct Sheet {
     /// Top-level rules, in source order.
     rules: Arc<Vec<RuleID>>,
     rule_order: Arc<OrderMaintenance>,
-    /// Whether `rules` and `rule_order` are the ones the process shares, which documents whose
-    /// sheets hold their rules alike share. An edit copies them first.
-    rules_shared: bool,
+    // The parse can be shared across documents. Hashing both arrays after each CSSOM edit would read the entire sheet.
+    offered_for_sharing: bool,
     attachments: Vec<Attachment>,
     /// Whether the sheet's own conditions currently hold. A sheet whose media does not match
     /// contributes nothing, and a rule inside it can reach no element.
@@ -517,7 +516,7 @@ impl RuleStore {
             origin,
             rules: Arc::default(),
             rule_order: Arc::default(),
-            rules_shared: false,
+            offered_for_sharing: false,
             attachments: Vec::new(),
             conditions_hold: true,
             selectors: SheetSelectors::default(),
@@ -754,6 +753,7 @@ impl RuleStore {
             declarations: None,
         });
 
+        let position = before.map(|before| self.sibling_position(before));
         let siblings = match parent {
             Some(parent) => {
                 let slot = self.ensure_rule_children_slot(parent);
@@ -761,7 +761,7 @@ impl RuleStore {
             }
             None => self.top_level_rules_mut(sheet),
         };
-        match before.and_then(|before| siblings.iter().position(|sibling| *sibling == before)) {
+        match position {
             Some(position) => siblings.insert(position, id),
             None => siblings.push(id),
         }
@@ -924,14 +924,12 @@ impl RuleStore {
             .filter_map(|&(rule, live)| (!live).then_some(rule))
             .collect();
 
-        // OPTIMIZATION: Finding a rule among those of its sheet takes a walk of them. A sheet that loses them all lets
-        //               go of them at once.
         let mut sheets: Vec<SheetID> = departing.iter().map(|rule| self.rules[rule.0 as usize].sheet).collect();
         sheets.sort_unstable();
         sheets.dedup();
         sheets.retain(|sheet| {
             let rules = &self.sheets[sheet.0 as usize].rules;
-            !rules.is_empty() && rules.iter().all(|rule| departing.contains(rule))
+            !rules.is_empty() && rules.len() <= departing.len() && rules.iter().all(|rule| departing.contains(rule))
         });
         for &sheet in &sheets {
             self.detach_every_rule(sheet);
@@ -967,7 +965,19 @@ impl RuleStore {
         true
     }
 
+    fn sibling_position(&self, rule: RuleID) -> usize {
+        let record = &self.rules[rule.0 as usize];
+        let siblings = match record.parent {
+            Some(parent) => self.rule_children(parent),
+            None => self.all_top_level_rules_in_sheet(record.sheet),
+        };
+        siblings
+            .binary_search_by_key(&self.rule_rank(rule), |&other| self.rule_rank(other))
+            .expect("a rule belongs to its sibling list")
+    }
+
     fn detach_rule_subtree(&mut self, rule: RuleID) -> Vec<RuleID> {
+        let position = self.sibling_position(rule);
         let sheet = self.rules[rule.0 as usize].sheet;
         let parent = self.rules[rule.0 as usize].parent;
         let siblings = match parent {
@@ -979,9 +989,7 @@ impl RuleStore {
             }
             None => self.top_level_rules_mut(sheet),
         };
-        if let Some(position) = siblings.iter().position(|sibling| *sibling == rule) {
-            siblings.remove(position);
-        }
+        siblings.remove(position);
 
         let removed = self.rule_subtree(rule);
         self.retire_rules(&removed);
@@ -1000,6 +1008,7 @@ impl RuleStore {
         self.retire_rules(&removed);
         self.rule_order_mut(sheet).remove_all();
         self.sheets[sheet.0 as usize].rules = Arc::default();
+        self.sheets[sheet.0 as usize].offered_for_sharing = false;
     }
 
     fn retire_rules(&mut self, rules: &[RuleID]) {
@@ -1391,6 +1400,18 @@ impl RuleStore {
         self.sheets[sheet.0 as usize].rule_order.relabels()
     }
 
+    pub(super) fn relabeled_rules(&self, sheet: SheetID, previous: Option<u64>) -> Vec<RuleID> {
+        let order = &self.sheets[sheet.0 as usize].rule_order;
+        if previous.is_none() || previous != order.relabels().checked_sub(1) || !self.rule_children.is_empty() {
+            return self.all_rules_in_sheet(sheet);
+        }
+        let (lower, upper) = order.last_relabel();
+        let rules = self.all_top_level_rules_in_sheet(sheet);
+        let start = rules.partition_point(|&rule| self.rule_rank(rule) <= lower);
+        let end = rules.partition_point(|&rule| self.rule_rank(rule) < upper);
+        rules[start..end].to_vec()
+    }
+
     /// The comparable rank of a rule within its sheet.
     #[must_use]
     pub fn rule_rank(&self, rule: RuleID) -> u64 {
@@ -1410,9 +1431,9 @@ impl RuleStore {
             self.rule_versions.share(&process_indexes.rule_version_pages);
             self.rules.share(&process_indexes.rule_record_pages);
             self.native.targets.share(&process_indexes.target_pages);
-            for sheet in self.sheets.iter_mut().filter(|sheet| !sheet.rules_shared) {
+            for sheet in self.sheets.iter_mut().filter(|sheet| !sheet.offered_for_sharing) {
                 process_indexes.share_sheet_rules(&mut sheet.rules, &mut sheet.rule_order);
-                sheet.rules_shared = true;
+                sheet.offered_for_sharing = true;
             }
         }
     }
@@ -1420,14 +1441,12 @@ impl RuleStore {
     /// The top-level rules of `sheet`, to edit, which no other document's sheet holds then.
     fn top_level_rules_mut(&mut self, sheet: SheetID) -> &mut Vec<RuleID> {
         let sheet = &mut self.sheets[sheet.0 as usize];
-        sheet.rules_shared = false;
         Arc::make_mut(&mut sheet.rules)
     }
 
     /// The rule order of `sheet`, to edit, which no other document's sheet holds then.
     fn rule_order_mut(&mut self, sheet: SheetID) -> &mut OrderMaintenance {
         let sheet = &mut self.sheets[sheet.0 as usize];
-        sheet.rules_shared = false;
         Arc::make_mut(&mut sheet.rule_order)
     }
 }

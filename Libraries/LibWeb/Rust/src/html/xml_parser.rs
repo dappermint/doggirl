@@ -7,20 +7,20 @@
 //! The XML parser's tree construction, https://html.spec.whatwg.org/multipage/xhtml.html#xml-parser
 //!
 //! libxml_rust parses a whole document into a tape of rows in document order, which this walks to build the nodes of a
-//! Document, resolving the namespaces of the names. C++ creates the elements, which can be custom elements, and runs
-//! the steps of media and script elements.
+//! Document, resolving the namespaces of the names.
 
-use crate::dom::entry_node::EntryNode;
+use crate::bindings_hooks::microtask_hooks;
 use core::ptr::NonNull;
 
+#[cfg(not(test))]
 use encoding_rs::UTF_8;
-use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
 use libweb_html_tokenizer::entities::named_character_reference_code_points;
 use libxml_rust::tape::kind;
 
 use crate::dom::attributes::release_qualified_name;
 use crate::dom::attributes::{reserve_attributes, set_an_attribute_value};
 use crate::dom::character_data::replace_data;
+use crate::dom::document::create_document;
 use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_element;
 use crate::dom::node::NodeCell;
@@ -48,8 +48,10 @@ use crate::html::custom_element_registry::look_up_a_custom_element_definition;
 use crate::html::custom_element_registry::set_custom_element_registry;
 use crate::html::custom_element_registry::set_keep_custom_element_registry_null;
 use crate::html::link;
+use crate::html::media_data;
+use crate::html::navigable_container::about_blank;
+#[cfg(not(test))]
 use crate::html::parser::set_document_source;
-use crate::html::parser::utf16_view_from_ffi;
 use crate::html::script;
 use crate::html::script::with_parser_changing_children;
 use crate::html::template::template_contents;
@@ -62,8 +64,6 @@ use crate::stage::MainThread;
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
 /// https://html.spec.whatwg.org/multipage/xhtml.html#xml-scripting-support
-/// NB: Laid out as C++'s XMLScriptingSupport.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XmlScriptingSupport {
     Disabled,
@@ -71,16 +71,9 @@ pub enum XmlScriptingSupport {
 }
 
 unsafe extern "C" {
-    /// Sets up the C++ state of `element`, a media element that the parser just created.
-    fn web_xml_parser_did_create_media_element(element: &NodeCell);
-    /// Runs the steps for `element`, a media element that the parser pops off its stack of open elements.
-    fn web_xml_parser_media_element_popped(element: &NodeCell);
     /// Spins the event loop until `document` has no style sheet that is blocking scripts and the "ready to be
     /// parser-executed" flag of `script`, a script element, is set. NB: Can run script.
     fn web_xml_parser_spin_the_event_loop_until_script_is_ready(document: &NodeCell, script: &NodeCell);
-    /// https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
-    fn web_xml_parser_perform_a_microtask_checkpoint();
-    fn web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
 }
 
 /// The rows of a parsed document, and the strings they point into.
@@ -342,10 +335,7 @@ impl<'a> XmlDocumentBuilder<'a> {
         let _registry_root =
             definition_registry.map(|registry| unsafe { libgc_api::ForeignCellRoot::new(registry.cell()) });
         let queue = will_execute_script.then(|| {
-            // SAFETY: This is called on the main thread.
-            unsafe {
-                web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
-            }
+            (microtask_hooks(main_thread).perform_a_checkpoint_if_no_script_runs)();
             push_element_queue(main_thread)
         });
 
@@ -384,8 +374,10 @@ impl<'a> XmlDocumentBuilder<'a> {
         }
 
         if class_id.is_a(NodeClassId::HTMLMediaElement) {
-            // SAFETY: The element is live.
-            unsafe { web_xml_parser_did_create_media_element(element.cell()) };
+            // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+            // When a media element is created by an HTML parser or XML parser, the user agent must set the element's
+            // blocked-on-parser flag to true.
+            (media_data::ops().set_blocked_on_parser)(element.cell());
         }
         self.insert_element(main_thread, open_elements, rows, element, attributes);
         // NB: It only takes its registry once it is inserted, since becoming connected with one would upgrade it.
@@ -473,8 +465,7 @@ impl<'a> XmlDocumentBuilder<'a> {
         // must honor user preferences for automatic text track selection, populate the list of pending text tracks, and
         // set the element's blocked-on-parser flag to false.
         if element.class_id().is_a(NodeClassId::HTMLMediaElement) {
-            // SAFETY: The element is live.
-            unsafe { web_xml_parser_media_element_popped(element.cell()) };
+            (media_data::ops().popped_off_parser_stack)(element.cell());
         }
 
         // When an XML parser with XML scripting support enabled creates a script element, [...]
@@ -484,8 +475,7 @@ impl<'a> XmlDocumentBuilder<'a> {
         }
 
         // the user agent must perform a microtask checkpoint,
-        // SAFETY: The parser runs on the main thread.
-        unsafe { web_xml_parser_perform_a_microtask_checkpoint() };
+        (microtask_hooks(main_thread).perform_a_checkpoint)();
         if self.was_aborted() {
             return;
         }
@@ -577,8 +567,7 @@ impl<'a> XmlDocumentBuilder<'a> {
             // agent must honor user preferences for automatic text track selection, populate the list of pending text
             // tracks, and set the element's blocked-on-parser flag to false.
             if element.class_id().is_a(NodeClassId::HTMLMediaElement) {
-                // SAFETY: The element is live.
-                unsafe { web_xml_parser_media_element_popped(element.cell()) };
+                (media_data::ops().popped_off_parser_stack)(element.cell());
             }
         }
     }
@@ -746,6 +735,7 @@ fn parse_xml_document(
 
 /// Parses `source`, which is UTF-8, into `document` with an XML parser, and records it as the source of the document.
 /// On failure, returns a description of the error.
+#[cfg(not(test))]
 pub(crate) fn parse_document(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
@@ -771,37 +761,6 @@ pub(crate) fn parse_document(
     })
 }
 
-/// Parses the `source` that C++ lends, which is UTF-8, into `document` with an XML parser, keeping comments if
-/// `preserve_comments` says so. On failure, returns false and passes C++ a reference to a description of the error in
-/// `error`.
-///
-/// # Safety
-///
-/// `document` must be a live document and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_xml_parse_document(
-    document: EntryNode<'_>,
-    source: ak::Span<'_, u8>,
-    scripting_support: XmlScriptingSupport,
-    preserve_comments: bool,
-    error: &mut usize,
-) -> bool {
-    let (mut main_thread, document) = document.enter();
-    match parse_document(
-        &mut main_thread,
-        document,
-        source.as_slice(),
-        scripting_support,
-        preserve_comments,
-    ) {
-        Ok(()) => true,
-        Err(message) => {
-            *error = ak::Utf16String::from_utf8(&message).into_raw();
-            false
-        }
-    }
-}
-
 /// Appends the code units `units` to `feed` as UTF-8.
 /// NB: An unmatched surrogate is not an XML character, so a feed that would hold one is not well-formed, and step 7
 ///     of the XML fragment parsing algorithm throws. It has no UTF-8 form for the feed, so this fails instead.
@@ -820,15 +779,20 @@ fn push_units(feed: &mut String, units: ak::Utf16StringUnits<'_>) -> Result<(), 
 }
 
 /// https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-fragments
-/// NB: Steps 3 to 12, given its `target`, the context element `context` and the new Document `document` of the parser.
-///     On failure, returns none and the message of the "SyntaxError" DOMException to throw.
-fn parse_xml_fragment(
+/// NB: `target` is an Element or a DocumentFragment. On failure, returns the message of the "SyntaxError" DOMException
+///     to throw.
+pub(crate) fn parse_xml_fragment(
     main_thread: &mut MainThread<'_>,
     target: NodeRef,
-    context: NodeRef,
-    document: NodeRef,
     input: ak::Utf16View<'_>,
 ) -> Result<NodeRef, String> {
+    // 1. Let context be target if target is an Element; otherwise target's host.
+    // 2. Assert: context is non-null.
+    let context = match target.is_element() {
+        true => target,
+        false => target.host().expect("the target has a host"),
+    };
+
     // 3. Create a new XML parser.
     // NB: The feed is what the parser parses below.
     let mut qualified_name = String::new();
@@ -885,6 +849,7 @@ fn parse_xml_fragment(
 
     // 7. If there is an XML well-formedness or XML namespace well-formedness error, then throw a "SyntaxError"
     //    DOMException.
+    let document = create_document(main_thread, context.document(), NodeClassId::Document, &about_blank());
     let result = parse_xml_document(
         main_thread,
         document,
@@ -947,39 +912,4 @@ fn parse_xml_fragment(
 
     // 12. Return fragment.
     Ok(fragment)
-}
-
-/// Runs steps 3 to 12 of the XML fragment parsing algorithm, given its `target`, the context element `context`, the new
-/// XML Document `document` for the parser, and the `input` that C++ lends. On failure, returns null and passes C++ a
-/// reference to the message of the "SyntaxError" DOMException to throw in `error`.
-/// https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-fragments
-///
-/// # Safety
-///
-/// The nodes must be live, the input live for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_xml_parse_fragment(
-    target: EntryNode<'_>,
-    context: &NodeCell,
-    document: &NodeCell,
-    input: RustFfiHtmlUtf16View,
-    error: &mut usize,
-) -> Option<NonNull<NodeCell>> {
-    let (mut main_thread, target) = target.enter();
-    // SAFETY: The nodes are live, and C++ lends the input for the call.
-    let (target, context, document, input) = unsafe {
-        (
-            target,
-            NodeRef::from_cell(context, &main_thread),
-            NodeRef::from_cell(document, &main_thread),
-            utf16_view_from_ffi(input),
-        )
-    };
-    match parse_xml_fragment(&mut main_thread, target, context, document, input) {
-        Ok(fragment) => Some(NonNull::from(fragment.cell())),
-        Err(message) => {
-            *error = ak::Utf16String::from_utf8(&message).into_raw();
-            None
-        }
-    }
 }

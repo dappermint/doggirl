@@ -15,24 +15,28 @@
 use libhttp_rust::cache::CacheMode;
 
 use super::document_lifecycle::DocumentLifecycleOperation as Operation;
-use super::document_lifecycle::run;
+use super::document_lifecycle::{self, run};
 use super::event_loop::task::TaskSource;
 use super::event_loop::task::queue_a_global_task;
 use super::navigable_container::content_navigable_completely_finished_loading;
 use super::navigable_container::node_navigable;
 use super::the_end;
 use super::title::document_title;
+use super::window_hooks;
+use crate::dom::dispatch::relevant_window;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
 use crate::dom::node_core::DocumentLifecycleFlag;
 use crate::dom::node_ref::NodeRef;
+use crate::html::document_followers;
 use crate::stage::MainThread;
 use crate::svg::animation::begin_timelines_once_loaded;
 
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
 pub(crate) fn make_active(main_thread: &mut MainThread<'_>, document: NodeRef) {
     // 1. Let window be document's relevant global object.
-    run(main_thread, document, Operation::AssociateWindow);
+    let window = relevant_window(main_thread, document.into()).expect("a document that is made active has a Window");
+    document.document_core().set_window(window);
 
     // 2. Set document's browsing context's active document to document.
     document
@@ -42,7 +46,7 @@ pub(crate) fn make_active(main_thread: &mut MainThread<'_>, document: NodeRef) {
         .set_active_document(document);
 
     // 3. Set document's browsing context's WindowProxy's [[Window]] internal slot value to window.
-    run(main_thread, document, Operation::SetActiveWindowOfBrowsingContext);
+    (window_hooks::hooks(main_thread).set_active_window)(document.cell(), window.cell());
 
     if let Some(navigable) = node_navigable(document) {
         run(main_thread, document, Operation::TellBrowserDocumentIsActiveInNavigable);
@@ -75,7 +79,7 @@ pub(crate) fn make_active(main_thread: &mut MainThread<'_>, document: NodeRef) {
         run(main_thread, document, Operation::ReportDeferredFinishedLoading);
     }
     if !core.observers_consider_document_fully_active().replace(true) {
-        run(main_thread, document, Operation::TellObserversDocumentBecameActive);
+        document_followers::document_became_active(main_thread, document);
     }
 }
 
@@ -134,6 +138,7 @@ pub(crate) fn completely_finish_loading(main_thread: &mut MainThread<'_>, docume
         content_navigable_completely_finished_loading(main_thread, container);
     }
 
+    (document_lifecycle::hooks(main_thread).did_completely_finish_loading)(document.cell());
     run(main_thread, document, Operation::ReportCompletelyFinishedLoading);
     run(main_thread, document, Operation::TellObserversDocumentCompletelyLoaded);
 }

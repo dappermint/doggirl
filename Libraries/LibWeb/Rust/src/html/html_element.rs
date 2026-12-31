@@ -13,12 +13,12 @@
 use crate::css::state_invalidation::invalidate_after_form_control_left;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_disabled_state;
-use crate::dom::entry_node::EntryNode;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16StringUnits;
 
+use crate::css::selector::PseudoElementType;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::cssom_view::document_element;
@@ -31,8 +31,9 @@ use crate::dom::element_core::ELEMENT_HAS_CONTENT_EDITABLE_STATE;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
+use crate::dom::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_AUTOCAPITALIZE_AND_AUTOCORRECT_INHERITING;
-use crate::dom::element_kind_facts::ladybird_html_element_categories;
+use crate::dom::element_kind_facts::HTML_ELEMENT_IS_DEVOLVABLE_WIDGET;
 use crate::dom::event_handlers::global_event_handler_attribute_change_steps;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -41,6 +42,7 @@ use crate::dom::prefix::CONTENT_EDITABLE_STATE_FALSE;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_INHERIT;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_TRUE;
+use crate::dom::pseudo_element::associated_shadow_host_pseudo_element;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::strings::BorrowedString;
@@ -53,6 +55,7 @@ use crate::html::form_owner::is_form_associated_element;
 use crate::html::html_or_svg_element;
 use crate::html::inertness;
 use crate::html::inertness::InertnessUpdate;
+use crate::html::input_state;
 use crate::html::link::blocking_tokens_contain_render;
 use crate::html::link::is_potentially_render_blocking;
 use crate::html::microsyntaxes::parse_non_negative_integer_units;
@@ -175,9 +178,7 @@ fn first_html_element_ancestor(element: NodeRef) -> Option<NodeRef> {
 /// Whether `element` is an autocapitalize-and-autocorrect inheriting element.
 /// https://html.spec.whatwg.org/multipage/forms.html#category-autocapitalize
 fn is_autocapitalize_and_autocorrect_inheriting(element: NodeRef) -> bool {
-    ladybird_html_element_categories[element.class_id().index()]
-        & HTML_ELEMENT_IS_AUTOCAPITALIZE_AND_AUTOCORRECT_INHERITING
-        != 0
+    HTML_ELEMENT_CATEGORIES[element.class_id().index()] & HTML_ELEMENT_IS_AUTOCAPITALIZE_AND_AUTOCORRECT_INHERITING != 0
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#translation-mode
@@ -894,14 +895,6 @@ pub(crate) fn computed_heading_offset(main_thread: &MainThread<'_>, element: Nod
     offset
 }
 
-/// Runs the click() method steps for `element`, an HTML element.
-/// https://html.spec.whatwg.org/multipage/interaction.html#dom-click
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_element_click(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    click(&mut main_thread, element);
-}
-
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#attached-internals
 pub(crate) fn attached_internals(element: NodeRef) -> Option<NonNull<c_void>> {
     rare_extras(element)?.rarer()?.attached_internals.get()
@@ -1139,5 +1132,17 @@ pub(crate) fn moving_steps(
 fn invalidate_style_after_form_control_left(main_thread: &mut MainThread<'_>, control: NodeRef, old_ancestor: NodeRef) {
     if control.document_core().has_form_or_fieldset_element() {
         invalidate_after_form_control_left(main_thread, old_ancestor);
+    }
+}
+
+/// Whether `element`, an HTML element, is a devolvable widget.
+/// https://drafts.csswg.org/css-ui/#devolvable
+pub(crate) fn is_devolvable_widget(element: NodeRef) -> bool {
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => input_state::is_devolvable_widget(input_state::type_state(element)),
+        NodeClassId::HTMLButtonElement => {
+            associated_shadow_host_pseudo_element(element) != Some(PseudoElementType::WebkitSearchCancelButton)
+        }
+        class => HTML_ELEMENT_CATEGORIES[class.index()] & HTML_ELEMENT_IS_DEVOLVABLE_WIDGET != 0,
     }
 }

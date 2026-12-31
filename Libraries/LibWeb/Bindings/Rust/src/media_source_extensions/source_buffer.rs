@@ -32,13 +32,13 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, interface_cell};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard::string_to_code_points;
 use crate::html::audio_track::AudioTrack;
 use crate::html::audio_track_list::AudioTrackList;
-use crate::html::html_media_element;
+use crate::html::html_media_element::{self, queue_a_media_element_task_to_fire_a_track_event};
 use crate::html::text_track::TextTrackKind;
 use crate::html::text_track_list::TextTrackList;
 use crate::html::time_ranges::{TimeRange, TimeRanges};
@@ -47,8 +47,8 @@ use crate::html::video_track::VideoTrack;
 use crate::html::video_track_list::VideoTrackList;
 use crate::media_source_extensions::managed_source_buffer::ManagedSourceBuffer;
 use crate::media_source_extensions::media_source::{
-    AnyMediaSource, EndOfStreamError, ReadyState, TrackListKind, create_text_track, media_element_track_list,
-    playback_manager_of, type_is_supported, web_media_source_queue_media_element_track_event,
+    AnyMediaSource, EndOfStreamError, ReadyState, TrackListKind, create_text_track, playback_manager_of,
+    type_is_supported,
 };
 use crate::webidl::quota_exceeded_error;
 
@@ -117,7 +117,8 @@ unsafe fn source_buffer_cell<'a>(source_buffer: *mut c_void) -> &'a InterfaceCel
 
 impl SourceBufferEngine {
     // NB: The callbacks name the SourceBuffer by its cell, which stays live for as long as they are set: the
-    //     SourceBuffer clears them when it destroys its resources, or when it is finalized.
+    //     SourceBuffer clears them when its MediaSource is detached, when it destroys its resources, or when it is
+    //     finalized.
     fn create(media_element: *mut c_void, source_buffer: *mut c_void) -> Self {
         let remote_source_buffer = RemoteSourceBuffer::create(&playback_manager_of(media_element));
 
@@ -868,6 +869,7 @@ impl SourceBuffer {
 
         // 2.1. Abort the buffer append algorithm if it is running.
         self.abort_buffer_append_algorithm();
+        self.range_removal_running.set(false);
 
         // 2.2. Set the sourceBuffer.updating attribute to false.
         self.set_updating(false);
@@ -881,6 +883,11 @@ impl SourceBuffer {
 
     pub(crate) fn destroy_resources(&self) {
         self.engine().destroy_resources();
+    }
+
+    /// Ignores whatever the media server still reports about work it was given before the detach.
+    pub(crate) fn parent_media_source_was_detached(&self) {
+        self.engine().clear_callbacks();
     }
 
     // https://w3c.github.io/media-source/#dom-sourcebuffer-abort
@@ -1074,7 +1081,6 @@ impl SourceBuffer {
                 // NB: Removing this SourceBuffer from the parent media source runs the removeSourceBuffer() steps, which
                 //     abort this algorithm and fire the abort and updateend events in place of the ones below.
                 if source_buffer.is_removed() {
-                    source_buffer.range_removal_running.set(false);
                     return;
                 }
 
@@ -1222,15 +1228,12 @@ impl SourceBuffer {
                     //       addtrack using TrackEvent with the track attribute initialized to new audio track, at the
                     //       AudioTrackList object referenced by the audioTracks attribute on media element.
                     html_media_element::add_audio_track(vm, &media_element, new_audio_track);
-                    // SAFETY: The media element and the track are live.
-                    unsafe {
-                        web_media_source_queue_media_element_track_event(
-                            media_element.as_ptr(),
-                            TrackListKind::Audio,
-                            true,
-                            cell_into_abi(new_audio_track),
-                        );
-                    }
+                    queue_a_media_element_task_to_fire_a_track_event(
+                        vm,
+                        &media_element,
+                        "addtrack",
+                        VideoTrackOrAudioTrackOrTextTrack::AudioTrack(new_audio_track),
+                    );
                 }
 
                 // 7. Create a new track buffer to store coded frames for this track.
@@ -1320,15 +1323,12 @@ impl SourceBuffer {
                     //       using TrackEvent with the track attribute initialized to new video track, at the VideoTrackList
                     //       object referenced by the videoTracks attribute on media element.
                     html_media_element::add_video_track(vm, &media_element, new_video_track);
-                    // SAFETY: The media element and the track are live.
-                    unsafe {
-                        web_media_source_queue_media_element_track_event(
-                            media_element.as_ptr(),
-                            TrackListKind::Video,
-                            true,
-                            cell_into_abi(new_video_track),
-                        );
-                    }
+                    queue_a_media_element_task_to_fire_a_track_event(
+                        vm,
+                        &media_element,
+                        "addtrack",
+                        VideoTrackOrAudioTrackOrTextTrack::VideoTrack(new_video_track),
+                    );
                 }
 
                 // 7. Create a new track buffer to store coded frames for this track.
@@ -1400,25 +1400,20 @@ impl SourceBuffer {
 
                     //        6. Let media element be the media element that this SourceBuffer object's parent media source
                     //           is attached to.
-                    let media_element = media_source.media_element();
+                    let media_element = media_source.media_element_node();
 
                     //        7. Add new text track to the textTracks attribute on media element.
-                    let media_element_text_tracks =
-                        interface_cell(&media_element_track_list(media_element, TrackListKind::Text))
-                            .object::<TextTrackList>();
+                    let media_element_text_tracks = html_media_element::text_track_list(media_element.cell());
                     media_element_text_tracks.add_track(vm, new_text_track);
                     // NOTE: This should trigger TextTrackList [HTML] logic to queue a task to fire an event named addtrack
                     //       using TrackEvent with the track attribute initialized to new text track, at the TextTrackList
                     //       object referenced by the textTracks attribute on media element.
-                    // SAFETY: The media element and the track are live.
-                    unsafe {
-                        web_media_source_queue_media_element_track_event(
-                            media_element,
-                            TrackListKind::Text,
-                            true,
-                            cell_into_abi(new_text_track),
-                        );
-                    }
+                    queue_a_media_element_task_to_fire_a_track_event(
+                        vm,
+                        &media_element,
+                        "addtrack",
+                        VideoTrackOrAudioTrackOrTextTrack::TextTrack(new_text_track),
+                    );
                 }
 
                 // 7. Create a new track buffer to store coded frames for this track.

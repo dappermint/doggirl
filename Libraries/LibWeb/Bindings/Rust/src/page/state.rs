@@ -12,8 +12,11 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 
+use super::find_in_page::FindInPage;
 use super::fullscreen::Fullscreen;
 use super::geolocation::GeolocationRequests;
+use super::media_context_menu::MediaContextMenu;
+use super::media_elements::MediaElements;
 use super::notifications::Notifications;
 use super::page_client::CppPageClient;
 use super::pickers::Pickers;
@@ -22,6 +25,8 @@ use super::translation::Translation;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::promise::OnceSteps;
 use crate::dom::document::CppDocument;
+use crate::media_session::active_media_session::ActiveMediaSession;
+use crate::picture_in_picture::picture_in_picture_controller::PictureInPictureController;
 use crate::webdriver::input_commands::WebDriverInput;
 
 unsafe extern "C" {
@@ -36,12 +41,18 @@ unsafe extern "C" {
 
 #[derive(Trace)]
 pub(crate) struct PageState {
-    page: CppCell,
-    pub(super) client: CppPageClient,
+    pub(super) page: CppCell,
+    pub(crate) active_media_session: ActiveMediaSession,
+    pub(crate) client: CppPageClient,
+    /// The find-in-page session, once the page was searched.
+    pub(super) find_in_page: GcRefCell<Option<Gc<EmbedderCell<FindInPage>>>>,
     pub(super) fullscreen: Fullscreen,
     pub(super) geolocation: GeolocationRequests,
+    pub(super) media_context_menu: MediaContextMenu,
+    pub(super) media_elements: MediaElements,
     pub(super) notifications: Notifications,
     pub(super) pickers: Pickers,
+    pub(crate) picture_in_picture: PictureInPictureController,
     pub(super) text_services: TextServices,
     pub(super) translation: Translation,
     pub(crate) webdriver_input: WebDriverInput,
@@ -69,7 +80,7 @@ impl PageState {
         unsafe { Gc::from_non_null(web_page_state_of_document(document.as_ptr()).cast()) }
     }
 
-    pub(super) fn page(&self) -> *mut c_void {
+    pub(crate) fn page(&self) -> *mut c_void {
         self.page.as_ptr()
     }
 
@@ -92,18 +103,22 @@ pub extern "C" fn web_page_state_create(
     page: &LentCppCell<cpp_class::Cell>,
     client: &LentCppCell<cpp_class::PageClient>,
 ) -> NonNull<c_void> {
-    PAGE_STATE_CLASS
-        .allocate(page.vm(), |_| PageState {
-            page: CppCell::from_lent(page),
-            client: CppPageClient::from_lent(client),
-            fullscreen: Fullscreen::default(),
-            geolocation: GeolocationRequests::default(),
-            notifications: Notifications::default(),
-            pickers: Pickers::default(),
-            text_services: TextServices::default(),
-            translation: Translation::default(),
-            webdriver_input: WebDriverInput::default(),
-        })
-        .as_non_null()
-        .cast()
+    let state = PAGE_STATE_CLASS.allocate(page.vm(), |_| PageState {
+        page: CppCell::from_lent(page),
+        active_media_session: ActiveMediaSession::default(),
+        client: CppPageClient::from_lent(client),
+        find_in_page: GcRefCell::default(),
+        fullscreen: Fullscreen::default(),
+        geolocation: GeolocationRequests::default(),
+        media_context_menu: MediaContextMenu::default(),
+        media_elements: MediaElements::default(),
+        notifications: Notifications::default(),
+        pickers: Pickers::default(),
+        picture_in_picture: PictureInPictureController::default(),
+        text_services: TextServices::default(),
+        translation: Translation::default(),
+        webdriver_input: WebDriverInput::default(),
+    });
+    state.active_media_session.set_page(page.vm(), state);
+    state.as_non_null().cast()
 }

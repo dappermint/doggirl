@@ -18,8 +18,8 @@ use crate::dom::shadow_root::create_user_agent_shadow_root;
 
 use libgc_api::Trace;
 
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::element::as_element;
 use crate::dom::element_factory;
@@ -33,6 +33,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::pre_insert::append;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
@@ -40,7 +41,6 @@ use crate::dom::strings::units_equal;
 use crate::html::html_element::set_attribute_value;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
-use crate::html::select_rendering::append;
 use crate::html::toggle_task_tracker::{ToggleTaskTracker, queue_a_toggle_event_task};
 use crate::stage::MainThread;
 
@@ -224,7 +224,7 @@ pub(crate) fn attribute_change_steps(
     else if local_name == b"open" {
         let has_old_value = old_value.is_some();
         let has_value = has_open_attribute(main_thread, element);
-        record_element_state_changed(element, FfiStateFact::Open, has_value);
+        record_element_state_changed(element, StateFact::Open, has_value);
 
         // 1. If one of oldValue or value is null and the other is not null, run the following steps, which are known
         //    as the details notification task steps, for this details element:

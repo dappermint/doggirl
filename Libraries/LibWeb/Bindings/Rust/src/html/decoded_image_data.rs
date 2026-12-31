@@ -30,15 +30,17 @@ use libgfx_rust::image_frame::ImageFrameHandle;
 use libimagedecoderclient_rust::client::DecodedImage;
 use libimagedecoderclient_rust::image::IntSize;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, ExternalMemorySize, Gc, Trace, Visitor, Vm};
+use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::bindings::{
-    OnMainThreadByContract, svg_element_has_active_view_box, svg_element_view_box_size, svg_image_forget_renderings,
+    DocumentFollower, DocumentStateChange, OnMainThreadByContract, svg_element_has_active_view_box,
+    svg_element_view_box_size, svg_image_forget_renderings,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::animated_image::AnimatedImage;
 use libweb_rust::html::bitmap_image::{self, BitmapImage};
 use libweb_rust::html::decoded_image::{
     AnimatedImageFactsForTesting, DECODED_IMAGE_DATA_FACTS_OFFSET, DecodedImageDataFacts, DecodedImageDataRef,
-    DecodedImageKind, DocumentStateChange, ImageClients, VectorImagePaint, VectorSizing,
+    DecodedImageKind, ImageClients, VectorImagePaint, VectorSizing,
 };
 use libweb_rust::html::image_hooks::{FfiNaturalSize, FfiVectorImageKey};
 
@@ -46,18 +48,21 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::promise::deferred_invoke;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
+use crate::html::visibility_state::VisibilityState;
 
 unsafe extern "C" {
-    /// A new DOM::DocumentObserver of the document, which tells the cell when the document becomes active or inactive,
-    /// or visible or hidden, through web_rust_decoded_image_data_document_state_changed().
-    fn web_html_decoded_image_data_observe_document(
-        document: NonNull<c_void>,
-        cell: NonNull<c_void>,
-    ) -> NonNull<c_void>;
+    /// Decodes the SVG image at `url` whose file has the bytes, and calls `on_decoded` with it, or with none if that
+    /// failed. Destroys the context once nothing calls it anymore.
+    fn web_svg_decode_image(
+        document: *mut c_void,
+        url: &RustUrl,
+        bytes: ak::Span<'_, u8>,
+        context: NonNull<c_void>,
+        on_decoded: unsafe extern "C" fn(NonNull<c_void>, Option<DecodedImageDataRef>),
+        destroy_context: unsafe extern "C" fn(NonNull<c_void>),
+    );
     /// Gives the compositor of the document's page, if it has one, a channel of its own to the image decoder of the agent.
     fn web_html_connect_compositor_to_image_decoder(document: *mut c_void);
-    /// Whether the document of the DOM::DocumentObserver is fully active and visible.
-    fn web_html_decoded_image_data_document_is_fully_active_and_visible(observer: NonNull<c_void>) -> bool;
 
     /// The sizing of the SVG image whose root element is `root`, from its style.
     fn web_svg_image_sizing(root: NonNull<c_void>, sizing: &mut VectorSizing);
@@ -100,7 +105,8 @@ unsafe extern "C" {
 struct AnimatedBitmap {
     /// What the facts name.
     image: Rc<AnimatedImage>,
-    document_observer: OnceCell<CppCell>,
+    document: CppDocument,
+    document_follower: OnceCell<DocumentFollower>,
     should_start_animation_on_client_registration: Cell<bool>,
 }
 
@@ -142,14 +148,14 @@ const _: () = assert!(
         == DECODED_IMAGE_DATA_FACTS_OFFSET
 );
 
-// SAFETY: Visits every cell that the content keeps alive: the document observer of an animated image, and the root
+// SAFETY: Visits every cell that the content keeps alive: the document of an animated image, and the root
 //         element of an SVG image, which keeps its document alive. Visiting the root keeps it where it is, so the facts
 //         can name it.
 unsafe impl Trace for Content {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         match self {
             Content::Bitmap(_) => {}
-            Content::AnimatedBitmap(animated) => animated.document_observer.trace(visitor),
+            Content::AnimatedBitmap(animated) => animated.document.trace(visitor),
             Content::Vector(vector) => vector.root.trace(visitor),
         }
     }
@@ -199,7 +205,7 @@ impl EmbedderValue for DecodedImageData {
     const CLASS: &'static EmbedderClass<Self> = &DECODED_IMAGE_DATA_CLASS;
 }
 
-type DataRef = Gc<EmbedderCell<DecodedImageData>>;
+pub(crate) type DataRef = Gc<EmbedderCell<DecodedImageData>>;
 
 fn facts(kind: DecodedImageKind, natural_size: (i32, i32), content: *const c_void) -> DecodedImageDataFacts {
     DecodedImageDataFacts {
@@ -322,9 +328,9 @@ impl Vector {
         host
     }
 
-    fn current_frame(&self, size: (i32, i32), color_scheme: u8) -> *const c_void {
+    fn current_frame(&self, size: (i32, i32), color_scheme: u8) -> Option<ImageFrameHandle> {
         if size.0 <= 0 || size.1 <= 0 {
-            return core::ptr::null();
+            return None;
         }
         if let Some(rendered) = self
             .rendered_frames
@@ -332,7 +338,7 @@ impl Vector {
             .iter()
             .find(|rendered| rendered.size == size && rendered.color_scheme == color_scheme)
         {
-            return rendered.frame.as_raw();
+            return Some(rendered.frame.clone());
         }
 
         let key = FfiVectorImageKey {
@@ -343,7 +349,7 @@ impl Vector {
         };
         let host = self.render_at_scale(key);
         if host.is_null() {
-            return core::ptr::null();
+            return None;
         }
         // SAFETY: The root element and the host are live.
         let frame = unsafe {
@@ -358,11 +364,10 @@ impl Vector {
             )
         };
         if frame.is_null() {
-            return core::ptr::null();
+            return None;
         }
         // SAFETY: C++ allocated the frame with new for this to take over.
         let frame = unsafe { ImageFrameHandle::adopt(frame) };
-        let raw = frame.as_raw();
         // Prevent the cache from growing too big.
         // FIXME: Evict least used entries.
         let mut frames = self.rendered_frames.borrow_mut();
@@ -372,9 +377,9 @@ impl Vector {
         frames.push(RenderedFrame {
             size,
             color_scheme,
-            frame,
+            frame: frame.clone(),
         });
-        raw
+        Some(frame)
     }
 
     fn image_paint(
@@ -448,10 +453,8 @@ impl AnimatedBitmap {
     /// Has the animation start over if the image has clients and its document is active and visible, or stop.
     fn restart_animation(&self, clients: &ImageClients) {
         let is_animating = clients.has_clients()
-            && self.document_observer.get().is_some_and(|observer| {
-                // SAFETY: The observer is live.
-                unsafe { web_html_decoded_image_data_document_is_fully_active_and_visible(observer.non_null()) }
-            });
+            && self.document.is_fully_active()
+            && self.document.visibility_state() == VisibilityState::Visible;
         self.image.set_is_animating(is_animating);
     }
 }
@@ -658,20 +661,16 @@ fn create_animated_bitmap(
         clients,
         content: Content::AnimatedBitmap(Box::new(AnimatedBitmap {
             image,
-            document_observer: OnceCell::new(),
+            document: document.clone(),
+            document_follower: OnceCell::new(),
             should_start_animation_on_client_registration: Cell::new(true),
         })),
     });
-    let image_data = ref_to(data);
-    // SAFETY: The document and the cell are live, and LibWeb returns a live DocumentObserver.
-    let observer = unsafe {
-        let document = document.as_cell().non_null();
-        CppCell::from_raw(web_html_decoded_image_data_observe_document(document, image_data.cell()).as_ptr())
-    };
     if let Content::AnimatedBitmap(animated) = &data.content {
-        let _ = animated.document_observer.set(observer);
+        let follower = document.follow(vm, data, |_, data, change| data.document_state_changed(change));
+        let _ = animated.document_follower.set(follower);
     }
-    image_data
+    ref_to(data)
 }
 
 /// New image data of the SVG image whose document has `root`, an SVG::SVGSVGElement, at its root.
@@ -747,16 +746,6 @@ pub(crate) fn unregister_client(cell: &EmbedderCell<DecodedImageData>, client: N
     data.update_has_clients();
 }
 
-/// Tells an animated image how its document changed.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_document_state_changed(
-    cell: &EmbedderCell<DecodedImageData>,
-    change: DocumentStateChange,
-) {
-    let (_, data) = lent(cell);
-    data.document_state_changed(change);
-}
-
 /// The first Gfx::DecodedImageFrame of an animated raster image, which the image keeps alive, or null for another image.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_decoded_image_data_animated_first_frame(
@@ -771,24 +760,18 @@ pub extern "C" fn web_rust_decoded_image_data_animated_first_frame(
     }
 }
 
-/// Writes what tests read of the image to `facts`, and answers whether it is an animated raster image.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_animated_facts_for_testing(
-    cell: &EmbedderCell<DecodedImageData>,
-    facts: &mut AnimatedImageFactsForTesting,
-) -> bool {
-    let (_, data) = lent(cell);
+/// What tests read of the image, if it is an animated raster image.
+pub(crate) fn animated_facts_for_testing(data: &DecodedImageData) -> Option<AnimatedImageFactsForTesting> {
     let Content::AnimatedBitmap(animated) = &data.content else {
-        return false;
+        return None;
     };
     let (frame_count, loop_count) = animated.image.frame_count_and_loop_count();
-    *facts = AnimatedImageFactsForTesting {
+    Some(AnimatedImageFactsForTesting {
         image: animated.image.image_as_raw(),
         frame_count,
         loop_count,
         client_count: data.clients.len(),
-    };
-    true
+    })
 }
 
 /// The Gfx::DecodedImageFrame of an SVG image rendered at the size in the color scheme, which the image keeps alive
@@ -801,7 +784,51 @@ pub extern "C" fn web_rust_decoded_image_data_vector_frame(
     color_scheme: u8,
 ) -> *const c_void {
     let (_, data) = lent(cell);
-    data.vector().current_frame((width, height), color_scheme)
+    data.vector()
+        .current_frame((width, height), color_scheme)
+        .map_or(core::ptr::null(), |frame| frame.as_raw())
+}
+
+/// The SVG image rendered at the size in the color scheme.
+pub(crate) fn vector_frame(image_data: DataRef, size: (i32, i32), color_scheme: u8) -> Option<ImageFrameHandle> {
+    image_data.vector().current_frame(size, color_scheme)
+}
+
+/// Decodes the SVG image at `url` whose file has the bytes, and calls back with it once its document has loaded
+/// completely, or with none if it cannot be decoded.
+///
+/// NB: The document may never load completely, and keeps `on_decoded` until then. So that must hold cells weakly.
+pub(crate) fn decode_svg_image<OnDecoded: FnOnce(Option<DecodedImageDataRef>) + 'static>(
+    document: &CppDocument,
+    url: &Url,
+    bytes: &[u8],
+    on_decoded: OnDecoded,
+) {
+    unsafe extern "C" fn call<OnDecoded: FnOnce(Option<DecodedImageDataRef>)>(
+        context: NonNull<c_void>,
+        image_data: Option<DecodedImageDataRef>,
+    ) {
+        // SAFETY: The context is the one below, and C++ calls back on this thread, one call at a time.
+        if let Some(on_decoded) = unsafe { context.cast::<Option<OnDecoded>>().as_mut() }.take() {
+            on_decoded(image_data);
+        }
+    }
+    unsafe extern "C" fn destroy<OnDecoded>(context: NonNull<c_void>) {
+        // SAFETY: The context is the one below, which C++ destroys once.
+        drop(unsafe { Box::from_raw(context.cast::<Option<OnDecoded>>().as_ptr()) });
+    }
+    let context = NonNull::from(Box::leak(Box::new(Some(on_decoded)))).cast();
+    // SAFETY: The document is live, the URL and the bytes are lent for the call, and the functions take the context.
+    unsafe {
+        web_svg_decode_image(
+            document.as_ptr(),
+            &RustUrl::from_url(url),
+            ak::Span::new(bytes),
+            context,
+            call::<OnDecoded>,
+            destroy::<OnDecoded>,
+        );
+    }
 }
 
 /// Writes how to paint an SVG image into a destination rectangle of the size, which the visual context chain shows at the

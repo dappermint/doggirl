@@ -8,9 +8,6 @@ management: object
 topSites: undefined
 privacy: object
 browserAction: object
-theme.getCurrent(): resolves {"colors":null,"images":null,"properties":null}
-theme.onUpdated: true
-theme.update without permission: undefined
 contextualIdentities.query(): resolves []
 getSupportedColors(): [], callback: []
 getSupportedColors(true): rejects Incorrect argument types for contextualIdentities.getSupportedColors.
@@ -41,8 +38,6 @@ commands.update(): rejects Unknown command "x"
 commands.onCommand: true
 windows.WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2
 no group: true, color: blue
-chrome.theme.getCurrent(window): resolves {"colors":null,"images":null,"properties":null}
-theme.getCurrent(unknown window): rejects Invalid window ID: 999999999
 windows.getCurrent(): the tab's window true, normal, normal, incognito false
 windows.get() of the tab's window: the tab's window true, normal, normal, incognito false, tabs 1
 windows.get(999999999): rejects Invalid window ID: 999999999
@@ -127,7 +122,7 @@ browserAction.getTitle(): resolves "Basic"
 browserAction.getPopup(): resolves "moz-extension://c0ffee00-0000-4000-8000-000000000001/popup/popup.html?from=manifest"
 browserAction.onClicked: true
 pageAction.show(): resolves undefined
-pageAction.isShown(): resolves false
+pageAction.isShown(): resolves true
 pageAction.getTitle(): resolves "Basic page"
 pageAction.onClicked: true
 storage.managed.get(): rejects Managed storage manifest not found

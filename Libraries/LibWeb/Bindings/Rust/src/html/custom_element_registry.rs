@@ -27,7 +27,6 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, sequence_from_js, to_dom_string};
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::realm_data::{is_of_another_world, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
@@ -42,14 +41,6 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::strings::BorrowedString;
 use libweb_rust::html::custom_element_registry::{self as engine, LifecycleCallback};
-
-unsafe extern "C" {
-    /// The realm of the relevant global object of the global custom element registry of the Document, or null.
-    fn web_custom_element_registry_relevant_settings_object(document: *mut c_void) -> *mut c_void;
-
-    /// Whether the name is one that DOM::is_unknown_html_element() says the HTMLUnknownElement interface is for.
-    fn web_custom_element_registry_is_unknown_html_element(name: usize) -> bool;
-}
 
 const LIFECYCLE_CALLBACK_COUNT: usize = 9;
 
@@ -238,14 +229,7 @@ pub(crate) struct CustomElementRegistry {
 
 impl Wrappable for CustomElementRegistry {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
-        let document = self.global_document.as_ref()?;
-        // SAFETY: The Document is live, and LibWeb returns a live settings object or null.
-        let settings_object = unsafe { web_custom_element_registry_relevant_settings_object(document.as_ptr()) };
-        if settings_object.is_null() {
-            return None;
-        }
-        // SAFETY: LibWeb returned a live settings object.
-        Some(unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) }.realm())
+        Some(self.global_document.as_ref()?.window()?.realm())
     }
 }
 
@@ -402,8 +386,7 @@ impl CustomElementRegistry {
             // 3. If the element interface for extends and the HTML namespace is HTMLUnknownElement (e.g., if extends
             //    does not indicate an element definition in this specification), then throw a "NotSupportedError"
             //    DOMException.
-            // SAFETY: The name is live for the call.
-            if unsafe { web_custom_element_registry_is_unknown_html_element(extends.raw_identity()) } {
+            if dom_bindings::is_unknown_html_element(&extends) {
                 return Err(Exception::Dom(
                     "NotSupportedError",
                     message("'", &extends.to_utf16(), "' is an unknown HTML element"),

@@ -47,7 +47,8 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableGetPropertyMetadataType, CacheableSetPropertyMetadata,
-    CacheableSetPropertyMetadataType, IndexedStorageKind, Object, SeenObjects, WantedAccessorParts,
+    CacheableSetPropertyMetadataType, IndexedStorageKind, Object, PropertyLookupPhase, SeenObjects,
+    WantedAccessorParts,
 };
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
@@ -65,10 +66,6 @@ pub(crate) fn put_kind_from_operand(kind: u8) -> PutKind {
         4 => PutKind::Own,
         _ => unreachable!("the bytecode only holds valid put kinds"),
     }
-}
-
-fn is_non_negative_int32(value: Value) -> bool {
-    value.is_int32() && value.as_i32() >= 0
 }
 
 /// The source text of the base of the member access that is running, for the error of a null or undefined base.
@@ -451,18 +448,16 @@ fn get_by_value_impl<A: AccessorCalls>(
     {
         return Ok(A::value(value));
     }
-    // A non-negative int32 is already an array index. Neither the keyed site cache nor the
-    // VM's named property cache can answer it. Keep [[Get]] for exotic objects and holes.
-    if base_value.is_object() && is_non_negative_int32(property_key_value) {
-        let object = base_value.as_object();
-        let index = property_key_value.as_i32() as u32;
-        return match try_get_indexed_element_without_lookup(object, index) {
-            Some(value) => Ok(A::value(value)),
-            None => object.get(vm, &PropertyKey::from(index)).map(A::value),
-        };
-    }
     let object = base_object_for_get(vm, base_value, || base_text(vm), &property_key_value)?;
     let property_key = property_key_value.to_property_key(vm)?;
+
+    // An array index has no slot in a shape, regardless of how the key was spelled.
+    if property_key.is_number() && base_value.is_object() {
+        return match object.try_get_indexed_property(property_key.as_number()) {
+            Some(value) => Ok(A::value(value)),
+            None => object.get(vm, &property_key).map(A::value),
+        };
+    }
     if base_value.is_string() {
         let string_value = base_value.as_string().get(vm, &property_key)?;
         if let Some(string_value) = string_value {
@@ -567,23 +562,26 @@ fn put_by_value_impl(
     let base = values.base;
     let property = values.property;
     let kind = put_kind_from_operand(instruction.kind);
-    // OPTIMIZATION: The interpreter stores existing elements inline. Handle appends and
-    //               stores from JIT code that fill a hole before converting the index to a key.
-    if property.is_int32() && kind == PutKind::Normal && try_put_array_element(values) {
+    // NB: PutValue converts the base to an object before it converts the key to a property key.
+    let strict = strict_at(vm, pc);
+    throw_if_nullish_put_base(vm, base, || base_text(vm), &property, strict)?;
+    let property_key = property.to_property_key(vm)?;
+    // An indexed store can never populate a named property cache.
+    if kind == PutKind::Normal && property_key.is_number() && base.is_object() {
+        let result =
+            base.as_object()
+                .internal_set(vm, &property_key, value, base, None, PropertyLookupPhase::OwnProperty)?;
+        if !result.succeeded() && strict == Strict::Yes {
+            return property_access::throw_rejected_property_set(vm, &property_key, base, result);
+        }
         return Ok(());
     }
-    // NB: PutValue converts the base to an object before it converts the key to a property key.
-    throw_if_nullish_put_base(vm, base, || base_text(vm), &property, strict_at(vm, pc))?;
-    let property_key = property.to_property_key(vm)?;
+
     let cache_key = keyed_property_lookup_cache_key(property, &property_key);
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
     let site_cache = (cache_key != 0).then_some(cache);
-    if base.is_object()
-        && base.as_object().is_cacheable_across_realms()
-        && !property_key.is_number()
-        && kind == PutKind::Normal
-    {
+    if base.is_object() && base.as_object().is_cacheable_across_realms() && kind == PutKind::Normal {
         let site_cache = site_cache.map(|cache| (cache, cache_key));
         return put_by_value_with_keyed_store_cache(vm, pc, base, value, &property_key, site_cache);
     }
@@ -595,7 +593,7 @@ fn put_by_value_impl(
         || base_text(vm),
         &property_key,
         kind,
-        strict_at(vm, pc),
+        strict,
         site_cache,
         cache_key,
     )
@@ -827,7 +825,7 @@ pub fn create_data_property_or_throw(
 
     // Defining an own data property ignores inherited setters. Recheck the result array
     // on every write, as a species constructor can expose it to the callback.
-    if is_non_negative_int32(values.property)
+    if values.property.is_non_negative_int32()
         && let Some(array) = object.downcast::<Array>()
         && !array.may_interfere_with_indexed_property_access()
         && !array.is_proxy_target()
@@ -835,12 +833,7 @@ pub fn create_data_property_or_throw(
         && array.length_is_writable()
         && array.indexed_storage_kind() != IndexedStorageKind::Dictionary
     {
-        let index = values.property.as_i32() as u32;
-        if index == array.indexed_array_like_size() {
-            array.indexed_append(value, DEFAULT_ATTRIBUTES);
-        } else {
-            array.indexed_put(index, value, DEFAULT_ATTRIBUTES);
-        }
+        array.indexed_put(values.property.as_i32() as u32, value, DEFAULT_ATTRIBUTES);
     } else {
         let property = asm_try!(vm, pc, values.property.to_property_key(vm));
         asm_try!(vm, pc, object.create_data_property_or_throw(vm, &property, value));
@@ -1599,32 +1592,18 @@ pub fn object_property_iterator_next(
     SlowPathControl::continue_at(pc + op::ObjectPropertyIteratorNext::LENGTH)
 }
 
-/// The value that reading the element at `index` gives where indexed storage alone decides it: an element
-/// that an ordinary object holds in packed or holey storage, or undefined for an element
-/// that an array lacks while nothing above it in its default prototype chain can hold one.
-pub(crate) fn try_get_indexed_element_without_lookup(object: Gc<Object>, index: u32) -> Option<Value> {
-    if object.may_interfere_with_indexed_property_access()
-        || object.indexed_storage_kind() == IndexedStorageKind::Dictionary
-    {
-        return None;
-    }
-    if let Some(element) = object.indexed_get(index) {
-        return Some(element.value);
-    }
-    let array = object.downcast::<Array>()?;
-    if array.is_proxy_target() || !array.default_prototype_chain_intact() {
-        return None;
-    }
-    Some(Value::UNDEFINED)
-}
-
 pub fn try_put_by_value_holey_array(
     vm: &Vm,
     _pc: u32,
     instruction: &op::PutByValue,
     values: &op::PutByValueValues,
 ) -> bool {
-    let handled = try_put_array_element(values);
+    let handled = values.base.is_object()
+        && values.property.is_non_negative_int32()
+        && values
+            .base
+            .as_object()
+            .try_set_indexed_property(values.property.as_i32() as u32, values.src);
     if handled {
         // NB: The interpreter only comes here for stores that fill a hole or need more storage, which its fast path
         //     does not handle. JIT code handles them itself where nothing can observe it.
@@ -1635,44 +1614,6 @@ pub fn try_put_by_value_holey_array(
         );
     }
     handled
-}
-
-fn try_put_array_element(values: &op::PutByValueValues) -> bool {
-    let base = values.base;
-    if !base.is_object() {
-        return false;
-    }
-
-    let property = values.property;
-    if !is_non_negative_int32(property) {
-        return false;
-    }
-
-    let object = base.as_object();
-    let Some(array) = object.downcast::<Array>() else {
-        return false;
-    };
-
-    if array.is_proxy_target()
-        || !array.default_prototype_chain_intact()
-        || !array.extensible()
-        || array.may_interfere_with_indexed_property_access()
-        || array.indexed_storage_kind() == IndexedStorageKind::Dictionary
-    {
-        return false;
-    }
-
-    let index = property.as_i32() as u32;
-    let length = array.indexed_array_like_size();
-    if index == length && array.length_is_writable() {
-        array.indexed_append(values.src, DEFAULT_ATTRIBUTES);
-        return true;
-    }
-    if index < length && array.indexed_storage_kind() == IndexedStorageKind::Holey {
-        array.indexed_put(index, values.src, DEFAULT_ATTRIBUTES);
-        return true;
-    }
-    false
 }
 
 // Fast cache-only PutById. Returns whether the cache handled the put; if not, the caller uses the full slow path.
@@ -1818,7 +1759,7 @@ fn get_by_value_from_typed_array(vm: &Vm, base: Value, property: Value) -> Optio
         return None;
     }
 
-    if !is_non_negative_int32(property) {
+    if !property.is_non_negative_int32() {
         return None;
     }
 
@@ -1887,7 +1828,7 @@ fn try_put_by_value_typed_array_impl(vm: &Vm, values: &op::PutByValueValues) -> 
     }
 
     let property = values.property;
-    if !is_non_negative_int32(property) {
+    if !property.is_non_negative_int32() {
         return false;
     }
 

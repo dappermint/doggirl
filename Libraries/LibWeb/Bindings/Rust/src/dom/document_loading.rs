@@ -7,15 +7,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Loading HTML, XML and text documents,
+//! Loading HTML, XML, text and media documents,
 //! https://html.spec.whatwg.org/multipage/document-lifecycle.html#loading-documents
 
 use core::cell::RefCell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use std::rc::Rc;
 
-use ak::Utf16String;
+use ak::{Span, Utf16FlyString, Utf16String};
 use encoding_rs::{Encoding, UTF_8};
 use libhttp_rust::header_list::HeaderList;
 use libjs_rust::api::{Trace, Value, Vm};
@@ -23,23 +22,36 @@ use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, DocumentParser};
 use libweb_rust::dom::document_loading::{
-    decode_xml, determine_xml_encoding, parse_xml_document, populate, replace_with_xml_error_document,
-    set_document_encoding, sniff_document_encoding,
+    MediaDocumentKind, XmlScriptingSupport, decode_xml, determine_xml_encoding, parse_xml_document, populate,
+    populate_media_document, replace_with_xml_error_document, set_document_encoding, sniff_document_encoding,
+    wrap_lines_of_text_document,
 };
-use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_core::{DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED, DocumentLoadingFlag};
+use libweb_rust::html::html_image_element::set_resource_from_navigation_response;
 use libweb_rust::incremental_document_parser::start_incremental_document_parser;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
+use super::incremental_document_parser::ParserHost;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::promise::{pending_steps, run_pending_steps};
-use crate::bindings::world::on_main_thread;
+use crate::bindings::interface::wrap;
+use crate::bindings::promise::{
+    OnceSteps, TaskSource, deferred_invoke, pending_steps, queue_a_global_task, run_pending_steps,
+};
+use crate::bindings::world::{on_main_thread, with_call_context};
+use crate::dom::custom_event::CustomEvent;
 use crate::dom::document::CppDocument;
+use crate::dom::event_target::dispatch;
 use crate::fetch::body::{ProcessBody, fully_read};
-use crate::fetch::infrastructure::http::response_view::{InfrastructureResponse, mime_type_if_not_null};
+use crate::fetch::headers::Guard;
+use crate::fetch::infrastructure::http::response_view::{
+    CppResponseView, InfrastructureResponse, mime_type_if_not_null,
+};
+use crate::fetch::response::Response;
 use crate::html::html_link_element::{LinkHeaderPhase, process_link_headers};
 use crate::html::navigation_params::CppNavigationParams;
+use crate::html::shared_resource_request::create_from_image_response_body;
+use crate::webidl::callback_type::add_native_event_listener;
 
 unsafe extern "C" {
     /// Runs `steps` with `cell` once scripts may run for the document.
@@ -48,10 +60,6 @@ unsafe extern "C" {
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
-    fn web_dom_document_set_parser_cannot_change_the_mode(document: *mut c_void, parser_cannot_change_the_mode: bool);
-    fn web_dom_document_set_no_quirks_mode(document: *mut c_void);
-    /// Gives `element` the inline style `declarations`, which no Content-Security-Policy blocks.
-    fn web_dom_element_set_inline_style_declarations(element: &NodeCell, declarations: usize);
 }
 
 fn navigation_parser_was_aborted(vm: &Vm, document: &CppDocument) -> bool {
@@ -71,7 +79,12 @@ fn set_navigation_parser_is_pending(vm: &Vm, document: &CppDocument, pending: bo
     );
 }
 
-fn defer_parser_start<C: Trace + Clone + 'static>(vm: &Vm, document: &CppDocument, captures: C, steps: fn(&Vm, C)) {
+pub(super) fn defer_parser_start<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    document: &CppDocument,
+    captures: C,
+    steps: fn(&Vm, C),
+) {
     let cell = pending_steps(vm, captures, steps);
     // SAFETY: The document and the cell are live.
     unsafe { web_dom_document_set_deferred_parser_start(document.as_ptr(), cell, run_pending_steps) };
@@ -87,6 +100,14 @@ fn start_parser<C: Trace + Clone + 'static>(vm: &Vm, document: &CppDocument, cap
         steps(vm, captures);
     } else {
         defer_parser_start(vm, document, captures, steps);
+    }
+}
+
+fn run_parser_and_record_source(_: &Vm, parser: CppCell) {
+    // SAFETY: The cell is the parser, which the caller keeps alive.
+    let parser = unsafe { DocumentParser::from_raw(parser.as_ptr()) };
+    if !parser.is_aborted() {
+        parser.run_and_record_source();
     }
 }
 
@@ -106,14 +127,14 @@ pub(crate) struct ResponseLinkHeaders {
 }
 
 impl ResponseLinkHeaders {
-    fn of(response: &InfrastructureResponse) -> Self {
+    pub(super) fn of(response: &InfrastructureResponse) -> Self {
         Self {
             header_list: response.header_list.clone(),
             url: response.url().expect("the response of a navigation has a URL").clone(),
         }
     }
 
-    fn process(&self, vm: &Vm, document: &CppDocument) {
+    pub(super) fn process(&self, vm: &Vm, document: &CppDocument) {
         process_link_headers(
             vm,
             document,
@@ -162,13 +183,7 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
         parser.set_allow_declarative_shadow_roots(true);
         // SAFETY: The parser is a live cell.
         let parser = unsafe { CppCell::from_raw(parser.as_ptr()) };
-        defer_parser_start(vm, document, parser, |_, parser| {
-            // SAFETY: The cell is the parser, which the steps keep alive.
-            let parser = unsafe { DocumentParser::from_raw(parser.as_ptr()) };
-            if !parser.is_aborted() {
-                parser.run_and_record_source();
-            }
-        });
+        defer_parser_start(vm, document, parser, run_parser_and_record_source);
     }
     // 3. Otherwise, create an HTML parser whose allow declarative shadow roots is true and associate it with document.
     //
@@ -186,16 +201,13 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     else {
         set_navigation_parser_is_pending(vm, document, true);
         let container_document = navigable.and_then(|navigable| navigable.container_document());
-        // SAFETY: The response is a live response view.
-        unsafe {
-            start_incremental_document_parser(
-                on_main_thread(vm),
-                document.cell(),
-                NonNull::new(response.as_ptr()).expect("the response is live"),
-                container_document.as_ref().map(CppDocument::cell),
-                transport_layer_charset,
-            );
-        }
+        start_incremental_document_parser(
+            on_main_thread(vm),
+            document.cell(),
+            Box::new(ParserHost::new(document.clone(), response)),
+            container_document.as_ref().map(CppDocument::cell),
+            transport_layer_charset,
+        );
     }
 
     // 4. Return document.
@@ -294,7 +306,12 @@ impl ProcessBody for LoadXmlDocumentSteps {
                 return;
             }
             set_navigation_parser_is_pending(vm, &document, false);
-            if let Err(error) = parse_xml_document(on_main_thread(vm), document.cell(), &source.take()) {
+            if let Err(error) = parse_xml_document(
+                on_main_thread(vm),
+                document.cell(),
+                &source.take(),
+                XmlScriptingSupport::Enabled,
+            ) {
                 // FIXME: Insert error message into the document.
                 let error = format!("Failed to parse XML document: {error}");
                 ak::dbgln!("{}", error);
@@ -316,13 +333,11 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     // 1. Let document be the result of creating and initializing a Document object given "html", type, and navigationParams.
 
     // 2. Set document's parser cannot change the mode flag to true.
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_parser_cannot_change_the_mode(document.as_ptr(), true) };
+    dom_bindings::set_parser_cannot_change_the_mode(on_main_thread(vm), document.cell());
     set_navigation_parser_is_pending(vm, document, true);
 
     // 3. Set document's mode to "no-quirks".
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_no_quirks_mode(document.as_ptr()) };
+    dom_bindings::set_document_to_no_quirks_mode(on_main_thread(vm), document.cell());
 
     // 4. Create an HTML parser and associate it with the document. Act as if the tokenizer had emitted a start tag token
     //    with the tag name "pre" followed by a single U+000A LINE FEED (LF) character, and switch the HTML parser's tokenizer
@@ -415,13 +430,7 @@ impl ProcessBody for LoadTextDocumentSteps {
             //         style that wraps long lines, so a line of text never runs off the side of the page. The
             //         Content-Security-Policy of the response must not block that style, so set it directly rather than
             //         through a style attribute.
-            let pre = dom_bindings::document_body(on_main_thread(vm), document.cell())
-                .and_then(|body| dom_bindings::first_element_child(on_main_thread(vm), body.cell()));
-            if let Some(pre) = pre {
-                let declarations = Utf16String::from_utf8("word-wrap: break-word; white-space: pre-wrap;");
-                // SAFETY: The element and the string are live.
-                unsafe { web_dom_element_set_inline_style_declarations(pre.cell(), declarations.raw_identity()) };
-            }
+            wrap_lines_of_text_document(on_main_thread(vm), document.cell());
 
             parser.switch_the_tokenizer_to_the_plaintext_state();
             parser.insert_input_at_insertion_point(&decoded);
@@ -443,52 +452,194 @@ impl ProcessBody for LoadTextDocumentSteps {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_load_html_document(
-    document: &LentCppCell<cpp_class::Document>,
-    navigation_params: &LentCppCell<cpp_class::NavigationParams>,
-) {
-    load_html_document(
-        document.vm(),
-        &CppDocument::from_lent(document),
-        &CppNavigationParams::from_lent(navigation_params),
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-media
+fn load_media_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNavigationParams, r#type: &MimeType) {
+    // To load a media document, given navigationParams and a string type:
+
+    // 1. Let document be the result of creating and initializing a Document object given "html", type, and
+    //    navigationParams.
+
+    // 2. Set document's mode to "no-quirks".
+    dom_bindings::set_document_to_no_quirks_mode(on_main_thread(vm), document.cell());
+
+    // Steps 3 to 6 populate the document.
+    let essence = r#type.essence();
+    let kind = if essence.is_image() {
+        MediaDocumentKind::Image
+    } else {
+        assert!(essence.is_audio_or_video());
+        // An application/ogg resource may contain video as well as audio.
+        match essence.type_ {
+            "audio" => MediaDocumentKind::Audio,
+            _ => MediaDocumentKind::Video,
+        }
+    };
+    let url = document.url();
+    let host = populate_media_document(
+        on_main_thread(vm),
+        document.cell(),
+        kind,
+        url.serialize(ExcludeFragment::No),
     );
+
+    // 7. Process link headers given document, navigationParams's response, and "media".
+    // AD-HOC: document has no navigable until it is activated, so media queries would be evaluated against an empty
+    //         viewport. Process the link headers in a networking task instead, which runs once document is fully active
+    //         and before the task that step 8 queues when the body has been read.
+    let response = navigation_params.response();
+    let fields = response.describe();
+    let realm = document.relevant_settings_object().realm();
+    let captures = (document.clone(), ResponseLinkHeaders::of(&fields));
+    queue_a_global_task(
+        vm,
+        realm.global_object(),
+        TaskSource::Networking,
+        captures,
+        |vm, (document, link_headers)| link_headers.process(vm, &document),
+    );
+
+    // 8. Act as if the user agent had stopped parsing document.
+    // FIXME: We should not need to force the media file to load before saying that parsing has completed!
+    //        However, if we don't, then we get stuck in HTMLParser::the_end() waiting for the media file to load, which
+    //        never happens.
+    let body = fields.body.expect("the response of a navigation has a body");
+    if kind == MediaDocumentKind::Image {
+        // INTEROP: All major engines present the image from the response that was navigated to rather than fetching it
+        //          again. A second fetch would be subject to the Content-Security-Policy of that same response.
+        let stop_parsing = OnceSteps::new(vm, document.clone(), |vm, document| {
+            dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
+        });
+        let request = create_from_image_response_body(vm, document, document.url(), &body, false, Some(stop_parsing));
+        set_resource_from_navigation_response(on_main_thread(vm), host.cell(), request);
+    } else {
+        let steps = StopParsingMediaDocument {
+            document: document.clone(),
+        };
+        fully_read(vm, realm, &body, steps, realm);
+    }
+
+    // 9. Return document.
+
+    // Before any script execution occurs, the user agent must wait for scripts may run for the newly-created document
+    // to be true for the Document.
 }
 
+#[derive(Trace)]
+struct StopParsingMediaDocument {
+    document: CppDocument,
+}
+
+impl ProcessBody for StopParsingMediaDocument {
+    fn process_body(&self, vm: &Vm, _data: Vec<u8>) {
+        dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), self.document.cell());
+    }
+
+    fn process_body_error(&self, _vm: &Vm, _error: Value) {}
+}
+
+/// Loads the document that shows the PDF of `pdf_response` in the bundled pdf.js viewer, whose page is `viewer_markup`.
+///
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#read-ua-inline
+/// NB: Steps 1 to 4 ran when navigationParams was created.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_dom_load_pdf_document(
+    document: &LentCppCell<cpp_class::Document>,
+    pdf_response: &LentCppCell<cpp_class::ResponseView>,
+    viewer_markup: Span<'_, u8>,
+) {
+    let vm = document.vm();
+    let document = CppDocument::from_lent(document);
+    set_navigation_parser_is_pending(vm, &document, true);
+
+    // The viewer asks for the PDF with an event once it is ready.
+    let response = Response::create(vm, CppResponseView::from_lent(pdf_response), Guard::Response);
+    let captures = (document.clone(), response);
+    let ready = Utf16FlyString::from_utf8("ladybirdviewerready");
+    add_native_event_listener(vm, document.cell(), ready, captures, |vm, (document, response), _| {
+        let realm = document.relevant_settings_object().realm();
+        let detail = with_call_context(vm, realm, |cx| wrap(cx, *response));
+        let event = CustomEvent::create_trusted(vm, &Utf16String::from_utf8("ladybirdpdf"), Value::from_object(detail));
+        dispatch(vm, dom_bindings::event_target_of_node(document.cell()), event.into());
+    });
+
+    // 6. Either associate document with a custom rendering that is not rendered using the normal Document rendering
+    //    rules, or mutate document until it represents the content the user agent wants to render.
+    // 7. Act as if the user agent had stopped parsing document.
+    // NB: Parsing the viewer's markup runs both steps, once the document can run scripts.
+    let captures = (document, Captured::new(viewer_markup.as_slice().to_vec()));
+    deferred_invoke(vm, captures, |vm, (document, viewer_markup)| {
+        if navigation_parser_was_aborted(vm, &document) {
+            return;
+        }
+        let parser = dom_bindings::document_create_parser_with_uncertain_encoding(
+            on_main_thread(vm),
+            document.cell(),
+            &viewer_markup.take(),
+            None,
+        );
+        // SAFETY: The parser is a live cell.
+        let parser = unsafe { CppCell::from_raw(parser.as_ptr()) };
+        start_parser(vm, &document, parser, run_parser_and_record_source);
+    });
+}
+
+/// How to load a document, as HTML::DocumentLoadingAlgorithm numbers the ways.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+#[expect(dead_code, reason = "C++ makes the values")]
+pub enum DocumentLoadingAlgorithm {
+    Html,
+    Xml,
+    Text,
+    Media,
+    Pdf,
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
+///
 /// # Safety
 ///
 /// `type` must be the raw serialization of a MIME type that the caller hands over.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_dom_load_xml_document(
+pub unsafe extern "C" fn web_dom_load_document(
     document: &LentCppCell<cpp_class::Document>,
     navigation_params: &LentCppCell<cpp_class::NavigationParams>,
+    algorithm: DocumentLoadingAlgorithm,
     r#type: usize,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let mime_type = unsafe { mime_type_if_not_null(r#type) }.expect("the caller hands over a MIME type");
-    load_xml_document(
-        document.vm(),
-        &CppDocument::from_lent(document),
-        &CppNavigationParams::from_lent(navigation_params),
-        &mime_type,
-    );
-}
+    let vm = document.vm();
+    let document = &CppDocument::from_lent(document);
+    let navigation_params = &CppNavigationParams::from_lent(navigation_params);
 
-/// # Safety
-///
-/// `type` must be the raw serialization of a MIME type that the caller hands over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_dom_load_text_document(
-    document: &LentCppCell<cpp_class::Document>,
-    navigation_params: &LentCppCell<cpp_class::NavigationParams>,
-    r#type: usize,
-) {
+    // To load a document given navigation params navigationParams, source snapshot params sourceSnapshotParams,
+    // and origin initiatorOrigin, perform the following steps. They return a Document or null.
+
+    // 1. Let type be the computed type of navigationParams's response.
+    // NB: The UI process computed it.
     // SAFETY: Guaranteed by the caller.
-    let mime_type = unsafe { mime_type_if_not_null(r#type) }.expect("the caller hands over a MIME type");
-    load_text_document(
-        document.vm(),
-        &CppDocument::from_lent(document),
-        &CppNavigationParams::from_lent(navigation_params),
-        &mime_type,
-    );
+    let mime_type = &unsafe { mime_type_if_not_null(r#type) }.expect("the caller hands over a MIME type");
+
+    // 2. If the user agent has been configured to process resources of the given type using some mechanism other than
+    //    rendering the content in a navigable, then skip this step.
+    //    Otherwise, if the type is one of the following types:
+    // NB: The UI process chose the algorithm, and handles the other types itself.
+    match algorithm {
+        // -> an HTML MIME type
+        //    Return the result of loading an HTML document, given navigationParams.
+        DocumentLoadingAlgorithm::Html => load_html_document(vm, document, navigation_params),
+        // -> an XML MIME type that is not an explicitly supported XML MIME type
+        //    Return the result of loading an XML document given navigationParams and type.
+        DocumentLoadingAlgorithm::Xml => load_xml_document(vm, document, navigation_params, mime_type),
+        // -> a JavaScript MIME type
+        // -> a JSON MIME type that is not an explicitly supported JSON MIME type
+        // -> "text/css"
+        // -> "text/plain"
+        // -> "text/vtt"
+        //    Return the result of loading a text document given navigationParams and type.
+        DocumentLoadingAlgorithm::Text => load_text_document(vm, document, navigation_params, mime_type),
+        // -> a supported image, video, or audio type
+        //    Return the result of loading a media document given navigationParams and type.
+        DocumentLoadingAlgorithm::Media => load_media_document(vm, document, navigation_params, mime_type),
+        DocumentLoadingAlgorithm::Pdf => unreachable!("C++ loads the PDF viewer"),
+    }
 }

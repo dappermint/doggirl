@@ -32,7 +32,7 @@ public:
     virtual ~RequestControlClient() override;
 
     NonnullRefPtr<Core::Promise<CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
-    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since, AK::Duration timeout);
     NonnullRefPtr<Core::Promise<Vector<CacheAccessBucket>>> retrieve_cache_access_profile(AK::Duration granularity);
 
     enum class BodyOnly : u8 {
@@ -58,6 +58,7 @@ public:
     Function<void(Vector<NetworkUsage>, u64 interval_microseconds)> on_network_usage;
     Function<void(ByteString const& host, u16 port, ByteString const& fingerprint, CertificateError, ByteString const& details)> on_rejected_certificate;
     Function<void(int client_id)> on_client_disconnected;
+    Function<void(bool)> on_detached_websockets_changed;
     Function<String(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> on_retrieve_http_cookie;
     Function<bool(int client_id, String const& host)> on_look_up_known_hsts_host;
     Function<Optional<Authorization>(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Optional<u64> entry_id)> on_retrieve_authorization;
@@ -68,6 +69,7 @@ public:
     Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Vector<HTTP::Cookie::ParsedCookie> const&, Optional<HTTP::HSTS::ParsedHSTSPolicy> const&)> on_store_response_cookies_and_hsts_policy;
     Function<void()> on_request_server_died;
     Function<void(u64 size)> on_disk_cache_size_changed;
+    Function<void()> on_needs_system_certificates;
     using DecideWebRequest = IPC::Reply<WebRequestDecision>;
     // A request that the webRequest listeners of extensions may see is about to start, or the headers of its response
     // arrived. The request waits until the callback is called once with what the listeners decided.
@@ -87,6 +89,7 @@ private:
     virtual void network_usage(Vector<NetworkUsage> usage, u64 interval_microseconds) override;
     virtual void rejected_certificate(ByteString host, u16 port, ByteString fingerprint, CertificateError, ByteString details) override;
     virtual void client_disconnected(int client_id) override;
+    virtual void detached_websockets_changed(bool has_detached_websockets) override;
     virtual void retrieve_http_cookie(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, bool wants_authorization, Optional<u64> authentication_entry_id, IPC::Reply<String, Optional<ByteString>, Optional<u64>> reply) override;
     virtual void look_up_known_hsts_host(int client_id, String host, IPC::Reply<bool> reply) override;
     virtual void look_up_authentication_entry(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, IPC::Reply<Optional<u64>> reply) override;
@@ -102,6 +105,7 @@ private:
     virtual void store_response_cookies_and_hsts_policy(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, HTTP::Cookie::SameSiteContext same_site_context, Vector<HTTP::Cookie::ParsedCookie> cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts_policy, Optional<u64> rejected_authentication_entry_id, Optional<ByteString> rejected_authentication_realm, IPC::Reply<> reply) override;
     virtual void reject_authentication_entry(int client_id, URL::URL url, Optional<HTTP::Cookie::PartitionContext> partition_context, ByteString realm, u64 entry_id) override;
     virtual void disk_cache_size_changed(u64 size) override;
+    virtual void needs_system_certificates() override;
     virtual void resolve_host_with_system_resolver(ByteString host, bool ipv6, IPC::Reply<Optional<Vector<ByteString>>, Optional<ByteString>> reply) override;
 };
 

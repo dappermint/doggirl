@@ -25,7 +25,6 @@ use super::strings::code_units;
 use super::strings::string_hash;
 use super::strings::units_contain_ascii_uppercase;
 use super::strings::units_equal_ascii;
-use super::strings::units_of_view;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
@@ -41,8 +40,7 @@ crate::stage::main_thread_ffi_entries!(without_host);
 #[repr(C)]
 pub struct QualifiedNameImpl {
     reference_count: UnsafeCell<u32>,
-    /// The index of the bit of the subtree name filters for the local name, as DOM::Element's name_filter_bit() works
-    /// it out.
+    /// The index of the bit of the subtree name filters for the local name.
     local_name_filter_bit_index: u8,
     _padding: u8,
     /// The LOCAL_NAME_* facts of the name, which the steps that act on an attribute by its name read.
@@ -161,7 +159,7 @@ impl QualifiedNameImpl {
         &self.local_name
     }
 
-    /// The bit of the subtree name filters for the local name, as DOM::Element's name_filter_bit() works it out.
+    /// The bit of the subtree name filters for the local name.
     #[inline(always)]
     pub fn local_name_filter_bit(&self) -> u64 {
         1 << self.local_name_filter_bit_index
@@ -746,22 +744,6 @@ pub(crate) unsafe fn validate_and_extract(
         error: 0,
         name: Some(name),
     }
-}
-
-/// Whether the string C++ passes as a view, see units_of_view(), is a valid element local name.
-/// https://dom.spec.whatwg.org/#valid-element-local-name
-///
-/// # Safety
-///
-/// The code units must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_valid_element_local_name(
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    is_valid_element_local_name(unsafe { units_of_view(latin1, utf16, length) })
 }
 
 /// A field that holds a qualified name, laid out as C++'s DOM::QualifiedName, which is what C++ sees it as: a reference

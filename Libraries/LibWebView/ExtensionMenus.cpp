@@ -12,7 +12,6 @@
 #include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGfx/Bitmap.h>
-#include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalNavigable.h>
@@ -458,9 +457,14 @@ static Vector<ExtensionMenu> browser_menu_for(ViewImplementation& view, u64 requ
     return build(view, context, request_id, only_extension_id);
 }
 
-Vector<ExtensionMenu> tab_menu_for(ViewImplementation& view, u64 request_id, Optional<StringView> button_of)
+Vector<ExtensionMenu> tab_menu_for(ViewImplementation& view, u64 request_id)
 {
-    return browser_menu_for(view, request_id, button_of.has_value() ? "button"sv : "tab"sv, button_of);
+    return browser_menu_for(view, request_id, "tab"sv, {});
+}
+
+Vector<ExtensionMenu> button_menu_for(ViewImplementation& view, u64 request_id, StringView extension_id, ExtensionButton button)
+{
+    return browser_menu_for(view, request_id, button == ExtensionButton::PageAction ? "page_action"sv : "button"sv, extension_id);
 }
 
 Vector<ExtensionMenu> tools_menu_for(ViewImplementation& view, u64 request_id)
@@ -476,26 +480,6 @@ Vector<ExtensionMenu> bookmark_menu_for(ViewImplementation& view, u64 request_id
     JsonObject context;
     context.set("bookmarkId"sv, bookmark_id);
     return build(view, context, request_id);
-}
-
-// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/OnClickData
-// NB: The names and their order are those of other browsers, which also name the Control key of macOS MacCtrl.
-static JsonArray modifier_names(u32 modifiers)
-{
-    JsonArray names;
-    if (modifiers & Web::UIEvents::Mod_Shift)
-        names.must_append("Shift"sv);
-    if (modifiers & Web::UIEvents::Mod_Alt)
-        names.must_append("Alt"sv);
-    if (modifiers & Web::UIEvents::Mod_Super)
-        names.must_append("Command"sv);
-    if (modifiers & Web::UIEvents::Mod_Ctrl) {
-        names.must_append("Ctrl"sv);
-#if defined(AK_OS_MACOS)
-        names.must_append("MacCtrl"sv);
-#endif
-    }
-    return names;
 }
 
 static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u32 modifiers)
@@ -527,7 +511,7 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onClicked
     // NB: The click is a left click, as the UI tells of no other.
     auto object = answer.value().as_array().at(0).as_object();
-    object.set("modifiers"sv, modifier_names(modifiers));
+    object.set("modifiers"sv, ExtensionActions::modifier_names(modifiers));
     object.set("button"sv, 0);
     auto tab_json = object.has("bookmarkId"sv) ? Optional<String> {} : ExtensionTabs::tab_json(*extension, *subject);
     // NB: The third argument tells the document whose onclick of the item runs, as the pages keep their own.
@@ -567,7 +551,11 @@ String items_for_testing(ViewImplementation& view, StringView context_json)
         if (parsed.is_error() || !parsed.value().is_object())
             return "The context is not an object"_string;
         if (auto extension_id = parsed.value().as_object().get_string("buttonOf"sv); extension_id.has_value()) {
-            menus = tab_menu_for(view, 0, *extension_id);
+            auto extension = Application::extension_registry().find_by_id(*extension_id);
+            auto button = extension ? extension->primary_button() : ExtensionButton::Action;
+            if (parsed.value().as_object().get_bool("pageAction"sv).value_or(false))
+                button = ExtensionButton::PageAction;
+            menus = button_menu_for(view, 0, *extension_id, button);
         } else if (auto bookmark_id = parsed.value().as_object().get_string("bookmarkId"sv); bookmark_id.has_value()) {
             menus = bookmark_menu_for(view, 0, *bookmark_id);
         } else if (parsed.value().as_object().get_bool("tabMenu"sv).value_or(false)) {

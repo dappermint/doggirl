@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ak::Utf16String;
+use libcore_rust::core_event_loop::CoreEventLoop;
 use libjs_rust::api::{
     Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey, RecordedCell,
     TypedArrayBase, TypedArrayKind, Value, Vm, call, construct, create_typed_array,
@@ -33,14 +34,14 @@ use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::interface::{
-    cell_into_abi, implementation_if_wrapper, with_temporary_execution_context,
-    with_temporary_execution_context_and_callbacks, wrap,
+    implementation_if_wrapper, with_temporary_execution_context, with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::html::exception_reporting::ErrorInformation;
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
@@ -103,16 +104,6 @@ static PROCESSOR_CONSTRUCTION_TASK_CLASS: EmbedderClass<ProcessorConstructionTas
     EmbedderClass::new("AudioWorkletProcessorConstructionTask");
 impl EmbedderValue for ProcessorConstructionTask {
     const CLASS: &'static EmbedderClass<Self> = &PROCESSOR_CONSTRUCTION_TASK_CLASS;
-}
-
-unsafe extern "C" {
-    /// Queues a task to fire a processorerror event with the message at the target. Lends the message for the call.
-    fn web_audio_worklet_queue_processor_error(
-        node: *mut c_void,
-        target: *mut c_void,
-        global: *mut c_void,
-        message: usize,
-    );
 }
 
 struct PumpClient {
@@ -368,7 +359,7 @@ impl AudioWorkletNode {
             context.sample_rate_value(),
             BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
         );
-        let pipe = AudioWorkletPipe::new(Config {
+        let config = Config {
             quantum_size: BaseAudioContext::RENDER_QUANTUM_SIZE as usize,
             input_count: options.number_of_inputs as usize,
             output_count: options.number_of_outputs as usize,
@@ -379,7 +370,8 @@ impl AudioWorkletNode {
             param_is_a_rate,
             ring_capacity: sizing.ring_capacity,
             prime_level: sizing.prime_level,
-        });
+        };
+        let pipe = AudioWorkletPipe::new(config, CoreEventLoop::current());
         unsafe { pipe.prime_outputs_with_silence(sizing.prime_level) };
         *node.pipe.borrow_mut() = Some(Arc::clone(&pipe));
         pipe.set_client(Some(Rc::new(PumpClient {
@@ -747,14 +739,24 @@ impl AudioWorkletNode {
         // "...the processor will queue a task to fire an event named processorerror using ErrorEvent at the
         //  associated AudioWorkletNode."
         let message = error.to_utf16_string_without_side_effects();
-        unsafe {
-            web_audio_worklet_queue_processor_error(
-                cell_into_abi(self.this()),
-                self.node.event_target().as_ptr(),
-                self.node.context_value().global_event_target().as_ptr(),
-                message.raw_identity(),
-            );
-        };
+        queue_a_global_task(
+            Vm::of_this_thread(),
+            self.node.context_value().realm().global_object(),
+            TaskSource::DOMManipulation,
+            (self.this(), message),
+            |vm, (node, message)| {
+                let error_information = ErrorInformation {
+                    message,
+                    filename: Utf16String::default(),
+                    error: StoredValue::UNDEFINED,
+                    lineno: 0,
+                    colno: 0,
+                };
+                node.node
+                    .event_target()
+                    .dispatch_event(error_information.create_error_event(vm, "processorerror", false));
+            },
+        );
     }
 
     pub(crate) fn parameters(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParamMap>> {

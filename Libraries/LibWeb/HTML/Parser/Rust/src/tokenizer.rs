@@ -97,6 +97,11 @@ pub enum State {
     CDATASection,
     CDATASectionBracket,
     CDATASectionEnd,
+    ProcessingInstructionOpen,
+    ProcessingInstructionTarget,
+    AfterProcessingInstructionTarget,
+    ProcessingInstructionData,
+    ProcessingInstructionQuestionable,
     CharacterReference,
     NamedCharacterReference,
     AmbiguousAmpersand,
@@ -282,7 +287,7 @@ fn scan_tag<T: scan::CodeUnit>(input: &[T], mut offset: usize, token: &mut Token
         attribute.value_start_offset = SourceOffset::new(offset);
         if quote == 0x22 || quote == 0x27 {
             offset += 1;
-            let length = scan::attribute_value_run(&input[offset..], quote as u8);
+            let length = scan::unchanged_run(&input[offset..], scan::quoted_attribute_value_stops(quote as u8));
             if at(offset + length) != quote {
                 return None;
             }
@@ -293,14 +298,9 @@ fn scan_tag<T: scan::CodeUnit>(input: &[T], mut offset: usize, token: &mut Token
             }
         } else {
             let value_start = offset;
-            loop {
-                match at(offset) {
-                    0x09 | 0x0A | 0x0C | 0x20 | 0x3E => break,
-                    0x00 | 0x0D | 0x22 | 0x26 | 0x27 | 0x3C | 0x3D | 0x60 | 0xD800..=0xDFFF => return None,
-                    _ => offset += 1,
-                }
-            }
-            if offset == value_start {
+            // NB: The unquoted value state keeps even the punctuation that is a parse error, such as '='.
+            offset += scan::unchanged_run(&input[offset..], scan::UNQUOTED_ATTRIBUTE_VALUE_STOPS);
+            if offset == value_start || !(is_tag_whitespace(at(offset)) || at(offset) == 0x3E) {
                 return None;
             }
             attribute.value.push_slice(T::view(&input[value_start..offset]));
@@ -368,52 +368,110 @@ enum TextRunStops {
     MarkupAndCharacterReferences,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CharacterReferenceContext {
     Data,
     Attribute,
 }
 
-/// Decode references in text supplied by another tokenizer. Only an ampersand enters the HTML state machine;
-/// literal code units, including line endings and unpaired surrogates, belong to the caller's input.
+/// Decode references in text supplied by another tokenizer. Literal code units, including line endings and
+/// unpaired surrogates, belong to the caller's input.
 pub fn decode_character_references(input: &[u16], context: CharacterReferenceContext) -> Cow<'_, [u16]> {
-    let ampersand = u16::from(b'&');
-    let Some(mut start) = input.iter().position(|&unit| unit == ampersand) else {
-        return Cow::Borrowed(input);
-    };
-    let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(input));
-    tokenizer.return_state = match context {
-        CharacterReferenceContext::Data => State::Data,
-        CharacterReferenceContext::Attribute => State::AttributeValueUnquoted,
-    };
-    let mut output = Vec::with_capacity(input.len());
-    output.extend_from_slice(&input[..start]);
-    loop {
-        tokenizer.current_offset = start + 1;
-        tokenizer.state = State::CharacterReference;
-        let mut token = Token::default();
-        let first = tokenizer
-            .next_token_into_impl::<true>(&mut token, false, false)
-            .then_some(token);
-        for token in first.into_iter().chain(tokenizer.queued_tokens.drain(..)) {
-            debug_assert_eq!(token.token_type, TokenType::Character);
-            let character = char::from_u32(token.code_point).expect("a character reference emits scalar values");
-            output.extend_from_slice(character.encode_utf16(&mut [0; 2]));
-        }
-        output.extend(tokenizer.current_builder.as_slice().code_units());
-        tokenizer.current_builder.clear();
-
-        let remaining = &input[tokenizer.current_offset..];
-        let Some(next) = remaining.iter().position(|&unit| unit == ampersand) else {
-            output.extend_from_slice(remaining);
-            return Cow::Owned(output);
-        };
-        output.extend_from_slice(&remaining[..next]);
-        start = tokenizer.current_offset + next;
+    match decode_character_references_in_view(Utf16View::Utf16(input), context) {
+        Some(decoded) => Cow::Owned(decoded),
+        None => Cow::Borrowed(input),
     }
 }
 
+/// Decodes the references in either width of input, returning nothing if it contains no ampersands.
+pub fn decode_character_references_in_view(
+    input: Utf16View<'_>,
+    context: CharacterReferenceContext,
+) -> Option<Vec<u16>> {
+    let ampersand = u16::from(b'&');
+    let first = input.find_code_unit(ampersand)?;
+    let mut output = Vec::with_capacity(input.len());
+    input.slice(0..first).append_to(&mut output);
+
+    // NB: Offsets into the tokenizer's input are relative to the first ampersand.
+    let input = input.slice(first..input.len());
+    let mut tokenizer = None;
+    let mut start = 0;
+    loop {
+        let after_ampersand = start + 1;
+        let candidate = input.slice(after_ampersand..input.len());
+        // OPTIMIZATION: A complete named reference or a literal ampersand needs no tokenizer. Numeric references
+        //               and names with a missing semicolon still go through the character reference states.
+        let end = if let Some(length) = decode_named_reference_or_literal(candidate, &mut output) {
+            after_ampersand + length
+        } else {
+            let tokenizer = tokenizer.get_or_insert_with(|| HtmlTokenizer::new(input));
+            tokenizer.decode_one_character_reference(after_ampersand, context, &mut output)
+        };
+        let remaining = input.slice(end..input.len());
+        let Some(next) = remaining.find_code_unit(ampersand) else {
+            remaining.append_to(&mut output);
+            return Some(output);
+        };
+        remaining.slice(0..next).append_to(&mut output);
+        start = end + next;
+    }
+}
+
+/// At the code unit after an ampersand, decode a named reference ending in a semicolon, or keep the ampersand
+/// if no name matches. Return the number of code units taken after the ampersand.
+fn decode_named_reference_or_literal(input: Utf16View<'_>, output: &mut Vec<u16>) -> Option<usize> {
+    if input.starts_with(Utf16View::Latin1(b"#")) {
+        return None;
+    }
+    let mut matcher = NamedCharacterReferenceMatcher::new();
+    for (index, unit) in input.code_units().enumerate() {
+        if !matcher.try_consume_code_point(u32::from(unit)) {
+            break;
+        }
+        if matcher.last_match_ends_with_semicolon() {
+            let (first, second) = matcher.code_points()?;
+            ak::unicode_utils::code_point_to_utf16(first, |unit| output.push(unit));
+            if second != 0 {
+                ak::unicode_utils::code_point_to_utf16(second, |unit| output.push(unit));
+            }
+            return Some(index + 1);
+        }
+    }
+    if matcher.code_points().is_some() {
+        return None;
+    }
+    output.push(u16::from(b'&'));
+    Some(0)
+}
+
 impl HtmlTokenizer {
+    /// Decode one reference, starting just after its ampersand. Return the offset of the next unconsumed code unit.
+    fn decode_one_character_reference(
+        &mut self,
+        offset: usize,
+        context: CharacterReferenceContext,
+        output: &mut Vec<u16>,
+    ) -> usize {
+        self.current_offset = offset;
+        self.state = State::CharacterReference;
+        self.return_state = match context {
+            CharacterReferenceContext::Data => State::Data,
+            CharacterReferenceContext::Attribute => State::AttributeValueUnquoted,
+        };
+        let mut token = Token::default();
+        let first = self
+            .next_token_into_impl::<true>(&mut token, false, false)
+            .then_some(token);
+        for token in first.into_iter().chain(self.queued_tokens.drain(..)) {
+            debug_assert_eq!(token.token_type, TokenType::Character);
+            ak::unicode_utils::code_point_to_utf16(token.code_point, |unit| output.push(unit));
+        }
+        self.current_builder.as_slice().append_to(output);
+        self.current_builder.clear();
+        self.current_offset
+    }
+
     /// Create a new tokenizer for the given input.
     pub fn new(input: impl Into<CodeUnits>) -> Self {
         HtmlTokenizer {
@@ -888,17 +946,16 @@ impl HtmlTokenizer {
         }
     }
 
-    /// Appends the code units that come next to the attribute value being read, as far as a value in quotes takes
-    /// them as they are. This is what the attribute value states do with them one at a time.
-    fn append_attribute_value_run(&mut self, quote: u8) {
+    /// Appends the next run of input that the current state copies to the builder unchanged.
+    fn append_unchanged_run<const N: usize>(&mut self, stops: [u8; N]) {
         let start_offset = self.current_offset;
         let limit = self.fast_scan_limit();
         if start_offset >= limit {
             return;
         }
         let length = match &self.input {
-            CodeUnits::Latin1(code_units) => scan::attribute_value_run(&code_units[start_offset..limit], quote),
-            CodeUnits::Utf16(code_units) => scan::attribute_value_run(&code_units[start_offset..limit], quote),
+            CodeUnits::Latin1(code_units) => scan::unchanged_run(&code_units[start_offset..limit], stops),
+            CodeUnits::Utf16(code_units) => scan::unchanged_run(&code_units[start_offset..limit], stops),
         };
         if length == 0 {
             return;
@@ -952,6 +1009,28 @@ impl HtmlTokenizer {
         self.current_token.set_comment_data(data);
     }
 
+    /// Commit `current_builder` into the data of `current_token`, a processing instruction, and emit the token.
+    fn emit_current_processing_instruction_token(&mut self, out: &mut Token) -> bool {
+        let data = self.consume_current_builder();
+        self.current_token.set_processing_instruction_data(data);
+        self.state = State::Data;
+        self.emit_current_token_direct(out)
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#convert-the-temporary-buffer-to-a-comment
+    fn convert_the_temporary_buffer_to_a_comment(&mut self) {
+        // To convert the temporary buffer to a comment, create a comment token whose data is the concatenation of "?"
+        // and the code points in the temporary buffer, in the order they were added to the buffer.
+        // NB: The comment starts where the processing instruction would have.
+        let start_offset = self.current_token.start_offset;
+        self.create_new_token(TokenType::Comment);
+        self.current_token.start_offset = start_offset;
+        self.current_builder.push_ascii(b'?');
+        for &code_point in &self.temporary_buffer {
+            self.current_builder.push_code_point(code_point);
+        }
+    }
+
     fn create_new_token(&mut self, token_type: TokenType) {
         let payload = match token_type {
             TokenType::StartTag | TokenType::EndTag => TokenPayload::Tag {
@@ -962,6 +1041,10 @@ impl HtmlTokenizer {
                 attributes: crate::token::AttributeList::new(),
             },
             TokenType::Comment => TokenPayload::Comment(CodeUnits::new()),
+            TokenType::ProcessingInstruction => TokenPayload::ProcessingInstruction {
+                target: CodeUnits::new(),
+                data: CodeUnits::new(),
+            },
             TokenType::Doctype => TokenPayload::Doctype(Box::new(DoctypeData {
                 missing_name: true,
                 missing_public_identifier: true,
@@ -1349,12 +1432,12 @@ impl HtmlTokenizer {
                         continue;
                     }
                     Some(0x3F) => {
-                        // FIXME: Set the temporary buffer to the empty string. Switch to the processing instruction open state.
-                        // NB: Until processing instructions are supported, retain the bogus-comment fallback.
-                        self.create_new_token(TokenType::Comment);
-                        // NB: The comment starts at the "<" of the "<?" that was just consumed.
+                        self.temporary_buffer.clear();
+                        // NB: The token is created here to note where it starts, at the "<" of the "<?" that was just
+                        //     consumed.
+                        self.create_new_token(TokenType::ProcessingInstruction);
                         self.current_token.start_offset = SourceOffset::new(self.current_offset - 2);
-                        self.reconsume(State::BogusComment);
+                        self.state = State::ProcessingInstructionOpen;
                         continue;
                     }
                     None => {
@@ -1637,7 +1720,7 @@ impl HtmlTokenizer {
                     }
                     Some(cp) => {
                         self.current_builder.push_code_point(cp);
-                        self.append_attribute_value_run(b'"');
+                        self.append_unchanged_run(scan::quoted_attribute_value_stops(b'"'));
                         continue;
                     }
                 },
@@ -1663,7 +1746,7 @@ impl HtmlTokenizer {
                     }
                     Some(cp) => {
                         self.current_builder.push_code_point(cp);
-                        self.append_attribute_value_run(b'\'');
+                        self.append_unchanged_run(scan::quoted_attribute_value_stops(b'\''));
                         continue;
                     }
                 },
@@ -1692,6 +1775,7 @@ impl HtmlTokenizer {
                     Some(cp @ (0x22 | 0x27 | 0x3C | 0x3D | 0x60)) => {
                         // parse error, treat as anything else
                         self.current_builder.push_code_point(cp);
+                        self.append_unchanged_run(scan::UNQUOTED_ATTRIBUTE_VALUE_STOPS);
                         continue;
                     }
                     None => {
@@ -1699,6 +1783,7 @@ impl HtmlTokenizer {
                     }
                     Some(cp) => {
                         self.current_builder.push_code_point(cp);
+                        self.append_unchanged_run(scan::UNQUOTED_ATTRIBUTE_VALUE_STOPS);
                         continue;
                     }
                 },
@@ -1831,6 +1916,8 @@ impl HtmlTokenizer {
                     }
                     _ => {
                         self.reconsume(State::Comment);
+                        // OPTIMIZATION: Copy the initial run together so the builder can allocate for it once.
+                        self.append_unchanged_run(scan::COMMENT_STOPS);
                         continue;
                     }
                 },
@@ -1879,6 +1966,7 @@ impl HtmlTokenizer {
                     }
                     Some(cp) => {
                         self.current_builder.push_code_point(cp);
+                        self.append_unchanged_run(scan::COMMENT_STOPS);
                         continue;
                     }
                 },
@@ -2457,6 +2545,119 @@ impl HtmlTokenizer {
                         self.queued_tokens.push_back(self.make_character_token(0x5D));
                         self.queued_tokens.push_back(self.make_character_token(0x5D));
                         self.reconsume(State::CDATASection);
+                        continue;
+                    }
+                },
+
+                // 13.2.5.72 Processing instruction open state
+                State::ProcessingInstructionOpen => match current_input_character {
+                    Some(cp) if is_ascii_alpha(cp) || cp == 0x5F => {
+                        self.reconsume(State::ProcessingInstructionTarget);
+                        continue;
+                    }
+                    None => {
+                        // parse error
+                        return self.emit_eof(out);
+                    }
+                    Some(_) => {
+                        // parse error
+                        self.convert_the_temporary_buffer_to_a_comment();
+                        self.reconsume(State::BogusComment);
+                        continue;
+                    }
+                },
+
+                // 13.2.5.73 Processing instruction target state
+                State::ProcessingInstructionTarget => match current_input_character {
+                    Some(0x09 | 0x0A | 0x0C | 0x20 | 0x3F | 0x3E) => {
+                        // Let target be the concatenation of the code points in the temporary buffer, in the order they
+                        // were added to the buffer.
+                        // If target is an ASCII case-insensitive match for "xml" or "xml-stylesheet":
+                        let target_is = |name: &str| {
+                            let lowercase = self.temporary_buffer.iter().copied().map(to_ascii_lowercase);
+                            lowercase.eq(name.bytes().map(u32::from))
+                        };
+                        if target_is("xml") || target_is("xml-stylesheet") {
+                            // parse error
+                            self.convert_the_temporary_buffer_to_a_comment();
+                            self.reconsume(State::BogusComment);
+                            continue;
+                        }
+
+                        // Otherwise:
+                        let mut target = CodeUnits::new();
+                        for &code_point in &self.temporary_buffer {
+                            target.push_code_point(code_point);
+                        }
+                        self.current_token.set_processing_instruction_target(target);
+                        self.reconsume(State::AfterProcessingInstructionTarget);
+                        continue;
+                    }
+                    Some(cp) if is_ascii_alphanumeric(cp) || cp == 0x2D || cp == 0x5F => {
+                        self.temporary_buffer.push(cp);
+                        continue;
+                    }
+                    None => {
+                        // parse error
+                        return self.emit_eof(out);
+                    }
+                    Some(_) => {
+                        // parse error
+                        self.convert_the_temporary_buffer_to_a_comment();
+                        self.reconsume(State::BogusComment);
+                        continue;
+                    }
+                },
+
+                // 13.2.5.74 After processing instruction target state
+                State::AfterProcessingInstructionTarget => match current_input_character {
+                    Some(0x09 | 0x0A | 0x0C | 0x20) => {
+                        continue;
+                    }
+                    None => {
+                        // parse error
+                        // NB: This is what the processing instruction data state does at the end of the input.
+                        return self.emit_eof(out);
+                    }
+                    Some(_) => {
+                        self.reconsume(State::ProcessingInstructionData);
+                        continue;
+                    }
+                },
+
+                // 13.2.5.75 Processing instruction data state
+                State::ProcessingInstructionData => match current_input_character {
+                    Some(0x3F) => {
+                        self.state = State::ProcessingInstructionQuestionable;
+                        continue;
+                    }
+                    Some(0x3E) => {
+                        return self.emit_current_processing_instruction_token(out);
+                    }
+                    None => {
+                        // parse error
+                        self.current_builder.clear();
+                        return self.emit_eof(out);
+                    }
+                    Some(cp) => {
+                        self.current_builder.push_code_point(cp);
+                        continue;
+                    }
+                },
+
+                // 13.2.5.76 Processing instruction questionable state
+                State::ProcessingInstructionQuestionable => match current_input_character {
+                    Some(0x3E) => {
+                        return self.emit_current_processing_instruction_token(out);
+                    }
+                    None => {
+                        // parse error
+                        self.current_builder.clear();
+                        return self.emit_eof(out);
+                    }
+                    Some(_) => {
+                        self.current_builder.push_ascii(b'?');
+                        self.reconsume(State::ProcessingInstructionData);
                         continue;
                     }
                 },
@@ -3245,6 +3446,40 @@ mod tests {
 
     fn code_units(input: &str) -> Vec<u16> {
         input.encode_utf16().collect()
+    }
+
+    #[test]
+    fn decode_mixed_references_in_both_input_widths() {
+        let input = "a&NotEqualTilde;&Afr;&#65;&amp;&notit;&bogus;&#x80;&";
+        let wide = code_units(input);
+        for (context, expected) in [
+            (
+                CharacterReferenceContext::Data,
+                "a\u{2242}\u{338}\u{1d504}A&¬it;&bogus;€&",
+            ),
+            (
+                CharacterReferenceContext::Attribute,
+                "a\u{2242}\u{338}\u{1d504}A&&notit;&bogus;€&",
+            ),
+        ] {
+            for view in [Utf16View::Latin1(input.as_bytes()), Utf16View::Utf16(&wide)] {
+                assert_eq!(
+                    decode_character_references_in_view(view, context).unwrap(),
+                    code_units(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decoding_references_leaves_literal_code_units_untouched() {
+        let mut input = vec![0xD800, 0x0D, 0x0A];
+        input.extend(code_units("&lt;&#13;&amp;"));
+        input.push(0xDC00);
+        assert_eq!(
+            decode_character_references(&input, CharacterReferenceContext::Data).as_ref(),
+            [0xD800, 0x0D, 0x0A, 0x3C, 0x0D, 0x26, 0xDC00]
+        );
     }
 
     #[test]

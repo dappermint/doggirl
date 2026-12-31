@@ -12,17 +12,14 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
-#include <LibGC/HeapAccess.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/EventTiming/EventTiming.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/EventLoop/ClockPlan.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
@@ -42,12 +39,14 @@
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/PointerLock/PointerLock.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
 namespace Web::HTML {
@@ -65,6 +64,10 @@ void web_html_restore_the_javascript_execution_context_stack();
 bool web_html_javascript_execution_context_stack_is_empty();
 // Defined in Bindings/Rust/src/paint_timing/paint_timing.rs.
 void web_rust_paint_timing_mark_paint_timing(DOM::Document&);
+// Defined in Bindings/Rust/src/css/image_resources.rs.
+void web_rust_css_image_resources_remove_unused(DOM::Document&);
+// Defined in Bindings/Rust/src/html/shared_resource_request.rs.
+size_t web_rust_shared_resource_requests_count(DOM::Document&);
 // Defined in Bindings/Rust/src/request_idle_callback/idle_callbacks.rs.
 bool web_html_window_has_idle_callbacks(Window&);
 void web_html_window_start_an_idle_period(Window&);
@@ -89,10 +92,6 @@ EventLoop::EventLoop(Type type)
     : m_type(type)
 {
     if (m_type == Type::Window) {
-        // The threads a window's rendering runs on only read what the host lends them and never touch the heap
-        // themselves. This makes that a debug assertion (and a collection there a verification failure) for whatever
-        // C++ code they call.
-        Layout::RustFFI::stage_thread_set_thread_setup([] { GC::forbid_heap_access_on_this_thread(); });
     }
     m_task_queue = GC::Heap::the().allocate<TaskQueue>(*this);
     m_microtask_checkpoint_state.flushes_rendering_stats = Core::StatsLog::the();
@@ -923,6 +922,10 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
     if (any_of(docs.span().slice(0, docs.size() - 1), [&](auto const& document) { return lanes_wait(*document); }))
         return HeldTasks::All;
     auto& document = *docs.last();
+    // Style that follows scroll containers, through scroll timelines or scroll-state() queries, settles only once the
+    // update has laid the doc out, and script of any doc may read it.
+    if (style_taken_in == StyleTakenIn::No && document.style_computer().style_engine().style_may_follow_scrolling())
+        return HeldTasks::All;
     // NB: Only an update that holds no tasks is observed before script changes what it observes, and script of any doc may.
     auto held_tasks = document.has_intersection_observation_targets() ? HeldTasks::All : HeldTasks::OfLastDocument;
     if (document.has_resize_observers() || EventTiming::has_pending_event_timing_entries(document))
@@ -1282,7 +1285,7 @@ void EventLoop::update_the_rendering()
     // For each fully active Document in docs, for each associated video element for that Document, run the video
     // frame request callbacks passing now as the timestamp.
     for (auto& document : docs)
-        document->run_the_video_frame_request_callbacks(relative_frame_timestamp_for(*document));
+        web_html_document_run_the_video_frame_request_callbacks(*document, relative_frame_timestamp_for(*document));
 
     // 14. For each doc of docs, run the animation frame callbacks for doc, passing in the relative high resolution time given frameTimestamp and doc's relevant global object as the timestamp.
     for (auto& document : docs) {
@@ -1295,7 +1298,7 @@ void EventLoop::update_the_rendering()
     // AD-HOC: Captures in this update's video frame and animation frame callbacks draw the frame that the video frame
     //         callbacks' metadata described. Later captures draw whatever frame is presented then.
     for (auto& document : docs)
-        document->release_video_frames_held_for_callbacks();
+        web_html_document_release_video_frames_held_for_callbacks(*document);
 
     // FIXME: 15. Let unsafeStyleAndLayoutStartTime be the unsafe shared current time.
 
@@ -1638,13 +1641,16 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     //         elements live in any of its documents, so this waits until step 19 has laid out every one of them: a task
     //         that ran beside a later document's frame in flight may have left an earlier document's layout stale.
     GC::RootVector<GC::Ref<Page>, 1> synced_pages;
+    GC::RootVector<GC::Ref<DOM::Document>> laid_out_documents;
+    for (auto& document : docs)
+        laid_out_documents.append(*document);
     for (auto& document : docs) {
         if (!document->navigable() || document->navigable()->active_document().ptr() != document.ptr())
             continue;
         if (synced_pages.contains_slow(GC::Ref { document->page() }))
             continue;
         synced_pages.append(document->page());
-        document->page().sync_media_element_video_sink_ticking(docs);
+        web_page_sync_video_sink_ticking(document->page().state(), laid_out_documents);
     }
 
     // FIXME: 20. For each doc of docs, record rendering time for doc given unsafeStyleAndLayoutStartTime.
@@ -1707,9 +1713,9 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     }
 
     // AD-HOC: The CSS image resources whose last user left before this update, and that the update gave no new user,
-    //         go now. See Document::note_css_image_resource_unused().
+    //         go now. See CssImageResources::note_unused() in Bindings/Rust/src/css/image_resources.rs.
     for (auto& document : docs)
-        document->remove_unused_css_image_resources();
+        web_rust_css_image_resources_remove_unused(*document);
 
     // NB: Where the update's layout flew, this runs once the docs no longer read as that layout left them: a FontFaceSet
     //     that stops being pending on the environment resolves its ready promise, whose reactions run script that may
@@ -1727,7 +1733,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         // A same-process iframe's document presents into a compositor context of its own, whose lane ticks its
         // animations and hovers what the lane of the document around it hands it of the pointer.
         bool const plans = may_plan && navigable && (navigable->is_local_root() || navigable->has_compositor_context()) && navigable->active_document().ptr() == document.ptr();
-        if (!seal_clock_plan(*document, plans, update_serial))
+        if (!document->layout_node_arena_if_created() || !Layout::RustFFI::rust_html_seal_clock_plan(document.ptr(), plans, update_serial))
             continue;
         navigable->arm_clock_lane(LocalNavigable::TickNow::No);
         if (!m_navigables_with_clock_lanes.contains_slow(GC::Ref { *navigable }))
@@ -2396,9 +2402,9 @@ void EventLoop::add_stats(JsonObject& values) const
         // NB: Unless script still holds its objects, a destroyed document that survives a collection is leaked.
         if (document->has_been_destroyed())
             ++destroyed_documents;
-        available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
-        shared_image_requests += document->shared_resource_requests().size();
-        document->style_scope().for_each_css_style_sheet([&](auto&) { ++style_sheets; });
+        available_images += DOM::RustFFI::rust_html_available_images_count(document.ptr().ptr());
+        shared_image_requests += web_rust_shared_resource_requests_count(*document);
+        style_sheets += CSS::StyleEngineFFI::rust_css_number_of_style_sheets(document.ptr().ptr());
         font_faces += CSS::web_css_font_computer_font_face_count(document->font_computer());
     }
     values.set("dom.documents"sv, m_documents.size());

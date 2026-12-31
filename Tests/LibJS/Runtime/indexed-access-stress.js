@@ -71,6 +71,27 @@ describe("sparse arrays and holes", () => {
         expect(1 in arr).toBeTrue();
     });
 
+    test("growing past a hole preserves it until it is filled", () => {
+        const array = new Array(1024).fill(1);
+        delete array[1022];
+        for (let i = 0; i < 2048; ++i) {
+            array.push(i);
+            array[array.length] = i;
+        }
+        expect(array.length).toBe(5120);
+        expect(array[1021]).toBe(1);
+        expect(1022 in array).toBeFalse();
+        expect(array[1023]).toBe(1);
+        expect(array[1024]).toBe(0);
+        expect(array[5119]).toBe(2047);
+
+        array.length = 1023;
+        array[1022] = undefined;
+        expect(1022 in array).toBeTrue();
+        expect(array.pop()).toBeUndefined();
+        expect(array.pop()).toBe(1);
+    });
+
     test("deleting creates holes", () => {
         const arr = [1, 2, 3];
         delete arr[1];
@@ -281,6 +302,106 @@ describe("index type coercion", () => {
         expect(arr[0.0]).toBe(1);
     });
 
+    test("converting a key to an array index preserves the full range", () => {
+        const array = [];
+        let conversions = 0;
+        const key = {
+            [Symbol.toPrimitive](hint) {
+                expect(hint).toBe("string");
+                ++conversions;
+                return 4294967294;
+            },
+        };
+
+        array[-0] = "zero";
+        array[2147483648] = "high";
+        array[key] = "last";
+        expect(array.length).toBe(4294967295);
+        expect(array["0"]).toBe("zero");
+        expect(array["2147483648"]).toBe("high");
+        expect(array["4294967294"]).toBe("last");
+        expect(array[key]).toBe("last");
+        expect(conversions).toBe(2);
+
+        for (const name of ["-0", "00", "1.5", "2e0", "4294967295", "Infinity"]) {
+            array[name] = name;
+        }
+        array.length = 0;
+        expect(array[-0]).toBeUndefined();
+        expect(array[2147483648]).toBeUndefined();
+        expect(array[4294967294]).toBeUndefined();
+        expect(Object.keys(array)).toEqual(["-0", "00", "1.5", "2e0", "4294967295", "Infinity"]);
+    });
+
+    test("property tests stop at integer-indexed objects and consult proxies only on misses", () => {
+        let calls = 0;
+        const proxy = new Proxy(
+            {},
+            {
+                has() {
+                    ++calls;
+                    return true;
+                },
+            }
+        );
+        const array = [1];
+        Object.setPrototypeOf(array, proxy);
+        const typed = new BigInt64Array(1);
+        Object.setPrototypeOf(typed, proxy);
+        const child = Object.create(typed);
+        const string = new String("a");
+        function has(object, key) {
+            return key in object;
+        }
+        for (let i = 0; i < 1000; ++i) {
+            expect(has(array, 0)).toBeTrue();
+            expect(has(array, 4294967294)).toBeTrue();
+            expect(has(child, 0)).toBeTrue();
+            expect(has(child, "1")).toBeFalse();
+            expect(has(child, "-0")).toBeFalse();
+            expect(has(typed, 4294967294)).toBeFalse();
+            expect(Object.hasOwn(typed, 0)).toBeTrue();
+            expect(Object.hasOwn(string, "0")).toBeTrue();
+        }
+        expect(calls).toBe(1000);
+    });
+
+    test("inherited indices and own holes stay distinct", () => {
+        const prototype = [];
+        prototype[1] = "one";
+        prototype[1000000] = "far";
+        const array = new Array(2);
+        Object.setPrototypeOf(array, prototype);
+        for (const index of [1, 1000000]) {
+            expect(index in array).toBeTrue();
+            expect(Object.hasOwn(array, index)).toBeFalse();
+            expect(array[index]).toBe(prototype[index]);
+        }
+        expect(Object.hasOwn(array, "length")).toBeTrue();
+        expect(array.length).toBe(2);
+
+        delete prototype[1];
+        expect(1 in array).toBeFalse();
+        expect(array[1]).toBeUndefined();
+    });
+
+    test("indexed accessors and inherited indices keep their receiver", () => {
+        const prototype = {
+            get 4294967294() {
+                return this.answer;
+            },
+        };
+        const object = Object.create(prototype);
+        object.answer = 42;
+        Object.defineProperty(object, 12, { get: () => object.answer * 2 });
+
+        for (let i = 0; i < 500; ++i) {
+            const index = i & 1 ? 12 : "12";
+            expect(object[index]).toBe(84);
+            expect(object[4294967294]).toBe(42);
+        }
+    });
+
     test("string numeric index", () => {
         const arr = [1, 2, 3];
         expect(arr["0"]).toBe(1);
@@ -335,6 +456,66 @@ describe("index type coercion", () => {
         arr[sym] = "symbol";
         expect(arr[sym]).toBe("symbol");
         expect(arr.length).toBe(3);
+    });
+});
+
+describe("indexed stores", () => {
+    function put(object, key, value) {
+        "use strict";
+        object[key] = value;
+    }
+
+    test("overwriting a sparse property preserves its attributes", () => {
+        for (const object of [[], {}, Object.create(null)]) {
+            Object.defineProperty(object, 100000, { value: 1, writable: true });
+            Object.preventExtensions(object);
+            for (let i = 0; i < 500; ++i) put(object, i & 1 ? 100000 : "100000", i);
+            expect(Object.getOwnPropertyDescriptor(object, 100000)).toEqual({
+                value: 499,
+                writable: true,
+                enumerable: false,
+                configurable: false,
+            });
+            expect(() => put(object, 1, 0)).toThrow(TypeError);
+            Object.freeze(object);
+            expect(() => put(object, 100000, 0)).toThrow(TypeError);
+        }
+    });
+
+    test("a non-writable length allows filling holes but prevents growth", () => {
+        const array = new Array(5);
+        Object.defineProperty(array, "length", { writable: false });
+        put(array, 3, 42);
+        expect(array[3]).toBe(42);
+        expect(() => put(array, "5", 1)).toThrow(TypeError);
+        expect(() => put(array, 4294967294, 1)).toThrow(TypeError);
+        expect(array.length).toBe(5);
+    });
+
+    test("a newly inherited setter intercepts writes to a missing index", () => {
+        const object = {};
+        const array = [];
+        for (let i = 0; i < 500; ++i) {
+            put(object, i, i);
+            put(array, i, i);
+        }
+
+        try {
+            Object.defineProperty(Object.prototype, 500, {
+                configurable: true,
+                set(value) {
+                    this.received = value;
+                },
+            });
+            put(array, "500", 12);
+            put(object, 500, 34);
+        } finally {
+            delete Object.prototype[500];
+        }
+        expect(array.received).toBe(12);
+        expect(array.length).toBe(500);
+        expect(object.received).toBe(34);
+        expect(Object.hasOwn(object, 500)).toBeFalse();
     });
 });
 

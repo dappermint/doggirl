@@ -22,7 +22,7 @@ pub struct PublishedTextSource {
 }
 
 /// What an element gives the natural size of its replaced content, which layout resolves against
-/// the style of the element's box. See `bridge::FfiReplacedContentInputKind`.
+/// the style of the element's box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReplacedContentInput {
     #[default]
@@ -58,40 +58,6 @@ pub struct NaturalSize {
     pub height: Option<i32>,
     /// The numerator and denominator.
     pub aspect_ratio: Option<(i32, i32)>,
-}
-
-impl ReplacedContentInput {
-    #[must_use]
-    pub fn from_raw(kind: u8, present: u8, values: [u32; 4]) -> Self {
-        use super::bridge::{FfiReplacedContentInputKind as Kind, FfiReplacedContentInputPresent as Present};
-        let has = |value: Present| present & value as u8 != 0;
-        let natural_size = || NaturalSize {
-            width: has(Present::First).then_some(values[0].cast_signed()),
-            height: has(Present::Second).then_some(values[1].cast_signed()),
-            aspect_ratio: has(Present::ThirdAndFourth).then_some((values[2].cast_signed(), values[3].cast_signed())),
-        };
-        match kind {
-            kind if kind == Kind::NaturalSize as u8 => Self::NaturalSize(natural_size()),
-            kind if kind == Kind::DecodedSvgImage as u8 => Self::DecodedSvgImage(natural_size()),
-            kind if kind == Kind::TextArea as u8 => Self::TextArea {
-                cols: values[0],
-                rows: values[1],
-            },
-            kind if kind == Kind::Input as u8 || kind == Kind::TextEntryInput as u8 => Self::Input {
-                size: values[0],
-                is_text_entry: kind == Kind::TextEntryInput as u8,
-                include_number_stepper: values[1] != 0,
-                applies_middle_ellipsis: values[2] != 0,
-                is_sized_by_its_fields: values[3] != 0,
-            },
-            kind if kind == Kind::RangeInput as u8 => Self::RangeInput,
-            kind if kind == Kind::Canvas as u8 => Self::Canvas {
-                width: values[0],
-                height: values[1],
-            },
-            _ => Self::None,
-        }
-    }
 }
 
 /// What the style mirror says about the element a text node's box takes its style from: the text's
@@ -300,6 +266,14 @@ impl RetainedState {
     /// whether an attribute name from the legacy list compares its value case-insensitively.
     pub fn set_html_element_namespace(&mut self, namespace: StyleAtomID) {
         self.html_element_namespace = namespace;
+    }
+
+    /// The view transition name of the named view transition pseudo-element `node` stands for, or none.
+    pub(super) fn view_transition_name(&self, node: StyleNodeID) -> StyleAtomID {
+        self.view_transition_names
+            .get(&node)
+            .copied()
+            .unwrap_or(StyleAtomID::NONE)
     }
 
     /// The class list of the captured element of the view transition name `name`, or none where no element of that
@@ -1652,6 +1626,30 @@ impl RetainedState {
         self.animation_effect_descriptions.effects(node, slot)
     }
 
+    /// Whether an SVG animation of the size attribute that `property` stands for sets it in the style `record` of the
+    /// element `node` names, a nested viewport. Such an animation holds the attribute as its base value.
+    pub(crate) fn svg_size_animation_applies(&self, record: u64, node: Option<StyleNodeID>, property: u16) -> bool {
+        let is_animated = self
+            .style_record_view(record)
+            .and_then(|view| view.animated_overlay)
+            .and_then(|overlay| overlay.get(property))
+            .is_some_and(|entry| !entry.result_of_transition);
+        is_animated
+            && node.is_some_and(|node| {
+                self.element_animation_effects(node, 0).iter().any(|effect| {
+                    effect
+                        .keyframe_set
+                        .as_ref()
+                        .is_some_and(|set| set.smil_base_value().is_some())
+                        && effect
+                            .keyframes()
+                            .iter()
+                            .flat_map(|keyframe| effect.declarations_of(keyframe))
+                            .any(|declaration| declaration.property_id == property)
+                })
+            })
+    }
+
     /// Has one of an element's described effects take `timing`, the one the host runs it on without sampling it (see
     /// [`super::effect_descriptions::AnimationEffectDescriptions::refresh_timing`]).
     pub(crate) fn refresh_element_animation_effect_timing(
@@ -1775,6 +1773,7 @@ impl StyleEngine {
                 held_pseudo_style_records: Default::default(),
                 tick_shown: Default::default(),
                 backing_elements: Default::default(),
+                view_transition_names: Default::default(),
                 css_defined_animations: Default::default(),
                 animation_keyframes: Default::default(),
                 position_try_rules: Default::default(),
@@ -2093,6 +2092,7 @@ impl StyleEngine {
         &mut self,
         projection: super::pipeline::projection::ProjectionPublication,
         backing_elements: &[StyleNodeID],
+        view_transition_names: &[(StyleNodeID, StyleAtomID)],
         declarations: &[super::bridge::FfiElementDeclarationDelta],
     ) {
         let moves_links = projection.moves_links();
@@ -2102,6 +2102,9 @@ impl StyleEngine {
         self.retained.projection.adopt(projection);
         for &node in backing_elements {
             self.retained.note_backing_element(node);
+        }
+        for &(node, name) in view_transition_names {
+            self.retained.view_transition_names.insert(node, name);
         }
         self.record_element_declaration_deltas(declarations);
         if moves_links {
@@ -2648,6 +2651,7 @@ impl RetainedState {
             // Empty but while a clock frame runs, which no retirement reaches.
             tick_shown: _,
             backing_elements,
+            view_transition_names,
             css_defined_animations,
             animation_keyframes: _,
             position_try_rules: _,
@@ -2730,6 +2734,9 @@ impl RetainedState {
         size_container_queries.retire(node);
         if backing_elements.contains_key(&node) {
             backing_elements.remove(&node);
+        }
+        if view_transition_names.contains_key(&node) {
+            view_transition_names.remove(&node);
         }
         held_style_records.set(node, None);
         held_pseudo_style_records.remove(&node);

@@ -22,11 +22,11 @@ use crate::css::css_enums::{overflow, visibility};
 use crate::css::state_invalidation::{
     invalidate_after_pseudo_class_state_change, push_focus_within_chain, record_focus_of_elements_that_have_the_focus,
 };
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::dom::cssom_view::{document_element, host_of, layout_node};
 use crate::dom::dispatch::relevant_window;
-use crate::dom::dispatch::{self, FocusEventAt, FocusEventType};
+use crate::dom::dispatch::{self, FocusEventAt, FocusEventType, retarget_node};
 use crate::dom::document::{UpdateLayoutReason, is_fully_active, update_layout_if_needed_for_node};
 use crate::dom::editability;
 use crate::dom::element::as_element;
@@ -54,6 +54,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
+use crate::dom::node_ref::RawNullableNodeRef;
 use crate::dom::queries::containing_shadow_root;
 use crate::dom::queries::flat_tree_parent;
 use crate::dom::queries::is_before;
@@ -65,6 +66,7 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::slots::NodeListField;
 use crate::dom::top_layer;
+use crate::html::body::body_element;
 use crate::html::date_time_fields;
 use crate::html::dialog;
 use crate::html::form_controls::is_actually_disabled;
@@ -1368,6 +1370,48 @@ pub(crate) fn focused_area(document: NodeRef) -> Option<NodeRef> {
     document.document_core().focused_area()
 }
 
+/// The active element of `document_or_shadow_root`.
+/// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
+pub(crate) fn active_element(document_or_shadow_root: NodeRef) -> Option<NodeRef> {
+    let document = document_or_shadow_root.document();
+
+    // 1. Let candidate be this's node document's focused area's DOM anchor.
+    // AD-HOC: null focused_area indicates "viewport focus".
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    // If the focusable area is the viewport of a Document that has a non-null browsing context and is not inert then
+    // the DOM anchor is the document for which the viewport was created.
+    // AD-HOC: The document stays the candidate where it has no browsing context or is inert, so that its activeElement
+    //         is its body element then as well.
+    let candidate = focused_area(document).unwrap_or(document);
+
+    // 2. Set candidate to the result of retargeting candidate against this.
+    let candidate = retarget_node(candidate, document_or_shadow_root);
+
+    // 3. If candidate's root is not this, then return null.
+    if candidate.root() != document_or_shadow_root {
+        return None;
+    }
+
+    // 4. If candidate is not a Document object, then return candidate.
+    if candidate.node_type() != NodeType::DOCUMENT_NODE {
+        return Some(candidate);
+    }
+
+    // 5. If candidate has a body element, then return that body element.
+    // 6. If candidate's document element is non-null, then return that document element.
+    // 7. Return null.
+    // INTEROP: Other browsers return null for an HTML document without a body element, rather than its document
+    //          element, and most of them do so for every other document too.
+    body_element(candidate)
+}
+
+/// The active element of `document`, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_active_element(document: EntryNode<'_>) -> RawNullableNodeRef {
+    let (_, document) = document.enter();
+    active_element(document).into()
+}
+
 /// What a document keeps of focus besides its focused area.
 struct DocumentFocus {
     /// Whether the focused area of the document is a navigable container that was focused itself rather than through
@@ -1497,7 +1541,7 @@ pub extern "C" fn rust_html_note_keyboard_interaction(document: EntryNode<'_>) {
     if let Some(focused_element) = focused_element
         && should_indicate_focus(&main_thread, focused_element) != indicated_focus
     {
-        record_element_state_changed(focused_element, FfiStateFact::FocusVisible, !indicated_focus);
+        record_element_state_changed(focused_element, StateFact::FocusVisible, !indicated_focus);
     }
 }
 
@@ -1639,11 +1683,7 @@ pub(crate) fn set_focused_area(
     }
 
     if invalidate_focus_pseudo_classes {
-        for fact in [
-            FfiStateFact::Focus,
-            FfiStateFact::FocusWithin,
-            FfiStateFact::FocusVisible,
-        ] {
+        for fact in [StateFact::Focus, StateFact::FocusWithin, StateFact::FocusVisible] {
             invalidate_after_pseudo_class_state_change(main_thread, fact, old_focused_area, focused_area);
         }
     }
@@ -1995,7 +2035,7 @@ struct FocusTransition<'list, 'nodes> {
 /// Has the style engine hear that each of `elements` matches :focus-within where `matches` is true, and not otherwise.
 fn record_focus_within_state(elements: &[NodeRef], matches: bool) {
     for &element in elements {
-        record_element_state_changed(element, FfiStateFact::FocusWithin, matches);
+        record_element_state_changed(element, StateFact::FocusWithin, matches);
     }
 }
 
@@ -2006,7 +2046,7 @@ impl FocusTransition<'_, '_> {
         };
         record_focus_of_elements_that_have_the_focus(source, focused);
         if self.source_indicated_focus {
-            record_element_state_changed(source, FfiStateFact::FocusVisible, focused);
+            record_element_state_changed(source, StateFact::FocusVisible, focused);
         }
         record_focus_within_state(self.old_focus_within_chain.as_slice(), focused);
     }
@@ -2023,8 +2063,8 @@ impl FocusTransition<'_, '_> {
         };
         self.restore_focus_state_for_focusability_check();
 
-        invalidate_after_pseudo_class_state_change(main_thread, FfiStateFact::Focus, Some(source), destination);
-        invalidate_after_pseudo_class_state_change(main_thread, FfiStateFact::FocusVisible, Some(source), destination);
+        invalidate_after_pseudo_class_state_change(main_thread, StateFact::Focus, Some(source), destination);
+        invalidate_after_pseudo_class_state_change(main_thread, StateFact::FocusVisible, Some(source), destination);
 
         let old_focus_within_chain = &*self.old_focus_within_chain;
         with_rooted_nodes(main_thread, |main_thread, new_focus_within_chain| {
@@ -3303,13 +3343,6 @@ pub extern "C" fn rust_html_run_focus_fixup_rule(document: EntryNode<'_>) {
 ///
 /// The answer moves only when the focused area does, or when a node arrives in the focused control's shadow tree, and a
 /// node in no user agent shadow tree never holds it, so the published set holds one control's shadow tree at a time.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_publish_is_in_focused_text_control(node: EntryNode<'_>, is_in_focused_text_control: bool) {
-    let (main_thread, node) = node.enter();
-    publish_is_in_focused_text_control(&main_thread, node, is_in_focused_text_control);
-}
-
-/// See [`rust_html_publish_is_in_focused_text_control`].
 pub(crate) fn publish_is_in_focused_text_control(
     main_thread: &MainThread<'_>,
     node: NodeRef,

@@ -26,8 +26,10 @@ use crate::bindings::interface::{Ref, Wrapped};
 use crate::indexed_db::client;
 use crate::indexed_db::idb_database::IDBDatabase;
 use crate::indexed_db::idb_request::AnyIDBRequest;
-use crate::indexed_db::idb_transaction::IDBTransaction;
-use crate::indexed_db::internal::algorithms::{KeyPath, fire_a_version_change_event, queue_a_database_task};
+use crate::indexed_db::idb_transaction::{IDBTransaction, TransactionState};
+use crate::indexed_db::internal::algorithms::{
+    KeyPath, abort_a_transaction, close_a_database_connection, fire_a_version_change_event, queue_a_database_task,
+};
 use crate::indexed_db::internal::database::{Database, DatabaseRef};
 use crate::indexed_db::internal::function::{Function, FunctionWith, NoCells, create_function};
 use crate::indexed_db::internal::index::Index;
@@ -158,6 +160,39 @@ fn forget_realm(vm: &Vm, realm: Gc<Realm>) {
     }
 }
 
+/// Runs close a database connection with every connection of the realm's global object whose close pending flag is
+/// unset, and lets the realm's client go once what it started is done.
+pub(crate) fn close_all_connections(vm: &Vm, realm: Gc<Realm>) {
+    // AD-HOC: A transaction under way when its document unloads aborts, rather than committing without the writes that
+    //         its event handlers, which nothing will run any more, would have made. That includes an upgrade whose
+    //         connection script already closed. One that's committing already asked the backend to commit, which it
+    //         may have done.
+    let transactions = MarkedVec::new(vm);
+    for_each_transaction(vm, |transaction| {
+        if transaction.realm() == realm
+            && matches!(
+                transaction.state(),
+                TransactionState::Active | TransactionState::Inactive
+            )
+        {
+            transactions.push(transaction);
+        }
+    });
+    for transaction in transactions.values().iter().copied() {
+        abort_a_transaction(
+            vm,
+            transaction,
+            Some(AnyDOMException::create("AbortError", "The document unloaded")),
+        );
+    }
+    for connection in connections_of_realm(vm, realm).values().iter().copied() {
+        if !connection.close_pending() {
+            close_a_database_connection(vm, connection, None, false);
+        }
+    }
+    forget_realm_when_idle(vm, realm);
+}
+
 /// Disconnects the client of a realm whose environment unloaded, once its connections' transactions, and its open and
 /// delete requests, are done: Disconnecting aborts whatever the backend still runs for the client.
 pub(crate) fn forget_realm_when_idle(vm: &Vm, realm: Gc<Realm>) {
@@ -219,13 +254,21 @@ thread_local! {
 }
 
 pub(crate) fn connection_collected(client_id: u64, connection_id: u64) {
+    // NB: The collection that destroys the heap also destroys the agent's storage, which disconnects all its clients.
+    let Some(heap) = Vm::of_this_thread().heap_if_held() else {
+        return;
+    };
     let first = COLLECTED_CONNECTIONS.with(|collected| {
         let mut collected = collected.borrow_mut();
         collected.push((client_id, connection_id));
         collected.len() == 1
     });
     if first {
-        crate::indexed_db::cpp::enqueue_close_collected_connections();
+        unsafe extern "C" fn after_collection(_: *mut c_void) {
+            close_collected_connections();
+        }
+        // SAFETY: The callback uses no context.
+        unsafe { heap.enqueue_post_gc_task(after_collection, core::ptr::null_mut()) };
     }
 }
 

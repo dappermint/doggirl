@@ -110,6 +110,17 @@ struct RecentlyClosedSessionUnit {
     Optional<SessionWindowId> source_window_id;
     Optional<i64> source_tab_index;
     bool pinned { false };
+    Optional<u64> source_view_id;
+
+    // Only the extension list needs details of each tab in a closed window.
+    struct Tab {
+        URL::URL url;
+        bool active;
+        bool pinned;
+        Optional<u64> source_view_id;
+    };
+    Vector<Tab> tabs {};
+    bool maximized { false };
 };
 
 // What startup recovery does with the windows the last run left open.
@@ -156,6 +167,14 @@ public:
         SessionTabId tab_id { 0 };
         URL::URL active_url;
         size_t current_used_step_index { 0 };
+    };
+
+    // Register the prepared views in one transaction. A single tab goes into an existing
+    // window at the given index. A whole window requires an empty destination.
+    struct WindowRestore {
+        SessionWindowId window_id;
+        size_t tab_count;
+        Optional<size_t> insertion_index {};
     };
 
     struct TabOpened {
@@ -246,9 +265,14 @@ public:
     bool has_closed_units() const;
     ErrorOr<Optional<ClosedSessionUnit>> take_most_recently_closed();
     // The closed units, most recently closed first.
-    Vector<RecentlyClosedSessionUnit> recently_closed_units(size_t limit) const;
-    ErrorOr<Optional<ClosedSessionUnit>> take_closed_unit(SessionWindowId);
-    ErrorOr<bool> forget_closed_tab(Optional<SessionWindowId> source_window_id, SessionWindowId unit_id);
+    enum class ClosedUnitsFor {
+        Browser,
+        ExtensionList,
+        ExtensionRestore,
+    };
+    Vector<RecentlyClosedSessionUnit> recently_closed_units(size_t limit, ClosedUnitsFor = ClosedUnitsFor::Browser) const;
+    ErrorOr<Optional<ClosedSessionUnit>> take_closed_unit(SessionWindowId, Optional<WindowRestore> = {});
+    ErrorOr<bool> forget_closed_unit(Optional<SessionWindowId> source_window_id, SessionWindowId unit_id, bool is_window);
     ErrorOr<void> remove_entries_accessed_since(UnixDateTime);
 
     // The windows startup recovery kept open, in activation order with the frontmost last. It's handed over once.
@@ -361,6 +385,8 @@ private:
     };
 
     struct ClosedUnit {
+        bool is_available_to_extensions() const;
+
         i64 session_id { 0 };
         UnitKind kind { UnitKind::ClosedTab };
         UnixDateTime closed_time;
@@ -506,7 +532,7 @@ private:
         ErrorOr<IdAllocators> create_id_allocators();
         ErrorOr<WebView::SessionHistorySnapshot> load_tab_snapshot(SessionTabId, size_t current_used_step_index);
         ErrorOr<Vector<ClosedUnit>> load_closed_units();
-        ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId);
+        ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId, Optional<WindowMetadataWrite> const& destination, Optional<size_t> insertion_index);
         ErrorOr<bool> compact_closed_unit(SessionWindowId);
 
         NonnullRefPtr<Database::Database> database;

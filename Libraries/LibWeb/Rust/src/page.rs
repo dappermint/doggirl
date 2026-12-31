@@ -51,6 +51,8 @@ pub struct SelectPickerItem {
 
 // NB: None of these run script or change the tree.
 pub struct PageHooks {
+    /// https://w3c.github.io/webdriver/#dfn-webdriver-active-flag
+    pub is_webdriver_active: fn(document: &NodeCell) -> bool,
     /// Shows the picker for the input element. Answers whether it shows, which it does not while another picker does.
     pub show_picker: fn(input: &NodeCell, InputPicker) -> bool,
     /// Closes the color or date picker that shows for the input element, if any, without an answer, and also a file
@@ -62,8 +64,15 @@ pub struct PageHooks {
     pub request_select_dropdown: fn(element: &NodeCell, Vec<SelectPickerItem>) -> bool,
     /// Closes the drop-down box of a select or an input element, where one shows, without a choice.
     pub close_select_dropdown: fn(element: &NodeCell),
+    /// Makes the element fullscreen without a promise.
+    pub request_fullscreen: fn(element: &NodeCell),
     /// Runs the steps of exiting fullscreen that run in parallel, without a promise.
     pub run_remaining_exit_fullscreen_steps: fn(document: &NodeCell, resize: bool),
+    /// Runs the exit Picture-in-Picture algorithm for the document.
+    /// https://w3c.github.io/picture-in-picture/#exit-pip
+    pub exit_picture_in_picture: fn(document: &NodeCell),
+    /// Tells the Picture-in-Picture window that shows the video element, if any, that the size of the video changed.
+    pub video_size_did_change: fn(video: &NodeCell, width: u32, height: u32),
     /// See [`queue_editing_tasks`].
     pub queue_editing_tasks: fn(document: &NodeCell, tasks: u8),
     /// Asks the user interface to check the spelling of the text, and to hand the misspellings it finds to

@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ak::time::UnixDateTime;
 
+use super::tabs;
+
 /// How long a tab may be in no report of the UI before it becomes a window of its own, in milliseconds.
 pub const UNREPORTED_TAB_GRACE_PERIOD_MS: u64 = 1000;
 
@@ -182,6 +184,19 @@ struct PendingTabLinks {
     successor_updated: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct ClosedPage {
+    url: String,
+    pub title: String,
+    pub icon: String,
+}
+
+impl ClosedPage {
+    fn bytes(&self) -> usize {
+        self.url.len() + self.title.len() + self.icon.len()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WindowModel {
     /// The windows of the UI, in the order of their first reports.
@@ -201,6 +216,11 @@ pub struct WindowModel {
     announced: HashMap<u64, Placement>,
     /// When each inactive tab last stopped being the one its window shows, or opened in the background.
     inactive_since: HashMap<u64, UnixDateTime>,
+    /// The time a tab was last used, for the lifetime of the UI's saved session values.
+    closed_last_accessed: HashMap<u64, UnixDateTime>,
+    /// The page at the same time. Data URLs can be large, so limit the total size.
+    closed_pages: HashMap<u64, ClosedPage>,
+    closed_page_bytes: usize,
     /// The openers that extensions named for tabs, independent of the opener of a browsing context.
     openers: HashMap<u64, u64>,
     /// Opener changes caused by tab placement or lifetime, rather than an explicit tabs.update().
@@ -317,6 +337,14 @@ impl WindowModel {
             self.private_tabs.insert(tab_id);
         }
         self.update(has_ui, now, &[], None)
+    }
+
+    /// A window restore may take longer than the grace period while the UI opens the other tabs.
+    /// It either reports the whole window or closes the prepared views without ever showing them.
+    pub fn wait_for_window_report(&mut self, tab_id: u64) {
+        if let Some(deadline) = self.awaiting_report.get_mut(&tab_id) {
+            *deadline = NEVER;
+        }
     }
 
     /// The view of a tab closed.
@@ -577,6 +605,51 @@ impl WindowModel {
 
     pub(super) fn placements(&self) -> &[(u64, Placement)] {
         &self.derived.tabs
+    }
+
+    pub fn keep_closed_tab(&mut self, tab_id: u64, url: &[u8], title: &[u8], icon: &[u8]) {
+        self.release_closed_tab(tab_id);
+        let last_accessed = self.last_accessed(tab_id);
+        self.closed_last_accessed.insert(tab_id, last_accessed);
+
+        const MAX_CLOSED_PAGE_BYTES: usize = 4 * 1024 * 1024;
+        let remaining = MAX_CLOSED_PAGE_BYTES - self.closed_page_bytes;
+        let title = String::from_utf8_lossy(title);
+        let title = tabs::bounded_title(&title);
+        if url.is_empty() || url.len() + title.len() > remaining {
+            return;
+        }
+        let Ok(url) = str::from_utf8(url) else {
+            return;
+        };
+        let icon = if icon.len() <= remaining - url.len() - title.len() {
+            str::from_utf8(icon).unwrap_or_default()
+        } else {
+            ""
+        };
+        let page = ClosedPage {
+            url: url.to_owned(),
+            title: title.to_owned(),
+            icon: icon.to_owned(),
+        };
+        self.closed_page_bytes += page.bytes();
+        self.closed_pages.insert(tab_id, page);
+    }
+
+    pub fn release_closed_tab(&mut self, tab_id: u64) {
+        self.closed_last_accessed.remove(&tab_id);
+        if let Some(page) = self.closed_pages.remove(&tab_id) {
+            self.closed_page_bytes -= page.bytes();
+        }
+    }
+
+    pub(super) fn closed_page(&self, tab_id: u64, url: &str) -> Option<&ClosedPage> {
+        // A navigation can race the UI saving the tab. Only show details for the saved URL.
+        self.closed_pages.get(&tab_id).filter(|page| page.url == url)
+    }
+
+    pub fn closed_last_accessed(&self, tab_id: u64) -> Option<UnixDateTime> {
+        self.closed_last_accessed.get(&tab_id).copied()
     }
 
     /// The windows that extensions see, in the order of their IDs.
@@ -1422,6 +1495,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_tab_being_restored_waits_for_its_window_or_closes_unannounced() {
+        let mut model = model_with_window();
+        for id in [3, 4] {
+            assert!(model.tab_opened(id, false, true, 0).is_empty());
+            model.wait_for_window_report(id);
+        }
+        assert_eq!(model.next_deadline(), None);
+        let now = UNREPORTED_TAB_GRACE_PERIOD_MS * 2;
+        assert!(model.tick(true, now).is_empty());
+        assert!(model.tab_closed(3, true, now).is_empty());
+        let events = model.report(report(20, &[4], Some(0), false), true, now).unwrap();
+        assert!(events.contains(&Event::TabCreated(4)));
+        assert_eq!(model.placement_of(4).unwrap().window_id, 2);
+        assert_eq!(model.next_deadline(), None);
     }
 
     #[test]

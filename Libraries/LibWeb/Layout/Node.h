@@ -109,24 +109,6 @@ public:
         });
     }
 
-    template<typename U, typename Callback>
-    void for_each_child_of_type(Callback callback)
-    {
-        for (auto* node = first_child_ptr(); node; node = node->next_sibling_ptr()) {
-            auto* node_of_type = as_if<U>(*node);
-            if (!node_of_type)
-                continue;
-            if (callback(*node_of_type) == IterationDecision::Break)
-                return;
-        }
-    }
-
-    template<typename U, typename Callback>
-    void for_each_child_of_type(Callback callback) const
-    {
-        return const_cast<Node&>(*this).template for_each_child_of_type<U>(move(callback));
-    }
-
     bool is_anonymous() const { return has_identity_flag<RustFFI::NodeFlag::Anonymous>(); }
     DOM::Node const* dom_node() const;
     DOM::Node* dom_node();
@@ -179,8 +161,6 @@ public:
 
     NodeWithStyle* parent();
     NodeWithStyle const* parent() const;
-
-    static u8 dom_paint_facts_of(DOM::Node const*);
 
     Node(DOM::Document&, BindToPreparedArenaSlot, Compositing::RustFFI::NodeSlotId, RustFFI::NodeKind);
 
@@ -279,7 +259,6 @@ public:
     // One value per cursor, null where the cursor is a keyword.
     ReadonlySpan<RefPtr<CSS::CursorStyleValue const>> cursor_style_values() const;
     CSS::PointerEvents pointer_events() const { return CSS::pointer_events_from_inherited_bits(inherited_set_values().bits); }
-    Optional<Utf16FlyString> view_transition_name() const { return style_group<CSS::ComputedValues::MiscInteractionValues>().view_transition_name_value(); }
     Color background_color() const { return style_group<CSS::ComputedValues::BackgroundValues>().background_color_value(color()); }
     bool has_background_image() const { return style_group<CSS::ComputedValues::BackgroundValues>().has_background_image(); }
     CSS::MixBlendMode mix_blend_mode() const { return style_group<CSS::ComputedValues::EffectsValues>().mix_blend_mode_value(); }
@@ -304,7 +283,7 @@ public:
     // Whether the row shows a style the arena derived from its node's record, such as a body whose overflow went to
     // the viewport. set_style_record_identity() leaves such a row as it is, and only apply_style() derives it again.
     bool has_layout_derived_style() const { return m_has_layout_derived_style; }
-    void refresh_style_from_arena(CSS::StyleRecordID, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources);
+    void refresh_style_from_arena(RustFFI::NodeKind, CSS::StyleRecordID, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources);
     // The pin lives on the node's arena row and is released with it, so
     // Document::tear_down_layout_tree() must free the layout root before the document's style
     // engine goes away. Every document destruction path goes through that teardown.

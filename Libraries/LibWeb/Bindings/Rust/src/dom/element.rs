@@ -33,10 +33,11 @@ use crate::bindings::dom_node::{
     DomNode, check_validity, hook_exception, kept_object, validate_and_extract_exception, validity_exception,
 };
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{Ref, allocate, cell_from_abi, interface_cell, realm_of_node_document};
+use crate::bindings::interface::{
+    Ref, allocate, cell_from_abi, interface_cell, realm_of_node_document, settings_object_of_node_document,
+};
 use crate::bindings::services::{
     web_bindings_a_require_trusted_types_for_directive_was_made, web_bindings_element_attribute_map,
-    web_bindings_relevant_settings_object_of_node_document,
 };
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{Exception, WebIdlResult};
@@ -52,9 +53,9 @@ use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
 use crate::html::custom_element_registry::{CustomElementRegistry, handle_of_registry};
 use crate::html::html_insertion::{
-    FragmentFastPath, FragmentParserMode, InsertionOptions, create_body_element, create_body_element_with_registry_of,
-    filter_and_pre_insert_html, filter_and_set_html, filter_and_set_html_with_fast_path,
-    fragment_parsing_algorithm_steps, fragment_serializing_algorithm_steps,
+    FragmentFastPath, FragmentParserMode, GETTERS_REQUIRE_WELL_FORMED, InsertionOptions, create_body_element,
+    create_body_element_with_registry_of, filter_and_pre_insert_html, filter_and_set_html,
+    filter_and_set_html_with_fast_path, fragment_parsing_algorithm_steps, fragment_serializing_algorithm_steps,
     get_trusted_type_compliant_input_for_legacy_sink, get_trusted_type_compliant_input_for_unsafe_sink,
     html_fragment_serialization, insert, is_in_xml_document, target_for_html_insertion,
 };
@@ -197,12 +198,7 @@ impl CppElement {
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#relevant-settings-object
     pub(crate) fn relevant_settings_object(&self) -> CppEnvironmentSettingsObject {
-        // SAFETY: The element is live, and LibWeb returns the live relevant settings object of its node document.
-        unsafe {
-            CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(
-                self.0.as_ptr(),
-            ))
-        }
+        settings_object_of_node_document(self.cell())
     }
 }
 
@@ -1252,7 +1248,8 @@ pub(crate) fn prepend_html_unsafe(
 pub(crate) fn inner_html(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<TrustedHTMLOrDOMString> {
     // Element's innerHTML getter steps are to return the result of running fragment serializing algorithm steps with
     // this and true.
-    fragment_serializing_algorithm_steps(this, cx, true, false).map(TrustedHTMLOrDOMString::DOMString)
+    fragment_serializing_algorithm_steps(this, cx, GETTERS_REQUIRE_WELL_FORMED, false)
+        .map(TrustedHTMLOrDOMString::DOMString)
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml
@@ -1307,7 +1304,8 @@ pub(crate) fn set_inner_html_to_compliant_input(
 pub(crate) fn outer_html(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<TrustedHTMLOrDOMString> {
     // 1. Let element be a fictional node whose only child is this.
     // 2. Return the result of running fragment serializing algorithm steps with element and true.
-    fragment_serializing_algorithm_steps(this, cx, true, true).map(TrustedHTMLOrDOMString::DOMString)
+    fragment_serializing_algorithm_steps(this, cx, GETTERS_REQUIRE_WELL_FORMED, true)
+        .map(TrustedHTMLOrDOMString::DOMString)
 }
 
 /// The dictionary GetHTMLOptions of DOM/Element.idl.

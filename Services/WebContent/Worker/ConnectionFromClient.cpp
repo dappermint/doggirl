@@ -34,7 +34,6 @@
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
-#include <LibWeb/WebRTC/RTCTransformEvent.h>
 #include <LibWeb/WebRTC/TransformedAudioSink.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
 #include <WebContent/Worker/DedicatedWorkerThreadLink.h>
@@ -50,6 +49,7 @@ void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClie
     // NB: Without a client a fetch fails as a network error, and without a loader it would take the whole process down.
     if (!Web::ResourceLoader::is_initialized())
         Web::ResourceLoader::initialize(GC::Heap::the());
+    Web::ResourceLoader::the().set_host_permission_connector([this](auto const& url) { return connect_for_host_permission(url); });
 
     if (auto request_client = end.connect<Requests::RequestClient>(client_id); request_client.is_error())
         dbgln("Failed to connect to resource loader: {}", request_client.error());
@@ -60,6 +60,22 @@ void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClie
     // that deferred callback runs.
     if (auto request_server_died_callback = move(m_request_server_died_callback_for_testing))
         request_server_died_callback();
+}
+
+RefPtr<Requests::RequestClient> ConnectionFromClient::connect_for_host_permission(URL::URL const& url)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::DidRequestConnectionForHostPermission>(url);
+    if (!response)
+        return {};
+    auto end = response->take_end();
+    if (!end.has_value())
+        return {};
+    auto request_client = end->connect<Requests::RequestClient>(response->client_id());
+    if (request_client.is_error()) {
+        dbgln("Failed to connect to the RequestServer of {}: {}", url.serialized_host(), request_client.error());
+        return {};
+    }
+    return request_client.release_value();
 }
 
 void ConnectionFromClient::simulate_request_server_connection_loss_and_reconnect_for_testing(IPC::ChannelEnd<RequestClientEndpoint> replacement_end, int client_id, Optional<Utf16String> top_level_site)
@@ -638,12 +654,7 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     // Spec step 8: queue a global task on the DOM manipulation task source so the
     // event fires on the worker's own event loop, after any pending script setup
     // (e.g. `self.onrtctransform = ...`) has had a chance to run.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, settings_object,
-        GC::create_function(GC::Heap::the(), GC::captures(global_scope, GC::Ref { *transformer }), [](auto& global_scope, auto& transformer) {
-            auto& settings_object = Web::HTML::relevant_settings_object(*global_scope);
-            Web::HTML::TemporaryExecutionContext context(settings_object, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            global_scope->dispatch_event(Web::WebRTC::create_rtc_transform_event(transformer));
-        }));
+    transformer->queue_a_transform_event(*global_scope);
 }
 
 void ConnectionFromClient::rtc_transform_encoded_frame(u64 transform_id, Web::WebRTC::EncodedFrame encoded_frame)

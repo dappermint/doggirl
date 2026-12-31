@@ -22,7 +22,7 @@ use ak::Utf16String;
 use libgc_api::capi::GCVisitor;
 use libgc_api::{ForeignCellRoot, Trace, WeakImpl};
 use liburl_rust::{
-    BasicParseOptions, FfiOrigin, RustUrl, Url, basic_parse,
+    FfiOrigin, RustUrl, Url,
     origin::{OpaqueOriginKind, Origin},
     url::ExcludeFragment,
 };
@@ -32,13 +32,12 @@ use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use super::browsing_context::{BrowsingContextRef, RawNullableBrowsingContextRef};
 use super::document_lifecycle::{
-    DocumentLifecycleQuery, abort_a_document_and_its_descendants, query, root_document, rooted_document,
-    steps_to_fire_beforeunload,
+    abort_a_document_and_its_descendants, root_node, rooted_node, steps_to_fire_beforeunload,
 };
 use super::event_loop::task::{TaskSource, queue_a_global_task};
 use super::iframe::stop_lazy_loading;
 use super::lazy_loading_element::will_lazy_load_element;
-use super::navigable_container::{node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
+use super::navigable_container::{about_blank, node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
 use super::navigation_hooks;
 use super::session_history_entry::{SessionHistoryEntry, SessionHistoryEntryField};
 use super::web_view_hints::WebViewHints;
@@ -139,6 +138,7 @@ unsafe extern "C" {
     fn web_html_remote_navigable_active_document_sandboxing_flag_set(navigable: RawNavigableRef) -> SandboxingFlagSet;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_has_cross_site_ancestor(navigable: RawNavigableRef) -> bool;
+    fn web_html_remote_navigable_active_window_has_sticky_activation(navigable: RawNavigableRef) -> bool;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_is_fully_active(navigable: RawNavigableRef) -> bool;
     /// The one permitted sandboxed navigator of the active browsing context of `navigable`, which must be an
@@ -668,6 +668,12 @@ impl NavigableRef {
             // SAFETY: The navigable is live, and another process hosts it.
             None => unsafe { web_html_remote_navigable_active_document_sandboxing_flag_set(self) },
         }
+    }
+
+    /// Whether the active window of the navigable, which another process hosts, has sticky activation.
+    pub fn remote_active_window_has_sticky_activation(self) -> bool {
+        // SAFETY: The navigable is live, and another process hosts it.
+        unsafe { web_html_remote_navigable_active_window_has_sticky_activation(self) }
     }
 
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-has-cross-site-ancestor
@@ -1443,7 +1449,7 @@ impl LocalNavigableRef {
             }
             // NB: Firing beforeunload only shows an unload prompt where the document's relevant global object has sticky
             //     activation and its active sandboxing flag set does not have its sandboxed modals flag set.
-            if query(main_thread, document, DocumentLifecycleQuery::WindowHasStickyActivation)
+            if window_hooks::has_sticky_activation(main_thread, document)
                 && !document
                     .document_core()
                     .active_sandboxing_flag_set()
@@ -1451,11 +1457,11 @@ impl LocalNavigableRef {
             {
                 return false;
             }
-            documents_to_fire_beforeunload.push(root_document(document));
+            documents_to_fire_beforeunload.push(root_node(document));
         }
 
         for document in &documents_to_fire_beforeunload {
-            let document = rooted_document(document);
+            let document = rooted_node(document);
             // NB: An earlier document's beforeunload handler may have removed this one.
             if document
                 .document_core()
@@ -1713,8 +1719,7 @@ pub(crate) fn navigate(
     let mut initiator_origin_snapshot = Origin::new_opaque(OpaqueOriginKind::Standard);
 
     // 4. Let initiatorBaseURLSnapshot be about:blank.
-    let mut initiator_base_url_snapshot =
-        basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank is a valid URL");
+    let mut initiator_base_url_snapshot = about_blank();
 
     match source_document {
         // 5. If sourceDocument is null:

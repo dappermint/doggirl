@@ -22,7 +22,7 @@ use libfetch_rust::infrastructure::http::response::RedirectTaint;
 use libhttp_rust::cache::parse_http_date;
 use libhttp_rust::header_list::HeaderListView;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderValue, Gc, MarkedVec, Trace, Value, Vm, date_from_time, hour_from_time, local_time,
+    EmbedderCell, EmbedderValue, Gc, GcWeak, MarkedVec, Trace, Value, Vm, date_from_time, hour_from_time, local_time,
     min_from_time, month_from_time, sec_from_time, year_from_time,
 };
 use liburl_rust::origin::{Host, Origin};
@@ -30,12 +30,13 @@ use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{FfiOrigin, FfiUrlHost, RustUrl, Url};
 use libweb_rust::dom::bindings::{
     self as dom_bindings, AdoptNodeError, CollectionFilter, CreateCDATASectionError, CreateElementError,
-    CreateProcessingInstructionError, DocumentBodyColor, DocumentParser, HookException, ImportNodeError, KeptObject,
-    OnMainThreadByContract, SetBodyError,
+    CreateProcessingInstructionError, DocumentBodyColor, DocumentFollower, DocumentParser, DocumentStateChange,
+    HookException, ImportNodeError, KeptObject, OnMainThreadByContract, SetBodyError,
 };
 use libweb_rust::dom::cssom_view;
 use libweb_rust::dom::document::OriginList;
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::node_class::node_classes;
 use libweb_rust::dom::node_core::{
     DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, DOCUMENT_OPEN_MUTE_IFRAME_LOAD, DocumentCell, DocumentLoadTimingInfo,
@@ -46,6 +47,7 @@ use libweb_rust::editing::exec_command::{self, ExecCommandError, QueryCommand};
 use libweb_rust::html::browsing_context::BrowsingContextRef;
 use libweb_rust::html::environments::CrossOriginIsolationMode;
 use libweb_rust::html::navigable::{SourceSnapshotParams, snapshot_source_snapshot_params};
+use libweb_rust::html::navigable_container::about_blank;
 use libweb_rust::web_animations::TimelineRecordRef;
 use libwebcommon_rust::high_resolution_time::clocks::{coarsen_time, unsafe_shared_current_time};
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
@@ -74,9 +76,9 @@ use crate::bindings::dom_node::{
 };
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::interface::realm_of_node_document;
+use crate::bindings::interface::{Ref, cell_from_abi, settings_object_of_node_document};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
@@ -110,9 +112,7 @@ use crate::html::navigation_params::CppNavigationParams;
 use crate::html::navigator::maximum_touch_points;
 use crate::html::policy_container::CppPolicyContainer;
 use crate::html::sanitizer::{ParseHTMLUnsafeOptions, SetHTMLOptions, SetHTMLUnsafeOptions};
-use crate::html::sanitizer_configuration::{
-    SanitizerConfiguration, SanitizerOptions, get_a_sanitizer_config_from_options,
-};
+use crate::html::sanitizer_configuration::{SanitizerOptions, get_a_sanitizer_config_from_options};
 use crate::html::storage::{Storage, StorageType};
 use crate::html::visibility_state::VisibilityState;
 use crate::html::window::{create_window, set_associated_document, window_open_steps};
@@ -120,6 +120,7 @@ use crate::navigation_timing::performance_navigation_timing::{
     NavigationTimingType, PerformanceNavigationTiming, create_the_navigation_timing_entry,
 };
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
+use crate::picture_in_picture::picture_in_picture_controller;
 use crate::resource_timing::performance_resource_timing::{CacheState, ResponseBodyInfoAbi};
 use crate::selection::selection::Selection;
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
@@ -145,20 +146,11 @@ use crate::page::fullscreen;
 use crate::page::page::CppPage;
 
 unsafe extern "C" {
-    fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
-    fn web_dom_document_create_for_parse_html(settings_object: *mut c_void) -> NonNull<NodeCell>;
-    #[expect(improper_ctypes, reason = "C++ holds the configuration opaque, by pointer")]
-    fn web_dom_document_parse_html_from_a_string(
-        document: &NodeCell,
-        html: usize,
-        configuration: Option<Box<SanitizerConfiguration>>,
-    );
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
     ) -> bool;
     fn web_bindings_document_page(document: *mut c_void) -> *mut c_void;
-    fn web_bindings_document_run_the_printing_steps(document: *mut c_void);
     fn web_bindings_document_set_print_when_loaded(document: *mut c_void);
     fn web_html_document_allow_focus(document: *mut c_void) -> bool;
     fn web_bindings_document_window(document: *mut c_void) -> *mut c_void;
@@ -166,11 +158,6 @@ unsafe extern "C" {
     fn web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable_with_user_attention(
         document: *mut c_void,
     ) -> bool;
-    fn web_bindings_document_observe_visibility_state(
-        document: *mut c_void,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, bool),
-    ) -> *mut c_void;
     fn web_bindings_document_has_been_destroyed(document: *mut c_void) -> bool;
     fn web_bindings_document_policy_container(document: *mut c_void) -> *mut c_void;
     /// A new Document whose relevant global object is `window`.
@@ -205,6 +192,14 @@ fn storage_holder_cell(storage_type: StorageType) -> DocumentCell {
         StorageType::Local => DocumentCell::LocalStorageHolder,
         StorageType::Session => DocumentCell::SessionStorageHolder,
     }
+}
+
+/// The WindowProxy, an HTML::WindowProxy, of the Window that is the relevant global object of `node`.
+pub(crate) fn relevant_window_proxy(node: &NodeCell) -> *mut c_void {
+    window_from_global_object(realm_of_node_document(node).global_object())
+        .expect("the relevant global object of a node with a view is a Window")
+        .state()
+        .window()
 }
 
 /// The node document of the node.
@@ -242,6 +237,20 @@ impl CppDocument {
     pub(crate) fn cell(&self) -> &NodeCell {
         // SAFETY: The cell is a live Document, which is a node.
         unsafe { &*self.0.as_ptr().cast::<NodeCell>() }
+    }
+
+    /// A new document of the class `class_id`, whose URL is `url`, with the page and the relevant global object of
+    /// `associated_document`.
+    pub(crate) fn create(associated_document: &CppDocument, class_id: NodeClassId, url: &Url) -> Self {
+        let associated_document = associated_document.node();
+        let document = dom_bindings::create_document(
+            associated_document.on_main_thread(),
+            associated_document.cell(),
+            class_id,
+            url,
+        );
+        // SAFETY: The node is a live Document.
+        unsafe { Self::from_raw(DomNode::from(document.cell()).as_ptr()) }
     }
 
     pub(crate) fn font_computer(&self) -> FontComputerRef {
@@ -329,21 +338,20 @@ impl CppDocument {
         }
     }
 
-    /// Calls the steps with the cell and whether the Document is visible whenever its visibility state
-    /// changes, for as long as the returned DocumentObserver lives.
-    pub(crate) fn observe_visibility_state(
+    /// Runs the steps with the cell when the Document becomes active, inactive, visible or hidden, for as long as the
+    /// cell and the returned value live.
+    pub(crate) fn follow<T: 'static>(
         &self,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, bool),
-    ) -> CppCell {
-        // SAFETY: The Document and the cell are live, and LibWeb returns a live DocumentObserver.
-        unsafe {
-            CppCell::from_raw(web_bindings_document_observe_visibility_state(
-                self.0.as_ptr(),
-                cell,
-                steps,
-            ))
-        }
+        vm: &Vm,
+        cell: Gc<T>,
+        steps: fn(&Vm, Gc<T>, DocumentStateChange),
+    ) -> DocumentFollower {
+        let cell = GcWeak::new(vm.heap(), cell);
+        dom_bindings::follow_document(on_main_thread(vm), self.cell(), move |change| {
+            if let Some(cell) = cell.get() {
+                steps(Vm::of_this_thread(), cell, change);
+            }
+        })
     }
 
     /// https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
@@ -476,8 +484,7 @@ impl CppDocument {
 
     /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#printing-steps
     pub(crate) fn run_the_printing_steps(&self) {
-        // SAFETY: The Document is live.
-        unsafe { web_bindings_document_run_the_printing_steps(self.0.as_ptr()) };
+        dom_bindings::document_run_the_printing_steps(on_main_thread(Vm::of_this_thread()), self.cell());
     }
 
     /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
@@ -591,12 +598,7 @@ impl CppDocument {
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#relevant-settings-object
     pub(crate) fn relevant_settings_object(&self) -> CppEnvironmentSettingsObject {
-        // SAFETY: The Document is live, and LibWeb returns its live relevant settings object.
-        unsafe {
-            CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(
-                self.0.as_ptr(),
-            ))
-        }
+        settings_object_of_node_document(self.cell())
     }
 
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-policy-container
@@ -652,8 +654,7 @@ pub(crate) fn is_a_registrable_domain_suffix_of_or_is_equal_to(
 /// https://drafts.csswg.org/web-animations-1/#dom-document-timeline
 pub(crate) fn timeline(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DocumentTimeline>> {
     // The DocumentTimeline object representing the default document timeline.
-    let document = NonNull::from(this.cell()).cast();
-    let record = TimelineRecordRef::default_of_document(document);
+    let record = TimelineRecordRef::default_of_document(this.cell());
     let AnyAnimationTimeline::DocumentTimeline(timeline) = timeline_object_of_record(cx.vm(), &record) else {
         unreachable!("the default document timeline is a document timeline");
     };
@@ -1112,7 +1113,6 @@ unsafe extern "C" {
     fn web_dom_document_cookie_string(document: *mut c_void) -> usize;
     fn web_dom_document_receive_set_cookie_string(document: *mut c_void, set_cookie_string: usize);
     fn web_dom_document_set_design_mode(exception: *mut HookException, document: *mut c_void, value: usize) -> bool;
-    fn web_dom_document_picture_in_picture_enabled(document: *mut c_void) -> bool;
     fn web_dom_document_object(document: *mut c_void, which: DocumentObject) -> *mut c_void;
     fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_entry_document() -> *mut c_void;
@@ -1120,10 +1120,7 @@ unsafe extern "C" {
         document: *mut c_void,
     );
     fn web_dom_document_set_was_initial_about_blank_opened(document: *mut c_void);
-    fn web_dom_document_set_no_quirks_mode(document: *mut c_void);
-    fn web_dom_document_set_page_showing(document: *mut c_void, value: bool);
     fn web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(document: *mut c_void);
-    fn web_dom_document_exit_picture_in_picture(document: *mut c_void, promise: *mut c_void);
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-url
@@ -1257,6 +1254,7 @@ pub(crate) use super::document_or_shadow_root::{
     style_sheets,
 };
 pub(crate) use crate::view_transition::document_view_transitions::{active_view_transition, start_view_transition};
+pub(crate) use crate::view_transition::view_transition::ViewTransitionUpdateCallbackOrStartViewTransitionOptions;
 
 /// https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint
 pub(crate) fn caret_position_from_point(
@@ -1280,6 +1278,19 @@ pub(crate) fn caret_position_from_point(
     Ok(caret_position.map(|(offset_node, offset, client_rect)| {
         super::caret_position::create(cx.vm(), offset_node, offset, client_rect)
     }))
+}
+
+/// https://github.com/w3c/csswg-drafts/pull/12362
+pub(crate) fn caret_range_from_point(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    x: f64,
+    y: f64,
+) -> WebIdlResult<Option<Ref<Range>>> {
+    // SAFETY: The document is live, and the Range keeps the node before anything calls into C++.
+    let boundary =
+        unsafe { libweb_rust::html::mouse_selection::document_caret_range_from_point(cx, this.cell(), x, y) };
+    Ok(boundary.map(|boundary| Range::create(cx.vm(), cx, boundary, boundary)))
 }
 
 fn document_ptr(this: &DomNode) -> *mut c_void {
@@ -1508,9 +1519,11 @@ pub(crate) fn all(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<R
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled
-pub(crate) fn picture_in_picture_enabled(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
-    // SAFETY: The node is a live document.
-    Ok(unsafe { web_dom_document_picture_in_picture_enabled(document_ptr(this)) })
+pub(crate) fn picture_in_picture_enabled(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(picture_in_picture_controller::picture_in_picture_enabled(&document_of(
+        cx.vm(),
+        this.cell(),
+    )))
 }
 
 /// https://svgwg.org/svg2-draft/struct.html#__svg__SVGDocument__rootElement
@@ -1892,8 +1905,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     );
 
     // 16. Set document to no-quirks mode.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe { web_dom_document_set_no_quirks_mode(document_pointer) };
+    dom_bindings::set_document_to_no_quirks_mode(cx, document.cell());
 
     // INTEROP: The HTML Standard says the document open steps do not affect whether a Document is ready for post-load
     //          tasks. Blink and WebKit reset their corresponding frame load-completion state, while Gecko marks the
@@ -1908,8 +1920,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     // INTEROP: The HTML Standard does not reset the page showing flag in the document open steps. Browsers allow a
     //          completed Document to be reopened and complete loading again, so mark the replaced contents as no longer
     //          showing without firing pagehide or otherwise unloading the Document.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe { web_dom_document_set_page_showing(document_pointer, false) };
+    dom_bindings::set_document_is_not_page_showing(cx, document.cell());
 
     // INTEROP: Cancel completion of the parser that document.open() is about to replace.
     dom_bindings::document_cancel_parser_completion_for_open(cx, document.cell());
@@ -2285,12 +2296,10 @@ pub(crate) fn webkit_exit_fullscreen(this: &DomNode, cx: &BrandedCallContext<'_>
 /// https://w3c.github.io/picture-in-picture/#dom-document-exitpictureinpicture
 pub(crate) fn exit_picture_in_picture(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     promise: StoredPromise,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
-    // SAFETY: The node is a live document, and the promise is live.
-    unsafe { web_dom_document_exit_picture_in_picture(document_ptr(this), promise.as_ptr().cast()) };
+    picture_in_picture_controller::exit_picture_in_picture(cx.vm(), document_of(cx.vm(), this.cell()), promise);
     Ok(())
 }
 
@@ -2307,19 +2316,15 @@ pub(crate) fn get_selection(this: &DomNode, _: &BrandedCallContext<'_>) -> WebId
 
 /// https://dom.spec.whatwg.org/#dom-document-document
 pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<DomNode> {
-    // NB: C++ creates the document, with the Window of the current realm as its relevant global object.
     let window = window_from_global_object(cx.realm().global_object())
         .expect("Document is exposed only to Window, so the current global object is a Window");
-    // SAFETY: The Window is live.
-    let document = unsafe { web_dom_document_create_for_constructor(window.as_ptr()) };
-    // SAFETY: LibWeb returns a live Document.
-    let document = unsafe { DomNode::from_ptr(document) }.expect("LibWeb creates the document");
+    let associated_document = window.associated_document();
+    let document = CppDocument::create(&associated_document, NodeClassId::Document, &about_blank());
 
     // The new Document() constructor steps are to set this’s origin to the origin of current global object’s
     // associated Document.
-    let origin = dom_bindings::document_origin(cx, window.associated_document().cell());
-    dom_bindings::set_document_origin(cx, document.cell(), origin);
-    Ok(document)
+    document.set_origin(associated_document.origin());
+    Ok(document.node())
 }
 
 /// (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions), which the IDL of Document.parseHTMLUnsafe() names without a
@@ -2331,25 +2336,32 @@ pub(crate) enum ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions {
 
 /// A new Document for parseHTML() and parseHTMLUnsafe(), whose content type is "text/html" and whose allow
 /// declarative shadow roots is true.
-fn create_document_for_parse_html(settings_object: &CppEnvironmentSettingsObject) -> DomNode {
-    // SAFETY: The settings object is live, and the bindings run on the main thread.
-    let document = unsafe { web_dom_document_create_for_parse_html(settings_object.as_ptr()) };
-    // SAFETY: LibWeb returns a new live Document.
-    node_of(unsafe { document.as_ref() })
+fn create_document_for_parse_html(cx: &BrandedCallContext<'_>) -> DomNode {
+    let associated_document = associated_document_for_parse_html(cx);
+    let document = node_of(dom_bindings::create_document_for_fragment_parsing(
+        cx,
+        associated_document.cell(),
+    ));
+    dom_bindings::set_document_content_type(cx, document.cell(), Utf16FlyString::from_utf8("text/html"));
+    dom_bindings::document_set_loading_flag(
+        cx,
+        document.cell(),
+        DocumentLoadingFlag::AllowDeclarativeShadowRoots,
+        true,
+    );
+    document
+}
+
+/// This's relevant global object's associated Document.
+fn associated_document_for_parse_html(cx: &BrandedCallContext<'_>) -> CppDocument {
+    window_from_global_object(cx.realm().global_object())
+        .expect("this's relevant global object is a Window")
+        .associated_document()
 }
 
 pub(crate) fn set_origin_for_parse_html(cx: &BrandedCallContext<'_>, document: &DomNode) {
-    let window =
-        window_from_global_object(cx.realm().global_object()).expect("this's relevant global object is a Window");
-    let origin = dom_bindings::document_origin(cx, window.associated_document().cell());
+    let origin = dom_bindings::document_origin(cx, associated_document_for_parse_html(cx).cell());
     dom_bindings::set_document_origin(cx, document.cell(), origin);
-}
-
-// https://html.spec.whatwg.org/multipage/parsing.html#parse-html-from-a-string
-fn parse_html_from_a_string(document: &DomNode, html: &Utf16String, sanitizer_config: Option<SanitizerConfiguration>) {
-    let configuration = sanitizer_config.map(Box::new);
-    // SAFETY: The document is live, and the bindings run on the main thread.
-    unsafe { web_dom_document_parse_html_from_a_string(document.cell(), html.raw_identity(), configuration) }
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsehtmlunsafe
@@ -2392,7 +2404,7 @@ pub(crate) fn parse_html_unsafe(
     // NOTE: Since document does not have a browsing context, scripting is disabled.
     // 3. Set document's allow declarative shadow roots to true.
     // NB: This sets the origin after parsing, as LibWeb always has.
-    let document = create_document_for_parse_html(&settings_object);
+    let document = create_document_for_parse_html(cx);
 
     // 4. Let sanitizerConfig be the result of getting a sanitizer config from options given compliantOptions and
     //    false.
@@ -2407,7 +2419,7 @@ pub(crate) fn parse_html_unsafe(
     let sanitizer_config = get_a_sanitizer_config_from_options(&sanitizer_options, false)?;
 
     // 5. Parse HTML from a string given document, compliantHTML, and sanitizerConfig.
-    parse_html_from_a_string(&document, &compliant_html, sanitizer_config);
+    dom_bindings::parse_html_from_a_string(cx, document.cell(), &compliant_html, sanitizer_config.map(Box::new));
 
     set_origin_for_parse_html(cx, &document);
 
@@ -2421,14 +2433,11 @@ pub(crate) fn parse_html(
     html: Utf16String,
     options: SetHTMLOptions,
 ) -> WebIdlResult<DomNode> {
-    // NB: The global object of the realm of the call is this's relevant global object.
-    let settings_object = relevant_settings_object(cx.realm().global_object());
-
     // 1. Let document be a new Document, whose content type is "text/html" and origin is this's relevant global
     //    object's associated Document's origin.
     // NOTE: Since document does not have a browsing context, scripting is disabled.
     // 2. Set document's allow declarative shadow roots to true.
-    let document = create_document_for_parse_html(&settings_object);
+    let document = create_document_for_parse_html(cx);
     set_origin_for_parse_html(cx, &document);
 
     // 3. Let sanitizerConfig be the result of getting a sanitizer config from options given options and true.
@@ -2443,7 +2452,7 @@ pub(crate) fn parse_html(
     );
 
     // 5. Parse HTML from a string given document, html, and sanitizerConfig.
-    parse_html_from_a_string(&document, &html, sanitizer_config);
+    dom_bindings::parse_html_from_a_string(cx, document.cell(), &html, sanitizer_config.map(Box::new));
 
     // 6. Return document.
     Ok(document)

@@ -10,14 +10,15 @@
 use super::arrival_walk::publish_pending_element_features;
 use super::arrivals::{HiddenChildArrivals, take_in_pending_style_arrivals};
 use super::boundary::StyleChange;
-use super::bridge::{FfiFeatureKind, FfiFeatureValueKind, FfiLocalFeatureDelta, FfiStateFact};
+use super::bridge::{FfiFeatureKind, FfiFeatureValueKind, FfiLocalFeatureDelta};
 use super::computation_inputs::gather_computation_inputs;
 use super::dom_inputs::published_host;
 use super::engine_calls::{
-    has_pending_transaction, note_style_update_for_scratch_trim, record_deferred_validity_states, row_holds_attribute,
-    style_engine_has_recorded_input, with_engine,
+    has_pending_transaction, note_style_update_for_scratch_trim, publish_stale_rule_caches,
+    record_deferred_validity_states, row_holds_attribute, style_engine_has_recorded_input, with_engine,
 };
 use super::host_atoms;
+use super::input_types::StateFact;
 use super::sheet_input::host_of;
 use super::style_computer::{style_engine_begin_style_record_view_epoch, style_engine_end_style_record_view_epoch};
 use super::style_job;
@@ -110,7 +111,7 @@ fn publish_withheld_element_features(
         };
         // NB: The row may hold that the link was a local link before a URL change that was withheld.
         if states.local_link_state && link_href(main_thread, element).is_some() {
-            record_current_state(main_thread, element, FfiStateFact::LocalLink);
+            record_current_state(main_thread, element, StateFact::LocalLink);
         }
         if states.validity_state
             && (is_form_associated_element(element)
@@ -161,6 +162,7 @@ fn submit_recorded_input(main_thread: &mut MainThread<'_>, document: NodeRef) {
     take_in_pending_style_arrivals(main_thread, host, document, HiddenChildArrivals::MayWait, read, true);
     publish_pending_element_features(main_thread, host, document, read);
     publish_withheld_element_features(main_thread, host, document, read);
+    publish_stale_rule_caches(document);
     host.publish_element_writes();
 
     // Selector demand can arrive while the program change and element facts are still staged.

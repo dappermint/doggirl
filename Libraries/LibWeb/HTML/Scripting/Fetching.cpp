@@ -37,13 +37,8 @@ struct RawFetchClient {
 
 extern "C" {
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/fetching.rs.
-FlatPtr web_html_resolve_a_module_integrity_metadata(URL::FFI::RustUrl const&, EnvironmentSettingsObject const&);
-void web_html_fetch_a_classic_script(URL::FFI::RustUrl const&, EnvironmentSettingsObject&, RawScriptFetchOptions, u8 cors_setting, FlatPtr character_encoding, GC::Cell& on_complete);
 void web_html_fetch_a_classic_worker_script(URL::FFI::RustUrl const&, RawFetchClient, u8 destination, EnvironmentSettingsObject&, GC::Cell* perform_fetch, GC::Cell& on_complete);
-bool web_html_classic_worker_imported_script_has_response(GC::Cell& fetch);
 void web_html_fetch_a_worklet_module_worker_script_graph(URL::FFI::RustUrl const&, RawFetchClient, u8 destination, u8 credentials_mode, EnvironmentSettingsObject&, GC::Cell* perform_fetch, GC::Cell& on_complete);
-void web_html_fetch_an_external_module_script_graph(URL::FFI::RustUrl const&, EnvironmentSettingsObject&, RawScriptFetchOptions, GC::Cell& on_complete);
-void web_html_fetch_an_inline_module_script_graph(FlatPtr filename, FlatPtr source_text, URL::FFI::RustUrl const& base_url, EnvironmentSettingsObject&, RawScriptFetchOptions, size_t source_line_number, bool from_document_source, GC::Cell& on_complete);
 
 // Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/fetching.rs.
 EnvironmentSettingsObject* web_html_script_settings_object(Script&);
@@ -51,9 +46,12 @@ void web_html_script_base_url(Script&, void* base_url, void (*on_url)(void*, URL
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>&, Script*);
 void web_html_run_perform_fetch(PerformTheFetchHookFunction&, Fetch::Infrastructure::Request&, bool is_top_level, GC::Cell& process_response_consume_body);
 bool web_html_settings_object_fails_stopped_script_fetches(EnvironmentSettingsObject&);
-void web_html_wait_for_classic_worker_imported_script(EnvironmentSettingsObject&, bool spin, GC::Cell& fetch);
+void web_html_wait_until(EnvironmentSettingsObject&, bool spin, GC::Cell&, bool (*condition)(GC::Cell*));
 PolicyContainer* web_html_world_realm_module_script_policy_container(EnvironmentSettingsObject&);
 bool web_html_compiled_script_cache_partition(Fetch::Infrastructure::Request const&, Fetch::Infrastructure::ResponseView const&, FlatPtr* partition);
+
+// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs.
+bool web_html_inline_script_cache_partition(EnvironmentSettingsObject const&, FlatPtr* partition);
 
 // Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/fetch_client.rs.
 void web_html_remote_environment_settings_ref(RemoteEnvironmentSettings const&);
@@ -65,32 +63,6 @@ static RawFetchClient raw_fetch_client(FetchClient const& fetch_client)
     return fetch_client.visit(
         [](GC::Ref<EnvironmentSettingsObject> const& settings_object) { return RawFetchClient { settings_object.ptr(), nullptr }; },
         [](NonnullRefPtr<RemoteEnvironmentSettings const> const& settings) { return RawFetchClient { nullptr, settings.ptr() }; });
-}
-
-ScriptFetchOptions ScriptFetchOptions::from_raw(RawScriptFetchOptions const& options)
-{
-    return {
-        .cryptographic_nonce = Utf16String::adopt_raw(options.cryptographic_nonce),
-        .integrity_metadata = Utf16String::adopt_raw(options.integrity_metadata),
-        .parser_metadata = static_cast<Fetch::Infrastructure::Request::ParserMetadata>(options.parser_metadata),
-        .credentials_mode = static_cast<Fetch::Infrastructure::Request::CredentialsMode>(options.credentials_mode),
-        .referrer_policy = static_cast<ReferrerPolicy::ReferrerPolicy>(options.referrer_policy),
-        .render_blocking = options.render_blocking,
-        .fetch_priority = static_cast<Fetch::Infrastructure::Request::Priority>(options.fetch_priority),
-    };
-}
-
-RawScriptFetchOptions ScriptFetchOptions::into_raw() &&
-{
-    return {
-        .cryptographic_nonce = move(cryptographic_nonce).into_raw(),
-        .integrity_metadata = move(integrity_metadata).into_raw(),
-        .parser_metadata = static_cast<u8>(parser_metadata),
-        .credentials_mode = static_cast<u8>(credentials_mode),
-        .referrer_policy = static_cast<u8>(referrer_policy),
-        .render_blocking = render_blocking,
-        .fetch_priority = static_cast<u8>(fetch_priority),
-    };
 }
 
 EnvironmentSettingsObject* web_html_script_settings_object(Script& script)
@@ -136,18 +108,21 @@ void web_html_run_perform_fetch(PerformTheFetchHookFunction& perform_fetch, Fetc
     perform_fetch.function()(request, is_top_level ? TopLevelModule::Yes : TopLevelModule::No, Fetch::Fetching::create_process_response_consume_body(process_response_consume_body));
 }
 
-void web_html_wait_for_classic_worker_imported_script(EnvironmentSettingsObject& settings_object, bool spin, GC::Cell& fetch)
+void web_html_wait_until(EnvironmentSettingsObject& settings_object, bool spin, GC::Cell& cell, bool (*condition)(GC::Cell*))
 {
     auto& event_loop = settings_object.responsible_event_loop();
-    auto response_is_not_null = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { fetch }), [](GC::Ref<GC::Cell>& fetch) -> bool {
-        return web_html_classic_worker_imported_script_has_response(fetch);
+    // NB: The function's captures, which the collector traces, keep the cell alive during the wait.
+    auto goal_condition = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { cell }, condition), [](auto& cell, auto& condition) -> bool {
+        return condition(cell.ptr());
     });
     if (spin) {
-        event_loop.spin_until(response_is_not_null);
+        event_loop.spin_until(goal_condition);
         return;
     }
+    // AD-HOC: We don't update the rendering when pausing: That runs author callbacks (e.g., rAF callbacks),
+    //         which must not run inside a blocked send() — itself possibly invoked from within a microtask.
     auto pause_handle = event_loop.pause(EventLoop::UpdateTheRendering::No);
-    Platform::EventLoopPlugin::the().spin_until(response_is_not_null);
+    Platform::EventLoopPlugin::the().spin_until(goal_condition);
 }
 
 PolicyContainer* web_html_world_realm_module_script_policy_container(EnvironmentSettingsObject& settings_object)
@@ -174,16 +149,19 @@ bool web_html_compiled_script_cache_partition(Fetch::Infrastructure::Request con
     return true;
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#resolving-a-module-integrity-metadata
-Utf16String resolve_a_module_integrity_metadata(URL::URL const& url, EnvironmentSettingsObject& settings_object)
+bool web_html_inline_script_cache_partition(EnvironmentSettingsObject const& settings, FlatPtr* raw_partition)
 {
-    return Utf16String::adopt_raw(web_html_resolve_a_module_integrity_metadata(url.to_rust(), settings_object));
-}
+    if (!Fetch::Fetching::http_memory_cache_enabled() || is_scripting_disabled(settings))
+        return false;
+    auto key = Fetch::Fetching::determine_the_network_partition_key(settings);
+    if (!key.has_value())
+        return false;
+    auto partition = key->disk_cache_partition();
+    if (!partition.has_value())
+        return false;
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
-void fetch_classic_script(URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions options, CORSSettingAttribute cors_setting, Utf16String const& character_encoding, OnFetchScriptComplete on_complete)
-{
-    web_html_fetch_a_classic_script(url.to_rust(), settings_object, move(options).into_raw(), to_underlying(cors_setting), character_encoding.raw_identity(), on_complete);
+    *raw_partition = partition.release_value().into_raw();
+    return true;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-worker-script
@@ -196,18 +174,6 @@ void fetch_classic_worker_script(URL::URL const& url, FetchClient const& fetch_c
 void fetch_module_worker_script_graph(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete, Fetch::Infrastructure::Request::CredentialsMode credentials_mode)
 {
     web_html_fetch_a_worklet_module_worker_script_graph(url.to_rust(), raw_fetch_client(fetch_client), static_cast<u8>(destination), static_cast<u8>(credentials_mode), settings_object, perform_fetch.ptr(), on_complete);
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-void fetch_external_module_script_graph(URL::URL const& url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions options, OnFetchScriptComplete on_complete)
-{
-    web_html_fetch_an_external_module_script_graph(url.to_rust(), settings_object, move(options).into_raw(), on_complete);
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
-void fetch_inline_module_script_graph(ByteString const& filename, Utf16String source_text, URL::URL const& base_url, EnvironmentSettingsObject& settings_object, ScriptFetchOptions options, size_t source_line_number, bool from_document_source, OnFetchScriptComplete on_complete)
-{
-    web_html_fetch_an_inline_module_script_graph(Utf16String::from_utf8(filename).into_raw(), move(source_text).into_raw(), base_url.to_rust(), settings_object, move(options).into_raw(), source_line_number, from_document_source, on_complete);
 }
 
 }

@@ -15,14 +15,13 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{RawDescriptor, Value, Vm};
+use libjs_rust::api::{RawDescriptor, Vm};
 use liburl_rust::FfiOrigin;
 use libweb_rust::bindings_hooks::{BindingsHooks, SecurityHooks, register_bindings_hooks};
 
 use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel, BroadcastChannelMessage};
 use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
-use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
 use super::navigable;
 use super::navigable_scrolling;
@@ -35,8 +34,7 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::Ref;
-use crate::bindings::interface::{InterfaceCell, cell_from_abi, cell_into_abi, wrap};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::interface::{InterfaceCell, cell_into_abi, wrap};
 use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
@@ -55,12 +53,14 @@ use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::window;
 use crate::html::{
-    close_watcher, custom_element_registry, file_input, form_submission, html_image_element, html_link_element,
-    html_media_element, import_map,
+    close_watcher, custom_element_registry, document_lifecycle, embedded_content, file_input, form_submission,
+    html_image_element, html_link_element, html_media_element, html_script_element, microtask_queue, preload_entry,
+    shared_responses,
 };
 use crate::page;
 use crate::page::pointers;
 use crate::storage_api::storage_key::StorageKey;
+use crate::svg::resource_document;
 use crate::trusted_types::trusted_type_policy::trusted_type_compliant_script_text;
 use crate::webidl;
 
@@ -213,15 +213,6 @@ pub unsafe extern "C" fn web_rust_message_port_transfer_receiving_steps(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_message_port_disentangle_ports_of_environment(
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
-    let vm = settings_object.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
-    MessagePort::disentangle_ports_of_realm(vm, realm);
-}
-
 unsafe extern "C" {
     /// Creates the VM of the calling thread, which has none, whose heap becomes the default heap of the thread, and
     /// hands out a reference to it. Defined in LibJS/Runtime/VM.cpp.
@@ -240,12 +231,18 @@ pub extern "C" fn web_rust_create_agent_vm() {
         clipboard: clipboard_actions::HOOKS,
         close_watchers: close_watcher::HOOKS,
         custom_elements: custom_element_registry::HOOKS,
+        discard_speculative_preloads: preload_entry::discard_speculative_preloads,
+        document_lifecycle: document_lifecycle::HOOKS,
+        embedded_content: embedded_content::HOOKS,
         events: event_hooks::HOOKS,
+        fetch_a_style_sheet_import: crate::css::style_sheet_import::fetch_an_import,
         file_lists: file_input::HOOKS,
         form_submission: form_submission::HOOKS,
         highlight_registries: highlight_registry::HOOKS,
         images: html_image_element::HOOKS,
+        intersection_observers: crate::intersection_observer::observers_of_documents::HOOKS,
         media_elements: html_media_element::HOOKS,
+        microtasks: microtask_queue::HOOKS,
         mutation_observers: mutation_observer::HOOKS,
         navigation: navigable::HOOKS,
         node_objects: wrapper::HOOKS,
@@ -253,8 +250,10 @@ pub extern "C" fn web_rust_create_agent_vm() {
         pointers: pointers::key_input::HOOKS,
         promises: webidl::promise::HOOKS,
         run_linked_resource_steps: html_link_element::run_linked_resource_steps,
-        scripts: import_map::HOOKS,
+        resource_documents: resource_document::HOOKS,
+        scripts: html_script_element::HOOKS,
         scrolling: navigable_scrolling::HOOKS,
+        stop_sharing_responses: shared_responses::stop_sharing_responses,
         security: SecurityHooks {
             inline_behavior_is_blocked,
             trusted_type_compliant_script_text,
@@ -286,6 +285,13 @@ pub extern "C" fn web_rust_set_log_all_javascript_exceptions(enabled: bool) {
         ak::dbgln!("{}", String::from_utf8_lossy(line));
     }
     libjs_rust::api::set_log_all_exceptions(enabled, Some(write_exception_log_line));
+}
+
+/// Forgets what waits for work on the thread pool, for an agent that goes away. It does this before it handles the
+/// events that are still queued, so that no work completes in between.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_rust_discard_thread_pool_completions() {
+    libweb_rust::thread_pool::discard_completions();
 }
 
 /// Releases what the thread's agent keeps outside its heap, for an agent that goes away.
@@ -377,39 +383,6 @@ pub(crate) fn create_storage_event_for_create_event(vm: &Vm) -> Ref<StorageEvent
 
 /// # Safety
 ///
-/// Each port must be live, and so must the source if it is not null. The type, the port array and the origin are lent
-/// for the call, and the data string is given up.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_html_create_message_event(
-    r#type: LentUtf16FlyString<'_>,
-    data: usize,
-    ports: *const *mut c_void,
-    count: usize,
-    source: Option<&InterfaceCell>,
-    origin: *const FfiOrigin,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let mut event_init = MessageEventInit::new(vm);
-    // SAFETY: C++ gives up the string.
-    let data = unsafe { Utf16String::from_raw_owned(data) };
-    event_init.data = Value::from_utf16_string(vm, data).into();
-    // SAFETY: The caller lends the ports for the call.
-    for &port in unsafe { ak::slice_from_raw_parts(ports, count) } {
-        // SAFETY: Each port is a live MessagePort.
-        event_init.ports.push(unsafe { cell_from_abi::<MessagePort>(port) });
-    }
-    if let Some(source) = source {
-        event_init.source = Some(MessageEventSource::MessagePort(source.object::<MessagePort>()));
-    }
-    // SAFETY: An origin that is not null is lent for the call.
-    let origin = (!origin.is_null()).then(|| unsafe { (*origin).to_origin() });
-    let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = MessageEvent::create(vm, &r#type, event_init, origin);
-    cell_into_abi(event)
-}
-
-/// # Safety
-///
 /// The VM, the Window and the source, if any, must be live, and the record and the origins are lent for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_window_queue_posted_message(
@@ -461,14 +434,4 @@ pub extern "C" fn web_rust_event_source_process_response_end_of_body(
         CppResponseView::from_lent(response),
     );
     EventSource::process_event_source_end_of_body(event_source, vm, response);
-}
-
-/// https://html.spec.whatwg.org/multipage/server-sent-events.html#concept-eventsource-forcibly-close
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_source_forcibly_close_all(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) {
-    let vm = settings.vm();
-    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    EventSource::forcibly_close_all(vm, realm);
 }

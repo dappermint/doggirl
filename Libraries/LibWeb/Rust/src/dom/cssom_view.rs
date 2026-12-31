@@ -734,17 +734,18 @@ fn resolve_promise(promise: Option<PromiseRef>) {
     }
 }
 
-/// Invokes scroll() on the window of the document of `element` with `x` and `y` as arguments, and resolves `promise`
-/// with the promise that returns.
+/// Invokes scroll() on the window of the document of `element` with `x`, `y` and `behavior` as options, and resolves
+/// `promise` with the promise that returns.
 fn scroll_window(
     element: NodeRef,
     x: f64,
     y: f64,
+    behavior: ScrollBehavior,
     relative_displacement: Option<CssPixelPoint>,
     promise: Option<PromiseRef>,
 ) {
     let window = element.document().window().expect("a scrolled document has a window");
-    (scroll_hooks::hooks().scroll_window)(window.cell(), x, y, relative_displacement, promise);
+    (scroll_hooks::hooks().scroll_window)(window.cell(), x, y, behavior, relative_displacement, promise);
 }
 
 /// The element whose box scrolls for the scrolling members of `element`.
@@ -838,7 +839,7 @@ pub(crate) fn set_scroll_position(
         } else {
             (value, viewport.y.to_double())
         };
-        scroll_window(element, x, y, None, None);
+        scroll_window(element, x, y, ScrollBehavior::Auto, None, None);
     };
 
     // 8. If the element is the root element invoke scroll() on window with scrollX on window as first argument and y
@@ -970,8 +971,9 @@ fn scroll(
     // 9. If the element is the body element, document is in quirks mode, and the element is not potentially
     //    scrollable, return the Promise returned by scroll() on window after the method is invoked with options as the
     //    only argument, and abort the remaining steps.
+    // INTEROP: The scroll of the root element keeps the behavior dictionary member of options too.
     if is_root || (is_body && in_quirks_mode && !is_potentially_scrollable(main_thread, element)) {
-        scroll_window(element, x, y, relative_displacement, promise);
+        scroll_window(element, x, y, options.behavior, relative_displacement, promise);
         return;
     }
 
@@ -1165,10 +1167,12 @@ pub unsafe extern "C" fn rust_dom_element_layout_metric(element: &NodeCell, metr
 
 /// Answers `query` of the boxes of `element` that getClientRects() reads, with the mapping of the viewport it reads them
 /// through and the scroll offset of the viewport to move the rects it answers back by, or `R::default()` for an
-/// element without a box or outside a navigable.
+/// element without a box or outside a navigable. A query that `maps_svg_transforms_itself` can get a mapping that leaves
+/// out the transforms of SVG boxes.
 fn query_client_rects<R: Default>(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
+    maps_svg_transforms_itself: bool,
     direct: impl FnOnce(&crate::painting::paint_read::PaintSource<'_>, NodeSlotId, CssPixelPoint, f32) -> Option<R>,
     query: impl Fn(&crate::painting::paint_read::PaintSource<'_>, NodeSlotId, &ViewportMapping<'_>, CssPixelPoint) -> R,
 ) -> R {
@@ -1177,7 +1181,12 @@ fn query_client_rects<R: Default>(
         return R::default();
     }
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
-    let committed = box_whose_committed_rect_answers_read(main_thread, element);
+    let committed = if maps_svg_transforms_itself {
+        box_whose_committed_rect_answers_read(main_thread, element)
+    } else {
+        update_layout_if_needed_for_node(main_thread, element, UpdateLayoutReason::ElementGetClientRects);
+        None
+    };
     let Some(host) = host_of(main_thread, element) else {
         return R::default();
     };
@@ -1204,7 +1213,8 @@ fn query_client_rects<R: Default>(
     let principal = match host.read_rows(forced_read(), false, |rows| {
         let principal = principal_box(rows, element_box);
         if !document.cpp_flags().is_rendered()
-            || (visual_contexts_need_update
+            || (maps_svg_transforms_itself
+                && visual_contexts_need_update
                 && client_rects::can_compute_client_rects_without_visual_context_update(
                     rows,
                     principal,
@@ -1220,7 +1230,7 @@ fn query_client_rects<R: Default>(
         }
         // A transform may have changed since the last visual context update. Resolve just this
         // box's chain when possible, otherwise fall back to publishing the full mapping below.
-        if visual_contexts_need_update {
+        if maps_svg_transforms_itself && visual_contexts_need_update {
             let scroll = CssPixelPoint::new(
                 CssPixels::from_raw(facts.viewport_x),
                 CssPixels::from_raw(facts.viewport_y),
@@ -1248,6 +1258,7 @@ pub(crate) fn client_rects_of(main_thread: &mut MainThread<'_>, element: NodeRef
     query_client_rects(
         main_thread,
         element,
+        true,
         |rows, slot, scroll, ratio| {
             let mut rects = Vec::new();
             client_rects::try_for_each_direct_client_rect(rows, slot, scroll, ratio, |rect| rects.push(rect))
@@ -1269,10 +1280,59 @@ pub(crate) fn bounding_client_rect_of(main_thread: &mut MainThread<'_>, element:
     query_client_rects(
         main_thread,
         element,
+        true,
         |rows, slot, scroll, ratio| client_rects::try_direct_bounding_client_rect(rows, slot, scroll, ratio),
         |rows, slot, viewport_mapping, take_off| {
             client_rects::bounding_client_rect(rows, slot, viewport_mapping).translated(-take_off.x, -take_off.y)
         },
+    )
+}
+
+/// The rect that getBoundingClientRect() answers for `element`, but as of the last layout, which this does not bring up
+/// to date. It is empty for an element without a box.
+pub(crate) fn bounding_client_rect_as_last_laid_out(main_thread: &MainThread<'_>, element: NodeRef) -> CssPixelRect {
+    let Some(host) = host_of(main_thread, element) else {
+        return CssPixelRect::default();
+    };
+    let Some(slot) = layout_node(main_thread, host, element) else {
+        return CssPixelRect::default();
+    };
+    let viewport_mapping = viewport_mapping_of(main_thread, host, element.document());
+    host.read_rows(forced_read(), false, |rows| {
+        client_rects::bounding_client_rect(rows, principal_box(rows, slot), &viewport_mapping.mapping())
+    })
+}
+
+/// The matrix that maps the border box of `element` from the origin of the viewport to where the element shows in the
+/// viewport, with the transforms that apply to it and its ancestors, in CSS pixels, row by row, or none where the
+/// element has no box.
+pub fn border_box_transform_to_viewport(cx: impl OnMainThread, element: &NodeCell) -> Option<[[f32; 4]; 4]> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    query_client_rects(
+        &mut main_thread,
+        element,
+        false,
+        |_, _, _, _| None,
+        |rows, slot, viewport_mapping, take_off| {
+            let border_box = paintable_geometry::page_border_box_rect(rows, slot).on_page();
+            let mut translation = libgfx_rust::FloatMatrix4x4::identity();
+            translation.elements[0][3] = (border_box.x - take_off.x).to_float();
+            translation.elements[1][3] = (border_box.y - take_off.y).to_float();
+            let to_viewport = viewport_mapping.css_matrix_to_viewport(rows, slot, ViewportSpace::LayoutViewport);
+            Some(to_viewport.multiplied(translation).elements)
+        },
+    )
+}
+
+/// The size of the border box of the principal box of `element`, before its transforms.
+pub fn border_box_size(cx: impl OnMainThread, element: &NodeCell) -> CssPixelSize {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    query_client_rects(
+        &mut main_thread,
+        element,
+        true,
+        |_, _, _, _| None,
+        |rows, slot, _, _| paintable_geometry::page_border_box_rect(rows, slot).on_page().size(),
     )
 }
 
@@ -1585,25 +1645,6 @@ pub fn range_get_client_rects(cx: impl OnMainThread, range: &RangeCell) -> Vec<C
 pub fn range_get_bounding_client_rect(cx: impl OnMainThread, range: &RangeCell) -> ClientRect {
     let mut main_thread = MainThread::of(cx);
     range_bounding_client_rect(&mut main_thread, range)
-}
-
-/// The rects that getClientRects() answers for `range`, handed to `push_rect` in order, for C++.
-///
-/// # Safety
-///
-/// The range must be live, the call must be made on the main thread, and the callback must be sound to call with
-/// `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_range_client_rects(
-    range: &RangeCell,
-    context: *mut core::ffi::c_void,
-    push_rect: unsafe extern "C" fn(*mut core::ffi::c_void, ClientRect),
-) {
-    // SAFETY: Guaranteed by the caller.
-    for rect in unsafe { range_get_client_rects(crate::dom::bindings::OnMainThreadByContract::new(), range) } {
-        // SAFETY: Guaranteed by the caller; the consumer copies the plain-data rect synchronously.
-        unsafe { push_rect(context, rect) };
-    }
 }
 
 /// Whether one of the rects that getClientRects() answers for `range`, a live range or a StaticRange, contains the point
@@ -2814,12 +2855,6 @@ pub fn scrolls_smoothly(cx: impl OnMainThread, behavior: ScrollBehavior, element
 }
 
 pub use crate::layout::script_entries::FfiAutoScrollStep as AutoScrollStep;
-
-/// The node document of `node`.
-pub fn node_document(cx: impl OnMainThread, node: &NodeCell) -> NonNull<NodeCell> {
-    let (_, node) = crate::dom::bindings::main_thread_and_node(cx, node);
-    NonNull::from(node.document().cell())
-}
 
 /// The container of the node navigable of `document`, if it has one.
 pub fn navigable_container_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<NodeCell>> {

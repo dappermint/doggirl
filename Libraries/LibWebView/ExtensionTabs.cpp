@@ -39,6 +39,7 @@
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionTheme.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Settings.h>
@@ -216,10 +217,17 @@ static ExtensionTabSharingState sharing_state_of(ViewImplementation const& view)
     return sharing_state;
 }
 
+// A discarded tab can have a URL before its first navigation. Match page actions against the same URL
+// that extensions see in tabs.Tab.
+static URL::URL url_of(ViewImplementation const& view)
+{
+    return view.deferred_first_load().value_or_lazy_evaluated([&] { return view.url(); });
+}
+
 static TabState state_of(ViewImplementation const& view)
 {
     return {
-        .url = view.deferred_first_load().value_or(view.url()).serialize().to_byte_string(),
+        .url = url_of(view).serialize().to_byte_string(),
         .title = view.title().to_utf8().to_byte_string(),
         .favicon_url = view.favicon_url_for_extensions(),
         .loading = view.is_loading(),
@@ -263,11 +271,14 @@ static Vector<PlacedView> placed_tab_views()
 //     then on too, so that their changes reach extensions as those of tabs opened later do.
 void extension_did_load(Extension& extension)
 {
-    if (s_an_extension_is_loaded && !extension.has_side_panel_permission())
+    auto has_page_action = extension.has_page_action();
+    if (s_an_extension_is_loaded && !extension.has_side_panel_permission() && !has_page_action)
         return;
     for (auto const& placed : placed_tab_views()) {
         if (!s_an_extension_is_loaded)
             tab_states().set(placed.view->view_id(), state_of(*placed.view));
+        if (has_page_action && extension.may_run_in(placed.view->is_private()))
+            extension.tab_did_change(placed.view->view_id(), url_of(*placed.view));
         if (extension.has_side_panel_permission())
             extension.register_side_panel(placed.placement.window_id, placed.view->view_id());
     }
@@ -490,6 +501,16 @@ static void send_window_to_background_pages()
     });
 }
 
+static bool tab_url_changed(ViewImplementation const& view, URL::URL const& url)
+{
+    bool refresh_actions = false;
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (extension->may_run_in(view.is_private()))
+            refresh_actions |= extension->tab_did_change(view.view_id(), url);
+    }
+    return refresh_actions;
+}
+
 static NeverDestroyed<TabSuccessorHandler> s_ui_tab_successor_handler;
 
 void set_ui_tab_successor_handler(TabSuccessorHandler handler)
@@ -533,8 +554,12 @@ static void placement_did_change(Vector<FFI::FfiPlacementEvent> events, DeliverE
             Application::the().close_extension_sidebar_for_tab(event.other_id, event.tab_id);
         if (event.kind == FFI::FfiPlacementEventKind::TabActivated)
             Application::the().refresh_extension_sidebar(event.window_id, true);
-        if (event.kind == FFI::FfiPlacementEventKind::WindowRemoved)
+        if (event.kind == FFI::FfiPlacementEventKind::WindowCreated)
+            ExtensionTheme::window_created(event.window_id);
+        if (event.kind == FFI::FfiPlacementEventKind::WindowRemoved) {
+            ExtensionTheme::window_removed(event.window_id);
             Application::the().close_extension_sidebars_in_window(event.window_id);
+        }
         if (event.kind == FFI::FfiPlacementEventKind::TabRemoved) {
             Application::the().close_extension_sidebar_for_tab(event.window_id, event.tab_id);
             tab_states().remove(event.tab_id);
@@ -545,8 +570,11 @@ static void placement_did_change(Vector<FFI::FfiPlacementEvent> events, DeliverE
         auto view = ViewImplementation::find_view_by_id(event.tab_id);
         if (!view.has_value())
             continue;
-        if (event.kind == FFI::FfiPlacementEventKind::TabCreated && s_an_extension_is_loaded)
+        if (event.kind == FFI::FfiPlacementEventKind::TabCreated && s_an_extension_is_loaded) {
             tab_states().set(event.tab_id, state_of(*view));
+            if (auto url = url_of(*view); url != URL::about_blank())
+                refresh_actions |= tab_url_changed(*view, url);
+        }
         send_window_to_pages(*view);
     }
     if (refresh_actions)
@@ -595,6 +623,12 @@ static void schedule_tick()
 }
 
 static_assert(WindowReport::max_view_count == FFI::WINDOW_REPORT_MAX_TABS);
+
+void wait_for_window_report(u64 tab_id)
+{
+    FFI::web_extensions_window_model_wait_for_window_report(&window_model(), tab_id);
+    schedule_tick();
+}
 
 bool window_did_report(WindowReport const& report)
 {
@@ -671,11 +705,8 @@ struct TestUi {
     HashTable<String> extension_uuids;
     Vector<String> requests;
     Function<void(String)> waiting;
-    struct Pending {
-        WindowRequest request;
-        WindowRequestCallback on_done;
-    };
-    HashMap<u64, Pending> pending;
+    HashMap<u64, WindowRequestCallback> pending;
+    bool handles_discards { false };
     // NB: The tabs that the page opens wait for their place in a window until it releases them, as tabs wait for the UI.
     bool holds_tab_placement { false };
     Vector<WeakPtr<ViewImplementation>> held_tabs;
@@ -722,11 +753,10 @@ static Optional<u64> last_focused_window_for_testing(ViewImplementation const& v
     return {};
 }
 
-static String window_request_json(u64 id, WindowRequest const& request)
+static JsonObject window_request_json(WindowRequest const& request)
 {
     static constexpr Array kind_names { "move"sv, "activate"sv, "pin"sv, "create"sv, "update"sv, "close"sv, "removeTab"sv };
     JsonObject object;
-    object.set("id"sv, id);
     object.set("kind"sv, kind_names[to_underlying(request.kind)]);
     JsonArray moves;
     for (auto const& tab_move : request.moves) {
@@ -765,12 +795,17 @@ static String window_request_json(u64 id, WindowRequest const& request)
     set_bound("width"sv, request.width);
     set_bound("height"sv, request.height);
     object.set("drawAttention"sv, request.draw_attention);
-    return object.serialized();
+    return object;
 }
 
-static void send_to_test_ui(u64 test_view_id, String request_json)
+static void send_to_test_ui(u64 test_view_id, JsonObject request, WindowRequestCallback on_done)
 {
+    static u64 s_next_test_request_id = 1;
+    auto id = s_next_test_request_id++;
+    request.set("id"sv, id);
+    auto request_json = request.serialized();
     auto& ui = test_uis().ensure(test_view_id);
+    ui.pending.set(id, move(on_done));
     if (auto waiting = move(ui.waiting))
         waiting(move(request_json));
     else
@@ -795,11 +830,46 @@ static void send_window_request(u64 window_key, WindowRequest request, WindowReq
     if (!test_view_id.has_value())
         return (*s_ui_window_request_handler)(request, move(finish));
 
-    static u64 s_next_test_request_id = 1;
-    auto id = s_next_test_request_id++;
-    auto json = window_request_json(id, request);
-    test_uis().ensure(*test_view_id).pending.set(id, { move(request), move(finish) });
-    send_to_test_ui(*test_view_id, move(json));
+    auto tab_to_pin = request.kind == WindowRequest::Kind::SetTabPinned ? request.view_id : Optional<u64> {};
+    send_to_test_ui(*test_view_id, window_request_json(request), [tab_to_pin, pinned = request.pinned, finish = move(finish)](Optional<String> error, Optional<u64> window_key) mutable {
+        if (!error.has_value() && tab_to_pin.has_value()) {
+            if (auto tab = ViewImplementation::find_view_by_id(*tab_to_pin); tab.has_value())
+                tab->set_pinned(pinned);
+        }
+        finish(move(error), window_key);
+    });
+}
+
+// A headless tab normally starts saving its history at once. Let the test that reported its window answer first,
+// as the UI does, so it can reliably act while the discard is pending.
+bool request_discard_for_testing(ViewImplementation& tab, u64 generation)
+{
+    auto placement = placement_of(tab);
+    if (!placement.has_value())
+        return false;
+    auto key = window_key_of(placement->window_id);
+    if (!key.has_value())
+        return false;
+    auto owner = test_window_owners().get(*key);
+    if (!owner.has_value())
+        return false;
+    auto ui = test_uis().find(*owner);
+    if (ui == test_uis().end() || !ui->value.handles_discards)
+        return false;
+
+    JsonObject request;
+    request.set("kind"sv, "discard"sv);
+    request.set("tab"sv, tab.view_id());
+    request.set("window"sv, *key);
+    send_to_test_ui(*owner, move(request), [weak_tab = tab.make_weak_ptr(), generation](Optional<String> error, Optional<u64>) {
+        if (!weak_tab)
+            return;
+        if (error.has_value())
+            weak_tab->did_decline_discard(generation);
+        else
+            (void)weak_tab->keep_state_for_discarding(generation);
+    });
+    return true;
 }
 
 // The page of a test that played the UI is gone, and with it its windows and the answers to its requests.
@@ -826,7 +896,7 @@ static void test_ui_did_close(u64 test_view_id)
     placement_did_change(move(events), DeliverEvents::Later);
     if (ui.has_value()) {
         for (auto& pending : ui->pending)
-            pending.value.on_done("The browser window is gone"_string, {});
+            pending.value("The browser window is gone"_string, {});
     }
 }
 
@@ -937,6 +1007,8 @@ static void report_window_for_testing(ViewImplementation& view, StringView repor
                 tab_ids.must_append(JsonValue {});
         }
     }
+    if (auto handle_discards = object.get_bool("handleDiscards"sv); handle_discards.has_value())
+        test_uis().ensure(view.view_id()).handles_discards = *handle_discards;
     // A test that exercises real background activity can also model the visibility changes from the UI.
     if (object.get_bool("updateVisibility"sv).value_or(false)) {
         for (size_t i = 0; i < report.view_ids.size(); ++i) {
@@ -1022,7 +1094,7 @@ void play_ui_for_testing(ViewImplementation& view, StringView action, StringView
             ui.waiting = move(answer);
         return;
     }
-    // NB: A test answers only the requests for its own windows, and does for a pin what the UI does.
+    // NB: A test answers only the requests for its own windows.
     auto parsed = JsonValue::from_string(json);
     if (parsed.is_error() || !parsed.value().is_object()) {
         answer("The answer is not an object"_string);
@@ -1038,12 +1110,7 @@ void play_ui_for_testing(ViewImplementation& view, StringView action, StringView
     Optional<String> error;
     if (auto text = object.get_string("error"sv); text.has_value())
         error = *text;
-    auto const& request = pending->request;
-    if (!error.has_value() && request.kind == WindowRequest::Kind::SetTabPinned) {
-        if (auto tab = ViewImplementation::find_view_by_id(*request.view_id); tab.has_value())
-            tab->set_pinned(request.pinned);
-    }
-    pending->on_done(move(error), object.get_u64("window"sv));
+    (*pending)(move(error), object.get_u64("window"sv));
     answer({});
 }
 
@@ -1192,10 +1259,8 @@ void view_did_change(ViewImplementation const& view)
     if (changes.is_empty() && !zoom_changed)
         return;
     tab_states().set(view.view_id(), move(state));
-    if (changes.url) {
-        for (auto const& extension : Application::extension_registry().extensions())
-            extension->tab_did_change(view.view_id(), view.url());
-    }
+    if (changes.url && tab_url_changed(view, url_of(view)))
+        Application::the().extensions_did_change();
     if (listening_documents().is_empty())
         return;
     if (!changes.is_empty())
@@ -1402,6 +1467,29 @@ Vector<u64> tab_ids_of(Extension const& extension)
     return ids;
 }
 
+// All the tabs of a window agree on its privacy. The active tab may lie beyond
+// the number of tabs that fit in a window report.
+Optional<IsPrivate> window_privacy(u64 window_id)
+{
+    for (auto const& placed : placed_tab_views()) {
+        if (placed.placement.window_id == window_id)
+            return placed.view->is_private();
+    }
+    return {};
+}
+
+Vector<u64> window_ids(IsPrivate is_private)
+{
+    Vector<u64> ids;
+    // placed_tab_views() groups the tabs of each window together.
+    for (auto const& placed : placed_tab_views()) {
+        auto id = placed.placement.window_id;
+        if (placed.view->is_private() == is_private && (ids.is_empty() || ids.last() != id))
+            ids.append(id);
+    }
+    return ids;
+}
+
 Vector<u64> tab_ids(IsPrivate is_private)
 {
     Vector<u64> ids;
@@ -1491,6 +1579,23 @@ Optional<String> tab_json(Extension const& extension, ViewImplementation const& 
     if (!tab.has_value())
         return {};
     return extension.tab_json(*tab);
+}
+
+static ExtensionTabsAction get_window(Extension const& extension, u64 window_id, bool populate)
+{
+    auto arguments = MUST(String::formatted("[{},{{\"populate\":{}}}]", window_id, populate));
+    return extension.handle_tabs_request("windows.get"sv, arguments, placed_tabs(), window_model(), {});
+}
+
+Optional<String> window_json_for_key(Extension const& extension, u64 window_key)
+{
+    auto id = FFI::web_extensions_window_model_window_with_key(&window_model(), window_key);
+    if (!id)
+        return {};
+    auto action = get_window(extension, id, true);
+    if (action.kind != ExtensionTabsAction::Kind::Result)
+        return {};
+    return move(action.string);
 }
 
 Optional<String> tab_json_of_page(Extension const& extension, WebContentPage const& page)
@@ -1789,8 +1894,7 @@ struct PendingCall : public RefCounted<PendingCall> {
     // Answers with the window, as windows.get() describes it, with its tabs if `populate`.
     void answer_with_window(u64 window_id, bool populate) const
     {
-        auto arguments = MUST(String::formatted("[{},{{\"populate\":{}}}]", window_id, populate));
-        auto action = extension->handle_tabs_request("windows.get"sv, arguments, placed_tabs(), window_model(), {});
+        auto action = get_window(*extension, window_id, populate);
         if (action.kind == ExtensionTabsAction::Kind::Result)
             respond({}, move(action.string));
         else

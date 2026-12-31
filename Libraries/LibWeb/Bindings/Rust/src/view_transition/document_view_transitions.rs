@@ -5,21 +5,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-
+use ak::Utf16FlyString;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, RecordedCell, Trace, Vm};
 use libweb_rust::dom::node_class::node_classes;
 use libweb_rust::dom::node_core::DocumentCell;
+use libweb_rust::dom::view_transition_tree::set_active_view_transition_types;
 
-use super::view_transition::{Phase, SkipReason, ViewTransition};
+use super::view_transition::{
+    Phase, SkipReason, ViewTransition, ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
+};
 use crate::bindings::WebIdlResult;
-use crate::bindings::callback::PromiseCallbackFunction;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, with_temporary_execution_context};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::document::CppDocument;
 use crate::html::visibility_state::VisibilityState;
 
@@ -28,10 +29,6 @@ use crate::html::visibility_state::VisibilityState;
 pub(crate) struct DocumentViewTransitions {
     // https://drafts.csswg.org/css-view-transitions-1/#document-active-view-transition
     active_view_transition: RecordedCell<Option<Ref<ViewTransition>>>,
-
-    // https://drafts.csswg.org/css-view-transitions-1/#document-show-view-transition-tree
-    #[gc(untraced)]
-    show_view_transition_tree: Cell<bool>,
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-update-callback-queue
     update_callback_queue: GcRefCell<Vec<Ref<ViewTransition>>>,
@@ -56,7 +53,6 @@ impl CppDocument {
         self.view_transitions().unwrap_or_else(|| {
             let view_transitions = DOCUMENT_VIEW_TRANSITIONS_CLASS.allocate(vm, |_| DocumentViewTransitions {
                 active_view_transition: RecordedCell::new(None),
-                show_view_transition_tree: Cell::new(false),
                 update_callback_queue: GcRefCell::default(),
             });
             // SAFETY: The cell is of the class.
@@ -76,11 +72,15 @@ impl CppDocument {
         self.ensure_view_transitions(vm)
             .active_view_transition
             .set(view_transition);
+        self.publish_active_view_transition_types(vm);
     }
 
-    /// https://drafts.csswg.org/css-view-transitions-1/#document-show-view-transition-tree
-    pub(super) fn set_show_view_transition_tree(&self, vm: &Vm, value: bool) {
-        self.ensure_view_transitions(vm).show_view_transition_tree.set(value);
+    /// Has :active-view-transition and :active-view-transition-type() match for the active view transition as it is now.
+    pub(super) fn publish_active_view_transition_types(&self, vm: &Vm) {
+        let active_types = self
+            .active_view_transition()
+            .map(|transition| transition.active_types());
+        set_active_view_transition_types(on_main_thread(vm), self.cell(), active_types.as_deref());
     }
 
     pub(super) fn append_to_the_update_callback_queue(&self, vm: &Vm, view_transition: Ref<ViewTransition>) {
@@ -128,11 +128,17 @@ impl CppDocument {
             else if active_view_transition.phase() == Phase::Animating {
                 ViewTransition::handle_transition_frame(&active_view_transition, vm);
             }
+
+            // NB: The pseudo-elements of an animating transition change from frame to frame, whatever else asks for a
+            //     rendering update, and the next one handles the next frame of the transition.
+            if active_view_transition.phase() == Phase::Animating {
+                self.request_rendering_update();
+            }
         }
     }
 
     // https://drafts.csswg.org/css-view-transitions-1/#view-transition-page-visibility-change-steps
-    fn view_transition_page_visibility_change_steps(&self, vm: &Vm) {
+    pub(crate) fn view_transition_page_visibility_change_steps(&self, vm: &Vm) {
         // The view transition page-visibility change steps given Document document are:
 
         // 1. Queue a global task on the DOM manipulation task source, given document’s relevant global object, to
@@ -170,10 +176,11 @@ impl CppDocument {
 }
 
 /// https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition
+/// https://drafts.csswg.org/css-view-transitions-2/#dom-document-startviewtransition
 pub(crate) fn start_view_transition(
     this: &DomNode<node_classes::Document>,
     cx: &BrandedCallContext<'_>,
-    update_callback: Option<PromiseCallbackFunction>,
+    callback_options: ViewTransitionUpdateCallbackOrStartViewTransitionOptions,
 ) -> WebIdlResult<Ref<ViewTransition>> {
     let vm = cx.vm();
     let this = CppDocument::from(*this);
@@ -181,7 +188,22 @@ pub(crate) fn start_view_transition(
 
     // 1. Let transition be a new ViewTransition object in this’s relevant Realm.
     // 2. If updateCallback is provided, set transition’s update callback to updateCallback.
-    let transition = ViewTransition::create(vm, this.clone(), update_callback);
+    // NB: Level 2 of the specification also takes the update callback from an options dictionary, whose types become the
+    //     active types of transition.
+    let (update_callback, types) = match callback_options {
+        ViewTransitionUpdateCallbackOrStartViewTransitionOptions::ViewTransitionUpdateCallback(callback) => {
+            (Some(callback), None)
+        }
+        ViewTransitionUpdateCallbackOrStartViewTransitionOptions::StartViewTransitionOptions(options) => {
+            (options.update, options.types)
+        }
+    };
+    let types = types
+        .unwrap_or_default()
+        .iter()
+        .map(Utf16FlyString::from_utf16_string)
+        .collect();
+    let transition = ViewTransition::create(vm, this.clone(), update_callback, types);
 
     // 3. Let document be this’s relevant global object’s associated document.
     let document = window_from_global_object(this.relevant_settings_object().global_object())
@@ -239,18 +261,35 @@ pub extern "C" fn web_rust_document_perform_pending_transition_operations(docume
     CppDocument::from_lent(document).perform_pending_transition_operations(Vm::of_this_thread());
 }
 
+/// Skips the active view transition of the document, if it has one, as its document element is about to be removed.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_document_view_transition_page_visibility_change_steps(
+pub extern "C" fn web_rust_document_end_view_transition_as_document_element_leaves(
     document: &LentCppCell<cpp_class::Document>,
 ) {
-    CppDocument::from_lent(document).view_transition_page_visibility_change_steps(Vm::of_this_thread());
+    let document = CppDocument::from_lent(document);
+    if let Some(active_view_transition) = document.active_view_transition() {
+        // NB: The removal of the document element runs no script here, so the reactions to the promises that the skip
+        //     settles are to wait until it is done. What removes the element has an execution context on the stack, which
+        //     keeps the end of this one from performing a microtask checkpoint.
+        with_temporary_execution_context(document.relevant_settings_object().realm(), || {
+            ViewTransition::skip_the_view_transition(
+                &active_view_transition,
+                Vm::of_this_thread(),
+                SkipReason::DOMException("InvalidStateError", "The document element was removed"),
+            );
+        });
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_document_update_view_transition_pseudo_element_styles(
     document: &LentCppCell<cpp_class::Document>,
 ) {
-    if let Some(active_view_transition) = CppDocument::from_lent(document).active_view_transition() {
+    // NB: The pseudo-elements and their styles exist from the activation of the transition on. Before it, a read sees
+    //     what the user agent and author rules alone give.
+    if let Some(active_view_transition) = CppDocument::from_lent(document).active_view_transition()
+        && active_view_transition.phase() == Phase::Animating
+    {
         let _ = active_view_transition.update_pseudo_element_styles(Vm::of_this_thread());
     }
 }

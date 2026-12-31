@@ -55,6 +55,7 @@ constexpr qreal drop_shadow_blur_radius(qreal css_blur_radius)
     return css_blur_radius * 2.5;
 }
 
+QColor over(QColor const& color, QColor const& background);
 QColor mix(QColor const& from, QColor const& to, double amount);
 QColor chrome_text(QPalette const&);
 QColor chrome_button_text(QPalette const&);
@@ -143,6 +144,7 @@ QString screenshot_viewer_style_sheet();
 
 enum class ControlFrameStyle {
     InteractionOnly,
+    ToolbarButton,
     ActiveTabOverlay,
 };
 struct ControlFrameColors {

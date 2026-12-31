@@ -7,16 +7,15 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibAudio/RecordStream.h>
+#include <LibCore/ForeignCallbackContext.h>
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -30,24 +29,37 @@
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGForeignObjectElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/XML/XMLParser.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 
 namespace Web::SVG {
 
-struct DocumentObserverRoot : RefCounted<DocumentObserverRoot> {
-    GC_HOLDS_NO_CELL_EDGES;
+// NB: Holds the cells that it uses in roots or weakly, as nothing traces what it captures.
+using OnDecoded = Function<void(HTML::DecodedImageData*)>;
 
-    explicit DocumentObserverRoot(DOM::DocumentObserver& observer)
+// What decodes an SVG image while its document loads.
+struct PendingDecode : RefCounted<PendingDecode> {
+    PendingDecode(DOM::DocumentObserver& observer, OnDecoded on_decoded)
         : observer(observer)
+        , on_decoded(move(on_decoded))
     {
     }
 
     GC::Root<DOM::DocumentObserver> observer;
+    OnDecoded on_decoded;
 };
+
+}
+
+GC_UNTRACED_CAPTURE_WITH_ROOTED_CALLBACKS(Web::SVG::PendingDecode);
+
+namespace Web::SVG {
 
 GC_DEFINE_ALLOCATOR(SVGPageClient);
 
 extern "C" {
+// Defined in Rust/src/dom/document_loading.rs.
+bool rust_dom_parse_svg_image(DOM::Document&, ReadonlyBytes data);
+
 HTML::DecodedImageData* web_rust_decoded_image_data_create_vector(SVGSVGElement&);
 }
 
@@ -145,49 +157,39 @@ ScopedSVGImageDocument::~ScopedSVGImageDocument()
         m_page_client->unsuppress_frame_requests();
 }
 
-NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data)
+// Parses the document of an SVG image into a page of its own, which the SVG images of the host page share. Returns
+// false if the image cannot be decoded. Takes the callback otherwise, and calls back once the document has loaded
+// completely.
+static bool start_decoding_svg_image(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data, OnDecoded& on_decoded)
 {
-    auto encoding = determine_xml_encoding(data);
-    auto source = TextCodec::decode_to_utf8(data, *TextCodec::decoder_for(encoding), TextCodec::ErrorMode::Fatal);
-    if (source.is_error())
-        return SVGImageDecodePromise::rejected(source.release_error());
-
     auto page_client = shared_svg_page_client_for_page(host_page);
     auto& page = page_client->page();
 
     auto document = DOM::Document::create<DOM::XMLDocument>(page, page_client->window(), url);
     document->set_content_type("image/svg+xml"_utf16_fly_string);
-    document->set_encoding(Utf16String::from_utf8(encoding));
     document->set_origin(URL::Origin::create_opaque());
 
     ScopedSVGImageDocument scoped_document { *document, ScopedSVGImageDocument::FrameRequests::Suppress };
 
-    auto parse_failed = [&] {
-        if (auto error = XMLParser::parse_document(document, source.value(), XMLScriptingSupport::Disabled, PreserveXMLComments::No); error.has_value()) {
-            dbgln("SVGDecodedImageData: Failed to parse SVG: {}", *error);
-            return true;
-        }
-        return false;
-    }();
     // A parse error fails the image outright, as it does in Blink (SVGImage::DataChanged reports kSizeUnavailable once
     // XMLErrors has replaced the document's root) and Gecko (VectorImage::OnSVGDocumentParsed calls OnSVGDocumentError
     // when no SVG root came out of the parse) — whatever the builder had made of the document before the error isn't
     // shown as if it were the image.
-    if (parse_failed)
-        return SVGImageDecodePromise::rejected(Error::from_string_literal("SVGDecodedImageData: Failed to parse SVG"));
+    if (!rust_dom_parse_svg_image(document, data))
+        return false;
 
     auto* svg_root = document->first_child_of_type<SVG::SVGSVGElement>();
     if (!svg_root) {
         dbgln("SVGDecodedImageData: Invalid SVG input (no SVGSVGElement found)");
-        return SVGImageDecodePromise::rejected(Error::from_string_literal("SVGDecodedImageData: Invalid SVG input"));
+        return false;
     }
-    auto promise = SVGImageDecodePromise::construct();
     auto observer = DOM::DocumentObserver::create(*document);
     // Keep the loading state alive until the document finishes loading its internal resources.
     // NB: The observer's own function cannot keep the observer alive, as what it captures is traced from the observer.
-    auto observer_root = make_ref_counted<DocumentObserverRoot>(*observer);
-    observer->set_document_completely_loaded(GC::create_function(GC::Heap::the(), GC::captures(page_client, document, GC::Ref { *svg_root }, move(observer_root), promise), [](auto& page_client, auto& document, auto& svg_root, auto& observer_root, auto& promise) {
-        observer_root->observer->set_document_completely_loaded(nullptr);
+    auto pending_decode = make_ref_counted<PendingDecode>(*observer, move(on_decoded));
+    observer->set_document_completely_loaded(GC::create_function(GC::Heap::the(), GC::captures(page_client, document, GC::Ref { *svg_root }, move(pending_decode)), [](auto& page_client, auto& document, auto& svg_root, auto& captured_decode) {
+        auto pending_decode = captured_decode;
+        pending_decode->observer->set_document_completely_loaded(nullptr);
         // NB: Whether the image holds foreign content decides how it is drawn, see web_svg_image_render().
         bool holds_foreign_content = false;
         document->template for_each_in_subtree_of_type<SVGForeignObjectElement>([&](auto&) {
@@ -197,9 +199,16 @@ NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, U
         document->set_decoded_svg_holds_foreign_content(holds_foreign_content);
         GC::Ref svg_image_data = *web_rust_decoded_image_data_create_vector(svg_root);
         page_client->register_svg_image_data(svg_image_data);
-        promise->resolve(svg_image_data);
+        pending_decode->on_decoded(svg_image_data.ptr());
     }));
-    return promise;
+    return true;
+}
+
+// Calls back with the image once its document has loaded completely, or with null if it cannot be decoded.
+static void decode_svg_image(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data, OnDecoded on_decoded)
+{
+    if (!start_decoding_svg_image(host_page, url, data, on_decoded))
+        on_decoded(nullptr);
 }
 
 static RefPtr<Gfx::Bitmap const> rasterize_icon(HTML::DecodedImageData const& image, Gfx::IntSize size, CSS::PreferredColorScheme color_scheme)
@@ -234,13 +243,9 @@ static RefPtr<Gfx::Bitmap const> rasterize_icon(HTML::DecodedImageData const& im
 NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> render_svg_icon(GC::Ref<Page> host_page, ReadonlyBytes data, Gfx::IntSize size, CSS::PreferredColorScheme color_scheme)
 {
     auto result = Core::Promise<RefPtr<Gfx::Bitmap const>>::construct();
-    decode_svg_image(host_page, URL::about_blank(), data)
-        ->when_resolved([result, size, color_scheme](auto& image) {
-            result->resolve(rasterize_icon(*image, size, color_scheme));
-        })
-        .when_rejected([result](Error&) {
-            result->resolve(nullptr);
-        });
+    decode_svg_image(host_page, URL::about_blank(), data, [result, size, color_scheme](auto* image) {
+        result->resolve(image ? rasterize_icon(*image, size, color_scheme) : nullptr);
+    });
     return result;
 }
 
@@ -283,9 +288,19 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
 Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
 void web_svg_image_continue_animations(SVGSVGElement& root);
 void web_svg_image_tear_down(SVGSVGElement& root);
+void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, void* context, void (*on_decoded)(void*, HTML::DecodedImageData*), void (*destroy_context)(void*));
 }
 
 extern "C" {
+
+void web_svg_decode_image(DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, void* context, void (*on_decoded)(void*, HTML::DecodedImageData*), void (*destroy_context)(void*))
+{
+    URL::URL url;
+    url.set_from_rust(raw_url);
+    decode_svg_image(document.page(), url, bytes, [context = Core::ForeignCallbackContext { context, destroy_context }, on_decoded](auto* image_data) {
+        on_decoded(context.context(), image_data);
+    });
+}
 
 // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
 void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizing)
@@ -341,7 +356,7 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
 
     if (color_scheme_changed) {
         document.set_svg_image_color_scheme(key.color_scheme);
-        document.style_scope().invalidate_style_cache();
+        CSS::StyleEngineFFI::rust_css_invalidate_style_caches(&document);
         document.record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
     }
 

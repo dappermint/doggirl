@@ -18,6 +18,7 @@ use libjs_rust::api::{
     AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, JobCallback, Object,
     OwnedExecutionContext, PromiseJob, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
 };
+use libweb_rust::bindings_hooks::MicrotaskHooks;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -182,7 +183,7 @@ pub(crate) fn did_reject_promise_without_handler(vm: &Vm) {
 }
 
 /// Runs the steps in the decoded SVG document if there is one, as a task with that document does.
-fn run_in_decoded_svg_document<F: FnOnce()>(decoded_svg_document: Option<&CppCell>, steps: F) {
+pub(crate) fn run_in_decoded_svg_document<F: FnOnce()>(decoded_svg_document: Option<&CppCell>, steps: F) {
     unsafe extern "C" fn run_steps<F: FnOnce()>(context: *mut c_void) {
         // SAFETY: The context is the steps, which outlive the call.
         let steps = unsafe { &mut *context.cast::<Option<F>>() };
@@ -401,7 +402,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     }
 
     // 5. Cleanup Indexed Database transactions.
-    cleanup_indexed_database_transactions(vm, &event_loop.event_loop);
+    cleanup_indexed_database_transactions(vm);
 
     // 6. Perform ClearKeptObjects().
     vm.clear_kept_objects();
@@ -691,6 +692,33 @@ pub extern "C" fn web_html_queue_a_microtask(
         }),
     );
 }
+
+pub(crate) const HOOKS: MicrotaskHooks = MicrotaskHooks {
+    perform_a_checkpoint: || perform_a_microtask_checkpoint(Vm::of_this_thread()),
+    perform_a_checkpoint_if_no_script_runs: || {
+        let vm = Vm::of_this_thread();
+        if vm.execution_context_stack_size() == 0 {
+            perform_a_microtask_checkpoint(vm);
+        }
+    },
+    perform_a_checkpoint_outside_of_script: || {
+        let vm = Vm::of_this_thread();
+        // OPTIMIZATION: Mostly, there is nothing to run.
+        if agent_data(vm)
+            .event_loop()
+            .checkpoint_state()
+            .microtask_queue_size
+            .get()
+            == 0
+        {
+            return;
+        }
+        vm.save_execution_context_stack();
+        vm.clear_execution_context_stack();
+        perform_a_microtask_checkpoint(vm);
+        vm.restore_execution_context_stack();
+    },
+};
 
 /// perform_a_microtask_checkpoint(), for C++.
 #[unsafe(no_mangle)]

@@ -10,7 +10,7 @@
 //! commands, inspect paint caches, or decide whether a producer's output is empty. Child scopes
 //! are explicit references, so a consumer can record them, reuse them, or collect their order.
 
-use crate::fast_hash::FastMap;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::layout::fragment_tree::FragmentLink;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts::{self, NodeShape};
@@ -487,8 +487,10 @@ impl PaintOrderInputs {
         } else {
             committed_containing_block
         };
+        let is_replaced = kind.is_some_and(node_facts::kind_is_replaced_box);
+        // NB: A line shows a replaced box that is a block in an inline box the same way as an inline one.
         let atomic_inline_content = !fragmented_inline
-            && display.is_inline_outside()
+            && (display.is_inline_outside() || is_replaced)
             && (is_known_atomic_inline || is_an_atomic_inline_fragment_of(arena, row, containing_block));
         debug_assert!(!is_known_atomic_inline || is_an_atomic_inline_fragment_of(arena, row, containing_block));
         use PaintOrderFlag::*;
@@ -499,7 +501,7 @@ impl PaintOrderInputs {
             (Inline, display.is_inline_outside()),
             (FlexOrGridItem, node.is_some_and(PaintRow::is_flex_or_grid_item)),
             (FragmentedInline, fragmented_inline),
-            (Replaced, kind.is_some_and(node_facts::kind_is_replaced_box)),
+            (Replaced, is_replaced),
             (
                 InlineLevelContext,
                 display.is_inline_outside() && (display.is_flow_root_inside() || display.is_table_inside()),
@@ -576,6 +578,59 @@ impl PaintScopePlan {
             items: builder.items,
         }
     }
+}
+
+/// Hands `visit` each box that the stacking context of `root` paints, in paint order: where painting first reaches it. A
+/// box comes after its paint parent, and a stacking context with a lower z-index before one with a higher.
+pub(crate) fn for_each_box_in_paint_order(arena: &impl PaintRead, root: NodeSlotId, visit: impl FnMut(NodeSlotId)) {
+    struct Walk<'a, R: PaintRead, V: FnMut(NodeSlotId)> {
+        arena: &'a R,
+        reached: FastSet<NodeSlotId>,
+        visit: V,
+    }
+
+    impl<R: PaintRead, V: FnMut(NodeSlotId)> Walk<'_, R, V> {
+        fn reach(&mut self, slot: NodeSlotId) {
+            if self.reached.insert(slot) {
+                (self.visit)(slot);
+            }
+        }
+
+        fn scope(&mut self, scope: PaintScope) {
+            for item in PaintScopePlan::build(self.arena, scope, false).items {
+                match item {
+                    PaintOrderItem::Producer(PaintProducer::SvgRoot | PaintProducer::SvgBoxForeground) => {
+                        self.reach(scope.owner);
+                        self.svg_content(scope.owner);
+                    }
+                    PaintOrderItem::Producer(_) => self.reach(scope.owner),
+                    PaintOrderItem::Scope(child) => self.scope(child),
+                }
+            }
+        }
+
+        /// SVG content paints in tree order, a child that establishes a stacking context at its place.
+        /// https://svgwg.org/svg2-draft/render.html#RenderingOrder
+        fn svg_content(&mut self, svg_box: NodeSlotId) {
+            let mut children = SmallVec::<[NodeSlotId; 8]>::new();
+            paint_order::for_each_paint_child(self.arena, svg_box, |child| children.push(child));
+            for child in children {
+                if self.arena.paintable_data(child).establishes_stacking_context() {
+                    self.scope(PaintScope::stacking_context(child));
+                } else {
+                    self.reach(child);
+                    self.svg_content(child);
+                }
+            }
+        }
+    }
+
+    let mut walk = Walk {
+        arena,
+        reached: FastSet::default(),
+        visit,
+    };
+    walk.scope(PaintScope::stacking_context(root));
 }
 
 pub(crate) trait PlanLeavesOut {

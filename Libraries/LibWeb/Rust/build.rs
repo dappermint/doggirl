@@ -557,6 +557,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     // Web::DOM::RustFFI. Its node fields are GC::Members to C++, which stores, compares and visits them as it does every
     // other member, and its other fields are the AK and DOM types that C++ constructs, assigns and destroys.
     let mut dom_config = base_config.clone();
+    expose_compositor_connection_as_cpp_type(&mut dom_config);
     dom_config.namespaces = Some(vec!["Web".to_string(), "DOM".to_string(), "RustFFI".to_string()]);
     dom_config.includes = vec![
         "AK/Optional.h".to_string(),
@@ -651,7 +652,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "DecodedImageDataFacts".to_string(),
         "VectorSizing".to_string(),
         "VectorImagePaint".to_string(),
-        "DocumentStateChange".to_string(),
         "AnimatedImageFactsForTesting".to_string(),
     ];
     for (rust_name, cpp_name) in [
@@ -711,18 +711,12 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             "GC::Member<Web::HTML::CustomElementRegistry>",
         ),
         ("HtmlParserMember", "GC::Member<Web::HTML::HTMLParser>"),
-        ("MediaErrorMember", "GC::Member<Web::HTML::MediaError>"),
-        ("AudioTrackListMember", "GC::Member<Web::HTML::AudioTrackList>"),
-        ("VideoTrackListMember", "GC::Member<Web::HTML::VideoTrackList>"),
-        ("TextTrackListMember", "GC::Member<Web::HTML::TextTrackList>"),
-        ("MediaProviderMember", "GC::Member<Web::Bindings::RustInterfaceCell>"),
         ("InterfaceCellMember", "GC::Member<Web::Bindings::RustInterfaceCell>"),
         ("CssStylePropertiesMember", "GC::Member<Web::CSS::CSSStyleProperties>"),
         (
             "MediaSourceMember",
             "GC::Member<Web::MediaSourceExtensions::MediaSource>",
         ),
-        ("DocumentObserverMember", "GC::Member<Web::DOM::DocumentObserver>"),
         ("NavigableMember", "GC::Member<Web::HTML::Navigable>"),
         ("NavigableRef", "GC::Ref<Web::HTML::Navigable>"),
         ("RawNavigableRef", "Web::HTML::Navigable*"),
@@ -818,18 +812,20 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         // NB: The declarations of an element's style attribute, which its data keeps, as the value parser header
         //     declares them.
         ("DeclarationBlock", "Web::CSS::Parser::ValueParserFFI::DeclarationBlock"),
+        ("ParsedStyleSheet", "Web::CSS::Parser::ValueParserFFI::ParsedStyleSheet"),
         // NB: What a sheet's rules define, which its engine state keeps, as the style engine header declares it.
         ("StyleRuleCache", "Web::CSS::StyleEngineFFI::StyleRuleCache"),
         // NB: The state of a media element that only Rust reads.
         ("MediaElementStateField", "void*"),
-        // NB: The MediaPresentation of a media element, a struct of HTMLMediaElement.cpp.
-        ("MediaPresentationField", "void*"),
+        ("UniqueTaskSource", "int"),
         // NB: The style sheets of a document or shadow root, which only Rust reads.
         ("StyleScopeField", "void*"),
         // NB: What a document keeps for its style, which only Rust reads.
         ("DocumentStyleField", "void*"),
         // NB: The anchor names of a document or shadow root, which only Rust reads.
         ("AnchorNameMapField", "void*"),
+        // NB: The list of available images of a document, which only Rust reads.
+        ("AvailableImagesField", "void*"),
     ] {
         dom_config.export.exclude.push(rust_name.to_string());
         dom_config
@@ -837,19 +833,13 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             .rename
             .insert(rust_name.to_string(), cpp_name.to_string());
     }
-    // NB: C++ declares the table of the categories of HTML elements itself, whose length names the count of classes
-    //     that cbindgen does not see.
-    dom_config
-        .export
-        .exclude
-        .push("ladybird_html_element_categories".to_string());
-    // NB: C++ declares the table of what applies to the type attribute states of an input element itself, as it does
-    //     the table above.
+    // NB: C++ declares the table of what applies to the type attribute states of an input element itself, whose
+    //     length names the count of states that cbindgen does not see.
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     expose_css_pixel_types_as_web_types(&mut dom_config);
     declare_style_record_groups_of_computed_values_header(&mut dom_config);
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web { class EventHandler; }\nnamespace Web::DOM { class AbstractRange; class Document; class DocumentObserver; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; }\nnamespace Web::Bindings { class RustInterfaceCell; }\nnamespace Web::HTML { class AudioTrackList; class CrossOriginPropertyDescriptorMap; class CustomElementRegistry; class DirectiveState; struct BoxedDocumentResource; class DocumentState; class DOMStringList; class LocalNavigable; class MediaError; class Navigable; class RemoteWindow; class SessionHistoryEntry; class TextTrackList; class VideoTrackList; class Window; class WindowEnvironmentSettingsObject; class WindowProxy; struct PolicyContainer; enum class CrossOriginIsolationMode : uint8_t; enum class SandboxingFlagSet : uint32_t; enum class ScrollRestorationMode; enum class UserAgentInitiated; }\nnamespace HTTP::Cookie { enum class SameSiteStatus : uint8_t; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::NavigationTiming { class PerformanceNavigationTiming; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiBoxMarks; struct FfiNaturalSize; struct FfiNodeIdentity; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }\nnamespace Web::CSS { class CSSStyleProperties; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
+        "\nnamespace Web { class EventHandler; }\nnamespace Web::Compositor { class CompositorConnection; }\nnamespace Web::DOM { class AbstractRange; class Document; class Element; class Event; class EventTarget; class MutationObserver; class Node; class ShadowRoot; }\nnamespace Web::Bindings { class RustInterfaceCell; }\nnamespace Web::HTML { class CrossOriginPropertyDescriptorMap; class CustomElementRegistry; class DirectiveState; struct BoxedDocumentResource; class DocumentState; class DOMStringList; class LocalNavigable; class Navigable; class RemoteWindow; class SessionHistoryEntry; class Window; class WindowEnvironmentSettingsObject; class WindowProxy; struct PolicyContainer; enum class CrossOriginIsolationMode : uint8_t; enum class SandboxingFlagSet : uint32_t; enum class ScrollRestorationMode; enum class UserAgentInitiated; }\nnamespace HTTP::Cookie { enum class SameSiteStatus : uint8_t; }\nnamespace Web::MediaSourceExtensions { class MediaSource; }\nnamespace Web::NavigationTiming { class PerformanceNavigationTiming; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; struct BegunRead; struct FfiBoxMarks; struct FfiNaturalSize; struct FfiNodeIdentity; struct FfiSnapAreaIdentity; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct ParsedStyleSheet; }\nnamespace Web::CSS { class CSSStyleProperties; }\nnamespace Web::CSS::StyleEngineFFI { struct StyleRuleCache; }",
     );
     generate_ffi_header_strict(
         dom_config,
@@ -872,6 +862,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/element_visibility.rs"),
             manifest_dir.join("src/dom/attr.rs"),
             manifest_dir.join("src/dom/attributes.rs"),
+            manifest_dir.join("src/dom/inline_style.rs"),
             manifest_dir.join("src/dom/blocking_wheel_handlers.rs"),
             manifest_dir.join("src/dom/character_data.rs"),
             manifest_dir.join("src/dom/cssom_view.rs"),
@@ -923,6 +914,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/user_select.rs"),
+            manifest_dir.join("src/dom/view_transition_tree.rs"),
             manifest_dir.join("src/dom/document_highlights.rs"),
             manifest_dir.join("src/dom/highlight_styles.rs"),
             manifest_dir.join("src/dom/visual_viewport.rs"),
@@ -1008,7 +1000,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/html/html_video_element.rs"),
             manifest_dir.join("src/html/media.rs"),
             manifest_dir.join("src/html/media_data.rs"),
-            manifest_dir.join("src/html/media_statistics.rs"),
+            manifest_dir.join("src/html/media_controls.rs"),
+            manifest_dir.join("src/html/media_presentation.rs"),
             manifest_dir.join("src/html/script.rs"),
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
@@ -1175,29 +1168,14 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     value_parser_config.export.exclude.push("NumericRange".to_string());
     value_parser_config.export.include = vec![
         "NativeCompilationPurpose".to_string(),
-        "FfiParseStatus".to_string(),
         "FontFeatureValuesRuleKind".to_string(),
-        "FfiValueParsingContext".to_string(),
-        "FfiValueParsingContextKind".to_string(),
         "FfiUtf16View".to_string(),
-        "FfiQueryHandle".to_string(),
         "FfiMediaEnvironment".to_string(),
         "MediaFeatureEnvironment".to_string(),
-        "FfiViewportSize".to_string(),
         "FfiSteadyViewport".to_string(),
-        "ParseContext".to_string(),
     ];
     // A tree scope's counter styles are queued on the document host, which the layout header declares.
     declare_document_host_of_layout_header(&mut value_parser_config);
-    // A parse context's random function counter is the `size_t` C++ lends.
-    value_parser_config
-        .export
-        .rename
-        .insert("RandomFunctionIndex".to_string(), "size_t".to_string());
-    value_parser_config
-        .export
-        .exclude
-        .push("RandomFunctionIndex".to_string());
     // A counter style's system is read as the style value header declares it.
     value_parser_config.export.rename.insert(
         "StyleValueData".to_string(),
@@ -1214,10 +1192,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .exclude
         .push("DeclarationBlockHeader".to_string());
     value_parser_config
-        .export
-        .include
-        .push("NativeStyleSheetMediaEvaluation".to_string());
-    value_parser_config
         .after_includes
         .get_or_insert_with(String::new)
         .push_str(
@@ -1230,6 +1204,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             parser_dir.join("src/css/parser/value_parser.rs"),
             parser_dir.join("src/css/parser/syntax.rs"),
             parser_dir.join("src/css/parser/syntax_parser.rs"),
+            parser_dir.join("src/css/parser/syntax_parser/error_reporter.rs"),
             parser_dir.join("src/css/parser/descriptor_parser.rs"),
             parser_dir.join("src/css/parser/query_parser.rs"),
             parser_dir.join("src/css/declaration_block.rs"),
@@ -1243,7 +1218,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             parser_dir.join("src/css/media_list.rs"),
             parser_dir.join("src/css/media_features.rs"),
             manifest_dir.join("src/css/media_features.rs"),
-            manifest_dir.join("src/css/inline_style_blocks.rs"),
             manifest_dir.join("src/css/counter_representation.rs"),
             parser_dir.join("src/css/counter_style.rs"),
             manifest_dir.join("src/css/counter_style.rs"),
@@ -1271,10 +1245,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     style_engine_config.namespaces = Some(vec!["Web".to_string(), "CSS".to_string(), "StyleEngineFFI".to_string()]);
     style_engine_config.export.include = vec![
         // Taken only by an entry of the boundary table, which cbindgen does not see.
-        // Named by no exported signature: a replaced content input crosses as its raw values.
-        "FfiReplacedContentInputKind".to_string(),
-        "FfiReplacedContentInputPresent".to_string(),
-        "FfiStyleInvalidationField".to_string(),
         "FfiNodeRecordReads".to_string(),
         "FfiStyleSheetResourceContextEntry".to_string(),
         "FfiCustomFunctionEntry".to_string(),
@@ -1352,9 +1322,10 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
     for name in [
         "DeclarationBlock",
         "NativeRule",
+        "NativeRuleList",
         "NativeStyleSheet",
-        "NativeStyleSheetMediaEvaluation",
         "FfiMediaEnvironment",
+        "FfiUtf16View",
     ] {
         style_engine_config
             .export
@@ -1365,8 +1336,9 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .after_includes
         .get_or_insert_with(String::new)
         .push_str(
-            "\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct NativeRule; struct NativeStyleSheet; struct NativeStyleSheetMediaEvaluation; struct FfiMediaEnvironment; }",
+            "\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; struct NativeRule; struct NativeRuleList; struct NativeStyleSheet; struct FfiMediaEnvironment; struct FfiUtf16View; }",
         );
+    style_engine_config.export.exclude.push("FfiUtf16View".to_string());
 
     // An element's style record and the sizer of a memory report are opaque to C++, which holds each by pointer, and so
     // is an element's animation overlay, which crosses as the computed values header declares it.
@@ -1430,6 +1402,8 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/style/non_author_sheets.rs"),
             manifest_dir.join("src/css/style/scope_sheets.rs"),
             manifest_dir.join("src/css/style/sheet_input.rs"),
+            manifest_dir.join("src/css/style/media_rules.rs"),
+            manifest_dir.join("src/css/style/sheet_parsing.rs"),
             manifest_dir.join("src/css/style/computed_style_read.rs"),
             manifest_dir.join("src/css/style/style_computer.rs"),
             manifest_dir.join("src/css/style/style_job.rs"),
@@ -1444,7 +1418,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/css/element_states.rs"),
             manifest_dir.join("src/css/state_invalidation.rs"),
             parser_dir.join("src/platform/font_plugin.rs"),
-            out_dir.join("ffi_state_fact_generated.rs"),
         ],
         out_dir,
         Path::new("StyleEngineRustFFI.h"),
@@ -1482,7 +1455,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         "GRID_NO_INDEX".to_string(),
         "ComputedGridTrackEntryKind".to_string(),
         "ComputedGridPlacementKind".to_string(),
-        "CascadeOrigin".to_string(),
         "TransformValues".to_string(),
         "EffectsValues".to_string(),
         "ComputedColorOrAuto".to_string(),
@@ -1624,26 +1596,11 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         Path::new("ComputedValuesRustFFI.h"),
     );
 
-    // Encoding-detection header - namespace Web::HTML::Parser.
-    let mut html_config = base_config.clone();
-    html_config.namespaces = Some(vec!["Web".to_string(), "HTML".to_string(), "Parser".to_string()]);
-    html_config.export.include = ["rust_html_run_prescan_byte_stream_algorithm"]
-        .map(String::from)
-        .to_vec();
-
-    generate_ffi_header(
-        html_config,
-        &[manifest_dir.join("src/encoding_detection.rs")],
-        out_dir,
-        Path::new("HTML/Parser/RustFFI.h"),
-    );
-
     // Layout tree-builder header - namespace Web::Layout::RustFFI. The C++ layout tree
     // wrappers drive the node arena through slot ids.
     let mut tree_builder_config = base_config.clone();
     tree_builder_config.namespaces = Some(vec!["Web".to_string(), "Layout".to_string(), "RustFFI".to_string()]);
     tree_builder_config.export.include = vec![
-        "DomPaintFact".to_string(),
         "FfiGeneratedImage".to_string(),
         "FfiNodeIdentity".to_string(),
         "FfiPseudoElement".to_string(),
@@ -1772,15 +1729,6 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
         .export
         .rename
         .insert("CompositorAnimationEffectState".to_string(), "void".to_string());
-    // The view of a `@keyframes` rule a keyframe set is made from is the value parser header's.
-    animations_config.export.rename.insert(
-        "NativeRuleView".to_string(),
-        "Web::CSS::Parser::ValueParserFFI::NativeRuleView".to_string(),
-    );
-    animations_config
-        .after_includes
-        .get_or_insert_with(String::new)
-        .push_str("\nnamespace Web::CSS::Parser::ValueParserFFI { struct NativeRuleView; }");
     // The host defines what the timeline records ask of documents, which the tests stub.
     animations_config
         .export
@@ -2028,6 +1976,7 @@ pub fn generate_ffi_headers(manifest_dir: &Path, out_dir: &Path) -> Result<(), B
             manifest_dir.join("src/painting/viewport_mapping.rs"),
             manifest_dir.join("src/render_state/clock.rs"),
             manifest_dir.join("src/render_state/clock/hover.rs"),
+            manifest_dir.join("src/html/event_loop/clock_plan.rs"),
             manifest_dir.join("src/layout/script_entries.rs"),
             manifest_dir.join("src/layout/query/inline_cursor.rs"),
             manifest_dir.join("src/painting/paint_changes.rs"),

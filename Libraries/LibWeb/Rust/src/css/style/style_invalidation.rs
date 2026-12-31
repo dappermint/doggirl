@@ -5,7 +5,7 @@
  */
 
 use super::bridge::{ElementBoxKind, FfiAnimationInvalidation, FfiStyleInvalidationField, element_adjustment_fact};
-use super::computed::{StyleRecordView, ViewLonghands};
+use super::computed::{ENGINE_INHERITED_GROUP_COUNT, StyleRecordView, ViewLonghands};
 use super::{RetainedState, StyleNodeID};
 use crate::css::animated_overlay::{AnimatedOverlay, overlay_wins};
 use crate::css::computed_value_types::{ComputedFilter, SVG_PAINT_NONE};
@@ -26,7 +26,7 @@ const REBUILD_ROOT_PSEUDO_ELEMENTS: u8 = 0;
 const REBUILD_ROOT_SELF: u8 = 1;
 const REBUILD_ROOT_BOX_PRESENCE_CHANGE: u8 = 3;
 const REBUILD_ROOT_PARENT: u8 = 4;
-const ALL_INHERITED_STYLE_GROUPS: u8 = (1 << 7) - 1;
+const ALL_INHERITED_STYLE_GROUPS: u8 = (1 << ENGINE_INHERITED_GROUP_COUNT) - 1;
 
 /// What a sample may change beside the box of its element: the visual contexts the box takes part in, which the render
 /// owner builds again for the frames it records, and where no scroll container of the document snaps, which
@@ -66,24 +66,30 @@ pub(crate) struct ElementDamageFacts {
     verifies_reads: bool,
 }
 
-/// What a change of a style damages, as the host's `CSS::RequiredInvalidationAfterStyleChange` names it.
+/// What a change of a style damages.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct StyleInvalidation {
     level: u8,
     visual_context: u8,
     rebuild_root: u8,
     rebuild_stacking_context: bool,
+    /// A scroll snap property changed, so snap containers must re-evaluate their scroll position and re-snap.
     pub(crate) resnap_scroll_container: bool,
+    /// The change affects rule matching for descendants, without necessarily changing inherited style.
     recompute_descendants: bool,
     inherited_groups: u8,
-    repaint_text_decorations: bool,
+    /// A property controlling decorations originated by this box changed. Descendant boxes paint the propagated
+    /// decorations from these values, so their cached paint commands are stale.
+    pub(crate) repaint_text_decorations: bool,
+    /// A non-inherited property changed without any other invalidation, which happens when a running animation covers
+    /// the property. Descendants that explicitly inherit non-inherited properties still observe the change.
     non_inherited_inheritance_source: bool,
     any_computed_value_changed: bool,
     affects_hit_testing: bool,
     pub(crate) repaint_highlights: bool,
     pub(crate) white_space_collapse_changed: bool,
-    cursor_changed: bool,
-    background_visibility_changed: bool,
+    pub(crate) cursor_changed: bool,
+    pub(crate) background_visibility_changed: bool,
 }
 
 impl StyleInvalidation {
@@ -592,6 +598,7 @@ fn accumulated_visual_context_change_alters_hit_test_items(
 fn viewport_propagated_overflow_invalidation() -> StyleInvalidation {
     let mut result = StyleInvalidation {
         rebuild_stacking_context: true,
+        background_visibility_changed: true,
         resnap_scroll_container: true,
         affects_hit_testing: true,
         ..StyleInvalidation::default()
@@ -729,6 +736,17 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     ) {
         result.ensure_visual_context(VISUAL_CONTEXT_UPDATE_VALUES);
     }
+    // Layout decides which borders of a table win where they collapse, and keeps the colors of those.
+    let display = new.display();
+    if (display.is_table_inside() || display.is_internal_table())
+        && new.border_collapse() == crate::css::css_enums::border_collapse::COLLAPSE
+        && (old.border_top_color() != new.border_top_color()
+            || old.border_right_color() != new.border_right_color()
+            || old.border_bottom_color() != new.border_bottom_color()
+            || old.border_left_color() != new.border_left_color())
+    {
+        result.ensure_level(INVALIDATION_RELAYOUT);
+    }
     if property == property_id::WHITE_SPACE_COLLAPSE {
         let collapse = crate::css::css_enums::white_space_collapse::COLLAPSE;
         result.white_space_collapse_changed =
@@ -832,13 +850,12 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
             result.ensure_visual_context(VISUAL_CONTEXT_REBUILD);
         }
     }
-    let will_change_covers_property =
-        will_change_covers_property(property, old) && will_change_covers_property(property, new);
     // 'order' and 'z-index' can change stacking order without changing which boxes establish stacking contexts.
-    if property_metadata::property_affects_stacking_context(property)
+    let stacking_input_changed = property_metadata::property_affects_stacking_context(property)
         && (matches!(property, property_id::ORDER | property_id::Z_INDEX)
-            || (!will_change_covers_property
-                && value_creates_stacking_context(property, old) != value_creates_stacking_context(property, new)))
+            || value_creates_stacking_context(property, old) != value_creates_stacking_context(property, new));
+    if stacking_input_changed
+        && !(will_change_covers_property(property, old) && will_change_covers_property(property, new))
     {
         result.rebuild_stacking_context = true;
         result.ensure_level(INVALIDATION_REPAINT);
@@ -881,11 +898,43 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
             && !result.recompute_descendants
         {
             needs_repaint = false;
-            // With will-change, a box can become opaque or lose its transform or filter without a repaint.
-            result.background_visibility_changed = will_change_covers_property
-                && value_creates_stacking_context(property, old) != value_creates_stacking_context(property, new);
         }
     }
+    // A will-change hint can keep a stacking context in place while the backgrounds we sample change.
+    result.background_visibility_changed = stacking_input_changed
+        // The table decides whether borders collapse, even if a cell overrides "border-collapse".
+        || (!std::ptr::eq(old.border(), new.border())
+            && (new_display.is_table_inside() || new_display.is_table_cell())
+            && (old.border_top_width() != new.border_top_width()
+                || old.border_right_width() != new.border_right_width()
+                || old.border_bottom_width() != new.border_bottom_width()
+                || old.border_left_width() != new.border_left_width()))
+        || match property {
+            property_id::COLOR => old.background_color() != new.background_color(),
+            property_id::OFFSET_PATH => old.transform().has_offset_path != new.transform().has_offset_path,
+            property_id::_WEBKIT_BOX_ORDINAL_GROUP
+            | property_id::BACKGROUND_COLOR
+            | property_id::BACKGROUND_IMAGE
+            | property_id::BACKGROUND_CLIP
+            | property_id::VISIBILITY
+            | property_id::CLIP
+            | property_id::COLOR_SCHEME
+            | property_id::WILL_CHANGE
+            | property_id::CONTAIN
+            | property_id::CONTAINER_TYPE
+            | property_id::OVERFLOW_X
+            | property_id::OVERFLOW_Y
+            | property_id::OVERFLOW_CLIP_MARGIN_TOP
+            | property_id::OVERFLOW_CLIP_MARGIN_RIGHT
+            | property_id::OVERFLOW_CLIP_MARGIN_BOTTOM
+            | property_id::OVERFLOW_CLIP_MARGIN_LEFT
+            | property_id::BORDER_TOP_LEFT_RADIUS
+            | property_id::BORDER_TOP_RIGHT_RADIUS
+            | property_id::BORDER_BOTTOM_RIGHT_RADIUS
+            | property_id::BORDER_BOTTOM_LEFT_RADIUS
+            | property_id::BORDER_SHAPE => true,
+            _ => false,
+        };
     if needs_repaint || result.affects_hit_testing {
         result.ensure_level(INVALIDATION_REPAINT);
     }
@@ -1422,6 +1471,11 @@ fn record_move_damage(
     if old_values.user_agent_margin_sides() != new_values.user_agent_margin_sides() {
         result.any_computed_value_changed = true;
         result.ensure_level(INVALIDATION_RELAYOUT);
+    }
+    if old_values.native_appearance_disabled() != new_values.native_appearance_disabled() {
+        result.any_computed_value_changed = true;
+        result.background_visibility_changed = true;
+        result.ensure_level(INVALIDATION_REPAINT);
     }
     if !can_skip {
         if old_values.misc_interaction().implicit_will_change != new_values.misc_interaction().implicit_will_change {

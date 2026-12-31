@@ -28,8 +28,10 @@
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SuggestionProvider.h>
+#include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
 #include <UI/Qt/WindowToolbar.h>
@@ -351,9 +353,9 @@ void HubConnection::app_update_tabs_display()
     Application::the().update_tabs_display();
 }
 
-void HubConnection::app_did_clear_history_since(UnixDateTime since)
+void HubConnection::app_clear_history_since(UnixDateTime since, IPC::Reply<bool> reply)
 {
-    Application::the().did_clear_history_since(since);
+    reply(Application::the().clear_history_since(since));
 }
 
 void HubConnection::app_quit_for_signal()
@@ -424,7 +426,7 @@ bool HubConnection::remove_history_entry(URL::URL const& url)
 {
     // NB: What was typed to reach a bookmarked page stays, so the omnibox keeps offering it.
     auto remove_engagements = Application::bookmark_store().is_bookmarked(url, URL::ExcludeFragment::Yes) ? WebView::RemoveHistoryEntryEngagements::No : WebView::RemoveHistoryEntryEngagements::Yes;
-    auto result = Application::history_store().remove_entry_for_url(url, remove_engagements);
+    auto result = Application::the().autocomplete_service().remove_history_entry(Application::history_store(), url, remove_engagements);
     if (result == WebView::HistoryStore::Removal::Removed)
         async_history_pages_removed(false, Vector<String> { url.serialize(URL::ExcludeFragment::Yes) });
     return result != WebView::HistoryStore::Removal::Failed;
@@ -435,11 +437,19 @@ void HubConnection::extension_remove_history_entry(URL::URL url, IPC::Reply<bool
     reply(remove_history_entry(url));
 }
 
-// NB: Extensions get only the closed tabs of windows that are not private, and only those that were closed alone, as
-//     the sessions API gives no closed windows.
-void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
+void HubConnection::extension_clear_history(IPC::Reply<bool> reply)
 {
-    static constexpr size_t max_closed_tabs = 25;
+    // history.deleteAll() clears the visit history, leaving recently closed tabs available to restore.
+    auto success = Application::the().autocomplete_service().clear_history_since(Application::history_store(), UnixDateTime::earliest());
+    if (success)
+        async_history_pages_removed(true, {});
+    reply(success);
+}
+
+// The sessions API lists tabs closed individually and whole windows, outside private browsing.
+// A window left by an interrupted run is offered separately by startup recovery.
+void HubConnection::extension_read_closed_sessions(u64 max_results, IPC::Reply<String> reply)
+{
     // A window ID is meaningful to extensions only while the original window is still around.
     HashMap<SessionWindowId, u64> window_keys;
     for (auto* widget : QApplication::topLevelWidgets()) {
@@ -448,33 +458,46 @@ void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
             window_keys.set(*window->session_window_id(), window->hub_window_key());
     }
     auto& session = Application::session_store(WebView::IsPrivate::No);
-    JsonArray array;
-    for (auto const& unit : session.recently_closed_units(NumericLimits<size_t>::max())) {
-        if (unit.was_window || unit.tab_count != 1)
-            continue;
+    Vector<JsonObject> entries;
+    for (auto const& unit : session.recently_closed_units(max_results, SessionStore::ClosedUnitsFor::ExtensionList)) {
         JsonObject object;
         object.set("id"sv, static_cast<u64>(unit.id));
-        object.set("url"sv, unit.active_url.serialize());
         object.set("closedAt"sv, unit.closed_at.milliseconds_since_epoch());
-        if (unit.source_window_id.has_value()) {
-            if (auto key = window_keys.get(*unit.source_window_id); key.has_value())
-                object.set("window"sv, *key);
+        if (unit.was_window) {
+            JsonArray tabs;
+            for (auto const& tab : unit.tabs) {
+                JsonObject item;
+                item.set("url"sv, tab.url.serialize());
+                item.set("active"sv, tab.active);
+                item.set("pinned"sv, tab.pinned);
+                if (tab.source_view_id.has_value())
+                    item.set("sourceView"sv, *tab.source_view_id);
+                tabs.must_append(move(item));
+            }
+            object.set("tabs"sv, move(tabs));
+            object.set("maximized"sv, unit.maximized);
+        } else {
+            object.set("url"sv, unit.active_url.serialize());
+            if (unit.source_view_id.has_value())
+                object.set("sourceView"sv, *unit.source_view_id);
+            if (unit.source_window_id.has_value()) {
+                if (auto key = window_keys.get(*unit.source_window_id); key.has_value())
+                    object.set("window"sv, *key);
+            }
+            if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
+                object.set("index"sv, *unit.source_tab_index);
+            object.set("pinned"sv, unit.pinned);
         }
-        if (unit.source_tab_index.has_value() && *unit.source_tab_index >= 0)
-            object.set("index"sv, *unit.source_tab_index);
-        object.set("pinned"sv, unit.pinned);
-        array.must_append(move(object));
-        if (array.size() == max_closed_tabs)
-            break;
+        entries.append(move(object));
     }
-    reply(array.serialized());
+    reply(WebView::ExtensionPlaces::serialize_closed_sessions(entries));
 }
 
-void HubConnection::extension_forget_closed_tab(Optional<u64> window_key, u64 closed_tab_id, IPC::Reply<bool> reply)
+void HubConnection::extension_forget_closed_session(Optional<u64> source_window_key, u64 closed_session_id, bool is_window, IPC::Reply<bool> reply)
 {
     Optional<SessionWindowId> source_window_id;
-    if (window_key.has_value()) {
-        auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(*window_key));
+    if (source_window_key.has_value()) {
+        auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(*source_window_key));
         if (!window || window->is_private() == WebView::IsPrivate::Yes || !window->session_window_id().has_value()) {
             reply(false);
             return;
@@ -482,31 +505,30 @@ void HubConnection::extension_forget_closed_tab(Optional<u64> window_key, u64 cl
         source_window_id = window->session_window_id();
     }
     auto& session = Application::session_store(WebView::IsPrivate::No);
-    auto result = session.forget_closed_tab(source_window_id, static_cast<SessionWindowId>(closed_tab_id));
+    auto result = session.forget_closed_unit(source_window_id, static_cast<SessionWindowId>(closed_session_id), is_window);
     reply(!result.is_error() && result.value());
 }
 
-void HubConnection::extension_restore_closed_tab(Optional<u64> closed_tab_id, IPC::Reply<Optional<String>, u64> reply)
+void HubConnection::extension_restore_closed_session(Optional<u64> closed_session_id, IPC::Reply<Optional<String>, u64, Optional<u64>> reply)
 {
     auto& session = Application::session_store(WebView::IsPrivate::No);
-    auto closed_tabs = session.recently_closed_units(NumericLimits<size_t>::max());
-    auto closed_tab = closed_tabs.find_if([&](auto const& unit) {
-        return !unit.was_window && unit.tab_count == 1 && (!closed_tab_id.has_value() || static_cast<u64>(unit.id) == *closed_tab_id);
+    auto closed_sessions = session.recently_closed_units(NumericLimits<size_t>::max(), SessionStore::ClosedUnitsFor::ExtensionRestore);
+    auto closed_session = closed_sessions.find_if([&](auto const& unit) {
+        return !closed_session_id.has_value() || static_cast<u64>(unit.id) == *closed_session_id;
     });
-    if (closed_tab == closed_tabs.end()) {
-        reply("Could not restore object using sessionId."_string, 0);
+    if (closed_session == closed_sessions.end()) {
+        reply("Could not restore object using sessionId."_string, 0, {});
         return;
     }
-    // NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
-    auto* window = Application::the().non_private_window_if_any();
-    if (auto* active_window = Application::the().active_window_if_any(); active_window && active_window->is_private() == WebView::IsPrivate::No)
-        window = active_window;
-    auto* tab = Application::the().reopen_recently_closed_tab(window, closed_tab->id, Application::ReopenClosedWindow::InNewWindow);
-    if (!tab) {
-        reply("The tab could not be reopened"_string, 0);
+    auto& application = Application::the();
+    auto restored = application.reopen_closed_session_for_extension(*closed_session);
+    if (!restored.has_value()) {
+        reply("The session could not be reopened"_string, 0, {});
         return;
     }
-    reply({}, tab->view().view_id());
+    application.update_reopen_recently_closed_actions();
+    async_closed_sessions_changed();
+    reply({}, restored->tab_id, restored->window_key);
 }
 
 // NB: Extensions see no favicons of bookmarks, so the items go without them.
@@ -642,6 +664,14 @@ void HubConnection::extension_default_suggestion_changed(u64 load_serial, String
     }
 }
 
+void HubConnection::extension_theme_changed(u64 window_key, String colors_json)
+{
+    if (auto* window = as_if<BrowserWindow>(Application::window_with_hub_key(window_key))) {
+        if (Theme::set_extension_colors(*window, colors_json))
+            SystemAppearance::notify_widgets_of_palette_change(window);
+    }
+}
+
 void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords)
 {
     m_extension_keywords = move(keywords);
@@ -701,7 +731,7 @@ void HubConnection::extension_sidebar_close(u64 view_id)
 
 // The popup opens in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
 // moved on before it opened, so it closes. It stays hidden until its page is ready to be seen.
-void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
+void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton button, Gfx::IntSize size)
 {
     auto* owner_view = RemoteView::find(owner_view_id);
     auto* window = Application::the().window_of_view(owner_view_id);
@@ -717,7 +747,7 @@ void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String 
         if (action.extension_id == extension_id)
             extension_name = qstring_from_ak_string(action.display_name);
     }
-    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
+    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, button, extension_name, size);
 }
 
 void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)

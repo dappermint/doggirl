@@ -418,7 +418,7 @@ fn accumulated_scales_of(paint_state: &crate::painting::published_frame::Publish
     Some(digest.finish())
 }
 
-fn reused_output_is_verified() -> bool {
+pub(super) fn reused_output_is_verified() -> bool {
     static VERIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VERIFIED.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("LIBWEB_VERIFY_PAINT_REUSE").is_some())
 }
@@ -549,7 +549,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             if self.paints_any_of(child) {
                 if self.has_stacking_context(child) {
                     self.record_stacking_context_at_its_place_in_svg_content(child);
-                } else {
+                } else if !self.leaves_out_captured_scope(child) {
                     self.paint_svg_box(child);
                 }
             }

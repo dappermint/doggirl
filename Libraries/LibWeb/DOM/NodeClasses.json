@@ -35,7 +35,7 @@
                     "HTML::HTMLDivElement": "shell",
                     "HTML::HTMLFieldSetElement": "shell",
                     "HTML::HTMLFontElement": "shell",
-                    "HTML::HTMLFormElement": ["shell", "inlines"],
+                    "HTML::HTMLFormElement": "shell",
                     "HTML::HTMLFrameSetElement": "shell",
                     "HTML::HTMLHRElement": "shell",
                     "HTML::HTMLHeadElement": "shell",
@@ -50,7 +50,7 @@
                     "HTML::HTMLMarqueeElement": "shell",
                     "HTML::HTMLMediaElement": ["shell", "inlines", {
                         "HTML::HTMLAudioElement": "shell",
-                        "HTML::HTMLVideoElement": ["shell", "inlines"]
+                        "HTML::HTMLVideoElement": "shell"
                     }],
                     "HTML::HTMLMenuElement": "shell",
                     "HTML::HTMLMetaElement": "shell",
@@ -67,7 +67,7 @@
                     "HTML::HTMLProgressElement": "shell",
                     "HTML::HTMLQuoteElement": "shell",
                     "HTML::HTMLScriptElement": "shell",
-                    "HTML::HTMLSelectElement": ["shell", "inlines"],
+                    "HTML::HTMLSelectElement": "shell",
                     "HTML::HTMLSelectedContentElement": "shell",
                     "HTML::HTMLSlotElement": ["shell", "inlines"],
                     "HTML::HTMLSourceElement": "shell",

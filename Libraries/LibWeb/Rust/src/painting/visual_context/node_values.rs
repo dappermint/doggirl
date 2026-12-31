@@ -531,7 +531,10 @@ fn overflow_property_applies(layout_arena: &impl PaintRead, slot: NodeSlotId) ->
         // https://svgwg.org/svg2-draft/painting.html#RenderingMarkers
         // If the 'overflow' property on the 'marker' element indicates that the marker needs to be clipped to its SVG
         // viewport, then an implicit clipping path is established at the bounds of the SVG viewport.
-        return kind == NodeKind::SVGMarkerBox;
+        // NB: The instance of a <symbol> is the graphics box that establishes a viewport.
+        return kind == NodeKind::SVGMarkerBox
+            || (kind == NodeKind::SVGGraphicsBox
+                && super::build::svg_viewport_transform_of(layout_arena, slot).is_some());
     }
     let display = crate::painting::style_queries::display(layout_arena, slot);
     if node_painting::is_fragmented_inline(layout_arena, slot) {
@@ -995,7 +998,7 @@ fn stacking_context_needs_isolation(
     if !paints_own_filter_layer
         && arena.node_style_if_live(slot).is_some_and(|style| {
             let effects = style.effects();
-            style_queries::is_backdrop_root(style)
+            style_queries::is_backdrop_root(arena, slot, style)
                 && effects.opacity == 1.0
                 && effects.mix_blend_mode == crate::css::css_enums::mix_blend_mode::NORMAL
         })
@@ -1042,7 +1045,7 @@ fn has_backdrop_filter_below_backdrop_root(arena: &impl PaintRead, root: NodeSlo
             found = true;
             return false;
         }
-        !style_queries::is_backdrop_root(style)
+        !style_queries::is_backdrop_root(arena, descendant, style)
     });
     found
 }
@@ -1356,7 +1359,7 @@ pub(crate) fn overflow_clips_both_axes(layout_arena: &impl PaintRead, slot: Node
 }
 
 /// The overflow-x and overflow-y values a box clips its content with, after paint containment.
-fn used_overflow(
+pub(crate) fn used_overflow(
     layout_arena: &impl PaintRead,
     slot: NodeSlotId,
     style: crate::css::computed_value_views::ComputedValuesView<'_>,
@@ -1510,8 +1513,11 @@ pub(crate) fn overflow_clip(
     //        (see https://drafts.csswg.org/css-overflow-4/#valdef-overflow-clip-margin-length-0 )
     // INTEROP: A single-line text field clips its contents to its padding box without rounding the corners, so that
     //         text selected at the edge of a short field with rounded corners keeps its square highlight.
-    // NB: A marker's overflow clip follows its rectangular SVG viewport.
-    let has_rectangular_clip = matches!(kind, Some(NodeKind::TextInputBox | NodeKind::SVGMarkerBox));
+    // NB: The overflow clip of a marker or a symbol follows its rectangular SVG viewport.
+    let has_rectangular_clip = matches!(
+        kind,
+        Some(NodeKind::TextInputBox | NodeKind::SVGMarkerBox | NodeKind::SVGGraphicsBox)
+    );
     let radii = if !has_rectangular_clip && overflow_clips_both_axes(layout_arena, slot) {
         padding_edge_border_radii(style, layout_arena, slot)
     } else {

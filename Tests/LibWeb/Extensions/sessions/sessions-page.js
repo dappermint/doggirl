@@ -1,5 +1,11 @@
 // Runs the calls of the sessions API that the test which framed this page asks for, and tells it of its events.
 browser.sessions.onChanged.addListener(() => parent.postMessage({ changed: true }, "*"));
+browser.tabs.onUpdated.addListener(
+    (tabId, change, tab) => {
+        if (tab.title === "Website" && tab.favIconUrl) parent.postMessage({ tabId, icon: tab.favIconUrl }, "*");
+    },
+    { properties: ["favIconUrl", "title"] }
+);
 async function duplicateAndEdit(tabId, key, value) {
     // The creation event can arrive before the reply, alongside events from other tests.
     const values = new Map();
@@ -67,6 +73,11 @@ addEventListener("message", async event => {
         }
         if (name === "forgetWithToJSON") {
             await browser.sessions.forgetClosedTab(args[0], { toJSON: () => args[1] });
+            parent.postMessage({ id, result: "forgotten" }, "*");
+            return;
+        }
+        if (name === "forgetWindowWithToJSON") {
+            await browser.sessions.forgetClosedWindow({ toJSON: () => args[0] });
             parent.postMessage({ id, result: "forgotten" }, "*");
             return;
         }

@@ -34,10 +34,6 @@
 #    cmakedefine01 CSS_LOADER_DEBUG
 #endif
 
-#ifndef CSS_PARSER_DEBUG
-#    cmakedefine01 CSS_PARSER_DEBUG
-#endif
-
 #ifndef CURL_DEBUG
 #    cmakedefine01 CURL_DEBUG
 #endif
@@ -148,10 +144,6 @@
 
 #ifndef MATROSKA_TRACE_DEBUG
 #    cmakedefine01 MATROSKA_TRACE_DEBUG
-#endif
-
-#ifndef HTML_PARSER_DEBUG
-#    cmakedefine01 HTML_PARSER_DEBUG
 #endif
 
 #ifndef PLAYBACK_MANAGER_DEBUG

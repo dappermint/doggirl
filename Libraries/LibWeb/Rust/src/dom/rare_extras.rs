@@ -53,6 +53,7 @@ use super::node_ref::NodeRef;
 use super::pseudo_element::PseudoElementsField;
 use super::top_layer::TopLayerField;
 use super::trace::WrappableMember;
+use super::view_transition_tree::ViewTransitionField;
 use crate::css::scroll_state::DocumentScrollStateField;
 use crate::css::style::element_parts::PartNamesField;
 use crate::html::attr_associated::AriaReferencesField;
@@ -63,13 +64,13 @@ use crate::html::custom_element_registry::CustomElementFields;
 use crate::html::custom_states::CustomStatesField;
 use crate::html::date_time_fields::DateTimeFieldsField;
 use crate::html::dialog::DialogListsField;
+use crate::html::document_followers::DocumentFollowersField;
 use crate::html::focus::DocumentFocusField;
 use crate::html::form_associated_custom_element::FormValuesField;
 use crate::html::form_owner::FormAssociation;
 use crate::html::form_owner::FormListsField;
 use crate::html::fragment_scrolling::DocumentFragmentField;
 use crate::html::html_canvas_element::CanvasContextField;
-use crate::html::html_image_element::ImageElementsField;
 use crate::html::html_or_svg_element::NonceField;
 use crate::html::hyperlink::HyperlinkUrlField;
 use crate::html::input_extras::InputExtrasField;
@@ -212,8 +213,8 @@ pub(crate) struct RarerExtras {
     pub(crate) document_fragment: DocumentFragmentField,
     /// The list of speculative fetch URLs of a document.
     pub(crate) speculative_fetch_urls: SpeculativeFetchUrlsField,
-    /// The img elements whose node document a document is.
-    pub(crate) image_elements: ImageElementsField,
+    /// What follows a document, see html/document_followers.rs.
+    pub(crate) document_followers: DocumentFollowersField,
     /// What an element has scrolled to.
     pub(crate) element_scroll: OnceCell<Box<ElementScrollState>>,
     /// The pending scroll events, the snapped areas and the scroll-state() query containers of a document.
@@ -229,6 +230,8 @@ pub(crate) struct RarerExtras {
     pub(super) manual_slot_assignment: ElementMember,
     /// The CONTENT_VISIBILITY_AUTO_* flags of an element, see element_visibility.rs.
     pub(super) content_visibility_auto_state: Cell<u8>,
+    /// The view transition tree of a document, or the pseudo-element an element of such a tree stands for.
+    pub(crate) view_transition: ViewTransitionField,
 }
 
 impl RareExtras {
@@ -285,6 +288,7 @@ unsafe impl Trace for RareExtrasField {
                 rarer.document_translator.trace(visitor);
                 rarer.navigable_container.trace(visitor);
                 rarer.manual_slot_assignment.trace(visitor);
+                rarer.view_transition.trace(visitor);
             }
         }
     }

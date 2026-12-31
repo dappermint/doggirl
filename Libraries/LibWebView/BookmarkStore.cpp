@@ -378,46 +378,56 @@ Optional<String> BookmarkStore::insert_item(BookmarkItem item, Optional<String c
     return id;
 }
 
+BookmarkItem BookmarkStore::create_bookmark(BookmarkItem::Bookmark bookmark, UnixDateTime now)
+{
+    if (bookmark.favicon_hash.has_value())
+        cache_favicon(*bookmark.favicon_hash);
+
+    return {
+        .id = generate_random_uuid(),
+        .date_added = now,
+        .last_modified = now,
+        .data = move(bookmark),
+    };
+}
+
 Optional<String> BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id, bool favicon_is_site_fallback, Optional<size_t> index)
 {
-    if (favicon_hash.has_value())
-        cache_favicon(*favicon_hash);
-
-    BookmarkItem item {
-        .id = generate_random_uuid(),
-        .date_added = UnixDateTime::now(),
-        .last_modified = UnixDateTime::now(),
-        .data = BookmarkItem::Bookmark {
-            .url = move(url),
-            .title = move(title),
-            .favicon_hash = move(favicon_hash),
-            .favicon_is_site_fallback = favicon_is_site_fallback,
-        },
+    BookmarkItem::Bookmark bookmark {
+        .url = move(url),
+        .title = move(title),
+        .favicon_hash = move(favicon_hash),
+        .favicon_is_site_fallback = favicon_is_site_fallback,
     };
-
-    return insert_item(move(item), target_folder_id, index);
+    return insert_item(create_bookmark(move(bookmark), UnixDateTime::now()), target_folder_id, index);
 }
 
-Optional<String> BookmarkStore::add_folder(Optional<String> title, Optional<String const&> target_folder_id, Optional<size_t> index)
+Optional<String> BookmarkStore::add_folder(Optional<String> title, Optional<String const&> target_folder_id, Optional<size_t> index, Vector<BookmarkItem::Bookmark> bookmarks)
 {
+    auto now = UnixDateTime::now();
+    Vector<BookmarkItem> children;
+    children.ensure_capacity(bookmarks.size());
+    for (auto& bookmark : bookmarks)
+        children.unchecked_append(create_bookmark(move(bookmark), now));
+
     BookmarkItem item {
         .id = generate_random_uuid(),
-        .date_added = UnixDateTime::now(),
-        .last_modified = UnixDateTime::now(),
+        .date_added = now,
+        .last_modified = now,
         .data = BookmarkItem::Folder {
             .title = move(title),
-            .children = {},
+            .children = move(children),
         },
     };
 
     return insert_item(move(item), target_folder_id, index);
 }
 
-void BookmarkStore::import_items(JsonArray const& items_array)
+bool BookmarkStore::import_items(JsonArray const& items_array)
 {
     auto imported_items = parse_bookmark_items(items_array);
     if (imported_items.is_empty())
-        return;
+        return false;
 
     auto now = UnixDateTime::now();
 
@@ -435,11 +445,12 @@ void BookmarkStore::import_items(JsonArray const& items_array)
     HashTable<String> ids;
     make_ids_unique(items, ids);
     if (!commit_items(move(items)))
-        return;
+        return false;
 
     read_missing_favicons();
     notify_change({ BookmarkChange::Kind::Created, m_items.last(), { {}, m_items.size() - 1 } });
     notify_observers();
+    return true;
 }
 
 bool BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback, FolderChange folder_change, Optional<UnixDateTime> last_modified)

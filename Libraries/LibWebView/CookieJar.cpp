@@ -9,6 +9,7 @@
 
 #include <AK/Array.h>
 #include <AK/IPv4Address.h>
+#include <AK/JsonArray.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
@@ -17,6 +18,7 @@
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/Site.h>
 #include <LibURL/URL.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -146,20 +148,24 @@ ErrorOr<NonnullOwnPtr<CookieJar>> CookieJar::create(Database::Database& database
     Statements statements {};
 
     statements.insert_cookie = TRY(database.prepare_statement("INSERT OR REPLACE INTO Cookies (name, value, same_site, creation_time, last_access_time, expiry_time, domain, path, secure, http_only, host_only, persistent, partition_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"sv));
+    statements.delete_cookies_created_since = TRY(database.prepare_statement(R"#(
+        DELETE FROM Cookies WHERE creation_time >= ?1 AND (?2 OR domain IN (SELECT value FROM json_each(?3)));
+    )#"sv));
+    statements.delete_cookies_accessed_since = TRY(database.prepare_statement("DELETE FROM Cookies WHERE last_access_time >= ?;"sv));
+    statements.delete_cookie = TRY(database.prepare_statement("DELETE FROM Cookies WHERE name = ? AND domain = ? AND host_only = ? AND path = ? AND partition_key = ?;"sv));
     statements.expire_cookie = TRY(database.prepare_statement("DELETE FROM Cookies WHERE (expiry_time < ?);"sv));
     statements.select_cookies = TRY(database.prepare_statement("SELECT name, value, same_site, creation_time, last_access_time, expiry_time, domain, path, secure, http_only, host_only, persistent, partition_key FROM Cookies WHERE persistent OR ?;"sv));
 
-    return adopt_own(*new CookieJar { PersistedStorage { database, statements, previous_session_cookies }, IsPrivate::No });
+    return adopt_own(*new CookieJar { PersistedStorage { database, statements, previous_session_cookies } });
 }
 
-NonnullOwnPtr<CookieJar> CookieJar::create(IsPrivate is_private)
+NonnullOwnPtr<CookieJar> CookieJar::create()
 {
-    return adopt_own(*new CookieJar { OptionalNone {}, is_private });
+    return adopt_own(*new CookieJar { OptionalNone {} });
 }
 
-CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_private)
+CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage)
     : m_persisted_storage(move(persisted_storage))
-    , m_transient_storage(is_private)
 {
     if (!m_persisted_storage.has_value())
         return;
@@ -532,6 +538,8 @@ Optional<HTTP::Cookie::Cookie> CookieJar::set_cookie_and_return_it(URL::URL cons
         //         treats it as recently created.
         if (cookie.value == old_cookie->value)
             cookie.creation_time = old_cookie->creation_time;
+        // A clock rollback must not move this cookie out of a pending timed clear.
+        cookie.last_access_time = max(cookie.last_access_time, old_cookie->last_access_time);
 
         // 4. Remove the old-cookie from the cookie store.
         // NOTE: Rather than deleting then re-inserting this cookie, we update it in-place.
@@ -675,9 +683,17 @@ void CookieJar::delete_all_cookies(URL::URL const& url)
     }
 }
 
-void CookieJar::expire_cookies_accessed_since(UnixDateTime since)
+ErrorOr<void> CookieJar::remove_cookies_created_since(UnixDateTime since, Optional<HashTable<String>> const& domains)
 {
-    m_transient_storage.expire_and_purge_cookies_accessed_since(since);
+    m_transient_storage.purge_expired_cookies();
+    return m_transient_storage.remove_cookies_since(CookieTime::Creation, since, domains, m_persisted_storage.has_value() ? &*m_persisted_storage : nullptr);
+}
+
+ErrorOr<void> CookieJar::expire_cookies_accessed_since(UnixDateTime since)
+{
+    TRY(m_transient_storage.remove_cookies_since(CookieTime::LastAccess, since, {}, m_persisted_storage.has_value() ? &*m_persisted_storage : nullptr));
+    m_transient_storage.purge_expired_cookies();
+    return {};
 }
 
 Requests::CacheSizes CookieJar::estimate_storage_size_accessed_since(UnixDateTime since) const
@@ -714,7 +730,7 @@ Vector<HTTP::Cookie::Cookie> CookieJar::get_matching_cookies(URL::URL const& url
 
         // 5. Update the last-access-time of each cookie in the cookie-list to the current date and time.
         // NOTE: We do this first so that both our internal storage and cookie-list are updated.
-        cookie.last_access_time = now;
+        cookie.last_access_time = max(cookie.last_access_time, now);
 
         // 4. The user agent SHOULD sort the cookie-list in the following order:
         auto cookie_path_length = cookie.path.bytes().size();
@@ -741,11 +757,6 @@ Vector<HTTP::Cookie::Cookie> CookieJar::get_matching_cookies(URL::URL const& url
         m_transient_storage.purge_expired_cookies();
 
     return cookie_list;
-}
-
-CookieJar::TransientStorage::TransientStorage(IsPrivate is_private)
-    : m_is_private(is_private)
-{
 }
 
 void CookieJar::TransientStorage::set_cookies(Cookies cookies)
@@ -844,20 +855,63 @@ UnixDateTime CookieJar::TransientStorage::purge_expired_cookies(Optional<AK::Dur
     return now;
 }
 
-void CookieJar::TransientStorage::expire_and_purge_cookies_accessed_since(UnixDateTime since)
+ErrorOr<void> CookieJar::TransientStorage::remove_cookies_since(CookieTime time, UnixDateTime since, Optional<HashTable<String>> const& domains, PersistedStorage* storage)
 {
-    for (auto& [key, value] : m_cookies) {
-        if (value.last_access_time >= since) {
-            if (m_on_cookie_change && value.expiry_time != UnixDateTime::earliest())
-                m_on_cookie_change(value, { .removed = true, .cause = CookieChange::Cause::Explicit });
-            // NB: Expire the cookie in place, as inserting into m_cookies while iterating over it may rehash the table.
-            //     Expired cookies need no change notification here, purge_expired_cookies() sends one below.
-            value.expiry_time = UnixDateTime::earliest();
-            m_dirty_cookies.set(key, value);
-        }
+    VERIFY(time == CookieTime::Creation || !domains.has_value());
+    auto matches = [&](CookieStorageKey const& key, HTTP::Cookie::Cookie const& cookie) {
+        auto timestamp = time == CookieTime::Creation ? cookie.creation_time : cookie.last_access_time;
+        return timestamp >= since && (!domains.has_value() || domains->contains(key.domain));
+    };
+    auto pending_deletion = [&](CookieStorageKey const& key, HTTP::Cookie::Cookie const& cookie) {
+        return !m_cookies.contains(key) && matches(key, cookie);
+    };
+
+    // Commit before dropping dirty cookies or telling observers, so a failed removal can be retried.
+    if (storage) {
+        TRY(storage->database->transaction([&]() -> ErrorOr<void> {
+            if (time == CookieTime::LastAccess) {
+                TRY(storage->database->try_execute_statement(storage->statements.delete_cookies_accessed_since, {}, since));
+            } else {
+                JsonArray domain_list;
+                if (domains.has_value()) {
+                    for (auto const& domain : *domains)
+                        TRY(domain_list.append(domain));
+                }
+                TRY(storage->database->try_execute_statement(storage->statements.delete_cookies_created_since, {}, since, !domains.has_value(), domain_list.serialized()));
+            }
+            if (since == UnixDateTime::earliest())
+                return {};
+
+            // A replacement or a read can put a cookie in range while its row on disk predates the cutoff.
+            // Reads update the live cookie's access time without marking it dirty.
+            auto delete_key = [&](CookieStorageKey const& key) {
+                return storage->database->try_execute_statement(storage->statements.delete_cookie, {}, key.name, key.domain, key.host_only, key.path, key.partition_key);
+            };
+            for (auto const& [key, cookie] : m_cookies) {
+                if (matches(key, cookie) && (time == CookieTime::LastAccess || m_dirty_cookies.contains(key)))
+                    TRY(delete_key(key));
+            }
+            for (auto const& [key, cookie] : m_dirty_cookies) {
+                if (pending_deletion(key, cookie))
+                    TRY(delete_key(key));
+            }
+            return {};
+        }));
     }
 
-    purge_expired_cookies();
+    m_dirty_cookies.remove_all_matching(pending_deletion);
+    auto removed = m_cookies.take_all_matching(matches);
+    for (auto const& entry : removed)
+        m_dirty_cookies.remove(entry.key);
+    if (removed.is_empty())
+        return {};
+    for (auto& entry : removed) {
+        if (m_on_cookie_change)
+            m_on_cookie_change(entry.value, { .removed = true, .cause = CookieChange::Cause::Explicit });
+        entry.value.expiry_time = UnixDateTime::earliest();
+    }
+    send_cookie_changed_notifications(removed);
+    return {};
 }
 
 Requests::CacheSizes CookieJar::TransientStorage::estimate_storage_size_accessed_since(UnixDateTime since) const
@@ -878,7 +932,9 @@ Requests::CacheSizes CookieJar::TransientStorage::estimate_storage_size_accessed
 void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan<CookieEntry> cookies, bool inform_web_view_about_changed_domains)
 {
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        if (view.is_private() != m_is_private)
+        // Resetting private browsing can leave views from two different private sessions alive.
+        auto const& jar = view.session().cookie_jar;
+        if (!jar || &jar->m_transient_storage != this)
             return IterationDecision::Continue;
 
         auto retrieval_host_canonical = HTTP::Cookie::canonicalize_domain(view.url());

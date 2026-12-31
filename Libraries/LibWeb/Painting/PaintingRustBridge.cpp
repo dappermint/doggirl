@@ -246,20 +246,11 @@ void dump_layout_tree(StringBuilder& builder, Layout::Node const& root, bool int
     dump_layout_tree(root, 0, interactive, &builder, append_bytes_to_string_builder);
 }
 
-// The time of the document's timeline its rendering update sampled the animations at: the frames sampled after the
-// update's never show them before it.
-static double rendering_update_timestamp(DOM::Document& document)
-{
-    if (auto time = document.timeline().current_time(); time.has_value() && time->type == Animations::RustFFI::TimeValueType::Milliseconds)
-        return time->value;
-    return -AK::Infinity<double>;
-}
-
 void commit_unrecorded_frame(Layout::BegunRead const& read, DOM::Document& document, Compositor::FlightPresentation presentation)
 {
     bool const sends_visual_context_tree = presentation.sealed.sends_visual_context_tree;
     presentation.presenter->lend_seal(presentation.sealed, [&](Layout::RustFFI::FfiSeal const& seal) {
-        Layout::RustFFI::render_state_commit_unrecorded_frame(document_host(document), &read, sends_visual_context_tree, rendering_update_timestamp(document), &seal);
+        Layout::RustFFI::render_state_commit_unrecorded_frame(document_host(document), &read, sends_visual_context_tree, Animations::RustFFI::animations_document_rendering_update_timestamp(&document), &seal);
     });
 }
 
@@ -409,7 +400,7 @@ Optional<DisplayListRecording> start_rust_display_list_recording(Layout::BegunRe
     if (committed.has_value()) {
         recording.in_flight = true;
         committed->presenter->lend_seal(committed->sealed, [&](Layout::RustFFI::FfiSeal const& seal) {
-            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, rendering_update_timestamp(document), &seal);
+            Layout::RustFFI::render_state_commit_recorded_frame(&document, host, &read, viewport, inputs, Animations::RustFFI::animations_document_rendering_update_timestamp(&document), &seal);
         });
         return recording;
     }
@@ -434,6 +425,20 @@ Optional<ElementSnapshot> snapshot_element(Layout::BegunRead const& read, DOM::D
         .size = size,
         .point_in_raster = point_in_raster,
     };
+}
+
+void capture_view_transition_image(Layout::BegunRead const& read, DOM::Document& document, Layout::Node const& layout_node, bool is_document_element, void* image)
+{
+    auto navigable = document.navigable();
+    HTML::PaintConfig unstamped_paint_config { .records_whole_document = !is_document_element };
+    // INTEROP: The image of the document element shows the color that the canvas is filled with below the background of
+    //          the document, as in other engines, though the specification has it drawn on a transparent canvas.
+    if (is_document_element && navigable->is_top_level_traversable())
+        unstamped_paint_config.canvas_fill_rect = Gfx::IntRect { {}, navigable->viewport_size_in_device_pixels() };
+    auto paint_config = navigable->stamp_paint_config(unstamped_paint_config);
+    RecordingInputsStorage storage;
+    fill_recording_inputs(storage, read, document, {}, PaintCommandCacheMode::ReadOnly, paint_config, {});
+    document.page().compositor_host().capture_view_transition_image(document, *document_host(document), read, viewport_row_slot(read, document), storage.inputs, committed_row_slot(layout_node), is_document_element, image);
 }
 
 void render_vector_images(Layout::BegunRead const& read, DOM::Document& document)

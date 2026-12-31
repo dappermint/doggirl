@@ -27,7 +27,6 @@ use libweb_rust::canvas_values::{
     self, CanvasColorStyle, CanvasEnvironment, CanvasFilterEntry, CanvasFontEnvironment, CanvasFontMetrics,
     CanvasFontSelection, CanvasParsedFont, CanvasStyleValue, FfiColorResolutionStyle,
 };
-use libweb_rust::compositor::active_video_sink::ActiveVideoSink;
 use libweb_rust::compositor::connection::CompositorConnection;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::hooks::{IMAGE_REQUEST_STATE_BROKEN, IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE};
@@ -41,8 +40,7 @@ use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::interface::{Ref, cell_into_abi};
-use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
+use crate::bindings::interface::{Ref, cell_into_abi, settings_object_of_node_document};
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::canvas_2d::compositor_memory::CompositorMemory;
@@ -95,8 +93,6 @@ unsafe extern "C" {
         premultiply_alpha: bool,
         out_rasterized: *mut bool,
     ) -> *mut c_void;
-    #[expect(improper_ctypes, reason = "C++ holds the sink opaque, by pointer")]
-    fn web_canvas_2d_video_sink_to_capture(source: *mut c_void) -> *const ActiveVideoSink;
     #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
     fn web_canvas_2d_video_transport(source: *mut c_void, out_transport: *mut TransportAbi) -> bool;
 }
@@ -302,12 +298,8 @@ impl Canvas {
     /// its global object and its fonts.
     pub(crate) fn settings_object(self) -> CppEnvironmentSettingsObject {
         match self {
-            // SAFETY: LibWeb returns the live relevant settings object of the node document of the canvas.
-            Self::Element(cell) => unsafe {
-                CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(
-                    cell.as_ptr(),
-                ))
-            },
+            // SAFETY: The canvas is live, and a node.
+            Self::Element(cell) => settings_object_of_node_document(unsafe { cell.cast::<NodeCell>().as_ref() }),
             Self::Offscreen(canvas) => canvas.environment_settings_object(),
         }
     }
@@ -776,8 +768,9 @@ impl CanvasImageSourceKind {
 
 /// The frame of the video that its element shows, if it shows one.
 pub(crate) fn capture_video_frame(video: CppInterface) -> Option<Rc<VideoFrameHold>> {
-    // SAFETY: The wrapper is a live HTMLVideoElement, which keeps its sink until the frame is captured.
-    unsafe { web_canvas_2d_video_sink_to_capture(video.cell_ptr().as_ptr()).as_ref() }?.capture_current_frame()
+    // SAFETY: The wrapper is a live HTMLVideoElement.
+    let video = DomNode::from(unsafe { video.cell_ptr().cast().as_ref() });
+    dom_bindings::capture_video_frame(video.on_main_thread(), video.cell())
 }
 
 /// A transport to a new context in the Compositor of the page of the video, if the page has a Compositor.

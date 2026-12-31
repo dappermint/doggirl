@@ -7,8 +7,7 @@
 //! The attribute change steps of the input element, and its type change steps.
 //! https://html.spec.whatwg.org/multipage/input.html
 //!
-//! The style of the element stays in C++, which the steps here reach through hooks::input_step(), and the steps that
-//! change what it shows are in html/input_shadow_tree.rs.
+//! The steps that change what the element shows are in html/input_shadow_tree.rs.
 
 use ak::Utf16StringUnits;
 
@@ -18,7 +17,6 @@ use crate::css::state_invalidation::invalidate_after_default_state_change;
 use crate::css::state_invalidation::invalidate_after_read_write_state_change;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::css::state_invalidation::record_current_state;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::input_types::StateFact;
 use crate::css::style::presentational_hints::republish_presentational_hints;
@@ -35,10 +33,9 @@ use crate::dom::element_core::INPUT_TYPE_STATE_RANGE;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
-use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
 use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
 use crate::dom::layout_invalidation::LayoutUpdateReason;
+use crate::dom::layout_invalidation::publish_dom_paint_facts;
 use crate::dom::layout_invalidation::set_needs_layout_tree_update;
 use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::node_ref::NodeRef;
@@ -56,6 +53,7 @@ use crate::html::focus::{focused_area, should_indicate_focus};
 use crate::html::form::default_button_state_maybe_changed;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::submit_button_state_changed;
+use crate::html::html_element::input_method_context_changed;
 use crate::html::image_button;
 use crate::html::input_shadow_tree;
 use crate::html::input_state::INPUT_FACT_CHECKED_APPLIES;
@@ -437,7 +435,7 @@ fn update_rendering_and_behavior_to_type_state(
     // NB: A focused input changing type can change whether it is sensitive, such as a password field.
     let focused_area = focused_area(input.document());
     if focused_area == Some(input) {
-        hooks::input_step(main_thread, input, InputStep::InputMethodContextChanged, false);
+        input_method_context_changed(input.document());
     }
 
     // OPTIMIZATION: An element that cannot record a state change, such as one that is not connected, has no use for
@@ -451,8 +449,8 @@ fn update_rendering_and_behavior_to_type_state(
 
     let changed_facts = facts(old_state) ^ facts(new_state);
     if can_record_state_changes && changed_facts & INPUT_FACT_CHECKED_APPLIES != 0 {
-        record_current_state(main_thread, input, FfiStateFact::Checked);
-        record_current_state(main_thread, input, FfiStateFact::Unchecked);
+        record_current_state(main_thread, input, StateFact::Checked);
+        record_current_state(main_thread, input, StateFact::Unchecked);
     }
 
     input
@@ -465,7 +463,8 @@ fn update_rendering_and_behavior_to_type_state(
     //     leaving it changes the element's hints without any attribute changing.
     let presentational_hints_changed =
         (old_state == INPUT_TYPE_STATE_IMAGE_BUTTON) != (new_state == INPUT_TYPE_STATE_IMAGE_BUTTON);
-    hooks::input_step(main_thread, input, InputStep::TypeStateChanged, false);
+    // NB: Whether the element is a devolvable widget depends on its state.
+    publish_dom_paint_facts(main_thread, input);
     if presentational_hints_changed {
         republish_presentational_hints(main_thread, input);
     }
@@ -491,7 +490,7 @@ fn update_rendering_and_behavior_to_type_state(
     {
         record_element_state_changed(
             focused_element,
-            FfiStateFact::FocusVisible,
+            StateFact::FocusVisible,
             should_indicate_focus(main_thread, focused_element),
         );
     }

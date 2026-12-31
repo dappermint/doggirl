@@ -8,7 +8,7 @@
 
 use super::CompositorCore;
 use crate::backing_stores::{StorePublication, StoreResizeOutcome};
-use crate::context_state::ContextState;
+use crate::context_state::{ContextState, ParentLinkMaker};
 use crate::host::{ContextTimer, PendingFrame, PresentScheduling, PresentationId, WebContentClientId};
 use crate::layer_plan::StackPreparationTask;
 use crate::presenting::pacing::PacedTickRequest;
@@ -239,10 +239,8 @@ impl CompositorCore {
                 let Some(presenting) = self.presenting_of(request.context_id) else {
                     continue;
                 };
-                let viewport_rect = request
-                    .viewport_rect
-                    .or_else(|| presenting.borrow().viewport_rect_of_current_frame());
-                let Some(viewport_rect) = viewport_rect else {
+                let Some(viewport_rect) = self.viewport_rect_to_present(request.context_id, request.viewport_rect)
+                else {
                     continue;
                 };
                 let frame = PendingFrame::within(viewport_rect);
@@ -252,6 +250,19 @@ impl CompositorCore {
                 }
             }
         }
+    }
+
+    fn viewport_rect_to_present(
+        &self,
+        context_id: CompositorContextId,
+        requested_rect: Option<IntRect>,
+    ) -> Option<IntRect> {
+        let page_is_paused = self
+            .context_if_present(context_id)
+            .is_some_and(|context| context.borrow().page_is_paused());
+        self.presenting_of(context_id)?
+            .borrow()
+            .viewport_rect_to_present(requested_rect, page_is_paused)
     }
 
     pub(super) fn schedule_present_frame(
@@ -755,7 +766,7 @@ impl CompositorCore {
         let presenting = self.presenting_of(context_id);
         let laid_out_by_page = self
             .context_if_present(context_id)
-            .is_some_and(|context| context.borrow().size_laid_out_by_page == viewport_size);
+            .is_some_and(|context| context.borrow().size_laid_out_by_page == Some(viewport_size));
         let latest_rendered_store = || {
             presenting.as_ref().and_then(|presenting| {
                 presenting
@@ -1166,6 +1177,7 @@ impl CompositorCore {
         &self,
         context_id: CompositorContextId,
         mut parent_context_id: Option<CompositorContextId>,
+        maker: ParentLinkMaker,
         now: MonotonicTime,
     ) {
         let Some(context) = self.context_if_present(context_id) else {
@@ -1193,12 +1205,19 @@ impl CompositorCore {
                 Some(_) => {}
             }
         }
-        let current_parent_context_id = context.borrow().parent_context_id();
+        let (current_parent_context_id, current_maker) = {
+            let context = context.borrow();
+            (context.parent_context_id(), context.parent_link_maker())
+        };
+        if !may_set_parent(current_parent_context_id, current_maker, parent_context_id, maker) {
+            return;
+        }
         if current_parent_context_id == parent_context_id {
+            context.borrow_mut().set_parent_context(parent_context_id, maker);
             return;
         }
         self.clear_parent_context(context_id, now);
-        context.borrow_mut().set_parent_context(parent_context_id);
+        context.borrow_mut().set_parent_context(parent_context_id, maker);
         self.update_scroll_capabilities(now);
         // The context can be shown now, or on another display.
         self.update_still_images_drawn_in_tree_of(context_id);
@@ -1222,7 +1241,9 @@ impl CompositorCore {
         let Some(parent_context_id) = context.borrow().parent_context_id() else {
             return;
         };
-        context.borrow_mut().set_parent_context(None);
+        context
+            .borrow_mut()
+            .set_parent_context(None, ParentLinkMaker::ContextOwner);
         self.present_current_frame(parent_context_id, now);
     }
 
@@ -1500,7 +1521,7 @@ impl CompositorCore {
             );
         }
         if screenshot_inputs.scrollbar_fades_changed {
-            let viewport_rect = presenting.borrow().viewport_rect_of_current_frame();
+            let viewport_rect = self.viewport_rect_to_present(context_id, None);
             if let Some(viewport_rect) = viewport_rect {
                 self.schedule_present_frame(context_id, PendingFrame::within(viewport_rect), now);
             }
@@ -1528,11 +1549,12 @@ impl CompositorCore {
         if !self.context_is_effectively_visible_inner(context_id) {
             return;
         }
-        let rect = self
-            .presenting_of(context_id)
-            .and_then(|presenting| presenting.borrow().self_present_rect());
-        if let Some(rect) = rect {
-            self.schedule_present_frame(context_id, PendingFrame::within(rect), now);
+        let Some(presenting) = self.presenting_of(context_id) else {
+            return;
+        };
+        let queued = presenting.borrow_mut().queue_frame_for_changed_content();
+        if queued {
+            self.schedule_pending_present_frame(context_id, now);
         }
     }
 
@@ -1541,5 +1563,39 @@ impl CompositorCore {
             .values()
             .map(|context| context.borrow().display_refresh_rate)
             .fold(60.0, f64::max)
+    }
+}
+
+// The browser and the process owning a context reach the compositor on connections of their own, either of which can be
+// behind the other. So only whoever nested a context clears its parent, and a late clear from the other does nothing.
+fn may_set_parent(
+    current_parent_context_id: Option<CompositorContextId>,
+    current_maker: ParentLinkMaker,
+    parent_context_id: Option<CompositorContextId>,
+    maker: ParentLinkMaker,
+) -> bool {
+    parent_context_id.is_some() || current_parent_context_id.is_none() || maker == current_maker
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_whoever_nested_a_context_takes_its_parent_away() {
+        let parent = Some(CompositorContextId(1));
+        let other_parent = Some(CompositorContextId(2));
+        for maker in [ParentLinkMaker::ContextOwner, ParentLinkMaker::Browser] {
+            let other = if maker == ParentLinkMaker::Browser {
+                ParentLinkMaker::ContextOwner
+            } else {
+                ParentLinkMaker::Browser
+            };
+            assert!(may_set_parent(parent, maker, None, maker));
+            assert!(!may_set_parent(parent, maker, None, other));
+            assert!(may_set_parent(parent, maker, other_parent, other));
+            assert!(may_set_parent(None, maker, None, other));
+            assert!(may_set_parent(None, maker, parent, other));
+        }
     }
 }

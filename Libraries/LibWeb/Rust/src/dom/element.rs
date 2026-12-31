@@ -21,6 +21,7 @@ use hashbrown::HashMap;
 
 use super::anchor_name_map;
 use super::attributes::fly_string_of;
+use super::attributes::set_an_attribute_value;
 use super::bindings::main_thread_and_node;
 use super::cssom_view;
 use super::cssom_view::element_scroll_offset;
@@ -44,6 +45,7 @@ use super::element_style::{
 use super::fullscreen;
 use super::hooks;
 use super::hooks::IsSubtreeRoot;
+use super::inline_style::set_inline_style_from_attribute;
 use super::language::parent_or_shadow_host_element;
 use super::layout_invalidation::LayoutTreeUpdateReason;
 use super::layout_invalidation::LayoutUpdateReason;
@@ -82,6 +84,7 @@ use crate::css::selector::PseudoElementType;
 use crate::css::state_invalidation::invalidate_after_custom_element_state_change;
 use crate::css::state_invalidation::invalidate_style_after_attribute_change;
 use crate::css::style::arrivals::ElementInputChange;
+use crate::css::style::arrivals::note_unpublished_inline_style_that_may_follow_scrolling;
 use crate::css::style::arrivals::record_element_input_changed;
 use crate::css::style::arrivals::record_waiting_element_classes_changed;
 use crate::css::style::arrivals::record_waiting_element_id_changed;
@@ -92,6 +95,7 @@ use crate::css::style::dom_inputs::record_element_attribute_changed;
 use crate::css::style::engine_calls::park_element_random_base_values;
 use crate::css::style::engine_calls::unpark_element_random_base_values;
 use crate::css::style::index::StyleAtomID;
+use crate::css::style::non_author_sheets::require_namespace_sheet;
 use crate::css::style::pipeline::Record;
 use crate::css::style::random_bases::ParkedBaseValues;
 use crate::css::style::scope_sheets::layout_node_arena_host;
@@ -121,18 +125,11 @@ use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 
 unsafe extern "C" {
-    /// Has the children of `element` whose style reads their place among their siblings restyled.
-
-    /// `value` is a raw word, or 0 where the element takes no declarations from the attribute.
-    fn web_dom_element_set_inline_style_from_attribute(element: RawNodeRef, value: usize);
-
     /// Whether the CSP list of the relevant settings object of the document of `element` has a policy.
     fn web_dom_element_is_subject_to_content_security_policies(element: RawNodeRef) -> bool;
 
     fn web_dom_element_invalidate_content_blocker_style_if_needed(element: RawNodeRef);
     fn web_dom_document_queue_content_blocker_removals(document: RawNodeRef);
-
-    fn web_dom_element_require_namespace_style_sheet(element: RawNodeRef);
 }
 
 /// An element of the DOM, borrowed on the main thread for `'a`, during which the DOM does not change. Made from a node
@@ -360,6 +357,7 @@ fn attribute_change_steps(
         }
     } else if local_name == ak::fly_string_raw!("style") {
         style_attribute_changed(main_thread, element, value);
+        note_unpublished_inline_style_that_may_follow_scrolling(main_thread, element);
     } else if local_name == ak::fly_string_raw!("dir") {
         record_element_input_changed(main_thread, element, ElementInputChange::DirAttribute);
     } else if local_name == ak::fly_string_raw!("lang") {
@@ -384,11 +382,6 @@ fn style_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, v
     // NB: This is the last point at which the style from before the change can be committed.
     flush_deferred_style_change_event(element.document());
 
-    let set_inline_style = |value: Option<BorrowedString<'_>>| {
-        // SAFETY: The element is live, and the caller holds a reference to the value.
-        unsafe { web_dom_element_set_inline_style_from_attribute(element, value.map_or(0, BorrowedString::raw)) };
-    };
-
     // However, if the Should element's inline behavior be blocked by Content Security Policy? algorithm returns
     // "Blocked" when executed upon the attribute's element, "style attribute", and the attribute's value, then
     // the style rules defined in the attribute's value must not be applied to the element.
@@ -404,11 +397,12 @@ fn style_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef, v
         if core.data().is_shared() && core.data().inline_declarations_are_shareable() {
             return;
         }
-        set_inline_style(value);
+        set_inline_style_from_attribute(main_thread, element, value);
         return;
     }
 
-    set_inline_style(value.filter(|value| !style_attribute_is_blocked(main_thread, element, *value)));
+    let value = value.filter(|value| !style_attribute_is_blocked(main_thread, element, *value));
+    set_inline_style_from_attribute(main_thread, element, value);
 }
 
 fn style_attribute_is_blocked(main_thread: &mut MainThread<'_>, element: NodeRef, value: BorrowedString<'_>) -> bool {
@@ -535,8 +529,7 @@ pub(super) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
         }
         // NB: An HTMLElement is always in the HTML namespace.
         if !inserted_node.class_id().is_a(NodeClassId::HTMLElement) {
-            // SAFETY: The element is live.
-            unsafe { web_dom_element_require_namespace_style_sheet(inserted_node) };
+            require_namespace_sheet(main_thread, inserted_node);
         }
         if core.id().is_some() {
             document::element_with_id_was_added_or_removed(main_thread, inserted_node.document(), inserted_node);
@@ -581,8 +574,7 @@ pub(super) fn check_awaiting_style_attribute(main_thread: &mut MainThread<'_>, e
         return;
     }
     if core.inline_style().get().is_some() {
-        // SAFETY: The element is live.
-        unsafe { web_dom_element_set_inline_style_from_attribute(element, 0) };
+        set_inline_style_from_attribute(main_thread, element, None);
         return;
     }
     // SAFETY: Nothing borrows the declarations the element had.
@@ -787,6 +779,25 @@ pub(super) fn attribute_style_map(main_thread: &mut MainThread<'_>, element: Nod
     let map = (node_object_hooks::hooks().create_style_property_map)(style(element));
     ensure_rare_core(main_thread, &element).attribute_style_map.set(map);
     map
+}
+
+/// Calls `callback` with the block of the declarations of the style attribute of `element`, or none where it has none,
+/// as it is, which [`inline_style_declarations`] would freeze.
+pub(crate) fn with_inline_style_block(
+    _: &MainThread<'_>,
+    element: NodeRef,
+    mut callback: impl FnMut(Option<&DeclarationBlock>),
+) {
+    let data = element_prefix(&element).core.data();
+    if let Some(style) = element_prefix(&element).core.inline_style().get() {
+        (node_object_hooks::hooks().with_css_style_properties_block)(style, &mut |block| callback(Some(block)));
+        return;
+    }
+    // SAFETY: The block is the live block of the element, which nothing changes during this call.
+    callback(
+        data.inline_declarations()
+            .map(|declarations| unsafe { declarations.as_ref() }),
+    );
 }
 
 /// The declarations of the style attribute of `element`, or none where it has none.
@@ -1094,10 +1105,48 @@ pub extern "C" fn rust_dom_element_matches_removal_selector(element: EntryNode<'
     super::selector_query::matches(&mut main_thread, element, &selector).unwrap_or(false)
 }
 
+/// Has `element` have the class `class`, or not, as DOMTokenList's toggle(token, force) does.
+/// https://dom.spec.whatwg.org/#dom-domtokenlist-toggle
+pub(crate) fn set_class(main_thread: &mut MainThread<'_>, element: NodeRef, class: &ak::Utf16FlyString, present: bool) {
+    let mut classes: Vec<ak::Utf16FlyString> = Vec::new();
+    for name in element.element_core().expect("only an element has classes").classes() {
+        let name = name.to_fly_string();
+        if !classes.contains(&name) {
+            classes.push(name);
+        }
+    }
+    if classes.contains(class) == present {
+        return;
+    }
+    if present {
+        classes.push(class.clone());
+    } else {
+        classes.retain(|name| name != class);
+    }
+    let mut value = ak::Utf16StringBuilder::new();
+    for (index, class) in classes.iter().enumerate() {
+        if index > 0 {
+            value.append_ascii(" ");
+        }
+        value.append(class.as_units());
+    }
+    set_an_attribute_value(
+        main_thread,
+        element,
+        BorrowedString::of(&ak::fly_string!("class")),
+        value.to_utf16_string(),
+        None,
+        None,
+    );
+}
+
+/// Removes the class `class`, the raw word of an interned string, from `element`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_class_list(element: EntryNode<'_>) -> NonNull<c_void> {
+pub extern "C" fn rust_dom_element_remove_class(element: EntryNode<'_>, class: usize) {
     let (mut main_thread, element) = element.enter();
-    class_list(&mut main_thread, element).cell()
+    // SAFETY: The caller holds a reference to the string.
+    let class = unsafe { ak::Utf16FlyString::from_raw_borrowed(class) };
+    set_class(&mut main_thread, element, &class, false);
 }
 
 #[unsafe(no_mangle)]

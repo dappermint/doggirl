@@ -83,6 +83,7 @@ public:
     void did_destroy_compositor_context(Web::CompositorContextId);
 
     Function<void(IPC::ChannelEnd<RequestClientEndpoint> const&, int client_id, Optional<Utf16String> const& top_level_site)> on_request_server_connection;
+    RefPtr<Requests::RequestClient> connect_for_host_permission(URL::URL const&);
 
     // Null outside test mode: the UI process connects the test endpoint only when it runs tests.
     TestConnection* test_connection();
@@ -101,6 +102,7 @@ private:
 
     virtual void set_font_service(IPC::ChannelEnd<FontClientEndpoint>, IPC::File catalog, u64 catalog_size, u64 generation) override;
     virtual void release_memory() override;
+    virtual void clear_http_memory_cache(bool websites_only, IPC::Reply<>) override;
     virtual void initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::RendererSeed renderer_seed, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) override;
     virtual void create_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) override;
     virtual void create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) override;
@@ -218,11 +220,7 @@ private:
     virtual void inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id, IPC::Reply<JsonValue> reply) override;
     virtual void inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id, IPC::Reply<JsonValue> reply) override;
     virtual void inspect_current_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, bool only_look_at_parents, IPC::Reply<JsonValue> reply) override;
-    virtual void inspect_indexed_database_storage(Web::PageId page_id, IPC::Reply<JsonValue> reply) override;
-    virtual void inspect_indexed_database_objects(Web::PageId page_id, String host, JsonValue names, JsonValue options, IPC::Reply<JsonValue> reply) override;
-    virtual void delete_indexed_database(Web::PageId page_id, String host, String name, IPC::Reply<JsonValue> reply) override;
-    virtual void clear_indexed_database_object_store(Web::PageId page_id, String host, String name, IPC::Reply<JsonValue> reply) override;
-    virtual void delete_indexed_database_record(Web::PageId page_id, String host, String name, IPC::Reply<JsonValue> reply) override;
+    virtual void inspect_indexed_databases(Web::PageId page_id, Web::IndexedDB::InspectionRequest request, String host, JsonValue names, JsonValue options, IPC::Reply<JsonValue> reply) override;
     virtual void clear_inspected_dom_node(Web::PageId page_id) override;
     virtual void highlight_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element) override;
     virtual void highlight_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options) override;
@@ -335,14 +333,8 @@ private:
     virtual void did_complete_spelling_menu_action_for_testing(Web::PageId page_id, String menu) override;
 
     virtual void copy_context_menu_image(Web::PageId page_id) override;
-    virtual void toggle_media_play_state(Web::PageId page_id) override;
-    virtual void toggle_media_mute_state(Web::PageId page_id) override;
-    virtual void toggle_media_loop_state(Web::PageId page_id) override;
-    virtual void toggle_media_statistics_state(Web::PageId page_id) override;
-    virtual void set_media_playback_rate(Web::PageId page_id, double playback_rate) override;
-    virtual void toggle_media_fullscreen_state(Web::PageId page_id) override;
-    virtual void toggle_media_picture_in_picture_state(Web::PageId page_id) override;
-    virtual void toggle_media_controls_state(Web::PageId page_id) override;
+    virtual void run_media_context_menu_action(Web::PageId, Web::MediaContextMenuAction) override;
+    virtual void set_media_context_menu_playback_rate(Web::PageId, double playback_rate) override;
 
     virtual void take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId, bool from_the_viewport) override;
     virtual void take_tab_screenshot(Web::PageId, Compositing::ScreenshotRequestId, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect) override;

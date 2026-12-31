@@ -7,6 +7,7 @@
 //! The image an element shows in its image box: the image of the current request of an img element, or the image of
 //! the shared resource request of an image button, an SVG image element, or an object or embed element.
 
+use crate::dom::bindings;
 use crate::dom::box_description::dom_node_of_row;
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
@@ -14,13 +15,16 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
-use liburl_rust::{RustUrl, Url};
+use liburl_rust::Url;
 
 use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_pixels::CssPixels;
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
+use crate::css::style::replaced_content::record_replaced_content_input;
+use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::trace::WrappableMember;
 use crate::html::animated_image::AnimatedImage;
 use crate::html::bitmap_image::BitmapImage;
@@ -29,34 +33,35 @@ use crate::html::decoded_image::{
     SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET, SHARED_RESOURCE_REQUEST_STATE_FETCHING,
     SHARED_RESOURCE_REQUEST_STATE_NEW,
 };
-use crate::html::image_hooks;
+use crate::html::image_hooks::{self, ImageElementFetchEnd};
 use crate::html::{embed, html_video_element, image_button, object};
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::used_values::OptionalCssPixels;
 use crate::painting::drawn_image::DrawnImage;
 use crate::painting::host::FfiNaturalSize;
 use crate::painting::image_content::ImageContent;
+use crate::painting::paint_changes::queue_shown_image_paint_facts;
 use crate::render_state::{BegunRead, DocumentHost};
-use crate::stage::MainThread;
-use crate::svg::svg_image_element;
+use crate::stage::{MainThread, OnMainThread};
 use crate::svg::svg_svg_element::active_view_box;
+use crate::svg::{svg_fe_image_element, svg_image_element};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-unsafe extern "C" {
-    fn web_html_shared_resource_request_for_url(
-        document: RawNodeRef,
-        url: *const c_void,
-        cors_setting: u8,
-    ) -> SharedResourceRequestRef;
-}
-
-/// A live HTML::SharedResourceRequest. The stack keeps it alive, and so does what traces the reference.
+/// A live shared resource request, see Bindings/Rust/src/html/shared_resource_request.rs. The stack keeps it alive, and
+/// so does what traces the reference.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct SharedResourceRequestRef(NonNull<c_void>);
 
 impl SharedResourceRequestRef {
+    /// # Safety
+    ///
+    /// `cell` must be the cell of a live shared resource request.
+    pub unsafe fn from_cell(cell: NonNull<c_void>) -> Self {
+        Self(cell)
+    }
+
     /// The start of the cell of the live request.
     pub fn cell(self) -> NonNull<c_void> {
         self.0
@@ -183,8 +188,7 @@ pub(super) fn unregister_image_client(element: NodeRef, registered: &Cell<usize>
     unsafe { (bindings_hooks().images.unregister_client)(element.cell(), registered) };
 }
 
-/// Whether `element` shows the image of a shared resource request in its image box, and the C++
-/// HTML::SharedResourceRequest if it has one.
+/// Whether `element` shows the image of a shared resource request in its image box, and the request if it has one.
 fn shown_resource_request(element: NodeRef) -> Option<Option<SharedResourceRequestRef>> {
     match element.class_id() {
         NodeClassId::SVGImageElement => Some(svg_image_element::resource_request(element)),
@@ -195,16 +199,50 @@ fn shown_resource_request(element: NodeRef) -> Option<Option<SharedResourceReque
     }
 }
 
-/// The C++ HTML::SharedResourceRequest of `document` for `url` with the crossorigin state `cors_setting`, which is
+/// The shared resource request of `document` for `url` with the crossorigin state `cors_setting`, which is
 /// created if the document has none.
 pub(crate) fn shared_resource_request_for_url(
+    main_thread: &mut MainThread<'_>,
     document: NodeRef,
     url: &Url,
     cors_setting: u8,
 ) -> SharedResourceRequestRef {
-    let url = RustUrl::from_url(url);
-    // SAFETY: The document is live, and the URL lives for the call.
-    unsafe { web_html_shared_resource_request_for_url(document, (&raw const url).cast(), cors_setting) }
+    (image_hooks::hooks(main_thread).shared_resource_requests.for_url)(document.cell(), url, cors_setting)
+}
+
+/// Fetches the image of `request` for `element`, which keeps it alive, unless something has already. Once the fetch
+/// ends, or right away if it has, image_fetch_ended() tells the element with `fetch_id`.
+pub(crate) fn fetch_image(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    request: SharedResourceRequestRef,
+    fetch_id: u64,
+) {
+    (image_hooks::hooks(main_thread).shared_resource_requests.fetch_image)(element.cell(), request, fetch_id);
+}
+
+/// Runs the steps of `element` for the end of the fetch `fetch_id` of an image, see fetch_image().
+pub fn image_fetch_ended(cx: impl OnMainThread, element: &NodeCell, fetch_id: u64, fetch_end: ImageElementFetchEnd) {
+    let (mut main_thread, element) = bindings::main_thread_and_node(cx, element);
+    let main_thread = &mut main_thread;
+    match element.class_id() {
+        NodeClassId::HTMLInputElement => image_button::image_fetch_ended(main_thread, element, fetch_end),
+        NodeClassId::HTMLObjectElement => object::image_fetch_ended(main_thread, element, fetch_end),
+        NodeClassId::HTMLEmbedElement => embed::image_fetch_ended(main_thread, element, fetch_id, fetch_end),
+        NodeClassId::HTMLVideoElement => {
+            html_video_element::poster_fetch_ended(main_thread, element, fetch_id, fetch_end);
+        }
+        NodeClassId::SVGImageElement => svg_image_element::fetch_ended(main_thread, element, fetch_id, fetch_end),
+        NodeClassId::SVGFEImageElement => svg_fe_image_element::fetch_ended(main_thread, element, fetch_end),
+        class => unreachable!("{class:?} fetches no image"),
+    }
+}
+
+/// Prunes the shared resource requests and the list of available images of `document`.
+pub(crate) fn prune_image_caches(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    (image_hooks::hooks(main_thread)
+        .shared_resource_requests
+        .prune_image_caches)(document.cell());
 }
 
 /// The decoded image data that `element` shows in its image box, or none, and the pixel density it shows the image at:
@@ -344,28 +382,11 @@ impl DecodedImageDataRef {
     }
 }
 
-/// The decoded image data of the poster frame of the video element `video`, if it has one.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn poster_frame_of(video: &NodeCell) -> Option<DecodedImageDataRef> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    html_video_element::poster_frame(NodeRef::from_cell(video, &main_thread))
-}
-
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or none, and the natural size it
 /// shows it at, which the current pixel density of the current request of an img element corrects. None for an
 /// element that shows no image in an image box.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn shown_image_of(element: &NodeCell) -> Option<(Option<DecodedImageDataRef>, FfiNaturalSize)> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    let (image_data, density) = shown_image_data(NodeRef::from_cell(element, &main_thread))?;
+pub(crate) fn shown_image(element: NodeRef) -> Option<(Option<DecodedImageDataRef>, FfiNaturalSize)> {
+    let (image_data, density) = shown_image_data(element)?;
     let Some(image_data) = image_data else {
         return Some((None, absent_natural_size()));
     };
@@ -394,16 +415,41 @@ pub extern "C" fn rust_html_element_shown_image_data(element: EntryNode<'_>) -> 
 
 /// How the element `element` fits the image it shows into its box, as the align and meet-or-slice of a
 /// ‘preserveAspectRatio’, which only an SVG image element lets authors change.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn shown_image_preserve_aspect_ratio(element: &NodeCell) -> (u8, u8) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    if NodeRef::from_cell(element, &main_thread).class_id() != NodeClassId::SVGImageElement {
+pub(crate) fn shown_image_preserve_aspect_ratio(element: NodeRef) -> (u8, u8) {
+    if element.class_id() != NodeClassId::SVGImageElement {
         return (crate::svg::view_box::ALIGN_X_MID_Y_MID, crate::svg::view_box::MEET);
     }
-    // SAFETY: Guaranteed by the caller.
-    unsafe { crate::svg::view_box::preserve_aspect_ratio_of(element) }
+    // SAFETY: The element is live, and whoever has a node is on the main thread.
+    unsafe { crate::svg::view_box::preserve_aspect_ratio_of(element.cell()) }
+}
+
+/// Publishes the image that the box of `element` paints.
+pub(crate) fn push_shown_image_paint_facts(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    if !element.cpp_flags().has_layout_box() {
+        return;
+    }
+    if let (Some(node), Some(host)) = (
+        element.style_node_id(),
+        layout_node_arena_host(element.document(), false),
+    ) {
+        queue_shown_image_paint_facts(host, node, element);
+    }
+    request_document_repaint(main_thread, element.document(), DisplayListInvalidation::PaintCommands);
+}
+
+/// Tells `element`, a client of the image data that it shows, that the image data changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_element_shown_image_changed(element: EntryNode<'_>) {
+    let (mut main_thread, element) = element.enter();
+    if element.class_id() == NodeClassId::HTMLVideoElement {
+        html_video_element::poster_frame_changed(&mut main_thread, element);
+        return;
+    }
+    // NB: An SVG image works out its natural size again after it redraws itself or changes color scheme, while that of
+    //     a raster image stays.
+    let image_data = shown_image_data(element).and_then(|(image_data, _)| image_data);
+    if image_data.is_none_or(|image_data| image_data.facts().kind == DecodedImageKind::Vector) {
+        record_replaced_content_input(&mut main_thread, element);
+    }
+    push_shown_image_paint_facts(&mut main_thread, element);
 }

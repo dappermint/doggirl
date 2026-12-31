@@ -29,19 +29,24 @@ use super::engine_calls::EngineWrite;
 use super::host_atoms;
 use super::identities::MintedElements;
 use super::index::StyleAtomID;
+use super::inputs::{NaturalSize, ReplacedContentInput};
 use super::tree::{StyleNodeID, TextArrival, TreeScopeID};
+use crate::css::css_pixels::CssPixels;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::prefetch;
 use crate::css::element_states;
 use crate::css::ffi_support::{FfiUtf16View, ascii_lowercase};
 use crate::dom::element;
 use crate::dom::element_core::{
-    ELEMENT_EXTRA_IN_TOP_LAYER, ELEMENT_INITIAL_STYLE_FEATURES_PENDING, ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY,
-    ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER, ElementCore,
+    ELEMENT_EXTRA_IN_TOP_LAYER, ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER, ELEMENT_INITIAL_STYLE_FEATURES_PENDING,
+    ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY, ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER, ElementCore,
 };
 use crate::dom::hooks::DIRECTIONALITY_RTL;
+use crate::dom::inline_style::publish_inline_style;
 use crate::dom::language;
-use crate::dom::node::NodeCell;
+use crate::dom::layout_invalidation::{
+    LayoutTreeUpdateReason, dom_paint_facts, may_have_layout_box, record_dom_paint_facts, set_needs_layout_tree_update,
+};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{
     CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, CPP_NODE_STYLE_ARRIVAL_PENDING,
@@ -53,27 +58,22 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::tree::shadow_including_inclusive_descendants;
 use crate::dom::{slots, top_layer};
-use crate::html::custom_states::with_custom_states;
+use crate::html::custom_states::for_each_matched_custom_state;
+use crate::html::focus::publish_is_in_focused_text_control;
+use crate::html::style_element::is_style_element_class;
+use crate::html::text_control::is_text_control;
 use crate::html::{
     directionality, frameset, html_element, html_image_element, input_shadow_tree, select, select_rendering, table,
 };
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
-unsafe extern "C" {
-    /// Publishes what is published of `element` beside its row: its inline style, and the hints and replaced content
-    /// input `publishes` names.
-    fn web_css_publish_element_beside_row(element: &NodeCell, publishes: u8);
-    /// Publishes the DOM paint facts of each of `nodes`, which arrived in tree order.
-    fn web_css_publish_dom_paint_facts_of_arrivals(document: &NodeCell, nodes: *const NodeRef, count: usize);
-    /// Marks each of `roots` for the layout tree build.
-    fn web_css_finish_subtree_arrivals(roots: *const NodeRef, root_count: usize);
-}
-
-pub const BESIDE_ROW_REPLACED_CONTENT: u8 = 1 << 0;
-pub const BESIDE_ROW_PARTS_AND_INLINE_STYLE: u8 = 1 << 1;
-/// Published here, which C++ is not told of.
-const BESIDE_ROW_HINTS: u8 = 1 << 2;
+const BESIDE_ROW_REPLACED_CONTENT: u8 = 1 << 0;
+const BESIDE_ROW_PARTS: u8 = 1 << 1;
+const BESIDE_ROW_INLINE_STYLE: u8 = 1 << 2;
+const BESIDE_ROW_HINTS: u8 = 1 << 3;
+/// The natural size of the captured image of a ::view-transition-old() or a ::view-transition-new().
+const BESIDE_ROW_VIEW_TRANSITION_IMAGE: u8 = 1 << 4;
 
 /// Whether `element` has hints to publish that come from beside its own presentational attributes.
 fn has_presentational_hints_from_context(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
@@ -185,12 +185,6 @@ fn set_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef,
     element::style_node_changed(main_thread, element, old_style_node);
 }
 
-/// Publishes what the natural size of the replaced content of `element`, which has an identity, is worked out from.
-pub(super) fn publish_replaced_content_input(element: NodeRef) {
-    // SAFETY: The element is live.
-    unsafe { web_css_publish_element_beside_row(element.cell(), BESIDE_ROW_REPLACED_CONTENT) };
-}
-
 /// Takes the identity off `element`, if it has one.
 pub(super) fn clear_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef) {
     set_element_style_node_id(main_thread, element, None);
@@ -227,11 +221,48 @@ pub(crate) fn identity_of_shadow_root(host: &DocumentHost, shadow_root: NodeRef)
         }));
     }
     if let Some(shadow_host) = shadow_root.host()
-        && let Some(shadow_host) = shadow_host.style_node_id()
+        && let Some(shadow_host_node) = shadow_host.style_node_id()
     {
-        set_shadow_root(host, shadow_host, root);
+        // NB: A root that is not its host's shadow root is the root of the host's view transition tree.
+        match shadow_host.shadow_root() == Some(shadow_root) {
+            true => set_shadow_root(host, shadow_host_node, root),
+            false => set_view_transition_root(host, shadow_host_node, Some(root)),
+        }
     }
     root.raw()
+}
+
+fn set_view_transition_root(host: &DocumentHost, shadow_host: StyleNodeID, root: Option<StyleNodeID>) {
+    host.engine_memo()
+        .projection
+        .borrow_mut()
+        .writes()
+        .set_view_transition_root(shadow_host, root);
+}
+
+/// Records that `root`, the root of the view transition tree of a document element, which it has just been linked to,
+/// is connected, as a shadow root that is attached is.
+pub(crate) fn record_view_transition_tree_connected(root: NodeRef) {
+    if !root.is_connected() {
+        return;
+    }
+    let Some(host) = root.document_core().style_engine_host() else {
+        return;
+    };
+    if let Some(shadow_host) = root.host() {
+        arrivals::record_shadow_host_connected(host, shadow_host);
+    }
+    identity_of_shadow_root(host, root);
+}
+
+/// Records that the view transition tree of `shadow_host`, whose root has no children left, is about to be unlinked.
+pub(crate) fn record_view_transition_tree_unlinking(shadow_host: NodeRef) {
+    if let (Some(host), Some(shadow_host)) = (
+        shadow_host.document_core().style_engine_host(),
+        shadow_host.style_node_id(),
+    ) {
+        set_view_transition_root(host, shadow_host, None);
+    }
 }
 
 fn set_shadow_root(host: &DocumentHost, shadow_host: StyleNodeID, shadow_root: StyleNodeID) {
@@ -348,6 +379,47 @@ fn prefetch_publication_ahead(index: usize, count: usize, node_at: impl Fn(usize
         && let Some(core) = ahead.element_core()
     {
         prefetch(core.attributes().as_ptr());
+    }
+}
+
+/// Publishes what the boxes of `nodes`, which arrived in `document`, paint that the DOM decides.
+fn publish_painting_facts_of_arrivals(
+    main_thread: &MainThread<'_>,
+    host: &DocumentHost,
+    document: NodeRef,
+    nodes: &[NodeRef],
+) {
+    let focused_text_control = document.document_core().focused_area().filter(is_text_control);
+    for (index, &node) in nodes.iter().enumerate() {
+        if let Some(&ahead) = nodes.get(index + NODES_AHEAD) {
+            prefetch_node(ahead);
+        }
+        // A node arriving with a fresh identity has no paint facts yet and no box to mark. Publish
+        // only non-default facts for the layout tree builder to pick up when it creates a box.
+        let facts = dom_paint_facts(main_thread, node);
+        if facts != 0
+            && let Some(style_node) = node.style_node_id()
+        {
+            record_dom_paint_facts(host, style_node, facts);
+        }
+        // The node may also be in the shadow tree of the focused text control.
+        if focused_text_control.is_some_and(|control| node.root().host() == Some(control)) {
+            publish_is_in_focused_text_control(main_thread, node, true);
+        }
+    }
+}
+
+/// Marks `roots`, which arrived, for the layout tree build. The insertion that connected them had no identity to mark
+/// them under yet.
+fn mark_arrived_roots_for_layout(main_thread: &mut MainThread<'_>, roots: &[NodeRef]) {
+    for &root in roots {
+        if root
+            .parent()
+            .is_some_and(|parent| is_style_element_class(parent.class_id()) && !may_have_layout_box(parent))
+        {
+            continue;
+        }
+        set_needs_layout_tree_update(main_thread, root, LayoutTreeUpdateReason::NodeInsertBefore);
     }
 }
 
@@ -523,12 +595,10 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         let focused = self.focused_elements.contains(&element.pointer());
         let states = element_states::arrival_states(main_thread, element, self.host, focused);
         self.custom_states.clear();
-        with_custom_states(element, |states| {
-            for state in states {
-                // SAFETY: The state is live for the call.
-                self.custom_states
-                    .push(unsafe { host_atoms::intern(self.host, state.raw_identity()) }.0);
-            }
+        for_each_matched_custom_state(element, |state| {
+            // SAFETY: The state is live for the call.
+            self.custom_states
+                .push(unsafe { host_atoms::intern(self.host, state.raw_identity()) }.0);
         });
 
         // NB: The tag is computed afresh. One cached where the element used to be says nothing about where it arrives, as
@@ -580,8 +650,11 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         } else {
             0
         };
-        let box_kind = element_facts::box_kind_for_layout(main_thread, element);
         let associated_pseudo_kind_plus_one = element_facts::associated_pseudo_kind_plus_one(element);
+        let is_view_transition_image = associated_pseudo_kind_plus_one
+            .checked_sub(1)
+            .is_some_and(super::publication::pseudo_kind::is_view_transition_image);
+        let box_kind = element_facts::box_kind_for_layout(main_thread, element);
         let adjustment_facts =
             element_facts::open_style_adjustment_facts(main_thread, element, associated_pseudo_kind_plus_one);
         let construction_facts = element_facts::open_construction_facts(main_thread, element);
@@ -595,10 +668,14 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         if element_facts::needs_replaced_content_input(element, box_kind) {
             beside_row |= BESIDE_ROW_REPLACED_CONTENT;
         }
-        if inline_style_declarations(main_thread, element).is_some_and(|declarations| !declarations.is_empty())
-            || !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty)
-        {
-            beside_row |= BESIDE_ROW_PARTS_AND_INLINE_STYLE;
+        if is_view_transition_image {
+            beside_row |= BESIDE_ROW_VIEW_TRANSITION_IMAGE;
+        }
+        if !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty) {
+            beside_row |= BESIDE_ROW_PARTS;
+        }
+        if inline_style_declarations(main_thread, element).is_some_and(|declarations| !declarations.is_empty()) {
+            beside_row |= BESIDE_ROW_INLINE_STYLE;
         }
 
         if self.rows_in_block == 0 {
@@ -643,17 +720,21 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
             if Some(element) == self.hovered_element {
                 record_hover(self.host, self.document, element.style_node_id());
             }
-            if beside_row & BESIDE_ROW_PARTS_AND_INLINE_STYLE != 0
-                && !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty)
-            {
+            if beside_row & BESIDE_ROW_PARTS != 0 {
                 super::element_parts::record_element_parts_changed(main_thread, element);
+            }
+            if beside_row & BESIDE_ROW_INLINE_STYLE != 0 {
+                publish_inline_style(main_thread, element);
             }
             if beside_row & BESIDE_ROW_HINTS != 0 {
                 publish_presentational_hints(main_thread, element);
             }
-            if beside_row & !BESIDE_ROW_HINTS != 0 {
-                // SAFETY: The element is live, and the list roots it.
-                unsafe { web_css_publish_element_beside_row(element.cell(), beside_row) };
+            if beside_row & BESIDE_ROW_VIEW_TRANSITION_IMAGE != 0 {
+                let natural_size = crate::dom::view_transition_tree::view_transition_image_natural_size(element);
+                set_view_transition_image_natural_size(self.host, element, natural_size);
+            }
+            if beside_row & BESIDE_ROW_REPLACED_CONTENT != 0 {
+                super::replaced_content::record_replaced_content_input(main_thread, element);
             }
         }
         self.beside_row.clear();
@@ -780,6 +861,44 @@ pub(crate) fn record_element_assigned_slot_changed(
     dom_inputs::stage_element_relinked(host, element, assigned_slot, old_assigned_slot, None);
 }
 
+/// Publishes `natural_size`, a width and a height in CSS pixels, or none before it has a captured image, as the natural
+/// size of the replaced content of `element`, which stands for a ::view-transition-old() or a ::view-transition-new()
+/// and has an identity.
+fn set_view_transition_image_natural_size(host: &DocumentHost, element: NodeRef, natural_size: Option<(f64, f64)>) {
+    let Some(node) = element.style_node_id() else {
+        return;
+    };
+    let natural_size = natural_size.map(|(width, height)| {
+        (
+            CssPixels::nearest_value_for(width).raw_value(),
+            CssPixels::nearest_value_for(height).raw_value(),
+        )
+    });
+    let input = ReplacedContentInput::NaturalSize(NaturalSize {
+        width: natural_size.map(|(width, _)| width),
+        height: natural_size.map(|(_, height)| height),
+        aspect_ratio: natural_size.filter(|&(width, height)| width > 0 && height > 0),
+    });
+    host.queue_change(ArenaChange::Style(StyleChange::SetElementReplacedContentInput {
+        node,
+        input,
+    }));
+}
+
+/// Publishes `natural_size`, a width and a height in CSS pixels, as the natural size of the replaced content of
+/// `element`, which stands for a ::view-transition-new(), and has its box lay out again.
+pub(crate) fn record_view_transition_image_natural_size_changed(element: NodeRef, natural_size: (f64, f64)) {
+    let (Some(host), Some(node)) = (element.document_core().style_engine_host(), element.style_node_id()) else {
+        return;
+    };
+    set_view_transition_image_natural_size(host, element, Some(natural_size));
+    let marks = crate::layout::tree_update_marks::FfiBoxMarks {
+        image_data_changed: true,
+        ..Default::default()
+    };
+    crate::layout::tree_update_marks::render_state_mark_node_box(host, node.raw(), marks);
+}
+
 /// Only a connected element in a fully active document enters the top layer. A member still waiting to arrive has no
 /// identity yet, and its arrival publishes the top layer again.
 pub(crate) fn record_top_layer_changed(document: NodeRef) {
@@ -795,6 +914,13 @@ pub(crate) fn record_top_layer_changed(document: NodeRef) {
             identities.push(style_node);
         } else if member.is_connected() {
             members_waiting_to_arrive.push(member);
+        }
+    }
+    // NB: The ::view-transition of the document element renders after every member.
+    if let Some(layer) = crate::dom::view_transition_tree::view_transition_layer_element(document) {
+        match layer.style_node_id() {
+            Some(style_node) => identities.push(style_node),
+            None => members_waiting_to_arrive.push(layer),
         }
     }
     // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
@@ -859,9 +985,7 @@ pub(super) fn record_subtree_arrivals(
                     publication.as_mut(),
                 );
                 if took_in_roots {
-                    let roots = roots.as_slice();
-                    // SAFETY: The list roots the nodes.
-                    unsafe { web_css_finish_subtree_arrivals(roots.as_ptr(), roots.len()) };
+                    mark_arrived_roots_for_layout(main_thread, roots.as_slice());
                 }
                 // NB: An element shows a highlight only once it has an identity to be named by, which a hidden child can
                 //     take without the tree changing.
@@ -1056,16 +1180,16 @@ fn record_subtree_arrivals_with(
                 republish_assigned_slots_of(main_thread, dom_order);
 
                 // What the insertion steps publish about a node under its identity waited for the identity.
-                // SAFETY: The document is live, and the list roots the nodes.
-                unsafe {
-                    web_css_publish_dom_paint_facts_of_arrivals(document.cell(), dom_order.as_ptr(), dom_order.len());
-                }
+                publish_painting_facts_of_arrivals(main_thread, host, document, dom_order);
 
                 // The top layer is published whole, naming only the members that have arrived.
-                if top_layer::top_layer_len(document) != 0
+                // NB: The ::view-transition of the document element renders in the top layer without being in it.
+                if (top_layer::top_layer_len(document) != 0
+                    || crate::dom::view_transition_tree::view_transition_tree_root(document).is_some())
                     && arrival_list.iter().any(|node| {
-                        node.element_core()
-                            .is_some_and(|core| core.extra_flags() & ELEMENT_EXTRA_IN_TOP_LAYER != 0)
+                        node.element_core().is_some_and(|core| {
+                            core.extra_flags() & (ELEMENT_EXTRA_IN_TOP_LAYER | ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER) != 0
+                        })
                     })
                 {
                     record_top_layer_changed(document);

@@ -56,7 +56,7 @@ QColor mix(QColor const& from, QColor const& to, double amount)
 }
 
 // The opaque color of a translucent color painted over an opaque one.
-static QColor over(QColor const& color, QColor const& background)
+QColor over(QColor const& color, QColor const& background)
 {
     return mix(background, color, static_cast<double>(color.alphaF()));
 }
@@ -137,7 +137,7 @@ QColor chrome_control_border(QPalette const&)
 
 QColor chrome_active_tab_surface(QPalette const& palette)
 {
-    return Theme::chrome(palette).toolbar;
+    return Theme::chrome(palette).selected_tab_background();
 }
 
 QColor chrome_border(QPalette const& palette)
@@ -546,7 +546,8 @@ QMenuBar#LadybirdMenuBar::item {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 4px 9px;
+    margin: 3px 0;
+    padding: 3px 9px;
 }}
 
 QMenuBar#LadybirdMenuBar::item:selected {{
@@ -610,7 +611,7 @@ QString location_edit_style_sheet(QPalette const& palette)
 
     auto surface_color = over(chrome.field, chrome.toolbar);
     // Hovering the field deepens its fill a little, to show that it can be clicked.
-    auto hover_color = over(chrome.hover, surface_color);
+    auto hover_color = chrome.field_hover.isValid() ? chrome.field_hover : over(chrome.hover, surface_color);
     if (chrome.field.alpha() < 255) {
         auto hover_field = chrome.field;
         hover_field.setAlphaF(hover_field.alphaF() + 0.03f);
@@ -749,18 +750,17 @@ QString bookmarks_bar_style_sheet(QPalette const& palette, int corner_radius)
     auto hover = style_sheet_color(Theme::chrome(palette).hover);
     auto pressed = style_sheet_color(Theme::panel().pressed);
     auto control_border = style_sheet_color(Qt::transparent);
-    auto text = style_sheet_color(Theme::chrome(palette).text);
+    auto const& chrome = Theme::chrome(palette);
+    auto text = style_sheet_color(chrome.toolbar_text.isValid() ? chrome.toolbar_text : chrome.text);
     auto background = style_sheet_color(chrome_background(palette));
     auto border = style_sheet_color(chrome_content_separator(palette));
 
-    // NB: The bar is 30 px tall, its 24 px bookmarks two points off its top.
     return qformatted(R"(
 QToolBar#LadybirdBookmarksBar {{
     color: {2};
     background: {4};
     border: 0;
     border-bottom: 1px solid {5};
-    padding: 2px 8px 4px 8px;
     spacing: 2px;
 }}
 
@@ -1285,7 +1285,7 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
 #endif
         ,
         background, hover, pressed, control_border, text, close_hover, close_text, sidebar_separator, sidebar_separator_hover,
-        style_sheet_color(chrome_background(palette)));
+        style_sheet_color(Theme::chrome(palette).sidebar_background()));
 }
 
 QString autocomplete_popup_style_sheet(QPalette const& palette)
@@ -2452,28 +2452,29 @@ Optional<ControlFrameColors> control_frame_colors(QAbstractButton const& button,
     //     pointer is actually over the button.
     auto hovered = button.underMouse() && button.rect().contains(button.mapFromGlobal(QCursor::pos()));
 
-    if (frame_style == ControlFrameStyle::InteractionOnly) {
+    if (frame_style != ControlFrameStyle::ActiveTabOverlay) {
         // A frameless button can sit on the chrome or on a lighter tab, so its fills are translucent and deepen whatever
         // is below.
         if (pressed)
             return ControlFrameColors { Theme::panel().pressed, Qt::transparent };
-        if (hovered)
-            return ControlFrameColors { is_in_tab_strip_button_group(button) ? Theme::chrome(button.palette()).strip_hover : Theme::chrome(button.palette()).hover, Qt::transparent };
+        if (hovered) {
+            auto const& chrome = Theme::chrome(button);
+            auto hover = frame_style == ControlFrameStyle::ToolbarButton ? chrome.toolbar_button_hover : chrome.hover;
+            return ControlFrameColors { is_in_tab_strip_button_group(button) ? chrome.strip_hover : hover, Qt::transparent };
+        }
         return {};
     }
 
-    auto const& palette = button.window()->palette();
-    auto background = chrome_active_tab_surface(palette);
-    auto border = chrome_control_surface_hover(palette);
-    if (hovered) {
-        background = chrome_control_surface_hover(palette);
-        border = chrome_control_border(palette);
+    auto palette = Theme::chrome_palette(button);
+    auto const& chrome = Theme::chrome(palette);
+    auto background = chrome.selected_tab_background();
+    if (!pressed && !hovered)
+        return ControlFrameColors { background, chrome.separator };
+    if (chrome.tab_text.isValid()) {
+        // The badge uses the selected tab's glyph even on hover and press.
+        return ControlFrameColors { mix(background, chrome.tab_text, pressed ? 0.10 : 0.06), chrome.separator };
     }
-    if (pressed) {
-        background = chrome_control_surface_pressed(palette);
-        border = chrome_control_border(palette);
-    }
-    return ControlFrameColors { background, border };
+    return ControlFrameColors { pressed ? chrome_control_surface_pressed(palette) : chrome_control_surface_hover(palette), chrome_control_border(palette) };
 }
 
 // Keyboard focus is ringed with a fine line of the focus edge color right outside the control, in a wider, fainter halo.
@@ -2495,13 +2496,10 @@ void paint_control_frame(QPainter& painter, QAbstractButton const& button, Contr
     if (!colors.has_value())
         return;
 
-    // Buttons on the chrome are rounded squares. The small buttons that sit over a collapsed sidebar's tabs are circles.
+    // Buttons on the chrome are rounded squares. The badges over a favicon are circles.
     if (frame_style == ControlFrameStyle::ActiveTabOverlay) {
         // NB: The badge sits on a favicon, so it is ringed with a hairline to keep it apart from what it covers.
-        auto ring = colors->border;
-        if (!button.isDown() && !button.isChecked() && !(button.underMouse() && button.rect().contains(button.mapFromGlobal(QCursor::pos()))))
-            ring = Theme::chrome(button.window()->palette()).separator;
-        paint_circular_control_frame(painter, button.rect(), button.devicePixelRatioF(), colors->background, ring);
+        paint_circular_control_frame(painter, button.rect(), button.devicePixelRatioF(), colors->background, colors->border);
         return;
     }
 
@@ -2515,7 +2513,7 @@ void paint_control_frame(QPainter& painter, QAbstractButton const& button, Contr
 
 void paint_tab_badge_frame(QPainter& painter, QWidget const& badge)
 {
-    auto const& palette = badge.window()->palette();
+    auto palette = Theme::chrome_palette(badge);
     paint_circular_control_frame(painter, badge.rect(), badge.devicePixelRatioF(), chrome_active_tab_surface(palette), Theme::chrome(palette).separator);
 }
 

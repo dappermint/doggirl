@@ -7,9 +7,8 @@
 use ak::Utf16StringUnits;
 
 use crate::css::css_tokenizer::TokenizerInput;
-use crate::css::ffi_support::{FfiUtf16View, OwnedBox};
 use crate::css::parser::query_parser::{
-    FfiMediaEnvironment, FfiQueryHandle, MediaEnvironment, MediaQuery, invalid_media_query, media_query_handle_owned,
+    FfiQueryHandle, MediaEnvironment, MediaQuery, invalid_media_query, media_query_handle_owned,
     parse_media_query_list, resolve_query_feature,
 };
 use crate::css::serialize::TextSink;
@@ -63,6 +62,13 @@ pub struct MediaList {
     owner: Rc<RefCell<MediaListState>>,
 }
 
+impl Default for MediaList {
+    /// A list without media queries.
+    fn default() -> Self {
+        Self::new(StaticArc::default())
+    }
+}
+
 impl MediaList {
     pub fn data(&self) -> StaticArc<MediaListData> {
         self.owner.borrow().data.clone()
@@ -70,7 +76,7 @@ impl MediaList {
 
     /// https://drafts.csswg.org/mediaqueries-4/#parse-a-media-query-list
     pub fn parse(text: Utf16StringUnits<'_>) -> Self {
-        let list = Self::new(StaticArc::default());
+        let list = Self::default();
         list.set_media_text(text);
         list
     }
@@ -196,7 +202,7 @@ impl MediaList {
 
     /// https://drafts.csswg.org/cssom/#create-a-medialist-object
     pub fn from_text(text: Utf16StringUnits<'_>) -> Self {
-        let list = Self::new(StaticArc::default());
+        let list = Self::default();
         list.set_media_text(text);
         list
     }
@@ -264,29 +270,4 @@ fn parse_medium(source: TokenizerInput<'_>) -> Option<StaticArc<FfiQueryHandle>>
         1 => Some(data.queries.remove(0)),
         _ => None,
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_media_list_create() -> *mut MediaList {
-    Box::into_raw(Box::new(MediaList::new(StaticArc::default())))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_media_list_retain(list: &MediaList) -> *mut MediaList {
-    Box::into_raw(Box::new(list.clone()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_media_list_free(list: OwnedBox<MediaList>) {
-    drop(list);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_media_list_set_text(list: &MediaList, source: FfiUtf16View) {
-    list.set_text(source.units().unwrap());
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_media_list_evaluate(list: &MediaList, environment: FfiMediaEnvironment<'_>) -> bool {
-    list.evaluate(environment.borrow())
 }

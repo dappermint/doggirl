@@ -11,18 +11,23 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use libjs_rust::api::ref_cell_for_trace;
+use std::rc::Rc;
 
 use libjs_rust::api::{
     Array, CellRoot, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
     PromiseCapability, PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call,
     new_promise_capability, safe_promise_resolve,
 };
+use libweb_rust::dom::bindings::UniqueTaskSource;
 
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
-use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
+use crate::bindings::environment_settings_object::{
+    CppEnvironmentSettingsObject, relevant_settings_object, settings_object_of_realm,
+};
+use crate::bindings::interface::{
+    settings_object_of_node_document, with_temporary_execution_context, with_temporary_execution_context_and_callbacks,
+};
 use crate::bindings::realm_data::is_of_another_world;
-use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::{BrandedCallContext, StoredValue, value_for_world_of_realm};
 use crate::bindings::world_boundary::verify_value_is_of_world_of_realm;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
@@ -43,7 +48,7 @@ unsafe extern "C" {
     /// the task's HTML::TaskID.
     fn web_bindings_queue_a_global_task(
         global_settings_object: *mut c_void,
-        task_source: u8,
+        task_source: i32,
         priority: TaskPriority,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
@@ -83,6 +88,7 @@ pub(crate) enum TaskSource {
     Permissions = 18,
     FontLoading = 19,
     RemoteEvent = 20,
+    DatabaseAccess = 22,
     WebSocket = 23,
     MediaCapabilities = 24,
     Gamepad = 25,
@@ -771,6 +777,50 @@ impl RootedOnceSteps {
     }
 }
 
+#[derive(Trace)]
+struct ThreadPoolSteps<C: Trace + 'static, T: 'static> {
+    captures: C,
+    #[gc(untraced)]
+    result: Rc<Cell<Option<T>>>,
+    #[gc(untraced)]
+    on_complete: fn(&Vm, C, T),
+}
+
+impl<C: Trace + Clone, T> Clone for ThreadPoolSteps<C, T> {
+    fn clone(&self) -> Self {
+        Self {
+            captures: self.captures.clone(),
+            result: self.result.clone(),
+            on_complete: self.on_complete,
+        }
+    }
+}
+
+/// Runs `work` on the thread pool, and then `on_complete` with the captures and the result on the event loop of this
+/// thread, unless the agent has gone away by then.
+pub(crate) fn run_on_thread_pool<C: Trace + Clone + 'static, T: Send + 'static>(
+    vm: &Vm,
+    work: impl FnOnce() -> T + Send + 'static,
+    captures: C,
+    on_complete: fn(&Vm, C, T),
+) {
+    let result = Rc::new(Cell::new(None));
+    let captures = ThreadPoolSteps {
+        captures,
+        result: result.clone(),
+        on_complete,
+    };
+    let steps = OnceSteps::new(vm, captures, |vm, steps: ThreadPoolSteps<C, T>| {
+        let result = steps.result.take().expect("the work has a result");
+        (steps.on_complete)(vm, steps.captures, result);
+    })
+    .rooted();
+    libweb_rust::thread_pool::run_on_thread_pool(work, move |value| {
+        result.set(Some(value));
+        steps.run();
+    });
+}
+
 pub(crate) fn pending_steps<C: Trace + Clone + 'static>(vm: &Vm, captures: C, steps: fn(&Vm, C)) -> *mut c_void {
     OnceSteps::new(vm, captures, steps).0.as_ptr().cast()
 }
@@ -817,8 +867,22 @@ pub(crate) fn queue_a_task<C: Trace + Clone + 'static>(
     steps: fn(&Vm, C),
 ) {
     let cell = pending_steps(vm, captures, steps);
-    // SAFETY: The cell is live.
-    unsafe { web_bindings_queue_a_task(task_source as u8, cell, run_pending_steps) };
+    // SAFETY: The cell is live, and is the one that the steps take.
+    unsafe { queue_a_task_with_cell(task_source, cell, run_pending_steps) };
+}
+
+/// Queues a task on the task source that runs the steps with the cell, which it keeps alive until then.
+///
+/// # Safety
+///
+/// `cell` must be a live cell of the type that the steps take.
+pub(crate) unsafe fn queue_a_task_with_cell(
+    task_source: TaskSource,
+    cell: *mut c_void,
+    steps: unsafe extern "C" fn(*mut c_void),
+) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { web_bindings_queue_a_task(task_source as u8, cell, steps) };
 }
 
 /// Queues a global task on the task source, given the global object, that performs the steps with the captures,
@@ -849,12 +913,34 @@ pub(crate) fn queue_a_global_task_with_priority<C: Trace + Clone + 'static>(
     TaskId(unsafe {
         web_bindings_queue_a_global_task(
             global_settings_object.as_ptr(),
-            task_source as u8,
+            task_source as i32,
             priority,
             cell,
             run_pending_steps,
         )
     })
+}
+
+/// Queues a global task on the unique task source, given the global object of the settings object, that performs the
+/// steps with the captures as queue_a_global_task() does.
+pub(crate) fn queue_a_global_task_on_unique_task_source<C: Trace + Clone + 'static>(
+    vm: &Vm,
+    global_settings_object: &CppEnvironmentSettingsObject,
+    task_source: &UniqueTaskSource,
+    captures: C,
+    steps: fn(&Vm, C),
+) {
+    let cell = pending_steps(vm, captures, steps);
+    // SAFETY: The settings object and the cell are live.
+    unsafe {
+        web_bindings_queue_a_global_task(
+            global_settings_object.as_ptr(),
+            task_source.id(),
+            TaskPriority::Normal,
+            cell,
+            run_pending_steps,
+        )
+    };
 }
 
 /// Queues an element task on the task source given the element, that performs the steps with the captures,
@@ -870,16 +956,15 @@ pub(crate) fn queue_an_element_task<C: Trace + Clone + 'static>(
     // 1. Let global be element's relevant global object.
     // NB: The relevant settings object of the node document only names the global object that the task is queued for,
     //     which every world shares.
-    // SAFETY: The element is live, and LibWeb returns the live relevant settings object of its node document.
-    let global_settings_object = unsafe { web_bindings_relevant_settings_object_of_node_document(element.as_ptr()) };
+    let global_settings_object = settings_object_of_node_document(element.cell());
 
     // 2. Queue a global task given source, global, and steps.
     let cell = pending_steps(vm, captures, steps);
     // SAFETY: The settings object and the cell are live.
     unsafe {
         web_bindings_queue_a_global_task(
-            global_settings_object,
-            task_source as u8,
+            global_settings_object.as_ptr(),
+            task_source as i32,
             TaskPriority::Normal,
             cell,
             run_pending_steps,

@@ -18,6 +18,7 @@ use libgc_api::{Trace, Visitor};
 use crate::css::css_enums::user_select;
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelRect};
 use crate::css::style::bridge::ElementBoxKind;
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::box_description::{describe_box, describe_node};
@@ -30,7 +31,7 @@ use crate::dom::document::{self, UpdateLayoutReason, update_layout_that_sizes_vi
 use crate::dom::editability::{editing_host, is_editable, is_editable_or_editing_host, is_editing_host};
 use crate::dom::element_steps::element_box_kind;
 use crate::dom::flat_tree::{BoundaryPlace, Document, FlatRange};
-use crate::dom::hooks::{self, ImageStep};
+use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_STYLE_HAS_SPELLING_MARKERS, NodeMember};
@@ -38,6 +39,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::range::{RangeCell, RangeMember, range_boundary_points};
 use crate::dom::user_select::box_user_select_used_value;
+use crate::dom::view_transition_tree::{rendering_is_suppressed_for_view_transitions, view_transition_tree_root};
 use crate::editing::spelling::spelling_marker_containing;
 use crate::html::focus::{
     FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, focus_candidate_inclusive_ancestor, focused_area,
@@ -63,6 +65,7 @@ use crate::painting::host::{
 use crate::painting::paint_passes::prepare_paint_properties;
 use crate::painting::paint_read::GeometryRead as _;
 use crate::render_state::DocumentHost;
+pub use crate::render_state::SelectionDragForLanes;
 use crate::selection::caret_navigation::mouse_paragraph_bounds;
 use crate::selection::core::get_selection;
 use crate::selection::user_selection::{
@@ -103,17 +106,6 @@ unsafe impl Trace for MouseSelection {
     }
 }
 
-/// What a clock lane reads of a drag selecting the page's text by characters, which it shows beside a task.
-pub struct SelectionDrag {
-    /// The StyleNodeID of the node of the anchor.
-    pub anchor: u32,
-    /// Where the anchor is a text node, the offset in its text.
-    pub anchor_offset: u32,
-    /// Where the anchor is an element, the StyleNodeID of the first child after the boundary point that the lane knows
-    /// of, or 0.
-    pub anchor_child: u32,
-}
-
 impl MouseSelection {
     /// A selection that follows no mouse.
     pub fn idle() -> Self {
@@ -152,8 +144,8 @@ impl MouseSelection {
         self.mode.get() != MouseSelectionMode::None
     }
 
-    /// What a clock lane reads of the drag of the selection in `document`, if it is one that a lane can show.
-    pub fn drag_for_lanes(&self, cx: impl OnMainThread, document: &NodeCell) -> Option<SelectionDrag> {
+    /// The drag of the selection in `document`, without its scrollport, if it is one that a lane can show.
+    pub fn drag_for_lanes(&self, cx: impl OnMainThread, document: &NodeCell) -> Option<SelectionDragForLanes> {
         if self.mode.get() != MouseSelectionMode::Character || self.target.get().is_some() {
             return None;
         }
@@ -176,7 +168,7 @@ impl MouseSelection {
         if anchor_offset != 0 && anchor.first_child().is_some() && anchor.children().find_map(style_node_of).is_none() {
             return None;
         }
-        Some(SelectionDrag {
+        Some(SelectionDragForLanes {
             anchor: style_node_of(anchor)?,
             anchor_offset,
             anchor_child: anchor
@@ -184,6 +176,7 @@ impl MouseSelection {
                 .skip(anchor_offset as usize)
                 .find_map(style_node_of)
                 .unwrap_or(0),
+            ..SelectionDragForLanes::default()
         })
     }
 }
@@ -369,6 +362,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
             has_visual_animation_sample_time: visual_animation_sample_time_ns.is_some(),
             visual_animation_sample_time_ns: visual_animation_sample_time_ns.unwrap_or(0),
             root_element,
+            targets_only_root_element: rendering_is_suppressed_for_view_transitions(document),
         })
     }
 
@@ -429,6 +423,11 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
 
     /// The caret position at `point`, constrained to the subtree of the layout node of `scope`, if any.
     fn caret_position_from_point(&mut self, point: CssPixelPoint, scope: Option<NodeRef>) -> Option<Caret> {
+        // https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions
+        // NB: Every point is in the root element alone while the page shows a held frame.
+        if rendering_is_suppressed_for_view_transitions(self.document) {
+            return None;
+        }
         let query = self.hit_test_query(None)?;
         let scope = match scope {
             Some(scope) => self.bound_row(scope).unwrap_or(NodeSlotId::INVALID),
@@ -445,6 +444,15 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
             .then(|| crate::css::style::style_nodes::node_for_style_node(self.document, resolved.node.style_node))
             .flatten();
         let position = hit_caret_position(self.main_thread, self.document, caret_at, |_| element)?;
+        // NB: A view transition pseudo-element holds no caret position, and the elements that stand for one are not for
+        //     a selection to reach.
+        if let Some(view_transition_tree_root) = view_transition_tree_root(self.document)
+            && self
+                .resolve(position.boundary.node)
+                .is_some_and(|node| node.root() == view_transition_tree_root)
+        {
+            return None;
+        }
         Some(Caret {
             paintable: position.paintable,
             boundary: position.boundary,
@@ -1318,13 +1326,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
     }
 
     fn request_repaint(&mut self) {
-        hooks::image_step(
-            self.main_thread,
-            self.document,
-            ImageStep::RequestDocumentRepaint,
-            0,
-            None,
-        );
+        request_document_repaint(self.main_thread, self.document, DisplayListInvalidation::PaintCommands);
     }
 
     fn press_may_start_selection(&mut self, hit_node: NodeRef) -> bool {
@@ -1926,12 +1928,24 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         //    applying the transforms that apply to the descendants of the viewport, return null.
         let caret = self.caret_position_from_point(position, None)?;
 
-        // FIXME: 4. If at the coordinates x,y in the viewport a text insertion point indicator would have been inserted
-        //           in a text entry widget which is also a replaced element, when applying the transforms that apply to
-        //           the descendants of the viewport, return a caret position for the text entry widget.
+        // 4. If at the coordinates x,y in the viewport a text insertion point indicator would have been inserted in a
+        //    text entry widget which is also a replaced element, when applying the transforms that apply to the
+        //    descendants of the viewport, return a caret position with its properties set as follows:
+        //      caret node: The node corresponding to the text entry widget.
+        //      caret offset: The amount of 16-bit units to the left of where the text insertion point indicator would
+        //      have inserted.
+        let (mut start_node, mut start_offset) = self.resolve_boundary(caret.boundary)?;
+        let mut boundary_in_text_control = None;
+        if let Some(text_control) = start_node.root().host().filter(is_text_control) {
+            boundary_in_text_control = Some((start_node, start_offset));
+            // NB: Only the text node of the value counts, and not that of a placeholder.
+            if text_node(&text_control) != Some(start_node) {
+                start_offset = 0;
+            }
+            start_node = text_control;
+        }
 
         // 5. Otherwise, retarget shadow tree positions whose roots are not allowed by options.shadowRoots.
-        let (mut start_node, mut start_offset) = self.resolve_boundary(caret.boundary)?;
         let is_allowed = |shadow_root: NodeRef| {
             shadow_roots.iter().any(|&allowed| {
                 let allowed = NodeRef::from_cell(allowed, self.main_thread);
@@ -1946,6 +1960,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
             let host_parent = host.parent()?;
             start_offset = host.read(self.main_thread).index() as u32;
             start_node = host_parent;
+            boundary_in_text_control = None;
             shadow_root = Some(start_node.root()).filter(|root| root.is_shadow_root());
         }
 
@@ -1953,7 +1968,8 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         // NB: The client rect is that of a collapsed range at the caret position, which is worked out here as layout is
         //     up to date. It is only given where a caret would have been painted.
         let client_rect = caret.debug_rect.map(|_| {
-            let range = self.create_range((start_node, start_offset), (start_node, start_offset));
+            let boundary = boundary_in_text_control.unwrap_or((start_node, start_offset));
+            let range = self.create_range(boundary, boundary);
             // SAFETY: The range lives on the stack, where the conservative scan finds it, and the selector runs on the
             //         main thread.
             range_get_bounding_client_rect(unsafe { crate::dom::bindings::OnMainThreadByContract::new() }, unsafe {
@@ -2107,6 +2123,29 @@ pub unsafe fn document_caret_position_from_point<'a>(
     let (node, offset, client_rect) = selector.caret_position_for_script(x, y, shadow_roots)?;
     // SAFETY: The node is in the document, which keeps it alive until the caller next calls into C++.
     Some((unsafe { &*core::ptr::from_ref(node.cell()) }, offset, client_rect))
+}
+
+/// Where the collapsed range starts and ends that caretRangeFromPoint() answers for `document`.
+/// https://github.com/w3c/csswg-drafts/pull/12362
+///
+/// # Safety
+///
+/// The document must be live. The node is only guaranteed to stay alive until the caller next calls into C++, so the
+/// caller must root it, as making a range with it does, before then.
+pub unsafe fn document_caret_range_from_point(
+    cx: impl crate::dom::bindings::OnMainThread,
+    document: &NodeCell,
+    x: f64,
+    y: f64,
+) -> Option<(&NodeCell, u32)> {
+    let (mut main_thread, document_ref) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let state = MouseSelection::idle();
+    let mut selector = MouseSelector::new(&mut main_thread, &state, document_ref);
+    let (node, offset, _) = selector.caret_position_for_script(x, y, &[])?;
+    // NB: A caret offset in a text control counts code units of its value, which are not boundary points of the control.
+    let offset = if is_text_control(&node) { 0 } else { offset };
+    // SAFETY: The node is in the document, which keeps it alive until the caller next calls into C++.
+    Some((unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
 
 /// What elementFromPoint() answers for `context`, a document or a shadow root.

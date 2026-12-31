@@ -15,6 +15,7 @@ mod tls_server;
 
 mod accept_encoding;
 mod alternative_services;
+mod cache_clearing;
 mod certificate_exceptions;
 mod cookie_responses;
 mod disk_cache_waiters;
@@ -33,5 +34,6 @@ mod response_body_filter;
 mod shared_connections;
 mod site_binding;
 mod supplied_credentials;
+mod system_certificates;
 mod unspecified_addresses;
 mod websocket_messages;

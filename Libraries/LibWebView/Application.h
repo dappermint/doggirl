@@ -61,7 +61,9 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserProcess.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CompositorContextNesting.h>
 #include <LibWebView/DownloadStore.h>
+#include <LibWebView/ExtensionButton.h>
 #include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Forward.h>
@@ -221,9 +223,13 @@ public:
 
     // Opens the popup of the toolbar button of the extension with the ID, as part of the tab of the view, and closes the
     // one that the tab had open. See ExtensionPopup.h.
-    ErrorOr<void, String> open_extension_popup(ViewImplementation& owner_view, StringView extension_id);
+    ErrorOr<void, String> open_extension_popup(ViewImplementation& owner_view, StringView extension_id, Optional<ExtensionButton> = {});
     // The URL of the popup that open_extension_popup() would open, or why it would not.
-    ErrorOr<URL::URL, String> extension_popup_url(ViewImplementation const& owner_view, StringView extension_id) const;
+    struct PopupTarget {
+        URL::URL url;
+        ExtensionButton button;
+    };
+    ErrorOr<PopupTarget, String> extension_popup_target(ViewImplementation const& owner_view, StringView extension_id, Optional<ExtensionButton> = {}) const;
     ErrorOr<void, String> open_extension_sidebar(u64 window_id, Extension const&);
     ErrorOr<void, String> open_extension_sidebar(u64 window_id, Extension const&, Optional<u64> tab_id);
     ErrorOr<void, String> close_extension_side_panel(u64 window_id, Extension const&, Optional<u64> tab_id);
@@ -312,7 +318,7 @@ public:
 
     virtual OwnPtr<PictureInPictureWindow> create_picture_in_picture_window(WebContentPage& requesting_page, CanonicalTraversable&, Gfx::IntSize video_size);
     virtual OwnPtr<ExtensionSidebar> create_extension_sidebar(ViewImplementation&, u64 window_id, String extension_id);
-    virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id);
+    virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id, ExtensionButton);
     // An extension was loaded.
     virtual Vector<String> browser_shortcuts() const { return {}; }
     virtual void extensions_did_change() { }
@@ -459,6 +465,9 @@ public:
     void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom);
     void notify_compositor_display_refreshed(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval);
     void update_compositor_context_visibility(Web::CompositorContextId, Web::HTML::VisibilityState);
+    void nest_compositor_context(Web::CompositorContextId, Optional<Web::CompositorContextId> parent_context_id);
+    ErrorOr<Optional<Web::CompositorContextId>> parent_of_compositor_context_for_testing(Web::CompositorContextId);
+    CompositorContextNesting& compositor_context_nesting() { return m_compositor_context_nesting; }
     void update_compositor_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
     void update_compositor_context_scales_frames_to_fit(Web::CompositorContextId, bool);
 
@@ -667,7 +676,7 @@ protected:
     virtual void update_tabs_display() const { }
 
     // The user cleared the history from this time on, so the application's records of it go too.
-    virtual void did_clear_history_since(UnixDateTime) const { }
+    virtual void clear_history_since(UnixDateTime, Function<void(bool)> on_complete) const { on_complete(true); }
 
     // A run stopped by SIGINT or SIGTERM ends like a quit, rather than like a crash.
     virtual void quit_for_signal();
@@ -965,6 +974,7 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
+    CompositorContextNesting m_compositor_context_nesting;
     struct PendingWorkerConnection {
         WeakPtr<WebWorkerClient> worker;
         IPC::ChannelEnd<CompositorWebContentServerEndpoint> client;
@@ -1061,6 +1071,7 @@ private:
     OwnPtr<DownloadStore> m_download_store;
     RefPtr<BrowsingSession> m_default_session;
     WeakPtr<BrowsingSession> m_private_session;
+    Vector<WeakPtr<BrowsingSession>> m_replaced_private_sessions;
     HashMap<int, WeakPtr<BrowsingSession>> m_request_server_client_sessions;
 
     // The RequestServer clients of the UI process itself, which may use the cookies of any site.

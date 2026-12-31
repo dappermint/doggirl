@@ -16,6 +16,7 @@ use super::tree::StyleNodeID;
 use crate::animations::rendering_trace::note_rendering_trace_event;
 use crate::css::custom_properties::CustomPropertyRegistry;
 use crate::css::custom_property_registration::CustomPropertyRegistration;
+use crate::css::inline_style_blocks::InlineStyleBlocks;
 use crate::css::style::presentational_hints::publish_presentational_hints;
 use crate::css::style_sheet::style_sheet_matches_dark_color_scheme;
 use crate::dom::document_shadow_roots::shadow_roots;
@@ -64,6 +65,7 @@ pub(crate) struct DocumentStyle {
     /// The colors that the link, alink and vlink attributes of the document's body elements give its links.
     pub(crate) link_colors: Cell<LinkColors>,
 
+    pub(crate) inline_style_blocks: RefCell<InlineStyleBlocks>,
     elements_with_dirty_style_attributes: WeakElementIds,
     elements_with_dirty_svg_presentation_attribute_style: WeakElementIds,
     /// The elements whose style attributes a style update left out, as nothing of the engine read them.
@@ -94,6 +96,7 @@ impl Default for DocumentStyle {
             dark_color_scheme_query_generation: Cell::default(),
             style_sheets_match_dark_color_scheme: Cell::default(),
             link_colors: Cell::default(),
+            inline_style_blocks: RefCell::new(InlineStyleBlocks::new()),
             elements_with_dirty_style_attributes: RefCell::default(),
             elements_with_dirty_svg_presentation_attribute_style: RefCell::default(),
             elements_with_unreported_style_attributes: RefCell::default(),
@@ -257,6 +260,10 @@ pub extern "C" fn style_engine_has_matching_dark_color_scheme_query(document: En
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_forget_matching_dark_color_scheme_query(document: EntryNode<'_>) -> bool {
     let (_, document) = document.enter();
+    forget_matching_dark_color_scheme_query(document)
+}
+
+pub(super) fn forget_matching_dark_color_scheme_query(document: NodeRef) -> bool {
     style_of(&document)
         .style_sheets_match_dark_color_scheme
         .take()
@@ -300,12 +307,6 @@ pub(crate) fn mark_style_attribute_dirty(main_thread: &mut MainThread<'_>, eleme
             element,
         );
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_mark_style_attribute_dirty(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-    mark_style_attribute_dirty(&mut main_thread, element);
 }
 
 /// Notes that the presentation attributes of the SVG element `element` changed what they declare.

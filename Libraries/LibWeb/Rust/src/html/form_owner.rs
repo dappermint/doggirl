@@ -20,7 +20,6 @@
 //!     vector of the listed elements on the form.
 
 use crate::dom::attributes::literal_name_filter_bit;
-use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::ptr::NonNull;
 
@@ -33,9 +32,9 @@ use smallvec::SmallVec;
 use crate::dom::collection::CollectionAttributeType;
 use crate::dom::collection::collection_state_changed;
 use crate::dom::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
+use crate::dom::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_LISTED;
-use crate::dom::element_kind_facts::ladybird_html_element_categories;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -180,7 +179,7 @@ impl FormListsField {
 /// https://html.spec.whatwg.org/multipage/forms.html#form-associated-element
 #[inline(always)]
 pub(crate) fn is_form_associated_element(element: NodeRef) -> bool {
-    if ladybird_html_element_categories[element.class_id().index()] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
+    if HTML_ELEMENT_CATEGORIES[element.class_id().index()] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
         return true;
     }
     element.class_id().is_a(NodeClassId::HTMLElement)
@@ -387,7 +386,7 @@ pub(crate) fn submit_button_state_changed(main_thread: &mut MainThread<'_>, elem
 /// https://html.spec.whatwg.org/multipage/forms.html#category-listed
 #[inline(always)]
 pub(crate) fn is_listed(element: NodeRef) -> bool {
-    ladybird_html_element_categories[element.class_id().index()] & HTML_ELEMENT_IS_LISTED != 0
+    HTML_ELEMENT_CATEGORIES[element.class_id().index()] & HTML_ELEMENT_IS_LISTED != 0
         || is_form_associated_custom_element(element)
 }
 
@@ -456,8 +455,7 @@ fn nearest_form_ancestor(element: NodeRef, subtree_insertion: Option<SubtreeInse
 fn form_attribute_value<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<Utf16StringUnits<'a>> {
     let element = element.read(main_thread).as_element()?;
     // OPTIMIZATION: The subtree name filter of the element holds the bit of the local name of each of its attributes,
-    //               as DOM::Element's name_filter_bit() works it out, which rules out a form attribute on most elements
-    //               without a walk of the attribute list.
+    //               which rules out a form attribute on most elements without a walk of the attribute list.
     const FORM_FILTER_BIT: u64 = literal_name_filter_bit("form");
     if element.subtree_name_filter() & FORM_FILTER_BIT == 0 {
         return None;
@@ -641,30 +639,6 @@ fn reset_form_owners_of_elements_with_form_attribute(
         index += 1;
         if filter(element) {
             reset_form_owner(main_thread, element);
-        }
-    }
-}
-
-/// The associated elements of `form`, as `count` GC::Member<Node>s, for C++, which reads them while it changes no
-/// form owner.
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_associated_elements(
-    form: EntryNode<'_>,
-    count: &mut usize,
-) -> *const NodeMember {
-    let (_, form) = form.enter();
-    match form_lists(form) {
-        Some(lists) => {
-            *count = lists.associated_elements.len();
-            lists.associated_elements.as_ptr()
-        }
-        None => {
-            *count = 0;
-            core::ptr::null()
         }
     }
 }

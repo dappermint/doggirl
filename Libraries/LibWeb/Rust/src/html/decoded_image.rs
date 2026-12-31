@@ -86,16 +86,6 @@ pub struct VectorImagePaint {
     pub list_height: i32,
 }
 
-/// How the document of an animated image changed, as C++ tells decoded image data.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum DocumentStateChange {
-    BecameInactive = 0,
-    BecameActive = 1,
-    BecameHidden = 2,
-    BecameVisible = 3,
-}
-
 /// What tests read of an animated image.
 #[repr(C)]
 pub struct AnimatedImageFactsForTesting {
@@ -109,17 +99,13 @@ pub struct AnimatedImageFactsForTesting {
 /// The offset of the facts in the cell of decoded image data, at which C++ reads them.
 pub const DECODED_IMAGE_DATA_FACTS_OFFSET: usize = 16;
 
-/// The offset of HTML::SharedResourceRequest::Facts in the cell of a shared resource request, at which C++ reads them.
+/// The offset of the facts in the cell of a shared resource request, which start with its image data.
 pub const SHARED_RESOURCE_REQUEST_FACTS_OFFSET: usize = 16;
 
-/// The size of HTML::SharedResourceRequest::Facts, which both sides check their layout of the facts against.
-pub const SHARED_RESOURCE_REQUEST_FACTS_SIZE: usize = 40;
-
-/// The offset of the HTML::SharedResourceRequest::State in the facts of a shared resource request, which C++ asserts.
-pub const SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET: usize = 32;
-/// HTML::SharedResourceRequest::State::New, which C++ asserts.
+/// The offset of the state in the facts of a shared resource request, and the states that SharedResourceRequestRef
+/// tells apart.
+pub const SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET: usize = 8;
 pub const SHARED_RESOURCE_REQUEST_STATE_NEW: u8 = 0;
-/// HTML::SharedResourceRequest::State::Fetching, which C++ asserts.
 pub const SHARED_RESOURCE_REQUEST_STATE_FETCHING: u8 = 1;
 
 /// Live HTML::DecodedImageData. The stack keeps it alive, and so does what traces the reference. Image data belongs to

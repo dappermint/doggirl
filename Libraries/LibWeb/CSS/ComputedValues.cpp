@@ -9,12 +9,9 @@
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/InstalledStyle.h>
-#include <LibWeb/CSS/Keyword.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
-#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Page/Page.h>
 
@@ -138,15 +135,11 @@ ComputedStyleRecordView::ComputedStyleRecordView(InstalledStyle style)
     }
 
     auto dependency_flags = static_cast<StyleRecordDependencyFlag>(view.dependency_flags);
-    m_values->m_depends_on_viewport_metrics = has_flag(dependency_flags, StyleRecordDependencyFlag::DependsOnViewportMetrics);
-    m_values->m_font_metrics_depend_on_viewport_metrics = has_flag(dependency_flags, StyleRecordDependencyFlag::FontMetricsDependOnViewportMetrics);
     m_values->m_in_display_none_subtree = has_flag(dependency_flags, StyleRecordDependencyFlag::InDisplayNoneSubtree);
     m_values->m_record = StyleRecordRef { view.longhand_table_record };
     if (view.animated_overlay)
         m_values->m_animated_properties = adopt_ref(*new AnimatedProperties(static_cast<ComputedValuesFFI::AnimatedOverlay const*>(view.animated_overlay)));
     if (view.animated_overlay) {
-        m_base_values->m_depends_on_viewport_metrics = m_values->m_depends_on_viewport_metrics;
-        m_base_values->m_font_metrics_depend_on_viewport_metrics = m_values->m_font_metrics_depend_on_viewport_metrics;
         m_base_values->m_in_display_none_subtree = m_values->m_in_display_none_subtree;
         m_base_values->m_record = m_values->m_record;
     }
@@ -194,22 +187,6 @@ void ComputedValues::FontValues::for_each_font(Function<void(ComputedValuesFFI::
     ComputedValuesFFI::rust_font_group_visit_fonts(this, const_cast<Function<void(ComputedValuesFFI::FfiFontOfStyle const&)>*>(&callback), [](void* context, ComputedValuesFFI::FfiFontOfStyle const* font) {
         (*static_cast<Function<void(ComputedValuesFFI::FfiFontOfStyle const&)> const*>(context))(*font);
     });
-}
-
-Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_name_value() const
-{
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(view_transition_name.pointer);
-    VERIFY(value);
-    if (value->tag != StyleValueFFI::StyleValueData::Tag::CustomIdent)
-        return {};
-    return css_string_from_rust(&value->custom_ident.custom_ident);
-}
-
-bool ComputedValues::MiscInteractionValues::view_transition_name_is_match_element() const
-{
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(view_transition_name.pointer);
-    VERIFY(value);
-    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::MatchElement;
 }
 
 static bool is_image(StyleValueFFI::StyleValueData const* data)
@@ -278,8 +255,6 @@ NonnullRefPtr<ComputedValues const> ComputedValues::clone() const
     else
         copy->m_base_values = m_base_values;
     copy->m_animated_properties = m_animated_properties;
-    copy->m_depends_on_viewport_metrics = m_depends_on_viewport_metrics;
-    copy->m_font_metrics_depend_on_viewport_metrics = m_font_metrics_depend_on_viewport_metrics;
     copy->m_in_display_none_subtree = m_in_display_none_subtree;
     return copy;
 }

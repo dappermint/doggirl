@@ -153,10 +153,14 @@ impl DomNode {
     }
 
     #[inline(always)]
-    pub(crate) fn downcast<Class: NodeClass>(self) -> Option<DomNode<Class>> {
+    pub(crate) fn class_id(self) -> NodeClassId {
         // SAFETY: A DomNode holds a live node, see above.
-        let class_id = unsafe { dom_bindings::node_class_id_of_wrappable(self.0.cast()) };
-        class_id.is_a(Class::ID).then_some(DomNode(self.0, PhantomData))
+        unsafe { dom_bindings::node_class_id_of_wrappable(self.0.cast()) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn downcast<Class: NodeClass>(self) -> Option<DomNode<Class>> {
+        self.class_id().is_a(Class::ID).then_some(DomNode(self.0, PhantomData))
     }
 }
 
@@ -343,9 +347,7 @@ pub(crate) unsafe fn wrapped_cpp_object(cx: &BrandedCallContext<'_>, wrappable: 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
 pub(crate) fn current_global_object_associated_document(cx: &BrandedCallContext<'_>) -> DomNode {
     // NB: The global object is a Window, as the node interfaces are exposed only to Window.
-    let document = realm_window_associated_document(cx.realm());
-    // SAFETY: LibWeb returns the live associated Document of the Window.
-    unsafe { DomNode::from_ptr(document) }.expect("a Window has an associated Document")
+    realm_window_associated_document(cx.realm()).node()
 }
 
 #[derive(Clone, Copy)]

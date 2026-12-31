@@ -663,8 +663,7 @@ pub(crate) fn style_reads_counter_style_environment(
 }
 
 /// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_color_depends_on_context(data: &StyleValueData) -> bool {
+pub(crate) fn color_depends_on_context(data: &StyleValueData) -> bool {
     crate::css::style_value::value_depends_on_current_color(data)
         || crate::css::style_value::value_depends_on_color_scheme(data)
 }
@@ -985,11 +984,9 @@ fn compute_font_feature_tag_value_list(value: &StyleValueData) -> StyleValueArc 
         _ => unreachable!("font feature settings must contain OpenType tagged values"),
     };
 
-    // Keep the last occurrence of each tag; later declarations take precedence.
-    let mut survivors: Vec<usize> = (0..values.len())
-        .filter(|&i| !((i + 1)..values.len()).any(|j| packed_tag(i) == packed_tag(j)))
-        .collect();
-    survivors.sort_unstable_by_key(|&index| packed_tag(index));
+    let mut survivors: Vec<usize> = (0..values.len()).collect();
+    survivors.sort_unstable_by_key(|&index| (packed_tag(index), std::cmp::Reverse(index)));
+    survivors.dedup_by_key(|index| packed_tag(*index));
     let values = survivors
         .into_iter()
         .map(|index| values[index].clone_retained())

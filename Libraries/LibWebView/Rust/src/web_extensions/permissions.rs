@@ -13,7 +13,7 @@ use libwebcommon_rust::web_extensions::match_pattern::MatchPattern;
 use serde_json::{Value, json};
 
 use super::manifest::{MAX_MATCH_PATTERNS, Permissions};
-use super::permission_text::{Grants, PermissionGroup, PermissionGroupKind, describe_update};
+use super::permission_text::{Grants, PermissionGroup, PermissionGroupKind, describe_update, is_silent};
 use super::ui_text::escape_ui_text;
 
 /// The most API permissions or origins that are granted at run time, as many as a manifest may name.
@@ -32,10 +32,13 @@ const GRANTED_WITHOUT_PROMPT: &[&str] = &[
     "activeTab",
     "alarms",
     "contextMenus",
+    "cookies",
     "idle",
     "menus",
+    "scripting",
     "storage",
     "unlimitedStorage",
+    "webRequest",
 ];
 
 /// What a call of the permissions API asks the browser to do.
@@ -207,7 +210,7 @@ pub fn needs_prompt(permissions: &Permissions) -> bool {
         || permissions
             .api
             .iter()
-            .any(|name| !GRANTED_WITHOUT_PROMPT.contains(&name.as_str()))
+            .any(|name| !GRANTED_WITHOUT_PROMPT.contains(&name.as_str()) && !is_silent(name))
 }
 
 /// What the prompt for the permissions tells the user, in the words of the install prompt: what the extension may do
@@ -547,8 +550,14 @@ mod tests {
     #[test]
     fn origins_always_prompt_and_only_listed_names_do_not() {
         assert!(!needs_prompt(&permissions(&["storage", "alarms"], &[])));
-        assert!(needs_prompt(&permissions(&["storage", "cookies"], &[])));
+        assert!(!needs_prompt(&permissions(
+            &["cookies", "scripting", "webRequest"],
+            &[]
+        )));
+        assert!(needs_prompt(&permissions(&["storage", "history"], &[])));
+        assert!(needs_prompt(&permissions(&["cookies"], &["https://a.example.org/*"])));
         assert!(needs_prompt(&permissions(&["somethingNew"], &[])));
+        assert!(!needs_prompt(&permissions(&["tabGroups", "tabHide"], &[])));
         assert!(needs_prompt(&permissions(&[], &["https://a.example.org/*"])));
     }
 

@@ -8,6 +8,7 @@
 
 #include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
@@ -18,7 +19,6 @@
 #include <LibRequests/CacheSizes.h>
 #include <LibURL/Forward.h>
 #include <LibWebCommon/Forward.h>
-#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 
 namespace WebView {
@@ -65,7 +65,7 @@ public:
     };
 
     static ErrorOr<NonnullOwnPtr<CookieJar>> create(Database::Database&, PreviousSessionCookies = PreviousSessionCookies::Discard);
-    static NonnullOwnPtr<CookieJar> create(IsPrivate = IsPrivate::No);
+    static NonnullOwnPtr<CookieJar> create();
 
     ~CookieJar();
 
@@ -86,7 +86,8 @@ public:
     Optional<HTTP::Cookie::Cookie> get_named_cookie(URL::URL const& url, StringView name);
     void expire_cookies_with_time_offset(AK::Duration);
     void delete_all_cookies(URL::URL const&);
-    void expire_cookies_accessed_since(UnixDateTime since);
+    ErrorOr<void> remove_cookies_created_since(UnixDateTime since, Optional<HashTable<String>> const& domains);
+    ErrorOr<void> expire_cookies_accessed_since(UnixDateTime since);
     Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
     void set_lax_allowing_unsafe(HTTP::Cookie::LaxAllowingUnsafe lax_allowing_unsafe) { m_lax_allowing_unsafe = lax_allowing_unsafe; }
@@ -97,15 +98,23 @@ public:
 private:
     struct Statements {
         Database::StatementID insert_cookie { 0 };
+        Database::StatementID delete_cookies_created_since { 0 };
+        Database::StatementID delete_cookies_accessed_since { 0 };
+        Database::StatementID delete_cookie { 0 };
         Database::StatementID expire_cookie { 0 };
         Database::StatementID select_cookies { 0 };
     };
 
+    enum class CookieTime {
+        Creation,
+        LastAccess,
+    };
+
+    struct WEBVIEW_API PersistedStorage;
+
     class WEBVIEW_API TransientStorage {
     public:
         using Cookies = HashMap<CookieStorageKey, HTTP::Cookie::Cookie>;
-
-        explicit TransientStorage(IsPrivate);
 
         void set_cookies(Cookies);
         void set_cookie(CookieStorageKey, HTTP::Cookie::Cookie, CookieChange::Cause cause_of_removal_by_expired_cookie = CookieChange::Cause::Explicit);
@@ -114,7 +123,7 @@ private:
         size_t size() const { return m_cookies.size(); }
 
         UnixDateTime purge_expired_cookies(Optional<AK::Duration> offset = {});
-        void expire_and_purge_cookies_accessed_since(UnixDateTime since);
+        ErrorOr<void> remove_cookies_since(CookieTime, UnixDateTime since, Optional<HashTable<String>> const& domains, PersistedStorage*);
 
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
@@ -143,7 +152,6 @@ private:
         using CookieEntry = decltype(declval<Cookies>().take_all_matching(nullptr))::ValueType;
         void send_cookie_changed_notifications(ReadonlySpan<CookieEntry>, bool inform_web_view_about_changed_domains = true);
 
-        IsPrivate m_is_private { IsPrivate::No };
         Cookies m_cookies;
         Cookies m_dirty_cookies;
         OnCookieChange m_on_cookie_change;
@@ -160,7 +168,7 @@ private:
         RefPtr<Core::Timer> synchronization_timer {};
     };
 
-    CookieJar(Optional<PersistedStorage>, IsPrivate);
+    explicit CookieJar(Optional<PersistedStorage>);
 
     AK_MAKE_NONCOPYABLE(CookieJar);
     AK_MAKE_NONMOVABLE(CookieJar);

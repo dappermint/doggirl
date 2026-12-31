@@ -164,6 +164,16 @@ fn write_token(output: &mut String, token: &PositionedToken) {
             end.line,
             end.column
         ),
+        TokenPayload::ProcessingInstruction { target, data } => writeln!(
+            output,
+            "ProcessingInstruction \"{}\" \"{}\" @{}:{}-{}:{}",
+            text(target.as_slice()),
+            text(data.as_slice()),
+            start.line,
+            start.column,
+            end.line,
+            end.column
+        ),
         TokenPayload::None if token.token.token_type == TokenType::Character => {
             let code_point = token.token.code_point;
             if (0x20..0x7F).contains(&code_point) {
@@ -342,6 +352,14 @@ mod tests {
     #[test]
     fn unquoted_attributes() {
         assert_attributes("<p foo=bar>", (1, 10), &[("foo", "bar", [3, 6, 7, 10])]);
+        assert_attributes(
+            "<a href=/path/?q=1/ title=水>",
+            (1, 27),
+            &[
+                ("href", "/path/?q=1/", [3, 7, 8, 19]),
+                ("title", "水", [20, 25, 26, 27]),
+            ],
+        );
     }
 
     #[test]
@@ -474,7 +492,7 @@ mod tests {
         assert_eq!((tokens[0].start.line, tokens[0].start.column), (0, 1));
     }
 
-    fn assert_insertion_point_inside_fast_path(first: &str, second: &str, check: impl FnOnce(&Token)) {
+    fn token_after_inserting_x(first: &str, second: &str) -> Token {
         let mut tokenizer = HtmlTokenizer::new(CodeUnits::new());
         tokenizer.set_input_stream_closed(false);
         tokenizer.update_insertion_point();
@@ -489,9 +507,45 @@ mod tests {
         tokenizer.undefine_insertion_point();
         tokenizer.set_input_stream_closed(true);
 
-        let token = tokenizer.next_token(false, false).expect("a token");
+        tokenizer.next_token(false, false).expect("a token")
+    }
+
+    fn assert_insertion_point_inside_fast_path(first: &str, second: &str, check: impl FnOnce(&Token)) {
+        let token = token_after_inserting_x(first, second);
         assert_eq!(token.token_type, TokenType::StartTag);
         check(&token);
+    }
+
+    #[test]
+    fn insertion_point_inside_comment() {
+        let token = token_after_inserting_x("<!--0123456789abcdefgh", "end-->");
+        let TokenPayload::Comment(data) = &token.payload else {
+            panic!("expected a comment token");
+        };
+        assert_eq!(text(data.as_slice()), "0123456789abcdefghxend");
+    }
+
+    #[test]
+    fn comment_runs_leave_delimiters_and_input_preprocessing_to_the_tokenizer() {
+        let input: Vec<u16> = "<!--0123456789abcdef-&amp;<b>水😀\r\nmore\0text-->"
+            .encode_utf16()
+            .collect();
+        for split in 0..input.len() {
+            let mut tokenizer = HtmlTokenizer::new(Utf16View::Utf16(&input[..split]));
+            tokenizer.set_input_stream_closed(false);
+            assert!(tokenizer.next_token(false, false).is_none());
+            tokenizer.append_input(Utf16View::Utf16(&input[split..]));
+            tokenizer.set_input_stream_closed(true);
+            let token = tokenizer.next_token(false, false).unwrap();
+            let TokenPayload::Comment(data) = &token.payload else {
+                panic!("expected a comment token");
+            };
+            assert_eq!(
+                text(data.as_slice()),
+                "0123456789abcdef-&amp;<b>水😀\nmore\u{fffd}text",
+                "split at {split}"
+            );
+        }
     }
 
     #[test]
@@ -516,6 +570,13 @@ mod tests {
     fn insertion_point_inside_fast_quoted_attribute_value() {
         assert_insertion_point_inside_fast_path("<p a=\"abc", "def\">", |token| {
             assert_eq!(attribute_value(token, "a").as_deref(), Some("abcxdef"));
+        });
+    }
+
+    #[test]
+    fn insertion_point_inside_unquoted_attribute_value() {
+        assert_insertion_point_inside_fast_path("<p a=abc", "def&amp;ghi>", |token| {
+            assert_eq!(attribute_value(token, "a").as_deref(), Some("abcxdef&ghi"));
         });
     }
 

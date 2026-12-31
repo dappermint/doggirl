@@ -63,7 +63,6 @@ use crate::css::style_value::{
 };
 use crate::css::style_value_arc::StyleValueArc;
 use crate::css::value_codes::*;
-use std::ffi::c_void;
 
 pub use crate::css::dimension_units::*;
 
@@ -101,7 +100,7 @@ const PORTED_NUMERIC_VALUE_TYPES: [u8; 11] = [
     VALUE_TYPE_TIME,
 ];
 
-/// The C++ value-parsing contexts which affect grammar decisions.
+/// The value-parsing contexts which affect grammar decisions.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FfiValueParsingContextKind {
@@ -111,7 +110,17 @@ pub enum FfiValueParsingContextKind {
     Special,
 }
 
-/// One entry in the C++ Parser's value-context stack.
+/// The places outside a style sheet whose values follow rules of their own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum SpecialContext {
+    CanvasContextGenericValue,
+    DOMMatrixInitString,
+    MediaCondition,
+    OnScreenCanvasContextFontValue,
+}
+
+/// One entry in the stack of value-parsing contexts.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiValueParsingContext<'a> {
@@ -125,6 +134,19 @@ pub struct FfiValueParsingContext<'a> {
 }
 
 impl FfiValueParsingContext<'_> {
+    pub fn special(context: SpecialContext) -> Self {
+        Self {
+            kind: FfiValueParsingContextKind::Special,
+            value: context as u16,
+            secondary_value: 0,
+            name: FfiUtf16View::default(),
+        }
+    }
+
+    fn is_special(&self, context: SpecialContext) -> bool {
+        self.kind == FfiValueParsingContextKind::Special && self.value == context as u16
+    }
+
     pub(super) fn name_equals_ignore_ascii_case(&self, expected: &[u8]) -> bool {
         match self.name.units() {
             Some(TokenizerInput::Latin1(name)) => name.eq_ignore_ascii_case(expected),
@@ -477,35 +499,29 @@ pub(crate) fn parse_url_value(context: &ParseContext, value: &ComponentValue) ->
             let url_type = u8::from(equals_ascii_case_insensitive(name, b"src"));
             let mut values = values.iter().filter(|value| !value.is_whitespace());
             let url = values.next()?.string()?;
-            let mut modifiers = Vec::new();
-            let mut seen_modifier_types = 0u8;
+            // NB: Each modifier may appear once, in any order.
+            let mut modifiers = [None, None, None];
             for modifier in values {
                 let (name, arguments) = modifier.function()?;
-                let (modifier_type, modifier) = if equals_ascii_case_insensitive(name, b"cross-origin") {
+                let (slot, modifier) = if equals_ascii_case_insensitive(name, b"cross-origin") {
                     let keyword = keyword_from_ascii_case_insensitive(single_modifier_argument(arguments)?.ident()?)?;
                     let value = keyword_to_cross_origin_modifier_value(keyword)?;
-                    (0, RetainedRequestUrlModifier::from_enum(0, value))
+                    (0, RetainedRequestUrlModifier::CrossOrigin(value))
                 } else if equals_ascii_case_insensitive(name, b"integrity") {
                     let string = single_modifier_argument(arguments)?.string()?;
-                    (
-                        1,
-                        RetainedRequestUrlModifier::from_string(1, CssString::from_utf16(string)),
-                    )
+                    (1, RetainedRequestUrlModifier::Integrity(CssString::from_utf16(string)))
                 } else if equals_ascii_case_insensitive(name, b"referrer-policy") {
                     let keyword = keyword_from_ascii_case_insensitive(single_modifier_argument(arguments)?.ident()?)?;
                     let value = keyword_to_referrer_policy_modifier_value(keyword)?;
-                    (2, RetainedRequestUrlModifier::from_enum(2, value))
+                    (2, RetainedRequestUrlModifier::ReferrerPolicy(value))
                 } else {
                     return None;
                 };
-                let modifier_bit = 1 << modifier_type;
-                if seen_modifier_types & modifier_bit != 0 {
+                if modifiers[slot].replace(modifier).is_some() {
                     return None;
                 }
-                seen_modifier_types |= modifier_bit;
-                modifiers.push(modifier);
             }
-            modifiers.sort_by_key(RetainedRequestUrlModifier::modifier_type);
+            let modifiers = modifiers.into_iter().flatten().collect();
             (url, url_type, modifiers)
         }
         _ => return None,
@@ -1075,7 +1091,9 @@ pub(crate) fn context_allows_tree_counting_functions(context: &ParseContext) -> 
     let contexts = context.value_contexts.as_slice();
     !contexts.iter().any(|value_context| {
         value_context.kind == FfiValueParsingContextKind::Descriptor
-            || (value_context.kind == FfiValueParsingContextKind::Special && matches!(value_context.value, 0..=2))
+            || value_context.is_special(SpecialContext::CanvasContextGenericValue)
+            || value_context.is_special(SpecialContext::DOMMatrixInitString)
+            || value_context.is_special(SpecialContext::MediaCondition)
     })
 }
 
@@ -3984,7 +4002,8 @@ pub(crate) fn context_allows_random_functions(context: &ParseContext) -> bool {
     let value_contexts = context.value_contexts.as_slice();
 
     if value_contexts.first().is_some_and(|value_context| {
-        value_context.kind == FfiValueParsingContextKind::Special && matches!(value_context.value, 0 | 3)
+        value_context.is_special(SpecialContext::CanvasContextGenericValue)
+            || value_context.is_special(SpecialContext::OnScreenCanvasContextFontValue)
     }) {
         return false;
     }
@@ -6759,15 +6778,6 @@ pub fn parse_css_value(context: &ParseContext, property_id: u16, values: &[Compo
 
 pub use libweb_css_syntax::component_value::component_values_from_source;
 
-/// The result category returned through the value-parser FFI.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FfiParseStatus {
-    Parsed,
-    Invalid,
-    NotHandled,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum FontDescriptorKind {
     FamilyName,
@@ -6832,7 +6842,7 @@ pub(super) fn declaration_value_with_source(source: TokenizerInput<'_>) -> Optio
     Some((consume_a_list_of_component_values(tokens).ok()?, text))
 }
 
-/// Parses an attribute value as a value of the property `property_id`, as C++'s parse_css_value() does with the parsing
+/// Parses an attribute value as a value of the property `property_id`, with the parsing
 /// params of a document, which is in quirks mode or not, for an SVG presentation attribute or not.
 pub fn parse_attribute_as_css_value(
     in_quirks_mode: bool,
@@ -6871,6 +6881,36 @@ pub fn parse_standalone_property_value(
     let context = ParseContext {
         in_quirks_mode,
         is_svg_presentation_attribute,
+        value_contexts: ak::Span::new(&value_contexts),
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    match parse_css_value_from_source(&context, property_id, source) {
+        ParseOutcome::Parsed(value) => Some(value),
+        ParseOutcome::Invalid | ParseOutcome::NotHandled => None,
+    }
+}
+
+/// Parses the text as a value of the property, by the rules of the special context.
+pub fn parse_property_value_in_special_context(
+    special_context: SpecialContext,
+    property_id: u16,
+    source: TokenizerInput<'_>,
+) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let special = FfiValueParsingContext::special(special_context);
+    let value_contexts = [
+        special,
+        FfiValueParsingContext {
+            kind: FfiValueParsingContextKind::Property,
+            value: property_id,
+            ..special
+        },
+    ];
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
         value_contexts: ak::Span::new(&value_contexts),
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
@@ -6920,34 +6960,6 @@ pub fn parse_svg_presentation_attribute_as_css_type(value_types: &[u8], source: 
         // NB: This is the range of a single precision float.
         parse_entire_css_primitive_values(&context, value_type, &values, f64::from(f32::MIN), f64::from(f32::MAX))
     })
-}
-
-/// Tries the Rust value parser and returns a strong StyleValueData reference
-/// on success. A null return is disambiguated by `out_status`.
-///
-/// # Safety
-/// The pointers `context` holds must remain readable for their accompanying lengths during this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_parse_css_value(
-    context: Option<&ParseContext>,
-    property_id: u16,
-    source: FfiUtf16View,
-    out_status: Option<&mut FfiParseStatus>,
-) -> *const c_void {
-    let Some(out_status) = out_status else {
-        return std::ptr::null();
-    };
-    let (Some(context), Some(source)) = (context, source.units()) else {
-        *out_status = FfiParseStatus::NotHandled;
-        return std::ptr::null();
-    };
-    let (status, value) = match parse_css_value_from_source(context, property_id, source) {
-        ParseOutcome::Parsed(value) => (FfiParseStatus::Parsed, StyleValueArc::into_raw(value).cast()),
-        ParseOutcome::Invalid => (FfiParseStatus::Invalid, std::ptr::null()),
-        ParseOutcome::NotHandled => (FfiParseStatus::NotHandled, std::ptr::null()),
-    };
-    *out_status = status;
-    value
 }
 
 /// A pixel length or a percentage of a margin of an IntersectionObserver, as its [[rootMargin]] and [[scrollMargin]]
@@ -7788,14 +7800,14 @@ mod tests {
         } = &*url_payload;
         assert_eq!(url.ascii_bytes(), b"font.woff2");
         assert_eq!(*url_type, 1);
-        assert_eq!(
-            modifiers
-                .as_slice()
-                .iter()
-                .map(RetainedRequestUrlModifier::modifier_type)
-                .collect::<Vec<_>>(),
-            [0, 1, 2]
-        );
+        assert!(matches!(
+            modifiers.as_slice(),
+            [
+                RetainedRequestUrlModifier::CrossOrigin(_),
+                RetainedRequestUrlModifier::Integrity(_),
+                RetainedRequestUrlModifier::ReferrerPolicy(_)
+            ]
+        ));
 
         let duplicate = component("url(\"a\" integrity(\"one\") integrity(\"two\"))");
         assert!(parse_url_value(&context(), &duplicate).is_none());
@@ -8334,12 +8346,7 @@ mod tests {
     fn rejects_random_in_canvas_colors() {
         let random_function_index = RandomFunctionIndex::default();
         let value_contexts = [
-            FfiValueParsingContext {
-                kind: FfiValueParsingContextKind::Special,
-                value: 0,
-                secondary_value: 0,
-                name: FfiUtf16View::default(),
-            },
+            FfiValueParsingContext::special(SpecialContext::CanvasContextGenericValue),
             FfiValueParsingContext {
                 kind: FfiValueParsingContextKind::Property,
                 value: property_id::COLOR,

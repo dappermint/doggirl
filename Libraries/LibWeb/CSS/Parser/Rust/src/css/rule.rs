@@ -10,7 +10,6 @@ use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::DeclarationBlock;
 use crate::css::descriptor_block::FfiDescriptorBlock;
-use crate::css::ffi_support::{OwnedArc, OwnedRc, RcRef};
 use crate::css::font_feature_values::FontFeatureValuesRule;
 use crate::css::font_palette_values::FfiFontPaletteValues;
 use crate::css::function_signature::FunctionSignature;
@@ -163,6 +162,7 @@ thread_local! {
 }
 
 pub struct NativeRuleList {
+    namespaces: RefCell<Option<Option<Arc<NativeNamespaceContext>>>>,
     rules: RefCell<Option<Vec<Rc<NativeRule>>>>,
     exposed_rules: RefCell<ExposedRules>,
     identity_base: Cell<u64>,
@@ -559,6 +559,7 @@ impl NativeRuleList {
         if !has_imports {
             return;
         }
+        self.namespaces.take();
         self.materialized_rules_mut().retain(|rule| {
             if rule.rule_type == NativeRuleType::Import {
                 rule.set_parent(Weak::new());
@@ -587,6 +588,9 @@ impl NativeRuleList {
         if rule.nesting_parent().is_some() {
             rule.bind_nesting();
         }
+        if rule.rule_type == NativeRuleType::Namespace {
+            self.namespaces.take();
+        }
         self.materialized_rules_mut().insert(index, rule);
     }
 
@@ -609,29 +613,37 @@ impl NativeRuleList {
             if index > rules.len() {
                 return RuleInsertionResult::IndexSizeError;
             }
-            let before = &rules[..index];
-            let after = &rules[index..];
-            let import_after = after.iter().any(|rule| rule.rule_type == NativeRuleType::Import);
+            use NativeRuleType::{Import, LayerStatement, Namespace};
+            // "Any @import rules must precede all other valid at-rules and style rules in a style sheet (ignoring
+            // @charset and @layer statement rules) and must not have any other valid at-rules or style rules between it
+            // and previous @import rules, or else the @import rule is invalid."
+            // https://drafts.csswg.org/css-cascade-5/#at-import
+            // NB: Every list is in that order already, so the nearest rules on each side tell if it stays so.
+            let (before, after) = rules.split_at(index);
+            let previous = before.last().map(|rule| rule.rule_type);
+            let follows_only_layer_statements = || before.iter().rev().all(|rule| rule.rule_type == LayerStatement);
+            let next_ordered = after
+                .iter()
+                .map(|rule| rule.rule_type)
+                .find(|&kind| kind != LayerStatement)
+                .filter(|kind| matches!(kind, Import | Namespace));
+            let is_before_leading_layer_statement = next_ordered.is_some() && after[0].rule_type == LayerStatement;
             let disallowed = match rule_type {
-                NativeRuleType::LayerStatement => false,
-                NativeRuleType::Import => before
-                    .iter()
-                    .any(|rule| !matches!(rule.rule_type, NativeRuleType::Import | NativeRuleType::LayerStatement)),
-                NativeRuleType::Namespace => {
-                    import_after
-                        || before.iter().any(|rule| {
-                            !matches!(
-                                rule.rule_type,
-                                NativeRuleType::Import | NativeRuleType::Namespace | NativeRuleType::LayerStatement
-                            )
-                        })
+                LayerStatement => next_ordered.is_some() && !follows_only_layer_statements(),
+                Import => {
+                    is_before_leading_layer_statement || (previous != Some(Import) && !follows_only_layer_statements())
                 }
-                _ => import_after || after.iter().any(|rule| rule.rule_type == NativeRuleType::Namespace),
+                Namespace => {
+                    is_before_leading_layer_statement
+                        || next_ordered == Some(Import)
+                        || (!matches!(previous, Some(Import | Namespace)) && !follows_only_layer_statements())
+                }
+                _ => next_ordered.is_some(),
             };
             // If new rule cannot be inserted into list at the zero-indexed position index due to
             // constraints specified by CSS, then throw a HierarchyRequestError exception.
             if disallowed
-                || (nested && matches!(rule_type, NativeRuleType::Import | NativeRuleType::Namespace))
+                || (nested && matches!(rule_type, Import | Namespace))
                 || (self.is_in_style_rule() && !rule_type_is_allowed_in_style_rules(rule_type))
             {
                 return RuleInsertionResult::HierarchyRequestError;
@@ -653,6 +665,9 @@ impl NativeRuleList {
 
     pub fn remove(&self, index: usize) {
         let rule = self.materialized_rules_mut().remove(index);
+        if rule.rule_type == NativeRuleType::Namespace {
+            self.namespaces.take();
+        }
         let was_nested = rule.nesting_parent().is_some();
         rule.set_parent(Weak::new());
         // NB: A rule taken out of a style rule or `@scope` names neither with `&` any more.
@@ -680,6 +695,7 @@ impl NativeRuleList {
     }
 
     pub fn clear(&self) {
+        self.namespaces.take();
         if let Some(rules) = self.rules.replace(Some(Vec::new())) {
             for rule in rules {
                 rule.set_parent(Weak::new());
@@ -698,6 +714,7 @@ impl NativeRuleList {
             media_results: Rc::default(),
             import_media: Rc::default(),
             rules: RefCell::new(None),
+            namespaces: RefCell::default(),
             exposed_rules: RefCell::default(),
             owner: RefCell::new(Weak::new()),
             parsed_source: RefCell::new(Some(ParsedRuleList::root(parsed))),
@@ -710,6 +727,7 @@ impl NativeRuleList {
             media_results: self.media_results.clone(),
             import_media: self.import_media.clone(),
             rules: RefCell::new(None),
+            namespaces: RefCell::default(),
             exposed_rules: RefCell::default(),
             owner: RefCell::new(Weak::new()),
             parsed_source: RefCell::new(Some(parsed)),
@@ -772,7 +790,7 @@ impl NativeRuleList {
         let mut namespaces = Vec::new();
         let _ = self.visit_rules(&mut |rule| {
             match rule.rule_type() {
-                NativeRuleType::Import => {}
+                NativeRuleType::Import | NativeRuleType::LayerStatement => {}
                 NativeRuleType::Namespace => namespaces.push(rule.namespace().unwrap()),
                 _ => return std::ops::ControlFlow::Break(()),
             }
@@ -790,6 +808,7 @@ impl NativeRuleList {
     pub fn new(rules: Vec<Rc<NativeRule>>, parsed_source: Option<Arc<ParsedStyleSheet>>) -> Rc<Self> {
         Rc::new(Self {
             rules: RefCell::new(Some(rules)),
+            namespaces: RefCell::default(),
             exposed_rules: RefCell::default(),
             identity_base: Cell::new(0),
             media_results: Rc::default(),
@@ -873,41 +892,24 @@ impl NativeNamespaceContext {
 }
 
 impl NativeRuleList {
-    pub(crate) fn namespace_context(&self) -> Option<Arc<NativeNamespaceContext>> {
+    pub fn namespace_context(&self) -> Option<Arc<NativeNamespaceContext>> {
+        if let Some(context) = self.namespaces.borrow().as_ref() {
+            return context.clone();
+        }
         let (mut prefixes, mut uris) = (Vec::new(), Vec::new());
         self.for_each_namespace(|namespace| {
             prefixes.push(namespace.prefix.clone());
             uris.push(namespace.uri.clone());
         });
-        (!prefixes.is_empty()).then(|| {
+        let context = (!prefixes.is_empty()).then(|| {
             Arc::new(NativeNamespaceContext {
                 prefixes: prefixes.into(),
                 uris: uris.into(),
             })
-        })
+        });
+        self.namespaces.replace(Some(context.clone()));
+        context
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_namespace_context(list: &NativeRuleList) -> *const NativeNamespaceContext {
-    list.namespace_context().map_or(std::ptr::null(), Arc::into_raw)
-}
-
-/// # Safety
-/// Context must be null or an owned reference returned by this module.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_namespace_context_retain(
-    context: *const NativeNamespaceContext,
-) -> *const NativeNamespaceContext {
-    if !context.is_null() {
-        unsafe { Arc::increment_strong_count(context) };
-    }
-    context
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_namespace_context_release(context: OwnedArc<NativeNamespaceContext>) {
-    drop(context);
 }
 
 static NEXT_RULE_IDENTITY: AtomicU64 = AtomicU64::new(1);
@@ -916,16 +918,6 @@ fn reserve_rule_identities(count: u64) -> u64 {
     NEXT_RULE_IDENTITY
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(count))
         .expect("rule identity overflow")
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_retain(rule: RcRef<'_, NativeRule>) -> *const NativeRule {
-    Rc::into_raw(rule.to_rc())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_release(rule: OwnedRc<NativeRule>) {
-    drop(rule);
 }
 
 /// The function rule `rule` is, or is inside, or null.
@@ -948,11 +940,6 @@ pub fn containing_function(rule: &NativeRule) -> *const NativeRule {
 pub enum FfiRuleTraversalOrder {
     Preorder,
     Postorder,
-}
-
-/// Whether the rule is a style rule that holds no rule.
-pub fn is_style_rule_without_child_rules(rule: &NativeRule) -> bool {
-    rule.rule_type == NativeRuleType::Style && rule.children.get().is_none_or(|children| children.is_empty())
 }
 
 fn rule_external_memory_size(rule: &NativeRule) -> usize {
@@ -986,38 +973,6 @@ fn rule_external_memory_size(rule: &NativeRule) -> usize {
     size_of::<NativeRule>().saturating_add(payload_size)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_source_text(list: &NativeRuleList, has_text: &mut bool) -> usize {
-    let text = list.source_text();
-    *has_text = text.is_some();
-    text.unwrap_or_default().into_raw()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_create() -> *const NativeRuleList {
-    Rc::into_raw(NativeRuleList::new(Vec::new(), None))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_retain(list: RcRef<'_, NativeRuleList>) -> *const NativeRuleList {
-    Rc::into_raw(list.to_rc())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_release(list: OwnedRc<NativeRuleList>) {
-    drop(list);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_count(list: &NativeRuleList) -> usize {
-    list.len()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_at(list: &NativeRuleList, index: usize) -> *const NativeRule {
-    Rc::as_ptr(&list.rule_at(index))
-}
-
 pub fn rule_list_identity_at(list: &NativeRuleList, index: usize) -> u64 {
     if let Some(rules) = list.rules.borrow().as_ref() {
         return rules[index].identity;
@@ -1039,17 +994,6 @@ pub enum RuleInsertionResult {
     IndexSizeError,
     HierarchyRequestError,
     InvalidStateError,
-}
-
-/// https://drafts.csswg.org/cssom/#insert-a-css-rule
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_insert_css_rule(
-    list: &NativeRuleList,
-    index: usize,
-    rule: RcRef<'_, NativeRule>,
-    nested: bool,
-) -> RuleInsertionResult {
-    list.insert_css_rule(index, rule.to_rc(), nested)
 }
 
 /// Whether a rule of the type can be nested in a style rule, directly or in the rules that can be.

@@ -13,6 +13,7 @@
 #include <AK/ByteString.h>
 #include <AK/InsertionSort.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/Queue.h>
 #include <AK/ScopeGuard.h>
 #include <AK/TemporaryChange.h>
 #include <AK/Utf16String.h>
@@ -92,9 +93,7 @@
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
-#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/XHR/FormData.h>
 #include <LibWebCommon/CSS/SystemColor.h>
@@ -148,6 +147,7 @@ extern "C" {
 void web_html_inform_the_navigation_api_about_aborting_navigation(LocalNavigable*);
 void web_html_local_navigable_navigate_to_a_fragment(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, u8 user_involvement, DOM::Element* source_element, ReadonlyBytes const* navigation_api_state, FlatPtr raw_navigation_id, NavigationAPIMethodTracker*, URL::FFI::FfiOrigin const* initiator_origin);
 void web_html_local_navigable_begin_navigation(LocalNavigable*, FfiPreparedNavigation const*);
+void web_html_listen_for_go_back(DOM::Document&);
 void web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, URL::FFI::FfiOrigin const* initiator_origin, SourceSnapshotParams*, SandboxingFlagSet source_sandboxing_flags, TargetSnapshotParams const*, u8 user_involvement, DOM::RustFFI::CspNavigationType, FlatPtr raw_navigation_id);
 }
 
@@ -1082,6 +1082,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
         document->set_navigable(this);
     update_force_dark_for_active_document();
     set_needs_to_record_display_list();
+    invalidate_cached_background_darkness();
 
     VERIFY(m_local_core.active_session_history_entry);
     Optional<UniqueNodeID> document_id;
@@ -1373,32 +1374,6 @@ static RejectedCertificateKind rejected_certificate_kind(LocalNavigable& navigab
     return RejectedCertificateKind::None;
 }
 
-// Script cannot tell whether to go back or open about:blank: history.length includes forward entries,
-// and the error page's opaque origin disables the Navigation API.
-static void add_go_back_listener(DOM::Document& document)
-{
-    auto button_id = "go-back"_utf16;
-    auto* button = const_cast<DOM::Node*>(DOM::RustFFI::rust_dom_get_element_by_id(&document, button_id.raw_identity()));
-    if (!button)
-        return;
-    auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, DOM::Event*) {
-        auto navigable = document.navigable();
-        if (!navigable || !navigable->active_document_is(document))
-            return;
-        if (document.history()->index() > 0) {
-            document.page().history_executor().traverse_the_history_by_delta(-1, document);
-            return;
-        }
-        MUST(navigable->navigate({
-            .url = URL::about_blank(),
-            .source_document = document,
-            .history_handling = Bindings::NavigationHistoryBehavior::Replace,
-            .user_involvement = UserNavigationInvolvement::Activation,
-        }));
-    }));
-    button->add_event_listener(UIEvents::EventNames::click, *callback, {});
-}
-
 static void populate_navigation_error_document(GC::Ref<DOM::Document> document, NavigationParams const& navigation_params, URL::URL const& url, Utf16String const& error_message)
 {
     auto const& page = navigation_params.navigable->page();
@@ -1422,10 +1397,10 @@ static void populate_navigation_error_document(GC::Ref<DOM::Document> document, 
         : error_page.release_value();
     document->set_deferred_parser_start(GC::create_function(document->heap(), GC::captures(document, move(error_html), offer_to_trust_certificate), [](auto& document_ref, auto& error_html, auto& offer_to_trust_certificate) {
         auto& document = *document_ref;
-        auto scripting_mode = document.is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
-        auto parser = HTMLParser::create_from_byte_string(document, error_html, scripting_mode, "utf-8"sv);
+        document.set_encoding("UTF-8"_utf16);
+        auto parser = HTMLParser::create_with_uncertain_encoding(document, error_html.bytes());
         parser->run();
-        add_go_back_listener(document);
+        web_html_listen_for_go_back(document);
 
         // FIXME: Directly calling parser->the_end results in a deadlock, because it waits for the warning image to load.
         //        However the response is never processed when parser->the_end is called.
@@ -1837,6 +1812,7 @@ void web_html_local_navigable_save_persisted_state(LocalNavigable*);
 void web_html_local_navigable_finalize_a_same_document_navigation(LocalNavigable*, SessionHistoryEntry* target_entry, SessionHistoryEntry* entry_to_replace, HistoryHandlingBehavior, u8 user_involvement, SessionHistoryEntry* previous_entry, SameDocumentNavigationKind);
 void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable*, SessionHistoryEntry* reloading_entry, ReadonlyBytes const* navigation_api_state, u8 user_involvement);
 bool web_html_navigable_is_of_an_svg_page(LocalNavigable*);
+bool web_html_document_viewport_size_in_device_pixels(DOM::Document const&, Gfx::IntSize*);
 void web_html_snapshot_target_snapshot_params(LocalNavigable*, TargetSnapshotParams*);
 bool web_html_is_fetch_scheme(ReadonlyBytes);
 XHR::FormData* web_html_prepared_navigation_create_form_data(PreparedNavigation const*);
@@ -1886,6 +1862,16 @@ void web_html_local_navigable_apply_the_reload_history_step(LocalNavigable* navi
 bool web_html_navigable_is_of_an_svg_page(LocalNavigable* navigable)
 {
     return navigable->active_browsing_context()->page().client().is_svg_page_client();
+}
+
+bool web_html_document_viewport_size_in_device_pixels(DOM::Document const& document, Gfx::IntSize* size)
+{
+    auto navigable = document.navigable();
+    auto const* local_navigable = navigable ? as_if<LocalNavigable>(*navigable) : nullptr;
+    if (!local_navigable)
+        return false;
+    *size = local_navigable->viewport_size_in_device_pixels();
+    return !size->is_empty();
 }
 
 void web_html_snapshot_target_snapshot_params(LocalNavigable* navigable, TargetSnapshotParams* target_snapshot_params)
@@ -2026,7 +2012,6 @@ GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page>, RemoteNavig
         navigable->set_container(container);
     } else {
         navigable->m_root_container_state = remote_navigable.replicated_state().container;
-        navigable->set_parent_compositor_context(as<RemoteNavigable>(*parent_navigable).compositor_context_id());
         navigable->m_force_dark_enabled = page.force_dark_for_local_roots();
     }
 
@@ -2064,12 +2049,6 @@ void LocalNavigable::initialize_stand_in(RemoteNavigable& remote_navigable, Sess
     browsing_context->window_proxy()->set_remote_window_over_provisional_window(remote_navigable.active_window());
     m_provisional_for = remote_navigable;
     remote_navigable.set_provisional_navigable(*this);
-}
-
-void LocalNavigable::set_parent_compositor_context(Optional<Web::CompositorContextId> parent_context_id)
-{
-    if (has_compositor_context())
-        compositor_context().set_parent_context(parent_context_id);
 }
 
 CSSPixelRect LocalNavigable::to_page_rect(CSSPixelRect const& a_rect)
@@ -2164,6 +2143,8 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
 
     auto previous_viewport_size = m_viewport_size;
     m_viewport_size = size;
+    if (previous_viewport_size != size)
+        invalidate_cached_background_darkness();
 
     if (has_compositor_context()) {
         compositor_context().viewport_size_updated(
@@ -2694,21 +2675,13 @@ void LocalNavigable::stop_loading()
     document->abort_a_document_and_its_descendants();
 }
 
-void LocalNavigable::clear_parent_compositor_context()
-{
-    if (has_compositor_context())
-        compositor_context().set_parent_context({});
-}
-
 void LocalNavigable::destroy_compositor_context()
 {
-    clear_parent_compositor_context();
     m_compositor_context.clear();
 }
 
 OwnPtr<Compositor::CompositorContextHandle> LocalNavigable::take_compositor_context()
 {
-    clear_parent_compositor_context();
     return move(m_compositor_context);
 }
 
@@ -2719,12 +2692,8 @@ void LocalNavigable::repaint_after_compositor_process_reconnect()
 
     if (has_compositor_context()) {
         if (auto parent = this->parent()) {
-            if (auto* local_parent = as_if<LocalNavigable>(*parent)) {
-                if (local_parent->has_compositor_context())
-                    compositor_context().set_parent_context(local_parent->compositor_context().id());
-            } else {
-                compositor_context().set_parent_context(as<RemoteNavigable>(*parent).compositor_context_id());
-            }
+            if (auto* local_parent = as_if<LocalNavigable>(*parent); local_parent && local_parent->has_compositor_context())
+                compositor_context().set_parent_context(local_parent->compositor_context().id());
         }
         compositor_context().viewport_size_updated(
             viewport_size_in_device_pixels(),
@@ -2973,21 +2942,19 @@ static bool visible_page_background_is_dark(DOM::Document const& document, Layou
             dark_samples |= samples & ~image_samples;
     };
 
-    // A fixed box can cover the viewport even inside a collapsed wrapper. Search breadth-first so a deep subtree
-    // can't exhaust the budget before we reach the other wrappers near the root.
-    static constexpr size_t box_budget = 256;
-    size_t visited_boxes = 0;
-    Vector<Layout::Node const*, 32> queue { viewport };
-    for (size_t index = 0; index < queue.size() && visited_boxes < box_budget; ++index) {
-        for (auto const* child = queue[index]->first_child(); child && visited_boxes < box_budget; child = child->next_sibling()) {
+    Queue<Layout::Node const*, 32> queue;
+    if (auto const* first_child = viewport->first_child())
+        queue.enqueue(first_child);
+    while (!queue.is_empty()) {
+        for (auto const* child = queue.dequeue(); child; child = child->next_sibling()) {
             if (!child->is_box() && !child->is_inline_node())
                 continue;
-            ++visited_boxes;
             auto const& box = as<Layout::NodeWithStyle>(*child);
             if (box.opacity() != 1 || Layout::RustFFI::layout_row_has_css_transform(box.document_host(), Layout::Node::slot_id(&box))
                 || Layout::RustFFI::layout_row_alters_what_it_paints(box.document_host(), Layout::Node::slot_id(&box)))
                 continue;
-            queue.append(&box);
+            if (auto const* first_child = box.first_child())
+                queue.enqueue(first_child);
             if (!box.is_box())
                 continue;
             auto color = box.background_color();
@@ -3441,8 +3408,12 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame)
     page().prepare_canvas_contexts_for_compositing();
     auto navigables = hosted_inclusive_descendant_navigables();
     for (auto& navigable : navigables.in_reverse()) {
-        if (navigable.ptr() != this)
-            navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
+        if (navigable.ptr() == this)
+            continue;
+        // NB: A document whose rendering a view transition suppresses goes on showing the frame it painted before.
+        if (auto document = navigable->active_document(); document && document->rendering_suppression_for_view_transitions())
+            continue;
+        navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::ProcessScreenshot);
     }
 
     // A transport that has closed leaves no connection behind, possibly before the page hears of the loss.

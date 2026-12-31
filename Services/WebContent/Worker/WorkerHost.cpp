@@ -16,7 +16,6 @@
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/MessageEvent.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -53,14 +52,7 @@ void WorkerHost::terminate()
 // https://whatpr.org/html/12837/workers.html#run-a-worker-from-a-main-script-response
 void WorkerHost::run_closing_steps()
 {
-    // 16. Clear the worker global scope's map of active timers.
-    Web::HTML::clear_map_of_active_timers(Web::HTML::relevant_settings_object(*m_worker_global_scope));
-
-    // NB: The connection of an EventSource goes with the worker.
-    Web::HTML::forcibly_close_all_event_sources(Web::HTML::relevant_settings_object(*m_worker_global_scope));
-
-    // 17. Disentangle all the ports in the list of the worker's ports.
-    Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_worker_global_scope));
+    Web::HTML::run_closing_steps_of_worker(Web::HTML::relevant_settings_object(*m_worker_global_scope));
 
     // 18. Empty worker global scope's owner set.
     m_worker_global_scope->clear_owner_set();
@@ -408,22 +400,8 @@ void WorkerHost::connect_shared_worker_impl(Web::HTML::TransferDataEncoder messa
     // 11.5.6. Entangle outsidePort and insidePort.
     auto inside_port = Web::HTML::MessagePort::create_from_transfer(*m_inside_settings, move(message_port_data));
 
-    // 11.5.7. Queue a global task on the DOM manipulation task source given workerGlobalScope to
-    //         fire an event named connect at workerGlobalScope, using MessageEvent, with the data
-    //         attribute initialized to the empty string, the ports attribute initialized to a new
-    //         frozen array containing only insidePort, and the source attribute initialized to
-    //         insidePort.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_settings_object(*m_worker_global_scope), GC::create_function(GC::Heap::the(), GC::captures(GC::Root { *m_worker_global_scope }, inside_port), [](auto& worker_global_scope, auto& inside_port) {
-        auto& settings_object = Web::HTML::relevant_settings_object(*worker_global_scope);
-        Web::HTML::TemporaryExecutionContext const context(settings_object);
-
-        Web::HTML::MessageEventInit event_init {};
-        event_init.ports.append(inside_port);
-        event_init.source = inside_port;
-
-        auto message_event = Web::HTML::create_message_event(Web::HTML::EventNames::connect, event_init);
-        worker_global_scope->dispatch_event(message_event);
-    }));
+    // NB: This is step 11.5.7, see Libraries/LibWeb/Bindings/Rust/src/html/worker_global_scope.rs.
+    m_worker_global_scope->queue_a_connect_event(inside_port);
 
     // 11.5.8. Append the relevant owner to add given outsideSettings to workerGlobalScope's owner set.
     if (should_append_owner == ShouldAppendOwner::Yes) {

@@ -447,6 +447,15 @@ impl BinaryOp {
     }
 }
 
+/// A branch on an int32 comparison before branch fusion.
+pub struct Int32Branch {
+    pub comparison: Comparison,
+    pub lhs: NodeId,
+    pub rhs: NodeId,
+    pub if_true: BlockId,
+    pub if_false: BlockId,
+}
+
 /// A comparison of two operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
@@ -577,7 +586,8 @@ define_ops! {
     ///
     /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`, `CheckObjectOrNull`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`, `CheckNonNegativeInt32`,
+    /// `CheckTypedArrayLength`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -880,6 +890,9 @@ define_ops! {
         /// The `Repr::Int32` input 0, checked to be nonnegative. Exits with
         /// `ExitKind::Overflow` for unsigned counts above i32::MAX.
         CheckNonNegativeInt32,
+        /// The cached typed array length, checked to be positive as an int32.
+        /// A zero may also mean the getter has to compute the length.
+        CheckTypedArrayLength,
         /// The `Repr::Int32` input 0, the bits of a uint32, checked to be an
         /// int32 too. Exits with `ExitKind::NotInt32`: this is what a
         /// `CheckFloat64Int32` of the double of the uint32 checks.
@@ -938,6 +951,8 @@ define_ops! {
         /// `Repr::Int32` count input 1 (as an unsigned number) from here on.
         /// Exits with `ExitKind::OutOfBounds` where it is not.
         CheckBounds,
+        /// Exits unless the unsigned limit (input 0) is at most the unsigned count (input 1).
+        CheckLoopLimit,
         /// Like `CheckBounds`, with two counts, the `Repr::Int32` inputs 1 and
         /// 2, which the index must both be below.
         CheckBothBounds,
@@ -2697,6 +2712,51 @@ impl<'z> Graph<'z> {
             (Op::Constant(bits), Some(Repr::Int32)) => Some((*bits as u32).cast_signed()),
             _ => None,
         }
+    }
+
+    /// The comparison a block branches on and its unrefined operands.
+    pub fn int32_branch(&self, block: BlockId) -> Option<Int32Branch> {
+        let control = self.control(block);
+        let Op::Branch {
+            condition: BranchCondition::Bool,
+            if_true,
+            if_false,
+        } = control.op
+        else {
+            return None;
+        };
+        let compare = self.node(self.unrefined(control.inputs[0]));
+        let Op::Int32Compare { comparison } = compare.op else {
+            return None;
+        };
+        Some(Int32Branch {
+            comparison,
+            lhs: self.unrefined(compare.inputs[0]),
+            rhs: self.unrefined(compare.inputs[1]),
+            if_true,
+            if_false,
+        })
+    }
+
+    /// By how much `next` changes the phi `phi`, if that is a constant, and
+    /// whether the change exits on overflow.
+    pub fn int32_step(&self, phi: NodeId, next: NodeId) -> Option<(i64, bool)> {
+        let node = self.node(self.unrefined(next));
+        let (op, exits_on_overflow) = match node.op {
+            Op::Int32Binary { op } => (op, true),
+            Op::Int32WrappingBinary { op } => (op, false),
+            _ => return None,
+        };
+        if self.unrefined(node.inputs[0]) != phi {
+            return None;
+        }
+        let constant = i64::from(self.int32_constant(node.inputs[1])?);
+        let step = match op {
+            BinaryOp::Add => constant,
+            BinaryOp::Sub => -constant,
+            _ => return None,
+        };
+        (step != 0).then_some((step, exits_on_overflow))
     }
 
     /// The value `id` refines, through any number of refinements (see

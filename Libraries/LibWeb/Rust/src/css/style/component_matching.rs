@@ -98,6 +98,9 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                         }
                     }
                 }
+                // NB: The `:only-child` of a view transition pseudo-element describes the element of the view transition
+                //     tree that stands for it, which its cascade tests.
+                CompoundTarget::Transparent if selector.targets_only_child_view_transition_pseudo_element() => {}
                 // NB: The parser restricts these suffixes to logical combinations of empty lists,
                 //     so their result is independent of the originating element.
                 CompoundTarget::Transparent
@@ -1324,10 +1327,12 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                     .subject
                     .text_matches(node, pseudo_class.identifier_identity, pseudo_class.is_negated))
             }
-            Pc::State => {
+            Pc::State | Pc::ActiveViewTransitionType => {
                 let row = self.subject.row(node)?;
-                Ok(!pseudo_class.identifier_identity.is_none()
-                    && self.subject.has_custom_state(row, pseudo_class.identifier_identity))
+                Ok(pseudo_class
+                    .custom_states
+                    .iter()
+                    .any(|&state| self.subject.has_custom_state(row, state)))
             }
             Pc::Heading => {
                 let row = self.subject.row(node)?;

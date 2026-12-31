@@ -326,6 +326,14 @@ pub enum DomPaintFact {
     /// https://drafts.csswg.org/css-ui/#devolvable
     DevolvableWidget = 1 << 4,
     Placeholder = 1 << 5,
+    /// The node is the element that stands for a ::view-transition. Its containing block is the snapshot containing
+    /// block, so its box stays where the viewport is as the document scrolls, as a fixed positioned box does.
+    /// https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block
+    ViewTransitionLayer = 1 << 6,
+    /// The node is an element that is captured in a view transition, which the page neither paints nor hit tests: the
+    /// view transition pseudo-elements show its captured image instead.
+    /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
+    CapturedInAViewTransition = 1 << 7,
 }
 
 #[cfg(test)]

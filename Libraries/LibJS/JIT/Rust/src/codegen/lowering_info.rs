@@ -464,6 +464,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::CheckTypedArray | Op::CheckDate => plain.with_temps(1),
         Op::CheckPropertyAbsenceCacheable => plain.with_temps(1),
         Op::CheckNonNegativeInt32
+        | Op::CheckTypedArrayLength
         | Op::CheckUint32IsInt32
         | Op::LoadTypedArrayLength
         | Op::LoadTypedArrayDataOffset
@@ -478,7 +479,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain.with_immediate(0)
         },
         Op::CheckTypedArrayStorage => plain,
-        Op::CheckBounds => plain.with_immediate(0).with_immediate(1),
+        Op::CheckBounds | Op::CheckLoopLimit => plain.with_immediate(0).with_immediate(1),
         Op::CheckBothBounds => plain.with_immediate(0),
         Op::LoadElementAt { kind } => plain.with_immediate(1).keeping_typed_array_alive(*kind),
         // The elements or the element address. Stores of integer and tagged constants store immediates.

@@ -70,6 +70,11 @@ Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransfer
 
 Request::~Request() = default;
 
+RefPtr<RequestClient> Request::client() const
+{
+    return m_client.strong_ref();
+}
+
 int Request::request_server_client_id() const
 {
     return m_client->request_server_client_id();
@@ -89,7 +94,9 @@ bool Request::stop(StopReason reason)
 
     tear_down();
 
-    if (had_active_request && on_stop)
+    // NB: The callback is only left if the owner hasn't been told that the request finished. RequestClient may have let go
+    //     of the request before that, since RequestServer can finish it while part of its body is still undelivered.
+    if (on_stop)
         on_stop();
     if (teardown)
         teardown(TeardownReason::Stopped);

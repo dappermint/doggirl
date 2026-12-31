@@ -14,6 +14,7 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libgc_api::visitor::EdgeStores;
 use libgc_api::{Trace, Visitor};
+use liburl_rust::Url;
 
 use super::decoded_image::DecodedImageDataRef;
 use super::image::CORS_SETTING_NO_CORS;
@@ -31,8 +32,8 @@ pub use crate::painting::vector_image_cache::FfiVectorImageKey;
 /// until it continues, and then run html::image::continue_image() with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageContinuation {
-    /// Once the node document is fully active, queue a microtask to continue "update the image data".
-    UpdateTheImageDataWhenFullyActive,
+    /// A microtask that continues "update the image data" now that the node document is fully active.
+    UpdateTheImageDataOnceFullyActive,
     /// A microtask, the rest of "update the image data" from its step 9.
     RestOfUpdateTheImageData,
     /// An element task that finishes presenting an image from the list of available images.
@@ -145,8 +146,45 @@ unsafe impl Trace for ImageContinuationState {
 /// The speculative fetch of the element that `entry` describes, whose URL is `url`.
 /// https://html.spec.whatwg.org/multipage/parsing.html#speculative-fetch
 pub struct SpeculativeFetch<'a> {
-    pub url: &'a liburl_rust::Url,
+    pub url: &'a Url,
     pub entry: &'a libweb_html_tokenizer::preload_scanner::PreloadScannerEntry<'a>,
+}
+
+/// How the fetch of the image of an element ended.
+#[derive(Clone, Copy, Trace)]
+pub enum ImageElementFetchEnd {
+    Loaded,
+    Failed,
+    Stopped,
+}
+
+/// The shared resource requests of documents, see Bindings/Rust/src/html/shared_resource_request.rs. None of these runs
+/// script, unless noted.
+pub struct SharedResourceRequestHooks {
+    /// The request of the document for the URL with the crossorigin state, a CORS_SETTING_*, which is made if the
+    /// document has none.
+    pub for_url: fn(document: &NodeCell, &Url, cors_setting: u8) -> SharedResourceRequestRef,
+    /// Whether the document still has the request as the one for its key, which a request that decodes an image from
+    /// the body of a response never is.
+    pub is_of_document: fn(document: &NodeCell, SharedResourceRequestRef) -> bool,
+    /// Fetches the image of the request for the element, unless something has already, and tells the element with
+    /// html::image_provider::image_fetch_ended() once the fetch ends, or right away if it has. That can run script.
+    pub fetch_image: fn(element: &NodeCell, SharedResourceRequestRef, fetch_id: u64),
+    /// Removes the callbacks for the fetch of the request that queue_continuation answered the id of.
+    pub remove_fetch_callbacks: fn(SharedResourceRequestRef, id: u64),
+    /// A new request that decodes the image that the embed element presents from the body of the response, or none if
+    /// its cross-origin resource policy blocks it.
+    ///
+    /// # Safety
+    ///
+    /// The response must be the live Fetch::Infrastructure::ResponseView of a response with a URL and a body.
+    pub create_from_embed_response:
+        unsafe fn(embed: &NodeCell, response: NonNull<c_void>) -> Option<SharedResourceRequestRef>,
+    /// Ends a request that decodes an image from the body of a response whose fetch was stopped or is no longer wanted.
+    /// Does nothing once the request has finished.
+    pub stop_response_body_fetch: fn(SharedResourceRequestRef),
+    /// Prunes the shared resource requests and the list of available images of the document.
+    pub prune_image_caches: fn(document: &NodeCell),
 }
 
 /// What a client set of the CSS image resources of a document tells its client.
@@ -166,7 +204,7 @@ pub trait ImageClient {
     fn image_did_update(&self, update: ImageUpdate<'_>);
 }
 
-/// Makes a client set of the CSS image resources `resources`, with one entry for each of `images`, which takes the
+/// Makes a client set of the CSS image resources of `document`, with one entry for each of `images`, which takes the
 /// resource of a url() image, or none. The set tells `client` when their image data changes, and tells it once the
 /// images of the first `paint_timing_count` entries are available to report to paint timing, but not of those that
 /// the set `previous` told of. Answers what names the set, and writes the image data each entry has so far to
@@ -174,10 +212,9 @@ pub trait ImageClient {
 ///
 /// # Safety
 ///
-/// `resources` must be the live CSS image resources of a live document, and `client` must stay live until the set
-/// is dropped.
+/// `client` must stay live until the set is dropped.
 pub type CreateImageClientSet = unsafe fn(
-    resources: NonNull<c_void>,
+    document: &NodeCell,
     client: NonNull<dyn ImageClient>,
     previous: Option<u64>,
     images: &[Option<&StyleValueData>],
@@ -192,8 +229,7 @@ pub struct ImageHooks {
     /// Adding the callbacks of a fetch that already failed runs FetchFailed right away, which fires an error event and
     /// so runs script. Queuing any other continuation runs no script.
     pub queue_continuation: fn(img: &NodeCell, ImageContinuation, ImageContinuationState) -> u64,
-    /// Removes the callbacks for the fetch of the request that queue_continuation answered the id of. Runs no script.
-    pub remove_fetch_callbacks: fn(SharedResourceRequestRef, id: u64),
+    pub shared_resource_requests: SharedResourceRequestHooks,
     /// Runs lazy load resumption steps, and answers whether they resumed fetching the image. Can run script.
     ///
     /// # Safety
@@ -236,12 +272,8 @@ pub struct ImageHooks {
     /// The element must be the one that registered as `registered` remembers.
     pub unregister_client: unsafe fn(client: &NodeCell, registered: &Cell<usize>),
     pub create_image_client_set: CreateImageClientSet,
-    /// Drops the client set that `id` names, which unregisters its entries.
-    ///
-    /// # Safety
-    ///
-    /// `resources` must be live CSS image resources.
-    pub drop_image_client_set: unsafe fn(resources: NonNull<c_void>, id: u64),
+    /// Drops the client set of `document` that `id` names, which unregisters its entries.
+    pub drop_image_client_set: fn(document: &NodeCell, id: u64),
 }
 
 /// What the bindings do for images. Some of the hooks can run script, so nothing borrowed from the tree may be held

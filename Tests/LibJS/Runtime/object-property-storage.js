@@ -84,6 +84,123 @@ test("holey arrays and arrays that go through dictionary storage", () => {
     expect(object[1]).toBe("b");
 });
 
+test("sparse indices and attributes survive growth, deletion and collection", () => {
+    const array = Array.from({ length: 1024 }, (_, i) => ({ i }));
+    delete array[1];
+    Object.defineProperty(array, 0, { value: "zero", writable: false, enumerable: false, configurable: false });
+    for (let i = 0; i < 2048; ++i) array[4096 * (i + 1)] = { i };
+    for (let i = 0; i < 2048; i += 2) delete array[4096 * (i + 1)];
+    array[4294967294] = "last";
+    array[4294967295] = "named";
+    gc();
+
+    expect(array.length).toBe(4294967295);
+    expect(array[0]).toBe("zero");
+    expect(1 in array).toBeFalse();
+    expect(array[1023].i).toBe(1023);
+    expect(4096 in array).toBeFalse();
+    expect(array[8192].i).toBe(1);
+    expect(array[4294967294]).toBe("last");
+    expect(Object.keys(array)).not.toContain("0");
+    expect(Reflect.set(array, "length", 0)).toBeFalse();
+    expect(array.length).toBe(1);
+    expect(array[0]).toBe("zero");
+    expect(4294967294 in array).toBeFalse();
+    expect(array[4294967295]).toBe("named");
+});
+
+test("growing and truncating past elements with different attributes", () => {
+    const array = [];
+    Object.defineProperty(array, 7, { value: 7, configurable: false, enumerable: true });
+    Object.defineProperty(array, 3, { value: 3, configurable: false });
+    Object.defineProperty(array, 9, { get: () => 99, configurable: true });
+    for (let i = 0; i < 2048; ++i) {
+        if (!(i in array)) array[i] = i;
+    }
+    expect(array[9]).toBe(99);
+    expect(Reflect.set(array, "7", 8)).toBeFalse();
+    expect(Reflect.set(array, "length", 2)).toBeFalse();
+    expect(array.length).toBe(8);
+    expect(9 in array).toBeFalse();
+    expect(Object.keys(array)).toEqual(["0", "1", "2", "4", "5", "6", "7"]);
+    array.push(8);
+    expect(array.pop()).toBe(8);
+    expect(Reflect.deleteProperty(array, "3")).toBeFalse();
+});
+
+test("enumerating own properties lists indices before names and skips holes", () => {
+    for (const object of [[], {}]) {
+        object.z = "first";
+        object[42] = "answer";
+        object[1] = undefined;
+        object[Symbol()] = "symbol";
+        object.a = "last";
+        expect(Object.keys(object)).toEqual(["1", "42", "z", "a"]);
+        expect(Object.values(object)).toEqual([undefined, "answer", "first", "last"]);
+
+        object[4294967294] = "far";
+        expect(Object.entries(object)).toEqual([
+            ["1", undefined],
+            ["42", "answer"],
+            ["4294967294", "far"],
+            ["z", "first"],
+            ["a", "last"],
+        ]);
+        Object.defineProperty(object, 42, { enumerable: false });
+        expect(Object.keys(object)).toEqual(["1", "4294967294", "z", "a"]);
+    }
+});
+
+test("array length follows indices and comes before other names", () => {
+    const symbol = Symbol();
+    const array = [1, , 3];
+    array[symbol] = true;
+    array.name = "array";
+    const proxy = new Proxy(array, {});
+
+    expect(Reflect.ownKeys(proxy)).toEqual(["0", "2", "length", "name", symbol]);
+    Object.defineProperty(array, 4000000000, { value: 42 });
+    const keys = ["0", "2", "4000000000", "length", "name", symbol];
+    expect(Reflect.ownKeys(array)).toEqual(keys);
+    expect(Reflect.ownKeys(proxy)).toEqual(keys);
+});
+
+test("indexed getters can change later properties during enumeration", () => {
+    const array = [1, 2, 3];
+    array.name = "before";
+    Object.defineProperty(array, 0, {
+        get() {
+            delete array[1];
+            array.name = "after";
+            return 42;
+        },
+    });
+    expect(Object.keys(array)).toEqual(["0", "1", "2", "name"]);
+    expect(array.name).toBe("before");
+    expect(Object.entries(array)).toEqual([
+        ["0", 42],
+        ["2", 3],
+        ["name", "after"],
+    ]);
+});
+
+test("spreading dense elements copies own indices and leaves holes alone", () => {
+    const source = [1, , 3];
+    source.name = "source";
+    Object.setPrototypeOf(source, { 1: "inherited" });
+
+    const copy = { a: 10, b: 20, ...source };
+    const merged = { 1: "kept", 2: "old", ...source };
+    const { 0: first, ...rest } = source;
+    source[2] = 4;
+    gc();
+
+    expect(copy).toEqual({ 0: 1, 2: 3, a: 10, b: 20, name: "source" });
+    expect(merged).toEqual({ 0: 1, 1: "kept", 2: 3, name: "source" });
+    expect(first).toBe(1);
+    expect(rest).toEqual({ 2: 3, name: "source" });
+});
+
 test("array storage replaced by array operations", () => {
     const array = Array.from({ length: 2000 }, (_, i) => ({ i }));
     gc();

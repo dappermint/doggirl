@@ -8,7 +8,6 @@ use crate::css::css_enums::keyword_from_ascii_case_insensitive;
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::{ParserString, ParserTokenKind, TextDetacher, TokenizerInput, tokenize_for_parser};
-use crate::css::ffi_support::{FfiUtf16View, OwnedArc};
 use crate::css::media_features::{MediaFeatureEnvironment, query_media_feature};
 use crate::css::parser::arbitrary_substitution::environment_variable;
 use crate::css::parser::component_value::{
@@ -19,7 +18,7 @@ use crate::css::parser::fonts_parser::{font_format_is_supported, font_tech_name_
 use crate::css::parser::syntax_parser::{at_rule_is_supported, supports_declaration_matches};
 use crate::css::parser::token_stream::TokenStream;
 use crate::css::parser::value_parser::{
-    FfiValueParsingContext, FfiValueParsingContextKind, NumericRange, ParseContext, equals_ascii_case_insensitive,
+    FfiValueParsingContext, NumericRange, ParseContext, SpecialContext, equals_ascii_case_insensitive,
     is_valid_custom_ident, parse_integer_from_stream, parse_length_from_stream, parse_number_from_stream,
     parse_numeric_from_stream, parse_ratio_value_with_context,
 };
@@ -997,6 +996,9 @@ where
                 }
             }
         }
+    }
+    if kind == QueryKind::ScrollState {
+        return None;
     }
     {
         let mut transaction = stream.begin_transaction();
@@ -2418,12 +2420,7 @@ fn parse_feature_value_as(
     query: FeatureValueQuery,
 ) -> Option<StyleValueData> {
     let components = trim_whitespace(components);
-    let value_context = FfiValueParsingContext {
-        kind: FfiValueParsingContextKind::Special,
-        value: 2, // SpecialContext::MediaCondition
-        secondary_value: 0,
-        name: FfiUtf16View::default(),
-    };
+    let value_context = FfiValueParsingContext::special(SpecialContext::MediaCondition);
     let mut context = media_value_parse_context(&value_context);
     if query == FeatureValueQuery::ContainerSize {
         context.value_contexts = ak::Span::default();
@@ -3127,19 +3124,19 @@ fn parse_sizes_attribute(
 /// The source size that parsing a sizes attribute selects, in CSS pixels.
 /// https://html.spec.whatwg.org/multipage/images.html#parse-a-sizes-attribute
 ///
-/// # Safety
-/// The source, context, media environment, and optional auto width must remain readable for the
-/// duration of the call. The media environment's nested pointers must be valid for their lengths.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_source_size_in_pixels(
-    source: FfiUtf16View,
-    context: &ParseContext,
-    media_environment: &FfiMediaEnvironment<'_>,
-    img_auto_width: Option<&f64>,
+/// `img_auto_width` is what the auto keyword stands for, if the image has such a width.
+pub fn source_size_in_pixels(
+    source: TokenizerInput<'_>,
+    media_environment: MediaEnvironment<'_>,
+    img_auto_width: Option<f64>,
 ) -> f64 {
-    let source = source.units().expect("the sizes attribute has a text");
-    let media_environment = media_environment.borrow();
-    let source_size = parse_sizes_attribute(context, source, Some(media_environment), img_auto_width.copied());
+    // NB: The attribute is parsed alike in quirks mode, as the unitless length quirk is only for some properties.
+    let source_size = parse_sizes_attribute(
+        &ParseContext::default(),
+        source,
+        Some(media_environment),
+        img_auto_width,
+    );
 
     // https://html.spec.whatwg.org/multipage/images.html#source-size-2
     // When a source size has a unit relative to the viewport, it must be interpreted relative to the img element's
@@ -3188,33 +3185,6 @@ pub(crate) fn parse_supports_condition_handle(
     }))
 }
 
-/// Adds one strong reference to a borrowed query handle.
-///
-/// # Safety
-/// `handle` must be null or point to a live query handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn css_query_ref(handle: *const FfiQueryHandle) -> *const FfiQueryHandle {
-    if !handle.is_null() {
-        unsafe { Arc::increment_strong_count(handle) };
-    }
-    handle
-}
-
-/// Releases one strong reference to a query handle.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_query_unref(handle: OwnedArc<FfiQueryHandle>) {
-    drop(handle);
-}
-
-/// Evaluates a retained supports condition whose feature results were captured while parsing.
-/// Returns 3 when the handle does not contain a supports expression.
-#[unsafe(no_mangle)]
-pub extern "C" fn css_query_evaluate_supports(handle: Option<&FfiQueryHandle>) -> u8 {
-    handle
-        .and_then(FfiQueryHandle::evaluate_supports)
-        .map_or(3, |result| result as u8)
-}
-
 /// Evaluate a retained container condition against a container's facts, answering its `style()`
 /// features with `style`.
 ///
@@ -3255,12 +3225,13 @@ pub(crate) fn serialized_query_condition(handle: &FfiQueryHandle) -> ak::Utf16St
 
 /// Whether a retained supports condition matches.
 pub(crate) fn supports_query_matches(handle: &FfiQueryHandle) -> bool {
-    css_query_evaluate_supports(Some(handle)) == 1
+    handle.evaluate_supports() == Some(MatchResult::True)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::css::parser::value_parser::FfiValueParsingContextKind;
 
     fn parse_single_container_query(source: &[u8]) -> Option<Expression> {
         let mut conditions = parse_container_condition_list(source, &resolve_query_feature)?;
@@ -3596,6 +3567,24 @@ mod tests {
     }
 
     #[test]
+    fn mixed_container_features_keep_the_boolean_expression() {
+        for source in [
+            b"style((x y) or (--ready))".as_slice(),
+            b"scroll-state((x y) or (stuck: top))",
+        ] {
+            let expression = parse_single_container_query(source).unwrap();
+            let (Expression::StyleFunction(condition) | Expression::ScrollStateFunction(condition)) = expression else {
+                panic!("Expected a container query function");
+            };
+            let result = condition.evaluate(&mut |operand| match operand {
+                Expression::StyleFeature(_) | Expression::QueryFeature(_) => MatchResult::True,
+                _ => MatchResult::Unknown,
+            });
+            assert!(result == MatchResult::True);
+        }
+    }
+
+    #[test]
     fn parses_and_serializes_scroll_state_queries() {
         let serialize = |source: &[u8]| {
             let expression = parse_single_container_query(source).unwrap();
@@ -3699,7 +3688,6 @@ mod tests {
             },
         };
 
-        assert_eq!(css_query_evaluate_supports(None), 3);
-        assert_eq!(css_query_evaluate_supports(Some(&handle)), 3);
+        assert!(handle.evaluate_supports().is_none());
     }
 }

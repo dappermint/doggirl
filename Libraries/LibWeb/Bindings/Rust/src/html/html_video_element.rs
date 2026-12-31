@@ -10,43 +10,29 @@
 //! The members of HTMLVideoElement that are implemented in Rust,
 //! https://html.spec.whatwg.org/multipage/media.html#htmlvideoelement
 
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, PropertyKey, Realm, Value, Vm};
 use libweb_rust::dom::bindings::{self as dom_bindings, HAVE_NOTHING, VideoFrameCallbackMetadata};
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::promise::PromiseRef;
 
 use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::{Ref, cell_from_abi, create_dictionary_object, realm_of_node_document};
-use crate::bindings::promise::promise_from_abi;
+use crate::bindings::interface::{
+    Ref, create_dictionary_object, realm_of_node_document, settings_object_of_node_document,
+};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, with_call_context};
 use crate::dom::document::document_of;
+use crate::high_resolution_time::relative_high_resolution_time;
 use crate::html::html_media_element::has_video_track;
 use crate::html::video_playback_quality::VideoPlaybackQuality;
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
-use crate::picture_in_picture::picture_in_picture_window::PictureInPictureWindow;
-
-/// The current high resolution time of the relevant global object of a video element and its video frame counts since
-/// it last loaded, as HTMLVideoElement.cpp has them.
-#[repr(C)]
-struct PlaybackQualityValues {
-    current_time: f64,
-    presented_frames: u64,
-    dropped_frames: u64,
-}
-
-unsafe extern "C" {
-    fn web_html_video_element_playback_quality_values(video: *mut c_void) -> PlaybackQualityValues;
-    fn web_html_video_element_has_picture_in_picture_support(video: *mut c_void) -> bool;
-    fn web_html_video_element_enqueue_picture_in_picture_request(video: *mut c_void, promise: *mut c_void);
-}
+use crate::picture_in_picture::picture_in_picture_controller::{enqueue_request, has_picture_in_picture_support};
+use crate::picture_in_picture::picture_in_picture_window::window_of_video;
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-video-videowidth
 pub(crate) fn video_width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
@@ -89,63 +75,66 @@ pub(crate) fn request_picture_in_picture(
     Ok(())
 }
 
-/// Requests Picture-in-Picture for the page's own controls.
-///
-/// # Safety
-///
-/// `promise` must be a live WebIDL::Promise.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_html_video_element_request_picture_in_picture(
-    video: &NodeCell,
-    promise: *mut c_void,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let promise = StoredPromise::from(unsafe { promise_from_abi(promise) });
-    run_request_picture_in_picture_steps(Vm::of_this_thread(), &DomNode::from(video), promise);
+/// Requests Picture-in-Picture for the video element from outside of the page.
+pub(crate) fn request_picture_in_picture_from_user_agent(vm: &Vm, video: &DomNode) {
+    let promise = StoredPromise::create(vm, realm_of_node_document(video.cell()));
+    promise.mark_as_handled(vm);
+    run_request_picture_in_picture_steps(vm, video, promise);
+}
+
+/// Whether requestPictureInPicture() would enter Picture-in-Picture if it were given a user activation.
+pub(crate) fn can_enter_picture_in_picture(vm: &Vm, video: &DomNode) -> bool {
+    check_picture_in_picture_request(vm, video).is_ok()
+}
+
+/// The steps of requestPictureInPicture() before the one that checks for user activation. Answers the name and the
+/// message of the DOMException that the promise is rejected with, if any.
+/// https://w3c.github.io/picture-in-picture/#request-picture-in-picture
+fn check_picture_in_picture_request(vm: &Vm, video: &DomNode) -> Result<(), (&'static str, &'static str)> {
+    // 1. If Picture-in-Picture support is false, return a promise rejected with NotSupportedError DOMException.
+    let document = document_of(vm, video.cell());
+    if !has_picture_in_picture_support(&document) {
+        return Err(("NotSupportedError", "Picture-in-Picture is not supported"));
+    }
+
+    // 2. Let doc be this's node document.
+
+    // 3. If doc is not allowed to use the policy-controlled feature named "picture-in-picture", return a promise
+    //    rejected with NotAllowedError DOMException.
+    if !document.is_allowed_to_use_feature(PolicyControlledFeature::PictureInPicture) {
+        return Err(("NotAllowedError", "Picture-in-Picture is not allowed in this document"));
+    }
+
+    // 4. If this's readyState attribute is HAVE_NOTHING, return a promise rejected with InvalidStateError DOMException.
+    if dom_bindings::media_ready_state(video.on_main_thread(), video.cell()) == u16::from(HAVE_NOTHING) {
+        return Err(("InvalidStateError", "The video has no data"));
+    }
+
+    // 5. If this has no video track, return a promise rejected with InvalidStateError DOMException.
+    if !has_video_track(video.cell()) {
+        return Err(("InvalidStateError", "The video has no video track"));
+    }
+
+    // 6. If this's disablePictureInPicture is true, user agent may return a promise rejected with InvalidStateError
+    //    DOMException.
+    if dom_bindings::has_attribute(
+        video.on_main_thread(),
+        video.cell(),
+        &Utf16String::from_ascii(b"disablepictureinpicture"),
+    ) {
+        return Err(("InvalidStateError", "Picture-in-Picture is disabled for the video"));
+    }
+
+    Ok(())
 }
 
 /// https://w3c.github.io/picture-in-picture/#request-picture-in-picture
 fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: StoredPromise) {
     let reject = |name, message| promise.reject_with_exception(vm, Exception::dom(name, message));
 
-    // 1. If Picture-in-Picture support is false, return a promise rejected with NotSupportedError DOMException.
-    // SAFETY: The node is a live video element.
-    if !unsafe { web_html_video_element_has_picture_in_picture_support(this.as_ptr()) } {
-        reject("NotSupportedError", "Picture-in-Picture is not supported");
-        return;
-    }
-
-    // 2. Let doc be this's node document.
-    let document = document_of(vm, this.cell());
-
-    // 3. If doc is not allowed to use the policy-controlled feature named "picture-in-picture", return a promise
-    //    rejected with NotAllowedError DOMException.
-    if !document.is_allowed_to_use_feature(PolicyControlledFeature::PictureInPicture) {
-        reject("NotAllowedError", "Picture-in-Picture is not allowed in this document");
-        return;
-    }
-
-    // 4. If this's readyState attribute is HAVE_NOTHING, return a promise rejected with InvalidStateError DOMException.
-    if dom_bindings::media_ready_state(this.on_main_thread(), this.cell()) == u16::from(HAVE_NOTHING) {
-        reject("InvalidStateError", "The video has no data");
-        return;
-    }
-
-    // 5. If this has no video track, return a promise rejected with InvalidStateError DOMException.
-    if !has_video_track(this.cell()) {
-        reject("InvalidStateError", "The video has no video track");
-        return;
-    }
-
-    // 6. If this's disablePictureInPicture is true, user agent may return a promise rejected with InvalidStateError
-    //    DOMException.
-    if dom_bindings::has_attribute(
-        this.on_main_thread(),
-        this.cell(),
-        &Utf16String::from_ascii(b"disablepictureinpicture"),
-    ) {
-        reject("InvalidStateError", "Picture-in-Picture is disabled for the video");
-        return;
+    // 1-6.
+    if let Err((name, message)) = check_picture_in_picture_request(vm, this) {
+        return reject(name, message);
     }
 
     // 7. If doc's Picture-in-Picture element is null:
@@ -170,10 +159,7 @@ fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: Stored
     if picture_in_picture_element.is_some_and(|element| core::ptr::eq(element.cell(), this.cell())) {
         // 1. Return a promise resolved with the Picture-in-Picture window associated with doc's Picture-in-Picture
         //    element.
-        let window = dom_bindings::video_picture_in_picture_window(this.on_main_thread(), this.cell())
-            .expect("the Picture-in-Picture element has a window");
-        // SAFETY: The window is a live PictureInPictureWindow, which the element keeps alive.
-        let window: Ref<PictureInPictureWindow> = unsafe { cell_from_abi(window.as_ptr()) };
+        let window = window_of_video(this).expect("the Picture-in-Picture element has a window");
         promise.resolve(vm, window);
         return;
     }
@@ -182,12 +168,10 @@ fn run_request_picture_in_picture_steps(vm: &Vm, this: &DomNode, promise: Stored
     // NB: The controller takes the global from this when it queues its tasks.
 
     // 10. Let p be a new promise created in this's relevant realm.
-    let raw_promise = PromiseRef::from(promise);
-    dom_bindings::append_pending_picture_in_picture_promise(this.on_main_thread(), this.cell(), raw_promise);
+    dom_bindings::append_pending_picture_in_picture_promise(this.on_main_thread(), this.cell(), promise.into());
 
     // 11. Return p, and enqueue the following steps to doc's picture-in-picture parallel queue:
-    // SAFETY: The node is a live video element, and the promise is live.
-    unsafe { web_html_video_element_enqueue_picture_in_picture_request(this.as_ptr(), raw_promise.cell().as_ptr()) };
+    enqueue_request(vm, *this, promise);
 }
 
 /// https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality
@@ -195,8 +179,7 @@ pub(crate) fn get_video_playback_quality(
     this: &DomNode,
     cx: &BrandedCallContext<'_>,
 ) -> WebIdlResult<Ref<VideoPlaybackQuality>> {
-    // SAFETY: The node is a live video element.
-    let values = unsafe { web_html_video_element_playback_quality_values(this.as_ptr()) };
+    let values = dom_bindings::video_playback_quality_values(cx, this.cell());
     let clamp_count = |count: u64| u32::try_from(count).unwrap_or(u32::MAX);
 
     // 1. Let playbackQuality be a new instance of VideoPlaybackQuality.
@@ -218,10 +201,16 @@ pub(crate) fn get_video_playback_quality(
 pub(super) fn invoke_video_frame_request_callbacks(video: &NodeCell, now: f64, metadata: &VideoFrameCallbackMetadata) {
     let vm = Vm::of_this_thread();
     let video = DomNode::from(video);
+    let settings = settings_object_of_node_document(video.cell());
+    let presentation_time = relative_high_resolution_time(
+        metadata.presentation_time.to_seconds_f64() * 1000.0,
+        settings.time_origin(),
+        settings.cross_origin_isolated_capability(),
+    );
     let create_metadata_object = |realm: Gc<Realm>| {
         let metadata_object = with_call_context(vm, realm, create_dictionary_object);
         let members = [
-            ("presentationTime", Value::from_f64(metadata.presentation_time)),
+            ("presentationTime", Value::from_f64(presentation_time.max(0.0))),
             ("expectedDisplayTime", Value::from_f64(metadata.expected_display_time)),
             ("width", Value::from_f64(f64::from(metadata.width))),
             ("height", Value::from_f64(f64::from(metadata.height))),

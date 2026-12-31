@@ -35,7 +35,6 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/CompositorRustFFI.h>
@@ -49,7 +48,6 @@
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -65,10 +63,8 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -81,9 +77,7 @@
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/MediaClient/Client.h>
-#include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/MediaSession/MediaSession.h>
-#include <LibWeb/NotificationsAPI/Notification.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -91,7 +85,6 @@
 #include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/PermissionsAPI/Permissions.h>
-#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -113,8 +106,6 @@
 #include <LibWebCommon/WebView/Debugger.h>
 
 namespace Web::Internals {
-
-extern "C" bool web_rust_decoded_image_data_animated_facts_for_testing(HTML::DecodedImageData const*, DOM::RustFFI::AnimatedImageFactsForTesting*);
 
 // An InputTraceRecord, laid out as InputTraceRecord in Bindings/Rust/src/internals/internals.rs.
 struct InternalsInputTraceRecord {
@@ -470,11 +461,6 @@ static WebIDL::ExceptionOr<bool> has_cookie_for_url(HTML::Window& window, Utf16S
     return partition_key.has_value() && has_cookie(HTTP::Cookie::PartitionContext { partition_key->top_level_site, partition_key->has_cross_site_ancestor });
 }
 
-static CSS::CascadeOrigin cascade_origin_from_internals(Bindings::InternalsCSSOrigin origin)
-{
-    return origin == Bindings::InternalsCSSOrigin::User ? CSS::CascadeOrigin::User : CSS::CascadeOrigin::Author;
-}
-
 static WebIDL::ExceptionOr<void> send_bad_ipc_message_for_testing(HTML::Window& window, Utf16String const& kind)
 {
     auto kind_utf8 = MUST(kind.utf16_view().to_utf8());
@@ -619,12 +605,6 @@ static WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encod
     return track;
 }
 
-static void set_autoplay_policy(Utf16String const& policy)
-{
-    if (auto parsed = HTML::autoplay_policy_from_string(policy.utf16_view()); parsed.has_value())
-        HTML::AutoplaySettings::the().set_policy(*parsed, {});
-}
-
 static void set_accessibility_focus_target(DOM::Element& element)
 {
     element.document().set_accessibility_focus_target(&element);
@@ -694,16 +674,6 @@ static GC::Ref<WebIDL::Promise> is_known_hsts_host(HTML::Window& window, Utf16St
     return promise;
 }
 
-static Utf16String picture_in_picture_window_state(HTML::Window& window)
-{
-    auto const& controller = window.page().picture_in_picture_controller();
-    if (controller.is_waiting_for_window_to_open())
-        return "opening"_utf16;
-    if (controller.has_open_window())
-        return "open"_utf16;
-    return "none"_utf16;
-}
-
 static Utf16String dump_string_to_utf16(String const& string)
 {
     return Utf16String::from_utf8_without_validation(string.bytes_as_string_view());
@@ -761,6 +731,9 @@ static GC::Ref<WebIDL::Promise> flush_session_history_traversal_queue(HTML::Wind
 }
 
 extern "C" {
+// Implemented in Bindings/Rust/src/html/script_compilation.rs.
+bool web_html_compiled_script_cache_contains(FlatPtr partition, FlatPtr url_without_fragment, bool is_module, size_t line_number_offset);
+
 // Implemented in Bindings/Rust/src/internals/internal_gamepad.rs.
 GC::ForeignCell* web_internal_gamepad_create(PageClient&, Gamepad::GamepadHandle, ReadonlySpan<i32> buttons, ReadonlySpan<i32> axes, ReadonlySpan<i32> triggers);
 }
@@ -933,7 +906,7 @@ static JsonValue media_session_state_report(Optional<Web::MediaSession::MediaSes
 
     JsonArray actions;
     for (auto action : state->supported_actions)
-        actions.must_append(MediaSession::MediaSession::action_to_string(action).to_utf8());
+        actions.must_append(Utf16String::adopt_raw(MediaSession::web_rust_media_session_action_to_string(action)).to_utf8());
     object.set("supportedActions"sv, move(actions));
     return object;
 }
@@ -1010,56 +983,6 @@ static Vector<Utf16String> debugger_sources(DOM::Document const& document)
     return sources;
 }
 
-static Vector<String> image_request_urls(DOM::Document const& document)
-{
-    Vector<String> urls;
-    for (auto const& request : document.shared_resource_requests())
-        urls.append(request.key.url.serialize());
-    quick_sort(urls);
-    return urls;
-}
-
-static WebIDL::ExceptionOr<JsonObject> image_animation_state_for_url(HTML::Window& window, Utf16String const& url)
-{
-    auto& document = window.associated_document();
-    auto parsed_url = document.encoding_parse_url(url);
-    auto url_utf8 = MUST(url.utf16_view().to_utf8());
-    if (!parsed_url.has_value())
-        return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("Invalid URL: '{}'", url_utf8) };
-
-    auto& shared_resource_requests = document.shared_resource_requests();
-    auto it = find_if(shared_resource_requests.begin(), shared_resource_requests.end(), [&](auto const& entry) { return entry.key.url == *parsed_url; });
-    if (it == shared_resource_requests.end())
-        return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("URL doesn't have any associated shared resource requests: '{}'", url_utf8) };
-
-    auto image_data = it->value->image_data();
-
-    if (!image_data)
-        return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("URL's shared resource request doesn't have any associated image data: '{}'", url_utf8) };
-
-    DOM::RustFFI::AnimatedImageFactsForTesting facts {};
-    if (!web_rust_decoded_image_data_animated_facts_for_testing(image_data.ptr(), &facts))
-        return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = Utf16String::formatted("URL's associated image is not an animated bitmap: '{}'", url_utf8) };
-
-    JsonObject object;
-
-    Compositor::RustFFI::AnimatedImageState state {};
-    if (auto* compositor = compositor_connection_of(document.page()))
-        Compositor::RustFFI::compositor_connection_animated_image_state_for_testing(compositor, facts.image, &state);
-    object.set("isAnimating"sv, state.is_animating);
-    object.set("imageID"sv, static_cast<double>(state.image_id));
-    object.set("frameIndex"sv, state.frame_index);
-    object.set("shownFrameIndex"sv, state.shown_frame_index);
-    object.set("frameCount"sv, facts.frame_count);
-    object.set("loopsCompleted"sv, state.loops_completed);
-    object.set("isOpenInDecoder"sv, state.is_open_in_decoder);
-    object.set("shownFrameSize"sv, MUST(String::formatted("{}x{}", state.shown_frame_size.width(), state.shown_frame_size.height())));
-    object.set("loopCount"sv, facts.loop_count);
-    object.set("clientCount"sv, facts.client_count);
-
-    return object;
-}
-
 static String viewport_overflow_x(HTML::Window& window)
 {
     auto& document = window.associated_document();
@@ -1122,8 +1045,8 @@ using DevToolsPropertiesSteps = DevToolsPropertiesError (*)(void* context, WebVi
 extern "C" {
 void web_internals_compositor_scroll_state(HTML::Window&, GC::Cell* scroller, void* context, WebDriver::JSONNodeSteps);
 void web_internals_take_context_menu_request(HTML::Window&, void* context, WebDriver::JSONNodeSteps);
-bool web_internals_image_animation_state_for_url(DOM::RustFFI::HookException*, HTML::Window&, FlatPtr url, void* context, WebDriver::JSONNodeSteps);
-void web_internals_active_media_session_state(HTML::Window&, void* context, WebDriver::JSONNodeSteps);
+void web_internals_image_animation_state(HTML::Window&, DOM::RustFFI::AnimatedImageFactsForTesting const&, void* context, WebDriver::JSONNodeSteps);
+void web_internals_media_session_state(MediaSession::StateABI const*, void* context, WebDriver::JSONNodeSteps);
 void web_internals_now_playing_state_for_testing(HTML::Window&, void* context, WebDriver::JSONNodeSteps);
 FlatPtr web_internals_json_text(void* context, WebDriver::JSONCloneSteps);
 FlatPtr web_internals_devtools_properties_text(void* context, DevToolsPropertiesSteps, bool with_prototype);
@@ -1136,7 +1059,7 @@ bool web_internals_window_has_destroyed_document(Bindings::Wrappable&);
 // has in a wrapper world other than the main one, as the content script of an extension is.
 GC::Cell* web_internals_create_world_script(HTML::EnvironmentSettingsObject& settings, GC::Cell& world_realm, FlatPtr source)
 {
-    return HTML::ClassicScript::create({}, Utf16String::adopt_raw(source), settings, settings.api_base_url(), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm).ptr();
+    return HTML::ClassicScript::create({}, Utf16String::adopt_raw(source), settings, settings.api_base_url(), world_realm).ptr();
 }
 
 bool web_internals_has_pending_activity(Bindings::Wrappable& wrappable, DOM::Document* document, HTML::EnvironmentSettingsObject& relevant_settings_object)
@@ -1192,20 +1115,29 @@ void web_internals_take_context_menu_request(HTML::Window& window, void* context
     WebDriver::lend_json_nodes(object, context, steps);
 }
 
-bool web_internals_image_animation_state_for_url(DOM::RustFFI::HookException* exception, HTML::Window& window, FlatPtr url, void* context, WebDriver::JSONNodeSteps steps)
+void web_internals_image_animation_state(HTML::Window& window, DOM::RustFFI::AnimatedImageFactsForTesting const& facts, void* context, WebDriver::JSONNodeSteps steps)
 {
-    auto report = image_animation_state_for_url(window, Utf16String::from_raw(url));
-    if (report.is_error()) {
-        DOM::store_hook_exception(*exception, report.release_error());
-        return false;
-    }
-    WebDriver::lend_json_nodes(report.value(), context, steps);
-    return true;
+    JsonObject object;
+
+    Compositor::RustFFI::AnimatedImageState state {};
+    if (auto* compositor = compositor_connection_of(window.associated_document().page()))
+        Compositor::RustFFI::compositor_connection_animated_image_state_for_testing(compositor, facts.image, &state);
+    object.set("isAnimating"sv, state.is_animating);
+    object.set("imageID"sv, static_cast<double>(state.image_id));
+    object.set("frameIndex"sv, state.frame_index);
+    object.set("shownFrameIndex"sv, state.shown_frame_index);
+    object.set("frameCount"sv, facts.frame_count);
+    object.set("loopsCompleted"sv, state.loops_completed);
+    object.set("isOpenInDecoder"sv, state.is_open_in_decoder);
+    object.set("shownFrameSize"sv, MUST(String::formatted("{}x{}", state.shown_frame_size.width(), state.shown_frame_size.height())));
+    object.set("loopCount"sv, facts.loop_count);
+    object.set("clientCount"sv, facts.client_count);
+    WebDriver::lend_json_nodes(object, context, steps);
 }
 
-void web_internals_active_media_session_state(HTML::Window& window, void* context, WebDriver::JSONNodeSteps steps)
+void web_internals_media_session_state(MediaSession::StateABI const* state, void* context, WebDriver::JSONNodeSteps steps)
 {
-    WebDriver::lend_json_nodes(media_session_state_report(window.page().active_media_session_tracker().compute_state()), context, steps);
+    WebDriver::lend_json_nodes(media_session_state_report(MediaSession::state_from_abi(state)), context, steps);
 }
 
 void web_internals_now_playing_state_for_testing(HTML::Window& window, void* context, WebDriver::JSONNodeSteps steps)
@@ -1281,7 +1213,6 @@ void web_internals_set_listen_for_dom_mutations(HTML::Window&);
 void web_internals_clear_storage_for_testing(HTML::Window&, FlatPtr type);
 WebIDL::Promise* web_internals_delete_all_cookies(HTML::Window&);
 bool web_internals_set_http_memory_cache_enabled(bool enabled);
-bool web_internals_remove_css_by_handle(HTML::Window&, WebIDL::UnsignedLongLong handle);
 bool web_internals_compiled_script_cache_contains(HTML::Window&, FlatPtr url);
 bool web_internals_set_disk_cache_enabled_for_navigations(HTML::Window&, bool enabled);
 void web_internals_simulate_request_server_connection_loss(HTML::Window&);
@@ -1295,19 +1226,11 @@ bool web_internals_set_hsts_policy(DOM::RustFFI::HookException*, HTML::Window&, 
 bool web_internals_ingest_hsts_header(DOM::RustFFI::HookException*, HTML::Window&, FlatPtr url, FlatPtr header_value);
 WebIDL::Promise* web_internals_is_known_hsts_host(HTML::Window&, FlatPtr domain);
 void web_internals_copy_context_menu_image(HTML::Window&);
-void web_internals_toggle_media_context_menu_picture_in_picture(HTML::Window&);
-void web_internals_set_media_context_menu_playback_rate(HTML::Window&, double playback_rate);
-void web_internals_set_autoplay_policy(FlatPtr policy);
-FlatPtr web_internals_picture_in_picture_window_state(HTML::Window&);
 bool web_internals_audio_capture_is_pending();
 bool web_internals_media_element_is_fetching(GC::Cell& element);
-WebIDL::Promise* web_internals_wait_for_media_session_artwork(HTML::Window&);
-bool web_internals_document_is_playing_audio(GC::Cell& document);
 u32 web_internals_camera_capture_stream_count();
-u64 web_internals_picture_in_picture_window_page_id(HTML::Window&);
 u64 web_internals_audio_capture_stream_count();
 void web_internals_tab_audibility_transitions(HTML::Window&, void* transitions, void (*append)(void*, FlatPtr));
-bool web_internals_media_element_video_sink_is_ticking(GC::Cell& element);
 void web_internals_disconnect_media_server();
 void web_internals_disconnect_audio_server();
 FlatPtr web_internals_dump_layout_tree(GC::Cell& node);
@@ -1357,7 +1280,7 @@ void web_internals_set_force_dark_enabled(HTML::Window&, bool enabled);
 void web_internals_set_show_line_box_borders(HTML::Window&, bool enabled);
 void web_internals_set_force_dark_thresholds(HTML::Window&, i32 foreground, i32 background);
 void web_internals_send_mismatched_visual_context_tree_update_to_compositor(HTML::Window&);
-bool web_internals_has_pending_image_loads(HTML::Window&);
+bool web_internals_still_images_await_pixels(HTML::Window&);
 u64 web_internals_discard_pixels_of_still_images(HTML::Window&, bool includes_needed_pixels);
 void web_internals_set_delay_before_decoding_still_images_smaller(HTML::Window&, u32 milliseconds);
 u64 web_internals_describe_owners_of_visual_context_nodes(HTML::Window&);
@@ -1401,10 +1324,6 @@ WebIDL::Promise* web_internals_advance_permission_clock(HTML::Window&, u64 milli
 void web_internals_permission_cache_origins(void* strings, void (*append)(void*, FlatPtr));
 FlatPtr web_internals_decoded_image_frame_size(GC::Cell& image);
 bool web_internals_dispatch_user_activated_event(DOM::RustFFI::HookException*, GC::Cell& target, DOM::Event& event, bool& dispatch_result);
-GC::Cell* web_internals_active_favicon(HTML::Window&);
-void web_internals_image_request_urls(GC::Cell& document, void* strings, void (*append)(void*, FlatPtr));
-u64 web_internals_insert_css(HTML::Window&, FlatPtr css, Bindings::InternalsCSSOrigin origin);
-bool web_internals_remove_css(HTML::Window&, FlatPtr css, Bindings::InternalsCSSOrigin origin);
 FlatPtr web_internals_dump_display_list(HTML::Window&, bool owners, bool text, bool fonts, bool record_ids, bool chunks, bool raw_node_indices, bool jsonl);
 FlatPtr web_internals_dump_display_list_for_changes(HTML::Window&, bool raw_node_indices, i64& document_id);
 void web_internals_set_highlighted_node(HTML::Window&, GC::Cell* node);
@@ -1602,11 +1521,6 @@ bool web_internals_set_http_memory_cache_enabled(bool enabled)
     return was_enabled;
 }
 
-bool web_internals_remove_css_by_handle(HTML::Window& window, WebIDL::UnsignedLongLong handle)
-{
-    return window.associated_document().style_scope().remove_injected_style_sheet(handle);
-}
-
 bool web_internals_compiled_script_cache_contains(HTML::Window& window, FlatPtr url)
 {
     auto parsed_url = DOMURL::parse(Utf16String::from_raw(url));
@@ -1618,11 +1532,8 @@ bool web_internals_compiled_script_cache_contains(HTML::Window& window, FlatPtr 
     if (!partition.has_value())
         return false;
 
-    HTML::ScriptCompilation::CacheKey cache_key {
-        .partition = partition.release_value(),
-        .url_without_fragment = Utf16String::from_utf8(HTTP::serialize_url_for_cache_storage(*parsed_url)),
-    };
-    return HTML::ScriptCompilation::cache_contains(cache_key, HTML::ScriptCompilation::Type::ClassicScript, 1);
+    auto url_without_fragment = Utf16String::from_utf8(HTTP::serialize_url_for_cache_storage(*parsed_url));
+    return web_html_compiled_script_cache_contains(partition->raw_identity(), url_without_fragment.raw_identity(), false, 1);
 }
 
 bool web_internals_set_disk_cache_enabled_for_navigations(HTML::Window& window, bool enabled)
@@ -1705,26 +1616,6 @@ void web_internals_copy_context_menu_image(HTML::Window& window)
     window.page().copy_context_menu_image();
 }
 
-void web_internals_toggle_media_context_menu_picture_in_picture(HTML::Window& window)
-{
-    window.page().toggle_media_picture_in_picture_state();
-}
-
-void web_internals_set_media_context_menu_playback_rate(HTML::Window& window, double playback_rate)
-{
-    window.page().set_media_playback_rate(playback_rate);
-}
-
-void web_internals_set_autoplay_policy(FlatPtr policy)
-{
-    set_autoplay_policy(Utf16String::from_raw(policy));
-}
-
-FlatPtr web_internals_picture_in_picture_window_state(HTML::Window& window)
-{
-    return picture_in_picture_window_state(window).into_raw();
-}
-
 bool web_internals_audio_capture_is_pending()
 {
     return Audio::ClientConnection::capture_is_pending_for_testing();
@@ -1735,28 +1626,9 @@ bool web_internals_media_element_is_fetching(GC::Cell& element)
     return HTML::is_media_fetching(as<HTML::HTMLMediaElement>(element));
 }
 
-WebIDL::Promise* web_internals_wait_for_media_session_artwork(HTML::Window& window)
-{
-    auto promise = WebIDL::create_promise_for(window);
-    window.page().active_media_session_tracker().when_artwork_settled(promise);
-    return promise.ptr();
-}
-
-bool web_internals_document_is_playing_audio(GC::Cell& document)
-{
-    return as<DOM::Document>(document).is_playing_audio();
-}
-
 u32 web_internals_camera_capture_stream_count()
 {
     return Camera::ClientConnection::capture_stream_count_for_testing();
-}
-
-u64 web_internals_picture_in_picture_window_page_id(HTML::Window& window)
-{
-    auto picture_in_picture_window = window.page().picture_in_picture_controller().open_window();
-    VERIFY(picture_in_picture_window);
-    return picture_in_picture_window->traversable().active_document()->page().client().id().value();
 }
 
 u64 web_internals_audio_capture_stream_count()
@@ -1768,11 +1640,6 @@ void web_internals_tab_audibility_transitions(HTML::Window& window, void* transi
 {
     for (auto const& transition : tab_audibility_transitions(window))
         append(transitions, Utf16String::from_utf8(transition).into_raw());
-}
-
-bool web_internals_media_element_video_sink_is_ticking(GC::Cell& element)
-{
-    return HTML::video_sink_is_ticking_for_testing(as<HTML::HTMLMediaElement>(element));
 }
 
 void web_internals_disconnect_media_server()
@@ -2152,14 +2019,8 @@ void web_internals_set_delay_before_decoding_still_images_smaller(HTML::Window& 
         compositor->set_delay_before_decoding_still_images_smaller_for_testing(milliseconds);
 }
 
-bool web_internals_has_pending_image_loads(HTML::Window& window)
+bool web_internals_still_images_await_pixels(HTML::Window& window)
 {
-    // A shared resource request stays in its fetching state until its image has decoded.
-    for (auto const& it : window.associated_document().shared_resource_requests()) {
-        if (it.value && it.value->is_fetching())
-            return true;
-    }
-    // An image that is decoded once it is drawn is shown once it is decoded.
     auto* compositor = compositor_connection_of(window.associated_document().page());
     return compositor && Compositor::RustFFI::compositor_connection_still_images_await_pixels_for_testing(compositor);
 }
@@ -2427,27 +2288,6 @@ bool web_internals_dispatch_user_activated_event(DOM::RustFFI::HookException* ex
         return false;
     dispatch_result = result.release_value();
     return true;
-}
-
-GC::Cell* web_internals_active_favicon(HTML::Window& window)
-{
-    return window.associated_document().active_favicon().ptr();
-}
-
-void web_internals_image_request_urls(GC::Cell& document, void* strings, void (*append)(void*, FlatPtr))
-{
-    for (auto const& string : image_request_urls(as<DOM::Document>(document)))
-        append(strings, Utf16String::from_utf8(string).into_raw());
-}
-
-u64 web_internals_insert_css(HTML::Window& window, FlatPtr css, Bindings::InternalsCSSOrigin origin)
-{
-    return window.associated_document().style_scope().add_injected_style_sheet(Utf16String::from_raw(css), cascade_origin_from_internals(origin));
-}
-
-bool web_internals_remove_css(HTML::Window& window, FlatPtr css, Bindings::InternalsCSSOrigin origin)
-{
-    return window.associated_document().style_scope().remove_injected_style_sheets(Utf16String::from_raw(css), cascade_origin_from_internals(origin));
 }
 
 FlatPtr web_internals_dump_display_list(HTML::Window& window, bool owners, bool text, bool fonts, bool record_ids, bool chunks, bool raw_node_indices, bool jsonl)

@@ -1,3 +1,4 @@
+transitions: {"LINK":"link","TYPED":"typed","AUTO_BOOKMARK":"auto_bookmark","AUTO_SUBFRAME":"auto_subframe","MANUAL_SUBFRAME":"manual_subframe","GENERATED":"generated","AUTO_TOPLEVEL":"auto_toplevel","FORM_SUBMIT":"form_submit","RELOAD":"reload","KEYWORD":"keyword","KEYWORD_GENERATED":"keyword_generated"}
 addUrl: undefined, title="First", visits=1, typed=1, at=5000
 addUrl: undefined, title="First", visits=2, typed=1, at=6000
 addUrl: undefined, title="Second", visits=3, typed=1, at=7000
@@ -33,3 +34,12 @@ rejected deleteUrl with inherited properties
 after invalid calls: true
 null callback: 2
 undefined callback: 1
+rejected deleteAll with an extra argument
+rejected deleteUrl with a null slot before a callback
+rejected deleteAll with a null slot before a callback
+pages before deleteAll: 2
+deleteAll (populated): undefined
+events: 1, allHistory: true, URLs: 0, pages left: 0
+deleteAll (empty): undefined
+events: 1, allHistory: true, URLs: 0, pages left: 0
+pages including older visits: 0

@@ -46,6 +46,7 @@
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
+#include <LibWebCommon/IndexedDB/InspectionRequest.h>
 #include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
 #include <LibWebCommon/Page/DragEvent.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -81,6 +82,7 @@ endpoint WebContentServer routed by Web::PageId page_id
 {
     set_font_service(IPC::ChannelEnd<FontClientEndpoint> end, IPC::File catalog, u64 catalog_size, u64 generation) =|
     release_memory() =|
+    clear_http_memory_cache(bool websites_only) => async ()
     [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::RendererSeed renderer_seed, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
     [NotRouted] create_top_level_page(Web::PageId page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
     [NotRouted] create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) =|
@@ -196,11 +198,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id) => async (JsonValue grid_layouts)
     inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id) => async (JsonValue grid_layout)
     inspect_current_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, bool only_look_at_parents) => async (JsonValue flexbox_layout)
-    inspect_indexed_database_storage(Web::PageId page_id) => async (JsonValue result)
-    inspect_indexed_database_objects(Web::PageId page_id, String host, JsonValue names, JsonValue options) => async (JsonValue result)
-    delete_indexed_database(Web::PageId page_id, String host, String name) => async (JsonValue result)
-    clear_indexed_database_object_store(Web::PageId page_id, String host, String name) => async (JsonValue result)
-    delete_indexed_database_record(Web::PageId page_id, String host, String name) => async (JsonValue result)
+    inspect_indexed_databases(Web::PageId page_id, Web::IndexedDB::InspectionRequest request, String host, JsonValue names, JsonValue options) => async (JsonValue result)
     clear_inspected_dom_node(Web::PageId page_id) =|
     highlight_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element) =|
     highlight_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options) =|
@@ -345,14 +343,8 @@ endpoint WebContentServer routed by Web::PageId page_id
 
     copy_context_menu_image(Web::PageId page_id) =|
 
-    toggle_media_play_state(Web::PageId page_id) =|
-    toggle_media_mute_state(Web::PageId page_id) =|
-    toggle_media_loop_state(Web::PageId page_id) =|
-    toggle_media_statistics_state(Web::PageId page_id) =|
-    set_media_playback_rate(Web::PageId page_id, double playback_rate) =|
-    toggle_media_fullscreen_state(Web::PageId page_id) =|
-    toggle_media_picture_in_picture_state(Web::PageId page_id) =|
-    toggle_media_controls_state(Web::PageId page_id) =|
+    run_media_context_menu_action(Web::PageId page_id, Web::MediaContextMenuAction action) =|
+    set_media_context_menu_playback_rate(Web::PageId page_id, double playback_rate) =|
 
     set_system_time_zone(Utf16String time_zone) =|
     set_system_font_family(String family) =|

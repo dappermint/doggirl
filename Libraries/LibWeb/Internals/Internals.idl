@@ -516,7 +516,10 @@ interface Internals {
     // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read.
     // "history-visit" with {url, title, time, typed} records a visit. "history-title" with {url, title} changes its title.
     // "history-remove" with {url} removes the page.
-    // "bookmarks-set" takes {extension, items}. "bookmarks-change" reports a bookmark edit.
+    // "history-hold-clear" takes {observer, extension} to hold the reply to a history clear for the observer.
+    // "history-finish-clear" takes {observer} to deliver that reply.
+    // "bookmarks-set" and "bookmarks-import" take {extension, items}.
+    // "bookmarks-change" reports a bookmark edit.
     // "sessions-close" with {extension, url, time} records a closed tab for the extension with that ID.
     // sessions-keep-values saves a tab or window's extension values before close.
     // sessions-release-values restores or forgets those values.
@@ -526,7 +529,9 @@ interface Internals {
     unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
     // once the click is sent, or with why it was not.
-    Promise<DOMString> clickExtensionAction(DOMString id);
+    Promise<DOMString> clickExtensionAction(DOMString id, optional unsigned long button = 0, optional unsigned long modifiers = 0);
+    // Pins the extension's button to the toolbar or unpins it, as the user would.
+    Promise<DOMString> setExtensionPinned(DOMString id, boolean pinned);
     Promise<DOMString> extensionOmniboxForTesting(DOMString action, DOMString query);
     // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
     Promise<DOMString> extensionActionState(DOMString id);
@@ -539,8 +544,9 @@ interface Internals {
     Promise<DOMString> setWindowStartupForTesting(boolean starting);
     // Sends the browser a report of a window, as a UI would, as JSON: {window, tabs, current, focused, closing, popup,
     // state, moved, close}, where a window of null is a new one, a tab of "new" is a new tab and "this" the tab of this
-    // page, and close names tabs that close before the report. Resolves with the window and the tabs of the report as
-    // JSON, or with why it was not sent.
+    // page, and close names tabs that close before the report. Set handleDiscards to true to have this test's UI
+    // answer requests to discard tabs in its windows. Resolves with the window and the tabs of the report as JSON,
+    // or with why it was not sent.
     Promise<DOMString> reportWindowForTesting(DOMString report);
     // Resolves with the JSON of the next request of extensions for the windows that this page reported, as the UI gets
     // it: {id, kind, moves, tab, window, pinned, urls, focused, state, popup, left, top, width, height, drawAttention}.

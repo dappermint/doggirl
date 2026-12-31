@@ -23,7 +23,6 @@ use crate::runtime::object::{
     CacheableSetPropertyMetadata, IndexedStorageKind, MayInterfereWithIndexedPropertyAccess, NewElements,
     ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object,
 };
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -56,20 +55,10 @@ const ARRAY_CELL_SIZES: [u32; ARRAY_INLINE_NAMED_CAPACITIES.len()] = {
 
 pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_own_property: Some(Array::internal_get_own_property),
-    has_own_index: Some(|object, key| {
-        // Like [[GetOwnProperty]], consult the shape only for dictionary storage.
-        if object.indexed_storage_kind() == IndexedStorageKind::Dictionary {
-            object.storage_has(key)
-        } else {
-            object.indexed_has(key.as_number())
-        }
-    }),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number() && *property_key != NAMES.length,
     internal_set: Some(Array::internal_set),
     internal_define_own_property: Some(Array::internal_define_own_property),
-    internal_has_property: Some(Array::internal_has_property),
     internal_delete: Some(Array::internal_delete),
-    internal_own_property_keys: Some(Array::internal_own_property_keys),
     ..ORDINARY_OBJECT_METHODS
 };
 
@@ -426,45 +415,20 @@ impl Array {
     ) -> ThrowCompletionOr<SetResult> {
         let array = as_array(object);
 
-        // Fast path for arrays with intact prototype chain
-        if receiver.is_object()
+        if *property_key == NAMES.length
+            && receiver.is_object()
             && receiver.as_object() == array.as_gc()
             && !array.is_proxy_target()
             && array.default_prototype_chain_intact()
         {
-            if property_key.is_number() && array.indexed_storage_kind() != IndexedStorageKind::Dictionary {
-                let index = property_key.as_number();
-                let property_descriptor = array.internal_get_own_property(vm, property_key)?;
-                match property_descriptor {
-                    None => {
-                        if !array.is_extensible(vm)? {
-                            return Ok(SetResult::RefusedForNonExtensibleObject);
-                        }
-                        if index >= array.indexed_array_like_size() && !array.length_is_writable() {
-                            return Ok(SetResult::Refused);
-                        }
-                        array.indexed_put(index, value, DEFAULT_ATTRIBUTES);
-                        return Ok(SetResult::Succeeded);
-                    }
-                    Some(property_descriptor) if property_descriptor.is_data_descriptor() => {
-                        if property_descriptor.writable == Some(false) {
-                            return Ok(SetResult::RefusedForReadOnlyProperty);
-                        }
-                        array.indexed_put(index, value, DEFAULT_ATTRIBUTES);
-                        return Ok(SetResult::Succeeded);
-                    }
-                    Some(_) => {}
-                }
-            } else if *property_key == NAMES.length {
-                let mut property_descriptor = array
-                    .internal_get_own_property(vm, property_key)?
-                    .expect("an array has a length");
-                if property_descriptor.writable == Some(false) {
-                    return Ok(SetResult::RefusedForReadOnlyProperty);
-                }
-                property_descriptor.value = Some(value);
-                return array.set_length(vm, &property_descriptor).map(SetResult::from);
+            let mut property_descriptor = array
+                .internal_get_own_property(vm, property_key)?
+                .expect("an array has a length");
+            if property_descriptor.writable == Some(false) {
+                return Ok(SetResult::RefusedForReadOnlyProperty);
             }
+            property_descriptor.value = Some(value);
+            return array.set_length(vm, &property_descriptor).map(SetResult::from);
         }
 
         array.ordinary_set(vm, property_key, value, receiver, cacheable_metadata, phase)
@@ -541,19 +505,6 @@ impl Array {
         array.ordinary_define_own_property(vm, property_key, property_descriptor, precomputed_get_own_property)
     }
 
-    // NON-STANDARD: Fast path to quickly check if an indexed property exists in array without holes
-    fn internal_has_property(object: &Object, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<bool> {
-        let array = as_array(object);
-        if property_key.is_number()
-            && !array.is_proxy_target()
-            && array.indexed_storage_kind() == IndexedStorageKind::Packed
-            && property_key.as_number() < array.indexed_array_like_size()
-        {
-            return Ok(true);
-        }
-        array.ordinary_has_property(vm, property_key)
-    }
-
     // NON-STANDARD: Used to reject deletes to ephemeral (non-configurable) length property
     pub(crate) fn internal_delete(object: &Object, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<bool> {
         let array = as_array(object);
@@ -561,18 +512,6 @@ impl Array {
             return Ok(false);
         }
         array.ordinary_delete(vm, property_key)
-    }
-
-    // NON-STANDARD: Used to inject the ephemeral length property's key
-    fn internal_own_property_keys<'vm>(object: &Object, vm: &'vm Vm) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
-        let array = as_array(object);
-        let keys = array.ordinary_own_property_keys(vm)?;
-        // FIXME: This is pretty expensive, find a better way to do this
-        keys.insert(
-            array.indexed_real_size(),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, NAMES.length.as_string())),
-        );
-        Ok(keys)
     }
 }
 

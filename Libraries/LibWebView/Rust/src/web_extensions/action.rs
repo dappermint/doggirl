@@ -5,7 +5,7 @@
  */
 
 //! The Hub's side of the action API: what the toolbar button of an extension shows, and what a click on it does, as
-//! the extension changes it. A page action has no badge and shows only for the tabs the extension shows it for.
+//! the extension changes it. A page action has no badge and can be shown by a URL pattern or a call to show().
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserAction
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/pageAction
@@ -17,7 +17,7 @@
 //! decodes the images of an extension. The page also scales each image down to a size that the toolbar can use, and
 //! sends its pixels as hexadecimal, so that the Hub reads little JSON for an icon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,12 +42,10 @@ pub const MAX_ICON_SIZE: u32 = 128;
 /// The most images of different sizes that one call of setIcon() gives.
 const MAX_ICON_IMAGES: usize = 16;
 
-/// The name of the API of the extension's toolbar button, if it has one.
+/// Manifest V2 calls the toolbar button browserAction. Its pageAction has a separate API.
 pub fn namespace_of(manifest: &Manifest) -> Option<&'static str> {
-    let action = manifest.browser_action.as_ref()?;
-    Some(if action.is_page_action {
-        "pageAction"
-    } else if manifest.manifest_version >= 3 {
+    manifest.browser_action.as_ref()?;
+    Some(if manifest.manifest_version >= 3 {
         "action"
     } else {
         "browserAction"
@@ -140,6 +138,8 @@ pub struct ActionState {
     manifest_title: String,
     manifest_popup: Option<String>,
     manifest_enabled: bool,
+    // The default for a page action depends on the URL. Keep it separate from an explicit show() or hide().
+    matching_tabs: HashSet<u64>,
     overrides: Overrides<Values>,
 }
 
@@ -388,17 +388,21 @@ fn string_of(value: &Value, name: &str) -> Result<String, String> {
 }
 
 impl ActionState {
-    /// The state of the toolbar button of the extension, if it has one.
-    pub fn new(extension: &Extension) -> Option<Self> {
-        let namespace = namespace_of(&extension.manifest)?;
+    pub fn new(extension: &Extension, page_action: bool) -> Option<Self> {
+        let manifest = &extension.manifest;
+        let (namespace, action) = if page_action {
+            ("pageAction", manifest.page_action.as_ref()?)
+        } else {
+            (namespace_of(manifest)?, manifest.browser_action.as_ref()?)
+        };
         Some(Self {
             namespace,
             base_url: extension.base_url(),
-            manifest_title: toolbar::action_title(&extension.manifest, extension.display_name()),
-            manifest_popup: popup::popup_url_path(extension).ok(),
-            // Page actions start hidden. An MV3 action can also start disabled until the extension enables it.
-            manifest_enabled: namespace != "pageAction"
-                && !extension.manifest.browser_action.as_ref()?.default_disabled,
+            manifest_title: toolbar::action_title(action, extension.display_name()),
+            manifest_popup: popup::popup_url_path(extension, page_action).ok(),
+            // A page action starts hidden unless the tab matches its manifest patterns.
+            manifest_enabled: !page_action && !action.default_disabled,
+            matching_tabs: HashSet::new(),
             overrides: Overrides::default(),
         })
     }
@@ -447,7 +451,9 @@ impl ActionState {
                 .overrides
                 .value(target, |values| values.enabled.as_ref())
                 .copied()
-                .unwrap_or(self.manifest_enabled),
+                .unwrap_or_else(|| {
+                    self.manifest_enabled || target.tab.is_some_and(|id| self.matching_tabs.contains(&id))
+                }),
             popup_url_path: self
                 .overrides
                 .value(target, |values| values.popup.as_ref())
@@ -473,9 +479,32 @@ impl ActionState {
         }
     }
 
-    /// The UI needs per-tab state for tabs that have overrides or inherit them from their window.
+    /// Update the page action default when the URL changes, including same-document navigations.
+    pub fn tab_url_changed(&mut self, manifest: &Manifest, tab_id: u64, url: Option<&str>) -> bool {
+        let Some(action) = &manifest.page_action else {
+            return false;
+        };
+        if action.show_matches.is_empty() {
+            return false;
+        }
+        let matches = url
+            .and_then(parse_url)
+            .is_some_and(|url| action.show_matches.matches(&url) && !action.hide_matches.matches(&url));
+        if matches {
+            self.matching_tabs.insert(tab_id)
+        } else {
+            self.matching_tabs.remove(&tab_id)
+        }
+    }
+
+    /// The UI needs per-tab state for matching pages and for tabs with tab or window overrides.
     pub fn tabs_with_values(&self, model: &WindowModel) -> Vec<u64> {
         let mut tab_ids: Vec<u64> = self.overrides.tabs.keys().copied().collect();
+        tab_ids.extend(
+            self.matching_tabs
+                .iter()
+                .filter(|id| !self.overrides.tabs.contains_key(id)),
+        );
         if !self.overrides.windows.is_empty() {
             for &(id, place) in model.placements() {
                 if self.overrides.windows.contains_key(&place.window_id) && !self.overrides.tabs.contains_key(&id) {
@@ -653,7 +682,7 @@ mod tests {
     #[test]
     fn tab_values_override_global_values_until_cleared() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         assert_eq!(
             call(&mut state, &extension, "getTitle", json!([{}])),
             Ok(json!("Title"))
@@ -688,7 +717,7 @@ mod tests {
     #[test]
     fn refuses_tabs_and_windows_that_the_extension_does_not_see() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         assert_eq!(
             call(
                 &mut state,
@@ -711,7 +740,7 @@ mod tests {
     #[test]
     fn badge_colors_are_arrays_of_bytes() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         let get = |state: &mut ActionState| call(state, &extension, "getBadgeBackgroundColor", json!([{}]));
         assert_eq!(get(&mut state), Ok(json!([0, 0, 0, 0])));
         assert_eq!(state.resolved(Target::default()).badge_background_color, None);
@@ -760,7 +789,7 @@ mod tests {
     #[test]
     fn popup_names_a_file_of_the_extension_or_none() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         let base_url = extension.base_url();
         let get = |state: &mut ActionState, tab: u64| call(state, &extension, "getPopup", json!([{ "tabId": tab }]));
         assert_eq!(get(&mut state, 1), Ok(json!(format!("{base_url}popup.html"))));
@@ -806,7 +835,7 @@ mod tests {
     #[test]
     fn popups_of_tabs_override_the_global_popup_until_cleared() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         let base_url = extension.base_url();
         call(&mut state, &extension, "setPopup", json!([{ "popup": "" }])).unwrap();
         call(
@@ -840,7 +869,7 @@ mod tests {
     #[test]
     fn icon_is_the_image_closest_to_the_toolbar_size() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let image =
             |size: u32| json!({ "width": size, "height": size, "data": hex(&vec![7; (size * size * 4) as usize]) });
@@ -895,7 +924,7 @@ mod tests {
     #[test]
     fn shown_texts_are_safe_and_short() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         call(
             &mut state,
             &extension,
@@ -918,8 +947,8 @@ mod tests {
         let (extension, _directory) = load(
             r#"{ "manifest_version": 2, "name": "T", "version": "1", "page_action": { "default_title": "Page" } }"#,
         );
-        assert_eq!(namespace_of(&extension.manifest), Some("pageAction"));
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, true).unwrap();
+        assert_eq!(state.namespace(), "pageAction");
         assert_eq!(
             call(&mut state, &extension, "isShown", json!([{ "tabId": 1 }])),
             Ok(json!(false))
@@ -956,7 +985,7 @@ mod tests {
     #[test]
     fn enabled_is_per_tab() {
         let (extension, _directory) = load(MANIFEST);
-        let mut state = ActionState::new(&extension).unwrap();
+        let mut state = ActionState::new(&extension, false).unwrap();
         call(&mut state, &extension, "disable", json!([1])).unwrap();
         assert_eq!(
             call(&mut state, &extension, "isEnabled", json!([{ "tabId": 1 }])),

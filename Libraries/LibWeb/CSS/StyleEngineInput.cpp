@@ -5,60 +5,28 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/FontComputer.h>
+#include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleInvalidation.h>
-#include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleSheetImport.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
-#include <LibWeb/HTML/HTMLBRElement.h>
-#include <LibWeb/HTML/HTMLBodyElement.h>
-#include <LibWeb/HTML/HTMLCanvasElement.h>
-#include <LibWeb/HTML/HTMLEmbedElement.h>
-#include <LibWeb/HTML/HTMLFieldSetElement.h>
-#include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/HTMLMeterElement.h>
-#include <LibWeb/HTML/HTMLObjectElement.h>
-#include <LibWeb/HTML/HTMLProgressElement.h>
-#include <LibWeb/HTML/HTMLSelectElement.h>
-#include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLTableCellElement.h>
-#include <LibWeb/HTML/HTMLTableColElement.h>
-#include <LibWeb/HTML/HTMLTableElement.h>
-#include <LibWeb/HTML/HTMLTextAreaElement.h>
-#include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/RenderDocument.h>
-#include <LibWeb/MathML/TagNames.h>
 #include <LibWeb/Namespace.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/SVG/SVGClipPathElement.h>
-#include <LibWeb/SVG/SVGImageElement.h>
-#include <LibWeb/SVG/SVGMaskElement.h>
-#include <LibWeb/SVG/SVGPatternElement.h>
-#include <LibWeb/SVG/SVGSwitchElement.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 
 namespace Web::CSS {
-
-static void record_element_inline_style_properties(DOM::Element&);
-static void publish_element_replaced_content_input(DOM::Element&, StyleEngine&);
 
 static constexpr StyleNodeID no_style_node;
 
@@ -74,24 +42,6 @@ static StyleEngine* style_engine_for_identified(DOM::Element& element)
 {
     auto* style_engine = style_engine_for(element);
     return style_engine && element.style_node_id() != no_style_node ? style_engine : nullptr;
-}
-
-// The same, once the element's initial features are published too. Until they are, they will say what it is.
-static StyleEngine* style_engine_for_published(DOM::Element& element)
-{
-    auto* style_engine = style_engine_for_identified(element);
-    return style_engine && !element.initial_style_features_pending() ? style_engine : nullptr;
-}
-
-// How many nodes ahead a loop over a big list of nodes asks for their memory.
-static constexpr size_t nodes_ahead = 8;
-
-// Asks for the memory of a node whose kind isn't known yet, which reading its kind would wait for.
-static void prefetch_node(DOM::Node const& node)
-{
-    auto const* bytes = reinterpret_cast<u8 const*>(&node);
-    for (size_t offset = 0; offset < sizeof(DOM::Element); offset += 64)
-        __builtin_prefetch(bytes + offset);
 }
 
 // The document's identity, minted before anything connects under it.
@@ -110,244 +60,15 @@ void record_document_tree_tracked(DOM::Document& document)
     StyleEngineFFI::style_engine_set_element_unique_node_id(style_engine.host(), document.style_node_id(), static_cast<u64>(document.unique_id().value()));
 }
 
-static void set_replaced_content_input(StyleEngine& style_engine, StyleNodeID node, StyleEngineFFI::FfiReplacedContentInputKind kind, u8 present, u32 first, u32 second = 0, u32 third = 0, u32 fourth = 0)
-{
-    u32 const values[] { first, second, third, fourth };
-    StyleEngineFFI::style_engine_set_element_replaced_content_input(style_engine.host(), node, to_underlying(kind), present, values);
-}
-
-static void set_natural_size_input(StyleEngine& style_engine, StyleNodeID node, SizeWithAspectRatio const& natural_size, StyleEngineFFI::FfiReplacedContentInputKind kind = StyleEngineFFI::FfiReplacedContentInputKind::NaturalSize)
-{
-    using Present = StyleEngineFFI::FfiReplacedContentInputPresent;
-    u8 present = 0;
-    u32 values[4] {};
-    if (natural_size.width.has_value()) {
-        present |= to_underlying(Present::First);
-        values[0] = bit_cast<u32>(natural_size.width->raw_value());
-    }
-    if (natural_size.height.has_value()) {
-        present |= to_underlying(Present::Second);
-        values[1] = bit_cast<u32>(natural_size.height->raw_value());
-    }
-    if (natural_size.aspect_ratio.has_value()) {
-        present |= to_underlying(Present::ThirdAndFourth);
-        values[2] = bit_cast<u32>(natural_size.aspect_ratio->numerator().raw_value());
-        values[3] = bit_cast<u32>(natural_size.aspect_ratio->denominator().raw_value());
-    }
-    set_replaced_content_input(style_engine, node, kind, present, values[0], values[1], values[2], values[3]);
-}
-
-// An image box's natural size: its image's, or zero while no image is available.
-static void set_image_natural_size_input(StyleEngine& style_engine, StyleNodeID node, DOM::Element const& element)
-{
-    auto image = HTML::shown_image_of(element);
-    if (!image->data) {
-        set_natural_size_input(style_engine, node, { 0, 0, {} });
-        return;
-    }
-    set_natural_size_input(style_engine, node, image->natural_size);
-}
-
-// What the element gives the natural size of its replaced content, which layout resolves against the style of the
-// element's box: what its attributes say, or the size of what it has loaded.
-void record_element_replaced_content_input(DOM::Element& element)
-{
-    if (auto* style_engine = style_engine_for_identified(element))
-        publish_element_replaced_content_input(element, *style_engine);
-}
-
-static void publish_element_replaced_content_input(DOM::Element& element, StyleEngine& style_engine)
-{
-    using Kind = StyleEngineFFI::FfiReplacedContentInputKind;
-    auto node = element.style_node_id();
-    if (auto const* text_area = as_if<HTML::HTMLTextAreaElement>(element)) {
-        set_replaced_content_input(style_engine, node, Kind::TextArea, 0, DOM::RustFFI::rust_html_text_area_cols(text_area), DOM::RustFFI::rust_html_text_area_rows(text_area));
-        return;
-    }
-    if (auto const* image = as_if<HTML::HTMLImageElement>(element)) {
-        set_image_natural_size_input(style_engine, node, *image);
-        return;
-    }
-    if (is<HTML::HTMLEmbedElement>(element) || is<HTML::HTMLObjectElement>(element)) {
-        // An embed or object representing its content navigable is sized from the SVG document it shows.
-        if (auto natural_size = HTML::natural_size_of_shown_content_document(as<HTML::NavigableContainer>(element)); natural_size.has_value())
-            set_natural_size_input(style_engine, node, *natural_size);
-        else
-            set_image_natural_size_input(style_engine, node, element);
-        return;
-    }
-    if (auto const* input = as_if<HTML::HTMLInputElement>(element)) {
-        // An image button's box is an image box, which no size attribute sizes.
-        if (HTML::input_type_state(*input) == HTML::InputTypeState::ImageButton) {
-            set_image_natural_size_input(style_engine, node, *input);
-            return;
-        }
-        if (HTML::input_type_state(*input) == HTML::InputTypeState::Range) {
-            set_replaced_content_input(style_engine, node, Kind::RangeInput, 0, 0);
-            return;
-        }
-        auto kind = Kind::Input;
-        switch (HTML::input_type_state(*input)) {
-        case HTML::InputTypeState::Text:
-        case HTML::InputTypeState::Search:
-        case HTML::InputTypeState::URL:
-        case HTML::InputTypeState::Telephone:
-        case HTML::InputTypeState::Email:
-        case HTML::InputTypeState::Password:
-        case HTML::InputTypeState::Number:
-            kind = Kind::TextEntryInput;
-            break;
-        default:
-            break;
-        }
-        auto number_size = DOM::RustFFI::rust_html_input_number_size_in_characters(input);
-        auto has_number_size = number_size != 0;
-        auto size = has_number_size ? number_size : DOM::RustFFI::rust_html_input_size(input);
-        auto has_date_picker = HTML::input_has_type_fact(*input, DOM::RustFFI::INPUT_FACT_HAS_DATE_PICKER);
-        set_replaced_content_input(style_engine, node, kind, 0, size, has_number_size, DOM::RustFFI::rust_html_input_should_apply_middle_ellipsis(input), has_date_picker);
-        return;
-    }
-    if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {
-        set_natural_size_input(style_engine, node, HTML::natural_video_element_size(*video));
-        return;
-    }
-    if (auto const* image = as_if<SVG::SVGImageElement>(element)) {
-        // An SVG <image> takes its image's natural size as the image reports it, and the default object size once
-        // something has decoded.
-        auto shown_image = HTML::shown_image_of(*image);
-        set_natural_size_input(style_engine, node, shown_image->natural_size, shown_image->data ? Kind::DecodedSvgImage : Kind::NaturalSize);
-        return;
-    }
-    if (auto const* canvas = as_if<HTML::HTMLCanvasElement>(element))
-        set_replaced_content_input(style_engine, node, Kind::Canvas, 0, DOM::RustFFI::rust_html_canvas_width(canvas), DOM::RustFFI::rust_html_canvas_height(canvas));
-}
-
-void StyleEngineFFI::web_css_publish_element_beside_row(DOM::Node const* element_node, u8 publishes)
-{
-    auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*element_node));
-    if ((publishes & BESIDE_ROW_PARTS_AND_INLINE_STYLE) && element.has_inline_style_declarations())
-        record_element_inline_style_properties(element);
-    if (publishes & BESIDE_ROW_REPLACED_CONTENT)
-        publish_element_replaced_content_input(element, element.document().style_computer().style_engine());
-}
-
-void StyleEngineFFI::web_css_publish_dom_paint_facts_of_arrivals(DOM::Node const* document_node, GC::Ref<DOM::Node> const* nodes, size_t count)
-{
-    auto const& document = as<DOM::Document>(*document_node);
-    auto focused_area = document.focused_area();
-    auto const* focused_text_control = is<HTML::FormAssociatedTextControlElement>(focused_area.ptr()) ? focused_area.ptr() : nullptr;
-    for (size_t index = 0; index < count; ++index) {
-        auto const& node = nodes[index];
-        if (index + nodes_ahead < count)
-            prefetch_node(*nodes[index + nodes_ahead]);
-        // A node arriving with a fresh identity has no paint facts yet and no box to mark. Publish
-        // only non-default facts for the layout tree builder to pick up when it creates a box.
-        if (auto facts = Layout::Node::dom_paint_facts_of(node.ptr()); facts != 0 && node->style_node_id() != 0) {
-            auto& owner = node->document();
-            owner.set_may_have_dom_paint_facts();
-            style_engine_set_node_dom_paint_facts(owner.style_computer().style_engine().host(), node->style_node_id(), facts);
-        }
-        // The node may also be in the shadow tree of the focused text control.
-        if (focused_text_control) {
-            if (auto* shadow_root = as_if<DOM::ShadowRoot>(node->root()); shadow_root && DOM::host_of(*shadow_root) == focused_text_control)
-                DOM::RustFFI::rust_html_publish_is_in_focused_text_control(node.ptr(), true);
-        }
-    }
-}
-
-void StyleEngineFFI::web_css_finish_subtree_arrivals(GC::Ref<DOM::Node> const* roots, size_t root_count)
-{
-    // The insertion that connected a subtree marked it for the layout tree build under the identity it did not have
-    // yet, so the mark is made here, as the insertion would have made it.
-    for (size_t i = 0; i < root_count; ++i) {
-        auto const* parent = roots[i]->parent();
-        if (parent && (parent->is_html_style_element() || parent->is_svg_style_element()) && !parent->may_have_layout_box())
-            continue;
-        roots[i]->set_needs_layout_tree_update(DOM::RustFFI::LayoutTreeUpdateReason::NodeInsertBefore);
-    }
-}
-
-void StyleEngineFFI::web_css_republish_context_of_moved_subtree(DOM::Node const* element_node)
-{
-    auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*element_node));
-    auto& style_engine = element.document().style_computer().style_engine();
-
-    // Whether an SVG element's position must become static, and whether it gets a box at all, depends on the
-    // elements above it. A preserved move changes that chain without giving the moved subtree another arrival
-    // notification.
-    element.for_each_shadow_including_inclusive_descendant([&](auto& node) {
-        if (auto* descendant = as_if<DOM::Element>(node); descendant && descendant->namespace_uri() == Namespace::SVG && descendant->style_node_id() != no_style_node) {
-            StyleEngineFFI::style_engine_record_element_facts(descendant, StyleEngineFFI::ELEMENT_FACTS_ADJUSTMENT | StyleEngineFFI::ELEMENT_FACTS_BOX_KIND);
-            style_engine.record_derived_element_style_input_change(descendant->style_node_id(), StyleEngine::RecomputeStyle);
-        }
-        // A table cell's hints come from the table it is now under.
-        if (auto* descendant = as_if<DOM::Element>(node); descendant && descendant->namespace_uri() == Namespace::HTML && descendant->style_node_id() != no_style_node
-            && first_is_one_of(descendant->local_name(), HTML::TagNames::td, HTML::TagNames::th))
-            StyleEngineFFI::style_engine_republish_presentational_hints(descendant);
-        return TraversalDecision::Continue;
-    });
-
-    // Moving to a different parent changes the inherited input even if the moved element
-    // matches exactly the same rules. Recomputing its style lets ordinary inherited-style
-    // propagation carry any change through its light and shadow subtrees.
-    style_engine.record_derived_element_style_input_change(element.style_node_id(), StyleEngine::RecomputeStyle);
-}
-
 Layout::RustFFI::DocumentHost const* style_engine_host_for_identified(DOM::Element& element)
 {
     auto* style_engine = style_engine_for_identified(element);
     return style_engine ? style_engine->host() : nullptr;
 }
 
-// An element can arrive with a style attribute already written, so this is published on arrival as
-// well as when the block is edited.
-static void record_element_inline_style_properties(DOM::Element& element)
-{
-    auto* style_engine = style_engine_for_published(element);
-    if (!style_engine)
-        return;
-    style_engine->set_element_inline_style_properties(element.style_node_id(), element.inline_style_declarations());
-}
-
-void record_element_inline_style_changed(DOM::Element& element, bool had_declarations, bool has_declarations)
-{
-    element.document().flush_deferred_style_change_event();
-    auto* style_engine = style_engine_for_published(element);
-    if (!style_engine)
-        return;
-    if (!had_declarations && !has_declarations)
-        return;
-
-    // The block's contents moved even where the CSSOM object did not, so the identity that makes
-    // this a change is a version rather than the object's address. The engine mints it as it
-    // applies the delta.
-    style_engine->record_element_declaration_delta({
-        .node = element.style_node_id().value(),
-        .old_block = had_declarations ? 1u : 0u,
-        .new_block = has_declarations ? 1u : 0u,
-    });
-
-    record_element_inline_style_properties(element);
-}
-
-void StyleEngineFFI::web_css_record_element_inline_style_changed(DOM::Node const* element, bool had_declarations, bool has_declarations)
-{
-    record_element_inline_style_changed(const_cast<DOM::Element&>(as<DOM::Element>(*element)), had_declarations, has_declarations);
-}
-
-static Parser::ValueParserFFI::NativeStyleSheet const* native_of(StyleSheetState const* sheet)
-{
-    return sheet ? sheet->native_sheet().handle() : nullptr;
-}
-
 static DOM::Document& document_of(DOM::Node const* document)
 {
     return const_cast<DOM::Document&>(as<DOM::Document>(*document));
-}
-
-static StyleSheetState& state_of(void const* companion)
-{
-    return const_cast<StyleSheetState&>(*static_cast<StyleSheetState const*>(companion));
 }
 
 void StyleEngineFFI::web_css_font_computer_step(DOM::Node const* document, FontComputerStep step)
@@ -400,40 +121,27 @@ bool StyleEngineFFI::web_css_streams_rule_writes(DOM::Node const* document_node)
     return document.navigable() && !document.has_completed_style_update();
 }
 
-void StyleEngineFFI::web_css_sheet_lend_base_url(void const* companion, DOM::Node const* document_node, void* context, void (*call)(void*, ReadonlySpan<u8>))
+void StyleEngineFFI::web_css_for_each_user_style_source(DOM::Node const* document_node, void* context, void (*callback)(void*, FfiUserStyleSource, size_t))
 {
-    if (auto base_url = state_of(companion).style_resource_base_url(); base_url.has_value()) {
-        auto serialized_base_url = base_url->serialize();
-        call(context, serialized_base_url.bytes());
+    auto& document = document_of(document_node);
+    if (auto user_style = document.page().user_style(); user_style.has_value())
+        callback(context, FfiUserStyleSource::UserStyleSheet, Utf16String { *user_style }.into_raw());
+    callback(context, FfiUserStyleSource::ContentBlockerStyleSheet, Utf16String { document.content_blocker_style_sheet() }.into_raw());
+    if (document.is_decoded_svg())
         return;
-    }
-    call(context, document_node ? document_of(document_node).serialized_base_url().bytes() : ReadonlyBytes {});
+    auto const& origin = document.origin();
+    auto top_level_origin = document.relevant_settings_object().top_level_origin().value_or(origin);
+    for (auto const& selector : current_loader_config()->config.site_compatibility->data.selectors_to_hide(top_level_origin, origin))
+        callback(context, FfiUserStyleSource::SelectorToHide, Utf16String::from_utf8(selector).into_raw());
 }
 
-bool StyleEngineFFI::web_css_sheet_resolves_against_api_base_url(void const* companion, DOM::Node const* document)
+void const* StyleEngineFFI::web_css_layout_node_arena_host(DOM::Node const* document_node, bool create)
 {
-    auto const& sheet = state_of(companion);
-    return !sheet.base_url().has_value() && !sheet.location().has_value() && sheet.owning_document().ptr() == document;
-}
-
-void StyleEngineFFI::web_css_sheet_recalculate_rule_caches(void const* companion)
-{
-    state_of(companion).recalculate_rule_caches();
-}
-
-void StyleEngineFFI::web_css_sheet_state_ref(void const* companion)
-{
-    state_of(companion).ref();
-}
-
-void StyleEngineFFI::web_css_sheet_state_unref(void const* companion)
-{
-    state_of(companion).unref();
-}
-
-void StyleEngineFFI::web_css_sheet_state_visit_edges(void const* companion, void* visitor)
-{
-    state_of(companion).visit_edges(*static_cast<GC::Cell::Visitor*>(visitor));
+    auto& document = document_of(document_node);
+    if (create)
+        return document.layout_node_arena().host();
+    auto* arena = document.layout_node_arena_if_created();
+    return arena ? arena->host() : nullptr;
 }
 
 static DOM::AbstractElement abstract_element_from_rust(DOM::Node const* element, u8 pseudo_element)
@@ -462,7 +170,7 @@ void StyleEngineFFI::web_css_repaint_layout_node_after_animated_style_change(DOM
 {
     auto* layout_node = unsafe_layout_node_of(abstract_element_from_rust(element, pseudo_element), *read);
     if (layout_node && Painting::has_committed_box(*layout_node))
-        Painting::repaint_after_style_change(*layout_node, decode_style_invalidation(invalidation));
+        Painting::repaint_after_style_change(*layout_node, invalidation);
 }
 
 void StyleEngineFFI::web_css_schedule_accumulated_visual_context_update(DOM::Node* element, u8 pseudo_element, Layout::BegunRead const* read, bool structure)
@@ -513,107 +221,22 @@ void StyleEngineFFI::web_css_update_view_transition_pseudo_element_styles(DOM::N
     const_cast<DOM::Document&>(document->document()).update_view_transition_pseudo_element_styles();
 }
 
-void StyleEngineFFI::web_css_prepare_for_inline_style_change(DOM::Node const* element)
-{
-    const_cast<DOM::Element&>(as<DOM::Element>(*element)).prepare_for_inline_style_change();
-}
-
-bool StyleEngineFFI::web_css_defer_inline_style_attribute_update(DOM::Node const* node)
-{
-    auto& element = const_cast<DOM::Element&>(as<DOM::Element>(*node));
-    if (!element.can_defer_inline_style_attribute_update())
-        return false;
-    element.did_update_inline_style();
-    return true;
-}
-
 void StyleEngineFFI::web_css_apply_document_style_invalidation(DOM::Node const* document_node, u32 packed_invalidation)
 {
     auto& document = document_of(document_node);
-    auto const invalidation = decode_style_invalidation(packed_invalidation);
-    if (invalidation.cursor_changed)
+    auto const repaint = rust_repaint_after_style_change(packed_invalidation);
+    if (repaint.cursor_changed)
         document.set_cursor_may_be_stale();
-    if (!invalidation.needs_repaint()) {
-        if (invalidation.background_visibility_changed) {
-            if (auto navigable = document.navigable())
-                navigable->invalidate_cached_background_darkness();
-        }
-        return;
+    if (repaint.background_visibility_changed) {
+        if (auto navigable = document.navigable())
+            navigable->invalidate_cached_background_darkness();
     }
-    if (invalidation.invalidates_hit_test_display_list())
+    if (repaint.display_lists == DisplayListInvalidation::No)
+        return;
+    if (repaint.display_lists == DisplayListInvalidation::PaintCommandsAndHitTestList)
         document.set_needs_to_record_display_list();
     else
         document.set_needs_to_record_display_list_keeping_hit_test_items_on_screen();
-}
-
-// The sheet is named rather than asked for, because removing a rule from its list detaches it: by
-// the time this runs the rule no longer knows where it was.
-// The key the document's user-agent and user sheets are collected under: its mode, whether it holds MathML or SVG, its
-// kind, and its user sheet, which is rebuilt rather than edited.
-static StyleEngineFFI::FfiNonAuthorSheetsKey non_author_style_sheets_key(DOM::Document& document)
-{
-    auto style_scope = document.style_scope();
-    style_scope.build_user_style_sheet_if_needed();
-    return {
-        .in_quirks_mode = document.in_quirks_mode(),
-        .namespace_style_sheets = to_underlying(document.namespace_style_sheets()),
-        .is_html_document = document.document_type() == DOM::Document::Type::HTML,
-        .user_style_sheet = style_scope.user_style_sheet() ? style_scope.user_style_sheet()->native_sheet().identity() : 0,
-        .content_blocker_sheet = style_scope.content_blocker_sheet() ? style_scope.content_blocker_sheet()->native_sheet().identity() : 0,
-        .site_compatibility_sheet = style_scope.site_compatibility_sheet() ? style_scope.site_compatibility_sheet()->native_sheet().identity() : 0,
-        .injected_user_style_sheets_version = style_scope.injected_user_style_sheets_version(),
-    };
-}
-
-// Whether the user-agent and user sheets the document's scope holds are the ones recorded with the style engine, in
-// order.
-bool non_author_stylesheets_are_recorded(DOM::Document const& document)
-{
-    auto& mutable_document = const_cast<DOM::Document&>(document);
-    auto key = non_author_style_sheets_key(mutable_document);
-    return StyleEngineFFI::style_engine_non_author_sheets_are_recorded(mutable_document.style_computer().style_engine().host(), &key);
-}
-
-void record_non_author_stylesheets(DOM::Document& document)
-{
-    // OPTIMIZATION: The sheets follow from the key, so an unchanged key leaves nothing to collect or compare.
-    auto key = non_author_style_sheets_key(document);
-    if (StyleEngineFFI::style_engine_non_author_sheets_are_recorded(document.style_computer().style_engine().host(), &key))
-        return;
-
-    Vector<NonnullRefPtr<StyleSheetState>> sheets;
-    Vector<Parser::ValueParserFFI::NativeStyleSheet const*> native_sheets;
-    Vector<StyleEngineFFI::FfiCascadeOrigin> origins;
-    for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User }) {
-        document.style_scope().for_each_stylesheet(origin, [&](StyleSheetState& sheet) {
-            sheets.append(sheet);
-            native_sheets.append(native_of(&sheet));
-            origins.append(origin == CascadeOrigin::UserAgent ? StyleEngineFFI::FfiCascadeOrigin::UserAgent : StyleEngineFFI::FfiCascadeOrigin::User);
-        });
-    }
-    StyleEngineFFI::rust_sheet_record_non_author_sheets(&document, &key, native_sheets.span(), origins.span(), &document, [](void* opaque) -> u32 {
-        auto& document = *static_cast<DOM::Document*>(opaque);
-        document.flush_deferred_style_change_event();
-        u32 sheet_id = 0;
-        document.style_scope().for_each_css_style_sheet([&](StyleSheetState& sheet) {
-            if (sheet_id == 0)
-                sheet_id = sheet.style_engine_sheet_id().value();
-        });
-        return sheet_id;
-    });
-}
-
-// OPTIMIZATION: A document records its user-agent and user sheets once it knows its mode, which decides which user-agent
-//               sheets it takes and how their selectors compile, rather than in its first style update. The render
-//               owner takes their rules in beside the parser, compiling the selectors of the user agent rules the
-//               process has not compiled yet, so the first style update does not wait on it.
-void prepare_non_author_stylesheets(DOM::Document& document)
-{
-    // NB: A document nothing renders, as DOMParser makes, never styles anything.
-    if (!document.navigable())
-        return;
-    record_non_author_stylesheets(document);
-    StyleEngineFFI::style_engine_stream_rule_writes(document.style_computer().style_engine().host());
 }
 
 }

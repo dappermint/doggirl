@@ -615,7 +615,7 @@ fn direct_layout_viewport_matrix(
             return None;
         }
 
-        let position = style_queries::position(arena, node);
+        let position = style_queries::placement_position(arena, node);
         let mut own = if position == crate::css::css_enums::positioning::FIXED {
             fixed
         } else if position == crate::css::css_enums::positioning::ABSOLUTE {

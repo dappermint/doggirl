@@ -4,46 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/ScopeGuard.h>
-#include <LibGfx/Color.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/ColorResolutionStyle.h>
-#include <LibWeb/CSS/Keyword.h>
-#include <LibWeb/ComputedValuesRustFFI.h>
-#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Namespace.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/InputEvent.h>
-#include <LibWeb/UIEvents/InputTypes.h>
 
 namespace Web::Editing {
-
-// INTEROP: Chromium fires a non-cancelable input event with inputType "historyUndo" or "historyRedo" at the undo step's
-//          editing host after applying it, for both execCommand() and the keyboard shortcuts. Its keyboard undo/redo
-//          dispatches a cancelable beforeinput event with the same inputType before touching anything.
-bool RustEditingHooks::dispatch_history_input_event(DOM::Node* editing_host, DOM::RustFFI::HistoryAction action, bool before_input)
-{
-    UIEvents::InputEventOptions event_init;
-    event_init.cancelable = before_input;
-    event_init.input_type = action == DOM::RustFFI::HistoryAction::Undo ? UIEvents::InputTypes::historyUndo : UIEvents::InputTypes::historyRedo;
-    auto event = UIEvents::create_input_event_from_platform_event(before_input ? UIEvents::EventNames::beforeinput : HTML::EventNames::input, event_init);
-    return editing_host->dispatch_event(event);
-}
 
 void RustEditingHooks::editing_history_state_changed(DOM::Node* document, bool can_undo, bool can_redo)
 {
@@ -62,60 +34,9 @@ void RustEditingHooks::set_inline_style_property(DOM::Node* element, u16 propert
     target.style()->set_property(property_id, Utf16String::from_raw(value));
 }
 
-// https://drafts.csswg.org/css-color/#parse-a-css-color-value
-// NB: A system color or currentColor resolves to its value at context, if given.
-bool RustEditingHooks::parse_a_css_color(size_t value, DOM::Node* context, u32* rgba, u8* flags)
-{
-    auto color = parse_css_value(CSS::Parser::ParsingParams {}, Utf16String::from_raw(value), CSS::PropertyID::Color);
-    *flags = 0;
-    if (!color)
-        return false;
-    if (color->tag == CSS::StyleValueFFI::StyleValueData::Tag::Keyword && color->keyword.keyword == to_underlying(CSS::Keyword::Currentcolor))
-        *flags |= DOM::RustFFI::CSS_COLOR_IS_CURRENT_COLOR;
-    if (CSS::ComputedValuesFFI::rust_style_value_color_depends_on_context(color.data()))
-        *flags |= DOM::RustFFI::CSS_COLOR_DEPENDS_ON_CONTEXT;
-    CSS::ColorResolutionStyle resolution_style;
-    if (context) {
-        GC::Ptr<DOM::Element const> element = is<DOM::Element>(*context) ? static_cast<DOM::Element const*>(context) : context->parent_element().ptr();
-        if (element)
-            resolution_style = CSS::ColorResolutionStyle::for_element(DOM::AbstractElement { *element });
-    }
-    // NB: A parsed color property value that is no color is a CSS-wide keyword, or holds var().
-    auto resolved_color = color.to_color(resolution_style);
-    if (!resolved_color.has_value())
-        return false;
-    *rgba = resolved_color->value();
-    return true;
-}
-
-DOM::Node* RustEditingHooks::create_contextual_fragment(DOM::AbstractRange* range, size_t html, bool inert)
-{
-    auto& live_range = static_cast<DOM::Range&>(*range);
-
-    // Editing code mutates the DOM through the proxy functions while a command is being recorded. Parsing the fragment
-    // builds detached staging content, whose mutations are not unrecorded edits.
-    auto& document = live_range.start_container()->document();
-    auto in_proxy_scope = !inert && document.has_editing_history();
-    if (in_proxy_scope)
-        DOM::RustFFI::rust_editing_history_proxy_mutation_scope(&document, true);
-    ScopeGuard leave_proxy_scope = [&] {
-        if (in_proxy_scope)
-            DOM::RustFFI::rust_editing_history_proxy_mutation_scope(&document, false);
-    };
-    return live_range.create_contextual_fragment(Utf16String::from_raw(html), inert ? HTML::ParserScriptingMode::Inert : HTML::ParserScriptingMode::Fragment).ptr();
-}
-
 void RustEditingHooks::did_make_user_edit(DOM::Node* document)
 {
     as<DOM::Document>(*document).did_make_user_edit();
-}
-
-size_t RustEditingHooks::text_content_of_html_fragment(DOM::Node* document, size_t html)
-{
-    auto context = MUST(DOM::create_element(as<DOM::Document>(*document), HTML::TagNames::div, Namespace::HTML));
-    auto fragment = HTML::HTMLParser::parse_html_fragment(context, Utf16String::from_raw(html));
-    auto text = fragment.is_error() ? Utf16String {} : fragment.value()->text_content().value_or({});
-    return move(text).into_raw();
 }
 
 void RustEditingHooks::scroll_selection_focus_into_view(DOM::Node* document)

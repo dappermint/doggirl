@@ -1160,6 +1160,8 @@ void ViewImplementation::request_discard(DiscardReason reason)
         // the snapshot. A hidden page can still scroll itself while the UI decides.
         if (supports_discarding())
             return did_request_discard(m_discard_generation);
+        if (Application::web_content_options().is_test_mode == IsTestMode::Yes && ExtensionTabs::request_discard_for_testing(*this, m_discard_generation))
+            return;
     }
     save_history_for_discard();
 }
@@ -3340,45 +3342,13 @@ void ViewImplementation::inspect_current_flexbox(Web::UniqueNodeID node_id, bool
     }));
 }
 
-static ErrorOr<JsonObject> indexed_database_inspection_result(IPC::ReplyOr<JsonValue> reply)
+void ViewImplementation::inspect_indexed_databases(Web::IndexedDB::InspectionRequest request, String const& host, JsonValue names, JsonValue options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
 {
-    if (reply.is_error() || !reply.value().is_object() || reply.value().as_object().has_string("error"sv))
-        return Error::from_string_literal("IndexedDB operation failed");
-    return move(reply.value().as_object());
-}
-
-void ViewImplementation::inspect_indexed_database_storage(DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_inspect_indexed_database_storage(m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::inspect_indexed_database_objects(String const& host, Optional<JsonArray> names, JsonObject options, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_inspect_indexed_database_objects(host, names.has_value() ? JsonValue { names.release_value() } : JsonValue {}, move(options), m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::delete_indexed_database(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_delete_indexed_database(host, name, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::clear_indexed_database_object_store(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_clear_indexed_database_object_store(host, name, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
-    }));
-}
-
-void ViewImplementation::delete_indexed_database_record(String const& host, String const& name, DevTools::DevToolsDelegate::OnIndexedDBInspectionComplete on_complete)
-{
-    page().async_delete_indexed_database_record(host, name, m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
-        on_complete(indexed_database_inspection_result(move(reply)));
+    page().async_inspect_indexed_databases(request, host, move(names), move(options), m_page_requests.track([on_complete = move(on_complete)](IPC::ReplyOr<JsonValue> reply) {
+        if (reply.is_error() || !reply.value().is_object())
+            on_complete(Error::from_string_literal("IndexedDB operation failed"));
+        else
+            on_complete(move(reply.value().as_object()));
     }));
 }
 
@@ -5544,10 +5514,16 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
     if (auto backing_stores = page.take_presented_backing_stores(); backing_stores.has_value())
         install_backing_stores(move(backing_stores->bitmap_ids), move(backing_stores->backing_stores));
 
+    // NB: The page reports its color only when that changes, which can be before the tab displays it.
+    if (auto color = page.background_color(); color.has_value())
+        set_page_background_color(*color);
+
     auto compositor_context_id = page.compositor_context_id();
     Application::the().update_compositor_context_scales_frames_to_fit(compositor_context_id, m_scales_frames_to_fit);
     if (m_page_host)
         m_page_host->display_page_of_view_changed({}, *this);
+    else
+        PageHost::display_page_of_view_without_host_changed({}, page);
     Application::the().update_compositor_viewport(compositor_context_id, viewport_size().to_type<int>(), m_device_pixel_ratio);
     Application::the().update_compositor_context_visibility(compositor_context_id, traversable().system_visibility_state());
     Application::the().update_compositor_context_presents_from_cpu_memory(compositor_context_id, m_presents_from_cpu_memory);
@@ -6048,7 +6024,7 @@ bool ViewImplementation::copy_session_history_from(ViewImplementation const& sou
 namespace {
 
 struct DiscardedTabState {
-    IsPrivate is_private;
+    u64 session_id;
     // NB: sessionStorage lasts as long as the tab, so a page must find it again when the tab is loaded again.
     NonnullOwnPtr<StorageJar> session_storage;
     Web::HTML::MuteState mute_state { Web::HTML::MuteState::Unmuted };
@@ -6062,6 +6038,20 @@ static HashMap<u64, DiscardedTabState>& discarded_tab_states()
 {
     static NeverDestroyed<HashMap<u64, DiscardedTabState>> states;
     return *states;
+}
+
+void ViewImplementation::for_each_session_storage(BrowsingSession const& session, Function<void(StorageJar&)> const& callback)
+{
+    for_each_view([&](ViewImplementation& view) {
+        if (&view.session() == &session && view.has_traversable())
+            callback(view.traversable().session_storage());
+        return IterationDecision::Continue;
+    });
+    // The copy kept for a discarded tab would otherwise bring the data back on activation.
+    for (auto& [_, state] : discarded_tab_states()) {
+        if (state.session_id == session.id())
+            callback(*state.session_storage);
+    }
 }
 
 // Both the UI's Duplicate Tab and tabs.duplicate() copy the source's state before loading its history.
@@ -6080,7 +6070,7 @@ void ViewImplementation::copy_tab_state_from(u64 source_id, bool discarded)
     };
     if (discarded) {
         auto state = discarded_tab_states().get(source_id);
-        if (!state.has_value() || state->is_private != is_private())
+        if (!state.has_value() || state->session_id != session().id())
             return;
         traversable().session_storage().clone_from(*state->session_storage);
         copy(state->mute_state, state->last_mute_extension_id);
@@ -6161,7 +6151,7 @@ Optional<u64> ViewImplementation::commit_discard()
     auto session_storage = StorageJar::create();
     session_storage->clone_from(traversable().session_storage());
     DiscardedTabState state {
-        .is_private = is_private(),
+        .session_id = session().id(),
         .session_storage = move(session_storage),
         .mute_state = m_mute_state,
         .last_mute_extension_id = m_last_mute_extension_id,
@@ -7199,41 +7189,16 @@ void ViewImplementation::do_context_menu_navigation_action(u64 context_menu_id, 
     }
 }
 
-void ViewImplementation::do_context_menu_media_action(ContextMenuMediaAction action)
+void ViewImplementation::do_context_menu_media_action(Web::MediaContextMenuAction action)
 {
-    if (!m_media_context_menu_page || !m_media_context_menu_page->is_open())
-        return;
-
-    auto& page = *m_media_context_menu_page;
-    switch (action) {
-    case ContextMenuMediaAction::TogglePlay:
-        page.async_toggle_media_play_state();
-        break;
-    case ContextMenuMediaAction::ToggleMute:
-        page.async_toggle_media_mute_state();
-        break;
-    case ContextMenuMediaAction::ToggleControls:
-        page.async_toggle_media_controls_state();
-        break;
-    case ContextMenuMediaAction::ToggleLoop:
-        page.async_toggle_media_loop_state();
-        break;
-    case ContextMenuMediaAction::ToggleStatistics:
-        page.async_toggle_media_statistics_state();
-        break;
-    case ContextMenuMediaAction::TogglePictureInPicture:
-        page.async_toggle_media_picture_in_picture_state();
-        break;
-    case ContextMenuMediaAction::ToggleFullscreen:
-        page.async_toggle_media_fullscreen_state();
-        break;
-    }
+    if (m_media_context_menu_page && m_media_context_menu_page->is_open())
+        m_media_context_menu_page->async_run_media_context_menu_action(action);
 }
 
 void ViewImplementation::set_context_menu_media_playback_rate(double playback_rate)
 {
     if (m_media_context_menu_page && m_media_context_menu_page->is_open())
-        m_media_context_menu_page->async_set_media_playback_rate(playback_rate);
+        m_media_context_menu_page->async_set_media_context_menu_playback_rate(playback_rate);
 }
 
 void ViewImplementation::request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete)

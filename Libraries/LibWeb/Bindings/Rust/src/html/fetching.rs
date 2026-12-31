@@ -24,22 +24,20 @@ use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, ModuleRequest, ProgramType, Realm, Trace, Utf16View, Vm,
     utf16_formatted,
 };
-use libtextcodec_rust::encoding_for_label;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
+use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::domurl;
+use libweb_rust::html::script::InlineScriptPosition;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::environment_settings_object::{
-    CppEnvironmentSettingsObject, current_settings_object, on_url, settings_object_argument,
-};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, current_settings_object, on_url};
 use crate::bindings::global_object::{global_object_is_window, realm_window_associated_document};
-use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::promise::{TaskSource, queue_a_global_task, queue_an_element_task, run_on_thread_pool};
 use crate::bindings::realm_data::realm_data;
-use crate::dom::document::CppDocument;
 use crate::fetch::fetching::{
     BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
 };
@@ -91,9 +89,13 @@ unsafe extern "C" {
         process_response_consume_body: *mut c_void,
     );
 
-    /// Spins the event loop of the settings object, or else pauses it, until
-    /// web_html_classic_worker_imported_script_has_response() is true for the cell.
-    fn web_html_wait_for_classic_worker_imported_script(settings_object: *mut c_void, spin: bool, fetch: *mut c_void);
+    /// Spins the event loop of the settings object, or else pauses it, until `condition` is true for the cell.
+    fn web_html_wait_until(
+        settings_object: *mut c_void,
+        spin: bool,
+        cell: *mut c_void,
+        condition: unsafe extern "C" fn(*mut c_void) -> bool,
+    );
 
     /// A copy of the policy container of the settings object without the Content Security Policy and the integrity
     /// policies, which the caller gets a reference to.
@@ -106,10 +108,6 @@ unsafe extern "C" {
         response: *mut c_void,
         partition: *mut usize,
     ) -> bool;
-
-    /// Compiles the script on the thread pool, and runs web_html_script_compiled() with it and the cell, that of an
-    /// OffThreadCompilation, on this thread.
-    fn web_html_compile_script_on_thread_pool(compilation: *mut c_void, off_thread_compilation: *mut c_void);
 
     /// Calls `on_url` with the base URL of the HTML::Script, if it has one.
     fn web_html_script_base_url(
@@ -138,6 +136,8 @@ pub(crate) fn base_url_of_script(script: NonNull<c_void>) -> Option<Url> {
 pub(crate) enum OnFetchScriptComplete {
     /// An HTML::OnFetchScriptComplete.
     Cpp(CppCell),
+    MarkAsReady(DomNode),
+    QueueATaskToMarkAsReady(DomNode),
     FinishLoadingImportedModule(Gc<EmbedderCell<ImportedModuleLoad>>),
     FetchDescendantsAndLink(Gc<EmbedderCell<FetchDescendantsAndLink>>),
     Modulepreload(Gc<EmbedderCell<Modulepreload>>),
@@ -156,6 +156,16 @@ impl OnFetchScriptComplete {
                     script.map_or(core::ptr::null_mut(), CppCell::as_ptr),
                 );
             },
+            Self::MarkAsReady(el) => mark_as_ready(el, script),
+            Self::QueueATaskToMarkAsReady(el) => {
+                queue_an_element_task(
+                    vm,
+                    el,
+                    TaskSource::Networking,
+                    (*el, script.cloned()),
+                    |_, (el, script)| mark_as_ready(&el, script.as_ref()),
+                );
+            }
             Self::FinishLoadingImportedModule(load) => {
                 on_single_fetch_complete(vm, load, script.map(CppCell::non_null));
             }
@@ -165,6 +175,15 @@ impl OnFetchScriptComplete {
             Self::AddModule(steps) => AddModule::run(*steps, vm, script),
             Self::EmptyAlgorithm => {}
         }
+    }
+}
+
+/// Marks the script element as ready given the script. Can run script.
+/// https://html.spec.whatwg.org/multipage/scripting.html#mark-as-ready
+fn mark_as_ready(el: &DomNode, script: Option<&CppCell>) {
+    // SAFETY: The element is a script element, and the script is live.
+    unsafe {
+        dom_bindings::mark_script_element_as_ready(el.on_main_thread(), el.cell(), script.map(CppCell::non_null));
     }
 }
 
@@ -268,9 +287,8 @@ fn perform_fetch_or_fetch(
         return None;
     }
     let algorithms = FetchAlgorithms {
-        body_intent,
-        process_response: None,
         process_response_consume_body: Some(process_response_consume_body),
+        ..FetchAlgorithms::new(body_intent)
     };
     Some(fetch(settings_object, request, &algorithms, use_parallel_queue))
 }
@@ -321,7 +339,7 @@ enum CompiledScriptKind {
     Classic {
         #[gc(untraced)]
         muted_errors: bool,
-        on_complete: CppCell,
+        on_complete: OnFetchScriptComplete,
     },
     Module {
         module_map_realm: Gc<Realm>,
@@ -342,9 +360,9 @@ struct OffThreadCompilation {
     /// The script that is created once this compiled. A speculative compilation has none until a fetch asks for it.
     script: GcRefCell<Option<Gc<EmbedderCell<CompiledScript>>>>,
 
-    /// The compilation, if it compiled before it had a script.
+    /// The compilation, until the script takes it.
     #[gc(untraced)]
-    compiled: RefCell<Option<Box<ScriptCompilation>>>,
+    compilation: RefCell<Option<Box<ScriptCompilation>>>,
 }
 
 static OFF_THREAD_COMPILATION_CLASS: EmbedderClass<OffThreadCompilation> =
@@ -360,23 +378,29 @@ impl OffThreadCompilation {
         compilation: Box<ScriptCompilation>,
         script: Option<Gc<EmbedderCell<CompiledScript>>>,
     ) -> Gc<EmbedderCell<Self>> {
+        let work = compilation.work();
         let off_thread_compilation = OFF_THREAD_COMPILATION_CLASS.allocate(vm, |_| Self {
             script: GcRefCell::new(script),
-            compiled: RefCell::new(None),
+            compilation: RefCell::new(Some(compilation)),
         });
-        // SAFETY: LibWeb takes the compilation, and keeps the cell alive until it is compiled.
-        unsafe {
-            web_html_compile_script_on_thread_pool(
-                Box::into_raw(compilation).cast(),
-                off_thread_compilation.as_ptr().cast(),
-            );
-        }
+        run_on_thread_pool(vm, work, off_thread_compilation, |vm, this, compiled| {
+            if let Some(compilation) = &mut *this.compilation.borrow_mut() {
+                compilation.set_compiled(compiled);
+            }
+            if let Some(script) = this.script.replace(None) {
+                this.create_script(vm, script);
+            }
+        });
         off_thread_compilation
     }
 
-    /// Creates the script from this, which has none yet, once it compiled.
+    /// Creates the script from this, which has none, now or once it compiled.
     fn create_script(&self, vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
-        match self.compiled.take() {
+        let compiled = self
+            .compilation
+            .borrow_mut()
+            .take_if(|compilation| !compilation.needs_compiling());
+        match compiled {
             Some(compilation) => on_compiled(vm, compilation, script),
             None => {
                 self.script.replace(Some(script));
@@ -480,31 +504,6 @@ fn on_compiled(vm: &Vm, mut compilation: Box<ScriptCompilation>, script: Gc<Embe
     );
 }
 
-/// Runs once a compilation compiled on the thread pool, for C++, which gives up the compilation.
-///
-/// # Safety
-///
-/// `compilation` must be the compilation that OffThreadCompilation::start() handed over with `off_thread_compilation`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_script_compiled(
-    off_thread_compilation: NonNull<c_void>,
-    compilation: *mut ScriptCompilation,
-) {
-    // SAFETY: Guaranteed by the caller, which keeps the cell alive.
-    let (compilation, off_thread_compilation) = unsafe {
-        (
-            Box::from_raw(compilation),
-            Gc::<EmbedderCell<OffThreadCompilation>>::from_non_null(off_thread_compilation.cast()),
-        )
-    };
-    match off_thread_compilation.script.replace(None) {
-        Some(script) => on_compiled(Vm::of_this_thread(), compilation, script),
-        None => {
-            off_thread_compilation.compiled.replace(Some(compilation));
-        }
-    }
-}
-
 fn create_compiled_script(vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
     let compilation = *script.compilation.take().expect("the script compiled");
     match &script.kind {
@@ -522,7 +521,7 @@ fn create_compiled_script(vm: &Vm, script: Gc<EmbedderCell<CompiledScript>>) {
                 *muted_errors,
                 None,
             );
-            OnFetchScriptComplete::Cpp(on_complete.clone()).run(vm, Some(&classic_script));
+            on_complete.run(vm, Some(&classic_script));
         }
         CompiledScriptKind::Module {
             module_map_realm,
@@ -852,25 +851,8 @@ pub(crate) fn resolve_a_module_integrity_metadata(vm: &Vm, url: &Url, settings_o
         .unwrap_or_else(|| Utf16String::from_utf8(""))
 }
 
-/// Resolves a module integrity metadata, as a raw AK::Utf16String that the caller owns.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#resolving-a-module-integrity-metadata
-///
-/// # Safety
-///
-/// `url` must be a valid URL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_resolve_a_module_integrity_metadata(
-    url: &RustUrl,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-) -> usize {
-    let (vm, realm) = settings_object_argument(settings_object);
-    // SAFETY: The caller lends a valid URL.
-    let url = unsafe { url.to_url() };
-    resolve_a_module_integrity_metadata(vm, &url, realm).into_raw()
-}
-
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#create-a-potential-cors-request
-/// NB: No caller of the bindings sets the same-origin fallback flag.
+/// NB: The only caller that sets the same-origin fallback flag is the track element, which takes step 2 itself.
 pub(crate) fn create_a_potential_cors_request(
     url: &Url,
     destination: Option<Destination>,
@@ -914,18 +896,18 @@ struct ClassicScriptFetch {
     character_encoding: &'static Encoding,
     /// The entry that offers this the response of a speculative fetch, if there is one.
     speculative_preload_entry: Option<PreloadEntryRef>,
-    on_complete: CppCell,
+    on_complete: OnFetchScriptComplete,
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
-fn fetch_a_classic_script(
+pub(crate) fn fetch_a_classic_script(
     vm: &Vm,
     url: &Url,
     settings_object: &CppEnvironmentSettingsObject,
     options: ScriptFetchOptions,
     cors_setting: CORSSettingAttribute,
     character_encoding: &'static Encoding,
-    on_complete: CppCell,
+    on_complete: OnFetchScriptComplete,
 ) {
     // 1. Let request be the result of creating a potential-CORS request given url, "script", and CORS setting.
     let mut request = create_a_potential_cors_request(url, Some(Destination::Script), cors_setting);
@@ -942,8 +924,6 @@ fn fetch_a_classic_script(
     // NB: Fetching the request takes the entry out of the map.
     let speculative_preload_entry = global_object_is_window(settings_object.global_object())
         .then(|| realm_window_associated_document(settings_object.realm()))
-        // SAFETY: The Window keeps its associated document alive.
-        .map(|document| unsafe { CppDocument::from_raw(document) })
         .and_then(|document| speculative_preload_entry(&document, &PreloadKey::create(&request)));
     let request = materialize(&request);
 
@@ -962,9 +942,8 @@ fn fetch_a_classic_script(
         },
     );
     let algorithms = FetchAlgorithms {
-        body_intent: BodyIntent::ConsumeForCallback,
-        process_response: None,
         process_response_consume_body: Some(process_response_consume_body),
+        ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
     };
     let controller = fetch(settings_object, &request, &algorithms, UseParallelQueue::No);
     process_response_consume_body.process_stop_if_stopped_first(vm, &controller);
@@ -979,7 +958,7 @@ impl ProcessResponseConsumeBody for ClassicScriptFetch {
             (self.settings_object.clone(), self.on_complete.clone(), steps),
             |vm, (settings_object, on_complete, steps)| {
                 if stopped_script_fetches_fail(&settings_object) && steps.complete_stopped() {
-                    OnFetchScriptComplete::Cpp(on_complete).run(vm, None);
+                    on_complete.run(vm, None);
                 }
             },
         );
@@ -1001,7 +980,7 @@ impl ProcessResponseConsumeBody for ClassicScriptFetch {
         // - response's status is not an ok status,
         let Some(body_bytes) = body_bytes.byte_sequence().filter(|_| is_ok_status(record.status)) else {
             // then run onComplete given null, and abort these steps.
-            OnFetchScriptComplete::Cpp(self.on_complete.clone()).run(vm, None);
+            self.on_complete.run(vm, None);
             return;
         };
 
@@ -1060,35 +1039,6 @@ impl ProcessResponseConsumeBody for ClassicScriptFetch {
         );
         compile_off_thread(vm, compilation, script);
     }
-}
-
-/// Fetches a classic script, for C++, which gives up the options.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
-///
-/// # Safety
-///
-/// `url` must be a valid URL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_fetch_a_classic_script(
-    url: &RustUrl,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    options: ScriptFetchOptions,
-    cors_setting: CORSSettingAttribute,
-    character_encoding: LentUtf16String<'_>,
-    on_complete: &LentCppCell<cpp_class::Cell>,
-) {
-    let character_encoding = encoding_for_label(character_encoding.to_utf16_string().as_units())
-        .expect("the character encoding is an encoding");
-    fetch_a_classic_script(
-        settings_object.vm(),
-        // SAFETY: The caller lends a valid URL.
-        &unsafe { url.to_url() },
-        &CppEnvironmentSettingsObject::from_lent(settings_object),
-        options,
-        cors_setting,
-        character_encoding,
-        CppCell::from_lent(on_complete),
-    );
 }
 
 #[derive(Trace)]
@@ -1293,14 +1243,11 @@ pub(crate) fn fetch_a_classic_worker_imported_script(
     // 5. Pause until response is not null.
     // AD-HOC: The event loop is spun rather than paused if performFetch was given, since a perform the fetch hook may
     //         queue tasks on it.
-    // SAFETY: The settings object and the cell are live.
-    unsafe {
-        web_html_wait_for_classic_worker_imported_script(
-            settings_object.as_ptr(),
-            perform_fetch.is_some(),
-            fetch.as_ptr().cast(),
-        );
-    }
+    let wait = match perform_fetch {
+        Some(_) => Wait::Spin,
+        None => Wait::Pause,
+    };
+    wait_until_over(settings_object, wait, fetch);
     let body_bytes = fetch.body_bytes.take();
 
     // NB: The event loop gives up on an aborted script before the response comes.
@@ -1362,12 +1309,45 @@ impl ProcessResponseConsumeBody for Gc<EmbedderCell<ClassicWorkerImportedScriptF
     }
 }
 
-/// Whether the response of the classic worker-imported script that the cell is for is not null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_classic_worker_imported_script_has_response(fetch: NonNull<c_void>) -> bool {
-    // SAFETY: LibWeb passes the cell that fetch_a_classic_worker_imported_script() gave it, which is live.
-    let fetch = unsafe { Gc::from_non_null(fetch.cast::<EmbedderCell<ClassicWorkerImportedScriptFetch>>()) };
-    fetch.response.borrow().is_some()
+impl Awaited for ClassicWorkerImportedScriptFetch {
+    fn is_over(&self) -> bool {
+        self.response.borrow().is_some()
+    }
+}
+
+/// How an algorithm waits on an event loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#spin-the-event-loop
+    Spin,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#pause
+    Pause,
+}
+
+/// What an algorithm waits for.
+pub(crate) trait Awaited: EmbedderValue {
+    fn is_over(&self) -> bool;
+}
+
+/// Waits on the responsible event loop of the settings object until what the cell holds is over.
+pub(crate) fn wait_until_over<T: Awaited>(
+    settings_object: &CppEnvironmentSettingsObject,
+    wait: Wait,
+    cell: Gc<EmbedderCell<T>>,
+) {
+    unsafe extern "C" fn is_over<T: Awaited>(cell: *mut c_void) -> bool {
+        // SAFETY: The event loop lends the condition the cell of wait_until_over(), which it keeps alive for the wait.
+        unsafe { Gc::from_non_null(NonNull::new_unchecked(cell.cast::<EmbedderCell<T>>())) }.is_over()
+    }
+    // SAFETY: The settings object and the cell are live.
+    unsafe {
+        web_html_wait_until(
+            settings_object.as_ptr(),
+            wait == Wait::Spin,
+            cell.as_ptr().cast(),
+            is_over::<T>,
+        );
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
@@ -1766,12 +1746,12 @@ impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-fn fetch_an_external_module_script_graph(
+pub(crate) fn fetch_an_external_module_script_graph(
     vm: &Vm,
     url: Url,
     settings_object: &CppEnvironmentSettingsObject,
     options: ScriptFetchOptions,
-    on_complete: CppCell,
+    on_complete: OnFetchScriptComplete,
 ) {
     // 1. Fetch a single module script given url, settingsObject, "script", options, settingsObject, "client", true, and
     //    with the following steps given result:
@@ -1782,7 +1762,7 @@ fn fetch_an_external_module_script_graph(
         fetch_client: fetch_client.clone(),
         destination: Destination::Script,
         perform_fetch: None,
-        on_complete: OnFetchScriptComplete::Cpp(on_complete),
+        on_complete,
     });
     fetch_a_single_module_script(
         vm,
@@ -1797,29 +1777,6 @@ fn fetch_an_external_module_script_graph(
         None,
         OnFetchScriptComplete::FetchDescendantsAndLink(steps),
         None,
-    );
-}
-
-/// Fetches an external module script graph, for C++, which gives up the options.
-/// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-///
-/// # Safety
-///
-/// `url` must be a valid URL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_fetch_an_external_module_script_graph(
-    url: &RustUrl,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    options: ScriptFetchOptions,
-    on_complete: &LentCppCell<cpp_class::Cell>,
-) {
-    fetch_an_external_module_script_graph(
-        settings_object.vm(),
-        // SAFETY: The caller lends a valid URL.
-        unsafe { url.to_url() },
-        &CppEnvironmentSettingsObject::from_lent(settings_object),
-        options,
-        CppCell::from_lent(on_complete),
     );
 }
 
@@ -1865,26 +1822,18 @@ pub(crate) fn fetch_a_modulepreload_module_script_graph(
     );
 }
 
-/// Fetches an inline module script graph, for C++, which gives up the filename, the source text and the options.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
-///
-/// # Safety
-///
-/// `base_url` must be a valid URL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
+#[expect(clippy::too_many_arguments, reason = "the algorithm has these arguments")]
+pub(crate) fn fetch_an_inline_module_script_graph(
+    vm: &Vm,
     filename: Utf16String,
     source_text: Utf16String,
-    base_url: &RustUrl,
-    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    base_url: &Url,
+    settings_object: CppEnvironmentSettingsObject,
     options: ScriptFetchOptions,
-    source_line_number: usize,
-    from_document_source: bool,
-    on_complete: &LentCppCell<cpp_class::Cell>,
+    position: InlineScriptPosition,
+    on_complete: OnFetchScriptComplete,
 ) {
-    let vm = settings_object.vm();
-    let settings_object = CppEnvironmentSettingsObject::from_lent(settings_object);
-
     // 1. Let script be the result of creating a JavaScript module script using sourceText, settingsObject, baseURL, and
     //    options.
     let script = create_a_javascript_module_script(
@@ -1892,11 +1841,10 @@ pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
         filename,
         source_text,
         &settings_object,
-        // SAFETY: The caller lends a valid URL.
-        &unsafe { base_url.to_url() },
+        base_url,
         options,
-        source_line_number,
-        from_document_source,
+        position.source_line_number,
+        position.is_in_document_source,
     );
 
     // 2. Fetch the descendants of and link script, given settingsObject, "script", and onComplete.
@@ -1906,7 +1854,7 @@ pub unsafe extern "C" fn web_html_fetch_an_inline_module_script_graph(
         &FetchClient::SettingsObject(settings_object),
         Destination::Script,
         None,
-        OnFetchScriptComplete::Cpp(CppCell::from_lent(on_complete)),
+        on_complete,
     );
 }
 

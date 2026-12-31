@@ -37,7 +37,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::stage::{MainThread, OnMainThread};
 use libcompositing_rust::easing::{Easing, FfiEasingKind};
 
-pub use super::ffi::{FfiHostEffect as HostEffect, HostEffectPerformer, element_node_document};
+pub use super::ffi::{FfiHostEffect as HostEffect, HostEffectPerformer};
 pub use super::keyframes::CompositeOperationOrAuto;
 pub use crate::css::animation::FfiCompositeOperation as CompositeOperation;
 pub use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
@@ -122,6 +122,22 @@ pub fn parse_easing_function(text: &ak::Utf16String) -> Option<ParsedEasing> {
 pub struct ParsedPseudoElement {
     kind: u8,
     serialization: ak::Utf16String,
+    /// The name the argument gives: the view transition name of a named view transition pseudo-element.
+    name_argument: Option<ak::Utf16FlyString>,
+}
+
+impl ParsedPseudoElement {
+    /// The host's `PseudoElement`.
+    #[must_use]
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The name the argument gives: the view transition name of a named view transition pseudo-element.
+    #[must_use]
+    pub fn name_argument(&self) -> Option<&ak::Utf16FlyString> {
+        self.name_argument.as_ref()
+    }
 }
 
 /// The pseudo-element the text parses as, as a <pseudo-element-selector>.
@@ -136,9 +152,14 @@ pub fn parse_pseudo_element_selector(text: &ak::Utf16String) -> Option<ParsedPse
     } else {
         pseudo_element as u8
     };
+    let name_argument = selector
+        .view()
+        .target_name_argument_text()
+        .map(ak::Utf16FlyString::from_utf16);
     Some(ParsedPseudoElement {
         kind,
         serialization: crate::css::selector_serialization::serialize_selector_ref(&selector),
+        name_argument,
     })
 }
 
@@ -596,8 +617,7 @@ pub fn associated_animations(cx: impl OnMainThread, node: &NodeCell, subtree: bo
     let main_thread = MainThread::of(cx);
     let root = NodeRef::from_cell(node, &main_thread);
     let mut animations = Vec::new();
-    let mut current = Some(root);
-    while let Some(node) = current {
+    let mut append = |node: NodeRef| {
         if let Some(element_animations) = node.element_animations() {
             animations.extend(
                 element_animations
@@ -607,7 +627,18 @@ pub fn associated_animations(cx: impl OnMainThread, node: &NodeCell, subtree: bo
                     .map(AnimationRecordRef::from_handle),
             );
         }
+    };
+    let mut current = Some(root);
+    while let Some(node) = current {
+        append(node);
         current = if subtree { node.next_in_subtree(root) } else { None };
+    }
+    // NB: The view transition pseudo-elements of the document element are in its subtree, as its pseudo-elements.
+    if subtree
+        && let Some(document_element) = crate::dom::cssom_view::document_element(root.document())
+        && root.is_inclusive_ancestor_of(document_element)
+    {
+        crate::dom::view_transition_tree::for_each_view_transition_tree_element(document_element, append);
     }
     animations
 }
@@ -656,9 +687,9 @@ pub enum TimelineInterfaceKind {
 pub struct TimelineRecordRef(TimelineHandle);
 
 impl TimelineRecordRef {
-    /// A new timeline associated with the host's `DOM::Document` `document`, which keeps it alive.
+    /// A new timeline associated with `document`, which keeps it alive.
     #[must_use]
-    pub fn new(document: NonNull<c_void>, description: TimelineDescription) -> Self {
+    pub fn new(document: &NodeCell, description: TimelineDescription) -> Self {
         let scroll = |source, axis| super::timeline::ScrollTimelineState {
             source,
             axis,
@@ -692,14 +723,19 @@ impl TimelineRecordRef {
                 time_for_observation: None,
             },
         };
-        Self(super::timeline_host::create_timeline(document, kind))
+        Self(super::timeline_host::create_timeline(
+            NonNull::from(document).cast(),
+            kind,
+        ))
     }
 
     /// https://www.w3.org/TR/web-animations-1/#document-default-document-timeline
-    /// The default document timeline of the host's `DOM::Document` `document`.
+    /// The default document timeline of `document`.
     #[must_use]
-    pub fn default_of_document(document: NonNull<c_void>) -> Self {
-        Self(super::timeline_host::default_document_timeline(document))
+    pub fn default_of_document(document: &NodeCell) -> Self {
+        Self(super::timeline_host::default_document_timeline(
+            NonNull::from(document).cast(),
+        ))
     }
 
     /// https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime

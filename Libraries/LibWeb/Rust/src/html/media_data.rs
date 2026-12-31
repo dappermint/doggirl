@@ -17,6 +17,10 @@
 
 use crate::bindings_hooks::bindings_hooks;
 use crate::dom::entry_node::EntryNode;
+use crate::html::media::pause_element;
+use crate::html::media::{fire_media_event, is_allowed_to_play, node_document_allows_autoplay};
+use crate::html::media_controls;
+use crate::html::media_presentation::{register_video_sink, unregister_video_sink};
 use core::cell::Cell;
 use core::cell::RefCell;
 use core::ffi::c_void;
@@ -36,11 +40,11 @@ use libmediaclient_rust::remote_media_stream::RemoteMediaStream;
 use liburl_rust::RustUrl;
 use liburl_rust::Url;
 
-use crate::dom::dispatch::fire_an_event;
 use crate::dom::document::is_fully_active;
 use crate::dom::hooks;
 use crate::dom::hooks::MediaStep;
 use crate::dom::node::NodeCell;
+use crate::dom::node_core::DocumentReadyState;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
 use crate::dom::strings::equals_ignoring_ascii_case;
@@ -171,7 +175,7 @@ impl RemoteFetchData {
         let fetch_controller = self.fetch_controller.take();
         if let Some(fetch_controller) = fetch_controller.as_ref().and_then(WeakImpl::cell) {
             // SAFETY: The fetch controller is live.
-            unsafe { web_html_media_element_stop_fetch(fetch_controller) };
+            unsafe { super::link::web_fetch_controller_stop(fetch_controller) };
         }
     }
 }
@@ -191,8 +195,31 @@ pub enum TimeMarchesOnReason {
     Other,
 }
 
+/// The lists of tracks that a media element has from its creation on.
+pub struct MediaTrackLists {
+    pub audio_tracks: InterfaceObjectRef,
+    pub video_tracks: InterfaceObjectRef,
+    pub text_tracks: InterfaceObjectRef,
+}
+
 /// What the Rust bindings do for media elements.
 pub struct MediaElementOps {
+    /// Has the page of the element know the element, from its creation until its finalization.
+    pub created: fn(element: &NodeCell),
+    pub finalized: fn(element: &NodeCell),
+    pub adopted: fn(element: &NodeCell, old_document: &NodeCell),
+    /// Has the relevant global object of the element keep it alive, or no longer do so.
+    pub set_has_pending_activity: fn(element: &NodeCell, has_pending_activity: bool),
+    /// Whether the user agent and the system allow media playback in the document.
+    pub system_allows_media_playback: fn(document: &NodeCell, is_audible: bool) -> bool,
+    pub document_is_allowed_to_use_autoplay: fn(document: &NodeCell) -> bool,
+    /// Has the page update the state of the media session that the element may control.
+    pub media_session_changed: fn(element: &NodeCell),
+    /// As media_session_changed, where the element may meet the conditions now to activate the session.
+    pub may_have_become_audible: fn(element: &NodeCell),
+    /// Tells the page and the document of the element that it counts as playing audio now, or no longer does.
+    pub audio_play_state_changed: fn(element: &NodeCell),
+    pub create_track_lists: fn(element: &NodeCell) -> MediaTrackLists,
     /// Fetches the media resource of the element from a byte offset on, for the fetch that a generation names, and
     /// returns the fetch controller.
     pub fetch_media_resource: fn(element: &NodeCell, first_byte: u64, fetch_generation: u32) -> NonNull<c_void>,
@@ -210,9 +237,21 @@ pub struct MediaElementOps {
     pub set_video_dimensions_from_selected_video_track: fn(element: &NodeCell),
     pub enable_an_audio_track_if_none_is_enabled: fn(element: &NodeCell),
     pub select_a_video_track_if_none_is_selected: fn(element: &NodeCell),
+    pub has_audio_track: fn(element: &NodeCell) -> bool,
     pub has_video_track: fn(element: &NodeCell) -> bool,
+    pub has_enabled_audio_track: fn(element: &NodeCell) -> bool,
+    pub has_selected_video_track: fn(element: &NodeCell) -> bool,
     pub remove_all_audio_and_video_tracks: fn(element: &NodeCell),
     pub time_marches_on: fn(element: &NodeCell, reason: TimeMarchesOnReason),
+    /// Sets the blocked-on-parser flag of the element, as an HTML or XML parser creates it.
+    /// https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+    pub set_blocked_on_parser: fn(element: &NodeCell),
+    /// Runs the steps for the element as an HTML or XML parser pops it off its stack of open elements, which unset the
+    /// flag.
+    pub popped_off_parser_stack: fn(element: &NodeCell),
+    pub fire_change_at_text_tracks: fn(element: &NodeCell),
+    pub create_media_error: fn(code: u8, message: &Utf16String) -> InterfaceObjectRef,
+    pub media_error_message: fn(media_error: InterfaceObjectRef) -> Utf16String,
     /// Unsets the text track cue active flag of the cues of the text tracks of the element.
     pub unset_active_flag_of_cues: fn(element: &NodeCell),
     /// Queues the task again that performs automatic text track selection, if the load algorithm removed it.
@@ -227,8 +266,6 @@ pub(crate) fn ops() -> &'static MediaElementOps {
 }
 
 unsafe extern "C" {
-    pub(super) fn web_html_media_element_stop_fetch(fetch_controller: NonNull<c_void>);
-
     /// Obtains the object of `url`, a RustUrl that may be a blob URL, for `element`, and answers whether it is a media
     /// provider object. `media_source` is then the MediaSource, or null where another process created it.
     fn web_html_media_element_obtain_media_provider_object(
@@ -238,8 +275,13 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-fn set_error(main_thread: &mut MainThread<'_>, element: NodeRef, code: u8, message: usize) {
-    hooks::set_media_error(main_thread, element, code, message);
+/// Sets the error attribute of `element` to the result of creating a MediaError with `code` and `message`.
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
+fn set_error(_: &mut MainThread<'_>, element: NodeRef, code: u8, message: &Utf16String) {
+    let core = media_core(&element);
+    core.error.set((ops().create_media_error)(code, message));
+    core.error_code.set(code);
+    (ops().media_session_changed)(element.cell());
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#attr-media-preload
@@ -272,8 +314,8 @@ fn autoplay_attribute_overrides_preload_attribute(main_thread: &mut MainThread<'
     // The autoplay attribute can override the preload attribute (since if the media plays, it naturally has to buffer
     // first, regardless of the hint given by the preload attribute).
     has_content_attribute(main_thread, element, ak::fly_string_raw!("autoplay"))
-        && step(main_thread, element, MediaStep::NodeDocumentAllowsAutoplay)
-        && step(main_thread, element, MediaStep::IsAllowedToPlay)
+        && node_document_allows_autoplay(element)
+        && is_allowed_to_play(element)
 }
 
 /// Whether the download of the media resource of `element` should be suspended.
@@ -388,7 +430,7 @@ pub(crate) fn update_download_suspension(main_thread: &mut MainThread<'_>, eleme
             set_network_state(main_thread, element, NETWORK_IDLE);
             // NB: A suspended download lets the readyState reach HAVE_ENOUGH_DATA.
             update_ready_state(main_thread, element);
-            fire_an_event(main_thread, element, ak::fly_string_raw!("suspend"), 0);
+            fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
         },
     );
 
@@ -453,7 +495,7 @@ fn wait_for_an_implementation_defined_event_before_fetching_the_resource(
         TaskRetention::DroppedWithDocument,
         move |main_thread, element| {
             if still_waits_for_an_implementation_defined_event(&element, fetch_generation) {
-                fire_an_event(main_thread, element, ak::fly_string_raw!("suspend"), 0);
+                fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
             }
         },
     );
@@ -501,7 +543,7 @@ pub(crate) fn continue_fetching_the_resource_after_an_implementation_defined_eve
 
     // 6. Set the element's delaying-the-load-event flag back to true (this delays the load event again, in case it
     //    hasn't been fired yet).
-    if !step(main_thread, element, MediaStep::NodeDocumentIsCompletelyLoaded) {
+    if element.document_core().readiness() != DocumentReadyState::Complete {
         set_delaying_the_load_event(main_thread, element, true);
     }
 
@@ -826,7 +868,7 @@ pub(crate) fn load_local_resource(
 
                 (ops().media_source_set_assigned_to_media_element)(media_provider, element.cell());
                 media_core(&element).attached_media_source.set(media_provider);
-                step(main_thread, element, MediaStep::UpdatePendingActivity);
+                update_pending_activity(main_thread, element);
                 set_up_playback_manager_for_local(main_thread, element);
 
                 // 4. Set the readyState attribute to "open".
@@ -852,6 +894,7 @@ pub(crate) fn load_local_resource(
             // NB: The stream's tracks play through the playback manager like any other media, so that it keeps them in
             //     sync and the element's controls apply to them.
             hooks::media_step(main_thread, element, MediaStep::CreatePlaybackManager, 1.0);
+            media_controls::update_debug_info_reports(main_thread, element);
             let core = media_core(&element);
             core.set(MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK, false);
             core.set(MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK, false);
@@ -971,7 +1014,7 @@ pub(crate) fn on_media_stream_active_change(main_thread: &mut MainThread<'_>, el
         // Once playback has ended, it won't resume if new MediaStreamTracks are added to the MediaStream unless
         // autoplay is true or the element is restarted, e.g., by the web application calling play().
         // NB: Resuming by itself is autoplaying, which the user agent has to allow as it would at first.
-        if step(main_thread, element, MediaStep::IsAllowedToPlay) {
+        if is_allowed_to_play(element) {
             play_element(main_thread, element);
         }
     }
@@ -1006,6 +1049,7 @@ pub(crate) fn update_media_stream_ready_state(main_thread: &mut MainThread<'_>, 
 /// Gives `element` a new playback manager for media that a fetch or a MediaSource provides.
 fn create_playback_manager(main_thread: &mut MainThread<'_>, element: NodeRef) {
     step(main_thread, element, MediaStep::CreatePlaybackManager);
+    media_controls::update_debug_info_reports(main_thread, element);
     let playback_manager = playback_manager(main_thread, element).expect("the element has a playback manager");
     let core = media_core(&element);
     #[allow(clippy::cast_possible_truncation)]
@@ -1241,7 +1285,7 @@ fn maybe_complete_remote_fetch(main_thread: &mut MainThread<'_>, element: NodeRe
 /// established whether the current media resource is usable (i.e. once the media element's readyState attribute is no
 /// longer HAVE_NOTHING), with `code` and `message` for the MediaError.
 /// https://html.spec.whatwg.org/multipage/media.html#media-data-processing-steps-list
-fn fatal_error_after_metadata(main_thread: &mut MainThread<'_>, element: NodeRef, code: u8, message: usize) {
+fn fatal_error_after_metadata(main_thread: &mut MainThread<'_>, element: NodeRef, code: u8, message: &Utf16String) {
     // 1. The user agent should cancel the fetching process.
     cancel_the_fetching_process(element);
 
@@ -1255,7 +1299,7 @@ fn fatal_error_after_metadata(main_thread: &mut MainThread<'_>, element: NodeRef
     set_delaying_the_load_event(main_thread, element, false);
 
     // 5. Fire an event named error at the media element.
-    fire_an_event(main_thread, element, ak::fly_string_raw!("error"), 0);
+    fire_media_event(main_thread, element, ak::fly_string_raw!("error"));
 
     // 6. Abort the overall resource selection algorithm.
     // NB: Cancelling the fetching process stops the resource selection algorithm when the error is set.
@@ -1267,7 +1311,7 @@ fn process_media_data(main_thread: &mut MainThread<'_>, element: NodeRef, fetchi
         // -> Once the entire media resource has been fetched (but potentially before any of it has been decoded)
         MediaFetchingStatus::Complete => {
             // Fire an event named progress at the media element.
-            fire_an_event(main_thread, element, ak::fly_string_raw!("progress"), 0);
+            fire_media_event(main_thread, element, ak::fly_string_raw!("progress"));
 
             // AD-HOC: Don't reset network state to idle if a new load started. The remote fetch data is installed in
             //         a task after the load starts, so a check that there is one suffices.
@@ -1277,7 +1321,7 @@ fn process_media_data(main_thread: &mut MainThread<'_>, element: NodeRef, fetchi
 
             // Set the networkState to NETWORK_IDLE and fire an event named suspend at the media element.
             set_network_state(main_thread, element, NETWORK_IDLE);
-            fire_an_event(main_thread, element, ak::fly_string_raw!("suspend"), 0);
+            fire_media_event(main_thread, element, ak::fly_string_raw!("suspend"));
 
             update_ready_state(main_thread, element);
         }
@@ -1327,7 +1371,7 @@ fn process_media_data(main_thread: &mut MainThread<'_>, element: NodeRef, fetchi
             if media_core(&element).ready_state.get() > HAVE_NOTHING {
                 assert_eq!(media_core(&element).error_code.get(), MEDIA_ERROR_NONE);
                 let message = ak::Utf16String::from_ascii(b"Connection interrupted");
-                fatal_error_after_metadata(main_thread, element, MEDIA_ERR_NETWORK, message.raw_identity());
+                fatal_error_after_metadata(main_thread, element, MEDIA_ERR_NETWORK, &message);
             } else {
                 // NB: Before the metadata is known, only the end of the stream lets the demuxer finish or fail.
                 remote_fetch_data(&element)
@@ -1564,7 +1608,7 @@ fn set_decoder_error(main_thread: &mut MainThread<'_>, element: NodeRef, message
     // NB: The playback manager's error handler only takes this branch once the ready state says we have the metadata.
     assert_ne!(media_core(&element).ready_state.get(), HAVE_NOTHING);
 
-    fatal_error_after_metadata(main_thread, element, MEDIA_ERR_DECODE, message.raw_identity());
+    fatal_error_after_metadata(main_thread, element, MEDIA_ERR_DECODE, message);
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dedicated-media-source-failure-steps
@@ -1576,12 +1620,7 @@ pub(crate) fn dedicated_media_source_failure_steps(
     let promises = take_pending_play_promises(element);
 
     // 1. Set the error attribute to the result of creating a MediaError with MEDIA_ERR_SRC_NOT_SUPPORTED.
-    set_error(
-        main_thread,
-        element,
-        MEDIA_ERR_SRC_NOT_SUPPORTED,
-        message.raw_identity(),
-    );
+    set_error(main_thread, element, MEDIA_ERR_SRC_NOT_SUPPORTED, message);
 
     // NB: Detach the attached MediaSource before the next step forgets the tracks, which drops the playback manager
     //     the MediaSource talks to. Otherwise the MediaSource stays attached and "open" with nothing behind it, and the
@@ -1606,7 +1645,7 @@ pub(crate) fn dedicated_media_source_failure_steps(
     set_show_poster(main_thread, element, true);
 
     // 5. Fire an event named error at the media element.
-    fire_an_event(main_thread, element, ak::fly_string_raw!("error"), 0);
+    fire_media_event(main_thread, element, ak::fly_string_raw!("error"));
 
     // NB: If the error has been reset, that means we've entered the media element load algorithm within the error
     //     event handler. If that's the case, as part of the resource selection algorithm, these steps must abort.
@@ -1634,6 +1673,12 @@ pub(crate) fn dedicated_media_source_failure_steps(
 
     // 7. Set the element's delaying-the-load-event flag to false. This stops delaying the load event.
     set_delaying_the_load_event(main_thread, element, false);
+}
+
+/// Updates whether `element` keeps itself alive.
+pub(crate) fn update_pending_activity(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let should_be_kept_alive = should_be_kept_alive(main_thread, element);
+    (ops().set_has_pending_activity)(element.cell(), should_be_kept_alive);
 }
 
 /// Whether `element` keeps itself alive.
@@ -1739,36 +1784,43 @@ pub(crate) fn stop_suspending_the_download_after_a_track_change(main_thread: &mu
     stop_suspending_the_download_after_first_frame(main_thread, element);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_document_became_inactive(element: EntryNode<'_>) {
-    let (_main_thread, element) = element.enter();
+pub(super) fn document_became_inactive(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // https://html.spec.whatwg.org/multipage/media.html#playing-the-media-resource:media-element-82
+    // If the media element's node document stops being a fully active document, then the playback will stop until
+    // the document is active again.
+    pause_element(main_thread, element);
+
     // AD-HOC: Let the fetch stop while the document is inactive.
     // FIXME: Add a heuristic to also go idle when enough data is buffered ahead.
     if let Some(fetch_data) = remote_fetch_data(&element) {
         fetch_data.stream.set_may_idle(true);
     }
+
+    unregister_video_sink(element);
+    update_pending_activity(main_thread, element);
 }
 
 /// Goes on with the load of `element` now that its node document is fully active.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_document_became_active(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
+pub(super) fn document_became_active(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // AD-HOC: Now that the document is active again, let the stream notify us when to start fetching again, unless
     //         the download is suspended.
     if let Some(fetch_data) = remote_fetch_data(&element) {
         fetch_data.stream.set_may_idle(fetch_data.download_is_suspended.get());
     }
 
-    process_next_candidate(&mut main_thread, element);
+    process_next_candidate(main_thread, element);
 
     // NB: Make up for fetch and readiness updates that the event loop dropped while the window's document was
     //     destroyed. Both derive their state afresh, so they do nothing when none was dropped.
     queue_a_media_element_task(
-        &mut main_thread,
+        main_thread,
         element,
         TaskRetention::DroppedWithDocument,
         remote_buffered_ranges_changed,
     );
+
+    register_video_sink(main_thread, element);
+    update_pending_activity(main_thread, element);
 }
 
 pub(super) fn preload_or_autoplay_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
@@ -1780,19 +1832,5 @@ pub(super) fn preload_or_autoplay_attribute_changed(main_thread: &mut MainThread
         continue_fetching_the_resource_after_an_implementation_defined_event(main_thread, element);
     }
     update_download_suspension(main_thread, element);
-    step(main_thread, element, MediaStep::UpdatePendingActivity);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_should_be_kept_alive(element: EntryNode<'_>) -> bool {
-    let (mut main_thread, element) = element.enter();
-    should_be_kept_alive(&mut main_thread, element)
-}
-
-/// The effective media volume of `element`.
-/// https://html.spec.whatwg.org/multipage/media.html#effective-media-volume
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_effective_media_volume(element: EntryNode<'_>) -> f64 {
-    let (_main_thread, element) = element.enter();
-    media_core(&element).effective_media_volume()
+    update_pending_activity(main_thread, element);
 }

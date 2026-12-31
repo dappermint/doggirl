@@ -9,12 +9,14 @@
 #include <AK/JsonValue.h>
 #include <AK/Time.h>
 #include <LibURL/ExtensionScheme.h>
+#include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/WebContentPage.h>
 #include <RustFFI.h>
 
 namespace WebView {
@@ -108,9 +110,21 @@ bool ExtensionRegistry::is_pinned_to_toolbar(StringView id) const
 
 ErrorOr<void, String> ExtensionRegistry::set_pinned_to_toolbar(StringView id, bool pinned)
 {
+    auto was_pinned = is_pinned_to_toolbar(id);
     String error;
     if (!FFI::web_extensions_registry_set_pinned_to_toolbar(m_registry, bytes_of(id), pinned, &error, set_error))
         return error;
+    if (was_pinned == pinned)
+        return {};
+
+    // https://developer.chrome.com/docs/extensions/reference/api/action#event-onUserSettingsChanged
+    auto extension = find_by_id(id);
+    if (!extension || extension->action_namespace() != "action"sv)
+        return {};
+    JsonObject settings;
+    settings.set("isOnToolbar"sv, pinned);
+    auto arguments = MUST(String::formatted("[{}]", settings.serialized()));
+    WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, "action.onUserSettingsChanged"_string, arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
     return {};
 }
 
@@ -157,6 +171,18 @@ Vector<String> ExtensionRegistry::take_forgotten_origins()
 {
     Vector<String> origins;
     FFI::web_extensions_registry_take_forgotten_origins(m_registry, &origins, append_string);
+    return origins;
+}
+
+ErrorOr<Vector<String>> ExtensionRegistry::origins_for_cache_clear() const
+{
+    Vector<String> origins;
+    if (!FFI::web_extensions_registry_origins_for_cache_clear(m_registry, &origins, append_string))
+        return Error::from_string_literal("Cannot determine which caches belong to extensions");
+
+    // A loaded extension may have lost its binding in another browser of the same profile.
+    for (auto const& extension : m_extensions)
+        origins.append(extension->base_url().origin().serialize());
     return origins;
 }
 

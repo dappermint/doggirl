@@ -6,17 +6,17 @@
 
 //! PictureInPictureEvent, https://w3c.github.io/picture-in-picture/#pictureinpictureevent
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::bindings::event_target_of_node;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
+use crate::dom::event_target::dispatch;
 use crate::picture_in_picture::picture_in_picture_window::PictureInPictureWindow;
 
 /// The dictionary PictureInPictureEventInit of PictureInPicture/PictureInPictureEvent.idl.
@@ -72,21 +72,18 @@ impl PictureInPictureEvent {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_picture_in_picture_event_create(
-    r#type: LentUtf16FlyString<'_>,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
-    window: &InterfaceCell,
-) -> *mut c_void {
-    let vm = window.vm();
+/// Fires an event with the name at the element, using PictureInPictureEvent, with its bubbles attribute initialized to
+/// true and its pictureInPictureWindow attribute initialized to the window.
+pub(super) fn fire_a_picture_in_picture_event(
+    vm: &Vm,
+    element: &DomNode,
+    event_name: &[u8],
+    window: Ref<PictureInPictureWindow>,
+) {
     let event_init = EventInit {
-        bubbles,
-        cancelable,
-        composed,
+        bubbles: true,
+        ..EventInit::default()
     };
-    let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = PictureInPictureEvent::create(vm, &r#type, &event_init, window.object::<PictureInPictureWindow>());
-    cell_into_abi(event)
+    let event = PictureInPictureEvent::create(vm, &Utf16String::from_ascii(event_name), &event_init, window);
+    dispatch(vm, event_target_of_node(element.cell()), event.into());
 }

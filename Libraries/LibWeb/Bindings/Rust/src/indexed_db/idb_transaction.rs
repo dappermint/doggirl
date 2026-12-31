@@ -16,18 +16,18 @@ use libjs_rust::api::{Gc, GcRefCell, MarkedVec, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::dom_string_list::DOMStringList;
-use crate::indexed_db::cpp::{devtools_client_is_active, notify_devtools_of_committed_changes};
+use crate::indexed_db::devtools::ObjectStoreChanges;
 use crate::indexed_db::idb_database::{IDBDatabase, IDBTransactionDurability};
 use crate::indexed_db::idb_index::IDBIndex;
 use crate::indexed_db::idb_object_store::IDBObjectStore;
 use crate::indexed_db::idb_request::AnyIDBRequest;
 use crate::indexed_db::internal::algorithms::{abort_a_transaction, commit_a_transaction, create_a_sorted_name_list};
-use crate::indexed_db::internal::mutation_log::{MutationLog, MutationLogRef, TransactionChanges};
+use crate::indexed_db::internal::mutation_log::{MutationLog, MutationLogRef};
 use crate::indexed_db::internal::object_store::ObjectStoreRef;
 use crate::indexed_db::internal::request_list::RequestList;
 use crate::indexed_db::remote;
@@ -93,7 +93,7 @@ pub(crate) struct IDBTransaction {
     request_list: RequestList,
 
     // A transaction optionally has a cleanup event loop which is an event loop.
-    cleanup_event_loop: GcRefCell<Option<CppCell>>,
+    has_cleanup_event_loop: Cell<bool>,
 
     object_store_handles: GcRefCell<Vec<(ObjectStoreRef, Ref<IDBObjectStore>)>>,
     index_handles: GcRefCell<Vec<Ref<IDBIndex>>>,
@@ -140,7 +140,7 @@ impl IDBTransaction {
             aborted: Cell::new(false),
             scope: GcRefCell::new(scope.to_vec()),
             request_list: RequestList::new(defer),
-            cleanup_event_loop: GcRefCell::new(None),
+            has_cleanup_event_loop: Cell::new(false),
             object_store_handles: GcRefCell::new(Vec::new()),
             index_handles: GcRefCell::new(Vec::new()),
             store_mutation_logs: GcRefCell::new(Vec::new()),
@@ -233,8 +233,8 @@ impl IDBTransaction {
         scope
     }
 
-    pub(crate) fn cleanup_event_loop(&self) -> Option<*mut c_void> {
-        self.cleanup_event_loop.borrow().as_ref().map(CppCell::as_ptr)
+    pub(crate) fn has_cleanup_event_loop(&self) -> bool {
+        self.has_cleanup_event_loop.get()
     }
 
     pub(crate) fn set_error(&self, vm: &Vm, error: Option<AnyDOMException>) {
@@ -249,8 +249,9 @@ impl IDBTransaction {
         self.aborted.set(aborted);
     }
 
-    pub(crate) fn set_cleanup_event_loop(&self, vm: &Vm, event_loop: Option<CppCell>) {
-        *self.cleanup_event_loop.borrow_mut(vm) = event_loop;
+    /// Sets the cleanup event loop to the event loop of this thread, or clears it.
+    pub(crate) fn set_has_cleanup_event_loop(&self, has_cleanup_event_loop: bool) {
+        self.has_cleanup_event_loop.set(has_cleanup_event_loop);
     }
 
     pub(crate) fn set_state(&self, state: TransactionState) {
@@ -419,22 +420,21 @@ impl IDBTransaction {
     }
 
     pub(crate) fn notify_devtools_of_committed_changes(&self) {
-        if !devtools_client_is_active(self.realm()) {
+        let Some(document) = window_from_global_object(self.realm().global_object())
+            .and_then(|window| window.associated_document_if_any())
+            .filter(|document| document.page().client().has_active_devtools_client())
+        else {
             return;
-        }
+        };
 
-        let mut changes = TransactionChanges::default();
+        let mut changes = ObjectStoreChanges::default();
         let database_name = self.connection.associated_database().name();
         for entry in self.store_mutation_logs.borrow().iter() {
             entry
                 .log
                 .append_changes(&database_name, &entry.store.name(), &mut changes);
         }
-        if changes.is_empty() {
-            return;
-        }
-
-        notify_devtools_of_committed_changes(self.realm(), &changes);
+        changes.report(&document);
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbtransaction-objectstorenames

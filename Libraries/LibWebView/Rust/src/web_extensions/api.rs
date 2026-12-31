@@ -154,6 +154,7 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo, i
         "nativeMessaging": permissions.has("nativeMessaging"),
         // NB: The name of the API of the extension's toolbar button, if it has one.
         "action": action::namespace_of(&extension.manifest),
+        "pageAction": extension.manifest.page_action.is_some(),
         "sidebarAction": extension.manifest.sidebar_action.is_some(),
         "permissions": { "api": extension.manifest.permissions.api, "hosts": extension.manifest.permissions.hosts },
         // NB: The names of the settings of the privacy and browserSettings APIs that the extension may read.
@@ -193,6 +194,8 @@ pub enum Answer {
     ResolveHost(String),
     /// i18n.detectLanguage(): the browser asks the platform for the language of the text.
     DetectLanguage(String),
+    /// Clear the requested browsing data, after validating every filter.
+    RemoveBrowsingData(String),
     /// notifications: the browser manages notifications with the platform backend.
     Notification(String),
     /// The default description or a batch of suggestions for an address bar keyword.
@@ -556,6 +559,12 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             }
         }
         ("omnibox", "suggest") if !context.is_content_script => omnibox_suggestions(&arguments),
+        ("browsingData", "remove") => {
+            if context.is_content_script || !context.permissions.has("browsingData") {
+                return Answer::Error("The extension does not have the browsingData permission".to_owned());
+            }
+            super::browsing_data::request(&arguments)
+        }
         ("notifications", _) => {
             if context.is_content_script || !context.permissions.has("notifications") {
                 return Answer::Error("The extension does not have the notifications permission".to_owned());
@@ -639,7 +648,9 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ("permissions", "getAll") => Some(SMALL_ARGUMENTS_LENGTH),
         ("identity", "launchWebAuthFlow") => Some(MAX_TABS_URL_ARGUMENTS_LENGTH),
         ("dns", "resolve") => Some(SMALL_ARGUMENTS_LENGTH),
-        ("sessions", "getRecentlyClosed" | "restore" | "forgetClosedTab") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("sessions", "getRecentlyClosed" | "restore" | "forgetClosedTab" | "forgetClosedWindow") => {
+            Some(SMALL_ARGUMENTS_LENGTH)
+        }
         (
             "sessions",
             "getTabValue" | "setTabValue" | "removeTabValue" | "getWindowValue" | "setWindowValue"
@@ -648,6 +659,10 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         // NB: JSON writes a character of the text in at most six bytes.
         ("history", "search") => Some(SMALL_ARGUMENTS_LENGTH + 6 * history::MAX_TEXT_LENGTH),
         ("history", "addUrl" | "deleteUrl") => Some(MAX_HISTORY_ARGUMENTS_LENGTH),
+        ("browsingData", "remove") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("history", "deleteAll") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("theme", "getCurrent" | "reset") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("theme", "update") => Some(64 * 1024),
         ("topSites", "get") => Some(SMALL_ARGUMENTS_LENGTH),
         ("bookmarks", "create" | "update" | "move") => Some(MAX_BOOKMARK_EDIT_ARGUMENTS_LENGTH),
         ("bookmarks", "getTree" | "getSubTree" | "getChildren" | "getRecent" | "remove" | "removeTree") => {

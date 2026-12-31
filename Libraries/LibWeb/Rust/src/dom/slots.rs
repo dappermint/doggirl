@@ -143,16 +143,9 @@ impl NodeListField {
     /// The compressed pointers of the nodes, read for as long as the list is borrowed, during which nothing may call
     /// into C++.
     #[inline(always)]
-    fn pointers(&self) -> &[NodeMember] {
+    pub(crate) fn pointers(&self) -> &[NodeMember] {
         // SAFETY: Nothing grows or frees the buffer while the list is borrowed.
         unsafe { self.0.as_slice() }
-    }
-
-    /// The start of the buffer, which holds the nodes as GC::Member<Node>s, for C++, which reads them while the list
-    /// does not change.
-    #[inline(always)]
-    pub(crate) fn as_ptr(&self) -> *const NodeMember {
-        self.0.as_ptr()
     }
 
     /// The node at `index`.

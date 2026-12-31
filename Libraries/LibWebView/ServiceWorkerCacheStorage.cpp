@@ -9,6 +9,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibWebView/ServiceWorkerCacheStorage.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerStoredValues.h>
 
 namespace WebView {
 
@@ -204,29 +205,41 @@ void ServiceWorkerCacheStorage::load_stored_caches(ServiceWorkerCacheStore& stor
 
     // A request response list that lost its entry in a name to cache map stayed in the store for the Cache objects
     // that represented it, which went with the browser that stored it.
-    if (auto result = store.delete_items_of_no_cache(); result.is_error())
+    if (auto result = store.delete_items_of_no_cache(); result.is_error()) {
         warnln("Unable to delete the stored request response lists of the Cache API that have no name: {}", result.error());
+        m_has_abandoned_caches = true;
+    }
 
     take_up_stored_caches([](ServiceWorkerPartition const&) { return true; });
 }
 
 void ServiceWorkerCacheStorage::reload_stored_caches_for_testing(Function<bool(ServiceWorkerPartition const&)> const& matches)
 {
-    if (!m_store)
+    if (!m_store || !ensure_stored_caches_loaded())
         return;
     m_name_to_cache_maps.remove_all_matching([&](auto const& caches) { return matches(caches->partition); });
     m_caches.remove_all_matching([&](auto const&, auto const& cache) { return matches(cache->partition); });
     take_up_stored_caches(matches);
 }
 
+bool ServiceWorkerCacheStorage::ensure_stored_caches_loaded()
+{
+    if (m_cache_load_failed)
+        take_up_stored_caches([](ServiceWorkerPartition const&) { return true; });
+    return !m_cache_load_failed;
+}
+
 void ServiceWorkerCacheStorage::take_up_stored_caches(Function<bool(ServiceWorkerPartition const&)> const& is_wanted)
 {
     auto stored = m_store->load_caches();
+    m_cache_load_failed = stored.is_error();
     if (stored.is_error()) {
         warnln("Unable to load the stored caches of the Cache API: {}", stored.error());
         return;
     }
 
+    if (stored.value().skipped_rows)
+        m_has_abandoned_caches = true;
     m_next_cache_id = max(m_next_cache_id, stored.value().greatest_cache_id);
     m_next_item_id = max(m_next_item_id, stored.value().greatest_item_id);
 
@@ -236,8 +249,11 @@ void ServiceWorkerCacheStorage::take_up_stored_caches(Function<bool(ServiceWorke
             continue;
 
         auto& name_to_cache_map = name_to_cache_map_of(partition);
-        if (name_to_cache_map.contains(stored_cache.name))
+        if (name_to_cache_map.contains(stored_cache.name)) {
+            // A failed name deletion can leave two rows for the same name after a restart.
+            m_has_abandoned_caches = true;
             continue;
+        }
         name_to_cache_map.set(stored_cache.name, stored_cache.id);
         auto charged_size = m_store->charged_size_of_cache(stored_cache.id);
         if (charged_size.is_error())
@@ -249,6 +265,9 @@ void ServiceWorkerCacheStorage::take_up_stored_caches(Function<bool(ServiceWorke
 
 CacheStorageResult ServiceWorkerCacheStorage::perform(ServiceWorkerPartition const& partition, Web::HTML::EnvironmentId const& client, CacheStorageRequest const& request)
 {
+    // The store also tells us which cache and item IDs are already in use.
+    if (!ensure_stored_caches_loaded())
+        return CacheStorageError::InvalidStateError;
     return request.operation.visit(
         [&](CacheStorageNameRequest const& request) { return perform_name_operation(partition, client, request); },
         [&](CacheStorageMatchRequest const& request) { return match(partition, request); },
@@ -359,17 +378,27 @@ void ServiceWorkerCacheStorage::remove_stored_request_response_list(CacheId cach
 {
     if (!m_store)
         return;
-    if (auto result = m_store->delete_items_of_cache(cache_id); result.is_error())
+    auto const& cache = *m_caches.get(cache_id).value();
+    if (auto result = m_store->delete_items_of_cache(cache_id, { cache.partition.storage_key.origin.serialize(), cache.last_write }); result.is_error()) {
         warnln("Unable to delete the stored request response list of a cache of the Cache API: {}", result.error());
+        m_has_abandoned_caches = true;
+    }
+}
+
+void ServiceWorkerCacheStorage::remove_stored_cache_name(CacheId cache_id)
+{
+    if (!m_store)
+        return;
+    if (auto result = m_store->delete_cache(cache_id); result.is_error()) {
+        warnln("Unable to delete a stored cache of the Cache API: {}", result.error());
+        m_has_abandoned_caches = true;
+    }
 }
 
 void ServiceWorkerCacheStorage::remove_cache(CacheId cache_id)
 {
-    if (m_store) {
-        if (auto result = m_store->delete_cache(cache_id); result.is_error())
-            warnln("Unable to delete a stored cache of the Cache API: {}", result.error());
-        remove_stored_request_response_list(cache_id);
-    }
+    remove_stored_cache_name(cache_id);
+    remove_stored_request_response_list(cache_id);
     forget_cache(cache_id);
 }
 
@@ -451,10 +480,7 @@ CacheStorageResult ServiceWorkerCacheStorage::perform_name_operation(ServiceWork
             auto& cache = *m_caches.get(*cache_id).value();
             cache.is_in_name_to_cache_map = false;
             caches_of(partition).charged_size -= charged_size_of_name(request.cache_name);
-            if (m_store) {
-                if (auto result = m_store->delete_cache(*cache_id); result.is_error())
-                    warnln("Unable to delete a stored cache of the Cache API, which a browser that starts takes up again: {}", result.error());
-            }
+            remove_stored_cache_name(*cache_id);
             if (cache.clients_with_cache_objects.is_empty()) {
                 remove_stored_request_response_list(*cache_id);
                 forget_cache(*cache_id);
@@ -704,8 +730,10 @@ CacheStorageResult ServiceWorkerCacheStorage::batch(ServiceWorkerPartition const
     if (added_size > removed_size && usage(partition) - removed_size + added_size > m_quota)
         return CacheStorageError::QuotaExceededError;
 
+    // A clock rollback must not move existing entries out of a timed clear when another key changes.
+    auto last_write = max(relevant_cache->last_write, UnixDateTime::now());
+
     // NB: The store takes the whole change before cache changes, or none of it.
-    auto now = UnixDateTime::now();
     if (m_store) {
         Vector<ServiceWorkerCacheStore::ItemId> removed_stored_items;
         for (size_t index = 0; index < cache.size(); ++index) {
@@ -726,13 +754,13 @@ CacheStorageResult ServiceWorkerCacheStorage::batch(ServiceWorkerPartition const
             });
         }
 
-        if (auto result = m_store->change_items(request.cache, removed_stored_items, new_items, now); result.is_error()) {
+        if (auto result = m_store->change_items(request.cache, removed_stored_items, new_items, { partition.storage_key.origin.serialize(), last_write }); result.is_error()) {
             warnln("Unable to store a change of a cache of the Cache API: {}", result.error());
             return CacheStorageError::QuotaExceededError;
         }
     }
 
-    relevant_cache->last_write = now;
+    relevant_cache->last_write = last_write;
     relevant_cache->charged_size = relevant_cache->charged_size - removed_size + added_size;
     auto& charged_size_of_partition = caches_of(partition).charged_size;
     charged_size_of_partition = charged_size_of_partition - removed_size + added_size;
@@ -799,8 +827,23 @@ void ServiceWorkerCacheStorage::client_was_discarded(Web::HTML::EnvironmentId co
     }
 }
 
+void ServiceWorkerCacheStorage::remove_caches_of_storage_key(Web::StorageAPI::StorageKey const& storage_key)
+{
+    // An uninstalled extension also owns caches missing from the live map and files left by earlier clears.
+    auto result = remove_caches_written_since(UnixDateTime::earliest(), [&](auto const& origin) { return origin == storage_key.origin; });
+    if (result.is_error()) {
+        warnln("Unable to clear stored caches for the storage key: {}", result.error());
+        // Unlike a timed clear, forgetting an extension must drop the live caches even if the store is read-only.
+        if (m_caches.remove_all_matching([&](auto const&, auto const& cache) { return cache->partition.storage_key == storage_key; }))
+            m_has_abandoned_caches = true;
+    }
+    m_name_to_cache_maps.remove_all_matching([&](auto const& caches) { return caches->partition.storage_key == storage_key; });
+}
+
 void ServiceWorkerCacheStorage::remove_caches_of_partitions_matching(Function<bool(ServiceWorkerPartition const&)> const& matches)
 {
+    if (!ensure_stored_caches_loaded())
+        return;
     Vector<CacheId> removed_caches;
     for (auto const& [cache_id, cache] : m_caches) {
         if (matches(cache->partition))
@@ -811,23 +854,54 @@ void ServiceWorkerCacheStorage::remove_caches_of_partitions_matching(Function<bo
     m_name_to_cache_maps.remove_all_matching([&](auto const& caches) { return matches(caches->partition); });
 }
 
-void ServiceWorkerCacheStorage::remove_caches_written_since(UnixDateTime since)
+ErrorOr<void> ServiceWorkerCacheStorage::remove_caches_written_since(UnixDateTime since, Function<bool(URL::Origin const&)> const& matches)
 {
-    Vector<CacheId> removed_caches;
+    if (!ensure_stored_caches_loaded())
+        return Error::from_string_literal("Could not load stored caches");
+
+    HashMap<CacheId, ServiceWorkerCacheStore::CacheMetadata> removed_caches;
     for (auto const& [cache_id, cache] : m_caches) {
-        if (cache->last_write >= since)
-            removed_caches.append(cache_id);
+        auto const& origin = cache->partition.storage_key.origin;
+        if (cache->last_write >= since && (!matches || matches(origin)))
+            removed_caches.set(cache_id, { origin.serialize(), cache->last_write });
     }
-    for (auto cache_id : removed_caches)
-        remove_cache(cache_id);
+
+    bool has_unmatched_abandoned_caches = false;
+    if (m_has_abandoned_caches) {
+        // If removing the name failed, the database can still have a named cache that
+        // is no longer in the live map. Its ID, origin and last write survive there.
+        auto stored = TRY(m_store->load_cache_metadata(ServiceWorkerCacheStore::IncludeNamedCaches::Yes));
+        for (auto& [id, cache] : stored) {
+            if (auto live = m_caches.get(id); live.has_value()) {
+                // A page can still hold an unnamed Cache. Use its live timestamp above.
+                if (!(*live)->is_in_name_to_cache_map && !removed_caches.contains(id))
+                    has_unmatched_abandoned_caches = true;
+                continue;
+            }
+            auto origin = ServiceWorkerStoredValues::storage_key_origin_from_stored(cache.storage_key);
+            if (cache.last_write >= since && (!matches || (origin.has_value() && matches(*origin))))
+                removed_caches.set(id, move(cache));
+            else
+                has_unmatched_abandoned_caches = true;
+        }
+    }
+    // Keep live caches until the database commits. Once it does, only the files may need a retry.
+    if (m_store && !removed_caches.is_empty())
+        TRY(m_store->delete_caches_and_items(removed_caches));
+    m_has_abandoned_caches = has_unmatched_abandoned_caches;
+    for (auto cache_id : removed_caches.keys())
+        forget_cache(cache_id);
     for (auto& caches : m_name_to_cache_maps) {
         caches->name_to_cache_map.remove_all_matching([&](auto const& cache_name, auto const& cache_id) {
-            if (!removed_caches.contains_slow(cache_id))
+            if (!removed_caches.contains(cache_id))
                 return false;
             caches->charged_size -= charged_size_of_name(cache_name);
             return true;
         });
     }
+    if (m_store)
+        return m_store->remove_pending_files(since, matches);
+    return {};
 }
 
 }

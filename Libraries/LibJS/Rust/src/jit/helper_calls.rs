@@ -20,7 +20,6 @@ use libjs_runtime_macros::{jit_abi, jit_function_address, jit_function_signature
 
 use crate::bytecode::property_access::keyed_cache_property_value;
 use crate::gc::class::{Extends, GcCell};
-use crate::interpreter::slow_paths::property_access::try_get_indexed_element_without_lookup;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::NativeFunction;
@@ -599,20 +598,10 @@ extern "C" fn number_constructor(vm: &Vm, _receiver: u64, argument: u64) -> Valu
     ValueResult(argument.to_number(vm).must().0)
 }
 
-/// Object.keys(argument) when enumeration only needs the shape. The builder checks
-/// that the builtin belongs to the calling realm, which supplies the array prototype.
+/// `Object.keys(argument)`, or the empty value (see `own_property_keys()`).
 #[jit_abi]
 extern "C" fn object_keys(vm: &Vm, _receiver: u64, argument: u64) -> ValueResult {
-    let argument = Value::from_bits(argument);
-    if !argument.is_object() {
-        return ValueResult::DECLINED;
-    }
-    let realm = vm.current_realm().expect("JIT code runs in a realm");
-    ValueResult(
-        crate::runtime::object_constructor::try_keys_from_shape(vm, realm, argument.as_object())
-            .unwrap_or(Value::EMPTY)
-            .0,
-    )
+    ValueResult(own_property_keys(vm, argument, OwnPropertyKeyTypes::EnumerableString))
 }
 
 /// `Object.values(argument)` or `Object.entries(argument)` (by `kind`) of an object whose shape and storage hold its
@@ -622,7 +611,7 @@ fn object_values_or_entries(vm: &Vm, argument: u64, kind: PropertyKind) -> u64 {
     if !argument.is_object() {
         return Value::EMPTY.0;
     }
-    crate::runtime::object_constructor::try_values_from_shape(vm, argument.as_object(), kind)
+    crate::runtime::object_constructor::try_values_from_storage(vm, argument.as_object(), kind)
         .unwrap_or(Value::EMPTY)
         .0
 }
@@ -898,7 +887,8 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
         if key.as_i32() < 0 {
             return Value::EMPTY.0;
         }
-        return try_get_indexed_element_without_lookup(target, key.as_i32() as u32)
+        return target
+            .try_get_indexed_property(key.as_i32() as u32)
             .unwrap_or(Value::EMPTY)
             .0;
     }
@@ -906,7 +896,8 @@ fn reflect_get_of_object(vm: &Vm, target: Gc<Object>, key: Value) -> u64 {
     let key = key.to_property_key(vm).must();
     // NB: A string that is an array index names an element, like the int32 of the index.
     if key.is_number() {
-        return try_get_indexed_element_without_lookup(target, key.as_number())
+        return target
+            .try_get_indexed_property(key.as_number())
             .unwrap_or(Value::EMPTY)
             .0;
     }
@@ -1751,13 +1742,13 @@ extern "C" fn array_species_create(vm: &Vm, _receiver: u64, original_array: u64,
     ValueResult(Value::from_object(array).0)
 }
 
-/// `array.includes(search_element, from_index)` of a simple packed array, or the empty value.
+/// `array.includes(search_element, from_index)` of a simple dense array, or the empty value.
 #[jit_abi]
 extern "C" fn array_includes(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> ValueResult {
     ValueResult(search_array(receiver, search_element, from_index, true))
 }
 
-/// `array.indexOf(search_element, from_index)` of a simple packed array, or the empty value.
+/// `array.indexOf(search_element, from_index)` of a simple dense array, or the empty value.
 #[jit_abi]
 extern "C" fn array_index_of(_vm: &Vm, receiver: u64, search_element: u64, from_index: i32) -> ValueResult {
     ValueResult(search_array(receiver, search_element, from_index, false))

@@ -6,8 +6,8 @@ SPDX-License-Identifier: BSD-2-Clause
 
 # Rust stylesheet ownership
 
-Downloaded link and import sheets use
-`Parser::parse_stylesheet_off_thread`. CSSOM parsing borrows native text synchronously.
+Downloaded link and import sheets are parsed on the thread pool, as
+`FetchedStyleSheet`. CSSOM parsing borrows native text synchronously.
 Workers receive owned parsing context, never document or interner access.
 
 `ParsedStyleSheet` is immutable and thread-shareable. Its weak parse cache is
@@ -32,7 +32,7 @@ one UTF-16 prefix buffer across the graph. Rust also merges cascade layer order
 and publishes condition gates directly. Compilation and layer publication use
 native operations; C adapters exist only for host callers.
 
-`StyleSheetState` and `StyleSheetImport` own document/loading state independently
+`NativeStyleSheet` and `StyleSheetImport` own document/loading state independently
 of the GC-allocated `CSSStyleSheet` and `CSSImportRule` facades. Imports retain
 their loading media identity. Font, function, keyframe and property-registration
 consumers read shared rule data without creating CSSOM wrappers.

@@ -76,30 +76,21 @@ impl Drop for Certificate {
 }
 
 /// A reference to a store of trusted certificates, which is released when this goes away.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub struct CertificateStore(NonNull<X509_STORE>);
 
 // SAFETY: OpenSSL counts the references to a store atomically, and locks the store when it reads it.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 unsafe impl Send for CertificateStore {}
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl CertificateStore {
-    /// Makes a store of just these certificates, which verifies by the same rules as the store that an SSL context has.
-    /// Returns nothing if OpenSSL is out of memory.
-    ///
-    /// # Safety
-    /// `ssl_context` must be a live SSL context.
-    pub unsafe fn new(certificates: &[Certificate], ssl_context: *mut SSL_CTX) -> Option<Self> {
-        // SAFETY: The caller gave a live context, which keeps its store alive, and the new store copies its parameters.
-        //         The certificates are alive, and the new store takes its own references to them.
+    /// Makes a store of just these certificates. Returns nothing if OpenSSL is out of memory.
+    pub fn new(certificates: &[Certificate]) -> Option<Self> {
+        // SAFETY: The new store belongs to what is returned. The certificates are alive, and it takes its own references
+        //         to them.
         unsafe {
             let store = Self(NonNull::new(X509_STORE_new())?);
-            let parameters = X509_STORE_get0_param(SSL_CTX_get_cert_store(ssl_context));
-            if X509_STORE_set1_param(store.0.as_ptr(), parameters) != 1 {
-                clear_errors();
-                return None;
-            }
             for certificate in certificates {
                 if X509_STORE_add_cert(store.0.as_ptr(), certificate.0.as_ptr()) != 1 {
                     clear_errors();
@@ -108,6 +99,45 @@ impl CertificateStore {
             }
             Some(store)
         }
+    }
+
+    /// Verifies by the same rules as the store that an SSL context has. Returns whether that worked.
+    ///
+    /// # Safety
+    /// `ssl_context` must be a live SSL context.
+    pub unsafe fn use_rules_of(&self, ssl_context: *mut SSL_CTX) -> bool {
+        // SAFETY: The caller gave a live context, which keeps its store alive, and this store copies its parameters.
+        let has_rules = unsafe {
+            let parameters = X509_STORE_get0_param(SSL_CTX_get_cert_store(ssl_context));
+            X509_STORE_set1_param(self.0.as_ptr(), parameters) == 1
+        };
+        clear_errors();
+        has_rules
+    }
+
+    /// Whether a chain leads from the certificate to one in this store, with the help of `intermediates`.
+    pub fn has_chain_from(&self, certificate: &Certificate, intermediates: &[Certificate]) -> bool {
+        // OpenSSL's default for connections, which rules out SHA-1 signatures and RSA keys under 2048 bits.
+        const SECURITY_LEVEL: c_int = 2;
+
+        // SAFETY: The store and the certificates outlive the context. Freeing a context that could not be allocated does
+        //         nothing.
+        let has_chain = unsafe {
+            let raw = X509_STORE_CTX_new();
+            let mut has_chain = false;
+            if let Some(mut context) = VerificationContext::from_ptr(raw)
+                && X509_STORE_CTX_init(raw, self.0.as_ptr(), certificate.0.as_ptr(), std::ptr::null_mut()) == 1
+            {
+                let parameters = X509_STORE_CTX_get0_param(raw);
+                X509_VERIFY_PARAM_set_auth_level(parameters, SECURITY_LEVEL);
+                has_chain = X509_VERIFY_PARAM_set_flags(parameters, X509_V_FLAG_PARTIAL_CHAIN) == 1
+                    && context.with_untrusted(&[], intermediates, |_| false, VerificationContext::verify) == 1;
+            }
+            X509_STORE_CTX_free(raw);
+            has_chain
+        };
+        clear_errors();
+        has_chain
     }
 
     /// Has an SSL context trust the certificates of this store, in place of those that it trusted before.
@@ -125,7 +155,7 @@ impl CertificateStore {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl Drop for CertificateStore {
     fn drop(&mut self) {
         // SAFETY: This owns a reference to the store.
@@ -144,7 +174,7 @@ impl CertificateRef<'_> {
         NonNull::new(certificate).map(|certificate| Self(certificate, PhantomData))
     }
 
-    fn as_ptr(self) -> *mut X509 {
+    pub(crate) fn as_ptr(self) -> *mut X509 {
         self.0.as_ptr()
     }
 
@@ -154,6 +184,12 @@ impl CertificateRef<'_> {
         let result = unsafe { X509_up_ref(self.as_ptr()) };
         assert_eq!(result, 1, "OpenSSL counts another reference to a certificate");
         Certificate(self.0)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn is_self_signed(self) -> bool {
+        // SAFETY: The certificate is alive.
+        unsafe { X509_self_signed(self.as_ptr(), 0) == 1 }
     }
 
     pub fn is_same_as(self, other: CertificateRef<'_>) -> bool {
@@ -274,7 +310,6 @@ impl CertificateRef<'_> {
     }
 
     /// The certificate's DER encoding.
-    #[cfg(target_os = "macos")]
     pub fn to_der(self) -> Option<Vec<u8>> {
         let mut der = std::ptr::null_mut();
         // SAFETY: The certificate is alive, and is encoded into memory that OpenSSL allocates and that is freed here,
@@ -308,7 +343,7 @@ impl CertificateRef<'_> {
     ///
     /// # Safety
     /// `ssl_context` must be a live SSL context.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub unsafe fn add_to_trusted_certificates_of(self, ssl_context: *mut SSL_CTX) {
         // SAFETY: The certificate is alive, and the caller gave a live context, which keeps its store alive. The store
         //         takes its own reference to the certificate.
@@ -488,14 +523,25 @@ impl VerificationContext<'_> {
         unsafe { CertificateStack::from_ptr(X509_STORE_CTX_get0_untrusted(self.as_ptr())) }
     }
 
-    /// Verifies the certificate. Returns what `X509_verify_cert()` does.
+    /// Verifies the certificate, also if the context did that before. Returns what `X509_verify_cert()` does.
     pub fn verify(&mut self) -> c_int {
-        // SAFETY: The context is alive.
-        unsafe { X509_verify_cert(self.as_ptr()) }
+        // SAFETY: The context is alive, and `chain()` borrows from it, so nothing refers to its last chain any longer.
+        unsafe {
+            X509_STORE_CTX_set0_verified_chain(self.as_ptr(), std::ptr::null_mut());
+            X509_STORE_CTX_set_error(self.as_ptr(), X509_V_OK);
+            X509_verify_cert(self.as_ptr())
+        }
     }
 
-    /// Calls `run` with `additional` added to the untrusted certificates of the context.
-    pub fn with_additional_untrusted<R>(&mut self, additional: &[Certificate], run: impl FnOnce(&mut Self) -> R) -> R {
+    /// Calls `run` with other certificates added to the untrusted ones of the context, before and after them, but without
+    /// those that `is_disallowed` names. OpenSSL takes the first one that fits, and never goes back to try another.
+    pub fn with_untrusted<R>(
+        &mut self,
+        before: &[Certificate],
+        after: &[Certificate],
+        is_disallowed: impl Fn(CertificateRef<'_>) -> bool,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         /// Gives a context its own untrusted certificates back.
         struct Restore {
             context: *mut X509_STORE_CTX,
@@ -517,25 +563,35 @@ impl VerificationContext<'_> {
         //         to the context, and the additional ones are borrowed for longer than the stack is in the context.
         let _restore = unsafe {
             let original = X509_STORE_CTX_get0_untrusted(self.as_ptr());
-            let extended = if original.is_null() {
-                OPENSSL_sk_new_null()
-            } else {
-                OPENSSL_sk_dup(original)
-            };
-            // NB: Without memory for another stack, the context keeps the one that it has.
-            (!extended.is_null()).then(|| {
-                for certificate in additional {
-                    OPENSSL_sk_push(extended, certificate.0.as_ptr().cast());
+            // Without memory for this stack, it's null, and the verification has no untrusted certificates.
+            let extended = OPENSSL_sk_new_null();
+            let (before, after) = (
+                before.iter().map(Certificate::as_ref),
+                after.iter().map(Certificate::as_ref),
+            );
+            for certificate in before.chain(CertificateStack::from_ptr(original).iter()).chain(after) {
+                if !is_disallowed(certificate) {
+                    OPENSSL_sk_push(extended, certificate.as_ptr().cast());
                 }
-                X509_STORE_CTX_set0_untrusted(self.as_ptr(), extended);
-                Restore {
-                    context: self.as_ptr(),
-                    original,
-                    extended,
-                }
-            })
+            }
+            X509_STORE_CTX_set0_untrusted(self.as_ptr(), extended);
+            Restore {
+                context: self.as_ptr(),
+                original,
+                extended,
+            }
         };
         run(self)
+    }
+
+    /// As `verify()`, but rejects a chain with a certificate that `is_disallowed` names.
+    pub fn verify_unless(&mut self, is_disallowed: impl Fn(CertificateRef<'_>) -> bool) -> c_int {
+        let result = self.verify();
+        if result > 0 && self.chain().iter().any(is_disallowed) {
+            self.set_error(X509_V_ERR_CERT_REJECTED);
+            return 0;
+        }
+        result
     }
 
     /// Verifies the certificate again, with the trusted and untrusted certificates and the parameters of this

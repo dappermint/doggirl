@@ -6,11 +6,10 @@
 
 //! StyleSheet, https://drafts.csswg.org/cssom/#the-stylesheet-interface
 
-use core::ffi::c_void;
 use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libjs_rust::api::{GcRefCell, Trace};
 use libweb_rust::fonts::ScopeSheet;
 use libweb_rust::{NativeRuleList, NativeStyleSheet, NativeStyleSheetFlag};
 
@@ -24,19 +23,13 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable};
 use crate::bindings::world::BrandedCallContext;
 
-unsafe extern "C" {
-    fn web_css_sheet_state_location(companion: *const c_void, location: *mut usize) -> bool;
-}
-
 #[derive(Trace)]
 pub(crate) struct StyleSheet {
-    /// The sheet's native rules, media and flags, whose Web::CSS::StyleSheetState attaches the sheet to its documents
-    /// and loads it.
     sheet: ScopeSheet,
-    /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-parent-css-style-sheet
-    parent_style_sheet: GcRefCell<Option<Ref<CSSStyleSheet>>>,
+    /// The sheet that imported this one, which is its parent CSS style sheet for as long as it has the import rule.
+    importing_style_sheet: Option<Ref<CSSStyleSheet>>,
     /// https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule
-    owner_rule: GcRefCell<Option<Ref<CSSImportRule>>>,
+    owner_rule: Option<Ref<CSSImportRule>>,
     media: GcRefCell<Option<Ref<MediaList>>>,
 }
 
@@ -50,27 +43,21 @@ impl StyleSheet {
             reason = "the sheet moves right into the new object, which traces it"
         )
     )]
-    pub(crate) fn new(sheet: ScopeSheet) -> Self {
+    pub(crate) fn new(
+        sheet: ScopeSheet,
+        importing_style_sheet: Option<Ref<CSSStyleSheet>>,
+        owner_rule: Option<Ref<CSSImportRule>>,
+    ) -> Self {
         Self {
             sheet,
-            parent_style_sheet: GcRefCell::new(None),
-            owner_rule: GcRefCell::new(None),
+            importing_style_sheet,
+            owner_rule,
             media: GcRefCell::new(None),
         }
     }
 
-    pub(crate) fn set_owners(
-        &self,
-        vm: &Vm,
-        parent_style_sheet: Option<Ref<CSSStyleSheet>>,
-        owner_rule: Option<Ref<CSSImportRule>>,
-    ) {
-        *self.parent_style_sheet.borrow_mut(vm) = parent_style_sheet;
-        *self.owner_rule.borrow_mut(vm) = owner_rule;
-    }
-
     pub(crate) fn owner_css_rule(&self) -> Option<Ref<CSSImportRule>> {
-        *self.owner_rule.borrow()
+        self.owner_rule
     }
 
     pub(crate) fn flag(&self, flag: NativeStyleSheetFlag) -> bool {
@@ -94,16 +81,12 @@ impl StyleSheet {
     // https://drafts.csswg.org/cssom/#dom-stylesheet-href
     pub(crate) fn href(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<UsvString>> {
         // The href attribute must return the location.
-        let mut location = 0;
-        // SAFETY: The state is live, and the out pointer is valid.
-        if !unsafe { web_css_sheet_state_location(self.sheet.companion(), &raw mut location) } {
-            return Ok(None);
-        }
-        // SAFETY: LibWeb hands over the string.
-        let location = unsafe { Utf16String::from_raw_owned(location) };
-        Ok(Some(UsvString::from_utf16_replacing_lone_surrogates(
-            &location.to_utf16(),
-        )))
+        Ok(self
+            .sheet
+            .source()
+            .location
+            .as_ref()
+            .map(|location| UsvString::from_ascii(location.as_str().as_bytes())))
     }
 
     // https://drafts.csswg.org/cssom/#dom-stylesheet-ownernode
@@ -121,7 +104,7 @@ impl StyleSheet {
     // https://drafts.csswg.org/cssom/#dom-stylesheet-parentstylesheet
     pub(crate) fn parent_style_sheet(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<CSSStyleSheet>>> {
         // The parentStyleSheet attribute must return the parent CSS style sheet.
-        Ok(*self.parent_style_sheet.borrow())
+        Ok(self.importing_style_sheet.filter(|_| self.sheet.parent().is_some()))
     }
 
     // https://drafts.csswg.org/cssom/#dom-stylesheet-title

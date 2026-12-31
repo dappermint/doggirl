@@ -27,9 +27,6 @@
 #include <LibWeb/CSS/StyleStructRef.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
-#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
-#include <LibWeb/CSS/TransformFunctions.h>
-#include <LibWeb/CSS/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
@@ -46,7 +43,6 @@ class AnimatedProperties;
 
 class ComputedStyleRecordView;
 class StyleComputer;
-class StyleScope;
 
 class InitialValues {
 public:
@@ -264,8 +260,6 @@ public:
 
     bool is_property_important(PropertyID) const;
 
-    bool depends_on_viewport_metrics() const { return m_depends_on_viewport_metrics; }
-    bool font_metrics_depend_on_viewport_metrics() const { return m_font_metrics_depend_on_viewport_metrics; }
     bool in_display_none_subtree() const { return m_in_display_none_subtree; }
 
     ~ComputedValues();
@@ -465,8 +459,6 @@ public:
     struct MiscInteractionValues : ComputedValuesFFI::MiscInteractionValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MiscInteractionValues);
 
-        Optional<Utf16FlyString> view_transition_name_value() const;
-        bool view_transition_name_is_match_element() const;
         ScrollSnapStrictness scroll_snap_strictness_value() const { return static_cast<ScrollSnapStrictness>(scroll_snap_strictness); }
     };
 
@@ -514,8 +506,6 @@ private:
     RefPtr<ComputedValues const> m_base_values;
     ComputedValues const* m_borrowed_base_values { nullptr };
     RefPtr<AnimatedProperties const> m_animated_properties;
-    bool m_depends_on_viewport_metrics { false };
-    bool m_font_metrics_depend_on_viewport_metrics { false };
     bool m_in_display_none_subtree { false };
 };
 

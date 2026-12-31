@@ -15,6 +15,7 @@
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 
 namespace Web::HTML {
@@ -203,6 +204,24 @@ void web_html_queue_a_task_without_a_document(Node* node, TaskSource task_source
     HTML::queue_a_task(static_cast<HTML::Task::Source>(task_source), nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(*node, OwnedNodeTaskSteps { steps }), [](Node& node, OwnedNodeTaskSteps& steps) {
         steps.run(node);
     }));
+}
+
+void web_html_defer_steps_of_document(Node* document, void* steps)
+{
+    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(*document, OwnedNodeTaskSteps { steps }), [](Node& document, OwnedNodeTaskSteps& steps) {
+        auto scope_guard = SVG::ScopedSVGImageDocument::create_if_needed(document.document(), SVG::ScopedSVGImageDocument::FrameRequests::Suppress);
+        steps.run(document);
+    }));
+}
+
+int web_html_allocate_unique_task_source()
+{
+    return HTML::unique_task_source_allocator().allocate();
+}
+
+void web_html_deallocate_unique_task_source(int task_source)
+{
+    HTML::unique_task_source_allocator().deallocate(task_source);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task

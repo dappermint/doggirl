@@ -24,6 +24,7 @@ set(SOURCES
     CanonicalWindow.cpp
     BrowserProcess.cpp
     CompositorClient.cpp
+    CompositorContextNesting.cpp
     CompositorPresentationClient.cpp
     CookieJar.cpp
     CrashReport.cpp
@@ -38,6 +39,7 @@ set(SOURCES
     ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
     ExtensionBookmarks.cpp
+    ExtensionBrowsingData.cpp
     ExtensionContentScripts.cpp
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
@@ -52,6 +54,7 @@ set(SOURCES
     ExtensionNativeApplication.cpp
     ExtensionOmnibox.cpp
     ExtensionTabs.cpp
+    ExtensionTheme.cpp
     ExtensionToolbarIcons.cpp
     ExtensionWebNavigation.cpp
     ExtensionWebRequests.cpp
@@ -86,6 +89,7 @@ set(SOURCES
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     Passkeys.cpp
+    PendingFileRemovals.cpp
     PermissionManager.cpp
     PlatformAuthenticatorBackend.cpp
     PlatformFeatureDecisions.cpp
@@ -124,6 +128,7 @@ set(SOURCES
     IndexedDBStore.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
+    SystemCertificates.cpp
     SystemDescription.cpp
     SystemProbeClient.cpp
     TestSpellChecker.cpp

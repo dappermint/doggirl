@@ -35,63 +35,17 @@ private:
     Optional<Parser::ValueParserFFI::MediaFeatureEnvironment> m_features;
 };
 
-class RustMediaList {
-    AK_MAKE_NONCOPYABLE(RustMediaList);
+namespace Parser {
 
-public:
-    enum class Ownership {
-        Adopt,
-        Borrow,
+inline ValueParserFFI::FfiUtf16View ffi_utf16_view(Utf16View view)
+{
+    return {
+        .latin1 = view.has_latin1_storage() ? view.latin1_span().data() : nullptr,
+        .utf16 = view.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(view.utf16_span().data()),
+        .length = view.length_in_code_units(),
     };
+}
 
-    RustMediaList()
-        : RustMediaList(Parser::ValueParserFFI::rust_media_list_create())
-    {
-    }
-    explicit RustMediaList(Parser::ValueParserFFI::MediaList const* list, Ownership ownership = Ownership::Adopt)
-        : m_list(list)
-        , m_ownership(ownership)
-    {
-        VERIFY(list);
-    }
-    RustMediaList(RustMediaList&& other)
-        : m_list(exchange(other.m_list, nullptr))
-        , m_ownership(exchange(other.m_ownership, Ownership::Adopt))
-    {
-    }
-    RustMediaList& operator=(RustMediaList&& other)
-    {
-        RustMediaList moved(move(other));
-        swap(m_list, moved.m_list);
-        swap(m_ownership, moved.m_ownership);
-        return *this;
-    }
-    ~RustMediaList()
-    {
-        if (m_ownership == Ownership::Adopt)
-            Parser::ValueParserFFI::rust_media_list_free(const_cast<Parser::ValueParserFFI::MediaList*>(m_list));
-    }
-    // https://drafts.csswg.org/mediaqueries-4/#parse-a-media-query-list
-    static RustMediaList parse(Utf16View text)
-    {
-        RustMediaList list;
-        list.set_text(text);
-        return list;
-    }
-
-    RustMediaList retain() const { return RustMediaList { Parser::ValueParserFFI::rust_media_list_retain(m_list) }; }
-    bool evaluate(DOM::Document const&) const;
-    void set_text(Utf16View text) const { Parser::ValueParserFFI::rust_media_list_set_text(m_list, view(text)); }
-    Parser::ValueParserFFI::MediaList const* handle() const { return m_list; }
-
-private:
-    static Parser::ValueParserFFI::FfiUtf16View view(Utf16View text)
-    {
-        return { text.has_latin1_storage() ? text.latin1_span().data() : nullptr,
-            text.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units() };
-    }
-    Parser::ValueParserFFI::MediaList const* m_list;
-    Ownership m_ownership { Ownership::Adopt };
-};
+}
 
 }

@@ -11,7 +11,9 @@ use core::cell::Cell;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
-use libweb_rust::computed_style_read::{ComputedStyleDeclarations, inline_style};
+use libweb_rust::at_rule_id;
+use libweb_rust::computed_style_read::ComputedStyleDeclarations;
+use libweb_rust::dom::inline_style;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::is_accepted_position_try_property;
 use libweb_rust::sheet_input::{flush_deferred_style_change_events, rule_declarations_changed};
@@ -113,7 +115,7 @@ impl DeclaredDeclarations {
         }
         self.parent_rule()
             .and_then(|rule| rule.parent_sheet())
-            .is_some_and(|sheet| sheet.in_quirks_mode())
+            .is_some_and(|sheet| sheet.native().is_parsed_in_quirks_mode(on_main_thread()))
     }
 
     pub(crate) fn parse_value(
@@ -261,9 +263,6 @@ pub(crate) enum CSSStyleDeclaration {
     Descriptors(AnyCSSRule, #[gc(untraced)] u8),
 }
 
-/// AtRuleID::FontFace.
-const FONT_FACE_AT_RULE: u8 = 0;
-
 const COMPUTED_STYLE_MESSAGE: &str = "Cannot modify properties in result of getComputedStyle()";
 
 /// What an interface that inherits from CSSStyleDeclaration says about its objects.
@@ -364,7 +363,7 @@ impl CSSStyleDeclaration {
             });
 
         // 10. If updated is true, update style attribute for the CSS declaration block.
-        if updated || at_rule == FONT_FACE_AT_RULE {
+        if updated || at_rule == at_rule_id::FONT_FACE {
             Self::descriptor_changed(rule, &property);
         }
     }
@@ -468,7 +467,7 @@ impl CSSStyleDeclaration {
                 rule.native_rule()
                     .descriptor_property_value(at_rule, &Utf16String::from_utf8("src"))
             };
-            let previous_src = (at_rule == FONT_FACE_AT_RULE).then(src);
+            let previous_src = (at_rule == at_rule_id::FONT_FACE).then(src);
 
             // 2. Empty the declarations.
             // 3. Parse the given value and, if the return value is not the empty list, insert the items in the list into

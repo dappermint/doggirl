@@ -124,6 +124,8 @@ bool is_tab(ViewImplementation const&);
 // Whether the extension sees the view as a tab.
 bool is_tab_of(Extension const&, ViewImplementation const&);
 
+Optional<IsPrivate> window_privacy(u64 window_id);
+Vector<u64> window_ids(IsPrivate);
 // The tabs of the sessions that are as private as given.
 Vector<u64> tab_ids(IsPrivate);
 // The tabs that the extension sees.
@@ -141,6 +143,8 @@ Optional<u64> focused_window();
 
 // The UI reported one of its windows. Returns whether the Hub took the report.
 WEBVIEW_API bool window_did_report(WindowReport const&);
+// A tab prepared for a window restore will either appear in a report or close without being shown.
+WEBVIEW_API void wait_for_window_report(u64 tab_id);
 
 using WindowRequestCallback = Function<void(Optional<String> error, Optional<u64> window_key)>;
 using WindowRequestHandler = Function<void(WindowRequest const&, WindowRequestCallback)>;
@@ -158,12 +162,15 @@ WEBVIEW_API void ui_did_start();
 // "tab-placement-hold", the tabs that the page opens from then on wait for their place in a window, as tabs wait for the
 // UI, until "tab-placement-release" places them, or only the one whose tab ID is the JSON if it is not empty.
 void play_ui_for_testing(ViewImplementation&, StringView action, StringView json, Function<void(String)> answer);
+bool request_discard_for_testing(ViewImplementation&, u64 generation);
 void register_extension_for_testing(u64 test_view_id, String const&);
 // The view runs another test, which inherits neither the windows nor the requests of the test before.
 WEBVIEW_API void reset_test_ui_for_testing(ViewImplementation const&);
 
 // The JSON of the tab, as the extension sees it, if extensions heard of the tab.
 Optional<String> tab_json(Extension const&, ViewImplementation const& tab);
+// A restored window and its tabs, as windows.get() would show them to this extension.
+Optional<String> window_json_for_key(Extension const&, u64 window_key);
 // Calls the callback with the tab with the ID once it is in a window, or with nothing if it is no tab or goes away.
 void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)>);
 

@@ -13,7 +13,7 @@ use crate::async_scroll_update_outbox::FIRST_OPERATION_ID_THE_MAIN_THREAD_REQUES
 use crate::canvas_2d_contexts::ContextCreation;
 use crate::canvas_capture::CapturedContent;
 use crate::client_work_queues::Completed;
-use crate::context_state::ContextState;
+use crate::context_state::{ContextState, ParentLinkMaker};
 use crate::host::{PresentationId, WebContentClientId};
 use crate::prepared_web_content::{
     DisplayListReceptionFailure, ListConsistency, PreparedDisplayListUpdate, PreparedRasterization, PreparedSnapshot,
@@ -36,10 +36,11 @@ use libcompositing_rust::ipc_types::compositor_control_server::messages::{
     BindPresentationResponse, CommitSynchronizedResize, CommitSynchronizedResizeResponse, ConnectRenderClock,
     ConnectVideoPresentation, ConnectWebContent, Crash, CreateContext, CreateContextResponse,
     CreatePresentationConnection, CreatePresentationConnectionResponse, CreateRemoteLayer, CreateRemoteLayerResponse,
-    DestroyRemoteLayer, DidRefreshDisplay, SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit,
-    SetContextVisibility, SetDisplayMetadata, SetFontService, SetRemoteLayerFit, SetRemoteLayerOfContext,
-    SetUiOverlays, SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer, TakeScreenshot,
-    TakeScreenshotResponse, WaitForEarlierMessages, WaitForEarlierMessagesResponse,
+    DestroyRemoteLayer, DidRefreshDisplay, NestContext, ParentContextForTesting, ParentContextForTestingResponse,
+    SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit, SetContextVisibility, SetDisplayMetadata,
+    SetFontService, SetRemoteLayerFit, SetRemoteLayerOfContext, SetUiOverlays, SetWindowServerMayShowHighDynamicRange,
+    ShowContextInRemoteLayer, TakeScreenshot, TakeScreenshotResponse, WaitForEarlierMessages,
+    WaitForEarlierMessagesResponse,
 };
 use libcompositing_rust::ipc_types::compositor_presentation_client::messages::DidNotDispatchInputEvent;
 use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
@@ -243,6 +244,15 @@ pub struct MessagesFromWebContent<'a> {
 }
 
 impl MessagesFromWebContent<'_> {
+    fn answer_testing_message(&self) -> Result<(), Misbehavior> {
+        if self.core.answers_testing_messages() {
+            return Ok(());
+        }
+        Err(Misbehavior(
+            "WebContent sent a testing message to a compositor that isn't running tests",
+        ))
+    }
+
     fn context_is_owned_by_sender(&self, context_id: CompositorContextId) -> Result<bool, Misbehavior> {
         match self.core.check_context_owner(context_id, self.client_id) {
             ContextOwnerCheckResult::OwnedByClient => Ok(true),
@@ -702,6 +712,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: AnimatedImageStateForTesting,
     ) -> Result<AnimatedImageStateForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         Ok(self
             .core
             .animated_image_state_for_testing(self.client_id, message.image_id.0))
@@ -711,6 +722,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: StillImagePixelsForTesting,
     ) -> Result<StillImagePixelsForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         Ok(StillImagePixelsForTestingResponse {
             size: self
                 .core
@@ -722,6 +734,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         _: StillImagesAwaitPixelsForTesting,
     ) -> Result<StillImagesAwaitPixelsForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         Ok(StillImagesAwaitPixelsForTestingResponse {
             await_pixels: self.core.still_images_await_pixels_for_testing(self.client_id),
         })
@@ -731,6 +744,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: DiscardPixelsOfStillImagesForTesting,
     ) -> Result<DiscardPixelsOfStillImagesForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         Ok(DiscardPixelsOfStillImagesForTestingResponse {
             image_count: self
                 .core
@@ -742,6 +756,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: SetDelayBeforeDecodingStillImagesSmallerForTesting,
     ) -> Result<(), Misbehavior> {
+        self.answer_testing_message()?;
         self.core
             .set_delay_before_decoding_still_images_smaller_for_testing(self.client_id, message.delay_in_milliseconds);
         Ok(())
@@ -1156,6 +1171,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: DragImageForTesting,
     ) -> Result<DragImageForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         let is_owned = self.context_is_owned_by_sender(message.context_id)?;
         let image = is_owned
             .then(|| self.core.drag_image_for_testing(self.client_id, message.context_id))
@@ -1172,6 +1188,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         _: SynchronizeForTesting,
     ) -> Result<SynchronizeForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         Ok(SynchronizeForTestingResponse)
     }
 
@@ -1287,6 +1304,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: ScrollStateForTesting,
     ) -> Result<ScrollStateForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         let scroll_state = if self.context_is_owned_by_sender(message.context_id)? {
             self.core.update_context(message.context_id, |context| {
                 context.scroll_state_for_testing(message.stretched_scroller)
@@ -1303,6 +1321,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: RouteFirstWheelStepForTesting,
     ) -> Result<RouteFirstWheelStepForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         let route = if self.context_is_owned_by_sender(message.context_id)? {
             self.core.route_first_wheel_step_for_testing(
                 message.context_id,
@@ -1330,6 +1349,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: BeginInputTraceForTesting,
     ) -> Result<BeginInputTraceForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         if self.context_is_owned_by_sender(message.context_id)? {
             self.core
                 .update_context(message.context_id, |context| context.input_trace_mut().begin());
@@ -1341,6 +1361,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: ClearPerTestInputStateForTesting,
     ) -> Result<ClearPerTestInputStateForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         if self.context_is_owned_by_sender(message.context_id)? {
             self.core
                 .update_context(message.context_id, ContextState::clear_per_test_input_state);
@@ -1352,6 +1373,7 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         &mut self,
         message: TakeInputTraceForTesting,
     ) -> Result<TakeInputTraceForTestingResponse, Misbehavior> {
+        self.answer_testing_message()?;
         let records = if self.context_is_owned_by_sender(message.context_id)? {
             self.core
                 .update_context(message.context_id, |context| context.input_trace_mut().take())
@@ -1378,17 +1400,29 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         if !self.context_is_owned_by_sender(message.context_id)? {
             return Ok(());
         }
-        if let Some(parent_context_id) = message.parent_context_id
-            && !self
+        if let Some(parent_context_id) = message.parent_context_id {
+            if let ContextOwnerCheckResult::ConflictingOwner =
+                self.core.check_context_owner(parent_context_id, self.client_id)
+            {
+                return Err(Misbehavior(
+                    "WebContent nested a compositor context in one owned by another connection",
+                ));
+            }
+            if !self
                 .core
                 .context_can_be_nested_in(message.context_id, parent_context_id)
-        {
-            return Err(Misbehavior(
-                "WebContent nested a compositor context that cannot be nested",
-            ));
+            {
+                return Err(Misbehavior(
+                    "WebContent nested a compositor context that cannot be nested",
+                ));
+            }
         }
-        self.core
-            .set_parent_context(message.context_id, message.parent_context_id, self.now);
+        self.core.set_parent_context(
+            message.context_id,
+            message.parent_context_id,
+            ParentLinkMaker::ContextOwner,
+            self.now,
+        );
         Ok(())
     }
 
@@ -1661,6 +1695,39 @@ impl compositor_control_server::Handler for MessagesFromControl<'_> {
             .raster()
             .did_refresh_display(message.display_id, message.refresh_time, message.refresh_interval);
         Ok(())
+    }
+
+    // The browser's messages can come after the process owning either context has destroyed it, or presents one
+    // itself. Nothing is nested then.
+    fn nest_context(&mut self, message: NestContext) -> Result<(), Misbehavior> {
+        if self.core.context_if_present(message.context_id).is_none() {
+            return Ok(());
+        }
+        if let Some(parent_context_id) = message.parent_context_id
+            && !self
+                .core
+                .context_can_be_nested_in(message.context_id, parent_context_id)
+        {
+            return Ok(());
+        }
+        self.core.set_parent_context(
+            message.context_id,
+            message.parent_context_id,
+            ParentLinkMaker::Browser,
+            self.now,
+        );
+        Ok(())
+    }
+
+    fn parent_context_for_testing(
+        &mut self,
+        message: ParentContextForTesting,
+    ) -> Result<ParentContextForTestingResponse, Misbehavior> {
+        let context = self.core.context_if_present(message.context_id);
+        Ok(ParentContextForTestingResponse {
+            context_exists: context.is_some(),
+            parent_context_id: context.and_then(|context| context.borrow().parent_context_id()),
+        })
     }
 
     fn set_context_visibility(&mut self, message: SetContextVisibility) -> Result<(), Misbehavior> {

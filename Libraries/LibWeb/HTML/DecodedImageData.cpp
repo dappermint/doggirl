@@ -9,38 +9,31 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakInlines.h>
 #include <LibGfx/Bitmap.h>
-#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/CompositorRustFFI.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
-#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/ImagePaint.h>
-#include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 
 namespace Web::HTML {
 
 extern "C" {
 void const* web_rust_decoded_image_data_render_at_scale(DecodedImageData const*, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
-void web_rust_decoded_image_data_document_state_changed(DecodedImageData*, DOM::RustFFI::DocumentStateChange);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_animated_first_frame(DecodedImageData const*, bool premultiply_alpha);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_vector_frame(DecodedImageData const*, i32 width, i32 height, u8 color_scheme);
 bool web_rust_decoded_image_data_vector_image_paint(DecodedImageData const*, float dest_width, float dest_height, float accumulated_scale_x, float accumulated_scale_y, u8 color_scheme, DOM::RustFFI::VectorImagePaint*);
 void web_rust_decoded_image_data_did_request_frame(DecodedImageData*);
 Gfx::DecodedImageFrame* web_svg_image_rasterize(SVG::SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
 
-DOM::DocumentObserver* web_html_decoded_image_data_observe_document(DOM::Document&, DecodedImageData*);
 void web_html_connect_compositor_to_image_decoder(DOM::Document&);
 void web_rust_css_image_resources_image_data_did_update(void* client);
-bool web_html_decoded_image_data_document_is_fully_active_and_visible(DOM::DocumentObserver&);
 }
 
 CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const& natural_size)
@@ -229,34 +222,6 @@ size_t DecodedImageData::external_memory_size() const
     return info.external_memory_size ? info.external_memory_size(reinterpret_cast<GC::Cell const*>(this)) : 0;
 }
 
-static void tell_of_document_state_change(GC::Weak<DecodedImageData> const& weak_image_data, DOM::RustFFI::DocumentStateChange change)
-{
-    if (auto image_data = weak_image_data.ptr())
-        web_rust_decoded_image_data_document_state_changed(image_data.ptr(), change);
-}
-
-DOM::DocumentObserver* web_html_decoded_image_data_observe_document(DOM::Document& document, DecodedImageData* image_data)
-{
-    using DOM::RustFFI::DocumentStateChange;
-    auto observer = GC::Heap::the().allocate<DOM::DocumentObserver>(document);
-    auto weak_image_data = GC::Weak { *image_data };
-    observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(weak_image_data), [](auto& weak_image_data) {
-        tell_of_document_state_change(weak_image_data, DocumentStateChange::BecameInactive);
-    }));
-    observer->set_document_became_active(GC::create_function(GC::Heap::the(), GC::captures(weak_image_data), [](auto& weak_image_data) {
-        tell_of_document_state_change(weak_image_data, DocumentStateChange::BecameActive);
-    }));
-    observer->set_document_visibility_state_observer(GC::create_function(GC::Heap::the(), GC::captures(weak_image_data), [](auto& weak_image_data, VisibilityState visibility_state) {
-        tell_of_document_state_change(weak_image_data, visibility_state == VisibilityState::Hidden ? DocumentStateChange::BecameHidden : DocumentStateChange::BecameVisible);
-    }));
-    return observer.ptr();
-}
-
-bool web_html_decoded_image_data_document_is_fully_active_and_visible(DOM::DocumentObserver& observer)
-{
-    return observer.document()->is_fully_active() && !observer.document()->hidden();
-}
-
 static Compositor::CompositorConnection* ensure_compositor_connection(Page& page)
 {
     page.ensure_compositor_host();
@@ -293,16 +258,8 @@ void web_html_decoded_image_data_notify_clients(void* const* slots, size_t count
             HTML::web_rust_css_image_resources_image_data_did_update(slot);
             continue;
         }
-        // NB: Any other slot names an element that shows the image data in its image box. An SVG image works out its
-        //     natural size again after it redraws itself or changes color scheme, while that of a raster image stays.
-        auto& element = *static_cast<DOM::Element*>(slot);
-        if (is<HTML::HTMLVideoElement>(element)) {
-            DOM::RustFFI::rust_html_video_element_poster_frame_changed(&element);
-            continue;
-        }
-        if (auto image_data = HTML::shown_image_data_of(element); !image_data || image_data->is_vector())
-            CSS::record_element_replaced_content_input(element);
-        Painting::push_replaced_image_paint_facts(element);
+        // NB: Any other slot names an element that shows the image data in its image box.
+        rust_html_element_shown_image_changed(static_cast<Element*>(slot));
     }
 }
 

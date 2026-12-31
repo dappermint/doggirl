@@ -36,6 +36,7 @@ use super::element_core::SharedElementData;
 use super::element_steps;
 use super::hooks;
 use super::id_map;
+use super::inline_style::style_attribute_index;
 use super::mutation_observers::MutationRecordFacts;
 use super::mutation_observers::MutationRecordType;
 use super::mutation_observers::queue_a_mutation_record;
@@ -46,7 +47,6 @@ use super::node_class::NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
-use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_ref::NodeRef;
 use super::qualified_name;
 use super::qualified_name::LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES;
@@ -74,7 +74,6 @@ use super::strings::units_equal_ascii;
 use super::strings::units_equal_ascii_lowercased;
 use super::strings::{is_short_raw, is_unique_raw};
 use super::tree_version::bump_dom_tree_version;
-use crate::css::declaration_block::DeclarationBlock;
 use crate::css::serialize::{serialize_a_css_declaration_block, sink_into_string};
 use crate::css::style::dom_inputs;
 use crate::css::style::dom_inputs::record_element_attribute_changed;
@@ -164,7 +163,7 @@ impl<'a> LookupName<'a> {
 /// look an attribute up by is first put in ASCII lowercase.
 #[inline(always)]
 pub(super) fn lowercases_qualified_names(element: NodeRef) -> bool {
-    if element.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT == 0 {
+    if !element.document_core().is_html_document() {
         return false;
     }
     let core = element.element_core().expect("only an element has attributes");
@@ -199,10 +198,7 @@ pub(crate) fn synchronize_style_attribute(main_thread: &mut MainThread<'_>, elem
     core.set_state_flag(ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY, false);
 
     let style = const { BorrowedString::constant("style") };
-    let index = core.attributes().iter().position(|attribute| {
-        let name = attribute.name();
-        name.namespace().is_none() && name.local_name().raw_identity() == style.raw()
-    });
+    let index = style_attribute_index(core);
     let declarations = element::inline_style_declarations(main_thread, element)
         .expect("an element with a dirty style attribute has an inline style");
     let value = sink_into_string(serialize_a_css_declaration_block(&declarations));
@@ -1073,8 +1069,7 @@ fn for_each_ascii_whitespace_separated_token<T: Copy + Into<u32>>(units: &[T], m
     }
 }
 
-/// The bit of the subtree name filters for the interned string whose raw word is `name`, as DOM::Element's
-/// name_filter_bit() works it out.
+/// The bit of the subtree name filters for the interned string whose raw word is `name`.
 #[inline(always)]
 ///
 /// # Safety
@@ -1090,8 +1085,7 @@ pub(crate) const fn literal_name_filter_bit(name: &str) -> u64 {
     1 << (ascii_literal_hash(name) % 64)
 }
 
-/// Adds `bits` to the subtree name filter of the element and of its inclusive ancestor elements, as DOM::Element's
-/// add_to_subtree_name_filter() does.
+/// Adds `bits` to the subtree name filter of the element and of its inclusive ancestor elements.
 pub(super) fn add_to_subtree_name_filter(element: NodeRef, bits: u64) {
     // NB: An element's filter holds those of its children, so the walk up ends at the first that has the bits.
     let mut current = Some(element);
@@ -1976,50 +1970,6 @@ fn units_key_hash(units: Utf16StringUnits<'_>) -> u64 {
             mix_into_key(hash, rest)
         }
     }
-}
-
-/// Makes `declarations`, a block whose ownership passes to the call, or null, the declarations of `element`'s style
-/// attribute, which its data keeps, and drops those it had. `are_shareable` says whether every element of the
-/// element's node document whose style attribute has the value the element's has gets the same block from it.
-///
-/// # Safety
-///
-/// The element must be live, `declarations` null or a block that nothing else owns, nothing may borrow the declarations
-/// the element had, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
-    element: EntryNode<'_>,
-    declarations: *mut DeclarationBlock,
-    are_shareable: bool,
-) {
-    let (_, element) = element.enter();
-    let data = element
-        .element_core()
-        .expect("only an element has a style attribute")
-        .data();
-    // SAFETY: Guaranteed by the caller.
-    unsafe { data.set_inline_declarations(declarations, are_shareable) };
-}
-
-/// Replaces what the declarations of `element`'s style attribute hold with what `source` holds, where the element has
-/// declarations. Elements that share the element's data keep theirs.
-///
-/// # Safety
-///
-/// The element must be live, nothing may borrow its declarations, `source` must be a live block that is not the
-/// element's, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_replace_inline_declarations(
-    element: EntryNode<'_>,
-    source: &DeclarationBlock,
-) {
-    let (_, element) = element.enter();
-    let data = element
-        .element_core()
-        .expect("only an element has a style attribute")
-        .data();
-    // SAFETY: Guaranteed by the caller.
-    unsafe { data.replace_inline_declarations(source) };
 }
 
 // NB: The functions below are entry points for libweb_bindings_rust, which links libweb_rust and calls them as Rust

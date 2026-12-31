@@ -6,8 +6,6 @@
 
 //! CSSStyleSheet, https://drafts.csswg.org/cssom/#the-cssstylesheet-interface
 
-use core::ffi::c_void;
-use core::ptr::null;
 use std::rc::Rc;
 
 use ak::Utf16String;
@@ -15,41 +13,27 @@ use libjs_rust::api::{GcRefCell, Trace, Vm};
 use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::fonts::ScopeSheet;
 use libweb_rust::{
-    NativeMediaList, NativeRule, NativeRuleList, NativeRuleType, NativeStyleSheet, NativeStyleSheetFlag,
+    NativeMediaList, NativeRuleList, NativeRuleType, NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource, domurl,
 };
 
 use super::css_grouping_rule::{insertion_error, validate_rule_removal};
+use super::css_import_rule::CSSImportRule;
 use super::css_rule::{AnyCSSRule, RuleText, on_main_thread};
 use super::css_rule_list::CSSRuleList;
 use super::font_computer::disconnect_font_faces_in_sheet;
 use super::media_list::MediaList;
 use super::style_sheet::StyleSheet;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::global_object::realm_window_associated_document;
+use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Ref, Wrappable, allocate, cell_from_abi, inherits, realm_of_node_document,
+    Ref, Wrappable, allocate, inherits, interface_cell, interface_object_ref, realm_of_node_document,
     with_temporary_execution_context_and_callbacks,
 };
 use crate::bindings::promise::deferred_invoke;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
-
-unsafe extern "C" {
-    /// The CSSStyleSheet of a new CSS::StyleSheetState without rules, whose location is the base URL of the document,
-    /// which is its constructor document, and whose base URL is the one given, if it is not null. Null if that is not
-    /// a valid URL.
-    fn web_css_create_constructed_style_sheet(
-        document: *mut c_void,
-        media: *const c_void,
-        base_url: *const usize,
-    ) -> *mut c_void;
-    fn web_css_sheet_state_cssom_sheet(companion: *const c_void) -> *mut c_void;
-    fn web_css_sheet_state_external_memory_size(companion: *const c_void) -> usize;
-    fn web_css_sheet_state_in_quirks_mode(companion: *const c_void) -> bool;
-    fn web_css_sheet_state_parse_rule(companion: *const c_void, rule: usize) -> *const c_void;
-    fn web_css_sheet_state_parse_rules(companion: *const c_void, text: usize) -> *const c_void;
-}
+use crate::dom::document::CppDocument;
 
 /// The union (MediaList or DOMString) of CSSStyleSheetInit.
 pub(crate) enum MediaListOrDOMString {
@@ -78,14 +62,7 @@ impl Wrappable for CSSStyleSheet {
     const OWNS_EXTERNAL_MEMORY: bool = true;
 
     fn external_memory_size(&self) -> usize {
-        let companion = self.companion();
-        // NB: The contents that the sheets of a document share have no state.
-        let size = if companion.is_null() {
-            0
-        } else {
-            // SAFETY: The state is live.
-            unsafe { web_css_sheet_state_external_memory_size(companion) }
-        };
+        let size = self.native().external_memory_size();
         // NB: The list of the rules reports them, once there is one.
         if self.rules.borrow().is_some() {
             return size;
@@ -97,41 +74,22 @@ impl Wrappable for CSSStyleSheet {
 inherits!(CSSStyleSheet, StyleSheet, style_sheet);
 
 impl CSSStyleSheet {
-    pub(crate) fn create(vm: &Vm, sheet: &NativeStyleSheet) -> Ref<Self> {
+    /// The object of `sheet`, which the first call creates.
+    pub(crate) fn of_native(vm: &Vm, sheet: &NativeStyleSheet) -> Ref<Self> {
+        let object = sheet.cssom_sheet(|| interface_object_ref(Self::create(vm, sheet)));
+        interface_cell(&object).object()
+    }
+
+    fn create(vm: &Vm, sheet: &NativeStyleSheet) -> Ref<Self> {
+        let parent_style_sheet = sheet.with_parent(|parent| Self::of_native(vm, parent));
+        let owner_rule = sheet.with_owner_import(|import| CSSImportRule::of_import(vm, import));
         let object = allocate(vm, |_| Self {
-            style_sheet: StyleSheet::new(ScopeSheet::new(sheet)),
+            style_sheet: StyleSheet::new(ScopeSheet::new(sheet), parent_style_sheet, owner_rule),
             object: GcRefCell::new(None),
             rules: GcRefCell::new(None),
         });
         *object.object.borrow_mut(vm) = Some(object);
         object
-    }
-
-    /// The object of `sheet`, or a new one where the sheet is no sheet of a document, but the contents that some share.
-    pub(crate) fn of_native(vm: &Vm, sheet: &NativeStyleSheet) -> Ref<Self> {
-        if sheet.companion().is_null() {
-            return Self::create(vm, sheet);
-        }
-        // SAFETY: The state is live, and LibWeb returns the live cell of its CSSStyleSheet.
-        unsafe { cell_from_abi(web_css_sheet_state_cssom_sheet(sheet.companion())) }
-    }
-
-    pub(crate) fn style_sheet(&self) -> &StyleSheet {
-        &self.style_sheet
-    }
-
-    fn companion(&self) -> *const c_void {
-        self.native().companion()
-    }
-
-    pub(crate) fn in_quirks_mode(&self) -> bool {
-        let companion = self.companion();
-        // NB: Shared stylesheet contents have no associated parsing document.
-        if companion.is_null() {
-            return false;
-        }
-        // SAFETY: The sheet keeps its state alive.
-        unsafe { web_css_sheet_state_in_quirks_mode(companion) }
     }
 
     /// The list of the rules, which the first call creates.
@@ -155,20 +113,34 @@ impl CSSStyleSheet {
 
     // https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet
     pub(crate) fn construct(cx: &BrandedCallContext<'_>, options: CSSStyleSheetInit) -> WebIdlResult<Ref<Self>> {
-        Self::create_constructed(cx, realm_window_associated_document(cx.realm()), options)
+        let window = window_from_global_object(cx.realm().global_object()).expect("CSSStyleSheet is only in windows");
+        Self::create_constructed(cx, &window.associated_document(), options)
     }
 
     /// The steps of https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet, given `document`, the associated
     /// Document for the current principal global object.
     pub(crate) fn create_constructed(
         cx: impl OnMainThread,
-        document: *mut c_void,
+        document: &CppDocument,
         options: CSSStyleSheetInit,
     ) -> WebIdlResult<Ref<Self>> {
         // 1. Construct a new CSSStyleSheet object sheet.
+        // NB: The sheet is made below, once what it is made of is known.
+
         // 2. Set sheet’s location to the base URL of the associated Document for the current principal global object.
+        let location = document.base_url();
+
         // 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
-        // 11. Set sheet’s Constructor document to the associated Document for the current global object.
+        let base_url = match &options.base_url {
+            // AD-HOC: This isn't explicitly mentioned in the specification, but multiple modern browsers do this.
+            Some(base_url) => Some(
+                domurl::parse(base_url.as_units(), Some(location.as_url_ref()), None).ok_or_else(|| {
+                    Exception::dom("NotAllowedError", "Constructed style sheets must have a valid base URL")
+                })?,
+            ),
+            None => None,
+        };
+
         // 12. If the media attribute of options is a string, create a MediaList object from the string and assign it as
         //     sheet’s media. Otherwise, serialize a media query list from the attribute and then create a MediaList
         //     object from the resulting string and set it as sheet’s media.
@@ -176,18 +148,17 @@ impl CSSStyleSheet {
             MediaListOrDOMString::MediaList(list) => list.share_media(),
             MediaListOrDOMString::DOMString(text) => NativeMediaList::from_text(text.as_units()),
         };
-        let base_url = options.base_url.as_ref().map(Utf16String::raw_identity);
-        let base_url = base_url.as_ref().map_or(null(), std::ptr::from_ref);
-        // SAFETY: The document, the list and the string are live.
-        let sheet = unsafe { web_css_create_constructed_style_sheet(document, (&raw const media).cast(), base_url) };
-        if sheet.is_null() {
-            return Err(Exception::dom(
-                "NotAllowedError",
-                "Constructed style sheets must have a valid base URL",
-            ));
-        }
-        // SAFETY: LibWeb returns the live cell of a CSSStyleSheet.
-        let sheet: Ref<Self> = unsafe { cell_from_abi(sheet) };
+        let source = StyleSheetSource {
+            location: Some(location),
+            base_url,
+            ..StyleSheetSource::default()
+        };
+
+        // 11. Set sheet’s Constructor document to the associated Document for the current global object.
+        let sheet = Self::of_native(
+            Vm::of_this_thread(),
+            &ScopeSheet::create_constructed(cx, document.cell(), media, source),
+        );
 
         // 4. Set sheet’s parent CSS style sheet to null.
         // 5. Set sheet’s owner node to null.
@@ -254,15 +225,10 @@ impl CSSStyleSheet {
         }
 
         // 3. Let parsed rule be the return value of invoking parse a rule with rule.
-        // SAFETY: The state is live, and the text is handed over.
-        let parsed_rule = unsafe { web_css_sheet_state_parse_rule(self.companion(), rule.into_raw()) };
-
         // 4. If parsed rule is a syntax error, throw a SyntaxError DOMException.
-        if parsed_rule.is_null() {
+        let Some(parsed_rule) = self.native().parse_rule(cx, rule.as_units().into()) else {
             return Err(Exception::dom("SyntaxError", "Unable to parse CSS rule."));
-        }
-        // SAFETY: LibWeb hands over a reference to the rule.
-        let parsed_rule = unsafe { Rc::from_raw(parsed_rule.cast::<NativeRule>()) };
+        };
 
         // 5. If parsed rule is an @import rule, and the constructed flag is set, throw a SyntaxError DOMException.
         if self.style_sheet.flag(NativeStyleSheetFlag::Constructed)
@@ -280,7 +246,7 @@ impl CSSStyleSheet {
                 .cssom_insert_rule(index as usize, Rc::clone(&parsed_rule), false),
         )?;
 
-        libweb_rust::sheet_input::rule_inserted(cx, self.native(), &parsed_rule);
+        libweb_rust::sheet_input::rule_inserted(cx, self.native(), index as usize, &parsed_rule);
         Ok(index)
     }
 
@@ -318,7 +284,7 @@ impl CSSStyleSheet {
         let detached_import = self.native().loaded_import(&removed_rule);
         self.rule_list(cx.vm())
             .remove_a_css_rule_without_validation(cx.vm(), index);
-        libweb_rust::sheet_input::rule_removed(cx, self.native(), &removed_rule, detached_import.as_deref());
+        libweb_rust::sheet_input::rule_removed(cx, self.native(), index, &removed_rule, detached_import.as_deref());
         Ok(())
     }
 
@@ -384,10 +350,7 @@ impl CSSStyleSheet {
     }
 
     fn set_rules_from_text(&self, vm: &Vm, cx: impl OnMainThread, text: Utf16String) {
-        // SAFETY: The state is live, the text is handed over, and LibWeb hands over the list.
-        let rules = unsafe {
-            Rc::from_raw(web_css_sheet_state_parse_rules(self.companion(), text.into_raw()).cast::<NativeRuleList>())
-        };
+        let rules = self.native().parse_rules(cx, text.as_units().into());
         rules.cssom_remove_imports();
 
         // https://drafts.csswg.org/css-font-loading/#font-face-css-connection

@@ -4,12 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/Directory.h>
 #include <LibCore/File.h>
 #include <LibDatabase/Database.h>
 #include <LibFetch/ServiceWorker/FetchEventTypes.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/StorageAPI/StorageKey.h>
 #include <LibWebView/ServiceWorkerCacheStorage.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerStore.h>
@@ -257,7 +260,7 @@ TEST_CASE(a_change_that_would_exceed_the_quota_of_its_partition_is_refused)
     expect_usage_to_be_what_the_caches_and_names_are_charged(storage, example);
     expect_usage_to_be_what_the_caches_and_names_are_charged(storage, other);
 
-    storage.remove_caches_written_since(UnixDateTime::epoch());
+    TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::epoch()));
     EXPECT_EQ(storage.usage(example), 0u);
     EXPECT_EQ(storage.usage(other), 0u);
     expect_usage_to_be_what_the_caches_and_names_are_charged(storage, example);
@@ -449,10 +452,27 @@ TEST_CASE(a_stored_cache_that_lost_its_name_is_not_taken_up_again)
         EXPECT_EQ(TRY_OR_FAIL(store->load_items(cache)).size(), 2u);
     }
 
+    // Deleting an unnamed cache at startup can fail even if reading the name to cache maps succeeds.
+    TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER refuse_cleanup BEFORE DELETE ON ServiceWorkerCacheItems BEGIN SELECT RAISE(ABORT, 'busy'); END;"sv));
     ServiceWorkerCacheStorage storage;
     storage.load_stored_caches(*store);
     EXPECT(names(storage, example).is_empty());
+    EXPECT(storage.remove_caches_written_since(UnixDateTime::earliest()).is_error());
+    EXPECT_EQ(TRY_OR_FAIL(store->load_items(cache)).size(), 2u);
+
+    // An unnamed cache still held by this session must survive the startup retry.
+    auto other = partition("https://other.example"sv);
+    auto live = open(storage, other, "live"_utf16);
+    (void)put(storage, other, live, request("https://other.example/live"sv), response("live"sv));
+    (void)storage.perform(other, client(), { CacheStorageNameRequest { .operation = CacheStorageNameOperation::Delete, .cache_name = "live"_utf16 } });
+    TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::latest()));
+    TRY_OR_FAIL(database->execute_raw("DROP TRIGGER refuse_cleanup;"sv));
+    TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::earliest(), [](auto const&) { return false; }));
+    EXPECT_EQ(TRY_OR_FAIL(store->load_items(cache)).size(), 2u);
+    TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::earliest(), [&](auto const& origin) { return origin == example.storage_key.origin; }));
     EXPECT(TRY_OR_FAIL(store->load_items(cache)).is_empty());
+    EXPECT_EQ(TRY_OR_FAIL(store->load_items(live)).size(), 1u);
+    EXPECT_EQ(match_all(storage, other, live).size(), 1u);
 
     auto new_cache = open(storage, example, "cache"_utf16);
     EXPECT(match_all(storage, example, new_cache).is_empty());
@@ -477,14 +497,40 @@ TEST_CASE(a_stored_cache_without_a_name_goes_with_the_clients_that_opened_it)
 
     storage.client_was_discarded(client());
     EXPECT(TRY_OR_FAIL(store->load_items(cache)).is_empty());
+
+    // Refuse the last release, with and without also refusing the deletion of the name.
+    for (bool refuse_name_deletion : { false, true }) {
+        cache = open(storage, example, "second"_utf16);
+        (void)put(storage, example, cache, request("https://example.com/b"sv), response("two"sv));
+        if (refuse_name_deletion)
+            TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = ON;"));
+        (void)storage.perform(example, client(), { CacheStorageNameRequest { .operation = CacheStorageNameOperation::Delete, .cache_name = "second"_utf16 } });
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = ON;"));
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::latest()));
+        EXPECT(names(storage, example).is_empty());
+        EXPECT_EQ(match_all(storage, example, cache).size(), 1u);
+        storage.client_was_discarded(client());
+        EXPECT(storage.remove_caches_written_since(UnixDateTime::earliest()).is_error());
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = OFF;"));
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::latest()));
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::earliest(), [](auto const&) { return false; }));
+        EXPECT_EQ(TRY_OR_FAIL(store->load_items(cache)).size(), 1u);
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::earliest(), [&](auto const& origin) { return origin == example.storage_key.origin; }));
+        EXPECT(TRY_OR_FAIL(store->load_items(cache)).is_empty());
+        EXPECT(TRY_OR_FAIL(store->load_caches()).caches.is_empty());
+    }
 }
 
 TEST_CASE(removed_caches_leave_the_store)
 {
+    Test::TemporaryDirectory temporary_directory { "TestServiceWorkerCacheStorage"sv };
+    auto const& directory = temporary_directory.path().string();
     auto database = create_database();
-    auto store = TRY_OR_FAIL(ServiceWorkerCacheStore::create(*database));
+    auto store = TRY_OR_FAIL(ServiceWorkerCacheStore::create(*database, directory));
     auto example = partition("https://example.com"sv);
-    auto other = partition("https://other.example"sv);
+    // A file URL has an opaque origin by default, but its storage key has a tuple origin.
+    auto other = partition("file:///example.html"sv);
+    other.storage_key = Web::StorageAPI::obtain_a_storage_key(other.storage_key.origin).release_value();
 
     CacheId removed = 0;
     {
@@ -496,22 +542,101 @@ TEST_CASE(removed_caches_leave_the_store)
         (void)put(storage, other, kept, request("https://other.example/a"sv), response("kept"sv));
 
         storage.remove_caches_of_partitions_matching([&](auto const& candidate) { return candidate == example; });
+
+        // Forgetting a partition must drop its live caches even if the store is read-only.
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = ON;"));
+        storage.remove_caches_of_storage_key(other.storage_key);
+        EXPECT(names(storage, other).is_empty());
+        EXPECT_EQ(storage.usage(other), 0u);
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = OFF;"));
     }
     EXPECT(TRY_OR_FAIL(store->load_items(removed)).is_empty());
+
+    // Simulate the clock moving back between a failed clear and a write to the same cache.
+    auto since = UnixDateTime::now() + AK::Duration::from_seconds(600);
+    auto update = TRY_OR_FAIL(database->prepare_statement("UPDATE ServiceWorkerCaches SET last_write = ?;"sv));
+    database->execute_statement(update, {}, since + AK::Duration::from_seconds(60));
 
     {
         ServiceWorkerCacheStorage storage;
         storage.load_stored_caches(*store);
         EXPECT(names(storage, example).is_empty());
-        EXPECT(names(storage, other) == (Vector { "kept"_utf16 }));
+        VERIFY(names(storage, other) == (Vector { "kept"_utf16 }));
 
-        storage.remove_caches_written_since(UnixDateTime::from_milliseconds_since_epoch(0));
+        // A failed browsing data removal leaves the live cache usable until the caller retries.
+        auto kept = open(storage, other, "kept"_utf16);
+        auto usage = storage.usage(other);
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = ON;"));
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::epoch(), [&](auto const& origin) { return origin == example.storage_key.origin; }));
+        EXPECT(storage.remove_caches_written_since(since).is_error());
+        EXPECT(names(storage, other) == (Vector { "kept"_utf16 }));
+        EXPECT_EQ(storage.usage(other), usage);
+        auto items = match_all(storage, other, kept);
+        EXPECT(items.size() == 1 && items.first().response.body.has_value() && StringView { items.first().response.body->bytes() } == "kept"sv);
+
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = OFF;"));
+
+        auto stored_items = TRY_OR_FAIL(store->load_items(kept));
+        EXPECT_EQ(stored_items.size(), 1u);
+        EXPECT(!put(storage, other, kept, request("https://other.example/b"sv), response("second"sv)).has<CacheStorageError>());
+        EXPECT_EQ(match_all(storage, other, kept, request("https://other.example/b"sv)).size(), 1u);
+        EXPECT_EQ(TRY_OR_FAIL(store->load_items(kept)).size(), 2u);
+        EXPECT(TRY_OR_FAIL(store->load_caches()).caches.first().last_write >= since);
+
+        // The database can now commit, but unlinking the first body still fails.
+        auto path = ByteString::formatted("{}/Caches/{}", directory, stored_items.first().id);
+        auto saved = ByteString::formatted("{}.saved", path);
+        TRY_OR_FAIL(FileSystem::move_file(saved, path));
+        (void)TRY_OR_FAIL(Core::Directory::create(path, Core::Directory::CreateDirectories::Yes));
+        Function<bool(URL::Origin const&)> matches_file = [&](auto const& origin) { return origin == other.storage_key.origin; };
+        EXPECT(storage.remove_caches_written_since(since, matches_file).is_error());
+        EXPECT(names(storage, other).is_empty());
+        EXPECT_EQ(storage.usage(other), 0u);
+        EXPECT(TRY_OR_FAIL(store->load_items(kept)).is_empty());
+
+        // Only a matching removal should retry the file. A new cache with the same name has its own time.
+        (void)open(storage, other, "kept"_utf16);
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::latest()));
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::epoch(), [&](auto const& origin) { return origin == example.storage_key.origin; }));
+        EXPECT(storage.remove_caches_written_since(since, matches_file).is_error());
+        TRY_OR_FAIL(FileSystem::remove_directory(path));
+        TRY_OR_FAIL(FileSystem::move_file(path, saved));
+        TRY_OR_FAIL(storage.remove_caches_written_since(since, matches_file));
+        EXPECT(!FileSystem::exists(path));
+        EXPECT(names(storage, other) == (Vector { "kept"_utf16 }));
+        TRY_OR_FAIL(storage.remove_caches_written_since(UnixDateTime::epoch(), matches_file));
     }
 
     ServiceWorkerCacheStorage storage;
     storage.load_stored_caches(*store);
     EXPECT(names(storage, other).is_empty());
     EXPECT(TRY_OR_FAIL(store->load_caches()).caches.is_empty());
+
+    // An unreadable name hides the cache from keys(), but its owner is still known.
+    auto hidden = open(storage, example, "hidden"_utf16);
+    (void)put(storage, example, hidden, request("https://example.com/a"sv), response("one"sv));
+    TRY_OR_FAIL(database->execute_raw("UPDATE ServiceWorkerCaches SET name = X'00';"sv));
+    ServiceWorkerCacheStorage restarted;
+    restarted.load_stored_caches(*store);
+    EXPECT(names(restarted, example).is_empty());
+    TRY_OR_FAIL(restarted.remove_caches_written_since(UnixDateTime::epoch(), [&](auto const& origin) { return origin == other.storage_key.origin; }));
+    auto items = TRY_OR_FAIL(store->load_items(hidden));
+    VERIFY(items.size() == 1);
+
+    // Clearing the storage key must find this cache and retry its body even after the rows are gone.
+    auto path = ByteString::formatted("{}/Caches/{}", directory, items.first().id);
+    auto saved = ByteString::formatted("{}.saved", path);
+    TRY_OR_FAIL(FileSystem::move_file(saved, path));
+    (void)TRY_OR_FAIL(Core::Directory::create(path, Core::Directory::CreateDirectories::Yes));
+    restarted.remove_caches_of_storage_key(example.storage_key);
+    EXPECT(TRY_OR_FAIL(store->load_items(hidden)).is_empty());
+    EXPECT(!TRY_OR_FAIL(store->load_caches()).skipped_rows);
+    TRY_OR_FAIL(FileSystem::remove_directory(path));
+    TRY_OR_FAIL(FileSystem::move_file(path, saved));
+    restarted.remove_caches_of_storage_key(other.storage_key);
+    EXPECT(FileSystem::exists(path));
+    restarted.remove_caches_of_storage_key(example.storage_key);
+    EXPECT(!FileSystem::exists(path));
 }
 
 TEST_CASE(the_first_match_is_the_first_whose_body_can_be_read)
@@ -566,9 +691,16 @@ TEST_CASE(a_deletion_that_removes_nothing_is_not_a_write)
         EXPECT(delete_(storage, example, open(storage, example, "changed"_utf16), request("https://example.com/a"sv)).get<bool>());
     }
 
+    // A failed startup read must not look like an empty store or allow reuse of a cache ID.
     ServiceWorkerCacheStorage storage;
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE ServiceWorkerCaches RENAME COLUMN last_write TO unavailable;"sv));
     storage.load_stored_caches(*store);
-    storage.remove_caches_written_since(after_the_writes);
+    EXPECT(storage.remove_caches_written_since(after_the_writes).is_error());
+    auto result = storage.perform(example, client(), { CacheStorageNameRequest { .operation = CacheStorageNameOperation::Open, .cache_name = "new"_utf16 } });
+    EXPECT(result.has<CacheStorageError>() && result.get<CacheStorageError>() == CacheStorageError::InvalidStateError);
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE ServiceWorkerCaches RENAME COLUMN unavailable TO last_write;"sv));
+
+    TRY_OR_FAIL(storage.remove_caches_written_since(after_the_writes));
     EXPECT(names(storage, example) == (Vector { "unchanged"_utf16 }));
     EXPECT(TRY_OR_FAIL(store->load_caches()).caches.size() == 1);
 }

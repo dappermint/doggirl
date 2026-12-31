@@ -17,6 +17,22 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
         browser.storage.local.set({ injectInto: sender.tab.id }).then(() => browser.runtime.reload());
         return;
     }
+    if (message === "queue injection") {
+        const injection = browser.tabs.executeScript(sender.tab.id, {
+            code: `document.documentElement.dataset.injected = "yes"`,
+            runAt: "document_idle",
+        });
+        // The browser takes the requests in order. Report an early result or error instead of mistaking it
+        // for an injection that is still waiting for the deferred script.
+        return Promise.race([
+            injection.then(
+                () => "ran early",
+                error => `rejected: ${error.message}`
+            ),
+            browser.storage.local.get("barrier").then(() => "queued"),
+        ]);
+    }
+    if (message === "ask") return browser.tabs.sendMessage(sender.tab.id, "who");
     if (message?.reloadAndAsk !== undefined) {
         browser.storage.local
             .set({ injectInto: sender.tab.id, askAndReport: message.reloadAndAsk })
@@ -59,44 +75,7 @@ browser.storage.local.get(["injectInto", "askAndReport"]).then(async ({ injectIn
             value => `resolved ${JSON.stringify(value)}`,
             error => `rejected: ${error.message}`
         );
-        fetch(askAndReport, { method: "POST", body: answer, mode: "no-cors" });
+        await fetch(askAndReport, { method: "POST", body: answer });
     }
     await injected;
 });
-
-// Puts a script into the tab of a request that names the ID of this extension with "listen", once its page is parsed,
-// which answers "who", and asks the extension to reload when the page says so.
-browser.webRequest.onBeforeRequest.addListener(
-    details => {
-        if (new URL(details.url).searchParams.get("listen") !== browser.runtime.id) return;
-        const id = JSON.stringify(browser.runtime.id);
-        browser.tabs.executeScript(details.tabId, {
-            code: `
-                browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
-                    if (message === "who") sendResponse("the load before");
-                });
-                addEventListener("message", event => {
-                    if (event.data?.reloadAndAsk === ${id})
-                        browser.runtime.sendMessage({ reloadAndAsk: event.data.report });
-                });
-                opener?.postMessage({ id: ${id}, step: "listening", value: true }, "*");`,
-            runAt: "document_end",
-        });
-    },
-    { urls: ["*://*.unload.localhost/*"] }
-);
-
-browser.webRequest.onBeforeRequest.addListener(
-    async details => {
-        const parameters = new URL(details.url).searchParams;
-        if (parameters.get("inject") !== browser.runtime.id) return;
-        browser.tabs.executeScript(details.tabId, {
-            code: `document.documentElement.dataset.injected = "yes"`,
-            runAt: "document_idle",
-        });
-        // NB: The browser answers the requests of the extension in order, so it took the injection once this answers.
-        await browser.storage.local.get("barrier");
-        fetch(parameters.get("injected"), { mode: "no-cors" });
-    },
-    { urls: ["*://*.unload.localhost/*"] }
-);

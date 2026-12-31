@@ -25,8 +25,8 @@
 //! The source code of a script's record is registered with the script registry of its responsible document
 //! (script_registry.rs), which DevTools reads it from.
 
-use crate::bindings::global_object::realm_window_associated_document;
-use core::cell::{Cell, RefCell};
+use crate::bindings::global_object::window_from_global_object;
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -36,7 +36,9 @@ use libjs_rust::api::{
     ProgramType, Realm, RecordedCell, Script, ScriptOrModule, SourceCode, SourceTextModule, Trace, Utf16View, Value,
     Vm, create_text_module, parse_json_module,
 };
+use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
+use libweb_rust::html::script::InlineScriptPosition;
 
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -51,6 +53,9 @@ use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::script_registry::{ScriptSources, register_javascript_source as register_javascript_source_with};
 
 unsafe extern "C" {
+    /// The partition for the document's inline scripts if both caching and scripting are enabled.
+    fn web_html_inline_script_cache_partition(settings_object: *mut c_void, partition: *mut usize) -> bool;
+
     /// A new HTML::ClassicScript with the settings object, the base URL, the filename, which the caller lends, and the
     /// muted errors.
     fn web_html_allocate_a_classic_script(
@@ -113,7 +118,7 @@ pub(crate) struct ScriptJavaScriptState {
 
     /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-script-fetch-options
     #[gc(untraced)]
-    fetch_options: RefCell<ScriptFetchOptions>,
+    fetch_options: ScriptFetchOptions,
 }
 
 static SCRIPT_JAVASCRIPT_STATE_CLASS: EmbedderClass<ScriptJavaScriptState> =
@@ -168,7 +173,7 @@ impl ScriptJavaScriptState {
     }
 
     pub(crate) fn fetch_options(&self) -> ScriptFetchOptions {
-        self.fetch_options.borrow().clone()
+        self.fetch_options.clone()
     }
 
     fn set_parse_error(&self, error: Value, position: Option<(u32, u32)>) {
@@ -200,7 +205,7 @@ fn create_javascript_state(
         parse_error_position: Cell::new(None),
         error_to_rethrow: RecordedCell::new(Value::NULL),
         world_realm: RecordedCell::new(world_realm),
-        fetch_options: RefCell::new(fetch_options),
+        fetch_options,
     });
     // NB: From now on the script keeps the state alive, and its creator keeps the script alive.
     // SAFETY: The script is live, and so is the state.
@@ -507,40 +512,51 @@ fn link_classic_script(
 }
 
 /// Reuse the program of an inline script, linking it into a fresh record in the document's realm.
-///
-/// # Safety
-///
-/// The caller supplies an enabled settings object, lends a valid base URL and gives up the strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_create_cached_inline_script(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    filename: Utf16String,
+pub(super) fn create_an_inline_classic_script(
+    vm: &Vm,
+    document_url: &Url,
     source: Utf16String,
-    base_url: &RustUrl,
-    source_line_number: usize,
-    is_inline_source: bool,
-    partition: Utf16String,
-    url: Utf16String,
-) -> *mut c_void {
-    let vm = settings.vm();
-    // SAFETY: The caller lends a valid URL for this call.
-    let base_url = unsafe { base_url.to_url() };
+    settings: &CppEnvironmentSettingsObject,
+    base_url: Url,
+    options: ScriptFetchOptions,
+    position: InlineScriptPosition,
+) -> CppCell {
+    let filename = Utf16String::from_utf8(document_url.as_str());
+    let mut partition = 0;
+    // SAFETY: The settings object is live and LibWeb hands over the partition if it returns true.
+    let partition = unsafe {
+        web_html_inline_script_cache_partition(settings.as_ptr(), &raw mut partition)
+            .then(|| Utf16String::from_raw_owned(partition))
+    };
+    let Some(partition) = partition else {
+        return create_a_classic_script(
+            vm,
+            filename,
+            source,
+            settings,
+            base_url,
+            options,
+            false,
+            position.source_line_number,
+            position.is_in_document_source,
+            None,
+        );
+    };
+    let url = Utf16String::from_utf8(document_url.serialize(ExcludeFragment::Yes));
     let mut compilation =
-        ScriptCompilation::start_inline(filename.clone(), source, source_line_number, &partition, &url);
+        ScriptCompilation::start_inline(filename.clone(), source, position.source_line_number, &partition, &url);
     if compilation.needs_compiling() {
-        compilation.compile();
+        compilation.set_compiled(compilation.work()());
     }
     compilation.finish();
-    let new_script = NewScript::classic(
+    let new_script = NewScript::classic(vm, filename, settings, &base_url, options, false, None);
+    link_classic_script(
         vm,
-        filename,
-        &CppEnvironmentSettingsObject::from_lent(settings),
-        &base_url,
-        ScriptFetchOptions::default(),
-        false,
-        None,
-    );
-    link_classic_script(vm, new_script, *compilation, is_inline_source, source_line_number).as_ptr()
+        new_script,
+        *compilation,
+        position.is_in_document_source,
+        position.source_line_number,
+    )
 }
 
 /// Creates a classic script with the default script fetch options, for C++, which gives up the filename and the source.
@@ -555,9 +571,6 @@ pub unsafe extern "C" fn web_html_create_a_classic_script(
     filename: Utf16String,
     source: Utf16String,
     base_url: &RustUrl,
-    source_line_number: usize,
-    muted_errors: bool,
-    is_inline_source: bool,
     world_realm: *mut c_void,
 ) -> *mut c_void {
     // SAFETY: The caller lends a valid URL, and passes null or a live realm.
@@ -569,9 +582,9 @@ pub unsafe extern "C" fn web_html_create_a_classic_script(
         &CppEnvironmentSettingsObject::from_lent(settings_object),
         base_url,
         ScriptFetchOptions::default(),
-        muted_errors,
-        source_line_number,
-        is_inline_source,
+        false,
+        1,
+        false,
         world_realm,
     )
     .as_ptr()
@@ -604,7 +617,7 @@ pub unsafe extern "C" fn web_html_create_a_cached_classic_script_of_world(
         Some((cache_partition, filename.clone())),
     );
     if compilation.needs_compiling() {
-        compilation.compile();
+        compilation.set_compiled(compilation.work()());
     }
     compilation.finish();
     create_a_classic_script_from_compilation(
@@ -771,7 +784,8 @@ pub(crate) fn create_a_css_module_script(
         media: MediaListOrDOMString::DOMString(Utf16String::from_ascii(b"")),
         disabled: false,
     };
-    let sheet = CSSStyleSheet::create_constructed(cx, realm_window_associated_document(settings.realm()), options)
+    let window = window_from_global_object(settings.realm().global_object()).expect("only windows have CSS modules");
+    let sheet = CSSStyleSheet::create_constructed(cx, &window.associated_document(), options)
         .unwrap_or_else(|_| unreachable!("a sheet without a base URL constructs"));
 
     // 6. Run the steps to synchronously replace the rules of a CSSStyleSheet on sheet given source.
@@ -920,18 +934,6 @@ pub(crate) fn create_a_webassembly_module_script(
 
     // 10. Return script.
     new_script.script
-}
-
-/// The fetch options of the live HTML::Script.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_script_fetch_options(script: NonNull<c_void>) -> ScriptFetchOptions {
-    javascript_state_of(script).fetch_options()
-}
-
-/// Sets the fetch options of the live HTML::Script.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_script_set_fetch_options(script: NonNull<c_void>, options: ScriptFetchOptions) {
-    *javascript_state_of(script).fetch_options.borrow_mut() = options;
 }
 
 /// Whether the live HTML::Script's error to rethrow is not null.

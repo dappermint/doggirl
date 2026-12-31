@@ -32,6 +32,7 @@
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionOmnibox.h>
+#include <LibWebView/ExtensionButton.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/FileDownloader.h>
@@ -278,11 +279,11 @@ struct Hub::ExtensionAction {
     Vector<Hub::ExtensionActionTab> tabs;
     // Whether the button shows in the toolbar, rather than only in the extensions menu.
     bool pinned;
-    // Whether the button is a page action, which shows only for the tabs that it is enabled for.
-    bool is_page_action;
+    WebView::ExtensionButton button;
     // Whether the extension has an options page, which the menu of the button opens.
     bool has_options_page;
-    bool is_sidebar;
+    // A second or third entry of this extension in the menu names its function.
+    bool secondary;
     // Whether the extension runs in private windows, where the button does nothing otherwise.
     bool runs_in_private_windows;
 }
@@ -491,12 +492,13 @@ endpoint HubClient
     new_tab_page_override_changed(Optional<URL::URL> url) =|
     extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions) =|
     extension_default_suggestion_changed(u64 load_serial, String description) =|
+    extension_theme_changed(u64 window_key, String colors_json) =|
     extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords) =|
     extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) =|
     extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) =|
     extension_sidebar_visibility(u64 view_id, bool visible) =|
     extension_sidebar_close(u64 view_id) =|
-    extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) =|
+    extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, WebView::ExtensionButton button, Gfx::IntSize size) =|
     extension_popup_resize(u64 view_id, Gfx::IntSize size) =|
     extension_popup_show(u64 view_id) =|
     extension_popup_close(u64 view_id) =|
@@ -549,7 +551,7 @@ endpoint HubClient
     app_set_clipboard_text(String text, WebView::Application::ClipboardType type) =|
     app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item) =|
     app_update_tabs_display() =|
-    app_did_clear_history_since(UnixDateTime since) =|
+    app_clear_history_since(UnixDateTime since) => async (bool success)
     app_quit_for_signal() =|
     app_did_enable_devtools(u16 port) =|
     app_did_disable_devtools() =|
@@ -562,11 +564,12 @@ endpoint HubClient
     extension_history_search(WebView::ExtensionHistorySearch search) => async (Optional<Vector<WebView::ExtensionHistoryPage>> pages)
     extension_add_history_visit(WebView::ExtensionHistoryVisit visit) => async (bool recorded)
     extension_remove_history_entry(URL::URL url) => async (bool success)
+    extension_clear_history() => async (bool success)
     extension_bookmarks_read() => async (String items_json)
     extension_bookmarks_edit(String edit_json) => async (String result_json)
-    extension_read_closed_tabs() => async (String closed_tabs_json)
-    extension_forget_closed_tab(Optional<u64> window_key, u64 closed_tab_id) => async (bool forgotten)
-    extension_restore_closed_tab(Optional<u64> closed_tab_id) => async (Optional<String> error, u64 tab_id)
+    extension_read_closed_sessions(u64 max_results) => async (String closed_sessions_json)
+    extension_forget_closed_session(Optional<u64> source_window_key, u64 closed_session_id, bool is_window) => async (bool forgotten)
+    extension_restore_closed_session(Optional<u64> closed_session_id) => async (Optional<String> error, u64 tab_id, Optional<u64> window_key)
     app_display_error_dialog(String message) =|
     app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) =|
     app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, bool has_artifact, WebView::UpdateCheckTrigger trigger) =|

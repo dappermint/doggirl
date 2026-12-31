@@ -68,8 +68,6 @@ pub(crate) mod cpp_class {
     pub(crate) enum FailureSteps {}
     /// A Fetch::Infrastructure::FetchController.
     pub(crate) enum FetchController {}
-    /// A WebIDL::NativeCallbackSteps, a GC::Function<void(DOM::Event*)>.
-    pub(crate) enum NativeCallbackSteps {}
     /// An HTML::NavigationParams.
     pub(crate) enum NavigationParams {}
     /// A Page.
@@ -86,10 +84,6 @@ pub(crate) mod cpp_class {
     pub(crate) enum ResponseView {}
     /// A GC::Function<void()> that streams run.
     pub(crate) enum Steps {}
-    /// A CSS::StyleSheetImportCell.
-    pub(crate) enum StyleSheetImportCell {}
-    /// A CSS::StyleSheetStateCell.
-    pub(crate) enum StyleSheetStateCell {}
     /// An HTML::TextTrack.
     pub(crate) enum TextTrack {}
     /// An HTML::Window.

@@ -37,6 +37,7 @@ const SQLITE_TRANSIENT: isize = -1;
 unsafe extern "C" {
     fn sqlite3_open(filename: *const c_char, database: *mut *mut Sqlite3) -> c_int;
     fn sqlite3_close(database: *mut Sqlite3) -> c_int;
+    fn sqlite3_busy_timeout(database: *mut Sqlite3, milliseconds: c_int) -> c_int;
     fn sqlite3_errstr(error_code: c_int) -> *const c_char;
     fn sqlite3_exec(
         database: *mut Sqlite3,
@@ -131,6 +132,9 @@ pub enum Value<'a> {
     Integer(i64),
 }
 
+const BUSY_TIMEOUT_MS: c_int = 250;
+
+#[derive(Clone)]
 pub struct Database {
     connection: Rc<Connection>,
     database_path: Option<PathBuf>,
@@ -169,6 +173,10 @@ impl Database {
             database_path,
         };
         sql_try(result)?;
+
+        // The last connection of another process locks the database while it closes.
+        // SAFETY: The connection is open.
+        sql_try(unsafe { sqlite3_busy_timeout(sql_database, BUSY_TIMEOUT_MS) })?;
 
         // https://www.sqlite.org/pragma.html#pragma_journal_mode
         database.set_journal_mode_pragma()?;
@@ -341,18 +349,18 @@ impl Database {
 }
 
 /// A transaction that rolls back unless it is committed.
-struct Transaction<'a> {
+pub(super) struct Transaction<'a> {
     database: &'a Database,
     active: bool,
 }
 
 impl<'a> Transaction<'a> {
-    fn begin(database: &'a Database) -> Result<Self, Error> {
+    pub(super) fn begin(database: &'a Database) -> Result<Self, Error> {
         database.execute_raw("BEGIN IMMEDIATE;")?;
         Ok(Self { database, active: true })
     }
 
-    fn commit(mut self) -> Result<(), Error> {
+    pub(super) fn commit(mut self) -> Result<(), Error> {
         self.database.execute_raw("COMMIT;")?;
         self.active = false;
         Ok(())

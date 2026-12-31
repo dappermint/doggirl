@@ -941,12 +941,18 @@ unsafe extern "C" fn on_data_received(buffer: *mut c_char, size: usize, count: u
         // the client of the new response headers and data.
         // NB: This comes before the cookies of the response are stored, as the response is one like any other from here
         //     on, which the webRequest listeners of extensions see first.
+        let still_cached = request
+            .cache_entry_reader
+            .as_ref()
+            .is_some_and(CacheEntryReader::has_response);
         if request.revalidation_failed().is_err() {
             return CURL_WRITEFUNC_ERROR;
         }
 
-        // NB: The request had the entry to itself while it revalidated it, so nothing else has it open.
-        request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        // Don't put the response back in the cache if it was cleared during revalidation.
+        if still_cached {
+            request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        }
     }
 
     // libcurl delivers the same data again once the transfer is unpaused.
@@ -3475,6 +3481,7 @@ impl Request {
         if self.resolved_proxy.as_ref() != Some(&self.proxy) {
             let (this, server, proxy) = (self.this.clone(), self.server.clone(), self.proxy.clone());
             tokio::task::spawn_local(async move {
+                server.wait_for_newest_system_certificates().await;
                 let result = server.resolve_proxy_host(proxy.as_ref()).await;
                 let Some(this) = this.upgrade() else {
                     return;
@@ -4077,7 +4084,9 @@ impl Request {
     fn network_error_for_failed_transfer(&self, curl_result_code: c_int) -> Requests_NetworkError {
         let mut network_error = curl_code_to_network_error(curl_result_code);
 
-        if network_error == Requests_NetworkError::SSLVerificationFailed
+        if network_error == Requests_NetworkError::SSLVerificationFailed && tls::has_no_roots() {
+            network_error = Requests_NetworkError::SSLRootCertificatesUnavailable;
+        } else if network_error == Requests_NetworkError::SSLVerificationFailed
             && let Some(aia_collector) = &self.aia_collector
             && aia_collector.is_connecting_to_proxy.get()
         {

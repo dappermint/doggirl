@@ -47,8 +47,8 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
+use crate::dom::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_SUBMITTABLE;
-use crate::dom::element_kind_facts::ladybird_html_element_categories;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
@@ -244,21 +244,22 @@ fn is_image_button(element: NodeRef) -> bool {
 /// Whether `element` is submittable.
 /// https://html.spec.whatwg.org/multipage/forms.html#category-submit
 fn is_submittable(element: NodeRef) -> bool {
-    ladybird_html_element_categories[element.class_id().index()] & HTML_ELEMENT_IS_SUBMITTABLE != 0
+    HTML_ELEMENT_CATEGORIES[element.class_id().index()] & HTML_ELEMENT_IS_SUBMITTABLE != 0
         || is_form_associated_custom_element(element)
+}
+
+/// The submittable elements whose form owner is `form`, in tree order. The caller changes no form owner while it reads
+/// them.
+pub(crate) fn submittable_elements(form: NodeRef) -> impl Iterator<Item = NodeRef> {
+    associated_elements(form)
+        .into_iter()
+        .flat_map(|elements| (0..elements.len()).map(|index| elements.get(index)))
+        .filter(|&element| is_submittable(element))
 }
 
 /// Pushes the submittable elements whose form owner is `form`, in tree order, to `list`.
 pub(super) fn collect_submittable_elements(form: NodeRef, list: &mut RootedNodes<'_>) {
-    let Some(elements) = associated_elements(form) else {
-        return;
-    };
-    for index in 0..elements.len() {
-        let element = elements.get(index);
-        if is_submittable(element) {
-            list.push(element);
-        }
-    }
+    submittable_elements(form).for_each(|element| list.push(element));
 }
 
 /// Whether `element` is one of the form controls that the elements collection of `form` has: a listed element whose

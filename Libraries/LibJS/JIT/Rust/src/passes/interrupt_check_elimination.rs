@@ -29,9 +29,7 @@ use ak::Zone;
 use ak::ZoneVec;
 
 use super::dominators::{Dominators, Loop};
-use crate::ir::BinaryOp;
 use crate::ir::BlockId;
-use crate::ir::BranchCondition;
 use crate::ir::Comparison;
 use crate::ir::Graph;
 use crate::ir::NodeId;
@@ -46,27 +44,6 @@ const MAX_LOOP_SIZE: usize = 64;
 /// it, the bound V8 uses for this.
 const MAX_ITERATIONS_WITHOUT_CHECK: i64 = 5000;
 
-/// By how much `next` changes the phi `phi`, if that is a constant, and
-/// whether the change exits on overflow.
-fn step_of(graph: &Graph, phi: NodeId, next: NodeId) -> Option<(i64, bool)> {
-    let node = graph.node(graph.unrefined(next));
-    let (op, exits_on_overflow) = match node.op {
-        Op::Int32Binary { op } => (op, true),
-        Op::Int32WrappingBinary { op } => (op, false),
-        _ => return None,
-    };
-    if graph.unrefined(node.inputs[0]) != phi {
-        return None;
-    }
-    let constant = i64::from(graph.int32_constant(graph.unrefined(node.inputs[1]))?);
-    let step = match op {
-        BinaryOp::Add => constant,
-        BinaryOp::Sub => -constant,
-        _ => return None,
-    };
-    (step != 0).then_some((step, exits_on_overflow))
-}
-
 /// The bound of a branch that every iteration of the loop passes, and that
 /// leaves it once `phi` or `next`, which changes it by `step`, gets there. An
 /// addition that wraps around must not get past the bound.
@@ -80,15 +57,7 @@ fn tested_bound(
     exits_on_overflow: bool,
 ) -> Option<NodeId> {
     loop_.blocks.iter().map(BlockId::from_index).find_map(|block| {
-        let control = graph.control(block);
-        let Op::Branch {
-            condition: BranchCondition::Bool,
-            if_true,
-            if_false,
-        } = control.op
-        else {
-            return None;
-        };
+        let branch = graph.int32_branch(block)?;
         if !loop_
             .back_edge_sources
             .iter()
@@ -96,17 +65,14 @@ fn tested_bound(
         {
             return None;
         }
-        let compare = graph.node(graph.unrefined(control.inputs[0]));
-        let Op::Int32Compare { comparison } = compare.op else {
-            return None;
-        };
-        let counter = graph.unrefined(compare.inputs[0]);
+        let comparison = branch.comparison;
+        let counter = branch.lhs;
         if counter != phi && counter != graph.unrefined(next) {
             return None;
         }
         let stays_in_loop_if_true = match (
-            loop_.blocks.contains(if_true.index()),
-            loop_.blocks.contains(if_false.index()),
+            loop_.blocks.contains(branch.if_true.index()),
+            loop_.blocks.contains(branch.if_false.index()),
         ) {
             (true, false) => true,
             (false, true) => false,
@@ -123,7 +89,7 @@ fn tested_bound(
             | (false, Comparison::LessThan, false) => false,
             _ => return None,
         };
-        (exits_on_overflow || (is_strict && step.abs() == 1)).then(|| graph.unrefined(compare.inputs[1]))
+        (exits_on_overflow || (is_strict && step.abs() == 1)).then_some(branch.rhs)
     })
 }
 
@@ -165,7 +131,7 @@ fn trip_of(graph: &Graph, dominators: &Dominators, loop_: &Loop, phi: NodeId) ->
         .zip(inputs)
         .filter(|(predecessor, _)| loop_.back_edge_sources.contains(predecessor))
     {
-        let (step, exits_on_overflow) = step_of(graph, phi, *next)?;
+        let (step, exits_on_overflow) = graph.int32_step(phi, *next)?;
         // NB: Back edges that step in opposite directions could go on forever.
         if direction != 0 && direction != step.signum() {
             return None;

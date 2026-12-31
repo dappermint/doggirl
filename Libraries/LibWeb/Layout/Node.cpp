@@ -29,28 +29,6 @@
 
 namespace Web::Layout {
 
-u8 Node::dom_paint_facts_of(DOM::Node const* node)
-{
-    if (!node)
-        return 0;
-    u8 facts = 0;
-    if (node->is_inert())
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::Inert);
-    if (node->is_editable_or_editing_host())
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::EditableOrEditingHost);
-    if (node->inside_blocking_wheel_event_handler())
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::InsideBlockingWheelEventHandler);
-    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(*node); navigable_container && HTML::content_navigable(*navigable_container))
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::NestedNavigableContainer);
-    if (auto const* html_element = as_if<HTML::HTMLElement>(*node)) {
-        if (HTML::is_devolvable_widget(*html_element))
-            facts |= static_cast<u8>(RustFFI::DomPaintFact::DevolvableWidget);
-        if (html_element->associated_shadow_host_pseudo_element() == CSS::PseudoElement::Placeholder)
-            facts |= static_cast<u8>(RustFFI::DomPaintFact::Placeholder);
-    }
-    return facts;
-}
-
 // The build stamps a row out of its node's identity, binds it to the node, and makes the layout node for it here. A row
 // stamped for no node at all is an anonymous box.
 Node::Node(DOM::Document& document, BindToPreparedArenaSlot, Compositing::RustFFI::NodeSlotId slot, RustFFI::NodeKind kind)
@@ -250,13 +228,14 @@ void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Pain
     if (!background_image_element && is_generated_for_pseudo_element())
         background_image_element = pseudo_element_generator().ptr();
     auto const* style = holds_image_values == Painting::StyleHoldsImageValues::Yes ? m_style_record : nullptr;
-    RustFFI::layout_attach_style_images(document_host(), slot_id(this), style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel_for_style(), background_image_element);
+    RustFFI::layout_attach_style_images(document_host(), slot_id(this), style, &document, document.page().client().device_pixels_per_css_pixel_for_style(), background_image_element);
     Painting::push_paint_facts_after_style_attach(*this, dom_node);
 }
 
-void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources)
+void NodeWithStyle::refresh_style_from_arena(RustFFI::NodeKind kind, CSS::StyleRecordID record, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources)
 {
     release_pinned_style_record();
+    m_kind = kind;
     m_style_record_identity = record;
     m_style_record = payloads;
     m_has_layout_derived_style = derived;

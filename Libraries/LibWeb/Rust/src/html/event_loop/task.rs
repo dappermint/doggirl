@@ -16,6 +16,8 @@ use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::stage::MainThread;
 
 unsafe extern "C" {
+    fn web_html_allocate_unique_task_source() -> i32;
+    fn web_html_deallocate_unique_task_source(task_source: i32);
     /// Queues a global task on the relevant global object of `node`, and answers the id of the task.
     ///
     /// Takes ownership of `steps` and `discard_steps`, a `Box<NodeTaskSteps>` each, where the latter may be null.
@@ -32,6 +34,11 @@ unsafe extern "C" {
     /// Takes ownership of `steps`, a `Box<NodeTaskSteps>`.
     fn web_html_queue_a_task_without_a_document(node: RawNodeRef, task_source: TaskSource, steps: *mut c_void);
 
+    /// Runs `steps` with `document` from a deferred invocation, in the scope of the image that the document is of, if any.
+    ///
+    /// Takes ownership of `steps`, a `Box<NodeTaskSteps>`.
+    fn web_html_defer_steps_of_document(document: RawNodeRef, steps: *mut c_void);
+
     /// Queues a media element task given `element`.
     ///
     /// Takes ownership of `steps`, a `Box<NodeTaskSteps>`.
@@ -42,7 +49,7 @@ unsafe extern "C" {
 /// NB: The values are those of Task::Retention in HTML/EventLoop/Task.h.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskRetention {
+pub enum TaskRetention {
     DroppedWithDocument,
     KeptUntilRunnable,
     KeptUntilNodeDocumentIsFullyActive,
@@ -58,6 +65,29 @@ pub enum TaskSource {
     NavigationAndTraversal = 12,
     /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#embed-task-source
     Embed = 30,
+}
+
+/// A task source that is unlike all others, a Task::Source that C++ allocates.
+#[repr(transparent)]
+pub struct UniqueTaskSource(i32);
+
+impl UniqueTaskSource {
+    #[expect(clippy::new_without_default, reason = "each one is another task source")]
+    pub fn new() -> Self {
+        // SAFETY: The function only allocates.
+        Self(unsafe { web_html_allocate_unique_task_source() })
+    }
+
+    pub fn id(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for UniqueTaskSource {
+    fn drop(&mut self) {
+        // SAFETY: Only this holds the task source, which nothing uses after this.
+        unsafe { web_html_deallocate_unique_task_source(self.0) };
+    }
 }
 
 // NB: The garbage collector does not trace these, so they must not capture a cell.
@@ -147,6 +177,16 @@ pub(crate) fn queue_a_task_without_a_document(
 ) {
     // SAFETY: The node is live, and C++ takes the steps.
     unsafe { web_html_queue_a_task_without_a_document(node, task_source, into_raw_of_one_node(steps)) };
+}
+
+/// Runs `steps` with `document` once the current task is done, ahead of the queued tasks.
+pub(crate) fn defer_steps_of_document(
+    _: &mut MainThread<'_>,
+    document: NodeRef,
+    steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
+) {
+    // SAFETY: The document is live, and C++ takes the steps.
+    unsafe { web_html_defer_steps_of_document(document, into_raw_of_one_node(steps)) };
 }
 
 /// Runs `discard_steps` if the event loop drops the task.

@@ -17,10 +17,9 @@
 
 use crate::css::selector::PseudoElementType;
 use crate::css::state_invalidation::{invalidate_after_validity_change, record_current_state};
-use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::input_types::StateFact;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event, fire_input_event};
 use crate::dom::document::{UpdateLayoutReason, update_layout_if_needed_for_node};
-use crate::dom::entry_node::EntryNode;
 use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::editing::history::forget_steps_for;
@@ -50,6 +49,7 @@ use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::string_replace_all;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::pre_insert::append;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::child_text_content;
 use crate::dom::rooted_nodes::RootedNodes;
@@ -66,7 +66,6 @@ use crate::html::html_element::set_attribute_value;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
-use crate::html::select_rendering::append;
 use crate::html::text_control::SELECTION_DIRECTION_NONE;
 use crate::html::text_control::SelectionSource;
 use crate::html::text_control::TEXT_AREA_API_VALUE_DIFFERS;
@@ -425,7 +424,7 @@ fn replace_value(
     // AD-HOC: Changing the value may change which validity pseudo-classes match.
     invalidate_after_validity_change(main_thread, text_area);
     show_value(main_thread, text_area);
-    record_current_state(main_thread, text_area, FfiStateFact::PlaceholderShown);
+    record_current_state(main_thread, text_area, StateFact::PlaceholderShown);
     true
 }
 
@@ -637,7 +636,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, text_area: NodeR
 
     // Whether the placeholder shows is decided by the control's value, which the element keeps in the shadow tree
     // that was just built. The state published as the element connected was read before that existed.
-    record_current_state(main_thread, text_area, FfiStateFact::PlaceholderShown);
+    record_current_state(main_thread, text_area, StateFact::PlaceholderShown);
 }
 
 fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, text_area: NodeRef) {
@@ -761,7 +760,7 @@ pub(crate) fn children_changed_steps(
         set_text_node_data(main_thread, text_node, &api_value(text_area));
     }
     update_placeholder_visibility(main_thread, text_area);
-    record_current_state(main_thread, text_area, FfiStateFact::PlaceholderShown);
+    record_current_state(main_thread, text_area, StateFact::PlaceholderShown);
 }
 
 /// The attribute change steps of textarea elements.
@@ -825,19 +824,15 @@ fn positive_attribute_with_fallback(
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-cols
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_text_area_cols(text_area: EntryNode<'_>) -> u32 {
-    let (main_thread, text_area) = text_area.enter();
+pub(crate) fn cols(main_thread: &MainThread<'_>, text_area: NodeRef) -> u32 {
     // The cols and rows attributes are limited to only positive numbers with fallback. The cols IDL attribute's default
     // value is 20.
-    positive_attribute_with_fallback(&main_thread, text_area, ak::fly_string_raw!("cols"), 20)
+    positive_attribute_with_fallback(main_thread, text_area, ak::fly_string_raw!("cols"), 20)
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-rows
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_text_area_rows(text_area: EntryNode<'_>) -> u32 {
-    let (main_thread, text_area) = text_area.enter();
+pub(crate) fn rows(main_thread: &MainThread<'_>, text_area: NodeRef) -> u32 {
     // The cols and rows attributes are limited to only positive numbers with fallback. The rows IDL attribute's default
     // value is 2.
-    positive_attribute_with_fallback(&main_thread, text_area, ak::fly_string_raw!("rows"), 2)
+    positive_attribute_with_fallback(main_thread, text_area, ak::fly_string_raw!("rows"), 2)
 }

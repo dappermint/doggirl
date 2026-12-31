@@ -24,13 +24,11 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/EventTiming/PerformanceEventTiming.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
-#include <LibWeb/HTML/VisibilityStateEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HTML/WindowProxy.h>
@@ -38,6 +36,7 @@
 #include <LibWeb/HighResolutionTime/Performance.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -49,16 +48,6 @@
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::HTML {
-
-extern "C" {
-// Defined in Bindings/Rust/src/html/exports.rs.
-void web_rust_event_source_forcibly_close_all(EnvironmentSettingsObject&);
-// Defined in Bindings/Rust/src/indexed_db/exports.rs.
-void web_rust_indexed_db_close_all_connections(EnvironmentSettingsObject&);
-// Defined in Bindings/Rust/src/performance_timeline/exports.rs.
-void web_rust_performance_timeline_queue_performance_entry(EnvironmentSettingsObject&, PerformanceTimeline::PerformanceEntry*);
-void web_rust_performance_timeline_add_performance_entry(EnvironmentSettingsObject&, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
-}
 
 static Compositor::CompositorHost* compositor_host_for(EnvironmentSettingsObject& settings_object)
 {
@@ -128,36 +117,9 @@ void web_html_end_image_decode_for_image_bitmap(GC::Cell* token)
     end_rendering_pending_operation(token);
 }
 
-void queue_performance_entry(EnvironmentSettingsObject& global_settings_object, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)
-{
-    web_rust_performance_timeline_queue_performance_entry(global_settings_object, new_entry.ptr());
-}
-
-void add_performance_entry(EnvironmentSettingsObject& global_settings_object, GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry, CheckIfPerformanceBufferIsFull check_if_performance_buffer_is_full)
-{
-    web_rust_performance_timeline_add_performance_entry(global_settings_object, new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
-}
-
-void forcibly_close_all_event_sources(EnvironmentSettingsObject& global_settings_object)
-{
-    web_rust_event_source_forcibly_close_all(global_settings_object);
-}
-
-void close_all_idb_connections(EnvironmentSettingsObject& global_settings_object)
-{
-    web_rust_indexed_db_close_all_connections(global_settings_object);
-}
-
 extern "C" {
 // Defined in Bindings/Rust/src/html/window_or_worker_global_scope.rs.
-void web_html_set_has_pending_activity(EnvironmentSettingsObject&, DOM::EventTarget&, bool has_pending_activity);
 bool web_html_has_pending_activity(EnvironmentSettingsObject&, DOM::EventTarget const&);
-void web_html_clear_objects_with_pending_activity(EnvironmentSettingsObject&);
-}
-
-void set_has_pending_activity(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget& event_target, bool has_pending_activity)
-{
-    web_html_set_has_pending_activity(global_settings_object, event_target, has_pending_activity);
 }
 
 bool has_pending_activity(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget const& event_target)
@@ -165,28 +127,12 @@ bool has_pending_activity(EnvironmentSettingsObject& global_settings_object, DOM
     return web_html_has_pending_activity(global_settings_object, event_target);
 }
 
-void clear_objects_with_pending_activity(EnvironmentSettingsObject& global_settings_object)
+// Defined in Bindings/Rust/src/html/document_lifecycle.rs.
+extern "C" void web_html_run_closing_steps_of_worker(EnvironmentSettingsObject&);
+
+void run_closing_steps_of_worker(EnvironmentSettingsObject& global_settings_object)
 {
-    web_html_clear_objects_with_pending_activity(global_settings_object);
-}
-
-// Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
-extern "C" bool web_web_socket_make_disappear_all(EnvironmentSettingsObject&);
-
-AffectedAnyWebSockets make_disappear_all_web_sockets(EnvironmentSettingsObject& global_settings_object)
-{
-    // NB: The WebSockets of the realm are in Rust, which makes them disappear.
-    if (web_web_socket_make_disappear_all(global_settings_object))
-        return AffectedAnyWebSockets::Yes;
-    return AffectedAnyWebSockets::No;
-}
-
-// Defined in Bindings/Rust/src/html/timers.rs.
-extern "C" void web_html_clear_map_of_active_timers(EnvironmentSettingsObject&);
-
-void clear_map_of_active_timers(EnvironmentSettingsObject& global_settings_object)
-{
-    web_html_clear_map_of_active_timers(global_settings_object);
+    web_html_run_closing_steps_of_worker(global_settings_object);
 }
 
 static bool s_experimental_interfaces_exposed = false;
@@ -249,7 +195,7 @@ u8 web_html_window_timer_document_state(Window& window, double* wake_up_grid_ori
     // NB: A document playing audio is doing what the user asked of it, as a music player is, so it keeps its timers,
     //     as it does in other browsers. The background page of an extension keeps its timers as well: it is never
     //     shown, and the extension does its work there, which pages and the popup of the extension may be waiting for.
-    if (document.is_playing_audio() || document.page().extension_view_type() == WebExtensions::ExtensionViewType::BackgroundPage)
+    if (web_html_document_is_playing_audio(document) || document.page().extension_view_type() == WebExtensions::ExtensionViewType::BackgroundPage)
         return state;
     state |= TimerDocumentThrottled;
 

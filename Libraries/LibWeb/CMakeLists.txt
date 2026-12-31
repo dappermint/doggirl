@@ -17,39 +17,22 @@ set(SOURCES
     Compositor/RenderClock.cpp
     ContentSecurityPolicy/BlockingAlgorithms.cpp
     CookieStore/CookieStore.cpp
-    Crypto/Crypto.cpp
     Crypto/CryptoKey.cpp
     CSS/ColorResolutionStyle.cpp
     CSS/ComputedValues.cpp
+    CSS/ProcessStyleData.cpp
     CSS/RustDeclarationBlock.cpp
-    CSS/CSS.cpp
     CSS/CSSStyleProperties.cpp
     CSS/CustomPropertyData.cpp
-    CSS/Fetch.cpp
-    CSS/FontLoading.cpp
-    CSS/Invalidation/EmbeddedContentInvalidator.cpp
-    CSS/Invalidation/ElementStateInvalidator.cpp
-    CSS/Invalidation/MediaQueryInvalidator.cpp
     CSS/MediaList.cpp
-    CSS/Parser/ErrorReporter.cpp
-    CSS/Parser/Helpers.cpp
-    CSS/Parser/Parser.cpp
-    CSS/Parser/RustValueParsing.cpp
-    CSS/Parser/RustSyntaxParsing.cpp
     CSS/Screen.cpp
     CSS/StyleComputer.cpp
     CSS/StyleEngineBridge.cpp
     CSS/StyleEngineInput.cpp
-    CSS/StyleInvalidation.cpp
     CSS/Zoom.cpp
-    CSS/StyleScope.cpp
     CSS/StyleSheetIdentifier.cpp
-    CSS/StyleSheetImport.cpp
-    CSS/StyleSheetState.cpp
     CSS/StyleValues/CursorStyleValue.cpp
     CSS/StyleValues/RustStyleValueHandle.cpp
-    CSS/Supports.cpp
-    CSS/URL.cpp
     DOM/AbortController.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
@@ -57,14 +40,10 @@ set(SOURCES
     DOM/ElementData.cpp
     DOM/ClassNames.cpp
     DOM/CommitMessages.cpp
-    DOM/CustomEvent.cpp
     DOM/Document.cpp
     DOM/DocumentBindingsExports.cpp
-    DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
     DOM/DocumentObserver.cpp
-    DOM/DOMImplementation.cpp
-    DOM/DOMTokenList.cpp
     DOM/Element.cpp
     DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp
@@ -73,19 +52,16 @@ set(SOURCES
     DOM/EventTarget.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
-    DOM/NodeBindingsExports.cpp
     DOM/NodeIdentity.cpp
     DOM/NodeObjects.cpp
     DOM/Position.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
-    DOM/StaticRange.cpp
     DOM/Utils.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
     Editing/EditingHistory.cpp
-    Editing/LegacyFontStyle.cpp
     EventTiming/EventTiming.cpp
     Fetch/Fetching/AgentFetching.cpp
     Fetch/Fetching/BodyStreamPullSource.cpp
@@ -115,34 +91,24 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectReadOnly.cpp
     HighResolutionTime/TimeOrigin.cpp
-    HTML/AudioTrackList.cpp
-    HTML/AutoplaySettings.cpp
-    HTML/BeforeUnloadEvent.cpp
     HTML/BroadcastChannel.cpp
     HTML/BrowsingContext.cpp
     HTML/Canvas/Canvas2DContextBase.cpp
     HTML/Canvas/PredefinedColorSpace.cpp
     HTML/Canvas/SerializeBitmap.cpp
     HTML/CheckUnloadingCanceledState.cpp
-    HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
-    HTML/CustomElements/CustomElementName.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
     HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
-    HTML/DOMParser.cpp
     HTML/DragDataStore.cpp
-    HTML/DragEvent.cpp
-    HTML/ErrorEvent.cpp
-    HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
     HTML/EventLoop/FrameCompletion.cpp
     HTML/EventLoop/Task.cpp
     HTML/EventLoop/TaskQueue.cpp
     HTML/EventSource.cpp
-    HTML/Favicon.cpp
     HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
     HTML/GlobalScopeBindingsExports.cpp
@@ -150,26 +116,15 @@ set(SOURCES
     HTML/HistoryExecutor.cpp
     HTML/HTMLCanvasElement.cpp
     HTML/HTMLElement.cpp
-    HTML/HTMLEmbedElement.cpp
     HTML/HTMLIFrameElement.cpp
     HTML/HTMLImageElement.cpp
     HTML/HTMLInputElement.cpp
-    HTML/HTMLInsertion.cpp
-    HTML/HTMLLinkElement.cpp
     HTML/HTMLMediaElement.cpp
-    HTML/MediaControls.cpp
-    HTML/MediaStatistics.cpp
-    HTML/HTMLObjectElement.cpp
-    HTML/HTMLScriptElement.cpp
-    HTML/HTMLTrackElement.cpp
-    HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
     HTML/LinkHeaders.cpp
     HTML/LocalNavigable.cpp
     HTML/LocalTraversableNavigable.cpp
     HTML/Location.cpp
-    HTML/MediaError.cpp
-    HTML/MessageEvent.cpp
     HTML/MessagePort.cpp
     HTML/Navigable.cpp
     HTML/NavigableContainer.cpp
@@ -183,9 +138,7 @@ set(SOURCES
     HTML/NavigatorBeacon.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
-    HTML/Parser/HTMLEncodingDetection.cpp
     HTML/Parser/HTMLParser.cpp
-    HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/TokenDump.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
@@ -203,7 +156,6 @@ set(SOURCES
     HTML/Scripting/ModuleScript.cpp
     HTML/Scripting/Script.cpp
     HTML/Scripting/ScriptAbortHandle.cpp
-    HTML/Scripting/ScriptCompilation.cpp
     HTML/Scripting/ScriptDebugger.cpp
     HTML/Scripting/ScriptRegistry.cpp
     HTML/Scripting/SimilarOriginWindowAgent.cpp
@@ -213,19 +165,12 @@ set(SOURCES
     HTML/Scripting/WorkerEnvironmentSettingsObject.cpp
     HTML/Scripting/WorkletEnvironmentSettingsObject.cpp
     HTML/SessionHistoryEntry.cpp
-    HTML/SharedResourceRequest.cpp
     HTML/SharedWorkerGlobalScope.cpp
     HTML/SourceSnapshotParams.cpp
     HTML/TargetSnapshotParams.cpp
     HTML/Storage.cpp
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
-    HTML/TextTrack.cpp
-    HTML/TextTrackList.cpp
-    HTML/TimeRanges.cpp
-    HTML/TrackEvent.cpp
-    HTML/VideoTrackList.cpp
-    HTML/VisibilityStateEntry.cpp
     HTML/Window.cpp
     HTML/WindowOrWorkerGlobalScope.cpp
     HTML/WindowProxy.cpp
@@ -235,8 +180,6 @@ set(SOURCES
     HTML/WorkerGlobalScope.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IndexedDBClient.cpp
-    IndexedDB/Inspection.cpp
-    IndexedDB/RustIntegration.cpp
     Internals/Internals.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
@@ -269,9 +212,7 @@ set(SOURCES
     MediaCapture/TrackMedia.cpp
     MediaCapture/VideoPictureSource.cpp
     MediaCapture/VideoTrackEncoder.cpp
-    MediaSession/ActiveMediaSessionTracker.cpp
     MediaSession/MediaSession.cpp
-    MediaSourceExtensions/MediaSource.cpp
     MixedContent/SettingsObject.cpp
     NotificationsAPI/Notification.cpp
     Page/EventHandler.cpp
@@ -279,7 +220,6 @@ set(SOURCES
     Page/PageCursor.cpp
     Page/PointersExports.cpp
     Page/RenderingStats.cpp
-    Page/ScreenWakeLockHandle.cpp
     Painting/BoxViews.cpp
     Painting/PaintFacts.cpp
     Painting/DocumentPaintState.cpp
@@ -288,14 +228,10 @@ set(SOURCES
     Painting/ScrollSnap.cpp
     PermissionsAPI/Permissions.cpp
     PermissionsAPI/PermissionStore.cpp
-    PictureInPicture/PictureInPictureController.cpp
-    PictureInPicture/PictureInPictureEvent.cpp
-    PictureInPicture/PictureInPictureWindow.cpp
     PointerLock/PointerLock.cpp
     Platform/EventLoopPlugin.cpp
     Platform/FontPlugin.cpp
     Platform/ImageDecoder.cpp
-    Platform/ThreadPoolWork.cpp
     Platform/Timer.cpp
     RequestIdleCallback/IdleDeadline.cpp
     ResizeObserver/ResizeObserver.cpp
@@ -312,23 +248,12 @@ set(SOURCES
     SVG/SVGDecodedImageData.cpp
     SVG/SVGGeometryElement.cpp
     SVG/SVGLength.cpp
-    SVG/SVGResourceDocument.cpp
-    UIEvents/InputEvent.cpp
-    UIEvents/InputTypes.cpp
-    UIEvents/KeyboardEvent.cpp
     UIEvents/MouseEvent.cpp
-    UIEvents/PointerTypes.cpp
-    UIEvents/UIEvent.cpp
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebAuthentication/Ceremony.cpp
-    WebAudio/AnalyserNode.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
-    WebAudio/AudioWorkletNode.cpp
-    WebAudio/AudioContext.cpp
     WebAudio/AudioServerConnection.cpp
-    WebAudio/BaseAudioContext.cpp
-    WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
     WebDriver/Actions.cpp
     WebDriver/BiDi/BiDi.cpp
@@ -344,7 +269,6 @@ set(SOURCES
     WebExtensions/ContentScripts.cpp
     WebExtensions/ExtensionAPI.cpp
     WebGL/WebGLRenderingContextBase.cpp
-    WebIDL/AbstractOperations.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/Promise.cpp
@@ -360,21 +284,14 @@ set(SOURCES
     WebRTC/RTCRtpScriptTransform.cpp
     WebRTC/RTCRtpScriptTransformer.cpp
     WebRTC/RTCRtpSender.cpp
-    WebRTC/RTCTransformEvent.cpp
     WebRTC/ReceivedMediaTiming.cpp
     WebRTC/TransformedAudioSink.cpp
     WebSockets/WebSocket.cpp
     XHR/FormData.cpp
-    XHR/XMLHttpRequest.cpp
-    XML/XMLParser.cpp
 )
 
 
 generate_css_implementation()
-
-generate_html_implementation()
-
-generate_picture_in_picture_implementation()
 
 generate_web_extensions_implementation()
 
@@ -384,16 +301,10 @@ compile_ipc(../../Services/WebRTCClient/ReceivedAudioWriter.ipc ../../Services/W
 set(GENERATED_SOURCES
     ../../Services/WebRTCClient/ReceivedAudioReaderEndpoint.h
     ../../Services/WebRTCClient/ReceivedAudioWriterEndpoint.h
-    CSS/DescriptorID.cpp
     CSS/Enums.h
     CSS/GeneratedCSSNumericFactoryMethods.idl
-    CSS/Keyword.h
     CSS/PropertyID.cpp
-    CSS/PseudoClass.h
     CSS/PseudoElement.cpp
-    CSS/TransformFunctions.h
-    HTML/MediaControlsDOM.cpp
-    PictureInPicture/PictureInPicturePlayerDOM.cpp
     WebExtensions/ExtensionAPISurfaceScriptSource.cpp
 )
 
@@ -473,7 +384,6 @@ generate_rust_ffi_headers(
         Fetch/RustFFI.h
         MediaClient/RustFFI.h
         MediaCapture/ScreenCaptureRustFFI.h
-        HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h
         StyleValueRustFFI.h
@@ -680,8 +590,6 @@ if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
     # stale Rust objects. Force the C++ FFI bridge files to depend on the
     # Rust archives: when they change, LibWeb re-archives, and POST_BUILD
     # re-merges the fresh Rust objects.
-    set_property(SOURCE CSS/Parser/RustSyntaxParsing.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-    set_property(SOURCE HTML/Parser/HTMLEncodingDetection.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Layout/LayoutRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Layout/UpdateLayout.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
     set_property(SOURCE Painting/PaintingRustBridge.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})

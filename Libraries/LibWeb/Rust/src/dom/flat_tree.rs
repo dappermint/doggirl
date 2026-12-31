@@ -34,6 +34,20 @@ pub(crate) trait FlatTree: Copy {
     fn first_dom_child(self, node: Self::Node) -> Option<Self::Node>;
     fn is_character_data(self, node: Self::Node) -> bool;
 
+    /// The children of `node` after its child `after`, or all of them for none.
+    fn children_after(self, node: Self::Node, after: Option<Self::Node>) -> impl Iterator<Item = Self::Node> {
+        let mut children = self.children(node);
+        if let Some(after) = after {
+            children.find(|&child| child == after);
+        }
+        children
+    }
+
+    /// Whether the child `a` of `node` comes before its child `b`.
+    fn has_child_before(self, node: Self::Node, a: Self::Node, b: Self::Node) -> bool {
+        self.children(node).find(|&child| child == a || child == b) == Some(a)
+    }
+
     /// `node` and its ancestors in the flat tree.
     fn inclusive_ancestors(self, node: Self::Node) -> impl Iterator<Item = Self::Node> {
         core::iter::successors(Some(node), move |&node| self.parent(node))
@@ -72,7 +86,20 @@ impl FlatTree for Document {
         flat_tree_parent(node)
     }
 
+    #[inline(always)]
     fn children(self, node: NodeRef) -> impl Iterator<Item = NodeRef> {
+        self.children_after(node, None)
+    }
+
+    #[inline(always)]
+    fn children_after(self, node: NodeRef, after: Option<NodeRef>) -> impl Iterator<Item = NodeRef> {
+        // OPTIMIZATION: The next siblings of a node that is not assigned to a slot of this tree follow it here too,
+        //               which saves the walk to it from the first child.
+        if let Some(after) = after
+            && self.slot_around(after).is_none()
+        {
+            return Children::From(after.next_sibling());
+        }
         let is_left_out = |shadow_root: NodeRef| match self {
             Self::Rendered => false,
             Self::Selectable => shadow_root.is_user_agent_internal_shadow_root(),
@@ -82,11 +109,31 @@ impl FlatTree for Document {
             true => assigned_node_count(node),
             false => 0,
         };
-        let parent = node.shadow_root().filter(|&root| !is_left_out(root)).unwrap_or(node);
-        let children = (assigned_count == 0).then(|| parent.children());
-        (0..assigned_count)
-            .map(move |index| assigned_node(node, index))
-            .chain(children.into_iter().flatten())
+        let mut children = match assigned_count {
+            0 => {
+                let parent = node.shadow_root().filter(|&root| !is_left_out(root)).unwrap_or(node);
+                Children::From(parent.first_child())
+            }
+            _ => Children::Assigned(node, 0..assigned_count),
+        };
+        if let Some(after) = after {
+            children.find(|&child| child == after);
+        }
+        children
+    }
+
+    fn has_child_before(self, node: NodeRef, a: NodeRef, b: NodeRef) -> bool {
+        // OPTIMIZATION: A walk on from both children at once is short if they are near each other, or near the last
+        //               child.
+        let (mut after_a, mut after_b) = (self.children_after(node, Some(a)), self.children_after(node, Some(b)));
+        loop {
+            match (after_a.next(), after_b.next()) {
+                (Some(child), _) if child == b => return true,
+                (_, Some(child)) if child == a => return false,
+                (Some(_), Some(_)) => {}
+                (after_a, _) => return after_a.is_some(),
+            }
+        }
     }
 
     fn dom_parent(self, node: NodeRef) -> Option<NodeRef> {
@@ -99,6 +146,30 @@ impl FlatTree for Document {
 
     fn is_character_data(self, node: NodeRef) -> bool {
         node.class_id().is_a(NodeClassId::CharacterData)
+    }
+}
+
+/// The children of a node in the flat tree of a document.
+enum Children {
+    /// The nodes assigned to a slot, at the indices left.
+    Assigned(NodeRef, core::ops::Range<usize>),
+    /// A node and its next siblings.
+    From(Option<NodeRef>),
+}
+
+impl Iterator for Children {
+    type Item = NodeRef;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<NodeRef> {
+        match self {
+            Self::Assigned(slot, indices) => indices.next().map(|index| assigned_node(*slot, index)),
+            Self::From(next) => {
+                let child = (*next)?;
+                *next = child.next_sibling();
+                Some(child)
+            }
+        }
     }
 }
 
@@ -243,7 +314,9 @@ impl<N: Copy + PartialEq> BoundaryPlace<N> {
             child = None;
         }
 
-        let mut path = vec![container];
+        // OPTIMIZATION: Room for the ancestors of most nodes saves growing the path as they are found.
+        let mut path = Vec::with_capacity(32);
+        path.push(container);
         let mut current = container;
         loop {
             if let Some(parent) = tree.parent(current) {
@@ -252,7 +325,8 @@ impl<N: Copy + PartialEq> BoundaryPlace<N> {
             } else if let Some(parent) = tree.dom_parent(current) {
                 container = parent;
                 child = None;
-                path = vec![parent];
+                path.clear();
+                path.push(parent);
                 current = parent;
             } else {
                 break;
@@ -294,9 +368,9 @@ impl<N: Copy + PartialEq> BoundaryPlace<N> {
             (a, b) if a == b => Ordering::Equal,
             (None, _) => Ordering::Greater,
             (_, None) => Ordering::Less,
-            (Some(a), Some(b)) => match tree.children(common_ancestor).find(|&child| child == a || child == b) {
-                Some(first) if first == a => Ordering::Less,
-                _ => Ordering::Greater,
+            (Some(a), Some(b)) => match tree.has_child_before(common_ancestor, a, b) {
+                true => Ordering::Less,
+                false => Ordering::Greater,
             },
         };
         // A boundary point right before a child comes before everything in that child.
@@ -408,21 +482,22 @@ impl<T: FlatTree> FlatRange<T> {
     /// children.
     pub(crate) fn nodes(&self) -> Vec<T::Node> {
         let Self { tree, start, end } = self;
-        let children_from =
-            |node: T::Node, first: Option<T::Node>| tree.children(node).skip_while(move |&child| Some(child) != first);
+        let mut children_from_start = tree.children_after(start.container, None).peekable();
+        let is_before_start = |child: &T::Node| Some(*child) != start.child;
+        while children_from_start.next_if(is_before_start).is_some() {}
         let mut nodes = Vec::new();
         // The nodes whose children are being walked, each with the children left.
-        let mut levels = vec![(start.container, children_from(start.container, start.child))];
+        let mut levels = vec![(start.container, children_from_start)];
         while let Some((level, children)) = levels.last_mut() {
             let level = *level;
             if let Some(node) = children.next() {
-                let first_child = tree.children(node).next();
-                let is_empty_end = node == end.container && first_child.is_none();
+                let mut children_of_node = tree.children_after(node, None).peekable();
+                let is_empty_end = node == end.container && children_of_node.peek().is_none();
                 if is_empty_end || (level == end.container && Some(node) == end.child) {
                     break;
                 }
                 nodes.push(node);
-                levels.push((node, children_from(node, first_child)));
+                levels.push((node, children_of_node));
                 continue;
             }
             levels.pop();
@@ -432,9 +507,7 @@ impl<T: FlatTree> FlatRange<T> {
             if levels.is_empty()
                 && let Some(parent) = tree.parent(level)
             {
-                let mut siblings = children_from(parent, Some(level));
-                siblings.next();
-                levels.push((parent, siblings));
+                levels.push((parent, tree.children_after(parent, Some(level)).peekable()));
             }
         }
         nodes

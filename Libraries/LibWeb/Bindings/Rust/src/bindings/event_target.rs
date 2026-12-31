@@ -18,10 +18,11 @@ use libweb_rust::dom::event_handlers;
 use libweb_rust::dom::event_target::{
     EVENT_TARGET_IS_RUST_EVENT_TARGET, EventTargetCell, EventTargetOwnerSteps, RustEventTargetCore,
 };
+use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::callback::{CallbackInterface, event_handler_value};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
-use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::interface::{Interface, Ref, Wrappable, cell_from_abi, cell_into_abi};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::dom::event::AnyEvent;
@@ -31,15 +32,6 @@ use crate::html::window_or_worker_global_scope::{global_scope_objects, global_sc
 
 unsafe extern "C" {
     fn web_bindings_create_event_target() -> *mut c_void;
-    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
-}
-
-/// https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
-pub(crate) fn current_high_resolution_time(realm: Gc<Realm>) -> f64 {
-    // SAFETY: The realm and its global object are live.
-    unsafe {
-        web_high_resolution_time_current_high_resolution_time(relevant_settings_object(realm.global_object()).as_ptr())
-    }
 }
 
 /// The EventTarget that an object owns.
@@ -98,6 +90,10 @@ impl CppEventTarget {
     pub(crate) fn new() -> Self {
         // SAFETY: LibWeb returns a new, live EventTarget.
         Self(unsafe { CppCell::from_raw(web_bindings_create_event_target()) })
+    }
+
+    pub(crate) fn of_node(node: &NodeCell) -> Self {
+        Self(CppCell::of_node(node))
     }
 
     /// An EventTarget of LibWeb's C++ code, which this keeps alive.

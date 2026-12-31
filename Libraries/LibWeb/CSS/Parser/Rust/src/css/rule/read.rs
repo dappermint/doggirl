@@ -11,7 +11,6 @@ use crate::css::declaration_block::SharedDeclarationBlock;
 use crate::css::descriptor_block::DescriptorBlockData;
 use crate::css::font_feature_values::FontFeatureValuesData;
 use crate::css::function_signature::FunctionSignature;
-use crate::css::import_rule::ImportRuleData;
 use crate::css::layer_names::LayerNames;
 use crate::css::media_list::MediaList;
 use crate::css::namespace_rule::NamespaceRuleData;
@@ -23,6 +22,7 @@ use crate::css::selector_parser::RustParsedSelectorList;
 use crate::css::static_data::StaticArc;
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -31,21 +31,10 @@ pub enum RuleRef<'a> {
     Shared(SharedRule<'a>, &'a NativeRuleList),
 }
 
-// Borrowed for one host callback. Retaining immutable payload data never retains this view
-// or creates a live CSSOM rule. The host must not keep the view past the callback.
+/// A rule, and the conditions of the container rules it is in.
 pub struct NativeRuleView<'a> {
     pub rule: RuleRef<'a>,
     pub containers: &'a [Arc<ContainerConditionsData>],
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_view_identity(view: &NativeRuleView<'_>) -> u64 {
-    view.rule.identity()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_view_type(view: &NativeRuleView<'_>) -> NativeRuleType {
-    view.rule.rule_type()
 }
 
 pub fn rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
@@ -76,9 +65,15 @@ pub fn rule_list_has_counter_style_rules(list: &NativeRuleList) -> bool {
     .is_break()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_counter_style_rules(list: &NativeRuleList) -> bool {
-    rule_list_has_counter_style_rules(list)
+pub fn rule_list_has_function(list: &NativeRuleList) -> bool {
+    list.visit_descendant_rules(&mut |rule| {
+        if rule.rule_type() == NativeRuleType::Function {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 pub fn rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
@@ -101,59 +96,30 @@ pub fn rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
     .is_break()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_view_import(view: &NativeRuleView<'_>) -> *const ImportRuleData {
-    match view.rule {
-        RuleRef::Shared(rule, _) => Arc::as_ptr(rule.import().unwrap()),
-        RuleRef::Materialized(rule) => {
-            let RulePayload::Import { data, .. } = &rule.payload else {
-                unreachable!()
-            };
-            Arc::as_ptr(data)
-        }
+impl RuleRef<'_> {
+    /// The rule object of this import rule, which shares its media list with every other object of the rule.
+    pub fn import_rule(self) -> Rc<NativeRule> {
+        let (data, media) = match self {
+            Self::Shared(rule, list) => (
+                rule.import().unwrap().clone(),
+                list.import_media
+                    .borrow_mut()
+                    .entry(self.identity())
+                    .or_insert_with(|| MediaList::new(rule.media_data()))
+                    .clone(),
+            ),
+            // SAFETY: An Rc owns every rule object.
+            Self::Materialized(rule) => return unsafe { NativeRule::retained_from_raw(rule) },
+        };
+        let scope = data.scope.clone();
+        NativeRule::with_identity(
+            self.identity(),
+            NativeRuleType::Import,
+            RulePayload::Import { data, media, scope },
+            None,
+            None,
+        )
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_view_import_media(view: &NativeRuleView<'_>) -> *mut MediaList {
-    let media = match view.rule {
-        RuleRef::Shared(rule, list) => list
-            .import_media
-            .borrow_mut()
-            .entry(view.rule.identity())
-            .or_insert_with(|| MediaList::new(rule.media_data()))
-            .clone(),
-        RuleRef::Materialized(rule) => {
-            let RulePayload::Import { media, .. } = &rule.payload else {
-                unreachable!()
-            };
-            media.clone()
-        }
-    };
-    Box::into_raw(Box::new(media))
-}
-
-/// Materialize a facade's import rule, including one first exposed after detachment. `identity` must identify this
-/// import, and `media` must be its loading state.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_materialize_import(
-    identity: u64,
-    data: crate::css::ffi_support::ArcRef<'_, ImportRuleData>,
-    media: &MediaList,
-) -> *const NativeRule {
-    let data = data.to_arc();
-    let scope = data.scope.clone();
-    std::rc::Rc::into_raw(NativeRule::with_identity(
-        identity,
-        NativeRuleType::Import,
-        RulePayload::Import {
-            data,
-            media: media.clone(),
-            scope,
-        },
-        None,
-        None,
-    ))
 }
 
 impl NativeRuleView<'_> {
@@ -496,6 +462,24 @@ impl<'a> RuleRef<'a> {
 }
 
 impl NativeRuleList {
+    pub fn with_rule<T>(&self, position: usize, read: impl FnOnce(RuleRef<'_>) -> T) -> T {
+        if let Some(rules) = self.rules.borrow().as_ref() {
+            read(RuleRef::Materialized(&rules[position]))
+        } else if let Some(rule) = self.exposed_rules.borrow().get(&position) {
+            read(RuleRef::Materialized(rule))
+        } else {
+            let parsed = self.parsed_source.borrow();
+            read(RuleRef::Shared(parsed.as_ref().unwrap().rule_at(position), self))
+        }
+    }
+
+    pub fn position_of(&self, identity: u64) -> Option<usize> {
+        if let Some(rules) = self.rules.borrow().as_ref() {
+            return rules.iter().position(|rule| rule.identity == identity);
+        }
+        (0..self.len()).find(|&index| super::rule_list_identity_at(self, index) == identity)
+    }
+
     pub fn visit_descendant_rules(&self, visit: &mut impl FnMut(RuleRef<'_>) -> ControlFlow<()>) -> ControlFlow<()> {
         fn walk(rule: RuleRef<'_>, visit: &mut impl FnMut(RuleRef<'_>) -> ControlFlow<()>) -> ControlFlow<()> {
             visit(rule)?;
@@ -550,21 +534,4 @@ impl NativeRuleList {
             visit(rule)
         })
     }
-}
-
-/// # Safety
-/// The callback must not mutate the rule list or retain the borrowed view.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_rule_list_visit_rule_data(
-    list: &NativeRuleList,
-    context: *const std::ffi::c_void,
-    visit: unsafe extern "C" fn(*const std::ffi::c_void, &NativeRuleView<'_>) -> bool,
-) {
-    let _ = list.visit_rules(&mut |rule| {
-        if unsafe { visit(context, &NativeRuleView { rule, containers: &[] }) } {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    });
 }

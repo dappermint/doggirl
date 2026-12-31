@@ -11,7 +11,7 @@ use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::SharedDeclarationBlock;
 use crate::css::ffi_support::FfiUtf16View;
 use crate::css::keyframes::KeyframeSelector;
-use crate::css::parser::query_parser::css_query_evaluate_supports;
+use crate::css::parser::query_parser::supports_query_matches;
 use crate::css::parser::syntax::{SyntaxNode, SyntaxType};
 use crate::css::rule::{NativeRuleList, NativeRuleType};
 use crate::css::selector_parser::StyleNestingParent;
@@ -24,16 +24,14 @@ use std::sync::Arc;
 
 fn declarations(source: &str) -> crate::css::declaration_block::DeclarationBlock {
     let source = utf16(source);
-    let contexts = [super::RuleContext::Style as u8];
-    unsafe {
-        let parse = std::sync::Arc::from_raw(super::rust_parse_css_block_syntax(
-            view(&source),
-            ak::Span::new(&contexts),
-            Some(&super::tests::parse_context()),
-            false,
-        ));
-        *Box::from_raw(super::rust_css_syntax_parse_declaration_block(&*parse))
-    }
+    let parse = super::parse_shared_block(
+        source[..].into(),
+        vec![super::RuleContext::Style],
+        super::Nested::No,
+        Some(&super::tests::parse_context()),
+        false,
+    );
+    crate::css::declaration_block::DeclarationBlock::new(parse.block_declarations())
 }
 
 fn first_rule_block(sheet: &ParsedStyleSheet) -> &crate::css::declaration_block::SharedDeclarationBlock {
@@ -304,7 +302,7 @@ fn keyframe_mutation_preserves_exposed_declarations_and_snapshots() {
     assert_eq!(first_value(&original), utf16("29px"));
     let snapshot = exposed_declarations.data();
     children.remove(0);
-    assert_eq!(rust_rule_list_count(retained.child_rules().unwrap()), 2);
+    assert_eq!(retained.child_rules().unwrap().len(), 2);
     assert!(declarations_at(children, 0).shares_owner_with(&early));
     assert!(declarations_at(children, 1).shares_owner_with(&exposed_declarations));
     children.remove(1);
@@ -320,10 +318,10 @@ fn keyframe_mutation_preserves_exposed_declarations_and_snapshots() {
     assert_eq!(*original_frames.keyframes_name().to_utf16(), utf16("色"));
     drop((rules, frames, shared, original_frames));
     let children = second_retained.child_rules().unwrap();
-    assert_eq!(rust_rule_list_count(children), 2);
+    assert_eq!(children.len(), 2);
     assert!(declarations_at(children, 1).shares_owner_with(&exposed_declarations));
     children.remove(0);
-    assert_eq!(rust_rule_list_count(retained.child_rules().unwrap()), 1);
+    assert_eq!(retained.child_rules().unwrap().len(), 1);
     assert_eq!(first_value(&later_declarations), utf16("23px"));
     assert_eq!(
         retained.find_keyframe(&ak::Utf16String::from_utf16(&utf16("to"))),
@@ -433,20 +431,18 @@ fn value_graphs_are_shared_and_destroyed_without_worker_callbacks() {
 
 #[test]
 fn url_text_clones_share_native_storage_and_outlive_their_input() {
-    use crate::css::style_value::{RetainedString, rust_css_url_text_view};
+    use crate::css::style_value::RetainedString;
     std::thread::spawn(|| {
         for spelling in ["image.png", "café😀.png"] {
             let input = utf16(spelling);
             let text = RetainedString::from_utf16(&input).unwrap();
             let copy = text.clone();
-            let original_view = rust_css_url_text_view(&text);
-            let copied_view = rust_css_url_text_view(&copy);
-            let parts = |view: crate::css::ffi_support::FfiUtf16View<'_>| match view.units().unwrap() {
+            let parts = |text: &RetainedString| match text.units() {
                 TokenizerInput::Latin1(units) => (units.as_ptr().addr(), units.len(), true),
                 TokenizerInput::Utf16(units) => (units.as_ptr().addr(), units.len(), false),
             };
-            assert_eq!(parts(original_view), parts(copied_view));
-            assert_eq!(parts(original_view).2, spelling.is_ascii());
+            assert_eq!(parts(&text), parts(&copy));
+            assert_eq!(parts(&text).2, spelling.is_ascii());
             drop((input, text));
             let mut retained = Vec::new();
             copy.units().append_to(&mut retained);
@@ -527,9 +523,9 @@ fn import_preludes_outlive_the_worker_and_shared_sheet() {
     assert!(anonymous.layer.as_ref().unwrap().units().is_empty());
     assert!(unlayered.layer.is_none());
     assert!(unlayered.supports.is_none());
-    assert_eq!(css_query_evaluate_supports(named.supports.as_deref()), 1);
-    assert_eq!(css_query_evaluate_supports(anonymous.supports.as_deref()), 0);
-    assert_eq!(css_query_evaluate_supports(Some(&*supports)), 1);
+    assert!(supports_query_matches(named.supports.as_deref().unwrap()));
+    assert!(!supports_query_matches(anonymous.supports.as_deref().unwrap()));
+    assert!(supports_query_matches(&supports));
     assert_eq!(serialize_style_value_to_utf16(&named.url), utf16("url(\"a.css\")"));
 }
 
@@ -776,10 +772,7 @@ fn independent_workers_read_the_same_immutable_graph() {
             assert_eq!(serialize_style_value_to_utf16(&expected_value), utf16("13px"));
             assert_eq!(sheet.roots.len(), 4);
             assert_eq!(sheet.rule_selectors(sheet.root(0)).unwrap().selectors.len(), 1);
-            assert_eq!(
-                css_query_evaluate_supports(sheet.root(1).supports_condition().map(|value| &**value)),
-                1
-            );
+            assert!(supports_query_matches(sheet.root(1).supports_condition().unwrap()));
             let ParsedRuleChild::Rule(nested) = sheet.children_of(sheet.root(1))[0] else {
                 panic!()
             };
@@ -1061,10 +1054,7 @@ fn media_mutation_preserves_live_owners_and_shared_snapshots() {
     assert_eq!(text(&media), utf16("all, print"));
     let retained = media.clone();
     let shared = media.share();
-    assert!(rust_media_list_evaluate(
-        &media,
-        crate::css::parser::query_parser::FfiMediaEnvironment::new(None)
-    ));
+    assert!(media.evaluate(crate::css::parser::query_parser::FfiMediaEnvironment::new(None).borrow()));
     assert!(retained.matches());
     assert!(!shared.matches());
     assert!(matches!(
@@ -1084,7 +1074,7 @@ fn media_mutation_preserves_live_owners_and_shared_snapshots() {
         media.delete_medium(ak::Utf16StringUnits::Utf16(&utf16("screen"))),
         MediaListDeleteResult::NotFound
     ));
-    rust_media_list_set_text(&media, view(&utf16("écran, écran")));
+    media.set_media_text(ak::Utf16StringUnits::Utf16(&utf16("écran, écran")));
     assert!(matches!(
         media.delete_medium(ak::Utf16StringUnits::Utf16(&utf16("écran"))),
         MediaListDeleteResult::Removed
@@ -1145,7 +1135,7 @@ fn function_descriptor_blocks_retain_worker_parsed_values() {
 #[test]
 fn descriptor_mutation_forks_worker_parsed_data() {
     use crate::css::descriptor_block::{DescriptorData, FfiDescriptorBlock};
-    use crate::css::descriptor_metadata::descriptor_metadata;
+    use crate::css::descriptor_metadata::{at_rule_id, descriptor_metadata};
     let sheet = parse_shared_on_worker(
         "@page { margin-top: 13px; margin-left: 29px; margin-top: 17px } @font-face { font-family: 色; src: local(色) }",
     );
@@ -1158,11 +1148,11 @@ fn descriptor_mutation_forks_worker_parsed_data() {
     assert_eq!(data.descriptors.len(), 2);
     assert_eq!(
         data.descriptors[0].id,
-        descriptor_metadata(1, &utf16("margin-left")).unwrap().id
+        descriptor_metadata(at_rule_id::PAGE, &utf16("margin-left")).unwrap().id
     );
     assert_eq!(
         data.descriptors[1].id,
-        descriptor_metadata(1, &utf16("margin-top")).unwrap().id
+        descriptor_metadata(at_rule_id::PAGE, &utf16("margin-top")).unwrap().id
     );
     let original = data.descriptors[1].value.clone();
     assert!(page.set(DescriptorData {

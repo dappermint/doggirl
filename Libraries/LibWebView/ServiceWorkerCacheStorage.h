@@ -55,11 +55,12 @@ public:
     Web::ServiceWorker::CacheStorageResult perform(ServiceWorkerPartition const&, Web::HTML::EnvironmentId const& client, Web::ServiceWorker::CacheStorageRequest const&);
     void client_was_discarded(Web::HTML::EnvironmentId const& client);
     void client_released_cache_objects(Web::HTML::EnvironmentId const& client, ReadonlySpan<Web::ServiceWorker::CacheId>);
+    void remove_caches_of_storage_key(Web::StorageAPI::StorageKey const&);
     void remove_caches_of_partitions_matching(Function<bool(ServiceWorkerPartition const&)> const& matches);
     u64 usage(ServiceWorkerPartition const&) const;
     u64 computed_usage_for_testing(ServiceWorkerPartition const&) const;
     void set_quota_for_testing(u64 quota) { m_quota = quota; }
-    void remove_caches_written_since(UnixDateTime);
+    ErrorOr<void> remove_caches_written_since(UnixDateTime, Function<bool(URL::Origin const&)> const& matches = {});
 
 private:
     // An item of a request response list.
@@ -128,7 +129,9 @@ private:
     RequestResponseList& request_response_list_of(Web::ServiceWorker::CacheId, Cache&);
     Vector<Web::ServiceWorker::CachedRequestResponse> copies_of(RequestResponseList const&, ReadonlySpan<size_t> indices, WithBodies);
     Vector<Web::ServiceWorker::CachedRequestResponse> copies_for_first_match(RequestResponseList const&, ReadonlySpan<size_t> indices);
+    bool ensure_stored_caches_loaded();
     void take_up_stored_caches(Function<bool(ServiceWorkerPartition const&)> const& is_wanted);
+    void remove_stored_cache_name(Web::ServiceWorker::CacheId);
     void remove_cache(Web::ServiceWorker::CacheId);
     void remove_stored_request_response_list(Web::ServiceWorker::CacheId);
 
@@ -142,6 +145,8 @@ private:
 
     // Null for a session whose caches go when the browser exits. The session owns the store.
     ServiceWorkerCacheStore* m_store { nullptr };
+    bool m_cache_load_failed { false };
+    bool m_has_abandoned_caches { false };
 };
 
 }

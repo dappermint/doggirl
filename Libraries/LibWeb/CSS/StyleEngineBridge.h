@@ -21,7 +21,6 @@
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
 #include <LibURL/URL.h>
-#include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
 #include <LibWeb/CSS/StyleRecordID.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
@@ -35,17 +34,14 @@ using Layout::RustFFI::BegunRead;
 using Layout::RustFFI::DocumentHost;
 
 // The entries of the table in Rust/src/css/style/boundary.rs, which cbindgen cannot see: a macro expands to them. A
-// test there checks each declaration against its row. An AK Span crosses by value as the table's FfiSpan.
+// test there checks each declaration against its row.
 extern "C" {
-void style_engine_set_view_transition_classes(DocumentHost const*, StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes);
 void style_engine_set_fold_id_and_class_name_case(DocumentHost const*, bool fold);
 void style_engine_mark_relation_only_style_node(DocumentHost const*, StyleNodeID node);
-void style_engine_set_node_dom_paint_facts(DocumentHost const*, StyleNodeID node, u8 facts);
 void style_engine_set_element_unique_node_id(DocumentHost const*, StyleNodeID node, u64 unique_node_id);
 void style_engine_record_environment_change(DocumentHost const*, u8 changes);
 void style_engine_flush(DocumentHost const*);
 void style_engine_record_derived_element_style_input(DocumentHost const*, StyleNodeID node, u8 reaction, u8 inherited_style_groups);
-void style_engine_set_element_replaced_content_input(DocumentHost const*, StyleNodeID node, u8 kind, u8 present, u32 const* values);
 void style_engine_note_size_container_needs_evaluation_after_layout(DocumentHost const*, StyleNodeID node);
 void style_engine_record_size_container_query_dependents(DocumentHost const*, StyleNodeID container);
 void style_engine_evaluate_size_containers_needing_evaluation_after_layout(DocumentHost const*);
@@ -83,11 +79,6 @@ public:
     StyleNodeID mint_style_node();
     Vector<StyleNodeID> take_elements_awaiting_preparation_for_style_computation();
 
-    // Which longhand properties one of an element's own declarations covers, their canonical
-    // specified values and their authored aliases, and whether the inventory has complete
-    // continuation semantics.
-    void set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const*);
-
     // Interns one selector-mentioned name and returns its process-global atom, retained by this
     // document.
     //
@@ -103,14 +94,8 @@ public:
     [[nodiscard]] bool has_starting_style_rules();
     [[nodiscard]] bool has_size_dependent_starting_style();
 
-    // A name both a selector and the DOM produce as text, with no interned identity on either side:
-    // a language subtag and a `:dir()` keyword. Matched ASCII case-insensitively.
-
     // Requests a frame for the first input libweb_rust staged since the last barrier, unless an arrival does.
     void note_staged_first_input();
-    // The hover moves to `target`, or off the document for none, as the events of a mouse move hover it, once the rest
-    // of the recorded input is in place.
-    void record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const&);
     enum StyleReaction : u8 {
         PublishedStyle = 1 << 0,
         RecomputeStyle = 1 << 1,
@@ -119,9 +104,6 @@ public:
     // A style reaction of one element, for the engine to settle where it can. It names what moved,
     // not who computes the element's style again.
     void record_derived_element_style_input_change(StyleNodeID style_node, u8 reaction, u8 inherited_style_groups = 0);
-    // The classes of the elements a view transition captured, each with the view transition name of its element at the
-    // same index in `names`. The named view transition pseudo-elements of the document element are restyled.
-    void set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes);
     // Records every element whose style a size query or container-relative unit decided against the container.
     void record_size_container_query_dependents(StyleNodeID container);
     // Records the dependents of every container a style computation asked about before it had a box.
@@ -131,6 +113,7 @@ public:
     [[nodiscard]] bool has_recorded_input() const;
     [[nodiscard]] bool has_pending_transaction(Layout::BegunRead const& read) const;
     [[nodiscard]] bool css_transitions_may_observe_style_changes() const { return StyleEngineFFI::style_engine_css_transitions_may_observe_style_changes(host()); }
+    [[nodiscard]] bool style_may_follow_scrolling() const { return StyleEngineFFI::style_engine_style_may_follow_scrolling(host()); }
 
     // The render state that owns the engine, which the document's layout node arena shares.
     [[nodiscard]] Layout::RenderDocument& render_document() { return *m_render_document; }

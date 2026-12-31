@@ -7,10 +7,9 @@
 //! The scanner of the fragment fast path.
 //!
 //! Markup given to innerHTML is very often a small subset of what goes in a body: a few kinds of elements, properly
-//! nested, with quoted attribute values and no character references. The scanner reads such markup once and writes
-//! down what the tree builder would have made of it as a flat list of operations, which the host then builds nodes
-//! from without a tokenizer or a tree builder. Anything else is turned down before the host has made a single node,
-//! and goes to the general parser.
+//! nested, with simple attributes. The scanner writes down what the tree builder would have made of it as a flat
+//! list of operations. The host builds nodes directly from those operations, decoding character references only in
+//! the strings that contain an ampersand. Anything else goes to the general parser before the host makes any nodes.
 
 use crate::known_names::known_attribute_name;
 #[cfg(test)]
@@ -25,8 +24,18 @@ use crate::token::TagId;
 use crate::token::TagSet;
 #[cfg(test)]
 use crate::token::tag_set;
+use crate::tokenizer::CharacterReferenceContext;
 use ak::Utf16View;
 use std::cell::Cell;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FragmentStringKind {
+    Ascii,
+    NonAscii,
+    NewlineThenSpaces,
+    WithCharacterReferences(CharacterReferenceContext),
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,10 +44,7 @@ pub enum RustFfiHtmlFragmentOperationKind {
     /// of the attribute list. A void element cannot become a parent.
     AppendElement { tag_slot: u8, is_void: bool },
     /// Append the text at `start..start + length` of the input.
-    AppendText {
-        is_ascii: bool,
-        is_newline_then_spaces: bool,
-    },
+    AppendText(FragmentStringKind),
 }
 
 #[repr(u8)]
@@ -131,7 +137,7 @@ pub struct RustFfiHtmlFragmentAttribute {
     pub value_start: u32,
     pub value_length: u32,
     pub hot_kind: RustFfiHtmlFragmentAttributeKind,
-    pub value_is_ascii: bool,
+    pub value_kind: FragmentStringKind,
     pub input_type: RustFfiHtmlFragmentInputType,
 }
 
@@ -306,7 +312,28 @@ const _: () = assert!(MAX_OPEN_ELEMENTS <= u8::MAX as usize);
 const _: () = assert!(size_of::<RustFfiHtmlFragmentOperation>() == 12);
 const MAX_ATTRIBUTES: usize = 64;
 
-/// Lookup table for valid lowercase ASCII tag/attribute name characters (`a..=z`, `0..=9`, `-`).
+/// All supported tags consist of at most seven ASCII letters. Fold case while scanning, without
+/// changing how attribute names are matched or truncating non-ASCII UTF-16 code units.
+#[inline(always)]
+fn supported_tag<T: CodeUnit>(input: &[T]) -> Option<(RustFfiHtmlFragmentTag, usize, T)> {
+    let mut name = [0; 7];
+    let mut length = 0;
+    for byte in &mut name {
+        let folded = input.get(length).copied()?.into() | 0x20;
+        if !(0x61..=0x7a).contains(&folded) {
+            break;
+        }
+        *byte = folded as u8;
+        length += 1;
+    }
+    let next = *input.get(length)?;
+    if !matches!(next.into(), 0x2F | 0x3E) && !is_tag_whitespace(next.into()) {
+        return None;
+    }
+    Some((supported_tag_for_name(&name[..length])?, length, next))
+}
+
+/// Lookup table for valid lowercase ASCII attribute name characters (`a..=z`, `0..=9`, `-`).
 const NAME_CHAR_TABLE: [bool; 256] = {
     let mut table = [false; 256];
     let mut i = b'a' as usize;
@@ -357,9 +384,15 @@ fn equals_ascii<T: CodeUnit>(code_units: &[T], ascii: &[u8]) -> bool {
     true
 }
 
-/// Whether the `length` code units of `input` at `first` are the ones at `second`. Both runs must be in the input.
+enum NameKind {
+    Tag,
+    Attribute,
+}
+
+/// Compares a name we've already scanned with a candidate of the same length. Tag names can differ in ASCII case.
+/// Attribute names must match exactly since the scanner only takes lowercase ones.
 #[inline(always)]
-fn runs_are_equal<T: CodeUnit>(input: &[T], first: usize, second: usize, length: usize) -> bool {
+fn names_are_equal<T: CodeUnit>(input: &[T], first: usize, second: usize, length: usize, kind: NameKind) -> bool {
     // OPTIMIZATION: Tag names are short, so for input of one byte per code unit two names that fit in a word are
     //               compared as one word each, instead of with a call to compare memory.
     if let Utf16View::Latin1(bytes) = T::view(input)
@@ -369,9 +402,21 @@ fn runs_are_equal<T: CodeUnit>(input: &[T], first: usize, second: usize, length:
         let word_at = |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
         // NB: The low `length` bytes of a little-endian word are the first `length` bytes of the input there.
         let mask = u64::MAX.checked_shr(64 - 8 * length as u32).unwrap_or(0);
+        let mask = match kind {
+            NameKind::Tag => mask & !u64::from_le_bytes([0x20; 8]),
+            NameKind::Attribute => mask,
+        };
         return (word_at(first) ^ word_at(second)) & mask == 0;
     }
-    input[first..first + length] == input[second..second + length]
+    let first = &input[first..first + length];
+    let second = &input[second..second + length];
+    match kind {
+        NameKind::Tag => first
+            .iter()
+            .zip(second)
+            .all(|(&a, &b)| (a.into() ^ b.into()) & !0x20 == 0),
+        NameKind::Attribute => first == second,
+    }
 }
 
 fn scan<T: CodeUnit>(input: &[T], tape: &mut RustHtmlFragmentTape) -> bool {
@@ -393,6 +438,29 @@ struct Scanner<'a, T> {
     input: &'a [T],
     offset: usize,
     tape: &'a mut RustHtmlFragmentTape,
+}
+
+/// Scans one text node or attribute value. A character reference cannot change where the string ends, since the
+/// tokenizer emits its result without interpreting it as markup.
+#[inline(always)]
+fn scan_string<T: CodeUnit>(
+    input: &[T],
+    context: CharacterReferenceContext,
+    scan_run: impl Fn(&[T]) -> scan::Run,
+) -> (usize, FragmentStringKind) {
+    let run = scan_run(input);
+    let mut length = run.length;
+    let mut kind = if run.is_ascii {
+        FragmentStringKind::Ascii
+    } else {
+        FragmentStringKind::NonAscii
+    };
+    while input.get(length) == Some(&T::from(b'&')) {
+        kind = FragmentStringKind::WithCharacterReferences(context);
+        length += 1;
+        length += scan_run(&input[length..]).length;
+    }
+    (length, kind)
 }
 
 impl<'a, T: CodeUnit> Scanner<'a, T> {
@@ -426,31 +494,28 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         if input[start].into() == u16::from(b'\n') {
             spaces_end += 1 + scan::space_run(&input[start + 1..]);
             if spaces_end == input.len() || input[spaces_end].into() == u16::from(b'<') {
-                self.push_text(start, spaces_end, true, true);
+                self.push_text(start, spaces_end, FragmentStringKind::NewlineThenSpaces);
                 return true;
             }
         }
 
-        // NB: Leave character references, input preprocessing and unpaired surrogates to the general parser.
+        // NB: Leave input preprocessing and unpaired surrogates to the general parser.
         //     The run must end at a tag or at the end of the input. The newline and spaces before spaces_end
         //     are none of those, so the run goes on from there.
-        let run = scan::data_run(&input[spaces_end..]);
-        let end = spaces_end + run.length;
+        let (length, kind) = scan_string(&input[spaces_end..], CharacterReferenceContext::Data, scan::data_run);
+        let end = spaces_end + length;
         if end < input.len() && input[end].into() != u16::from(b'<') {
             return false;
         }
-        self.push_text(start, end, run.is_ascii, false);
+        self.push_text(start, end, kind);
         true
     }
 
     /// Appends the text at `start..end` of the input, and moves the offset past it.
     #[inline]
-    fn push_text(&mut self, start: usize, end: usize, is_ascii: bool, is_newline_then_spaces: bool) {
+    fn push_text(&mut self, start: usize, end: usize, kind: FragmentStringKind) {
         self.tape.operations.push(RustFfiHtmlFragmentOperation {
-            kind: RustFfiHtmlFragmentOperationKind::AppendText {
-                is_ascii,
-                is_newline_then_spaces,
-            },
+            kind: RustFfiHtmlFragmentOperationKind::AppendText(kind),
             close_count: 0,
             start: start as u32,
             length: (end - start) as u32,
@@ -469,12 +534,14 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         let name_start = open_element.name_start as usize;
         let name_length = open_element.name_length as usize;
         let name_end = self.offset + name_length;
-        if name_end > input.len() || !runs_are_equal(input, name_start, self.offset, name_length) {
+        if name_end >= input.len() || !names_are_equal(input, name_start, self.offset, name_length, NameKind::Tag) {
             return false;
         }
         // NB: An end tag with a longer name is turned down below, as it has a name character where '>' has to be.
-        self.offset = name_end;
-        if !self.consume(b'>') {
+        if input[name_end].into() == u16::from(b'>') {
+            self.offset = name_end + 1;
+        } else {
+            self.offset = name_end;
             self.skip_whitespace();
             if !self.consume(b'>') {
                 return false;
@@ -491,10 +558,10 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
 
     fn scan_start_tag(&mut self) -> bool {
         let name_start = self.offset;
-        let Some(tag_kind) = self.scan_supported_tag() else {
+        let Some((tag_kind, name_length, delimiter)) = supported_tag(&self.input[self.offset..]) else {
             return false;
         };
-        let name_length = self.offset - name_start;
+        self.offset += name_length;
         let open_elements = &self.tape.open_elements;
 
         // Leave implicit closing of anchors, buttons, and list items to the general parser.
@@ -520,7 +587,7 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
 
         let is_void = tag_kind == RustFfiHtmlFragmentTag::Br || tag_kind == RustFfiHtmlFragmentTag::Input;
         let tag_slot = self.tag_slot(tag_kind);
-        let Some((start, length)) = self.scan_attributes(tag_slot, is_void) else {
+        let Some((start, length)) = self.scan_attributes(tag_slot, is_void, delimiter) else {
             return false;
         };
         self.tape.operations.push(RustFfiHtmlFragmentOperation {
@@ -539,11 +606,13 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         true
     }
 
-    fn scan_attributes(&mut self, tag_slot: u8, is_void: bool) -> Option<(u32, u32)> {
-        self.skip_whitespace();
-        if self.consume(b'>') {
+    fn scan_attributes(&mut self, tag_slot: u8, is_void: bool, delimiter: T) -> Option<(u32, u32)> {
+        // OPTIMIZATION: The tag name lookup already read the delimiter.
+        if delimiter == T::from(b'>') {
+            self.offset += 1;
             return Some((0, 0));
         }
+        self.skip_whitespace();
         // OPTIMIZATION: The same start tag often appears in every item of a list.
         //               For the same tag name and identical input through the closing
         //               '>', we can refer to the attributes already on the tape. We
@@ -572,7 +641,13 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
                     break;
                 };
                 if next.into() != u16::from(b'=')
-                    || !runs_are_equal(self.input, previous.name_start as usize, start, length)
+                    || !names_are_equal(
+                        self.input,
+                        previous.name_start as usize,
+                        start,
+                        length,
+                        NameKind::Attribute,
+                    )
                 {
                     break;
                 }
@@ -680,32 +755,40 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         let input = self.input;
         let name_start = name_range.start;
         let name_len = name_range.len();
-        let mut value = scan::Run {
-            length: 0,
-            is_ascii: true,
-        };
+        let (mut value_length, mut value_kind) = (0, FragmentStringKind::Ascii);
         let mut value_start = self.offset;
         if has_value {
             self.skip_whitespace();
             let quote = self.peek();
-            if quote != u16::from(b'\'') && quote != u16::from(b'"') {
-                return false;
-            }
-            self.offset += 1;
-            value_start = self.offset;
-            // NB: As with text, the run ends at everything that the general parser has to see to, so it has to end at
-            //     the closing quote.
-            value = scan::quoted_attribute_value_run(&input[value_start..], quote as u8);
-            self.offset = value_start + value.length;
-            if !self.consume(quote as u8) {
-                return false;
+            if quote == u16::from(b'\'') || quote == u16::from(b'"') {
+                self.offset += 1;
+                value_start = self.offset;
+                (value_length, value_kind) =
+                    scan_string(&input[value_start..], CharacterReferenceContext::Attribute, |units| {
+                        scan::quoted_attribute_value_run(units, quote as u8)
+                    });
+                self.offset += value_length;
+                if !self.consume(quote as u8) {
+                    return false;
+                }
+            } else {
+                value_start = self.offset;
+                (value_length, value_kind) = scan_string(
+                    &input[value_start..],
+                    CharacterReferenceContext::Attribute,
+                    scan::unquoted_attribute_value_run,
+                );
+                self.offset += value_length;
+                if value_length == 0 || !(is_tag_whitespace(self.peek()) || self.peek() == u16::from(b'>')) {
+                    return false;
+                }
             }
         }
 
         // NB: Other input types have insertion steps or children the fast path doesn't cover.
         let mut input_type = RustFfiHtmlFragmentInputType::None;
         if tag_kind == RustFfiHtmlFragmentTag::Input && hot_kind == RustFfiHtmlFragmentAttributeKind::Type {
-            let value_code_units = &input[value_start..value_start + value.length];
+            let value_code_units = &input[value_start..value_start + value_length];
             if equals_ascii(value_code_units, b"text") {
                 input_type = RustFfiHtmlFragmentInputType::Text;
             } else if equals_ascii(value_code_units, b"checkbox") {
@@ -720,25 +803,14 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
             name_start: name_start as u32,
             name_length: name_len as u32,
             value_start: value_start as u32,
-            value_length: value.length as u32,
+            value_length: value_length as u32,
             hot_kind,
-            value_is_ascii: value.is_ascii,
+            value_kind,
             input_type,
         });
         true
     }
 
-    #[inline(always)]
-    fn scan_supported_tag(&mut self) -> Option<RustFfiHtmlFragmentTag> {
-        let mut buffer = [core::mem::MaybeUninit::<u8>::uninit(); 16];
-        let (_, bytes) = self.scan_name_into(&mut buffer);
-        let tag = supported_tag_for_name(bytes?)?;
-        let next = self.peek();
-        (matches!(next, 0x2F | 0x3E) || is_tag_whitespace(next)).then_some(tag)
-    }
-
-    /// Scans a tag or attribute name of lowercase ASCII letters, digits and hyphens, returning its
-    /// length and, if it fits in `buffer`, its ASCII bytes in a single pass.
     #[inline(always)]
     fn scan_name_into<'b>(&mut self, buffer: &'b mut [core::mem::MaybeUninit<u8>]) -> (usize, Option<&'b [u8]>)
     where
@@ -769,7 +841,7 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         self.offset = start + advance;
         let slice = (advance <= buf_len).then(|| {
             // SAFETY: Every element in `buffer[..advance]` was initialized in the loop above.
-            unsafe { core::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), advance) }
+            unsafe { ak::slice_from_raw_parts(buffer.as_ptr().cast::<u8>(), advance) }
         });
         (advance, slice)
     }
@@ -1035,11 +1107,14 @@ mod tests {
         if !scan(input, &mut tape) {
             return None;
         }
-        let text_of = |start: u32, length: u32| {
-            let code_units: Vec<u16> = input[start as usize..(start + length) as usize]
-                .iter()
-                .map(|&code_unit| code_unit.into())
-                .collect();
+        let text_of = |start: u32, length: u32, kind: FragmentStringKind| {
+            let view = T::view(&input[start as usize..(start + length) as usize]);
+            let code_units = match kind {
+                FragmentStringKind::WithCharacterReferences(context) => {
+                    crate::tokenizer::decode_character_references_in_view(view, context).unwrap()
+                }
+                _ => view.to_utf16(),
+            };
             String::from_utf16(&code_units).unwrap()
         };
         let mut text = String::new();
@@ -1052,17 +1127,21 @@ mod tests {
                     for attribute in attributes {
                         text.push_str(&format!(
                             " {}{}={:?}{}",
-                            text_of(attribute.name_start, attribute.name_length),
+                            text_of(attribute.name_start, attribute.name_length, FragmentStringKind::Ascii),
                             if attribute.known_name != 0 { "!" } else { "" },
-                            text_of(attribute.value_start, attribute.value_length),
-                            if attribute.value_is_ascii { "" } else { "~" },
+                            text_of(attribute.value_start, attribute.value_length, attribute.value_kind),
+                            if attribute.value_kind == FragmentStringKind::NonAscii {
+                                "~"
+                            } else {
+                                ""
+                            },
                         ));
                     }
                 }
-                AppendText { is_ascii, .. } => text.push_str(&format!(
+                AppendText(kind) => text.push_str(&format!(
                     "text {:?}{}",
-                    text_of(operation.start, operation.length),
-                    if is_ascii { "" } else { "~" }
+                    text_of(operation.start, operation.length, kind),
+                    if kind == FragmentStringKind::NonAscii { "~" } else { "" }
                 )),
             }
             text.push('\n');
@@ -1129,7 +1208,7 @@ mod tests {
                 .iter()
                 .filter_map(|operation| match operation.kind {
                     AppendElement { tag_slot, .. } => Some(tag_slot),
-                    AppendText { .. } => None,
+                    AppendText(_) => None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -1180,6 +1259,8 @@ mod tests {
             "<input type='text'>",
             "<input type='text' classes='b' class='c'>",
             "<input type='text' class = 'd' hidden>",
+            "<input type='text' class='a&amp;b'>",
+            "<InPuT type=checkbox class=a&amp;b data-id=&#65;>",
         ] {
             assert_eq!(
                 scan_str(&format!("{first}{second}")).unwrap(),
@@ -1190,7 +1271,7 @@ mod tests {
             "<input type='file'>",
             "<input type='checkbox' class='a' type='text'>",
             "<input type='text' class='a' id='b' id='c'>",
-            "<input type='text' class='a&amp;b'>",
+            "<input type='t&#101;xt' class='a'>",
             "<input type='text' class='a' is='custom-input'>",
             "<input type='text' class='a' data-id=",
         ] {
@@ -1206,9 +1287,7 @@ mod tests {
             tape.operations
                 .iter()
                 .filter_map(|operation| match operation.kind {
-                    AppendText {
-                        is_newline_then_spaces, ..
-                    } => Some((operation.length, is_newline_then_spaces)),
+                    AppendText(kind) => Some((operation.length, kind == FragmentStringKind::NewlineThenSpaces)),
                     AppendElement { .. } => None,
                 })
                 .collect::<Vec<_>>()
@@ -1249,12 +1328,12 @@ mod tests {
     #[test]
     fn markup_for_the_general_parser_is_turned_down() {
         for input in [
-            "a &amp; b",
+            "a &amp;\rb",
             "a\rb",
             "a\0b",
             "<p>x</p>",
             "<my-element></my-element>",
-            "<DIV></DIV>",
+            "<DiV></DiB>",
             "<div>",
             "</div>",
             "<div></span>",
@@ -1265,10 +1344,10 @@ mod tests {
             "</br>",
             "<div",
             "<div class='a",
-            "<div class=a></div>",
+            "<div class=></div>",
             "<div Class='a'></div>",
             "<div class='a' class='b'></div>",
-            "<div class='a&amp;b'></div>",
+            "<div class='a&amp;\0b'></div>",
             "<div class='a\rb'></div>",
             "<div is='x'></div>",
             "<div customelementregistry></div>",
@@ -1286,6 +1365,67 @@ mod tests {
         let too_deep = "<div>".repeat(MAX_OPEN_ELEMENTS + 1) + &"</div>".repeat(MAX_OPEN_ELEMENTS + 1);
         assert!(!accepts(&too_deep));
         assert!(accepts(&too_deep["<div>".len()..too_deep.len() - "</div>".len()]));
+    }
+
+    #[test]
+    fn character_references_keep_their_context_and_text_node() {
+        let div = tag_id!("div").index();
+        assert_eq!(
+            scan_str("<div title='&notit;' data-id=&#65;>a &notit; &lt;b&gt;&#x1f600;&amp;z</div>").unwrap(),
+            format!("open #{div} title!=\"&notit;\" data-id=\"A\"\ntext \"a ¬it; <b>😀&z\"\nclose\n")
+        );
+        assert_eq!(scan_str("a &amp; b&#65;").unwrap(), "text \"a & bA\"\n");
+        assert_eq!(scan_str("水 &bogus; &").unwrap(), "text \"水 &bogus; &\"\n");
+        assert_eq!(scan_str("\n   &lt;").unwrap(), "text \"\\n   <\"\n");
+    }
+
+    #[test]
+    fn unquoted_attribute_values_end_at_whitespace_or_a_greater_than_sign() {
+        for space in [" ", "\n", "\t", "\u{c}"] {
+            let markup = format!("<a href=/path/?q=1{space}title=水>link</a>");
+            assert_eq!(
+                scan_str(&markup).unwrap(),
+                scan_str("<a href='/path/?q=1' title='水'>link</a>").unwrap()
+            );
+        }
+        for (markup, quoted) in [
+            ("<input value=x/>", "<input value='x/'>"),
+            ("<input type=checkbox checked>", "<input type='checkbox' checked>"),
+            (
+                "<div class=a></div><div class=b></div>",
+                "<div class='a'></div><div class='b'></div>",
+            ),
+        ] {
+            assert_eq!(scan_str(markup).unwrap(), scan_str(quoted).unwrap());
+        }
+        for markup in [
+            "<input type=text/>",
+            "<input type=file>",
+            "<div class=x\ry></div>",
+            "<div class=x\0y></div>",
+            "<input value=x",
+        ] {
+            assert!(!accepts(markup), "{markup:?}");
+        }
+    }
+
+    #[test]
+    fn tag_names_match_in_any_ascii_case() {
+        for (mixed, lowercase) in [
+            ("<DIV></div>", "<div></div>"),
+            ("<sPaN>x</SPAN>", "<span>x</span>"),
+            (
+                "<UL><lI><InPuT type='text'><BR></LI></Ul>",
+                "<ul><li><input type='text'><br></li></ul>",
+            ),
+            ("<SeCtIoN>水</sEcTiOn>", "<section>水</section>"),
+        ] {
+            assert_eq!(scan_str(mixed).unwrap(), scan_str(lowercase).unwrap());
+        }
+        assert!(!accepts("<A><a></a></A>"));
+        assert!(!accepts("<div class='x'></div><DIV CLASS='x'></DIV>"));
+        assert!(!accepts("<D\u{149}V></div>"));
+        assert!(!accepts("<div></D\u{149}V>"));
     }
 
     #[test]
@@ -1309,6 +1449,9 @@ mod tests {
         //     code unit at a time, so each name is tried both with and without more input after it.
         for name in ["b", "li", "nav", "span", "small", "strike", "section"] {
             for padding in ["", "x", "xxxxxxxx"] {
+                let uppercase = name.to_ascii_uppercase();
+                assert!(accepts(&format!("<{name}></{uppercase}>{padding}")));
+                assert!(accepts(&format!("<{uppercase}></{name} >{padding}")));
                 assert!(accepts(&format!("<{name}></{name}>{padding}")), "{name:?} {padding:?}");
                 assert!(accepts(&format!("<{name}>x</{name}>{padding}")), "{name:?} {padding:?}");
                 for position in 0..name.len() {
@@ -1369,6 +1512,14 @@ mod tests {
             assert_eq!(
                 supported_tag_for_name(name.as_bytes()).map(|kind| tag_id_for_name(TAG_BYTES[kind as usize])),
                 expected,
+                "{name}"
+            );
+            let uppercase = format!("{}>", name.to_ascii_uppercase());
+            assert_eq!(
+                supported_tag(uppercase.as_bytes()).map(|(kind, length, delimiter)| {
+                    (tag_id_for_name(TAG_BYTES[kind as usize]), length, delimiter)
+                }),
+                expected.map(|tag| (tag, name.len(), b'>')),
                 "{name}"
             );
         }

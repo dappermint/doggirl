@@ -13,7 +13,7 @@
 use std::fmt;
 
 use libwebcommon_rust::web_extensions::content_script::{ContentScriptMatcher, ContentScriptMatcherInit};
-use libwebcommon_rust::web_extensions::match_pattern::MatchPattern;
+use libwebcommon_rust::web_extensions::match_pattern::{MatchPattern, MatchPatternSet};
 use serde_json::{Map, Value};
 
 use super::permission_text::is_data_collection_permission;
@@ -27,15 +27,24 @@ pub const MAX_LOCALIZED_MANIFEST_LENGTH: usize = 16 * 1024 * 1024;
 pub const MAX_VERSION_LENGTH: usize = 128;
 /// The most bytes that the name of a locale may take, as in "en" or "pt_BR".
 pub const MAX_LOCALE_LENGTH: usize = 32;
-/// The most match patterns and globs that a manifest may have, in its content scripts and permissions together. Each
+/// The most match patterns and globs that a manifest may have, in its content scripts, page action and permissions. Each
 /// one is checked against the URL of every document the extension might touch.
 pub const MAX_MATCH_PATTERNS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManifestErrorKind {
+    Invalid,
+    /// The manifest asks for what the browser does not have.
+    Unsupported,
+    TooLarge,
+}
 
 /// What is wrong with a manifest, and at which key, such as "content_scripts[1].matches".
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestError {
     pub key: String,
     pub message: String,
+    pub kind: ManifestErrorKind,
 }
 
 impl ManifestError {
@@ -43,6 +52,21 @@ impl ManifestError {
         Self {
             key: key.into(),
             message: message.into(),
+            kind: ManifestErrorKind::Invalid,
+        }
+    }
+
+    fn unsupported(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: ManifestErrorKind::Unsupported,
+            ..Self::new(key, message)
+        }
+    }
+
+    fn too_large(message: impl Into<String>) -> Self {
+        Self {
+            kind: ManifestErrorKind::TooLarge,
+            ..Self::new("", message)
         }
     }
 }
@@ -79,16 +103,16 @@ pub enum Background {
     },
 }
 
-/// The toolbar button is browser_action in Manifest V2 and action in Manifest V3. In either version, page_action
-/// takes its place if the extension has only a page action.
+/// Browser and page actions can coexist and have independent defaults.
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/browser_action
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/action
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/page_action
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserAction {
-    pub is_page_action: bool,
     pub theme_icons: Vec<ThemeIcon>,
     pub default_disabled: bool,
+    pub show_matches: MatchPatternSet,
+    pub hide_matches: MatchPatternSet,
     pub default_icon: Option<Icon>,
     pub default_title: Option<String>,
     pub default_popup: Option<String>,
@@ -487,6 +511,7 @@ pub struct Manifest {
     pub icons: Vec<(u32, String)>,
     pub background: Option<Background>,
     pub browser_action: Option<BrowserAction>,
+    pub page_action: Option<BrowserAction>,
     pub commands: Vec<Command>,
     pub content_scripts: Vec<ContentScriptEntry>,
     pub options_ui: Option<OptionsUi>,
@@ -550,10 +575,9 @@ const MODELED_KEYS: &[&str] = &[
 /// Parses the text of a manifest.json into its JSON object, which is to be localized before it is read.
 pub fn parse_json(text: &str) -> Result<Map<String, Value>> {
     if text.len() > MAX_MANIFEST_LENGTH {
-        return Err(ManifestError::new(
-            "",
-            format!("The manifest is longer than {MAX_MANIFEST_LENGTH} bytes"),
-        ));
+        return Err(ManifestError::too_large(format!(
+            "The manifest is longer than {MAX_MANIFEST_LENGTH} bytes"
+        )));
     }
     // A UTF-8 byte order mark may start the file.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -632,10 +656,7 @@ pub fn localize(value: &mut Value, localize_string: &dyn Fn(&str) -> Option<Stri
         localize_string: &dyn Fn(&str) -> Option<String>,
         length: &mut usize,
     ) -> Result<()> {
-        let too_long = || ManifestError {
-            key: String::new(),
-            message: "The localized manifest is too long".to_owned(),
-        };
+        let too_long = || ManifestError::too_large("The localized manifest is too long");
         match value {
             Value::String(string) if string.contains("__MSG_") => {
                 *string = localize_string(string).ok_or_else(too_long)?;
@@ -795,7 +816,7 @@ impl Manifest {
                 .ok_or_else(|| ManifestError::new("manifest_version", "Expected an integer"))?,
         };
         if manifest_version != 2 && manifest_version != 3 {
-            return Err(ManifestError::new(
+            return Err(ManifestError::unsupported(
                 "manifest_version",
                 format!("Manifest version {manifest_version} is not supported, only versions 2 and 3 are"),
             ));
@@ -849,7 +870,15 @@ impl Manifest {
             default_locale: default_locale(object)?,
             icons: reader.icon_sizes("icons")?.unwrap_or_default(),
             background: read_background(&reader, manifest_version, &mut warnings)?,
-            browser_action: read_browser_action(&reader, manifest_version)?,
+            browser_action: read_action(
+                &reader,
+                if manifest_version >= 3 {
+                    "action"
+                } else {
+                    "browser_action"
+                },
+            )?,
+            page_action: read_action(&reader, "page_action")?,
             commands: read_commands(&reader)?,
             content_scripts: read_content_scripts(&reader, &mut warnings)?,
             options_ui: read_options_ui(&reader)?,
@@ -957,15 +986,19 @@ impl Manifest {
             .filter_map(|entry| entry.allowed.as_ref())
             .map(|allowed| allowed.matches.len())
             .sum();
+        let page_action_patterns = self
+            .page_action
+            .as_ref()
+            .map_or(0, |action| action.show_matches.len() + action.hide_matches.len());
         let count = content_script_patterns
+            + page_action_patterns
             + web_accessible_resources_patterns
             + self.permissions.hosts.len()
             + self.optional_permissions.hosts.len();
         if count > MAX_MATCH_PATTERNS {
-            return Err(ManifestError::new(
-                "",
-                format!("The manifest has more than {MAX_MATCH_PATTERNS} match patterns and globs"),
-            ));
+            return Err(ManifestError::too_large(format!(
+                "The manifest has more than {MAX_MATCH_PATTERNS} match patterns and globs"
+            )));
         }
 
         fn strings(list: &[String]) -> Vec<&str> {
@@ -1098,10 +1131,13 @@ fn read_background(
             is_module,
             persistent,
         })),
-        (None, None) if has_service_worker => Err(ManifestError::new(
-            background.key_path("service_worker"),
-            "Background service workers are not supported: the background needs \"scripts\" or \"page\"",
-        )),
+        (None, None) if has_service_worker => {
+            background.string("service_worker")?;
+            Err(ManifestError::unsupported(
+                background.key_path("service_worker"),
+                "Background service workers are not supported: the background needs \"scripts\" or \"page\"",
+            ))
+        }
         (None, None) => Err(ManifestError::new("background", "Expected \"page\" or \"scripts\"")),
     }
 }
@@ -1150,22 +1186,20 @@ fn read_theme_icons(action: &Reader<'_>) -> Result<Vec<ThemeIcon>> {
         .collect()
 }
 
-fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Option<BrowserAction>> {
-    let key = if manifest_version >= 3 {
-        "action"
-    } else {
-        "browser_action"
-    };
-    let mut is_page_action = false;
-    let mut action = reader.object(key)?;
-    if action.is_none() {
-        action = reader.object("page_action")?;
-        is_page_action = action.is_some();
-    }
-    let Some(action) = action else {
+fn read_action(reader: &Reader<'_>, key: &str) -> Result<Option<BrowserAction>> {
+    let Some(action) = reader.object(key)? else {
         return Ok(None);
     };
-    let default_disabled = if manifest_version >= 3 && !is_page_action {
+    let is_page_action = key == "page_action";
+    let page_action_patterns = |key| -> Result<MatchPatternSet> {
+        if !is_page_action {
+            return Ok(MatchPatternSet::default());
+        }
+        let patterns = action.string_list(key)?.unwrap_or_default();
+        MatchPatternSet::parse_naming_invalid(patterns.iter().map(String::as_str))
+            .map_err(|error| ManifestError::new(action.key_path(key), error))
+    };
+    let default_disabled = if key == "action" {
         match action.string("default_state")?.as_deref() {
             None | Some("enabled") => false,
             Some("disabled") => true,
@@ -1180,13 +1214,14 @@ fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Opt
         false
     };
     Ok(Some(BrowserAction {
-        is_page_action,
         theme_icons: if is_page_action {
             Vec::new()
         } else {
             read_theme_icons(&action)?
         },
         default_disabled,
+        show_matches: page_action_patterns("show_matches")?,
+        hide_matches: page_action_patterns("hide_matches")?,
         default_icon: read_icon(&action, "default_icon")?,
         default_title: action.string("default_title")?,
         default_popup: action.string("default_popup")?,
@@ -2247,29 +2282,48 @@ mod tests {
     }
 
     #[test]
-    fn a_page_action_is_the_toolbar_button_without_a_browser_action() {
-        let page_action = |keys: &str| {
-            parse(&format!(
-                r#"{{ "manifest_version": 2, "name": "T", "version": "1", {keys} }}"#
-            ))
-            .unwrap()
-            .browser_action
-            .unwrap()
-        };
-        let action = page_action(r#""page_action": { "default_popup": "page.html" }"#);
-        assert!(action.is_page_action);
-        assert_eq!(action.default_popup.as_deref(), Some("page.html"));
-        let action = page_action(r#""page_action": {}, "browser_action": { "default_popup": "browser.html" }"#);
-        assert!(!action.is_page_action);
-        assert_eq!(action.default_popup.as_deref(), Some("browser.html"));
+    fn page_action_patterns_are_validated() {
+        for key in ["show_matches", "hide_matches"] {
+            let error = manifest_v3(&format!(r#""page_action": {{ "{key}": ["invalid"] }}"#)).unwrap_err();
+            assert_eq!(error.key, format!("page_action.{key}"));
+        }
+        let patterns = vec![r#""https://example.org/*""#; MAX_MATCH_PATTERNS].join(",");
+        let error = manifest_v3(&format!(
+            r#""page_action": {{ "show_matches": [{patterns}], "hide_matches": ["https://example.org/hidden/*"] }}"#,
+        ))
+        .unwrap_err();
+        assert!(error.message.contains("match patterns"));
+    }
+
+    #[test]
+    fn a_page_action_is_independent_of_the_browser_action() {
+        let manifest = parse(
+            r#"{
+            "manifest_version": 2, "name": "T", "version": "1",
+            "page_action": { "default_popup": "page.html" },
+            "browser_action": { "default_popup": "browser.html" }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.page_action.unwrap().default_popup.as_deref(),
+            Some("page.html")
+        );
+        assert_eq!(
+            manifest.browser_action.unwrap().default_popup.as_deref(),
+            Some("browser.html")
+        );
         let manifest = manifest_v3(r#""page_action": {}"#).unwrap();
-        assert!(manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.browser_action.is_none());
+        assert!(manifest.page_action.is_some());
         assert!(manifest.warnings.is_empty());
         let manifest = manifest_v3(r#""page_action": {}, "action": {}"#).unwrap();
-        assert!(!manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.browser_action.is_some());
+        assert!(manifest.page_action.is_some());
         assert!(manifest.warnings.is_empty());
         let manifest = manifest_v3(r#""page_action": {}, "browser_action": {}"#).unwrap();
-        assert!(manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.browser_action.is_none());
+        assert!(manifest.page_action.is_some());
         assert_eq!(manifest.warnings, ["browser_action: Is not used in Manifest V3"]);
     }
 
